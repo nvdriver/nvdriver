@@ -2191,9 +2191,88 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
-/// Ensures the GV100 hardware PCIe P2P Mailbox is programmed between `local_gpu` and
-/// `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id` (0..7) for
-/// `NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY` PTEs.
+/// True when `force_p2p` includes `FORCE_P2P_BAR1_DIRECT` (`0x400`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        ((&*ptr).gpus.force_p2p & nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT) != 0
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
+    false
+}
+
+/// True when `gpu_id` is a chip without the `0x139000` PCIe P2P mailbox registers (e.g. GM107).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn lacks_p2p_mailbox(gpu_id: u32) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() && (&*ptr).gpus.lacks_p2p_mailbox_for(gpu_id) {
+            return true;
+        }
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .is_some_and(|e| !e.has_p2p_mailbox())
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) fn lacks_p2p_mailbox(_gpu_id: u32) -> bool {
+    false
+}
+
+/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
+/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, creating the slot if allowed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<u64> {
+    unsafe {
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if let Some(bus) = engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) {
+            return Some(bus);
+        }
+        if !pcie_p2p_allowed(local_gpu, owner_gpu) {
+            return None;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        let gpus = &(&*ptr).gpus;
+        let bar0_a = gpus.bar0_phys(local_gpu)?;
+        let bar1_a = gpus.bar1_phys(local_gpu)?;
+        let bar0_b = gpus.bar0_phys(owner_gpu)?;
+        let bar1_b = gpus.bar1_phys(owner_gpu)?;
+        engines.setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true)?;
+        engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn direct_peer_bar1_bus(
+    _local_gpu: u32,
+    _owner_gpu: u32,
+    _vram_off: u64,
+    _len: u64,
+) -> Option<u64> {
+    None
+}
+
+/// Ensures the GV100 hardware PCIe P2P Mailbox (or direct BAR1 P2P slot on GM107 / VT-d) is
+/// programmed between `local_gpu` and `remote_gpu`, returning `local_gpu`'s 3-bit `peer_id`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Option<u8> {
     unsafe {
@@ -2216,8 +2295,21 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let bar1_a = gpus.bar1_phys(local_gpu)?;
         let bar0_b = gpus.bar0_phys(remote_gpu)?;
         let bar1_b = gpus.bar1_phys(remote_gpu)?;
+        let force_direct = direct_bar1_p2p_requested()
+            || lacks_p2p_mailbox(local_gpu)
+            || lacks_p2p_mailbox(remote_gpu)
+            || gpus.has_translating_iommu(local_gpu)
+            || gpus.has_translating_iommu(remote_gpu);
         engines
-            .setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, remote_gpu, bar0_b, bar1_b)
+            .setup_p2p_mailbox(
+                local_gpu,
+                bar0_a,
+                bar1_a,
+                remote_gpu,
+                bar0_b,
+                bar1_b,
+                force_direct,
+            )
             .map(|(peer_a, _)| peer_a)
     }
 }
@@ -2281,8 +2373,13 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
         let bar1_a = gpus.bar1_phys(gpu_a)?;
         let bar0_b = gpus.bar0_phys(gpu_b)?;
         let bar1_b = gpus.bar1_phys(gpu_b)?;
+        let force_direct = direct_bar1_p2p_requested()
+            || lacks_p2p_mailbox(gpu_a)
+            || lacks_p2p_mailbox(gpu_b)
+            || gpus.has_translating_iommu(gpu_a)
+            || gpus.has_translating_iommu(gpu_b);
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
+            .setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b, force_direct)
     }
 }
 
@@ -17364,6 +17461,21 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
             return EINVAL;
         }
         (&mut *node).gpus.force_p2p = force_p2p;
+        0
+    }
+}
+
+/// Enables/disables opt-in bridgeless PCIe-SLI peer topology (`sli_over_pcie` module param).
+///
+/// # Safety
+/// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_set_sli_over_pcie(node: *mut Node, enable: bool) -> i32 {
+    unsafe {
+        if !valid(node) {
+            return EINVAL;
+        }
+        (&mut *node).gpus.sli_over_pcie = enable;
         0
     }
 }

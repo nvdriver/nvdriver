@@ -5624,6 +5624,11 @@ impl Backend for KernelUvmBackend {
                             {
                                 return Ok(());
                             }
+                            if rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
+                                || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
+                            {
+                                return Err(status::NOT_SUPPORTED);
+                            }
                             if peer_id.is_none() {
                                 let Some(pid) =
                                     rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id)

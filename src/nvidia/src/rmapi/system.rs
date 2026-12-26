@@ -92,8 +92,10 @@ pub struct GpuTable {
     util_logs: [UtilLog; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
-    /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
+    /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics; `0x411` enables direct BAR1 P2P).
     pub force_p2p: u32,
+    /// Opt-in bridgeless PCIe-SLI peer topology (`sli_over_pcie`, default `false`).
+    pub sli_over_pcie: bool,
     pub props: SystemProps,
 }
 
@@ -122,6 +124,7 @@ impl GpuTable {
             util_logs: [const { UtilLog::EMPTY }; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
+            sli_over_pcie: false,
             props: SystemProps::new(),
         }
     }
@@ -287,13 +290,27 @@ impl GpuTable {
             .is_some_and(|slot| self.translating_iommu[slot])
     }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled, both chips have the mailbox it goes through, and neither
+    /// `gpu_b` (`force_p2p` enabled, and either `FORCE_P2P_BAR1_DIRECT` is set for
+    /// `dma_map_resource`-backed BAR1 P2P, or both chips have the P2P mailbox and neither
     /// GPU sits behind a translating IOMMU).
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
-            && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
+        if (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) == 0 {
+            return false;
+        }
+        if (self.force_p2p & crate::rmapi::client::FORCE_P2P_BAR1_DIRECT) != 0 {
+            return true;
+        }
+        !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
             && !self.has_translating_iommu(gpu_a)
             && !self.has_translating_iommu(gpu_b)
+    }
+    pub fn lacks_p2p_mailbox_for(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
+            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
     }
 }
 
@@ -838,12 +855,17 @@ impl SystemView for GpuTable {
     /// Whether `gpu_id`'s chip is known to have no PCIe P2P mailbox. A GPU without facts, which
     /// no probed GPU is, does not count as one.
     fn lacks_p2p_mailbox(&self, gpu_id: u32) -> bool {
+        self.lacks_p2p_mailbox_for(gpu_id)
+    }
+    fn sli_over_pcie(&self) -> bool {
+        self.sli_over_pcie
+    }
+    fn pci_device_id(&self, gpu_id: u32) -> Option<u16> {
         self.gpus
             .iter()
             .flatten()
             .find(|gpu| gpu.card.gpu_id == gpu_id)
-            .and_then(|gpu| gpu.facts.as_ref()?.maxwell_pascal_chip())
-            .is_some_and(|chip| !chip.id.has_p2p_mailbox())
+            .map(|gpu| gpu.card.pci_info.device_id)
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_allowed_pair(gpu_a, gpu_b)

@@ -32,6 +32,9 @@ pub const ATTACH_ALL_PROBED: u32 = 0xffff;
 pub const FORCE_P2P_DEFAULT: u32 = 0x11;
 /// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
+/// Opt-in bit in `force_p2p` (`0x411`) to enable direct PCIe BAR1 P2P via `dma_map_resource`
+/// on chips without the `0x139000` P2P mailbox (e.g. GM107) and/or behind a translating IOMMU.
+pub const FORCE_P2P_BAR1_DIRECT: u32 = 0x400;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
@@ -787,6 +790,14 @@ pub trait SystemView {
     fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
         false
     }
+    /// Opt-in bridgeless PCIe-SLI peer reporting (`sli_over_pcie` module param, default `false`).
+    fn sli_over_pcie(&self) -> bool {
+        false
+    }
+    /// PCI device ID (`0x13ba` for Quadro K2200) of an attached GPU, if known.
+    fn pci_device_id(&self, _gpu_id: u32) -> Option<u16> {
+        None
+    }
     /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
     /// and neither peer sits behind a translating IOMMU).
     fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
@@ -1232,7 +1243,40 @@ pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
         return status::INVALID_PARAM_STRUCT;
     }
     if system.attached(1).is_some() {
-        return status::NOT_SUPPORTED;
+        if !system.sli_over_pcie() {
+            return status::NOT_SUPPORTED;
+        }
+        for word in 0..WORDS {
+            crate::le::idx::put_u32_opaque(params, 4 * word, INVALID_ID);
+        }
+        let mut row = 0usize;
+        for idx in 0..MAX_GPUS {
+            let Some(gpu) = system.attached(idx) else {
+                continue;
+            };
+            let row_off = row * (1 + 8) * 4;
+            crate::le::idx::put_u32_opaque(params, row_off, gpu.gpu_id);
+            let dev_a = system.pci_device_id(gpu.gpu_id);
+            let mut col = 0usize;
+            for pidx in 0..MAX_GPUS {
+                if col >= 8 {
+                    break;
+                }
+                let Some(peer) = system.attached(pidx) else {
+                    continue;
+                };
+                if peer.gpu_id == gpu.gpu_id {
+                    continue;
+                }
+                let dev_b = system.pci_device_id(peer.gpu_id);
+                if dev_a == dev_b && system.pcie_p2p_allowed(gpu.gpu_id, peer.gpu_id) {
+                    crate::le::idx::put_u32_opaque(params, row_off + 4 + 4 * col, peer.gpu_id);
+                    col += 1;
+                }
+            }
+            row += 1;
+        }
+        return status::OK;
     }
     for word in 0..WORDS {
         crate::le::idx::put_u32_opaque(params, 4 * word, INVALID_ID);
@@ -1609,7 +1653,8 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             };
             let idx = a * 8 + b;
             if id_a == id_b {
-                let loopback = if system.lacks_p2p_mailbox(id_a) {
+                let direct_bar1 = (system.force_p2p() & FORCE_P2P_BAR1_DIRECT) != 0;
+                let loopback = if system.lacks_p2p_mailbox(id_a) && !direct_bar1 {
                     0
                 } else {
                     0x67
@@ -2728,6 +2773,118 @@ pub(crate) mod tests {
             status::OK
         );
         assert_eq!(get(&buf, 0x84), 0x1b);
+    }
+
+    #[test]
+    fn p2p_direct_bar1_unlocks_mailboxless_and_sli_over_pcie_video_links() {
+        struct FourGm107 {
+            sli_over_pcie: bool,
+            force_p2p: u32,
+            mixed: bool,
+        }
+        impl SystemView for FourGm107 {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                let ids = [0x0400, 0x1700, 0x6500, 0xb300];
+                ids.get(index).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: index as u32,
+                    device_instance: index as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn force_p2p(&self) -> u32 {
+                self.force_p2p
+            }
+            fn lacks_p2p_mailbox(&self, _gpu_id: u32) -> bool {
+                true
+            }
+            fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+                gpu_a != gpu_b
+                    && (self.force_p2p & FORCE_P2P_DEFAULT) != 0
+                    && (self.force_p2p & FORCE_P2P_BAR1_DIRECT) != 0
+            }
+            fn sli_over_pcie(&self) -> bool {
+                self.sli_over_pcie
+            }
+            fn pci_device_id(&self, gpu_id: u32) -> Option<u16> {
+                if self.mixed && gpu_id == 0xb300 {
+                    Some(0x1380)
+                } else {
+                    Some(0x13ba)
+                }
+            }
+        }
+
+        // Default force_p2p=0x11 and sli_over_pcie=false: stays stock-conformant (blocked).
+        let def_sys = FourGm107 {
+            sli_over_pcie: false,
+            force_p2p: FORCE_P2P_DEFAULT,
+            mixed: false,
+        };
+        let mut vl = [0xa5u8; 1152];
+        assert_eq!(video_links(&def_sys, &mut vl), status::NOT_SUPPORTED);
+        assert!(vl.iter().all(|&b| b == 0xa5));
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 8, 0x0400);
+        put(&mut mat, 12, 0x1700);
+        assert_eq!(p2p_caps_matrix(&def_sys, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0);
+        assert_eq!(get(&mat, 72 + 4), 0);
+
+        // With force_p2p=0x411 and sli_over_pcie=true: loopback 0x67, peer 0x47, 4 rows populated.
+        let on_sys = FourGm107 {
+            sli_over_pcie: true,
+            force_p2p: FORCE_P2P_DEFAULT | FORCE_P2P_BAR1_DIRECT,
+            mixed: false,
+        };
+        assert_eq!(p2p_caps_matrix(&on_sys, &mut mat), status::OK);
+        assert_eq!(get(&mat, 72), 0x67);
+        assert_eq!(get(&mat, 72 + 4), 0x47);
+        assert_eq!(video_links(&on_sys, &mut vl), status::OK);
+        let ids = [0x0400u32, 0x1700, 0x6500, 0xb300];
+        for (row, &id) in ids.iter().enumerate() {
+            let off = row * 36;
+            assert_eq!(get(&vl, off), id);
+            let mut expected = [0u32; 3];
+            let mut k = 0;
+            for &p in &ids {
+                if p != id {
+                    expected[k] = p;
+                    k += 1;
+                }
+            }
+            let peers = [get(&vl, off + 4), get(&vl, off + 8), get(&vl, off + 12)];
+            assert_eq!(peers, expected);
+            for col in 3..8 {
+                assert_eq!(get(&vl, off + 4 + col * 4), INVALID_ID);
+            }
+        }
+        assert_eq!(get(&vl, 4 * 36), INVALID_ID);
+
+        // Mixed PCI device ID excludes mismatched card (0xb300) from K2200 peers.
+        let mixed_sys = FourGm107 {
+            sli_over_pcie: true,
+            force_p2p: FORCE_P2P_DEFAULT | FORCE_P2P_BAR1_DIRECT,
+            mixed: true,
+        };
+        assert_eq!(video_links(&mixed_sys, &mut vl), status::OK);
+        assert_eq!(get(&vl, 0), 0x0400);
+        assert_eq!(get(&vl, 4), 0x1700);
+        assert_eq!(get(&vl, 8), 0x6500);
+        assert_eq!(get(&vl, 12), INVALID_ID);
+        assert_eq!(get(&vl, 3 * 36), 0xb300);
+        assert_eq!(get(&vl, 3 * 36 + 4), INVALID_ID);
     }
 
     /// `CliGetSystemP2pCaps` (580.178.04 `client_resource.c:391-428`): `gpuCount * gpuCount` words of each table, the

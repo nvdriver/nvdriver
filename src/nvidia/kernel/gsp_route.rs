@@ -14698,23 +14698,29 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
 /// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
 #[inline(never)]
 pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
-    if !ga10x_gpu(local) && !ga10x_gpu(owner) {
-        return None;
-    }
     if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
         return None;
     }
-    let end = vram_off.checked_add(len)?;
-    if let Some(g) = ga10x::get(owner) {
-        if end > g.mem.bar1_mapped {
+    if ga10x_gpu(local) || ga10x_gpu(owner) {
+        let end = vram_off.checked_add(len)?;
+        if let Some(g) = ga10x::get(owner) {
+            if end > g.mem.bar1_mapped {
+                return None;
+            }
+            return Some(g.mem.bar1_phys + vram_off);
+        }
+        if end > crate::rmapi_node::bar1_identity_bytes(owner) {
             return None;
         }
-        return Some(g.mem.bar1_phys + vram_off);
+        return unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off);
     }
-    if end > crate::rmapi_node::bar1_identity_bytes(owner) {
-        return None;
+    if unsafe { crate::rmapi_node::direct_bar1_p2p_requested() }
+        || crate::rmapi_node::lacks_p2p_mailbox(local)
+        || crate::rmapi_node::lacks_p2p_mailbox(owner)
+    {
+        return unsafe { crate::rmapi_node::direct_peer_bar1_bus(local, owner, vram_off, len) };
     }
-    unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+    None
 }
 
 // ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----

@@ -163,4 +163,6 @@ void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *pci, unsigned long flags);
 void nv_rs_pci_mmu_invalidate_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *pci);
 int nv_rs_pci_flush32(struct nv_rs_pci *pci, u64 offset, u32 *value);
+u64 nv_rs_pci_map_peer_bar1(struct nv_rs_pci *local, u64 remote_phys, u64 size);
+void nv_rs_pci_unmap_peer_bar1(struct nv_rs_pci *local, u64 dma_addr, u64 size);
 #endif
