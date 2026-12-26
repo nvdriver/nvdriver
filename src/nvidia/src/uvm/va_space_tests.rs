@@ -354,9 +354,13 @@ impl Backend for Mock {
         self.cached_sysmem
     }
     /// Logs the live references too: the mapping's own must still be there.
-    fn invalidate_l2_after_unmap(&mut self, token: u64) {
+    fn invalidate_l2_after_unmap(&mut self, token: u64) -> Result<(), NvStatus> {
         self.log
             .push(format!("invalidate_l2 {token:x} pins {}", self.pins.len()));
+        match self.fail {
+            Some(("invalidate_l2", st)) => Err(st),
+            _ => Ok(()),
+        }
     }
     fn prepare_unmap_external_split(
         &mut self,
@@ -5961,6 +5965,37 @@ fn cached_sysmem_mappings_invalidate_the_l2_before_their_memory_goes() {
         crate::rmapi::status::TIMEOUT.0
     );
     assert!(!mock.taken().iter().any(|l| l.starts_with("invalidate_l2")));
+    assert_eq!(mock.pins.len(), 1);
+}
+
+/// An L2 that may still hold lines of the memory keeps it with the page tree, after an unmap and after a failed map.
+#[test]
+fn a_failed_l2_invalidate_keeps_the_memory() {
+    let one = [attributes(&UUID_A, [0; 5])];
+    let base = 0x2_0000_0000u64;
+    let create = ioctl::UVM_CREATE_EXTERNAL_RANGE;
+    let timeout = crate::rmapi::status::TIMEOUT;
+
+    let (mut file, mut mock) = ready();
+    assert_eq!(range(&mut file, &mut mock, create, base, PAGE_SIZE), 0);
+    mock.cached_sysmem = true;
+    assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &one, 1), 0);
+    mock.fail = Some(("invalidate_l2", timeout));
+    assert_eq!(
+        unmap_external(&mut file, &mut mock, base, PAGE_SIZE, &UUID_A),
+        timeout.0
+    );
+    assert_eq!(mock.pins.len(), 1);
+
+    let (mut file, mut mock) = ready();
+    assert_eq!(range(&mut file, &mut mock, create, base, PAGE_SIZE), 0);
+    mock.cached_sysmem = true;
+    mock.fail_map_token = Some((0x101, status::NO_MEMORY));
+    mock.fail = Some(("invalidate_l2", timeout));
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &one, 1),
+        status::NO_MEMORY.0
+    );
     assert_eq!(mock.pins.len(), 1);
 }
 

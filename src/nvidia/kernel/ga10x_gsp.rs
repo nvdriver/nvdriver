@@ -60,6 +60,14 @@ unsafe extern "C" {
     fn nv_rs_gsp_radix3_abandon_pci(handle: *mut c_void);
     fn nv_rs_ga10x_note(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
     fn nv_rs_ga10x_error(pci: *mut c_void, what: *const u8, a: u64, b: u64, c: u64, d: u64);
+    fn nv_rs_ga10x_error_ratelimited(
+        pci: *mut c_void,
+        what: *const u8,
+        a: u64,
+        b: u64,
+        c: u64,
+        d: u64,
+    );
     fn nv_rs_ga10x_text(
         pci: *mut c_void,
         what: *const u8,
@@ -3063,6 +3071,63 @@ impl Ga10xGsp {
                 // the scrubber's channel is a PF channel: a VF record with the same ChID is another channel
                 if rc.gfid == 0 && report.chid != 0 && report.chid == self.scrub_watch_chid {
                     self.scrub_rc = true;
+                }
+                // mmuFaultType (+0x24) and the journal (`rc_journal`) of the raw rpc_rc_triggered_v17_02 record
+                let r = |o| u64::from(fw::rd32(p, o).unwrap_or(0));
+                let (_, jb) = fw::rc_journal(p, self.gmc);
+                self.error(
+                    b"GSP-RM: RC detail (level, scope, fault_type, journal_bytes)\0",
+                    u64::from(rc.except_level),
+                    u64::from(rc.scope),
+                    r(36),
+                    u64::from(rc.journal_bytes),
+                );
+                if !jb.is_empty() {
+                    // Record = RmRCCommonJournal_RECORD (40 B) + RmRcDiag_RECORD (28 B + 200*16 B), 8-byte aligned = 3272 B
+                    // (580.178.04 `_nv053849rm` stride 0xcc8; reports/ga10x-pr1010-review-rea F8).
+                    const COMMON_SZ: usize = 40;
+                    const DIAG_HDR: usize = 28;
+                    const REC_STRIDE: usize = 3272;
+                    let mut off = 0usize;
+                    let mut rec_i = 0u64;
+                    while off + COMMON_SZ + DIAG_HDR <= jb.len() && rec_i < 4 {
+                        let d = &jb[off + COMMON_SZ..];
+                        let rec_type = u64::from(fw::rd16(d, 8).unwrap_or(0));
+                        let flags = u64::from(fw::rd32(d, 12).unwrap_or(0));
+                        let count = fw::rd16(d, 16).unwrap_or(0) as usize;
+                        // up to 4 x 201 lines per RC event: ratelimited (SD-290: stock only stores them)
+                        let rl = |what: &'static [u8], a, b, c, d| unsafe {
+                            nv_rs_ga10x_error_ratelimited(self.pci, what.as_ptr(), a, b, c, d)
+                        };
+                        rl(
+                            b"GSP-RM: RC diag rec (idx, type, flags, count)\0",
+                            rec_i,
+                            rec_type,
+                            flags,
+                            count as u64,
+                        );
+                        let max_entries = ((d.len().saturating_sub(DIAG_HDR)) / 16)
+                            .min(count)
+                            .min(200);
+                        for j in 0..max_entries {
+                            let eo = DIAG_HDR + j * 16;
+                            let roff = u64::from(fw::rd32(d, eo).unwrap_or(0));
+                            let rtag = u64::from(fw::rd32(d, eo + 4).unwrap_or(0));
+                            let rval = u64::from(fw::rd32(d, eo + 8).unwrap_or(0));
+                            let rattr = u64::from(fw::rd32(d, eo + 12).unwrap_or(0));
+                            if roff < 0x10_0000 && (roff != 0 || rval != 0) {
+                                rl(
+                                    b"GSP-RM: RC diag pbdma (off, tag, val, attr)\0",
+                                    roff,
+                                    rtag,
+                                    rval,
+                                    rattr,
+                                );
+                            }
+                        }
+                        off += REC_STRIDE;
+                        rec_i += 1;
+                    }
                 }
                 // the CPU-RM half of `_kgspRpcRCTriggered` needs the GPU's channels: queued for the event pass. Which
                 // handler applies follows the release's record (`rcChannelInfoType` from 615.71.09)

@@ -722,27 +722,14 @@ impl OsMemory for KernelOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::OK
     }
-    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free: GB20x evicts through
-    /// `gb20x_evict_sysmem`; a GSP GPU before Hopper does the sysmembar then the L2 writeback and sysmem
-    /// invalidate of `kmemsysCacheOp_GM200`. Hopper and GB10x do nothing (stock divergence SD-25); the
-    /// native families evict in `Engine::evict_sysmem_from_l2` (SD-70). The node mutex keeps the published GPU alive until eviction completes.
+    /// `memdescFlushGpuCaches` for a GPU-cacheable system-memory free on a GSP GPU: the sysmembar, then the L2 writeback
+    /// and sysmem invalidate of `kmemsysCacheOp_GM200` up to Ada, or the two L2 tickets of the v3 `kmemsysCacheOp`
+    /// (static evidence only). `Err`: they did not complete, the L2 may still hold lines of the pages. The native
+    /// families evict in `Engine::evict_sysmem_from_l2` (SD-70). The node mutex keeps the published GPU alive until
+    /// eviction completes. The EDU guest build has no GA10x GPU (`ga10x` is cfg'd out): nothing to flush.
     fn flush_gpu_cache(&mut self, _gpu: u32) -> Result<(), NvStatus> {
         #[cfg(not(nv_rs_edu_guest))]
-        if let Some(g) = crate::ga10x::get(_gpu) {
-            if g.is_gb20x() {
-                use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
-                let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
-                let completed = nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
-                    |reg| g.mem.regs.try_rd(reg).ok(),
-                    || now_ns() >= deadline,
-                );
-                if !completed {
-                    return Err(status::TIMEOUT);
-                }
-            } else {
-                return g.evict_sysmem_from_l2();
-            }
-        }
+        crate::ga10x::flush_l2_sysmem(_gpu)?;
         Ok(())
     }
     fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
@@ -1627,6 +1614,7 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
     unsafe {
         DMA_MAP_COUNT = 0;
         DMA_MAP_NEEDS_SYNC_COUNT = 0;
+        DMA_MAP_ABANDONED_SYNC_COUNT = 0;
     }
     let file_maps = unsafe { &mut *ptr::addr_of_mut!(FILE_MAP_SLOTS) };
     file_maps.clear_and_free();
@@ -1634,7 +1622,10 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_release_storage() {
 
 static mut DMA_MAP_SLOTS: KernelVec<Option<DmaMapRecord>> = KernelVec::new();
 static mut DMA_MAP_COUNT: usize = 0;
+/// `needs_sync` records a CPU sync can still go through. An abandoned one moves to the next count: nothing syncs
+/// it again, but alias admission still has to see it while the GPU may write through it.
 static mut DMA_MAP_NEEDS_SYNC_COUNT: usize = 0;
+static mut DMA_MAP_ABANDONED_SYNC_COUNT: usize = 0;
 static mut FILE_MAP_SLOTS: KernelVec<Option<FileMappingRecord>> = KernelVec::new();
 static mut GPU_SLOTS: GpuSlotLedger = GpuSlotLedger::new();
 
@@ -1775,12 +1766,19 @@ pub unsafe extern "C" fn nv_rs_dma_reg_clear_needs_sync(
     }
 }
 
-/// O(1) check for whether any active DMA mapping in the registry requires explicit
-/// synchronization (`needs_sync == true`). Used by `rmapi_node.c` to keep coherent
-/// multi-GPU sharing O(1) while enforcing bounced exclusivity across physical-page aliases.
+/// O(1) check for whether any DMA mapping that is not abandoned requires explicit
+/// synchronization (`needs_sync == true`): the fast path of the CPU sync and coherence decisions in
+/// `rmapi_node.c`, which skip abandoned maps.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_has_any_needs_sync() -> bool {
     unsafe { DMA_MAP_NEEDS_SYNC_COUNT > 0 }
+}
+
+/// [`nv_rs_dma_reg_has_any_needs_sync`] counting abandoned maps too: the fast path of the alias checks
+/// (bounced exclusivity on admission, the bounced-alias refusal of CPU atomics), which still see them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_has_alias_needs_sync() -> bool {
+    unsafe { DMA_MAP_NEEDS_SYNC_COUNT > 0 || DMA_MAP_ABANDONED_SYNC_COUNT > 0 }
 }
 
 /// Returns the current table slot capacity for iterating active entries with
@@ -1827,7 +1825,9 @@ fn retire_dma_record(rec: Option<DmaMapRecord>) -> *mut c_void {
         Some(rec) => {
             unsafe {
                 DMA_MAP_COUNT -= 1;
-                if rec.needs_sync {
+                if rec.needs_sync && rec.abandoned {
+                    DMA_MAP_ABANDONED_SYNC_COUNT -= 1;
+                } else if rec.needs_sync {
                     DMA_MAP_NEEDS_SYNC_COUNT -= 1;
                 }
             }
@@ -1857,6 +1857,18 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
     retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_dma_reg_mark_abandoned_for_alloc(alloc_ptr: *mut c_void) -> u64 {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
+    let (maps, needs_sync) =
+        DmaMapLedger::mark_abandoned_for_alloc(slots.as_mut_slice(), alloc_ptr as usize);
+    unsafe {
+        DMA_MAP_NEEDS_SYNC_COUNT -= needs_sync;
+        DMA_MAP_ABANDONED_SYNC_COUNT += needs_sync;
+    }
+    maps as u64
 }
 
 #[unsafe(no_mangle)]
@@ -2549,6 +2561,29 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_release_storage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An abandoned bounced map leaves the sync fast path (nothing syncs it) but stays in the alias one.
+    #[test]
+    fn abandoning_a_bounced_map_moves_it_from_the_sync_count_to_the_alias_count() {
+        let counts = || unsafe { (DMA_MAP_NEEDS_SYNC_COUNT, DMA_MAP_ABANDONED_SYNC_COUNT) };
+        let alloc = 0x7a00_0000usize as *mut c_void;
+        let (dev, dm) = (0xd00usize as *mut c_void, 0xe00usize as *mut c_void);
+        let (live, abandoned) = counts();
+        unsafe {
+            assert_eq!(nv_rs_dma_reg_insert(alloc, 3, dev, dm, true), 0);
+            assert_eq!(counts(), (live + 1, abandoned));
+            assert_eq!(nv_rs_dma_reg_mark_abandoned_for_alloc(alloc), 1);
+            assert_eq!(counts(), (live, abandoned + 1), "an abandoned map still counts for CPU syncs");
+            assert_eq!(nv_rs_dma_reg_has_any_needs_sync(), live > 0);
+            assert!(nv_rs_dma_reg_has_alias_needs_sync());
+            // frozen: neither a second abandon nor a needs_sync transition moves the counts
+            assert_eq!(nv_rs_dma_reg_mark_abandoned_for_alloc(alloc), 0);
+            assert!(!nv_rs_dma_reg_clear_needs_sync(alloc, 3, dev));
+            assert_eq!(counts(), (live, abandoned + 1));
+            assert_eq!(nv_rs_dma_reg_pop_for_alloc(alloc), dm);
+        }
+        assert_eq!(counts(), (live, abandoned));
+    }
 
     #[test]
     fn ffi_pool_trim_target_fresh_and_map_fresh_need_reclaim_path() {

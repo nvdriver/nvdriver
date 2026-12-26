@@ -3257,7 +3257,7 @@ fn external_range_fits(offset: u64, size: u64, total_sz: u64) -> bool {
     total_sz == 0 || offset.checked_add(size).is_some_and(|end| end <= total_sz)
 }
 
-/// Fills `out[..to_write]` for [`nv_rs_uvm_iface_get_external_alloc_ptes`] and
+/// Fills `out[..to_write]` for [`nv_rs_uvm_iface_get_external_alloc_ptes_v2`] and
 /// [`nv_rs_uvm_iface_get_external_alloc_phys_addrs`] with `entry(phys)` of each `page_size` page of the memory
 /// `(user_client, user_obj)` from `offset` on. Video memory goes segment by segment: its allocation page size must
 /// not be smaller than `page_size`, and every segment is checked before any entry is written, so a rejected one
@@ -3341,7 +3341,7 @@ unsafe fn write_external_pages(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
+pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes_v2(
     va_space: u64,
     duped_handle: u32,
     offset: u64,
@@ -3354,11 +3354,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
     pte_buf_bytes: u64,
     num_written_out: *mut u64,
     num_remaining_out: *mut u64,
+    l2_invalidate_at_unmap_out: *mut bool,
 ) -> u32 {
     unsafe {
-        if num_written_out.is_null() || num_remaining_out.is_null() {
+        if num_written_out.is_null()
+            || num_remaining_out.is_null()
+            || l2_invalidate_at_unmap_out.is_null()
+        {
             return NvStatus::INVALID_ARGUMENT.0;
         }
+        *l2_invalidate_at_unmap_out = false;
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         if let Err(st) = iface.get_external_alloc_ptes(va_space, duped_handle, offset, size) {
@@ -3425,6 +3430,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     } else {
                         u64::from(backing.pte_kind_on(vas_gpu_id))
                     };
+                    if !is_video && cached {
+                        if !crate::ga10x::prepare_cached_sysmem_map(vas_gpu_id) { // preflight-allow: in a cfg(not(nv_rs_edu_guest)) block
+                            return nv_rs_core::rmapi::status::TIMEOUT.0;
+                        }
+                        *l2_invalidate_at_unmap_out =
+                            crate::ga10x::uvm_l2_invalidate_at_unmap(vas_gpu_id); // preflight-allow: same cfg block
+                    }
                     if let Err(st) = write_external_pages(
                         pin,
                         is_video,

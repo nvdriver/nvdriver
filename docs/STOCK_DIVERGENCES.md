@@ -618,6 +618,95 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/mmu/vram.rs` (`GV100_INTERNAL_RESERVE_MB_BASE`, `GV100_INTERNAL_RESERVE_MB_DEFAULT`, `default_gv100_internal_reserve_mb`, `gv100_vram_window_with_reserve`, comment `stock divergence SD-31`).
 - **Status**: Open.
 
+### SD-1010: `SYS_COH` where stock picks `SYS_NONCOH` for a system-memory mapping without the snoop flag
+- **Stock:** `_nv026096rm` (`dmaAllocMapping`, 580.178.04): without `CACHE_SNOOP` in the NVOS46 flags the PTE aperture of
+  system memory is `SYS_NONCOH`, whatever the CPU caching of the pages.
+- **nvdriver:** on Pascal and GV100 it ignores the flag and always writes `SYS_COH`. On GSP GPUs it follows the flag
+  only for an uncached or write-combined allocation whose kernel mapping is uncached. There it
+  writes `SYS_COH` for CPU-cached allocations, shared pages and pinned user pages. While any DMA map of any allocation
+  or GPU goes through a bounce buffer or is not coherent, it writes `SYS_COH` for every new mapping.
+- **Why:** those pages, and bounce buffers, have a write-back CPU mapping, so their newest data can be in the CPU cache
+  only. A read that does not snoop would miss it. The bounce check is global because that is one flag to test.
+- **Stock's likely reason:** guess: the client asked for no snooping and keeps the caches coherent itself; it is faster.
+- **Suspect it when:** GPU access to system memory is slower than with stock for a client that leaves the flag clear.
+- **Code:** `src/nvidia/src/rmapi/memory.rs` (`resolve_sysmem_coherent`), evidence `reports/ga10x-pr1010-review-rea/README.md` (F9).
+- **Status:** open.
+
+### SD-58: the L2 evict for GPU-cached system memory runs at map on every GSP GPU
+- **Stock:** `kmemsysNeedInvalidateGpuCacheOnMap` (`_nv041642rm`, `_nv041641rm`) evicts at map on Maxwell, Pascal,
+  GV100 and Turing.
+  `kmemsysNeedInvalidateGpuCacheOnUnmap` (`_nv041644rm`) evicts at unmap on GA100 and later only, for each mapping.
+- **nvdriver:** on GSP GPUs, evicts before every such PTE is written, on every chip. The evict at unmap is SD-25. The
+  GPUs without GSP (Maxwell, Pascal, GV100) evict at
+  map only for external mappings of the integrated UVM. RM's own DMA mappings (NVOS46) and external mappings of stock
+  `nvidia-uvm.ko` through the bridge are written there without an evict, where stock evicts. UVM semaphore pools are
+  too; whether stock evicts for those is not derived.
+- **Why:** one rule for each GPU; an extra evict costs time only.
+- **Stock's likely reason:** guess: the evicts it leaves out are not needed on those chips.
+- **Suspect it when:** maps of GPU-cached system memory are slower than with stock from Ampere on; or, on a GPU
+  without GSP, the GPU reads old data from system memory that was just mapped GPU-cached on one of those paths.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`Ga10xGpu::prepare_cached_sysmem_map`),
+  `src/nvidia/kernel/rmapi_node.rs` (`evict_sysmem_from_l2`); without an evict: `src/nvidia/kernel/rmapi_engine.rs`
+  (`map_sysmem_in_pdb_full`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes_v2`).
+- **Status:** open.
+
+### SD-279: short waits for a flush after one timed out
+- **Stock:** each L2 operation, FB flush and TLB invalidate waits up to `GPU_TIMEOUT_DEFAULT` (4 s in graphics mode).
+- **nvdriver:** 4 s for an L2 operation, 100 ms for an FB flush, 200 ms for a TLB invalidate. After a timeout the next
+  one of that kind waits 10 ms, until one completes. For the FB flush and the invalidate only callers that keep the
+  memory on a failure do so; there the next invalidate may not be issued at all. On GH100, GB100 and GB102 the FB flush
+  is a GSP control, as in stock (`_nv039551rm`, `0x20800a70`): here it waits up to the RPC limit (10 s) every time; how
+  long stock waits for it was not derived.
+- **Why:** releases run one after the other under the node lock, so a stuck GPU would block every program for minutes.
+- **Stock's likely reason:** guess: a timeout there leads to a GPU reset, so it is not repeated for each object.
+- **Suspect it when:** releases fail, or memory stays allocated, on a GPU that was only slow for a moment.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`STUCK_RETRY_US`, `retry_limit_us`).
+- **Status:** open.
+
+### SD-143: a PRI fault word or a lost GPU never counts as a completed flush
+- **Stock:** the L2 polls take a fault word for a normal value. Up to Ada (`_nv041588rm`) one with clear busy bits ends
+  the wait as done. From GH100 on (`_nv041587rm`) one ends it when its distance to the ticket is above `0x8c`. When the
+  GPU is marked lost both end at once and return `NV_OK`.
+- **nvdriver:** a fault word (`0xbad.....`) ends the Turing-to-Ada FB flush wait at once with `EIO`; in the L2 waits it
+  counts as busy. All ones end the FB flush wait and the Turing-to-Ada L2 wait at
+  once, as a failure. The TLB invalidate waits to its limit: a single bad read must not skip it. From GH100 on, an L2
+  wait fails at once when the read that issues the ticket gives a fault word or all ones; in the polls after it both
+  count as busy, because all ones are also a valid pending ticket. The XAL FB flush (GB10B,
+  GB10C, GB11x, GB20x, Rubin) also fails at once when the read that issues it gives a fault word.
+- **Why:** the callers free memory after a completed flush. A failed one keeps it (SD-61).
+- **Stock's likely reason:** guess: a lost GPU cannot write memory any more, so the caller may go on.
+- **Suspect it when:** memory stays allocated after a GPU fell off the bus, or after a register access fault.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`maintenance_idle`, `fb_flush_wait`, `flush_l2_sysmem_tu102`).
+- **Status:** open.
+
+### SD-290: the RC journal from GSP-RM is printed to the kernel log
+- **Stock:** prints the journal entries of an RC event only in DEBUG builds (`NV_PRINTF(LEVEL_INFO)` under
+  `#if defined(DEBUG)`). A release build only stores them (`rcdbAddRcDiagRecFromGsp`).
+- **nvdriver:** prints one line for each RC event with its level, scope, fault type and journal size. With the 580
+  firmware it also prints up to 4 journal records of up to 200 entries each, through `dev_err_ratelimited`.
+- **Why:** nvdriver keeps no CPU-side copy of these registers. Whether GSP-RM's own error list (SD-118) returns them is
+  not derived.
+- **Stock's likely reason:** guess: its journal is read through RM controls and bug reports, not through the log.
+- **Suspect it when:** the log has `GSP-RM: RC detail` or `GSP-RM: RC diag` lines after an Xid; stock prints none
+  of them. Missing entries are normal: the kernel's default rate limit lets 10 lines through in 5 s, and entries that
+  are all zero or have an offset of `0x100000` or more are skipped.
+- **Code:** `src/nvidia/kernel/ga10x_gsp.rs` (the RC event handler).
+- **Status:** open.
+
+### SD-61: memory is kept when the flush after its unmap fails
+- **Stock:** not derived for every caller; when the GPU is lost the L2 poll returns `NV_OK` and the free goes on.
+- **nvdriver:** a release whose FB flush, TLB invalidate or L2 evict failed keeps the memory: context buffers that RM
+  mapped until their VA space retires (SD-91), those that UVM mapped until the GPU session ends, system
+  memory of an RM allocation whose L2 evict failed and pinned pages of a UVM external mapping until reboot. The kernel log says `context buffers not retired, they stay allocated` for the context buffers and `pages
+  a GPU may still write are left allocated` for the system memory; the UVM pins have no line of their own.
+- **Why:** the GPU may still reach the memory. A leak after a failure is safer than a write into reused pages.
+- **Stock's likely reason:** guess: stock resets the GPU after such a timeout.
+- **Suspect it when:** VRAM or system memory is missing after a flush timeout, or registering pages again, or
+  mapping them after that, is refused because a kept DMA map of them goes through a bounce buffer.
+- **Code:** `src/nvidia/kernel/ga10x_objects.rs` (`unmap_ctx_bufs`), `src/nvidia/kernel/rmapi_node.rs`
+  (`flush_gpu_tlb_for_release`).
+- **Status:** open. Trying the flush again later is #1736.
+
 ### SD-50: a CE scrub push is cut into other pieces than stock's
 - **Stock:** 580.178.04 `ceutilsMemset_IMPL` (`kernel/gpu/mem_mgr/ce_utils.c:557-681`, `_nv019134rm` in
   `nv-kernel.o_binary`) launches up to `0xffffffff` bytes at a time with 1-byte remap elements. Each launch has
@@ -736,7 +825,7 @@ Existing entries keep their original numbers.
   or later GPU maps, for peer memory or for channel resources; or a Hopper or later GPU faults on depth/stencil memory
   of a GPU before Turing although the map call succeeded.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external`, `map_peer_bar1`),
-  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`,
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes_v2`,
   `nv_rs_uvm_iface_get_channel_resource_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
   `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
@@ -813,23 +902,30 @@ Existing entries keep their original numbers.
   same (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`): RM after the TLB invalidate (`dmaFreeMapping_GM107`), UVM with a
   host method before it clears the PTEs (`uvm_ext_gpu_map_destroy`, 580.178.04 `uvm_map_external.c:1279-1295`).
   Turing evicts when it maps instead (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`).
-- **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
-  its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
-  Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
-  Unmaps evict on Ampere and Ada only, on both paths with the registers and after the TLB invalidate completed. The
-  map on Turing does not evict yet. Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each
-  2 MiB, and a memory mapper's unmap, the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has
-  had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table and a freed VA space evict even without
-  one.
-- **Why:** the GH100 sequence was not derived for this change. After the TLB invalidate no engine can bring a line back.
+- **nvdriver:** did nothing on Hopper and GB10x. Now every GSP GPU evicts through one path, `Ga10xGpu::flush_l2_sysmem`:
+  the GM200 sequence on Turing, Ampere and Ada, the two L2 tickets of the v3 cache operation from Hopper on. A failed
+  evict keeps the pages (SD-61); stock ignores its result. Maxwell, Pascal and Volta evict through the live engine
+  (SD-70). Maps evict on every GSP GPU (SD-58).
+  Unmaps evict on every GSP GPU but Turing, on both paths with the registers and after the TLB invalidate completed.
+  Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each 2 MiB, and a memory mapper's
+  unmap, the free of a range (`unsparsify_range`) or of a VA space at none, nor does any unmap from Hopper on: once a
+  GPU has had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table, a freed VA space and from Hopper
+  on every unmap evict even without one. So does every unmap of a UVM semaphore pool.
+  On Turing the next cached map evicts, and the free of an RM system-memory allocation that is GPU-cacheable. No evict
+  comes before these pages go back to the kernel there: registered user pages, system memory cached only through the
+  flag of its mapping, user pages of a UVM external map, and semaphore pools mapped cached. Whether stock evicts
+  elsewhere before it unpins such pages on Turing was not derived.
+- **Why:** the GH100 sequence was not derived when this entry was written. It is now, from static analysis only
+  (`reports/ga10x-v3-l2-flush-rea/README.md`); it has not run on Hopper or Blackwell hardware. After the TLB invalidate
+  no engine can bring a line back.
 - **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
-- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or old data read
-  through a new mapping of system memory on Turing, Hopper and later.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or on Turing after
+  the four cases above.
 - **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
-  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs`
-  (`unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
-  `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
-- **Status:** open (Turing maps, Hopper and later).
+  (`invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs` (`flush_l2_sysmem`,
+  `unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
+  `src/nvidia/src/gpu/ga10x_gsp.rs` (`flush_l2_sysmem_tu102`, `flush_l2_sysmem_gh100`).
+- **Status:** open: the evict from Hopper on has not run on hardware.
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
 - **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
@@ -891,8 +987,9 @@ Existing entries keep their original numbers.
   (`reserve_page_tables` does nothing), so it frees at the unmap where stock keeps a non-lazy allocation's tables until
   the allocation is freed.
 
-  Freed tables stay allocated until the caller has flushed FB and invalidated the TLB (`retire_detached_tables`).
-  When that fails they stay allocated until a later sparse reservation or free, unmap (also of a context buffer,
+  Freed tables stay allocated until the caller has flushed FB and invalidated the TLB (`retire_detached_tables`);
+  an L2 evict that is due after an unmap (SD-25) does not hold them back. When the flush or the invalidate
+  fails they stay allocated until a later sparse reservation or free, unmap (also of a context buffer,
   `unmap_ctx_bufs`), or DMA map or unmap (`sync_dma_vas`) of the same VA space flushes and invalidates successfully
   and calls `retire_detached_tables`, or until the VA space is freed; until then they count as retained video memory.
   The unmap of GR context buffers invalidates every VA space, so it settles the tables of all of them.
@@ -2871,7 +2968,7 @@ Existing entries keep their original numbers.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
-### SD-91: context buffers whose unmap or TLB invalidation failed are kept until the VA space retires
+### SD-91: context buffers whose unmap or flush failed are kept until the VA space retires
 - **Stock:** the unmap has no result that the free could use. `shrkgrctxDetach_IMPL` unmaps the buffers when the channel
   goes (580.178.04 `kernel_graphics_context.c`, `kgrctxUnmapAssociatedCtxBuffers_IMPL`), through
   `kgraphicsUnmapCtxBuffer_IMPL` (`kernel_graphics.c:2018`) and, for the main buffer, `_kchannelClearVAList`
@@ -2881,15 +2978,15 @@ Existing entries keep their original numbers.
   `kgrctxFreeAssociatedCtxBuffers_IMPL` frees the main, PM and patch buffers with `memdescFree` once the context has no
   objects left, whatever became of the unmap. `kflcnFreeContext_IMPL` does the same with a falcon context buffer
   (`kernel_falcon.c:332-335`).
-- **nvdriver:** `tsg_release` frees a group's main, PM and patch buffer only when the unmap and the TLB invalidation
-  succeeded. Otherwise it records them with the root of their VA space, in a slot reserved before they were mapped; if
+- **nvdriver:** `tsg_release` frees a group's main, PM and patch buffer only when the unmap and the flush after it (FB
+  flush, TLB invalidate and, when an unmap in the VA space owes one, L2 evict) succeeded. Otherwise it records them with the root of their VA space, in a slot reserved before they were mapped; if
   there is none, they stay on the dead TSG slot, which is not reused. `retire_vas` frees them after a confirmed
-  invalidation of the root and before the root's tables are freed. Buffers of a root that never retires wait for
+  flush and invalidation of the root and before the root's tables are freed. Buffers of a root that never retires wait for
   `release_all`, when the GSP-RM session ends. If a failed `gr_object_alloc` cannot take its mappings back, the live
   group keeps the buffers, and the next GR object in it gets `EBUSY`.
   The falcon context buffer of a video channel is recorded the same way (`unmap_falcon`), at the channel's release or
   when a failed `media_object_alloc` takes it back.
-- **Why:** after a failed unmap or invalidation the GPU may still reach the buffers through `root`, and their pages would
+- **Why:** after a failed unmap or flush the GPU may still reach the buffers through `root`, and their pages would
   go to the next allocation.
 - **Stock's likely reason:** guess: the channel is off the runlist by then, so nothing uses the context's mappings, and a
   GPU whose TLB invalidation times out is expected to be reset.

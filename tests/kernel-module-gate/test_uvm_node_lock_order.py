@@ -1300,7 +1300,7 @@ class TestNodeLockOrder(unittest.TestCase):
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
         required = set(SETUP) | {
-            "dup_memory", "retain_channel_instance", "get_external_alloc_ptes",
+            "dup_memory", "retain_channel_instance", "get_external_alloc_ptes_v2",
             "get_external_alloc_phys_addrs",
         }
         self.assertFalse(required - checked, f"Missing RM reads in {sorted(required - checked)}")
@@ -4793,7 +4793,7 @@ int main(void) {{
                         idx += 1
                     return len(code)
 
-                def add_stmt_temp_coverage(stmt_lo, stmt_hi):
+                def add_stmt_temp_coverage(stmt_lo, stmt_hi, acq=acq):
                     """Record every probe position in `[stmt_lo, stmt_hi]` that can execute
                     while `acq`'s temporary guard is live:
                     1. Expressions lexically after `acq.end()` through `stmt_hi`.
@@ -6936,7 +6936,7 @@ int main(void) {{
                             emi = merge_effective_mod_imp(
                                 cur_mod_imp, blk_mod_imp, uncond_mod_aliases
                             )
-                            for is_cfg, t_alias, t_rhs in hoisted_types:
+                            for _is_cfg, t_alias, t_rhs in hoisted_types:
                                 if t_alias not in kw_skip and t_alias not in cur_guards:
                                     if text_names_guard_type(
                                         t_rhs,

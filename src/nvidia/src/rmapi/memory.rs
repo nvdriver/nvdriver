@@ -3111,8 +3111,9 @@ pub trait OsMemory {
     /// from the memory manager's page-level pools, which are framebuffer memory).
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
-    /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    /// `Err`: the L2 may still hold lines of system memory.
+    /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled; MMU v3
+    /// uses tickets instead). `Err`: the L2 may still hold lines of system memory and write them
+    /// back, do not free the pages.
     fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), NvStatus>;
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
@@ -9165,12 +9166,18 @@ pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) 
                 // The hardware side evicts the GPU's L2 lines; a provider reports its own
                 // failure, and the pages are freed anyway (stock `memdescFree`).
                 let _ = engine.evict_sysmem_from_l2(object.gpu);
-                let _ = os.flush_gpu_cache(object.gpu);
             }
+            let flushed = !gpu_cacheable || os.flush_gpu_cache(object.gpu).is_ok();
             if shared {
-                os.release_shared_pages(pages);
-            } else {
+                // Unflushed: keep this reference so the last holder cannot free pages L2 may
+                // still write back (the reference is leaked, like abandoned pages).
+                if flushed {
+                    os.release_shared_pages(pages);
+                }
+            } else if flushed {
                 os.free_pages(object.gpu, pages, object.size / PAGE_4K, contiguous, cache);
+            } else {
+                os.abandon_pages(object.gpu, pages);
             }
         }
         Backing::UserPages {
@@ -9481,6 +9488,19 @@ pub fn resolve_mapping_pte_attrs(
         _ => return Err(status::INVALID_ARGUMENT),
     };
     Ok((pte_kind, read_only, volatile))
+}
+
+/// Resolves MMU v2 sysmem PTE CPU-cache snooping (`GMMU_APERTURE_SYS_COH` vs
+/// `GMMU_APERTURE_SYS_NONCOH`). 580.178.04 `_nv026096rm` (`dmaAllocMapping_GM107`) on a non fully
+/// coherent (x86) host: `SYS_COH` iff `cpuCacheSnoop`, which for a memdesc left at
+/// `MEMDESC_CACHE_SNOOP_DEFER_TO_MAP` is `NVOS46_FLAGS_CACHE_SNOOP_ENABLE` (bit 4); evidence in
+/// `reports/ga10x-pr1010-review-rea/README.md` (F9). Divergence, safe direction: CPU-cached
+/// (`cpu_cache == 0`, or pages whose kernel mapping is not UC), bounced, shared and RUSD pages stay `SYS_COH`
+/// without the flag, where stock would pick `SYS_NONCOH` (snooping is never stale; no-snoop can be).
+/// Stock divergence SD-1010.
+pub fn resolve_sysmem_coherent(dma_flags: u32, cpu_cache: u32, shared: bool, rusd: bool) -> bool {
+    const NVOS46_FLAGS_CACHE_SNOOP_ENABLE: u32 = 1 << 4;
+    (dma_flags & NVOS46_FLAGS_CACHE_SNOOP_ENABLE) != 0 || cpu_cache == 0 || shared || rusd
 }
 
 /// The mapping kind field (16:15) of a system memory mapping: REFLECTED alone is refused;
@@ -14443,6 +14463,21 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn sysmem_coherent_follows_nvos46_cache_snoop_for_wc_and_uc() {
+        // WC (cache=2) and UC (cache=1) with NVOS46_FLAGS_CACHE_SNOOP_DISABLE -> SYS_NONCOH.
+        assert!(!resolve_sysmem_coherent(0, 2, false, false));
+        assert!(!resolve_sysmem_coherent(0x120, 2, false, false));
+        assert!(!resolve_sysmem_coherent(0, 1, false, false));
+        // Explicit NVOS46_FLAGS_CACHE_SNOOP_ENABLE (bit 4) -> SYS_COH.
+        assert!(resolve_sysmem_coherent(0x10, 2, false, false));
+        assert!(resolve_sysmem_coherent(0x130, 1, false, false));
+        // CPU-cached (WB, cache=0), shared, and RUSD remain SYS_COH.
+        assert!(resolve_sysmem_coherent(0, 0, false, false));
+        assert!(resolve_sysmem_coherent(0, 2, true, false));
+        assert!(resolve_sysmem_coherent(0, 2, false, true));
     }
 
     #[test]
