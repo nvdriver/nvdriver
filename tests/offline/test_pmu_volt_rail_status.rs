@@ -597,6 +597,7 @@ mod rmapi_node {
     }
     pub fn set_live_clock_state(_: u32, _: bool, _: u32) {}
     pub fn add_live_power_cap_time(_: u32, _: u64) {}
+    pub fn add_live_energy_mj(_: u32, _: u64) {}
     pub fn set_gpu_vbios_power_limits(_: u32, min: u32, def: u32, max: u32) {
         VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(Some((min, def, max))));
     }
@@ -3862,6 +3863,7 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
         saved_idle_pcie_gen: None,
         idle_gov: pmu_pmgr::IdlePstateGovernor::new(),
         power_cap_gov: nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, step.applied),
+        energy: nv_rs_core::gpu::thermal_power::EnergyAccumulator::default(),
         live_volt_uv,
         applied_gpc_ndiv: step.applied,
         pending_volt_drop_uv: None,

@@ -127,7 +127,7 @@ def on_host_io(body: str) -> str:
 
 def extract_tick(source: str) -> str:
     """The whole runtime tick, without its HBM part, which writes no GPC clock and sends nothing to the PMU."""
-    head = "\n" + " " * 32 + "let mut on_tick = |regs: &mut LockedGpuRegisters| {\n"
+    head = re.search(r"^ {32}let mut on_tick = \|regs: &mut LockedGpuRegisters[^|]*\| {\n", source, re.M)[0]
     start = source.index(head) + len(head)
     body = source[start:source.index("\n" + " " * 32 + "};\n", start)]
     hbm = body.index(" " * 36 + "let hbm_activity_seen =")
