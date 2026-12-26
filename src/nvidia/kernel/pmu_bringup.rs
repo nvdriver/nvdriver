@@ -3182,7 +3182,7 @@ fn run_runtime_engines(
                                 let hbm_unknown = crate::rmapi_node::hbm_clock_unknown(gpu_id);
                                 let hbm_verified = tick_aux.hbm_session.is_clock_verified(hbm_unknown)
                                     && io.registers.retained_gv100_hbm().is_none();
-                                let mut on_tick = |regs: &mut LockedGpuRegisters| {
+                                let mut on_tick = |regs: &mut LockedGpuRegisters, tick_aux: &mut TickAux| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -4757,16 +4757,22 @@ fn run_runtime_engines(
                                         } else {
                                             u16::MAX
                                         };
+                                        let now_ns = crate::clock::LinuxClock.monotonic_ns();
                                         crate::rmapi_node::add_live_power_cap_time(
                                             this_gpu_id,
                                             tick_aux.power_cap_gov.count_capped_ns(
-                                                crate::clock::LinuxClock.monotonic_ns(),
+                                                now_ns,
                                                 live_gpc,
                                                 power_cap,
                                                 reasons,
                                                 hw_power_mw.is_some(),
                                                 vbios_vf.map_or(0, |vf| vf.rated_gpc_mhz),
                                             ),
+                                        );
+                                        // Integrate board energy from worker power readings (stock divergence SD-233).
+                                        crate::rmapi_node::add_live_energy_mj(
+                                            this_gpu_id,
+                                            tick_aux.energy.record(now_ns, hw_power_mw),
                                         );
                                         crate::rmapi_node::set_live_clock_state(
                                             this_gpu_id,
@@ -5133,6 +5139,11 @@ fn run_runtime_engines(
                                     runtime_result,
                                 );
                                 if ce_ready {
+                                    let now = crate::clock::LinuxClock.monotonic_ns();
+                                    crate::rmapi_node::add_live_energy_mj(
+                                        gpu_id,
+                                        tick_aux.energy.record_startup_interval(now),
+                                    );
                                     *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
@@ -5142,7 +5153,7 @@ fn run_runtime_engines(
                                         nvlink_ready,
                                         &loaded.golden,
                                         &mut on_gr_reset,
-                                        &mut on_tick,
+                                        &mut |regs| on_tick(regs, tick_aux),
                                         &mut on_hshub_update,
                                     );
                                 }
@@ -5217,6 +5228,7 @@ struct TickAux {
     saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     idle_gov: pmu_pmgr::IdlePstateGovernor,
     power_cap_gov: nv_rs_core::gpu::thermal_power::PowerCapGovernor,
+    energy: nv_rs_core::gpu::thermal_power::EnergyAccumulator,
     hbm_session: nv_rs_core::gpu::hbm_clock::HbmSession,
     hbm_write_tracker: nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
     live_volt_uv: Option<u32>,
@@ -5271,6 +5283,7 @@ fn runtime_init_tick_aux(
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
+    let init_power_ns = crate::clock::LinuxClock.monotonic_ns();
     // SAFETY: Startup holds the RM API lock before parking, and io retains the live PCI handle.
     unsafe {
         crate::rmapi_node::update_live_telemetry(
@@ -5291,6 +5304,8 @@ fn runtime_init_tick_aux(
     let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
     // Stock's sum is 0 after GPU init (stock divergence SD-136); ours starts with the governor.
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
+    // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-233).
+    crate::rmapi_node::reset_live_energy_mj(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
         busy_watch: pmu_pmgr::BusyWatch::default(),
@@ -5316,6 +5331,9 @@ fn runtime_init_tick_aux(
             default_pl_mw,
             74,
             applied_gpc_ndiv,
+        ),
+        energy: nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
+            init_power_ns, init_power_mw,
         ),
         hbm_session,
         hbm_write_tracker,

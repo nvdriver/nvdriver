@@ -4582,6 +4582,28 @@ a new entry starts at SD-26.
   (`subdevice_control_tail`, comment `stock divergence SD-207`).
 - **Status:** open.
 
+### SD-233: GV100 energy counter (`0x2080a613`) integrates runtime worker power readings instead of reading PMU energy channels
+
+- **Stock:** `0x2080a613` (`_nv058590rm` `0x956080` -> `_nv051683rm` `0x955d50`) reads the PMU's
+  power monitor status through the power-channel provider (call at `0x955e0e`).
+  Stock NVML reports increasing energy in millijoules while the GPU remains open.
+- **nvdriver:** gives the worker's integrated mJ at +0x01c and +0x030. It uses valid power readings
+  and monotonic time, bridges gaps up to one second by averaging their endpoints, and skips longer gaps.
+  Startup uses its first measured power for the elapsed interval because NVML 580 treats zero mJ as unsupported.
+  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker or GPU removal resets it.
+  Other pre-GSP chips keep their existing energy reply.
+- **Why:** our driver does not load stock's PMU `PMGR` power-monitor task on GV100, so energy must
+  be integrated from the worker's polled board power readings.
+- **Stock's likely reason:** guess: the PMU tracks each power channel and samples between host polls.
+- **Suspect it when:** `nvmlDeviceGetTotalEnergyConsumption` or `NVML_FI_DEV_ENERGY` (`191`) lags
+  behind stock during fast power spikes shorter than the worker tick, returns Not Supported while
+  no board power reading is available, or resets on a full close and reopen of the GPU.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`EnergyAccumulator`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
+  (`pmgr_pwr_monitor_status_with_energy`), `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::live_energy_mj`),
+  `src/nvidia/kernel/rmapi_node.rs` (`LIVE_ENERGY_MJ`, `add_live_energy_mj`, `reset_live_energy_mj`),
+  `src/nvidia/kernel/pmu_bringup.rs` (`runtime_init_tick_aux`, `on_tick`, comments `stock divergence SD-233`).
+- **Status:** open.
+
 ## Open-module UVM environment
 
 ### SD-270: a 610.43.03 libcuda's UVM file open takes 610 from its mapped `libcuda.so` name, before any negotiation or build-version probe
