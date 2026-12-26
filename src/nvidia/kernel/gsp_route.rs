@@ -27198,6 +27198,98 @@ mod tests {
         }
     }
 
+    /// A 620 caller's clock-domain GET_CONTROL (`0x2080_901b`) and SET_CONTROL (`0x2080_d01c`), 2,108 B, go to 580
+    /// GSP-RM at its 1,980 B size with the records moved from the `0x40` to the `0x3c` stride, and the answer comes
+    /// back widened (`r620_translate::clk_domains_control_copy`): the 620-only record bytes zero for GET, the caller's
+    /// for SET (stock divergence SD-327).
+    #[test]
+    fn r620_clock_domain_control_is_forwarded_at_the_580_size_both_ways() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::r620_translate::{
+            SIZE_580_CLK_DOMAINS_CONTROL as S580, SIZE_620_CLK_DOMAINS_CONTROL as S620,
+        };
+
+        let owner = 0x777cu64;
+        for (idx, cmd) in [0x2080_901bu32, 0x2080_d01c].into_iter().enumerate() {
+            let gpu = 0x0007_0f21u32 + idx as u32;
+            let client = 0xc1e0_0f21u32 + ((idx as u32) << 16);
+            let subdev = 0x2080_0f21u32 + ((idx as u32) << 16);
+            let mut answer = std::vec![0u8; S580];
+            for (i, b) in answer.iter_mut().enumerate() {
+                *b = 0x5au8 ^ (i % 31) as u8;
+            }
+            let reply = gsp_control_reply(cmd, &answer);
+            let mut params = std::vec![0u8; S620];
+            for (i, b) in params.iter_mut().enumerate() {
+                *b = 0xc3u8 ^ (i % 37) as u8;
+            }
+            let request = params.clone();
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, S620 as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut nested = [0u8; 0];
+            let mut node = Node::new();
+            let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: subdev,
+                            class: 0x2080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        r
+                    });
+                    (res, gsp.test_cmdq_payload(0, H + S580))
+                },
+            );
+            assert_eq!(res, Some(0), "{cmd:#x}");
+            assert_eq!(rd(&top, 28), 0);
+            assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+            assert_eq!(rd(&sent, 16), S580 as u32, "forwarded at the 580 size");
+            let body = &sent[H..];
+            assert_eq!(&body[..0x3c], &request[..0x3c], "header, domain mask at +0x04");
+            for rec in 0..32 {
+                let (at580, at620) = (0x3c + rec * 0x3c, 0x3c + rec * 0x40);
+                assert_eq!(&body[at580..][..0x3c], &request[at620..][..0x3c], "sent record {rec}");
+                assert_eq!(&params[at620..][..0x3c], &answer[at580..][..0x3c], "answered record {rec}");
+                let tail = &params[at620 + 0x3c..at620 + 0x40];
+                if cmd == 0x2080_901b {
+                    assert_eq!(tail, &[0; 4]);
+                } else {
+                    assert_eq!(tail, &request[at620 + 0x3c..at620 + 0x40]);
+                }
+            }
+            assert_eq!(&params[..0x3c], &answer[..0x3c]);
+        }
+    }
+
     /// Builds a `GSP_RM_CONTROL` reply payload with the 40-byte `rpc_gsp_rm_control_v03_00`
     /// header and `params` as its copyback body.
     fn gsp_control_reply(cmd: u32, params: &[u8]) -> std::vec::Vec<u8> {

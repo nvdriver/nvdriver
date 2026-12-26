@@ -9836,6 +9836,8 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_3083, 40),
         (0x2080_852e, 1_432),
         (0x2080_9029, 908),
+        (0x2080_901b, 2_108),
+        (0x2080_d01c, 2_108),
         (0x2080_a612, 54_352),
         (0x2080_a618, 20_512),
         (0x2081_0108, 1_376),
@@ -11352,6 +11354,19 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     assert_eq!(word(&p_9029, 8), 1);
     assert_eq!(word(&p_9029, 0x10), 0x01);
     assert_eq!(word(&p_9029, 0x2c), 0x10);
+    // 0x2080_901b / 0x2080_d01c (clock-domain GET/SET_CONTROL): GV100 refuses both with INVALID_STATE at the 580
+    // (1,980 B) and the R620 (2,108 B) size alike, with nothing written.
+    for cmd in [0x2080_901bu32, 0x2080_d01c] {
+        for len in [1_980usize, 2_108] {
+            let mut p = std::vec![0xa5u8; len];
+            assert_eq!(
+                run_ctrl(&mut node, subdev, cmd, &mut p),
+                0x40,
+                "{cmd:#x} {len}"
+            );
+            assert!(p.iter().all(|&b| b == 0xa5));
+        }
+    }
 
     // 0x2080_01a3 (GET_GPU_FABRIC_PROBE_INFO): 320 B (R620) returns NV_OK with state=0 (UNSUPPORTED)
     // under both R580 and Gmc ABIs; 0x2080_3083 (40 B) returns NV_OK; 0x2080_1361 (8,208 B)
