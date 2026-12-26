@@ -10,8 +10,15 @@ unsafe extern "C" {
     fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
 }
 
+#[cfg(test)]
+static TEST_READS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_WRITES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// One 32-bit read at `offset` in BAR2.
 pub(crate) fn read32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
+    #[cfg(test)]
+    TEST_READS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let mut value = 0;
     // SAFETY: Crate callers pass a valid `nv_rs_pci` token (or null, which
     // `nv_rs_pci_bar2_read32` rejects with `-EINVAL`), `&mut value` is a valid
@@ -25,6 +32,8 @@ pub(crate) fn read32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
 
 /// One 32-bit write at `offset` in BAR2.
 pub(crate) fn write32(pci: *mut c_void, offset: u32, value: u32) -> Result<(), NvStatus> {
+    #[cfg(test)]
+    TEST_WRITES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // SAFETY: Crate callers pass a valid `nv_rs_pci` token (or null, which
     // `nv_rs_pci_bar2_write32` rejects with `-EINVAL`), and the C helper
     // validates 4-byte alignment and BAR2 bounds under `p->access`.
@@ -94,6 +103,19 @@ pub(crate) fn load_bytes(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::sync::atomic::Ordering;
+
+    fn reset_io_counts() {
+        TEST_READS.store(0, Ordering::Relaxed);
+        TEST_WRITES.store(0, Ordering::Relaxed);
+    }
+
+    fn io_counts() -> (usize, usize) {
+        (
+            TEST_READS.load(Ordering::Relaxed),
+            TEST_WRITES.load(Ordering::Relaxed),
+        )
+    }
 
     #[test]
     fn check_range_accepts_in_bounds_and_empty_ranges() {
@@ -115,19 +137,44 @@ mod tests {
     #[test]
     fn store_and_load_reject_overflow_and_skip_empty_without_bar2_io() {
         let mut buf = [0x5au8; 4];
+
+        reset_io_counts();
         assert_eq!(
             store_bytes(core::ptr::null_mut(), 0xffff_fffe, 4, |_| unreachable!()),
             Err(NvStatus(0xffff))
         );
+        assert_eq!(io_counts(), (0, 0));
+
+        reset_io_counts();
         assert_eq!(
             load_bytes(core::ptr::null_mut(), 0xffff_fffe, &mut buf),
             Err(NvStatus(0xffff))
         );
+        assert_eq!(io_counts(), (0, 0));
         assert_eq!(buf, [0x5a; 4]);
+
+        reset_io_counts();
         assert_eq!(
             store_bytes(core::ptr::null_mut(), u32::MAX, 0, |_| unreachable!()),
             Ok(())
         );
         assert_eq!(load_bytes(core::ptr::null_mut(), u32::MAX, &mut []), Ok(()));
+        assert_eq!(io_counts(), (0, 0));
+
+        // Sanity-check that in-bounds requests actually reach the FFI layer and increment
+        // the counters, so the zero-count assertions above cannot pass vacuously.
+        reset_io_counts();
+        assert_eq!(
+            store_bytes(core::ptr::null_mut(), 0xffff_fffc, 4, |_| 0),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(io_counts(), (0, 1));
+
+        reset_io_counts();
+        assert_eq!(
+            load_bytes(core::ptr::null_mut(), 0xffff_fffc, &mut buf),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(io_counts(), (1, 0));
     }
 }
