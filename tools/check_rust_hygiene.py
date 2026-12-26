@@ -747,6 +747,17 @@ def _split_cfg_args(inner: str) -> list[str] | None:
 
 
 _MAX_CFG_DEPTH = 64
+_CFG_STR_VALUE_RE = re.compile(r'""|r(#*)""\1')
+
+
+def _is_valid_cfg_leaf(expr: str) -> bool:
+    """Return True iff whitespace-stripped masked `expr` is a valid Rust cfg leaf."""
+    end = _match_rust_ident(expr, 0)
+    if end is None or expr[:end] == "_":
+        return False
+    if end == len(expr):
+        return True
+    return expr[end] == "=" and _CFG_STR_VALUE_RE.fullmatch(expr[end + 1 :]) is not None
 
 
 def _cfg_predicate_implies_test(expr: str, depth: int = 0) -> bool | None:
@@ -781,7 +792,7 @@ def _cfg_predicate_implies_test(expr: str, depth: int = 0) -> bool | None:
         if _cfg_predicate_implies_test(args[0], depth + 1) is None:
             return None
         return False
-    if "(" in expr or ")" in expr or "," in expr:
+    if not _is_valid_cfg_leaf(expr):
         return None
     return False
 

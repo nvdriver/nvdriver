@@ -2746,6 +2746,8 @@ class RustHygieneTests(unittest.TestCase):
             '#[cfg(all(test, feature = "a,b",))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
             '#[cfg(any(all(test, feature = "a"), all(test, feature = "b")))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
             'mod t {\n    #![cfg(all(test, not(nv_rs_edu_guest)))]\n    fn h(a: &mut [u8]) { a.fill(0); }\n}\n',
+            '#[cfg(all(test, feature = r#"host"#))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
+            '#[cfg(all(test, r#custom_cfg))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
             '#[cfg(\n    all(\n        test,\n        not(nv_rs_edu_guest),\n    )\n)]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
         ]
         for idx, src in enumerate(skipped_cases):
@@ -2764,6 +2766,10 @@ class RustHygieneTests(unittest.TestCase):
             ('#[cfg(all(any(test,,feature = "host"), test))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg(all(test, not()))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg(all(test, not(a, b)))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, =))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, "x"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, feature =))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, feature = bar))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg_attr(all(test, feature = "host"), allow(dead_code))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
         ]
         deep_cfg = "all(" * 200 + "test" + ")" * 200
