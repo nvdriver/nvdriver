@@ -1,5 +1,5 @@
-//! GSP-RM saves itself to system memory for a sleep and goes on from there (580 GSP ABI, GPUs that boot through FSP, and
-//! Turing, where Booter saves WPR2 and loads it again).
+//! GSP-RM saves itself to system memory for a sleep and goes on from there: GPUs that boot through FSP (580 GSP ABI),
+//! and Turing (580 and GMCAPI), where Booter saves WPR2 and loads it again.
 //! The formats are in `nv_rs_core::gpu::gsp_sleep`.
 use super::*;
 use nv_rs_core::gpu::gsp_sleep;
@@ -35,6 +35,8 @@ pub(crate) struct SaveArea {
     heap_registered: bool,
     /// Saved for a hibernation, not for a suspend.
     hibernate: bool,
+    /// GMCAPI: the event `GSP_RESUME_DONE` came (`bResumeDoneEventReceived`).
+    pub(super) resume_done: bool,
 }
 
 impl SaveArea {
@@ -67,8 +69,7 @@ impl Ga10xGsp {
 
     /// GSP-RM can save itself and boot from there. On Turing only the self-test uses it so far.
     fn saves_itself(&self) -> bool {
-        !self.gmc
-            && (self.turing() || fsp::boots_through_cot(self.fw_family))
+        (self.turing() || (!self.gmc && fsp::boots_through_cot(self.fw_family)))
             && !fw::is_zero_fb_family(self.fw_family)
     }
 
@@ -224,9 +225,14 @@ impl Ga10xGsp {
     #[inline(never)]
     pub(crate) fn sleep_unload(&mut self) -> Result<(), i32> {
         let t0 = now_ns();
-        let mut none = [0u8; 0];
-        let reply = self.rpc(function::UNLOADING_GUEST_DRIVER, &gsp_sleep::unload_for_sleep(self.save.hibernate), &mut none);
-        let suspended = poll_sleep(5_000_000, || self.frd(GSP, 0x040) == 0x8000_0000);
+        let (reply, suspended) = if self.gmc {
+            // 620.85.02 `kgspUnloadRm_IMPL`: `GSP_SUSPEND` has no reply
+            (Ok((0, 0)), self.suspend_gmc(gsp_sleep::gmc_suspend_flags(self.save.hibernate)))
+        } else {
+            let request = gsp_sleep::unload_for_sleep(self.save.hibernate);
+            let reply = self.rpc(function::UNLOADING_GUEST_DRIVER, &request, &mut [0u8; 0]);
+            (reply, poll_sleep(5_000_000, || self.frd(GSP, 0x040) == 0x8000_0000))
+        };
         let halted = if self.turing() {
             // `kgspTeardown_TU102` in `KGSP_UNLOAD_MODE_SR_SUSPEND`: Booter Unload saves WPR2. GSP-RM that did not
             // suspend is not saved; the teardown stops it (stock divergence SD-311).
@@ -259,18 +265,38 @@ impl Ga10xGsp {
         self.suspend_gen = unsafe { crate::pci::nv_rs_pci_suspend_dma_gen(self.pci) };
     }
 
+    /// `kgspWaitForRmResumeDone_IMPL` (620.85.02): GSP-RM's events are handled until `GSP_RESUME_DONE`.
+    fn wait_resume_done_gmc(&mut self) -> Result<(), i32> {
+        let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
+        loop {
+            self.poll_gmc(u32::MAX, 0, end)?;
+            if self.save.resume_done {
+                return Ok(());
+            }
+            if now_ns() > end {
+                return Err(ETIMEDOUT);
+            }
+            sleep_us(100);
+        }
+    }
+
     /// Boots GSP-RM from the save area. It restores its queues and objects itself: no init RPC is sent
     /// (`kgspBootstrap_GH100` and `kgspBootstrap_TU102` with `KGSP_BOOT_MODE_SR_RESUME`).
     #[inline(never)]
     pub(crate) fn sleep_resume(&mut self) -> Result<(), i32> {
         let t0 = now_ns();
         self.program_sysmem_flush(self.sysmem_flush.addr())?;
-        let mut args = [0u8; 0x2c];
-        for off in (0x20..args.len()).step_by(4) {
+        self.save.resume_done = false;
+        let mut args = [0u8; gsp_sleep::RM_ARGS_BYTES];
+        for off in (0..args.len()).step_by(4) {
             fw::wr32(&mut args, off, self.rmargs.try_rd32(&self.dma, off as u64)?).map_err(fw_errno)?;
         }
-        gsp_sleep::set_resume_args(&mut args, self.save.hibernate);
-        for off in (0x20..args.len()).step_by(4) {
+        if self.gmc {
+            gsp_sleep::set_resume_args_gmc(&mut args, self.save.hibernate);
+        } else {
+            gsp_sleep::set_resume_args(&mut args, self.save.hibernate);
+        }
+        for off in (0..args.len()).step_by(4) {
             self.rmargs.wr32(&self.dma, off as u64, fw::rd32(&args, off).map_err(fw_errno)?)?;
         }
         let booted = if self.turing() {
@@ -287,8 +313,12 @@ impl Ga10xGsp {
             return Err(e);
         }
         self.running = true;
-        let mut none = [0u8; 0];
-        match self.wait(function::EVENT_GSP_INIT_DONE, u32::MAX, &mut none, INIT_DONE_TIMEOUT_MS) {
+        let done = if self.gmc {
+            self.wait_resume_done_gmc().map(|()| (0, 0))
+        } else {
+            self.wait(function::EVENT_GSP_INIT_DONE, u32::MAX, &mut [0u8; 0], INIT_DONE_TIMEOUT_MS)
+        };
+        match done {
             Ok((0, _)) => {
                 self.note(b"sleep: GSP-RM resumed (ms)\0", (now_ns() - t0) / 1_000_000, 0, 0, 0);
                 Ok(())

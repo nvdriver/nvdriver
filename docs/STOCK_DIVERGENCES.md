@@ -1930,8 +1930,8 @@ a new entry starts at SD-26.
 
 - **Stock:** 580.178.04 `kgspUnloadRm_IMPL` (`kernel_gsp.c`) goes on when `UNLOADING_GUEST_DRIVER` fails, and
   `kgspTeardown_TU102` ignores the result of its wait for the suspended core. Booter Unload gets the address of
-  `GspFwSRMeta` in every case.
-- **nvdriver:** Booter Unload gets it only when the RPC succeeded and the core reported that it is suspended. Otherwise
+  `GspFwSRMeta` in every case. 620.85.02 does the same with `GSP_SUSPEND`.
+- **nvdriver:** Booter Unload gets it only when the RPC succeeded (580) and the core reported that it is suspended. Otherwise
   the save fails and the normal teardown follows. Only `gsp_sleep_selftest=1` reaches this on Turing so far.
 - **Why:** a state that GSP-RM did not finish must not be booted again.
 - **Stock's likely reason:** guess: it has no other way on once the system goes to sleep.

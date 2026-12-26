@@ -4677,13 +4677,15 @@ impl Ga10xGpu {
     /// Allocates what GSP-RM saves itself into, and what [`Self::sleep_register`] needs.
     #[inline(never)]
     fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<ga10x_gsp::HeapRequest, i32> {
+        use nv_rs_core::gpu::gsp_sleep;
         let [client, device, _] = ids;
-        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported
-        let mut store = [0u8; 80];
-        if gcoff && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
+        // stock saves the store when RTD3 GCOFF is supported
+        let mut store = [0u8; gsp_sleep::COMPBIT_STORE_MAX_BYTES];
+        let store = gsp_sleep::compbit_store_bytes(self.gmc()).and_then(|bytes| store.get_mut(..bytes)).ok_or(EINVAL)?;
+        if gcoff && self.rm_control_with_copyback(client, device, gsp_sleep::CMD_COMPBIT_STORE_INFO, store)? != (0, true) {
             return Err(EIO);
         }
-        let comptag_bytes = fw::rd64(&store, 0).unwrap_or(0);
+        let comptag_bytes = gsp_sleep::compbit_store_size(store);
         if comptag_bytes >= 1 << 30 {
             return Err(EINVAL);
         }
@@ -4825,6 +4827,7 @@ impl Ga10xGpu {
         let gsp = unsafe { &mut *self.gsp };
         gsp.sleep_unload()?;
         gsp.sleep_resume()?;
+        // with GMCAPI this is the driver's copy from the boot: there only KEPT shows that GSP-RM came back
         let after = self.static_info()?;
         let same = (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
             == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit);
