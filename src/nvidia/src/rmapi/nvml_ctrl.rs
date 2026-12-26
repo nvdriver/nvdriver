@@ -7881,7 +7881,17 @@ pub fn read_gv100_nvlink_caps(
         |at: usize| data(PROM_BASE + (at as u64 & !3)).map(|word| (word >> (8 * (at & 3))) as u8);
     if let Some(Some(table)) = find_dcb41_gpio_table_with(len, &mut byte) {
         for (function, pair) in [(0xcd, 0x30), (0xc3, 0x03), (0xc4, 0x0c)] {
-            if let Some(pin) = find_dcb41_gpio_by_func_with(table, len, function, &mut byte) {
+            // An absent pin permits the pair to commit; a failed DCB read must stop it.
+            let mut failed = false;
+            let pin = find_dcb41_gpio_by_func_with(table, len, function, &mut |at| {
+                let value = byte(at);
+                failed |= value.is_none();
+                value
+            });
+            if failed {
+                return Some(caps);
+            }
+            if let Some(pin) = pin {
                 caps.bridge_sensable |= pair;
                 // Direct input uses bit 14, even for all ones (_nv030091rm). Other inputs fail (SD-235).
                 if pin.input_mux != 0 {
@@ -8650,11 +8660,20 @@ mod tests {
                 .map(|s| u32::from_str_radix(s, 16).unwrap())
                 .collect();
         let caps = |prom: &[u8], failed| {
+            let sampled_c3 = core::cell::Cell::new(false);
             read_gv100_nvlink_caps(|addr| match addr {
                 addr if addr == failed && addr == u64::from(PTOP) => Some(u32::MAX),
                 0xd610 if failed == 0xd610 => None,
+                // Lose the GPIO table while resolving 0xc4, after sampling 0xc3 low.
+                addr if addr == PROM_BASE + 0x300 && addr == failed && !sampled_c3.get() => {
+                    Some(prom_reader(prom)(addr))
+                }
                 addr if addr == failed => Some(0xbad0_ffff),
-                0xd610 | 0xd614 => Some(0),
+                0xd610 => Some(0),
+                0xd614 => {
+                    sampled_c3.set(true);
+                    Some(0)
+                }
                 0xd618 => Some(u32::MAX), // successful raw GPIO read is high
                 addr if addr == u64::from(PTOP) + 0xa0 => Some(words[0]),
                 addr if addr == u64::from(PTOP) + 0xa4 => Some(words[1]),
@@ -8667,6 +8686,7 @@ mod tests {
         };
         for (failed, expected) in [
             (0, [0x1f, 0x0c, 0x3f, 0x0c]),
+            (PROM_BASE + 0x300, [0x1f, 0x0f, 0x33, 0]),
             (0xd618, [0x1f, 0x0f, 0x3f, 0]),
             (0xd610, [0x1f, 0x1f, 0x30, 0]),
         ] {
@@ -8680,6 +8700,9 @@ mod tests {
         assert!(caps(&prom, u64::from(PTOP)).is_none());
         assert_eq!(caps(&prom, PROM_BASE + 0x304).unwrap().bridge_sensable, 0);
         let expected = caps(&prom, 0);
+        let mut no_c4 = prom;
+        no_c4[0x302] = 2;
+        assert_eq!(caps(&no_c4, 0).unwrap().enabled, 0x0c);
         for (rows, padding) in [(3, 0x100..0x104), (5, 0x315..0x31f)] {
             let mut padded = prom;
             padded[0x302] = rows;
