@@ -268,7 +268,18 @@ if [ "$AUTO_TUNE" = "1" ] && [ -f src/tools/nvdriver-tune/Cargo.toml ] && comman
   fi
 fi
 
+# Secure Boot alone does not make the kernel refuse unsigned modules: sbctl setups without shim and without lockdown
+# (e.g. Arch/CachyOS) load them with taint E, and their firmware db key would not verify a module anyway (.platform).
+SB_SIGN=0
 if sb_enabled; then
+  source tools/desktop_release.sh
+  if nv_rs_kernel_enforces_signatures; then
+    SB_SIGN=1
+  else
+    echo "== Secure Boot is enabled, but this kernel loads unsigned modules (module.sig_enforce off, lockdown none): not signing =="
+  fi
+fi
+if [ "$SB_SIGN" = 1 ]; then
   echo "== Secure Boot is enabled: signing =="
   if [ ! -r "$MOK_PRIV" ] && ! sudo test -r "$MOK_PRIV"; then
     echo "ABORT: Secure Boot is on and no MOK private key at $MOK_PRIV." >&2

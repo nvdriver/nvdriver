@@ -878,18 +878,25 @@ nv_rs_lockdown_state() {
     rmdir "${mnt}" 2>/dev/null || true
 }
 
-# 0 when the running kernel loads only signed modules, or when that cannot be established: module.sig_enforce, an
-# active lockdown at integrity or above (module_sig_check: LOCKDOWN_MODULE_SIGNATURE), a lockdown state that cannot be
-# read (securityfs neither mounted nor mountable), or Secure Boot.
-nv_rs_signature_required() {
-    local sb
+# 0 when the running kernel refuses unsigned modules itself (module_sig_check), or when that cannot be established:
+# module.sig_enforce (also set by the IMA arch policy under Secure Boot), an active lockdown at integrity or above
+# (LOCKDOWN_MODULE_SIGNATURE), or a lockdown state that cannot be read (securityfs neither mounted nor mountable).
+nv_rs_kernel_enforces_signatures() {
     if [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]; then
         return 0
     fi
     case "$(nv_rs_lockdown_state)" in
-        *"[none]"* | absent) ;;
+        *"[none]"* | absent) return 1 ;;
         *) return 0 ;;
     esac
+}
+
+# 0 when the running kernel loads only signed modules (nv_rs_kernel_enforces_signatures), or Secure Boot is enabled.
+nv_rs_signature_required() {
+    local sb
+    if nv_rs_kernel_enforces_signatures; then
+        return 0
+    fi
     # mokutil's answer when it gives one; when it fails (no EFI variable access, no shim), the EFI variable itself
     if command -v mokutil >/dev/null 2>&1 && sb="$(mokutil --sb-state 2>/dev/null)"; then
         case "${sb}" in

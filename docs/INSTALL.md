@@ -102,6 +102,7 @@ mokutil --sb-state
 > **Important:** Require a working `mokutil --sb-state` before running `./install.sh`. If `mokutil` is missing or fails, **stop and install `mokutil` first** — `./install.sh` relies on `mokutil` to detect Secure Boot and treats a failed check as Secure Boot disabled (skipping signing, so the kernel will reject the unsigned modules).
 
 - **If Secure Boot is disabled:** skip to Step 4.
+- **If Secure Boot is enabled but the kernel loads unsigned modules** (`/sys/module/module/parameters/sig_enforce` is `N` and `/sys/kernel/security/lockdown` shows `[none]`, typical for `sbctl` setups on Arch/CachyOS without shim): `./install.sh` skips signing and the modules load with taint `E`. Your `sbctl` db key would not help here: the kernel keeps firmware `db` keys in its `.platform` keyring, which it does not use to verify modules.
 - **If Secure Boot is enabled:** Linux refuses to load unsigned kernel modules. `./install.sh` automatically signs `nvidia_rs.ko` using your Machine Owner Key (MOK) at `/var/lib/shim-signed/mok/MOK.{priv,der}` (or custom `MOK_PRIV` / `MOK_DER` paths). If you do not have an enrolled MOK yet:
   - **Ubuntu / Debian:**
     ```sh
