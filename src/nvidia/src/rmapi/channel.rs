@@ -55,6 +55,8 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+/// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
+pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
@@ -89,7 +91,7 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD
+    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
 }
 
 #[inline]
@@ -1198,6 +1200,11 @@ pub trait Engine {
         None
     }
 
+    /// The number of the interrupt that the kernel has for `gpu` now. `None` without an active engine for it.
+    fn irq_line(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `0x20801816` `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` on `gpu`: the PEX lane error
     /// status and the four lane error counters, read from BAR0 into `params`.
     /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine is
@@ -2201,6 +2208,8 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    /// Queued fault-stop recovery Xid for this channel's instance (`None` when idle).
+    pub fault_rc_queued: Option<u32>,
 }
 
 impl Channel {
@@ -2394,13 +2403,13 @@ fn schedule_param_values(params: &[u8]) -> Option<(bool, bool, bool)> {
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(params, offset)
 }
 fn quad(params: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(params[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(params, offset)
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 
 /// The RAMFC services of `fifo::initialize_ramfc` for a channel that is being built: the
@@ -3649,6 +3658,7 @@ impl<A: RmAlloc> Table<A> {
             rm_group,
             group_id: group.id,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -5520,6 +5530,45 @@ impl<A: RmAlloc> Table<A> {
         self.live_instance_tsg(gpu, instance_address).is_some()
     }
 
+    /// Visits one enabled live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
+    pub fn each_running_group(&mut self, gpu: u32, xid: u32, visit: &mut dyn FnMut(u64) -> bool) {
+        let live = |c: &Channel| Self::is_live_rc_channel(c, gpu, c.instance.address);
+        for idx in 0..self.channels.len() {
+            let Some((cl, gr, inst)) = self.channels.as_slice()[idx]
+                .as_ref()
+                .filter(|c| c.enabled && live(c))
+                .map(|c| (c.client, c.group, c.instance.address))
+            else {
+                continue;
+            };
+            let covered = self.channels.iter().enumerate().any(|(i, s)| {
+                s.as_ref().is_some_and(|o| {
+                    live(o)
+                        && (o.client, o.group) == (cl, gr)
+                        && (o.fault_rc_queued.is_some() || (o.enabled && i < idx))
+                })
+            });
+            if !covered
+                && visit(inst)
+                && let Some(ch) = self.channels.as_mut_slice()[idx].as_mut()
+            {
+                ch.fault_rc_queued = Some(xid);
+            }
+        }
+    }
+
+    /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
+    pub fn clear_fault_rc_queued(&mut self, gpu: u32, instance_address: u64, xid: u32) -> bool {
+        let mut live = self.channels.iter_mut().flatten();
+        let Some(ch) = live.find(|c| {
+            Self::is_live_rc_channel(c, gpu, instance_address) && c.fault_rc_queued == Some(xid)
+        }) else {
+            return false;
+        };
+        ch.fault_rc_queued = None;
+        true
+    }
+
     /// Hardware id of the TSG that [`Self::has_live_instance`] found.
     pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
         self.channels.iter().flatten().find_map(|ch| {
@@ -5618,6 +5667,7 @@ impl<A: RmAlloc> Table<A> {
                 {
                     let chid = ch.id;
                     ch.enable_staged = false;
+                    ch.fault_rc_queued = None;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
                         needs_runlist_removal = true;
@@ -5896,7 +5946,7 @@ impl<A: RmAlloc> Table<A> {
             // embedded_param_copy.c: rmapiParamsAcquire on paramCopies[0]
             // (pChannelHandleList) zeroes the pointer before returning INVALID_ARGUMENT.
             if params.len() >= 16 {
-                params[8..16].copy_from_slice(&[0; 8]);
+                crate::le::idx::put_u64(params, 8, 0);
             }
             return status::INVALID_ARGUMENT;
         }
@@ -5952,7 +6002,7 @@ impl<A: RmAlloc> Table<A> {
             Err(status) => return status,
         };
         let total = image::context_buffer_total(&buffers[..count]);
-        params[8..16].copy_from_slice(&total.to_le_bytes());
+        crate::le::idx::put_u64(params, 8, total);
         status::OK
     }
 
@@ -7255,6 +7305,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                fault_rc_queued: None,
             });
         }
 
@@ -7592,6 +7643,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
     }
 
@@ -7842,6 +7894,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         eng2.fail_submit = None;
@@ -8081,6 +8134,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                fault_rc_queued: None,
             });
         }
 
@@ -8332,6 +8386,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -8415,6 +8470,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -8770,6 +8826,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -8818,6 +8875,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -8945,6 +9003,7 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
+                    fault_rc_queued: None,
                     roots: None,
                 });
             }
@@ -9303,5 +9362,43 @@ mod unit_tests {
         assert!(unpriv_slots.contains(&(0x30, 0xf735_a902)));
         assert!(unpriv_slots.contains(&(0xe4, 0)));
         assert!(unpriv_slots.contains(&(0xf4, 0)));
+    }
+
+    #[test]
+    fn each_running_group_visits_one_enabled_channel_per_group_on_gpu() {
+        let mut t = Table::new();
+        let rows = [
+            (0x10, 0x11, 0x1000, 0, true, false),
+            (0x10, 0x12, 0x2000, 0, true, false),
+            (0x20, 0x21, 0x3000, 0, true, false),
+            (0x30, 0x31, 0x4000, 0, false, false),
+            (0x40, 0x41, 0x5000, 0, true, true),
+            (0x50, 0x51, 0x6000, 1, true, false),
+        ];
+        for (g, c, inst, gpu, en, ret) in rows {
+            seed_group_and_channel(&mut t, 1, g, c);
+            let ch = t.channel_mut(1, c).unwrap();
+            (ch.instance.address, ch.gpu, ch.enabled, ch.retire_pending) = (inst, gpu, en, ret);
+        }
+        let run = |t: &mut Table, ok| {
+            let (mut seen, mut n) = ([0u64; 4], 0);
+            t.each_running_group(0, 62, &mut |a| {
+                (seen[n], n) = (a, n + 1);
+                ok
+            });
+            (seen, n)
+        };
+        assert_eq!(run(&mut t, false), ([0x1000, 0x3000, 0, 0], 2));
+        assert_eq!(
+            (run(&mut t, true), run(&mut t, true).1),
+            (([0x1000, 0x3000, 0, 0], 2), 0)
+        );
+        t.mark_stopped(1, 0x11);
+        assert!(!t.clear_fault_rc_queued(0, 0x1000, 13) && run(&mut t, true).1 == 0);
+        assert!(t.clear_fault_rc_queued(0, 0x1000, 62));
+        assert_eq!(
+            (run(&mut t, true), run(&mut t, true).1),
+            (([0x2000, 0, 0, 0], 1), 0)
+        );
     }
 }

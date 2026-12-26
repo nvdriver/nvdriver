@@ -2142,7 +2142,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         // uvm_uuid_copy(&params->gpu_uuid, &gpu_instance_uuid) and the NUMA outputs.
-        block[..16].copy_from_slice(&properties.uuid);
+        crate::le::idx::copy(&mut block[..16], &properties.uuid);
         block[0x10] = u8::from(properties.numa_enabled);
         put32(block, 0x14, properties.numa_node_id as u32);
         Ok(status::OK)
@@ -5768,7 +5768,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         break;
                     }
                     let off = (count as usize) * 16;
-                    block[off..off + 16].copy_from_slice(&gpu.properties.uuid);
+                    crate::le::idx::copy(&mut block[off..off + 16], &gpu.properties.uuid);
                     count += 1;
                 }
                 put32(block, 0x200, count);
