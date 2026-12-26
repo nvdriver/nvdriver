@@ -13,6 +13,7 @@ else:
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 MOCK = r'''
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -34,7 +35,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
     return query_rc;
 }
 #define kms_train_dp_link_gsp(...) (dp_calls++, dp_ok)
-#define kms_enable_hdmi_gsp(...) (hdmi_calls++, hdmi_ok)
+#define kms_enable_hdmi_gsp(...) (hdmi_calls++, hdmi_ok ? 0 : -EIO)
 #define kms_train_hdmi_frl_gsp(...) (frl_calls++, true)
 '''
 CASES = r'''
@@ -84,15 +85,23 @@ class OutputProtocolTests(unittest.TestCase):
         defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_SOR_PROTO_"))
         # Mode validation also queries the SOR but does not train a link.
         commit = function("static int kms_hw_commit_head(")
-        start = commit.index("sor_proto = kms_query_or_protocol_gsp(")
-        end = commit.index("if (!link_ok)", start)
+        proto_stmt_start = commit.index("sor_proto = kms_query_or_protocol_gsp(")
+        proto_stmt_end = commit.index(";\n", proto_stmt_start) + 2
+        branch_start = commit.index("if (commit->connector_type == NV_RS_KMS_CONN_HDMI)", proto_stmt_end)
+        branch_end = commit.index("if (link_rc == 0 && !adopted", branch_start)
         dispatch = r'''
 static bool setup_link(u32 port, u64 tmds_hz) {
     struct nv_rs_kms_device device = {1}, *dev = &device;
     struct { u32 connector_type, dpy_id; } params = {port, 4}, *commit = &params;
     u32 sor_proto;
-    bool link_ok = true;
-''' + commit[start:end] + "return link_ok; }"
+    int link_rc = 0;
+    bool hdmi_aux_held = false;
+    bool hdmi_enabled_by_commit = false;
+    bool hdmi_frl_failed = false;
+    bool was_active_same_hdmi = false;
+    (void)hdmi_aux_held; (void)hdmi_enabled_by_commit;
+    (void)hdmi_frl_failed; (void)was_active_same_hdmi;
+''' + commit[proto_stmt_start:proto_stmt_end] + commit[branch_start:branch_end] + "return link_rc == 0; }"
         parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)
         with tempfile.TemporaryDirectory() as tmp:

@@ -4437,8 +4437,15 @@ static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }}
 static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return 0; }}
-static bool kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz) {{ (void)d; (void)dpy; (void)on; (void)hz; return true; }}
+static int kms_set_hdmi_enable_rm(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d; (void)dpy; (void)on; return 0; }}
+static void kms_hdmi_unlock_aux(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz, bool pres, bool *held) {{
+    (void)d; (void)dpy; (void)on; (void)hz; (void)pres; if (held) *held = false; return 0;
+}}
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
+struct nv_rs_kms_saved_audio {{ bool active; }};
+static void kms_audio_save_head(const struct nv_rs_kms_head_state *hs, struct nv_rs_kms_saved_audio *s) {{ (void)hs; s->active = false; }}
+static void kms_audio_restore_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_saved_audio *s) {{ (void)d; (void)h; (void)hs; (void)s; }}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hbase; (void)c; }}
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
@@ -6836,9 +6843,18 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (v
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }}
+static inline int kms_fail_stub(int st) {{ return st; }}
+#define kms_fail(st, fmt, ...) kms_fail_stub((int)(st))
 static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return 0; }}
-static bool kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz) {{ (void)d; (void)dpy; (void)on; (void)hz; return true; }}
+static int kms_set_hdmi_enable_rm(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d; (void)dpy; (void)on; return 0; }}
+static void kms_hdmi_unlock_aux(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz, bool pres, bool *held) {{
+    (void)d; (void)dpy; (void)on; (void)hz; (void)pres; if (held) *held = false; return 0;
+}}
 static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
+struct nv_rs_kms_saved_audio {{ bool active; }};
+static void kms_audio_save_head(const struct nv_rs_kms_head_state *hs, struct nv_rs_kms_saved_audio *s) {{ (void)hs; s->active = false; }}
+static void kms_audio_restore_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_saved_audio *s) {{ (void)d; (void)h; (void)hs; (void)s; }}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{
     (void)hbase;
