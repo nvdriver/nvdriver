@@ -700,8 +700,77 @@ def _find_annotated_item_end(
     return item_end
 
 
+def _unwrap_cfg_call(expr: str, name: str) -> str | None:
+    """If `expr` is `name(...)` with balanced outer parentheses, return the inner argument text."""
+    prefix = f"{name}("
+    if not expr.startswith(prefix) or not expr.endswith(")"):
+        return None
+    depth = 0
+    for idx in range(len(prefix) - 1, len(expr)):
+        ch = expr[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return expr[len(prefix) : -1] if idx == len(expr) - 1 else None
+            if depth < 0:
+                return None
+    return None
+
+
+def _split_cfg_args(inner: str) -> list[str] | None:
+    """Split top-level comma-separated cfg predicate arguments; allow one trailing comma."""
+    if not inner:
+        return []
+    args: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(inner):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch == "," and depth == 0:
+            args.append(inner[start:idx])
+            start = idx + 1
+    if depth != 0:
+        return None
+    tail = inner[start:]
+    if tail:
+        args.append(tail)
+    if any(not arg for arg in args):
+        return None
+    return args
+
+
+def _cfg_predicate_implies_test(expr: str) -> bool:
+    """Return True iff `expr` can only evaluate to true under `#[cfg(test)]`."""
+    if expr == "test":
+        return True
+    all_inner = _unwrap_cfg_call(expr, "all")
+    if all_inner is not None:
+        args = _split_cfg_args(all_inner)
+        return args is not None and any(_cfg_predicate_implies_test(arg) for arg in args)
+    any_inner = _unwrap_cfg_call(expr, "any")
+    if any_inner is not None:
+        args = _split_cfg_args(any_inner)
+        return bool(args) and all(_cfg_predicate_implies_test(arg) for arg in args)
+    return False
+
+
+def _cfg_attr_implies_test(attr_body: str) -> bool:
+    """Return True iff whitespace-stripped `attr_body` is a test-only `cfg(...)` attribute."""
+    inner = _unwrap_cfg_call(attr_body, "cfg")
+    if inner is None:
+        return False
+    return _cfg_predicate_implies_test(inner)
+
+
 def mask_cfg_test_items(masked: str) -> str:
-    """Blank out `#[cfg(test)]` items and `#![cfg(test)]` remainder while preserving newlines."""
+    """Blank out test-only `#[cfg(...)]` items and `#![cfg(...)]` remainders while preserving newlines."""
     n = len(masked)
     chars = list(masked)
     i = 0
@@ -786,7 +855,7 @@ def mask_cfg_test_items(masked: str) -> str:
             if bracket < n and chars[bracket] == "[":
                 end_attr = _find_matching_delim(masked, bracket, "[", "]")
                 attr_body = re.sub(r"\s+", "", masked[bracket + 1 : end_attr])
-                if attr_body == "cfg(test)":
+                if _cfg_attr_implies_test(attr_body):
                     if inner:
                         if brace_stack:
                             scope_end = _find_matching_delim(masked, brace_stack[-1], "{", "}")

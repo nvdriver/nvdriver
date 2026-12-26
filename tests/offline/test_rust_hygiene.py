@@ -2738,6 +2738,52 @@ class RustHygieneTests(unittest.TestCase):
         )
         self.assertEqual(hygiene.scan_source("src/nvidia/src/a.rs", ok_src, rule="safety"), [])
 
+    def test_compound_cfg_test_predicates(self):
+        # Compound test-only attributes must be masked just like #[cfg(test)].
+        skipped_cases = [
+            '#[cfg(all(test, not(nv_rs_edu_guest)))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
+            '#[cfg(all(not(nv_rs_edu_guest), feature = "host", test))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
+            '#[cfg(all(test, feature = "a,b",))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
+            '#[cfg(any(all(test, feature = "a"), all(test, feature = "b")))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
+            'mod t {\n    #![cfg(all(test, not(nv_rs_edu_guest)))]\n    fn h(a: &mut [u8]) { a.fill(0); }\n}\n',
+            '#[cfg(\n    all(\n        test,\n        not(nv_rs_edu_guest),\n    )\n)]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
+        ]
+        for idx, src in enumerate(skipped_cases):
+            with self.subTest(skipped_case=idx):
+                self.assertEqual(hygiene.scan_source("src/nvidia/kernel/a.rs", src, rule="banned"), [])
+
+        # Predicates that can compile outside #[cfg(test)] (or malformed ones) must still be checked.
+        checked_cases = [
+            ('#[cfg(any(test, feature = "host"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(not(test))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(not(test), feature = "host"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all())]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(any())]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test,,feature = "host"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg_attr(all(test, feature = "host"), allow(dead_code))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+        ]
+        for idx, (src, line) in enumerate(checked_cases):
+            with self.subTest(checked_case=idx):
+                findings = hygiene.scan_source("src/nvidia/kernel/a.rs", src, rule="banned")
+                self.assertEqual([(f.line, f.check) for f in findings], [(line, "fill")])
+
+        # Diff mode must flag weakening #[cfg(all(test, not(nv_rs_edu_guest)))] to production.
+        old_src = (
+            "#[cfg(all(test, not(nv_rs_edu_guest)))]\n"
+            "fn helper(a: &mut [u8]) {\n"
+            "    a.fill(0);\n"
+            "}\n"
+        )
+        new_src = (
+            "#[cfg(not(nv_rs_edu_guest))]\n"
+            "fn helper(a: &mut [u8]) {\n"
+            "    a.fill(0);\n"
+            "}\n"
+        )
+        change = hygiene._diff_change_from_sources("src/nvidia/kernel/a.rs", old_src, new_src)
+        findings = hygiene._scan_diff_entry("src/nvidia/kernel/a.rs", new_src, old_src, change, "banned")
+        self.assertEqual([(f.line, f.check) for f in findings], [(3, "fill")])
+
 
 if __name__ == "__main__":
     unittest.main()
