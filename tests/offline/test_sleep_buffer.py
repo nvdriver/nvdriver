@@ -134,7 +134,8 @@ static bool record_free_order;
 
 static bool should_fail_locked(void)
 {
-    return fail_at > 0 && ++calls == fail_at;
+    ++calls;
+    return fail_at > 0 && calls == fail_at;
 }
 
 static bool nv_rs_pci_get(struct nv_rs_pci *p)
@@ -430,7 +431,18 @@ static void test_fallback_and_fault_injection(void)
     assert(sum == aligned && idx >= 2);
 
     /* Verify binary search in nv_rs_sleep_buffer_at across all chunks. */
-    assert(nv_rs_sleep_buffer_at(out, 0) != NULL);
+    u64 chunk_start = 0;
+    for (size_t k = 0; k < idx; ++k) {
+        u64 dma = 0;
+        u64 sz = nv_rs_sleep_buffer_chunk(out, k, &dma);
+        unsigned char *base = nv_rs_sleep_buffer_at(out, chunk_start);
+        assert(base != NULL);
+        for (u64 o = 0; o < sz; o += PAGE_SIZE)
+            assert(nv_rs_sleep_buffer_at(out, chunk_start + o) == base + o);
+        assert(nv_rs_sleep_buffer_at(out, chunk_start + sz - 1) == base + sz - 1);
+        chunk_start += sz;
+    }
+    assert(chunk_start == aligned);
     assert(nv_rs_sleep_buffer_at(out, aligned - 1) != NULL);
     assert(nv_rs_sleep_buffer_at(out, aligned) == NULL);
     assert(nv_rs_sleep_buffer_at(out, UINT64_MAX) == NULL);
@@ -449,6 +461,7 @@ static void test_fallback_and_fault_injection(void)
     sync_cpu_calls = 0;
     sync_dev_calls = 0;
     nv_rs_sleep_buffer_sync(out, false);
+    assert(sync_dev_calls == (int)idx && sync_cpu_calls == 0);
     nv_rs_sleep_buffer_sync(out, true);
     assert(sync_dev_calls == (int)idx && sync_cpu_calls == (int)idx);
 
@@ -463,6 +476,7 @@ static void test_fallback_and_fault_injection(void)
     u64 small_req = 3 * PAGE_SIZE;
     assert(nv_rs_sleep_buffer_alloc(&pci, small_req, &out) == 0);
     int total_calls = calls;
+    assert(total_calls > 0);
     nv_rs_sleep_buffer_free(out);
     assert_clean();
 
@@ -488,6 +502,7 @@ static void test_fallback_and_fault_injection(void)
     fail_at = 0;
     assert(nv_rs_sleep_buffer_alloc(&pci, 2 * PAGE_SIZE, &out) == 0);
     int order0_calls = calls;
+    assert(order0_calls > 0);
     nv_rs_sleep_buffer_free(out);
     assert_clean();
 
