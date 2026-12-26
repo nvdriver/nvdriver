@@ -3787,6 +3787,8 @@ class SignalPolicyTests(unittest.TestCase):
                 "time.sleep(60)\n"
             )
             real_fdopen = vfio.os.fdopen
+            real_monotonic = vfio.time.monotonic
+            clock_bump = [0.0]
 
             class EnospcOnLate:
                 def __init__(self, f):
@@ -3797,7 +3799,9 @@ class SignalPolicyTests(unittest.TestCase):
                     self._writes += 1
                     if self._writes >= 2:
                         raise OSError(28, "No space left on device")
-                    return self._f.write(data)
+                    written = self._f.write(data)
+                    clock_bump[0] = 20.0  # expire the timeout only after the first write is persisted
+                    return written
 
                 def fileno(self):
                     return self._f.fileno()
@@ -3817,9 +3821,10 @@ class SignalPolicyTests(unittest.TestCase):
                 self.fail("child never installed SIGTERM handler")
 
             digest = hashlib.sha256()
-            with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: EnospcOnLate(real_fdopen(fd, *a, **k))):
+            with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: EnospcOnLate(real_fdopen(fd, *a, **k))), \
+                 mock.patch.object(vfio.time, "monotonic", lambda: real_monotonic() + clock_bump[0]):
                 out, _rc, timed_out = vfio.run_qemu_streaming(
-                    [sys.executable, "-c", script], log_path, 0.5, digest=digest, on_start=wait_ready,
+                    [sys.executable, "-c", script], log_path, 10.0, digest=digest, on_start=wait_ready,
                 )
             self.assertTrue(timed_out)
             persisted = log_path.read_bytes()
