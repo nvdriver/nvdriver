@@ -3782,6 +3782,20 @@ class SignalPolicyTests(unittest.TestCase):
             self.fail("child never installed SIGTERM handler")
         return wait
 
+    class _LogFileProxy:
+        def __init__(self, f):
+            self._f = f
+
+        def fileno(self):
+            return self._f.fileno()
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *a):
+            return self._f.__exit__(*a)
+
     def test_late_log_write_failure_keeps_returned_output_matching_log_file(self) -> None:
         import hashlib
         with tempfile.TemporaryDirectory() as td:
@@ -3802,9 +3816,9 @@ class SignalPolicyTests(unittest.TestCase):
             real_monotonic = vfio.time.monotonic
             clock_bump = [0.0]
 
-            class EnospcOnLate:
+            class EnospcOnLate(self._LogFileProxy):
                 def __init__(self, f):
-                    self._f = f
+                    super().__init__(f)
                     self._writes = 0
 
                 def write(self, data):
@@ -3814,16 +3828,6 @@ class SignalPolicyTests(unittest.TestCase):
                     written = self._f.write(data)
                     clock_bump[0] = 20.0  # expire the timeout only after the first write is persisted
                     return written
-
-                def fileno(self):
-                    return self._f.fileno()
-
-                def __enter__(self):
-                    self._f.__enter__()
-                    return self
-
-                def __exit__(self, *a):
-                    return self._f.__exit__(*a)
 
             digest = hashlib.sha256()
             with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: EnospcOnLate(real_fdopen(fd, *a, **k))), \
@@ -3855,23 +3859,10 @@ class SignalPolicyTests(unittest.TestCase):
             real_fdopen = vfio.os.fdopen
             late_writes = []
 
-            class SpyFile:
-                def __init__(self, f):
-                    self._f = f
-
+            class SpyFile(self._LogFileProxy):
                 def write(self, data):
                     late_writes.append(bytes(data))
                     return self._f.write(data)
-
-                def fileno(self):
-                    return self._f.fileno()
-
-                def __enter__(self):
-                    self._f.__enter__()
-                    return self
-
-                def __exit__(self, *a):
-                    return self._f.__exit__(*a)
 
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.25), \
                     mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.1), \
