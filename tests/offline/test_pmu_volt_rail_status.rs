@@ -3765,6 +3765,10 @@ fn the_start_logs_its_clock_limit_and_a_reading_or_the_teardown_ends_it() {
         without_a_reading(io);
         assert_eq!((startup_gpc_within_power_cap(io, true, 172), logs()), (172, vec![]), "the CPU reads the power");
         assert_eq!((startup_gpc_within_power_cap(io, false, 0), logs()), (0, vec![]), "no clock was asked for");
+        // A start that has failed asks for none either. It does not end a limit that was logged before.
+        io.state.power_floor_logged.replace(true);
+        assert_eq!((startup_gpc_within_power_cap(io, false, 0), logs()), (0, vec![]), "a failed start");
+        assert!(io.state.power_floor_logged.replace(false));
         let mut run = started(io, 750_000);
         assert_eq!(logs(), [start]);
         seconds(io, &mut run, 1);

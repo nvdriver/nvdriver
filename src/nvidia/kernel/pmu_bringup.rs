@@ -7171,9 +7171,13 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
 
 /// The GPC clock for the start: `req_gpc`, or the floor of the power cap if the start got no reading on a board with
 /// input limits (stock divergence SD-186). From there the ticks raise it. The limit is logged here, because the runtime
-/// can end before the first tick.
+/// can end before the first tick. 0 asks for no clock, as after a failed start: nothing is limited, and nothing is said
+/// about a limit that was logged before.
 #[cfg(not(nv_rs_edu_guest))]
 fn startup_gpc_within_power_cap(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool, req_gpc: u16) -> u16 {
+    if req_gpc == 0 {
+        return 0;
+    }
     let unwatched = board_inputs_unwatched(io, cpu_reads_power);
     pmu_log_power_floor(io, unwatched, req_gpc);
     if unwatched {
