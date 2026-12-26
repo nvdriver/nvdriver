@@ -1979,6 +1979,10 @@ pub trait Resolver {
 pub struct Group {
     pub client: u32,
     pub handle: u32,
+    /// The handle, in the same client, of the group this record is another reference to
+    /// (`RM_DUP_OBJECT`). Such a record has its own notifier and internal children; everything that
+    /// can change is only valid in the record named here.
+    pub copy_of: Option<u32>,
     pub gpu: u32,
     /// `hVASpace` of the request, resolved: `Some` when the group has an address space.
     pub space: Option<u32>,
@@ -2634,6 +2638,11 @@ impl<A: RmAlloc> Table<A> {
             .find(|group| group.client == client && group.handle == handle)
             .copied()
     }
+    /// The handle of the record with the state of the group `handle`, which can be a copy.
+    pub fn group_key(&self, client: u32, handle: u32) -> u32 {
+        let copy = self.group(client, handle).and_then(|group| group.copy_of);
+        copy.unwrap_or(handle)
+    }
     fn group_mut(&mut self, client: u32, handle: u32) -> Option<&mut Group> {
         self.groups
             .iter_mut()
@@ -2785,7 +2794,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .filter(|group| group.gpu == gpu)
+            .filter(|group| group.gpu == gpu && group.copy_of.is_none())
             .count() as u32;
         // A retired channel keeps the id of its freed group; count each such id once.
         for (index, ch) in self.channels.iter().flatten().filter(retired).enumerate() {
@@ -2899,6 +2908,7 @@ impl<A: RmAlloc> Table<A> {
         self.groups[slot_idx] = Some(Group {
             client: request.client,
             handle: request.handle,
+            copy_of: None,
             gpu: request.gpu,
             space,
             error_notifier: word(params, 0),
@@ -2930,6 +2940,9 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
+        if group.copy_of.is_some() || self.hand_over(group) {
+            return;
+        }
         self.drop_sm_errors((client, handle), u32::MAX);
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
@@ -2943,6 +2956,38 @@ impl<A: RmAlloc> Table<A> {
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
+    }
+
+    /// The handle of the group `gone` was freed, and before it its channels and shares. If another
+    /// handle still refers to the group, its record takes the state over (the reference count of
+    /// `kchangrpapiDestruct_IMPL`).
+    fn hand_over(&mut self, gone: Group) -> bool {
+        let old = (gone.client, gone.handle);
+        let copies = self.groups.iter_mut().flatten();
+        let mut copies =
+            copies.filter(|group| (group.client, group.copy_of) == (old.0, Some(old.1)));
+        let Some(heir) = copies.next() else {
+            return false;
+        };
+        *heir = Group {
+            handle: heir.handle,
+            copy_of: None,
+            error_notifier: heir.error_notifier,
+            context: heir.context,
+            graphics_context: heir.graphics_context,
+            // The legacy shares went with the handle: the next channel without a share makes new ones.
+            legacy: false,
+            legacy_shares: [0; 2],
+            ..gone
+        };
+        let new = heir.handle;
+        copies.for_each(|group| group.copy_of = Some(new));
+        for kept in self.sm_errors.iter_mut().flatten() {
+            if kept.group == old {
+                kept.group.1 = new;
+            }
+        }
+        true
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -2972,6 +3017,10 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(request.client, request.parent) else {
             return status::INVALID_OBJECT_HANDLE;
         };
+        if group.copy_of.is_some() {
+            // stock divergence SD-223: only the first handle takes shares and channels.
+            return status::NOT_SUPPORTED;
+        }
         let (space_handle, flags, requested) = (
             word(request.params, 0),
             word(request.params, 4),
@@ -3207,6 +3256,10 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
+        if group.copy_of.is_some() {
+            // stock divergence SD-223, as in `share_alloc`.
+            return status::NOT_SUPPORTED;
+        }
         let notifier = match Self::notifier(
             resolver,
             request.client,
@@ -6167,7 +6220,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .find(|group| group.gpu == gpu && group.id == group_id)
+            .find(|group| group.gpu == gpu && group.id == group_id && group.copy_of.is_none())
             .map(|group| (group.client, group.handle));
         let members = || {
             owner
@@ -7152,6 +7205,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: shared_group_handle,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -7489,6 +7543,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -7978,6 +8033,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -8229,6 +8285,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8623,6 +8680,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8842,6 +8900,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,

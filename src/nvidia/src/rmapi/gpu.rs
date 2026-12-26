@@ -13735,7 +13735,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         cmd: u32,
         params: &mut [u8],
     ) -> NvStatus {
-        let device = self.classes.ancestor_device(object.client, object.handle);
+        // A command to a copy of a group works on the group.
+        let (client, mut handle) = (object.client, object.handle);
+        if entry.kind == Kind::ChannelGroup {
+            handle = self.classes.channels.group_key(client, handle);
+        }
+        let device = self.classes.ancestor_device(client, handle);
         let classes = &mut *self.classes;
         let view = View {
             entries: &classes.entries,
@@ -13744,7 +13749,6 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpus: &*self.gpus,
             device,
         };
-        let (client, handle) = (object.client, object.handle);
         let st =
             match (entry.kind, cmd) {
                 (Kind::ChannelGroup, channel::CMD_SCHEDULE) => {

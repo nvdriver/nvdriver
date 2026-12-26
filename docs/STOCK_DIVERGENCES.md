@@ -3503,6 +3503,20 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
+### SD-223: only one handle of a copied channel group takes shares and channels
+
+- **Stock**: `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`) makes the copy of a channel group a reference to the same
+  group. The copy can be in another client and below any parent. Shares and channels can be made under each handle.
+- **nvdriver**: a copy is a reference to the same group too, and the last free ends the group. But as long as the first
+  handle is there, a share or a channel under a copy is refused (`NOT_SUPPORTED`). After its free another handle takes
+  its place, and a legacy group (channels without a context share) is then an empty group again. A copy into another
+  client, or not below a device of the group's GPU, is refused (`NOT_SUPPORTED`).
+- **Why**: these parts are not built yet, and a refusal is better than an OK for a channel that does not work.
+- **Stock's likely reason**: Guess: MPS needs channels of several clients in one group.
+- **Suspect it when**: a program copies a channel group (class `a06c`) and then gets `NOT_SUPPORTED`.
+- **Code**: `src/nvidia/src/rmapi/node.rs` (`copy_channel_group`), `src/nvidia/src/rmapi/channel.rs` (`hand_over`).
+- **Status**: Open. Compared with an offline run of stock's code; not run on a card.
+
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept
 
 - **Stock:** the interrupt writes each SM that a TPC names into the one record of the channel group (`_nv033790rm`,
