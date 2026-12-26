@@ -12660,7 +12660,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_vbios_version(
 
 /// Registers a test GPU at `bus` (slot 0) and returns its id.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
+pub(crate) fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
     add_test_gpu_with_function(node, bus, device, boot0, 0)
 }
 

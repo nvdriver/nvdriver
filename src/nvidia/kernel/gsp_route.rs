@@ -14666,9 +14666,16 @@ pub(crate) fn ga10x_retain_into(
     }
     let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
     let (runlist, tsg, n) = objs::channel_info(g, client, object, &mut ids, &mut pa, &mut size)?;
+    // Stock `nvGpuOpsRetainChannel` (`nv_gpu_ops.c:10558-10572`) invokes
+    // `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` -> `kchannelNotifyWorkSubmitToken`
+    // so the channel's work-submit token is written to its error notifier (`hObjectError`
+    // slot `notif_index`, default 1) before `UVM_REGISTER_CHANNEL` returns.
+    if let Err(st) = objs::work_submit_token(g, client, object) {
+        return Some(st);
+    }
     out.token = (u64::from(client) << 32) | u64::from(object);
     out.runlist_id = runlist;
-    out.tsg = Some(tsg);
+    out.tsg = tsg;
     let n = n.min(out.resources.len());
     for i in 0..n {
         out.resources[i] = nv_rs_core::uvm::va_space::ChannelResource {
@@ -14684,7 +14691,7 @@ pub(crate) fn ga10x_retain_into(
         b"UVM retain channel (channel, runlist, group, buffers)\0",
         object,
         runlist,
-        tsg,
+        tsg.unwrap_or(u32::MAX),
         n as u32,
     );
     Some(0)
@@ -29679,5 +29686,325 @@ mod tests {
         assert_eq!(rd64(pb_pio, 0x10), 0);
         assert_eq!(rd(pb_pio, 0x1c), 0xc57a);
         let _ = &mut node;
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    fn test_setup_uvm_retain_client_device(
+        node: &mut Node,
+        owner: u64,
+        pid: u32,
+        client: u32,
+        device: u32,
+    ) -> u64 {
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            client::UserWrites,
+            escape,
+            memory::NoOs,
+            node::Call,
+            server::Caller,
+            status as rm_status,
+        };
+
+        node.gpu_open(0).unwrap();
+        let mut writes = UserWrites::default();
+        let call = Call {
+            caller: Caller {
+                owner,
+                pid,
+                admin: false,
+                gpu_access: u32::MAX,
+                pinned: false,
+            },
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut top = [0u8; 48];
+        wr(&mut top, 0, client);
+        wr(&mut top, 8, client);
+        wr(&mut top, 12, 0x0041);
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &call,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut writes
+            ),
+            0
+        );
+        assert_eq!(rd(&top, 40), rm_status::OK.0);
+
+        let mut top = [0u8; 48];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, client);
+        wr(&mut top, 8, device);
+        wr(&mut top, 12, 0x0080);
+        top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
+        let mut dev_params = [0u8; 56];
+        wr(&mut dev_params, 4, client);
+        dev_params[48] = 2;
+        assert_eq!(
+            node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &call,
+                &mut top,
+                &mut dev_params,
+                &mut [],
+                &mut writes
+            ),
+            0
+        );
+        assert_eq!(rd(&top, 40), rm_status::OK.0);
+        let space_id = node.classes.device_default_space_id(client, device);
+        assert_ne!(space_id, 0);
+        space_id
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    fn test_empty_channel_info() -> nv_rs_core::uvm::va_space::ChannelInfo {
+        use nv_rs_core::uvm::va_space::{ChannelInfo, ChannelResource, MAX_CHANNEL_RESOURCES};
+
+        ChannelInfo {
+            token: 0,
+            runlist_id: 0,
+            tsg: Some(u32::MAX),
+            resources: [ChannelResource {
+                id: 0,
+                descriptor: 0,
+                alignment: 0,
+                size: 0,
+                page_size: 0,
+            }; MAX_CHANNEL_RESOURCES],
+            resource_count: 0,
+        }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn ga10x_retain_bind_stop_standalone_ce_and_tsg_channels() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as CH;
+        use nv_rs_core::uvm::channel_stop::ChannelStop;
+
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        let gpu = crate::rmapi_node::add_test_gpu(test_node.node, 7, 0x2684, 0x1920_00a1);
+        let owner = 0xdead_ce01u64;
+        let client = 0xc1e0_ce01u32;
+        let device = 0x0080_ce01u32;
+        let subdevice = 0x2080_ce01u32;
+        let tsg = 0xa06c_ce01u32;
+        let ce_chan = 0xc56f_ce01u32;
+        let gr_chan = 0xc56f_ce02u32;
+
+        // SAFETY: `test_node` exclusively owns this initialized `Node` under `_lock`.
+        let node = unsafe { &mut *test_node.node };
+        let space_id = test_setup_uvm_retain_client_device(node, owner, 4266, client, device);
+
+        let mut stop_reply = [0u8; CH + 1];
+        wr(&mut stop_reply, 8, 0xa06f_0112);
+        wr(&mut stop_reply, 12, 0);
+        wr(&mut stop_reply, 16, 1);
+
+        let (ce_ret, ce_info, ce_bind, ce_stop, gr_ret, gr_info) =
+            crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &stop_reply)],
+                |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        let g = ga10x::get(gpu).unwrap();
+                        g.runlist[1] = 0;
+                        g.runlist_valid[1] = true;
+                        g.runlist[0x0b] = 4;
+                        g.runlist_valid[0x0b] = true;
+
+                        // Standalone Device-parented CE channel (`tsg = 0`, `hCtxShare = 0`).
+                        g.objs.test_seed_chan_uvm(
+                            0, client, device, ce_chan, 0, 0x0b, device, 17, 0x4_0000,
+                        );
+
+                        // TSG-parented GR channel with promoted context buffers.
+                        g.objs.test_seed_tsg(0, client, tsg, 1);
+                        g.objs
+                            .test_promote_tsg_ctx(0, [0x1_0000, 0x2_0000, 0x3_0000], [0x1000; 3]);
+                        g.objs.test_seed_chan_uvm(
+                            1, client, tsg, gr_chan, tsg, 1, device, 18, 0x8_0000,
+                        );
+
+                        for (parent, object, class) in [
+                            (device, subdevice, 0x2080),
+                            (device, ce_chan, 0xc56f),
+                            (tsg, gr_chan, 0xc56f),
+                        ] {
+                            assert!(add(Mirror {
+                                gpu,
+                                owner,
+                                client,
+                                parent,
+                                object,
+                                class,
+                                ..EMPTY
+                            }));
+                        }
+
+                        let mut ce_info = test_empty_channel_info();
+                        let ce_ret = ga10x_retain_into(
+                            client,
+                            ce_chan,
+                            Some((gpu, space_id)),
+                            &mut ce_info,
+                        );
+                        let ce_bind = ga10x_bind(client, ce_chan, &[]);
+                        let ce_stop = ga10x_stop_channel(client, ce_chan, true);
+
+                        let mut gr_info = test_empty_channel_info();
+                        let gr_ret = ga10x_retain_into(
+                            client,
+                            gr_chan,
+                            Some((gpu, space_id)),
+                            &mut gr_info,
+                        );
+
+                        drop_client(gpu, client);
+                        (ce_ret, ce_info, ce_bind, ce_stop, gr_ret, gr_info)
+                    })
+                },
+            );
+
+        assert_eq!(ce_ret, Some(0));
+        assert_eq!(ce_info.token, (u64::from(client) << 32) | u64::from(ce_chan));
+        assert_eq!(ce_info.runlist_id, 4);
+        assert_eq!(ce_info.tsg, None);
+        assert_eq!(ce_info.resource_count, 0);
+        assert_eq!(ce_bind, Some(0));
+        assert_eq!(ce_stop, Some(ChannelStop::Stopped));
+
+        assert_eq!(gr_ret, Some(0));
+        assert_eq!(gr_info.token, (u64::from(client) << 32) | u64::from(gr_chan));
+        assert_eq!(gr_info.runlist_id, 0);
+        assert_eq!(gr_info.tsg, Some(0));
+        assert_eq!(gr_info.resource_count, 3);
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn ga10x_retain_writes_work_submit_token_notifier_for_standalone_ce() {
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        let gpu = crate::rmapi_node::add_test_gpu(test_node.node, 7, 0x2684, 0x1920_00a1);
+        let owner = 0xdead_ce02u64;
+        let client = 0xc1e0_ce02u32;
+        let device = 0x0080_ce02u32;
+        let ce_chan = 0xc56f_ce03u32;
+        let bad_chan = 0xc56f_ce04u32;
+        let no_db_chan = 0xc56f_ce05u32;
+        let err_mem = 0x5c00_ce01u32;
+        let err_base = 0x2000_0000u64;
+
+        // SAFETY: `test_node` exclusively owns this initialized `Node` under `_lock`.
+        let node = unsafe { &mut *test_node.node };
+        let space_id = test_setup_uvm_retain_client_device(node, owner, 4267, client, device);
+
+        // One 4 KiB coherent test page backing `hObjectError` (first four 16-byte slots checked).
+        let mut notif_words = [0u32; 1024];
+        let mut no_db_words = [0u32; 1024];
+        let (ce_ret, ce_info, bad_ret, bad_info, no_db_ret, no_db_info) =
+            crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.test_set_ram_backing(
+                        err_base,
+                        1,
+                        core::ptr::null_mut(),
+                        notif_words.as_mut_ptr().cast::<u8>(),
+                        false,
+                    );
+
+                    g.runlist[0x0b] = 4;
+                    g.runlist_valid[0x0b] = true;
+                    g.runlist[0x0c] = 5;
+                    g.runlist_valid[0x0c] = false;
+
+                    // Standalone CE channel with valid `hObjectError` backing (`notif_index` 0 -> slot 1).
+                    g.objs.test_seed_chan_uvm(
+                        0, client, device, ce_chan, 0, 0x0b, device, 17, 0x4_0000,
+                    );
+                    g.objs.test_seed_chan_err_vram(0, err_mem, err_base, 64);
+
+                    // Standalone CE channel whose `err_pa` lies outside the mapped backing -> notifier write fails.
+                    g.objs.test_seed_chan_uvm(
+                        1, client, device, bad_chan, 0, 0x0b, device, 18, 0x8_0000,
+                    );
+                    g.objs
+                        .test_seed_chan_err_vram(1, err_mem, err_base + 0x1000, 64);
+
+                    // Standalone CE channel on an engine without an observed doorbell (`Ok(None)`).
+                    g.objs.test_seed_chan_uvm(
+                        2, client, device, no_db_chan, 0, 0x0c, device, 19, 0xc_0000,
+                    );
+                    g.objs.test_seed_chan_err_vram(2, err_mem, err_base, 64);
+
+                    for ch in [ce_chan, bad_chan, no_db_chan] {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: device,
+                            object: ch,
+                            class: 0xc56f,
+                            ..EMPTY
+                        }));
+                    }
+
+                    let mut ce_info = test_empty_channel_info();
+                    let ce_ret =
+                        ga10x_retain_into(client, ce_chan, Some((gpu, space_id)), &mut ce_info);
+
+                    let mut bad_info = test_empty_channel_info();
+                    let bad_ret =
+                        ga10x_retain_into(client, bad_chan, Some((gpu, space_id)), &mut bad_info);
+
+                    g.mem.test_set_ram_backing(
+                        err_base,
+                        1,
+                        core::ptr::null_mut(),
+                        no_db_words.as_mut_ptr().cast::<u8>(),
+                        false,
+                    );
+                    let mut no_db_info = test_empty_channel_info();
+                    let no_db_ret = ga10x_retain_into(
+                        client,
+                        no_db_chan,
+                        Some((gpu, space_id)),
+                        &mut no_db_info,
+                    );
+
+                    drop_client(gpu, client);
+                    (ce_ret, ce_info, bad_ret, bad_info, no_db_ret, no_db_info)
+                })
+            });
+
+        assert_eq!(ce_ret, Some(0));
+        assert_eq!(ce_info.runlist_id, 4);
+        assert_eq!(ce_info.tsg, None);
+        assert_eq!(ce_info.resource_count, 0);
+        // Slot 0 (RC error notifier) and slots 2..3 must remain untouched; slot 1 carries
+        // `[timeStamp=0, info32=token, info16=0 | status=0xffff]` (`0xffff_0000` LE).
+        assert_eq!(&notif_words[0..4], &[0, 0, 0, 0]);
+        assert_eq!(notif_words[4], 0);
+        assert_eq!(notif_words[5], 0);
+        assert_eq!(notif_words[6], (4u32 << 16) | 17u32);
+        assert_eq!(notif_words[7], 0xffff_0000);
+        assert_eq!(&notif_words[8..16], &[0; 8]);
+
+        assert_eq!(bad_ret, Some(ST_INVALID_STATE));
+        assert_eq!(bad_info.token, 0);
+
+        assert_eq!(no_db_ret, Some(0));
+        assert_eq!(no_db_info.runlist_id, 5);
+        assert_eq!(no_db_info.tsg, None);
+        assert_eq!(&no_db_words[..16], &[0; 16]);
     }
 }

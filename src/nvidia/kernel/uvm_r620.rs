@@ -1110,4 +1110,80 @@ mod tests {
             assert!(slot_of(g.gpu_id).is_none());
         });
     }
+
+    #[test]
+    fn standalone_ce_channel_enters_and_leaves_instance_table() {
+        let gpu_id = 0x0007_ce02u32;
+        let client = 0xc1e0_ce02u32;
+        let device = 0x0080_ce02u32;
+        let ce_chan = 0xc56f_ce02u32;
+        let va_space = 0x1234_5000u64;
+        let token = (u64::from(client) << 32) | u64::from(ce_chan);
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                // SAFETY: ServiceState, Work and InstanceTable are valid all-zero (as in `link`).
+                let svc = Heap::into_raw(unsafe { Heap::<Service>::zeroed() }.unwrap());
+                let slot = publish(g, svc);
+                g.runlist[0x0b] = 4;
+                g.runlist_valid[0x0b] = true;
+                g.gr_max_subctx = 64;
+
+                g.objs.test_seed_chan_uvm(
+                    0, client, device, ce_chan, 0, 0x0b, device, 21, 0x9_0000,
+                );
+
+                assert!(channel_retained(g, client, ce_chan, va_space));
+                {
+                    let _lock = FaultService::lock();
+                    // SAFETY: `svc` stays allocated until `withdraw`, and `FaultService::lock()` serializes access.
+                    let table = unsafe { &(*svc).table };
+                    assert_eq!(table.entries().len(), 1);
+                    let entry = table.entries()[0];
+                    assert_eq!(entry.inst_ptr, 0x9_0000);
+                    assert_eq!(entry.runlist, 4);
+                    assert_eq!(entry.tsg_id, 0);
+                    assert!(!entry.in_subctx);
+                    assert_eq!(entry.tsg_max_subctx, 0);
+                    assert_eq!(entry.va_space, va_space);
+                    assert_eq!(entry.chid, 21);
+                    assert!(!table.gr[0]);
+                    // SAFETY: same lock and lifetime as `table` above.
+                    assert!(unsafe { !(*svc).st.flush_owed });
+                }
+
+                // Unregister via `channel_released` removes the standalone CE channel cleanly
+                // without scheduling a GR replayable buffer flush.
+                channel_released(gpu_id, va_space, token);
+                {
+                    let _lock = FaultService::lock();
+                    // SAFETY: `svc` stays allocated until `withdraw`, and `FaultService::lock()` serializes access.
+                    unsafe {
+                        assert_eq!((*svc).table.entries().len(), 0);
+                        assert!(!(*svc).st.flush_owed);
+                    }
+                }
+
+                // Re-retain and destroy via `obj_free` -> `channel_gone_registration` also removes cleanly.
+                assert!(channel_retained(g, client, ce_chan, va_space));
+                {
+                    let _lock = FaultService::lock();
+                    // SAFETY: `svc` stays allocated until `withdraw`, and `FaultService::lock()` serializes access.
+                    assert_eq!(unsafe { (*svc).table.entries().len() }, 1);
+                }
+                crate::ga10x_objects::obj_free(g, client, ce_chan);
+                {
+                    let _lock = FaultService::lock();
+                    // SAFETY: `svc` stays allocated until `withdraw`, and `FaultService::lock()` serializes access.
+                    unsafe {
+                        assert_eq!((*svc).table.entries().len(), 0);
+                        assert!(!(*svc).st.flush_owed);
+                    }
+                }
+
+                withdraw(slot);
+            });
+        });
+    }
 }
