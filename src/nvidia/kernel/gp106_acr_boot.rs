@@ -1052,6 +1052,7 @@ fn load_and_start_hs_falcon(
     base: u32,
     img_bytes: &[u8],
     layout: hs::Layout,
+    before_start: impl FnOnce(&mut LockedGpuRegisters),
 ) -> Result<(), i32> {
     let l = layout.0;
     {
@@ -1064,6 +1065,7 @@ fn load_and_start_hs_falcon(
     guard.write(base + 0x40, ACR_SENTINEL_MB0)?;
     guard.write(base + 0x44, 0)?;
     guard.write(base + 0x104, 0)?;
+    before_start(guard);
     guard.write(base + 0x100, 0x2)?;
     Ok(())
 }
@@ -1553,17 +1555,23 @@ fn pulse_nvdec_pmc_reset_io<I: RegisterIo, F: FnMut()>(
     io.write32(PMC_ENABLE, pmc_now & !PMC_ENABLE_NVDEC)
         .map_err(|_| -5)?;
     // Once NVDEC is disabled, always attempt to re-enable it even if the
-    // intermediate flush read fails or returns a PRI-fault word so NVDEC is
-    // never left gated on error.
+    // intermediate flush read fails, returns a PRI-fault word, or shows
+    // `PMC_ENABLE_NVDEC` failed to clear, so NVDEC is never left gated on error.
     let disable_flush = read_checked_u32_io(io, PMC_ENABLE);
     delay_5us();
     let enable_write = io
         .write32(PMC_ENABLE, pmc_now | PMC_ENABLE_NVDEC)
         .map_err(|_| -5);
     let enable_flush = read_checked_u32_io(io, PMC_ENABLE);
-    let _ = disable_flush?;
+    let disable_word = disable_flush?;
+    if (disable_word & PMC_ENABLE_NVDEC) != 0 {
+        return Err(-5);
+    }
     enable_write?;
-    let _ = enable_flush?;
+    let enable_word = enable_flush?;
+    if (enable_word & PMC_ENABLE_NVDEC) == 0 {
+        return Err(-5);
+    }
     Ok(())
 }
 
@@ -1602,15 +1610,14 @@ fn run_pmu_hs_acr_unload(
 
     reset_falcon_engctl(guard, PMU_BASE, 10)?;
     guard.write(PMU_BASE + 0x10c, 0)?;
-    // Track standalone PMU execution before starting HS unload so any failure that
-    // cannot confirm PMU halt and HS exit keeps `pmu_unresolved` set, preventing
-    // fallback or next-open WPR1 descriptor checks from clearing recovery early.
-    {
-        let mut rec = guard.gp104_pmu_i2c_recovery();
+    // Track standalone PMU execution immediately before the `STARTCPU` write (after
+    // IMEM/DMEM transfer succeeds) so pre-launch transfer failures never latch
+    // `pmu_unresolved`, while any failure once started retains it until confirmed.
+    load_and_start_hs_falcon(guard, PMU_BASE, img_bytes, layout, |g| {
+        let mut rec = g.gp104_pmu_i2c_recovery();
         rec.set_pmu_unresolved(true);
-        guard.set_gp104_pmu_i2c_recovery(rec);
-    }
-    load_and_start_hs_falcon(guard, PMU_BASE, img_bytes, layout)?;
+        g.set_gp104_pmu_i2c_recovery(rec);
+    })?;
 
     let (_, _, _, halted) = {
         let mut io = LockedIo { guard };
@@ -1755,17 +1762,25 @@ fn run_sec2_hs_acr(
         guard.write(SEC2_EMEMD0, 0).map_err(Stage1Error::stopped)?;
     }
 
-    // Record WPR1 ownership and unconfirmed SEC2 execution before starting SEC2 HS ACR
-    // so any subsequent failure or teardown path retains both obligations until SEC2
-    // halt + HS exit and WPR1 release are confirmed.
-    {
-        let mut rec = guard.gp104_pmu_i2c_recovery();
+    // Record WPR1 ownership and unconfirmed SEC2 execution immediately before the
+    // `STARTCPU` write (after IMEM/DMEM/mailbox/BOOTVEC transfers succeed) so a
+    // pre-launch transfer error never fabricates `wpr_owned = true`, while any
+    // failure once `STARTCPU` is issued retains both obligations until confirmed.
+    let mut started = false;
+    load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout, |g| {
+        let mut rec = g.gp104_pmu_i2c_recovery();
         rec.set_wpr_obligation(true);
         rec.set_stage1_sec2_unresolved(true);
-        guard.set_gp104_pmu_i2c_recovery(rec);
-    }
-    load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout)
-        .map_err(Stage1Error::unconfirmed_sec2)?;
+        g.set_gp104_pmu_i2c_recovery(rec);
+        started = true;
+    })
+    .map_err(|errno| {
+        if started {
+            Stage1Error::unconfirmed_sec2(errno)
+        } else {
+            Stage1Error::stopped(errno)
+        }
+    })?;
 
     let (elapsed_us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
@@ -2178,7 +2193,9 @@ pub(crate) fn run_stage1_acr(
     ) {
         Ok(res) => Ok(Some(res)),
         Err(err) => {
-            if err.sec2_stopped {
+            if !guard.gp104_pmu_i2c_recovery().wpr_owned() {
+                guard.release_gp104_recovery_if_clean();
+            } else if err.sec2_stopped {
                 let unlocked = {
                     let mut io = LockedIo { guard };
                     read_wpr1_region_checked_io(&mut io)
@@ -2517,25 +2534,37 @@ pub(crate) mod tests {
         }
     }
 
-    fn make_test_pack(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+    pub(crate) fn make_test_pack_with_payloads(entries: &[(u32, u32, u32, &[u8])]) -> Vec<u8> {
         let prefix = 48usize;
         let rec_sz = 64usize;
         let table_end = prefix + rec_sz * entries.len();
-        let mut buf = std::vec![0u8; table_end + 16];
+        let mut buf = std::vec![0u8; table_end];
         buf[0..8].copy_from_slice(&nv_rs_core::gpu::firmware_pack::MAGIC);
         buf[8..12].copy_from_slice(&nv_rs_core::gpu::firmware_pack::VERSION.to_le_bytes());
         buf[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
-        for (i, &(descriptor, bundle, tag)) in entries.iter().enumerate() {
+        for (i, &(descriptor, bundle, tag, payload)) in entries.iter().enumerate() {
+            let off = buf.len() as u32;
+            let len = payload.len() as u32;
+            buf.extend_from_slice(payload);
             let base = prefix + i * rec_sz;
             buf[base..base + 4].copy_from_slice(&descriptor.to_le_bytes());
             buf[base + 4..base + 8].copy_from_slice(&bundle.to_le_bytes());
             buf[base + 8..base + 12].copy_from_slice(&tag.to_le_bytes());
-            buf[base + 12..base + 16].copy_from_slice(&4u32.to_le_bytes()); // decoded_size
-            buf[base + 16..base + 20].copy_from_slice(&4u32.to_le_bytes()); // stored_size
+            buf[base + 12..base + 16].copy_from_slice(&len.to_le_bytes()); // decoded_size
+            buf[base + 16..base + 20].copy_from_slice(&len.to_le_bytes()); // stored_size
             buf[base + 20..base + 24].copy_from_slice(&0u32.to_le_bytes()); // flags (uncompressed)
-            buf[base + 24..base + 28].copy_from_slice(&(table_end as u32).to_le_bytes());
+            buf[base + 24..base + 28].copy_from_slice(&off.to_le_bytes());
         }
         buf
+    }
+
+    fn make_test_pack(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+        const DUMMY: [u8; 4] = [0u8; 4];
+        let with_payloads: Vec<(u32, u32, u32, &[u8])> = entries
+            .iter()
+            .map(|&(descriptor, bundle, tag)| (descriptor, bundle, tag, &DUMMY[..]))
+            .collect();
+        make_test_pack_with_payloads(&with_payloads)
     }
 
     pub(crate) fn make_bl_blob(entry_tag: u32, bl_bytes: u32, payload: &[u8]) -> Vec<u8> {
@@ -3551,6 +3580,8 @@ pub(crate) mod tests {
         // Post-reset SCTL still in HS mode (or PRI fault) fails closed after re-enable.
         let mut stuck = MockIo::new(&[
             (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (PMC_ENABLE, 0x1),
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
             (NVDEC_BASE + 0x240, 0x2),
         ]);
         assert_eq!(
@@ -3565,6 +3596,8 @@ pub(crate) mod tests {
         // Clean HS exit succeeds and toggles NVDEC off then back on.
         let mut ok_io = MockIo::new(&[
             (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (PMC_ENABLE, 0x1),
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
             (NVDEC_BASE + 0x240, 0x0),
         ]);
         assert_eq!(
@@ -3573,6 +3606,32 @@ pub(crate) mod tests {
         );
         assert_eq!(
             ok_io.writes,
+            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
+        );
+
+        // Silently dropped disable write (`PMC_ENABLE_NVDEC` stays set on `disable_flush`)
+        // must still attempt re-enable and return `Err(-5)`.
+        let mut dropped_dis = MockIo::new(&[
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+        ]);
+        assert_eq!(pulse_nvdec_pmc_reset_io(&mut dropped_dis, || {}), Err(-5));
+        assert_eq!(
+            dropped_dis.writes,
+            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
+        );
+
+        // Silently dropped re-enable write (`PMC_ENABLE_NVDEC` stays clear on `enable_flush`)
+        // must fail closed with `Err(-5)`.
+        let mut dropped_en = MockIo::new(&[
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (PMC_ENABLE, 0x1),
+            (PMC_ENABLE, 0x1),
+        ]);
+        assert_eq!(pulse_nvdec_pmc_reset_io(&mut dropped_en, || {}), Err(-5));
+        assert_eq!(
+            dropped_en.writes,
             std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
         );
 

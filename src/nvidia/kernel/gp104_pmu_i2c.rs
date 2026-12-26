@@ -2514,6 +2514,7 @@ mod tests {
             fn fixture_gp104_flush_writes_count() -> u32;
             fn fixture_gp104_last_nonzero_flush_word() -> u32;
             fn fixture_gp104_set_stage1_sim(on: bool, pmu_sctl: u32);
+            fn fixture_gp104_set_fail_write_offset(off: u64);
             fn fixture_gp104_sec2_starts_count() -> u32;
             fn fixture_gp104_pmu_unloads_count() -> u32;
             fn fixture_gp104_pmu_pri_resets_count() -> u32;
@@ -4678,7 +4679,9 @@ mod tests {
         /// suppression -> clean WPR1 retirement & flush-page DMA release fixture.
         #[test]
         fn gp106_stage1_integrated_success_suppresses_pmu_reset_and_retires_cleanly() {
-            use crate::gp106_acr_boot::tests::{make_bl_blob, make_hs_blob, make_lsf_sig};
+            use crate::gp106_acr_boot::tests::{
+                make_bl_blob, make_hs_blob, make_lsf_sig, make_test_pack_with_payloads,
+            };
             use nv_rs_core::gpu::{gp106_wpr, wpr_blob};
 
             fn make_loader_record() -> std::vec::Vec<u8> {
@@ -4698,28 +4701,6 @@ mod tests {
                 rec
             }
 
-            fn make_runtime_pack(records: &[(u32, &[u8])]) -> std::vec::Vec<u8> {
-                let prefix = 48usize;
-                let rec_sz = 64usize;
-                let table_end = prefix + rec_sz * records.len();
-                let mut buf = std::vec![0u8; table_end];
-                buf[0..8].copy_from_slice(&nv_rs_core::gpu::firmware_pack::MAGIC);
-                buf[8..12]
-                    .copy_from_slice(&nv_rs_core::gpu::firmware_pack::VERSION.to_le_bytes());
-                buf[12..16].copy_from_slice(&(records.len() as u32).to_le_bytes());
-                for (i, &(desc, payload)) in records.iter().enumerate() {
-                    let off = buf.len() as u32;
-                    let len = payload.len() as u32;
-                    buf.extend_from_slice(payload);
-                    let base = prefix + i * rec_sz;
-                    buf[base..base + 4].copy_from_slice(&desc.to_le_bytes());
-                    buf[base + 12..base + 16].copy_from_slice(&len.to_le_bytes());
-                    buf[base + 16..base + 20].copy_from_slice(&len.to_le_bytes());
-                    buf[base + 24..base + 28].copy_from_slice(&off.to_le_bytes());
-                }
-                buf
-            }
-
             let mut bl_payload = std::vec![0xaa; 256];
             bl_payload[0] = 0x55;
             let fecs_bl = make_bl_blob(1, 256, &bl_payload);
@@ -4732,13 +4713,13 @@ mod tests {
             let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
             let loader_rec = make_loader_record();
             let ls_img = [0x77u8; 512];
-            let runtime_pack = make_runtime_pack(&[
-                (gp106_wpr::PMU_SIGNATURE, &pmu_sig),
-                (gp106_wpr::PMU_LOADER, &loader_rec),
-                (gp106_wpr::PMU_IMAGE, &ls_img),
-                (gp106_wpr::SEC2_SIGNATURE, &sec2_sig),
-                (gp106_wpr::SEC2_LOADER, &loader_rec),
-                (gp106_wpr::SEC2_IMAGE, &ls_img),
+            let runtime_pack = make_test_pack_with_payloads(&[
+                (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+                (gp106_wpr::PMU_LOADER, 0, 0, &loader_rec),
+                (gp106_wpr::PMU_IMAGE, 0, 0, &ls_img),
+                (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+                (gp106_wpr::SEC2_LOADER, 0, 0, &loader_rec),
+                (gp106_wpr::SEC2_IMAGE, 0, 0, &ls_img),
             ]);
             let acr_load = make_hs_blob(&[0xdu8; 16], &[0x5au8; 16], 0x40, 0x500);
             let acr_unload = make_hs_blob(&[0xdu8; 16], &[0x5au8; 16], 0x40, 0x500);
@@ -4751,6 +4732,20 @@ mod tests {
             info.boot0 = 0x1360_00a1;
             info.boot42 = 0x1360_0000;
 
+            let files: &[(&[u8], &[u8])] = &[
+                (b"nvidia/gp106/gr/fecs_bl.bin\0", &fecs_bl),
+                (b"nvidia/gp106/gr/fecs_inst.bin\0", &gr_inst),
+                (b"nvidia/gp106/gr/fecs_data.bin\0", &gr_data),
+                (b"nvidia/gp106/gr/fecs_sig.bin\0", &fecs_sig),
+                (b"nvidia/gp106/gr/gpccs_bl.bin\0", &gpccs_bl),
+                (b"nvidia/gp106/gr/gpccs_inst.bin\0", &gr_inst),
+                (b"nvidia/gp106/gr/gpccs_data.bin\0", &gr_data),
+                (b"nvidia/gp106/gr/gpccs_sig.bin\0", &gpccs_sig),
+                (b"nvidia/gp106/acr/ucode_load.bin\0", &acr_load),
+                (b"nvidia/gp106/acr/ucode_unload.bin\0", &acr_unload),
+                (b"nvidia-rs/580.178.04/gp104-runtime.fw\0", &runtime_pack),
+            ];
+
             // Exercise both PMU SCTL = 0x1 (LS active + HS exited -> suppress PMU reset)
             // and control PMU SCTL = 0x3 (HS bit still asserted -> do NOT suppress PMU reset).
             for &(pmu_sctl, expected_pmu_resets) in &[(0x1u32, 0u32), (0x3u32, 1u32)] {
@@ -4761,19 +4756,6 @@ mod tests {
                     FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
                     fixture_firmware_clear_paths();
                     fixture_firmware_set(core::ptr::null(), 0);
-                    let files: &[(&[u8], &[u8])] = &[
-                        (b"nvidia/gp106/gr/fecs_bl.bin\0", &fecs_bl),
-                        (b"nvidia/gp106/gr/fecs_inst.bin\0", &gr_inst),
-                        (b"nvidia/gp106/gr/fecs_data.bin\0", &gr_data),
-                        (b"nvidia/gp106/gr/fecs_sig.bin\0", &fecs_sig),
-                        (b"nvidia/gp106/gr/gpccs_bl.bin\0", &gpccs_bl),
-                        (b"nvidia/gp106/gr/gpccs_inst.bin\0", &gr_inst),
-                        (b"nvidia/gp106/gr/gpccs_data.bin\0", &gr_data),
-                        (b"nvidia/gp106/gr/gpccs_sig.bin\0", &gpccs_sig),
-                        (b"nvidia/gp106/acr/ucode_load.bin\0", &acr_load),
-                        (b"nvidia/gp106/acr/ucode_unload.bin\0", &acr_unload),
-                        (b"nvidia-rs/580.178.04/gp104-runtime.fw\0", &runtime_pack),
-                    ];
                     for &(path, bytes) in files {
                         fixture_firmware_register(path.as_ptr(), bytes.as_ptr(), bytes.len());
                     }
@@ -4845,6 +4827,102 @@ mod tests {
                     assert_ne!(last_nonzero_flush, 0);
                     assert_eq!(final_flush, 0);
                     assert!(recovery_clean);
+                    assert_eq!(live_dma, 0);
+                    assert_eq!(pci_close, 0);
+                    assert_eq!(pins, 0);
+                }
+            }
+
+            // Fault injection: pre-launch SEC2 IMEM (`0x87180`) or DMEM (`0x871c0`)
+            // write failure before `STARTCPU (0x87100 = 0x2)` must NEVER record
+            // `wpr_owned` or `stage1_sec2_unresolved`, must release recovery + flush
+            // DMA cleanly, and must still reject a later foreign locked WPR1 with `-16`.
+            for &fail_off in &[0x87180u64, 0x871c0u64] {
+                // SAFETY: serialized host fixture with synthetic firmware pointers valid for loop body.
+                unsafe {
+                    LOCK_HELD.store(false, AtomicOrdering::Release);
+                    FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                    FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                    fixture_firmware_clear_paths();
+                    fixture_firmware_set(core::ptr::null(), 0);
+                    for &(path, bytes) in files {
+                        fixture_firmware_register(path.as_ptr(), bytes.as_ptr(), bytes.len());
+                    }
+
+                    fixture_gp104_enable(info.boot0, 0x2, 0x206, true);
+                    fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                    fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
+                    fixture_gp104_set_stage1_sim(true, 0x1);
+                    fixture_gp104_set_fail_write_offset(fail_off);
+
+                    let mut storage = core::mem::MaybeUninit::uninit();
+                    let pci = fixture_pci_create();
+                    let gpu = storage.as_mut_ptr();
+                    assert_eq!(
+                        nv_rs_gpu_prepare_owned(
+                            pci,
+                            &info,
+                            gpu,
+                            pci,
+                            Some(test_destroy),
+                            Some(test_retry),
+                            Some(test_lock),
+                            Some(test_unlock),
+                        ),
+                        0
+                    );
+                    assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                    let mut reg_key = crate::gpu_registry::Key::invalid();
+                    assert_eq!(
+                        crate::gpu_registry::nv_rs_gpu_registry_publish(gpu, pci, &mut reg_key),
+                        0
+                    );
+                    let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                    fixture_gp104_reset_counters();
+
+                    let boot_res = crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                        &lease,
+                        gp106_profile,
+                        1,
+                        true,
+                    );
+                    let rec = lease.gp104_pmu_i2c_recovery();
+                    let sec2_starts = fixture_gp104_sec2_starts_count();
+                    let pmu_unloads = fixture_gp104_pmu_unloads_count();
+                    assert_eq!(boot_res, Err(-5));
+                    assert_eq!(sec2_starts, 0);
+                    assert_eq!(pmu_unloads, 0);
+                    assert!(!rec.wpr_owned());
+                    assert!(!rec.stage1_sec2_unresolved());
+                    assert!(rec.is_clean());
+
+                    // A subsequent foreign locked WPR1 must still be rejected as foreign
+                    // (`-EBUSY`), never misclassified as driver-owned and unloaded.
+                    fixture_gp104_set_fail_write_offset(0);
+                    fixture_gp104_set_wpr_words(0xf0, 0xc0, 0x017f_c000, 0x017f_c000);
+                    assert_eq!(
+                        crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                            &lease,
+                            gp106_profile,
+                            1,
+                            true,
+                        ),
+                        Err(-16)
+                    );
+                    assert_eq!(fixture_gp104_pmu_unloads_count(), 0);
+
+                    drop(lease);
+                    assert_eq!(
+                        crate::gpu_registry::nv_rs_gpu_registry_retire(gpu, &reg_key),
+                        0
+                    );
+                    nv_rs_gpu_release_driver(gpu);
+                    fixture_pci_remove(pci);
+                    let pci_close = fixture_pci_close(pci);
+                    let pins = fixture_module_pins();
+                    let live_dma = fixture_live_dma();
+                    fixture_gp104_disable();
+                    fixture_firmware_clear_paths();
                     assert_eq!(live_dma, 0);
                     assert_eq!(pci_close, 0);
                     assert_eq!(pins, 0);
