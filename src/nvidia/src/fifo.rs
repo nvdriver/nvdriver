@@ -7,6 +7,7 @@ pub mod init;
 pub mod kepler_bus_irq_1100;
 pub mod kepler_channel;
 pub mod kepler_channel_group;
+pub mod kepler_channel_lifecycle;
 pub mod kepler_pfifo_2a04;
 pub mod kepler_pfifo_2a08;
 pub mod kepler_ramfc;
