@@ -14,12 +14,17 @@
 //!   `gp107_gr.rs` (`nvkm/engine/gr/gf100.c` `gf100_gr_init`).
 //! - LCE `i` status `0x104410 + 0x80 * i`, bit 1 `NONBLOCKPIPE`, write 1 to clear; enable
 //!   `0x10440c + 0x80 * i` (`nvkm/engine/ce/gp100.c` `gp100_ce_intr`).
+//! - PFIFO has bit 8 in both trees. In the non-stall one it reports a channel's own interrupt method, with which OpenGL
+//!   and Vulkan end their frames: `0x2100` bit 31, enabled there by `0x2528`. Stock acknowledges the bit and notifies the
+//!   HOST engine, `NV2080_NOTIFIERS_FIFO_EVENT_MTHD` (580.178.04 `_nv027982rm`, `_nv028247rm` [A]; `0x2528` =
+//!   `0x80000000` on a GTX 1070 [O]).
 //! - MSI re-arm `NV_XVE` `0x88704 = 0` (`nvkm/subdev/pci/gp100.c` `gp100_pci_msi_rearm`).
 
 use crate::fifo::init::{pbdma_count, PBDMA_COUNT_REG};
 use crate::fifo::load::INTERRUPT_ENABLE;
 use crate::gpu::gv100_irq_service::{
-    PFIFO_INTR_0_PBDMA_INTR, PPBDMA_INTR_0_DEVICE, PPBDMA_INTR_EN_0_BASE, PPBDMA_STRIDE,
+    PFIFO_INTR_0, PFIFO_INTR_0_CHANNEL_INTR, PFIFO_INTR_0_PBDMA_INTR, PMC_BIT_PFIFO,
+    PPBDMA_INTR_0_DEVICE, PPBDMA_INTR_EN_0_BASE, PPBDMA_STRIDE,
 };
 
 pub const PMC_INTR_STALL: u32 = 0x100;
@@ -38,6 +43,8 @@ pub const CE_INTR_ENABLE: u32 = 0x10_440c;
 pub const CE_INTR_STATUS: u32 = 0x10_4410;
 pub const CE_STRIDE: u32 = 0x80;
 pub const NONSTALL_BIT: u32 = 2;
+/// Which bits of `0x2100` PFIFO reports in the non-stall tree.
+pub const PFIFO_INTR_EN_NONSTALL: u32 = 0x2528;
 pub const MAX_LCE: usize = 9;
 /// GP102 exposes CE0..CE3 (2 shared GRCEs + 2 async CEs, matching `kernel_ce::default_for_arch`).
 pub const GP102_CE_PRESENT: u32 = 0x0f;
@@ -46,6 +53,8 @@ pub const SLOT_GR0: u32 = 0;
 pub const fn slot_of_lce(lce: usize) -> u32 {
     1 + lce as u32
 }
+/// The HOST engine (`SLOT_FIFO` of `kernel/ga10x_events.rs`).
+pub const SLOT_FIFO: u32 = 28;
 
 pub const STORM_WINDOW_NS: u64 = 100_000_000;
 pub const STORM_LIMIT: u32 = 20_000;
@@ -113,11 +122,49 @@ pub struct Routing {
     pub ce_bit: [u32; MAX_LCE],
 }
 
+/// A source of the non-stall tree. `bit` of the register `status` is set while it is pending; writing it acknowledges.
+#[derive(Clone, Copy)]
+struct Source {
+    /// Mask of its bit in the PMC tree.
+    pmc: u32,
+    status: u32,
+    bit: u32,
+    slot: u32,
+}
+
 impl Routing {
     pub const NONE: Self = Self {
         gr_bit: u32::MAX,
         ce_bit: [u32::MAX; MAX_LCE],
     };
+
+    /// The sources with a PMC bit, in the order of their service.
+    fn sources(&self) -> impl Iterator<Item = Source> + '_ {
+        let engine = |bit: u32, status, slot| Source {
+            pmc: 1u32.checked_shl(bit).unwrap_or(0),
+            status,
+            bit: NONSTALL_BIT,
+            slot,
+        };
+        let copy_engines = self.ce_bit.iter().enumerate().map(move |(lce, &bit)| {
+            engine(
+                bit,
+                CE_INTR_STATUS + CE_STRIDE * lce as u32,
+                slot_of_lce(lce),
+            )
+        });
+        let fifo = Source {
+            pmc: PMC_BIT_PFIFO,
+            status: PFIFO_INTR_0,
+            bit: PFIFO_INTR_0_CHANNEL_INTR,
+            slot: SLOT_FIFO,
+        };
+        [engine(self.gr_bit, GR_NONSTALL_STATUS, SLOT_GR0)]
+            .into_iter()
+            .chain(copy_engines)
+            .chain([fifo])
+            .filter(|source| source.pmc != 0)
+    }
 
     pub fn from_ptop(mut read: impl FnMut(u32) -> u32, ce_present: u32) -> Self {
         let mut r = Self::NONE;
@@ -156,18 +203,12 @@ impl Routing {
         r
     }
 
+    /// Every source, or none where PTOP names no engine: such a device can't be read.
     pub fn nonstall_mask(&self) -> u32 {
-        let mut m = if self.gr_bit < 32 {
-            1 << self.gr_bit
-        } else {
-            0
-        };
-        for &b in self.ce_bit.iter() {
-            if b < 32 {
-                m |= 1 << b;
-            }
+        match self.sources().fold(0, |mask, source| mask | source.pmc) {
+            PMC_BIT_PFIFO => 0,
+            mask => mask,
         }
-        m
     }
 
     pub fn gr_stall_mask(&self) -> u32 {
@@ -216,24 +257,15 @@ fn top_inner(
         return (t, true);
     }
     let p = raw & nonstall_mask;
-    let gr_pending = routing.gr_bit < 32 && p & (1 << routing.gr_bit) != 0;
-    let gr_status = if gr_pending {
-        let s = io.rd(GR_NONSTALL_STATUS);
-        if io.failed() || super::gr_golden::is_pri_error(s) {
+    // The slots whose status shows them pending.
+    let mut shown = 0;
+    for source in routing.sources().filter(|source| p & source.pmc != 0) {
+        let status = io.rd(source.status);
+        if io.failed() || super::gr_golden::is_pri_error(status) {
             return (t, true);
         }
-        s
-    } else {
-        0
-    };
-    let mut ce_status = [0u32; MAX_LCE];
-    for (i, &b) in routing.ce_bit.iter().enumerate() {
-        if b < 32 && p & (1 << b) != 0 {
-            let s = io.rd(CE_INTR_STATUS + CE_STRIDE * i as u32);
-            if io.failed() || super::gr_golden::is_pri_error(s) {
-                return (t, true);
-            }
-            ce_status[i] = s;
+        if status & source.bit != 0 {
+            shown |= 1 << source.slot;
         }
     }
     if stall_mask != 0 && stall & stall_mask != 0 {
@@ -251,37 +283,22 @@ fn top_inner(
         return (t, io.failed());
     }
     t.claimed = true;
-    if gr_pending {
-        if gr_status & NONSTALL_BIT != 0 {
-            io.wr(GR_NONSTALL_STATUS, NONSTALL_BIT);
-            if !io.failed() {
-                t.slots |= 1 << SLOT_GR0;
-            }
-        } else {
-            t.stuck |= 1 << routing.gr_bit;
+    let mut cleared = 0;
+    for source in routing.sources().filter(|source| p & source.pmc != 0) {
+        if shown & (1 << source.slot) == 0 {
+            t.stuck |= source.pmc;
+            continue;
         }
-    }
-    // A refused acknowledgement leaves that source and every later one
-    // unacknowledged: keep the slots already acknowledged, but do not
-    // record a source whose clear write did not reach BAR0.
-    if !io.failed() {
-        for (i, &b) in routing.ce_bit.iter().enumerate() {
-            if b >= 32 || p & (1 << b) == 0 {
-                continue;
-            }
-            let r = CE_INTR_STATUS + CE_STRIDE * i as u32;
-            if ce_status[i] & NONSTALL_BIT != 0 {
-                io.wr(r, NONSTALL_BIT);
-                if io.failed() {
-                    break;
-                }
-                t.slots |= 1 << slot_of_lce(i);
-            } else {
-                t.stuck |= 1 << b;
-            }
+        io.wr(source.status, source.bit);
+        // A refused acknowledgement leaves that source and every later one
+        // unacknowledged: keep the slots already acknowledged, but do not
+        // record a source whose clear write did not reach BAR0.
+        if io.failed() {
+            break;
         }
+        t.slots |= 1 << source.slot;
+        cleared |= source.pmc;
     }
-    let cleared = routing_bits_of_slots(routing, t.slots);
     t.stuck &= !cleared;
     if t.stuck != 0 {
         io.wr(PMC_INTR_EN_CLEAR_NONSTALL, t.stuck);
@@ -342,19 +359,6 @@ pub fn top_irq(
     (t, action)
 }
 
-fn routing_bits_of_slots(routing: &Routing, slots: u32) -> u32 {
-    let mut m = 0;
-    if slots & (1 << SLOT_GR0) != 0 && routing.gr_bit < 32 {
-        m |= 1 << routing.gr_bit;
-    }
-    for (i, &b) in routing.ce_bit.iter().enumerate() {
-        if b < 32 && slots & (1 << slot_of_lce(i)) != 0 {
-            m |= 1 << b;
-        }
-    }
-    m
-}
-
 pub fn rate_tick(start: u64, count: u32, now: u64, window_ns: u64, limit: u32) -> (u64, u32, bool) {
     if count == 0 || now < start || now - start >= window_ns {
         return (now, 1, false);
@@ -380,8 +384,9 @@ pub fn pack_source_enables(gr: u32, ce: [u32; 4]) -> u32 {
         | (ce[3] & 0x3f) << 24
 }
 
+/// The slots of the engines in bits 14:0, [`SLOT_FIFO`] in bit 15, and the number of listeners above.
 pub fn pack_seen(slots: u32, registered: u32) -> u32 {
-    (slots & 0xffff) | registered.min(0xffff) << 16
+    (slots & 0x7fff) | (slots >> SLOT_FIFO & 1) << 15 | registered.min(0xffff) << 16
 }
 
 /// Clears the PMC enable bits owned by this driver.
@@ -392,6 +397,14 @@ pub fn clear_owned(io: &mut impl Bar0, nonstall: u32, stall: u32) {
     if stall != 0 {
         io.wr(PMC_INTR_EN_CLEAR_STALL, stall);
     }
+}
+
+/// Has PFIFO report the interrupt methods of channels in the non-stall tree, or nothing there any more.
+pub fn report_channel_interrupts(io: &mut impl Bar0, on: bool) {
+    io.wr(
+        PFIFO_INTR_EN_NONSTALL,
+        if on { PFIFO_INTR_0_CHANNEL_INTR } else { 0 },
+    );
 }
 
 /// Has PFIFO report a PBDMA that waits with a software method ([`mode::SW_METHODS`]), or no PBDMA any more. Nothing else of

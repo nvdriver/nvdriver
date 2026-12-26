@@ -21,8 +21,8 @@ use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
-    PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
+    PFIFO_INTR_0_CHANNEL_INTR, PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT,
+    PFIFO_SCHED_ERROR_CTXSW_TIMEOUT, PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
     XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
@@ -6763,6 +6763,16 @@ impl LiveEngine {
         self.write_pascal_register(0x2100, 1 << 8).is_ok()
     }
 
+    /// What of `0x2100` a polled acknowledgement writes back: not the interrupt methods of channels
+    /// where `gp102_events` listens for them, or a program that waits for one is not woken.
+    fn pfifo_intr_to_ack(&self, pending: u32) -> u32 {
+        if self.has_gp107_graphics() {
+            pending & !PFIFO_INTR_0_CHANNEL_INTR
+        } else {
+            pending
+        }
+    }
+
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
@@ -6822,6 +6832,7 @@ impl LiveEngine {
             self.queue_pascal_mmu_faults();
         }
         if nv_rs_core::gpu::gr_golden::checked_pri_status(intr).is_some() {
+            let intr = self.pfifo_intr_to_ack(intr);
             let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr };
             if intr_ack != 0 {
                 self.wr32(0x2100, intr_ack);
@@ -10634,7 +10645,7 @@ impl LiveEngine {
             if (fifo & 1) != 0 {
                 let _ = self.rd32(0x252c);
             }
-            let fifo_w1c = fifo & !0x4000_0000;
+            let fifo_w1c = self.pfifo_intr_to_ack(fifo) & !0x4000_0000;
             if fifo_w1c != 0 {
                 self.wr32(0x2100, fifo_w1c);
             }
@@ -28552,6 +28563,28 @@ mod tests {
             }),
             "wrote to a PBDMA above the chip's count: {writes:x?}"
         );
+    }
+
+    /// The interrupt method of a channel is left to `gp102_events`, which wakes who waits for it.
+    #[test]
+    fn a_polled_clear_leaves_the_interrupt_method_of_a_channel_on_pascal() {
+        use crate::gp107_firmware::Gp107RuntimeResources;
+        for (graphics, acknowledged) in [
+            (Some(Gp107RuntimeResources::retirement_fixture()), 0x100),
+            (None, 0x8000_0100),
+        ] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.plain_regs.insert(0x2004, 1);
+                m.plain_regs.insert(0x2100, 0x8000_0100);
+            });
+            let mut eng = LiveEngine::new();
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+            eng.gp107_graphics = graphics;
+            eng.clear_pfifo_pbdma_intrs();
+            assert_eq!(mock_writes_to(0x2100), [acknowledged]);
+        }
     }
 
     #[test]

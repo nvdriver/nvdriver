@@ -54,7 +54,8 @@ impl Bar0 for Mock {
     }
     fn wr(&mut self, a: u32, v: u32) {
         self.writes.push((a, v));
-        if a == GR_NONSTALL_STATUS || (CE_INTR_STATUS..CE_INTR_STATUS + 9 * CE_STRIDE).contains(&a)
+        if [GR_NONSTALL_STATUS, PFIFO_INTR_0].contains(&a)
+            || (CE_INTR_STATUS..CE_INTR_STATUS + 9 * CE_STRIDE).contains(&a)
         {
             let cur = self.rd(a);
             self.regs.insert(a, cur & !v);
@@ -139,7 +140,7 @@ fn ptop_decodes_gr_and_gp102_present_lces_only() {
     assert!(r.ce_bit[4..].iter().all(|&b| b == u32::MAX));
     assert_eq!(
         r.nonstall_mask(),
-        1 << 12 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 10
+        1 << 12 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 10 | 1 << 8
     );
     assert_eq!(r.gr_stall_mask(), 1 << 12);
 }
@@ -171,6 +172,29 @@ fn top_clears_gr_and_ce_sources_and_reports_slots() {
     assert!(m.wrote(PMC_INTR_EN_CLEAR_NONSTALL).is_empty());
     assert!(m.wrote(PMC_INTR_EN_CLEAR_STALL).is_empty());
     assert!(m.wrote(MSI_REARM).is_empty());
+}
+
+/// With the interrupt method of a channel a frame of OpenGL ends. Everything else in PFIFO's status belongs to the stall tree.
+#[test]
+fn top_reports_the_interrupt_method_of_a_channel_as_the_host_engine() {
+    let r = routing();
+    let mut m = Mock::default();
+    report_channel_interrupts(&mut m, true);
+    assert_eq!(m.writes, [(0x2528, 0x8000_0000)]);
+    m.set(PMC_INTR_NONSTALL, 1 << 8);
+    m.set(PFIFO_INTR_0, 0xa000_0001);
+    let t = top(&mut m, &r, r.nonstall_mask(), 0);
+    assert!(t.claimed);
+    assert_eq!((t.slots, t.stuck, t.foreign), (1 << 28, 0, 0));
+    assert_eq!(m.wrote(PFIFO_INTR_0), [0x8000_0000]);
+    assert_eq!(m.rd(PFIFO_INTR_0), 0x2000_0001);
+    // Without the bit it is a source that shows nothing.
+    let t = top(&mut m, &r, r.nonstall_mask(), 0);
+    assert_eq!((t.slots, t.stuck), (0, 1 << 8));
+    assert_eq!(m.wrote(PMC_INTR_EN_CLEAR_NONSTALL), [1 << 8]);
+    m.writes.clear();
+    report_channel_interrupts(&mut m, false);
+    assert_eq!(m.writes, [(0x2528, 0)]);
 }
 
 #[test]
@@ -252,6 +276,7 @@ fn top_rejects_pri_error_reads_without_writes() {
         PMC_INTR_NONSTALL,
         GR_NONSTALL_STATUS,
         CE_INTR_STATUS + 3 * CE_STRIDE,
+        PFIFO_INTR_0,
     ] {
         for error in [0xbadf_1100, u32::MAX] {
             let mut m = Mock::default();
@@ -335,6 +360,7 @@ fn top_irq_returns_unclaimed_without_writes_when_bar0_read_fails() {
         PMC_INTR_NONSTALL,
         GR_NONSTALL_STATUS,
         CE_INTR_STATUS + 3 * CE_STRIDE,
+        PFIFO_INTR_0,
     ] {
         for log_trip in [false, true] {
             let mut m = Mock::default();
@@ -587,6 +613,7 @@ fn packing() {
         2 | (7 << 6) | (0x3f << 12) | (1 << 18) | (0x15 << 24)
     );
     assert_eq!(pack_seen(0b1011, 70_000), 0xffff_000b);
+    assert_eq!(pack_seen(1 << SLOT_FIFO | 0b1011, 2), 0x2_800b);
 }
 
 #[test]

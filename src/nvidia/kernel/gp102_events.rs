@@ -4,16 +4,16 @@
 //! `deactivate_runtime_checked` in `adapter_start.rs` (`serve_gp107_runtime`, GP102, and GP104
 //! with `gp104_runtime_boost=1`):
 //! - allocates one MSI vector (`nv_rs_irq_prepare`);
-//! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and the PMC stall bits (`0x160`) of
-//!   GR (`gp102_events` bit 1) and of PFIFO for software methods (bit 2);
+//! - enables PMC non-stall bits for GR, CE0..3 and PFIFO (`0x164`, `gp102_events` bit 0) and the
+//!   PMC stall bits (`0x160`) of GR (bit 1) and of PFIFO for software methods (bit 2);
 //! - top half clears non-stall sources, posts them through the fast non-stall table (leaving
 //!   only its remainder for the IRQ thread), masks its own stall bits and foreign enabled stall
 //!   bits, and re-arms MSI (`0x88704 = 0`);
 //! - `stop` closes the vector; the slot itself is freed by `release_stopped`, which
 //!   `deactivate_runtime_checked` calls under the node lock the deferred worker runs under;
 //! - IRQ thread runs `rmapi_node::service_gpu_interrupts` under a tried RM API node lock,
-//!   re-enables the stall bits once clear, and posts non-stall slots via
-//!   `nv_rs_rmapi_engine_events`.
+//!   re-enables the stall bits once clear, posts non-stall slots via `nv_rs_rmapi_engine_events`,
+//!   and runs the callbacks of kernel waiters that these found done.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -219,6 +219,16 @@ impl Entry {
 
     fn clear_owned(&self, io: &mut Io) {
         ns::clear_owned(io, self.owned_nonstall(), self.owned_stall());
+    }
+
+    /// Has PFIFO report what this slot listens for, or no longer.
+    fn report_pfifo(&self, io: &mut Io, on: bool) {
+        if self.owned_nonstall() & PMC_BIT_PFIFO != 0 {
+            ns::report_channel_interrupts(io, on);
+        }
+        if self.owned_stall() & PMC_BIT_PFIFO != 0 {
+            ns::report_sw_methods(io, on);
+        }
     }
 
     fn service_stall(&self) {
@@ -431,6 +441,8 @@ impl Entry {
             if p == 0 {
                 return;
             }
+            // The kernel's waiters for a semaphore need no node lock (`ga10x_events::post`).
+            crate::gsp_route::pump_fast_semsurf_waiters(gpu);
             // SAFETY: `gpu` is this slot's registered GPU id and `p` is a non-zero
             // pending slot mask; the C helper posts those slots and returns their count.
             let n = unsafe { nv_rs_rmapi_engine_events(gpu, p) };
@@ -602,6 +614,8 @@ unsafe extern "C" fn gp102_thread(ctx: *mut c_void, _vector: u32) {
         }
         if e.on.load(Ordering::Acquire) {
             e.post();
+            // The post queued the callbacks of waiters under the node lock; it is free now.
+            crate::gsp_route::nv_rs_gpu_dispatch_pending_kcbs();
         }
         if !e.rearm_stall() {
             e.flags.fetch_or(flags::STALL_PARKED, Ordering::Relaxed);
@@ -754,10 +768,10 @@ pub(crate) fn start(pci: *mut c_void) {
     }
     if want & mode::SW_METHODS != 0 {
         owned_stall |= PMC_BIT_PFIFO;
-        ns::report_sw_methods(&mut io, true);
     }
     e.owned_nonstall.store(owned_nonstall, Ordering::Release);
     e.owned_stall.store(owned_stall, Ordering::Release);
+    e.report_pfifo(&mut io, true);
     e.nonstall.store(owned_nonstall, Ordering::Release);
     let ce = [0u32, 1, 2, 3].map(|i| io.rd(ns::CE_INTR_ENABLE + ns::CE_STRIDE * i));
     let en0 = io.rd(ns::PMC_INTR_EN_STALL);
@@ -802,6 +816,7 @@ pub(crate) fn start(pci: *mut c_void) {
             e.irq.store(core::ptr::null_mut(), Ordering::Release);
         }
         e.clear_owned(&mut io);
+        e.report_pfifo(&mut io, false);
         // SAFETY: `pci` is the live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
         // The vector was live for a moment, so the deferred worker may be looking at the slot.
@@ -857,9 +872,7 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) -> i32 {
     let mut io = Io::new(pci);
     if !abandoned {
         e.clear_owned(&mut io);
-        if e.owned_stall() & PMC_BIT_PFIFO != 0 {
-            ns::report_sw_methods(&mut io, false);
-        }
+        e.report_pfifo(&mut io, false);
     }
     let mut fl = e.flags.load(Ordering::Relaxed);
     if e.stall_parked.load(Ordering::Relaxed) {

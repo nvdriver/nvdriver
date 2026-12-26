@@ -27,7 +27,7 @@ pub const PMC_BIT_PMU: u32 = 1 << 24; // 0x0100_0000
 pub const PMC_BIT_HUB: u32 = 1 << 9; // 0x0200 (MMU fault + Access Counter)
 pub const PMC_BIT_NVLINK: u32 = 1 << 28; // 0x1000_0000
 
-const PFIFO_INTR_0: u32 = 0x0000_2100;
+pub(crate) const PFIFO_INTR_0: u32 = 0x0000_2100;
 const PFIFO_INTR_RUNLIST: u32 = 0x0000_2a00;
 const PGRAPH_INTR: u32 = 0x0040_0100;
 const PGRAPH_EXCEPTION: u32 = 0x0040_0108;
@@ -850,6 +850,8 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
+pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_EN_0(0)` (`0x04010c`, stride `0x2000`): which bits of `INTR_0` PFIFO reports.
