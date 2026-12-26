@@ -1669,18 +1669,12 @@ pub(crate) fn gsp_ce_scrub_submit(
 }
 
 #[cfg(all(not(nv_rs_edu_guest), not(test)))]
-#[inline(never)]
-pub(crate) fn scrub_ce_memset_zero_gsp(
+fn with_live_scrub_io<R>(
     session: &mut LiveGspSession,
-    offset: u64,
-    bytes: u64,
-) -> GspCeScrubOutcome {
+    f: impl FnOnce(&mut GspBar1CeScrubState, &mut GspCeScrubWorkspace, &mut LiveScrubCeIo<'_>) -> R,
+) -> Option<R> {
     if session.workspace.is_null() {
-        return if session.ce_scrub.scrub_ce.retire_pending {
-            GspCeScrubOutcome::RetirePending
-        } else {
-            GspCeScrubOutcome::Fallback
-        };
+        return None;
     }
     let ws_ptr = session.workspace;
     // SAFETY: `ws_ptr` is the separate heap-allocated `GspWorkspace` owned by this active
@@ -1688,7 +1682,26 @@ pub(crate) fn scrub_ce_memset_zero_gsp(
     // guaranteed by `&mut LiveGspSession` under `nv_rs_rmapi_lock`.
     let ws = unsafe { &mut *ws_ptr };
     let (mut io, state, ce_ws) = split_live_scrub_io(session, ws);
-    scrub_ce_memset_zero_with(state, ce_ws, &mut io, offset, bytes)
+    Some(f(state, ce_ws, &mut io))
+}
+
+#[cfg(all(not(nv_rs_edu_guest), not(test)))]
+#[inline(never)]
+pub(crate) fn scrub_ce_memset_zero_gsp(
+    session: &mut LiveGspSession,
+    offset: u64,
+    bytes: u64,
+) -> GspCeScrubOutcome {
+    with_live_scrub_io(session, |state, ce_ws, io| {
+        scrub_ce_memset_zero_with(state, ce_ws, io, offset, bytes)
+    })
+    .unwrap_or_else(|| {
+        if session.ce_scrub.scrub_ce.retire_pending {
+            GspCeScrubOutcome::RetirePending
+        } else {
+            GspCeScrubOutcome::Fallback
+        }
+    })
 }
 
 /// Enqueues a non-blocking hardware CE scrub when a user VRAM extent is freed so the next
@@ -1714,20 +1727,15 @@ pub(crate) fn async_scrub_video_memory_locked(gpu_id: u32, offset: u64, bytes: u
         };
         if !session.is_active()
             || session.pci.is_null()
-            || session.workspace.is_null()
             || !session.ce_scrub.scrub_ce.active
             || session.ce_scrub.scrub_ce.retire_pending
             || end > session.ce_scrub.scrub_ce.vram_limit
         {
             return;
         }
-        let ws_ptr = session.workspace;
-        // SAFETY: `ws_ptr` is the separate heap-allocated `GspWorkspace` owned by this active
-        // `LiveGspSession` (checked non-null above) and disjoint from `session`; exclusive access
-        // is guaranteed by `&mut LiveGspSession` under `nv_rs_rmapi_lock`.
-        let ws = unsafe { &mut *ws_ptr };
-        let (mut io, state, ce_ws) = split_live_scrub_io(session, ws);
-        async_scrub_enqueue_with(state, ce_ws, &mut io, offset, bytes);
+        let _ = with_live_scrub_io(session, |state, ce_ws, io| {
+            async_scrub_enqueue_with(state, ce_ws, io, offset, bytes);
+        });
     }
     #[cfg(test)]
     {
