@@ -1,8 +1,8 @@
 name: Attribution policy
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, edited]
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   merge_group:
     types: [checks_requested]
 
@@ -21,21 +21,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python3 - <<'PYCODE'
+          import base64
           import json
           import os
           import re
           import sys
+          import urllib.error
           import urllib.request
 
-          AI = re.compile(r'(?i)(?:\b(?:anthropic|openai|codex|copilot|gemini|cursor|chatgpt|grok|xai)\b|\bclaude[\s._+-]+(?:opus|sonnet|haiku|code|ai|agent)\b|\bhermes[\s._+-]+agent\b)')
+          AI = re.compile(r'(?i)\b(?:anthropic|openai|codex|copilot|cursor|chatgpt|grok|xai)\b')
+          MODEL = re.compile(r'(?i)\b(?:claude|gemini)[ ._+-]+(?:\d|opus\b|sonnet\b|haiku\b|code\b|ai\b|agent\b|bot\b|pro\b|flash\b)')
+          HERMES = re.compile(r'(?i)\bhermes[ ._+-]+(?:agent|bot)\b')
+          BOT_NAME = re.compile(r'(?i)^(?:claude|gemini)(?:\s*\[bot\])?$')
+          EMAIL = re.compile(r'(?i)(?:@(?:[a-z0-9-]+\.)*(?:anthropic\.com|openai\.com|cursor\.com|x\.ai)$|(?:^|[+._-])(?:claude|gemini|copilot|codex|grok|hermes-agent)(?:[+._\[\]-]|@).*(?:users\.)?noreply\.github\.com$)')
           TRAILER = re.compile(r'(?im)^[ \t]*co-authored-by[ \t]*:[ \t]*([^\r\n]*)$')
           SHA = re.compile(r'^[0-9a-f]{40}$')
+
+
+          def ai_identity(identity):
+              if not isinstance(identity, str):
+                  raise ValueError('invalid identity')
+              match = re.fullmatch(r'\s*(.*?)\s*<([^<>\s]+)>\s*', identity)
+              name, email = match.groups() if match else (identity.strip(), '')
+              return bool(AI.search(name) or MODEL.search(name) or HERMES.search(name) or BOT_NAME.fullmatch(name) or EMAIL.search(email))
 
 
           def check_text(text):
               if not isinstance(text, str):
                   raise ValueError('missing message')
-              return any(AI.search(m.group(1)) for m in TRAILER.finditer(text))
+              return any(ai_identity(m.group(1)) for m in TRAILER.finditer(text))
 
 
           def check_commit(commit):
@@ -45,7 +59,7 @@ jobs:
               author = data['author']
               if not isinstance(author['name'], str) or not isinstance(author['email'], str) or not author['name'] or not author['email']:
                   raise ValueError('missing author')
-              return bool(AI.search(author['name'] + ' ' + author['email'])) or check_text(data['message'])
+              return ai_identity(author['name'] + ' <' + author['email'] + '>') or check_text(data['message'])
 
 
           def api(path):
@@ -73,16 +87,50 @@ jobs:
               return commits
 
 
+          def run_base_policy(event, kind):
+              if os.environ.get('ATTRIBUTION_BASE_LOADED') == '1':
+                  return False
+              base = event['pull_request']['base']['sha'] if kind == 'pull_request' else event['merge_group']['base_sha']
+              if not isinstance(base, str) or not SHA.fullmatch(base):
+                  raise ValueError('invalid base SHA')
+              try:
+                  source = api('/contents/.github/workflows/attribution.yml?ref=' + base)
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404 or api('/commits/' + base)['sha'] != base:
+                      raise
+                  entries = api('/contents/.github/workflows?ref=' + base)
+                  if not isinstance(entries, list) or any(entry['name'] == 'attribution.yml' for entry in entries):
+                      raise ValueError('cannot confirm base policy is absent')
+                  print('Base policy not present; using introducing workflow')
+                  return False
+              if source['encoding'] != 'base64' or source['type'] != 'file':
+                  raise ValueError('invalid base policy')
+              raw = base64.b64decode(''.join(source['content'].split()), validate=True).decode('utf-8')
+              script = raw.split("          python3 - <<'PYCODE'\n", 1)[1].split('          PYCODE\n', 1)[0]
+              script = '\n'.join(line[10:] if line.startswith('          ') else line for line in script.splitlines())
+              os.environ['ATTRIBUTION_BASE_LOADED'] = '1'
+              exec(compile(script, 'base-attribution-policy', 'exec'), {'__name__': '__main__'})
+              return True
+
+
           def main():
               with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
                   event = json.load(f)
               kind = os.environ['GITHUB_EVENT_NAME']
-              if kind == 'pull_request_target':
+              if kind not in ('pull_request', 'merge_group'):
+                  raise ValueError('unsupported event')
+              if run_base_policy(event, kind):
+                  return
+              if kind == 'pull_request':
                   number = event['number']
                   if not isinstance(number, int) or isinstance(number, bool) or number < 1:
                       raise ValueError('invalid PR number')
                   path = '/pulls/' + str(number)
                   pr = api(path)
+                  if not SHA.fullmatch(event['pull_request']['head']['sha']) or not SHA.fullmatch(os.environ['GITHUB_SHA']):
+                      raise ValueError('invalid PR SHA')
+                  if os.environ['GITHUB_SHA'] != event['pull_request']['merge_commit_sha']:
+                      raise ValueError('PR merge SHA does not match workflow run')
                   if pr['head']['sha'] != event['pull_request']['head']['sha'] or pr['base']['sha'] != event['pull_request']['base']['sha']:
                       raise ValueError('PR refs changed; rerun check')
                   if not isinstance(pr['title'], str) or not isinstance(pr['body'], (str, type(None))):
@@ -90,13 +138,15 @@ jobs:
                   if check_text(pr['title']) or check_text(pr['body'] or ''):
                       raise ValueError('AI co-author in PR title or body')
                   commits = collect(path + '/commits', pr['commits'])
+                  if pr['head']['sha'] not in {c['sha'] for c in commits}:
+                      raise ValueError('PR head missing from commit range')
                   latest = api(path)
                   if any(latest[k] != pr[k] for k in ('head', 'base', 'title', 'body', 'commits')):
                       raise ValueError('PR changed during check; rerun')
               elif kind == 'merge_group':
                   group = event['merge_group']
                   base, head = group['base_sha'], group['head_sha']
-                  if not SHA.fullmatch(base) or not SHA.fullmatch(head):
+                  if not SHA.fullmatch(base) or not SHA.fullmatch(head) or os.environ['GITHUB_SHA'] != head:
                       raise ValueError('invalid merge group refs')
                   path = '/compare/' + base + '...' + head
                   data = api(path + '?per_page=1&page=1')

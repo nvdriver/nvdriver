@@ -15,14 +15,17 @@ def commit(n, message='ordinary prose', name='A Person', email='person@example.c
 
 class AttributionTests(unittest.TestCase):
     def test_ai_trailers(self):
-        for identity in ['Claude Opus 5.5 <noreply@anthropic.com>', 'Hermes Agent <x@y>', 'Grok Build <x@y>', 'Copilot <123+copilot@users.noreply.github.com>', 'OpenAI Codex <x@y>', 'Gemini <x@y>', 'Cursor <x@y>']:
+        for identity in ['Claude Opus 5.5 <noreply@anthropic.com>', 'Claude 4 <noreply@example.com>', 'Gemini 2.5 Pro <x@y>', 'Gemini AI <x@y>', 'A Person <123+gemini[bot]@users.noreply.github.com>', 'Hermes Agent <x@y>', 'Grok Build <x@y>', 'Copilot <123+copilot@users.noreply.github.com>', 'OpenAI Codex <x@y>', 'Gemini <x@y>', 'Cursor <x@y>']:
             with self.subTest(identity=identity):
                 self.assertTrue(namespace['check_commit'](commit(1, 'subject\n\n  cO-aUtHoReD-bY : ' + identity)))
 
     def test_humans_and_prose(self):
-        for message in ['Claude Opus 5.5 was tested', 'Model-family: openai', 'Signed-off-by: Human <a@b>', 'Co-authored-by: Claude Smith <claude@example.com>', 'this is Co-authored-by: Copilot <x@y>']:
+        for message in ['Claude Opus 5.5 was tested', 'Model-family: openai', 'Signed-off-by: Human <a@b>', 'Co-authored-by: Claude Smith <claude@example.com>', 'Co-authored-by: Gemini Smith <human@example.com>', 'Co-authored-by: Gemini Jones <gemini@example.com>', 'this is Co-authored-by: Copilot <x@y>']:
             self.assertFalse(namespace['check_commit'](commit(1, message)), message)
+        self.assertFalse(namespace['check_commit'](commit(1, name='Gemini Smith')))
+        self.assertFalse(namespace['check_commit'](commit(1, name='Claude Smith')))
         self.assertTrue(namespace['check_commit'](commit(2, name='Grok Build')))
+        self.assertTrue(namespace['check_commit'](commit(2, name='Claude 4')))
         self.assertTrue(namespace['check_commit'](commit(3, email='noreply@anthropic.com')))
 
     def test_pagination_and_incomplete(self):
@@ -48,6 +51,72 @@ class AttributionTests(unittest.TestCase):
         for item in [{}, {'sha': 'bad', 'commit': {}}, commit(1, None), commit(1, name='')]:
             with self.assertRaises((ValueError, KeyError, TypeError)):
                 namespace['check_commit'](item)
+
+    def test_base_policy_and_failure(self):
+        import base64
+        import os
+        import urllib.error
+        base = 'a' * 40
+        event = {'pull_request': {'base': {'sha': base}}}
+        source = "          python3 - <<'PYCODE'\n          raise ValueError('base executed')\n          PYCODE\n"
+        payload = {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(source.encode()).decode()}
+        with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': lambda path: payload}):
+            with self.assertRaisesRegex(ValueError, 'base executed'):
+                namespace['run_base_policy'](event, 'pull_request')
+        def missing(path):
+            if path.startswith('/contents/.github/workflows/attribution.yml'):
+                raise urllib.error.HTTPError(path, 404, 'missing', {}, None)
+            if path.startswith('/commits/'):
+                return {'sha': base}
+            return [{'name': 'other.yml'}]
+        with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': missing}):
+            self.assertFalse(namespace['run_base_policy'](event, 'pull_request'))
+        def inconsistent(path):
+            if path.startswith('/contents/.github/workflows?'):
+                return [{'name': 'attribution.yml'}]
+            return missing(path)
+        with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': inconsistent}):
+            with self.assertRaises(ValueError):
+                namespace['run_base_policy'](event, 'pull_request')
+        with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': lambda path: (_ for _ in ()).throw(OSError('API unavailable'))}):
+            with self.assertRaises(OSError):
+                namespace['run_base_policy'](event, 'pull_request')
+
+    def test_pr_sha_and_non_head_commit(self):
+        import os
+        import tempfile
+        base, head, merge = 'a' * 40, 'b' * 40, 'c' * 40
+        event = {'number': 42, 'pull_request': {'base': {'sha': base}, 'head': {'sha': head}, 'merge_commit_sha': merge}}
+        pr = {'base': {'sha': base}, 'head': {'sha': head}, 'title': 'Normal title', 'body': '', 'commits': 2}
+        commits = [commit(1, 'Co-authored-by: Claude 4 <noreply@example.com>'), commit(2)]
+        commits[1]['sha'] = head
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
+            json.dump(event, f)
+            f.flush()
+            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_SHA': merge}
+            replacements = {'run_base_policy': lambda event, kind: False, 'api': lambda path: pr, 'collect': lambda path, count: commits}
+            with patch.dict(os.environ, env, clear=True), patch.dict(namespace, replacements):
+                with self.assertRaisesRegex(ValueError, 'AI author or co-author'):
+                    namespace['main']()
+                os.environ['GITHUB_SHA'] = 'd' * 40
+                with self.assertRaisesRegex(ValueError, 'merge SHA'):
+                    namespace['main']()
+                os.environ['GITHUB_SHA'] = merge
+                commits[1]['sha'] = 'e' * 40
+                with self.assertRaisesRegex(ValueError, 'head missing'):
+                    namespace['main']()
+
+    def test_merge_group_sha(self):
+        import os
+        import tempfile
+        event = {'merge_group': {'base_sha': 'a' * 40, 'head_sha': 'b' * 40}}
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
+            json.dump(event, f)
+            f.flush()
+            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'merge_group', 'GITHUB_SHA': 'c' * 40}
+            with patch.dict(os.environ, env, clear=True), patch.dict(namespace, {'run_base_policy': lambda event, kind: False}):
+                with self.assertRaisesRegex(ValueError, 'merge group refs'):
+                    namespace['main']()
 
     def test_actual_3243_if_provided(self):
         import os
