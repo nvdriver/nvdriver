@@ -146,6 +146,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_tools_unlock();
     fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
     fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_tgid() -> u32;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -557,6 +559,8 @@ struct SysmemPageTree {
     /// True after one or more `map_channel_resource` PTE writes until the batched
     /// `flush_channel_resources` (or another confirmed full-tree TLB invalidate) succeeds.
     channel_tlb_dirty: bool,
+    /// [`evict_mapped_one`] left its channels stopped with uncertain entries: another move would start them.
+    move_uncertain: bool,
     /// Quarantine detached the RM/GSP-RM page directory (`UNSET` confirmed): require a confirmed
     /// `set_page_directory` rebind (or VA space replacement) even after TLB invalidation succeeds.
     pdb_detached: bool,
@@ -619,6 +623,7 @@ impl SysmemPageTree {
             pending_big_restore: None,
             pending_orphan_clear: None,
             channel_tlb_dirty: false,
+            move_uncertain: false,
             pdb_detached: false,
             quarantine_unset_pending: false,
             clear_refused: false,
@@ -1144,6 +1149,7 @@ impl SysmemPageTree {
         self.pending_big_restore = None;
         self.pending_orphan_clear = None;
         self.channel_tlb_dirty = false;
+        self.move_uncertain = false;
         self.pdb_detached = false;
         self.quarantine_unset_pending = false;
         self.clear_refused = false;
@@ -3154,10 +3160,7 @@ impl SysmemPageTree {
     }
 
     fn is_quarantined(&self) -> bool {
-        self.rollback_pending()
-            || self.pdb_detached
-            || self.quarantine_unset_pending
-            || self.clear_refused
+        self.rollback_pending() || self.refuses_maps()
     }
 
     #[inline(never)]
@@ -3316,10 +3319,14 @@ impl SysmemPageTree {
 
     fn ensure_ready(&mut self) -> Result<(), NvStatus> {
         self.ensure_tlb_clean()?;
-        if self.pdb_detached || self.quarantine_unset_pending || self.clear_refused {
+        if self.refuses_maps() {
             return Err(status::INVALID_STATE);
         }
         Ok(())
+    }
+
+    fn refuses_maps(&self) -> bool {
+        self.pdb_detached || self.quarantine_unset_pending || self.clear_refused || self.move_uncertain
     }
 }
 
@@ -4928,11 +4935,13 @@ fn external_object_bounds(
     length: u64,
     offset: u64,
 ) -> Result<rmapi_node::ExternalMemory, NvStatus> {
-    let st = unsafe {
-        rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
-    };
-    if st != status::OK {
-        return Err(st);
+    if !memory.kernel_pin {
+        let st = unsafe {
+            rmapi_node::uvm_may_use_rm_object(memory.control_fd, memory.client, memory.object)
+        };
+        if st != status::OK {
+            return Err(st);
+        }
     }
     let Some(backing) = (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) }) else {
         return Err(status::INVALID_ARGUMENT);
@@ -7722,8 +7731,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
             ptr::write(cancelled_va_out, 0);
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        // the legacy rings are skipped once they gave the worker up (a ring disabled, stock nvidia-uvm.ko taking the
-        // interrupt) while an R620 buffer keeps it running
+        // the legacy rings are skipped once none wants the worker (the last ring nvidia_rs services disabled or taken
+        // by stock nvidia-uvm.ko) while an R620 buffer keeps it running; a ring stock owns is skipped in the pass
         let serviced = if legacy {
             with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper))
         } else {
@@ -8117,6 +8126,19 @@ pub extern "C" fn nv_rs_uvm_hmm_gpu_ending(gpu_id: u32) -> bool {
     !crate::ga10x::published(gpu_id)
 }
 
+/// HMM: a TLB invalidate of `gpu_id` can still be issued ([`nv_rs_uvm_hmm_tlb_invalidate`]): the GPU is published, or
+/// its end has not yet retired its HMM mappings (`ga10x::get_hmm`, `nv_rs_uvm_hmm_gpu_unmap`). Once the end has begun
+/// ([`nv_rs_uvm_hmm_gpu_ending`]) the CPU invalidation callback goes on trying only while this holds.
+///
+/// # Safety
+/// The caller holds `nv_rs_hmm_lock`, which a GPU's end takes before it frees the record
+/// ([`nv_rs_uvm_hmm_tlb_invalidate`] reads it under the same lock).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_gpu_flushable(gpu_id: u32) -> bool {
+    crate::ga10x::get_hmm(gpu_id).is_some()
+}
+
 /// HMM H3c: before the fault worker takes `nv_rs_hmm_lock`, the 4 KiB table that will hold the PTE of `address`
 /// exists (an invalid PTE written there), so mapping the page under that lock allocates nothing: an allocation could
 /// reclaim into the HMM invalidation callback, which takes the lock.
@@ -8480,22 +8502,33 @@ pub extern "C" fn nv_rs_uvm_file_template() -> *const UvmFile {
 /// # Safety
 /// `file` is an exclusive copy of `nv_rs_uvm_file_template()`; caller holds
 /// `nv_rs_rmapi_node_lock()` so the process's negotiated RM version can be latched once.
+/// `caller_version` is the caller's mapped `libcuda.so.<ver>` version read from its mm before the
+/// lock was taken (`nv_rs_rmapi_detect_caller_lib_version`), valid for `caller_version_len` bytes,
+/// or null/zero when none was found: a 610.43.03 libcuda can open this file before (or without)
+/// its `0x101` probe, so without it the file would latch the 580 fallback and a 610 process
+/// would get the proprietary UVM (no `UVM_PAGEABLE_MEM_ACCESS`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
+pub unsafe extern "C" fn nv_rs_uvm_file_init(
+    file: *mut UvmFile,
+    caller_version: *const u8,
+    caller_version_len: usize,
+) -> i32 {
+    // SAFETY: `file` is validated via `valid(file)` below; `caller_version` and `nv_rs_os_tgid` are provided by the kernel C shim.
     unsafe {
         if !valid(file) {
             return EINVAL;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
+        let pid = nv_rs_os_tgid();
         #[cfg(nv_rs_edu_guest)]
         let pid = 0u32;
-        let negotiated_major = crate::rmapi_node::negotiated_major_for_pid(pid);
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (caller_version, caller_version_len);
+        let negotiated_major = crate::rmapi_node::negotiated_major_for_pid(
+            pid,
+            caller_version,
+            caller_version_len,
+        );
         // R595+ (595.112.07) and R615+ both use the shortened UVM_FREE (16 B)
         // and UVM_UNREGISTER_CHANNEL (12 B) layouts.
         if negotiated_major.is_some_and(|m| m >= 590) {
@@ -8505,6 +8538,22 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
         // 610.43.02 (uvm_types.h); see ioctl::init_flags_mask_for_rm_major.
         (*file).latch_init_flags_mask(negotiated_major);
         0
+    }
+}
+
+/// Whether `file` expects the open module's UVM and pageable access (`INIT_FLAGS_MASK_R610`):
+/// the diagnostic the C open path prints under `runtime_engines` to show what the process's
+/// release latched.
+///
+/// # Safety
+/// `file` was initialized by `nv_rs_uvm_file_init`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_open_module(file: *const UvmFile) -> bool {
+    unsafe {
+        if file.is_null() {
+            return false;
+        }
+        (*file).open_module()
     }
 }
 
@@ -9245,6 +9294,146 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mm_shutdown(file: *mut UvmFile) {
             let _ = (&mut *file).mm_shutdown(&mut backend);
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
         });
+    }
+}
+
+/// Moves mapped memory of other programs to system pages, the oldest first, until `short.bytes` are free or nothing is
+/// left to move. Stock divergence SD-243: stock never moves external mappings.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall) {
+    unsafe {
+        with_rmapi_lock(|| {
+            if short.bytes > rmapi_node::MAPPED_MOVE_MAX {
+                return;
+            }
+            let mut freed = 0u64;
+            for _ in 0..rmapi_node::MAPPED_MOVES_MAX {
+                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::move_mapped(short, pins, locate);
+                let Some(bytes) = move_mapped_one(short.gpu, step) else {
+                    break;
+                };
+                freed = freed.saturating_add(bytes);
+                if freed >= short.bytes {
+                    break;
+                }
+            }
+        })
+    }
+}
+
+/// After this many bytes the rest waits for the next second: a move holds the locks of every RM and UVM call. The last
+/// object may exceed it.
+#[cfg(not(nv_rs_edu_guest))]
+const MAPPED_RETURN_MAX: u64 = 256 << 20;
+
+/// Moves mapped memory of programs in use that [`evict_mapped`] took, or `gtt_evict` before it was mapped, back to its
+/// old place in video memory, where that is free. Nothing else moves for it, and only idle programs lose memory: two
+/// programs in use take none from each other.
+/// Stock divergence SD-243.
+///
+/// # Safety
+/// As [`evict_mapped`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn return_mapped(gpu: u32) {
+    unsafe {
+        with_rmapi_lock(|| {
+            let mut returned = 0u64;
+            while returned < MAPPED_RETURN_MAX {
+                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::return_mapped(gpu, pins, locate);
+                let Some(bytes) = move_mapped_one(gpu, step) else {
+                    break;
+                };
+                returned = returned.saturating_add(bytes);
+            }
+        })
+    }
+}
+
+/// The open file and the RM VA space of the GPU VA space whose mappings hold all of `pins`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().enumerate().find_map(|(idx, tree)| {
+        let usable = tree.active
+            && tree.hold.takes_new_mappings()
+            && tree.gpu_id == gpu
+            && !matches!(tree.owner, 0 | KEPT_OWNER)
+            && !tree.vid_lost
+            && tree.rm_space_id != 0
+            // `map_external` would refuse, after the old entries are gone.
+            && !tree.is_quarantined()
+            && !has_pending_unmap_overlap_in_tree(idx, tree, 0, u64::MAX);
+        if !usable {
+            return None;
+        }
+        // SAFETY: a tree has its file as owner until the file's release, which holds both locks.
+        let file = tree.owner as *mut UvmFile;
+        (unsafe { &*file }.space_of_pins(pins) == Some(tree.token)).then_some((file, tree.rm_space_id))
+    })
+}
+
+/// `f` with [`space_of_pins`] for `gpu`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_space_of_pins<T>(gpu: u32, f: impl FnOnce(&dyn Fn(&[u32]) -> Option<u64>) -> T) -> T {
+    unsafe { with_rmapi_lock(|| f(&|pins| space_of_pins(gpu, pins).map(|(_, space)| space))) }
+}
+
+/// One move that `step` begins, with the page table entries. The bytes moved; `None`: no memory to move, or it failed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn move_mapped_one(
+    gpu: u32,
+    step: impl FnOnce(
+        &mut rmapi_node::MappedPins,
+        &dyn Fn(&[u32]) -> Option<u64>,
+    ) -> Option<nv_rs_core::rmapi::gpu::MappedMove>,
+) -> Option<u64> {
+    use nv_rs_core::uvm::va_space::Remap;
+    unsafe {
+        let mut pins = rmapi_node::MappedPins::default();
+        let locate = |pins: &[u32]| space_of_pins(gpu, pins).map(|(_, space)| space);
+        let moved = step(&mut pins, &locate)?;
+        // The channels are stopped. Every path to `finish_mapped` has the entries point to the current backing.
+        let file = space_of_pins(gpu, pins.as_slice()).map_or(ptr::null_mut(), |(file, _)| file);
+        let mut backend = KernelUvmBackend::default();
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let mut remap = |first| match file.as_mut() {
+            Some(file) => file.remap_pinned(&mut backend, pins.as_slice(), first),
+            None => Ok(Remap::Unconfirmed(status::INVALID_STATE)),
+        };
+        let result = remap(usize::MAX);
+        let settled = match result {
+            Ok(Remap::Done) => true,
+            Ok(Remap::Unchanged(_)) => rmapi_node::undo_mapped(&moved, &pins),
+            Ok(Remap::Failed(_, changed)) => {
+                rmapi_node::undo_mapped(&moved, &pins) && matches!(remap(changed), Ok(Remap::Done))
+            }
+            _ => false,
+        };
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        if settled {
+            rmapi_node::finish_mapped(&moved);
+        } else {
+            let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+            for tree in trees.iter_mut().filter(|t| t.active && t.gpu_id == gpu && t.rm_space_id == moved.space) {
+                tree.move_uncertain = true;
+            }
+            crate::ga10x_gsp::error(
+                crate::ga10x::get(gpu).map_or(ptr::null_mut(), |g| g.pci),
+                b"moved mapped memory, but its page table entries are not certain: its channels stay stopped (space, bytes)\0",
+                moved.space,
+                moved.source.size,
+                0,
+                0,
+            );
+        }
+        matches!(result, Ok(Remap::Done)).then_some(moved.source.size)
     }
 }
 
@@ -13137,7 +13326,7 @@ mod tests {
         // template also has; the copy is what the C driver hands to `nv_rs_uvm_file_init`.
         unsafe {
             ptr::copy_nonoverlapping(nv_rs_uvm_file_template(), f, 1);
-            assert_eq!(nv_rs_uvm_file_init(f), 0);
+            assert_eq!(nv_rs_uvm_file_init(f, ptr::null(), 0), 0);
         }
         FreeUvmFile(f)
     }
@@ -14171,6 +14360,11 @@ mod tests {
         assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
         tree.pdb_detached = false;
         assert_eq!(tree.ensure_ready(), Ok(()));
+        assert!(!tree.is_quarantined());
+        // Entries that may point to either copy of moved memory: nothing new goes in.
+        tree.move_uncertain = true;
+        assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE));
+        assert!(tree.is_quarantined());
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
@@ -15129,6 +15323,7 @@ mod tests {
             control_fd: -1,
             client: 0,
             object: 0,
+            kernel_pin: false,
         };
         // OOM during preflight fails cleanly BEFORE clearing the 64 KiB translation.
         {
@@ -15582,7 +15777,7 @@ mod tests {
             tree.ga10x_leaf = ga10x_leaf(GPU);
             assert_eq!(tree.alloc_page(0), Some(0));
             page_trees.push(tree);
-            let memory = RmUserObject { control_fd: -1, client, object };
+            let memory = RmUserObject { control_fd: -1, client, object, kernel_pin: false };
             assert_eq!(
                 KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs),
                 Ok(status::OK)
@@ -15701,11 +15896,13 @@ mod tests {
             control_fd: -1,
             client,
             object: H_ALIGNED,
+            kernel_pin: false,
         };
         let unaligned_mem = RmUserObject {
             control_fd: -1,
             client,
             object: H_UNALIGNED,
+            kernel_pin: false,
         };
         let attrs = MappingAttributes {
             gpu_uuid: [0; 16],
@@ -15822,6 +16019,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_PEER,
+            kernel_pin: false,
         };
         let peer_leaf = mmu_v2::make_pte_peer_4k_kind(
             phys_aligned,
@@ -15930,6 +16128,7 @@ mod tests {
             control_fd: -1,
             client: 0,
             object: 0,
+            kernel_pin: false,
         };
 
         // 1. A 64 KiB partial split invalidate timeout leaves `tlb_rollback_pending = true`.
@@ -17208,6 +17407,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_VIDMEM,
+            kernel_pin: false,
         };
         let ext_attrs = MappingAttributes {
             gpu_uuid: [0; 16],
@@ -17593,6 +17793,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_SYSMEM,
+            kernel_pin: false,
         };
         let mut backend = KernelUvmBackend::default();
 
@@ -17876,6 +18077,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_VRAM,
+            kernel_pin: false,
         };
         let mut backend = KernelUvmBackend::default();
 
@@ -18103,21 +18305,25 @@ mod tests {
             control_fd: -1,
             client,
             object: H_VRAM_2M,
+            kernel_pin: false,
         };
         let vram_span = RmUserObject {
             control_fd: -1,
             client,
             object: H_VRAM_SPAN,
+            kernel_pin: false,
         };
         let sysmem_64k = RmUserObject {
             control_fd: -1,
             client,
             object: H_SYSMEM_64K,
+            kernel_pin: false,
         };
         let sysmem_4m = RmUserObject {
             control_fd: -1,
             client,
             object: H_SYSMEM_4M,
+            kernel_pin: false,
         };
         let attrs = MappingAttributes {
             gpu_uuid: [0; 16],
@@ -24606,6 +24812,7 @@ mod tests {
             control_fd: -1,
             client,
             object: H_SYSMEM,
+            kernel_pin: false,
         };
         let attrs = MappingAttributes {
             gpu_uuid: [0; 16],
@@ -24648,7 +24855,7 @@ mod tests {
             };
             node.classes.memory.insert(object).unwrap();
         }
-        let mem_video = RmUserObject { control_fd: -1, client, object: video };
+        let mem_video = RmUserObject { control_fd: -1, client, object: video, kernel_pin: false };
         assert_eq!(
             backend.map_external(TOKEN, &mem_video, base + PAGE_4K, PAGE_4K, 0, &attrs),
             Ok(status::OK)
