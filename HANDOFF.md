@@ -99,10 +99,20 @@ machine as in the next section.
   tick, with exit code 0, so scripts did not notice. The request looks at the governor itself now. The ticks also stopped
   while programs that close a client came more often than every 200 ms: `nvidia-smi` every 0.1 s left 3 refreshes of
   the live readings in 4 s instead of 20.
-- **Next run:** b623a79c, same options. The limit as the first request after a load, the refreshes (`refreshes.sh`),
-  `start-gl.sh desktop`, a login and `check-gl.sh`.
-- **Offline:** core tests of the changed parts, kernel unit tests 1088 of 1088, clippy clean. The full offline gate has not
-  run on this branch yet.
+- **Ninth hardware run (43a867ed, `start-gl.sh desktop`, same options), no Xid, health fine:** the limit of 120 W is taken as
+  the first request after the load. The live readings refresh 8 times a second at rest and 12 to 13 times with an
+  `nvidia-smi` every 0.4 s or 0.1 s. `check-gl.sh` with all of it on: jellyfish at 1200x900 1432 FPS, vkmark vertex 7006 FPS, no
+  pause above 10 ms in 5 s, P0 at 1936/4006 MHz. OpenGL and Vulkan programs of X11 run through Xwayland (OpenGL 4.6).
+- **Small Vulkan windows flickered between white, black and the picture (seen in the ninth run):** a Wayland window of
+  300x300 pixels, `gp10x_compression=1`. Its image has 0x72000 bytes in 0x80000 bytes of memory, and gnome-shell maps
+  just the 0x72000 bytes. We mapped that with 4 KiB pages at the end, which compressed memory cannot have, so the map
+  was refused with 0x56. The OpenGL library goes on without the map, and nothing is logged. The closed driver maps whole
+  pages of the size that the memory has (`_nv026096rm`, 0x44e0c5), and now compressed memory is mapped so here (SD-285,
+  SD-288).
+- **Next run:** the commit after d3d5aa6d, same options. `winflick.sh` and `wincmp.sh` with windows of several sizes, then
+  `check-gl.sh`.
+- **Offline (d3d5aa6d):** full offline gate, 84 steps pass. `test_bind_dev_nodes` and `test_dev_reload` fail since #2180.
+  Skipped: `parity_ledger_strict`, `test_native_compute`, `gsp_620_headers` and `live`.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
