@@ -99,6 +99,7 @@ int main(void)
                 "kms_vblank_sem_request",
                 "nv_rs_modeset_enable_vblank_sem_control",
                 "nv_rs_modeset_disable_vblank_sem_control",
+                "kms_commit_lock",
                 "kms_commit_head",
             )
         )
@@ -127,6 +128,8 @@ typedef uint64_t u64;
 #define BUILD_BUG_ON(cond) ((void)sizeof(char[1 - 2 * !!(cond)]))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+#define down_read(s) mutex_lock(s)
+#define up_read(s) mutex_unlock(s)
 #define mb() do {} while (0)
 static inline void ignore_warn(const char *fmt, ...) { (void)fmt; }
 #define pr_warn_ratelimited(...) ignore_warn(__VA_ARGS__)
@@ -229,7 +232,8 @@ struct nv_rs_kms_device {
     u32 num_heads, h_client, gpu_id;
     bool rm_open;
     bool has_physical_connectors;
-    struct mutex commit_lock;
+    struct mutex commit_lock, flip_wait_sem;
+    bool gpu_leaving, gpu_left;
 };
 struct nv_rs_kms_device_slot {
     bool in_use;
@@ -773,7 +777,7 @@ struct nv_rs_kms_head_state {
 };
 struct nv_rs_kms_device {
     u32 num_heads, gpu_id;
-    bool rm_open, has_physical_connectors;
+    bool rm_open, has_physical_connectors, gpu_leaving;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
 struct nv_rs_kms_device_slot {

@@ -39,6 +39,8 @@ struct nv_rs_proc_params_live {
     bool unpriv_profiling;                  /* unpriv_profiling -> RmProfilingAdminOnly (inverted) */
     bool nvlink;                            /* nvlink -> NvLinkDisable (inverted) */
     bool enable_resizable_bar;              /* enable_resizable_bar -> EnableResizableBar */
+    u32 dynamic_power_management;           /* NVreg_DynamicPowerManagement */
+    u32 dynamic_power_management_vram_threshold; /* NVreg_DynamicPowerManagementVideoMemoryThreshold, MiB */
     u32 enable_pcie_relaxed_ordering;       /* NVreg_EnablePCIERelaxedOrderingMode */
     u32 grdma_pci_topo_check_override;      /* NVreg_GrdmaPciTopoCheckOverride, only listed on 580 */
     const char *registry_dwords;            /* NVreg_RegistryDwords */
@@ -76,6 +78,8 @@ enum nv_rs_proc_param_source {
     NV_RS_PROC_PARAM_NVLINK_DISABLE,
     NV_RS_PROC_PARAM_PCIE_RELAXED_ORDERING,
     NV_RS_PROC_PARAM_RESIZABLE_BAR,
+    NV_RS_PROC_PARAM_DYNAMIC_PM,
+    NV_RS_PROC_PARAM_DYNAMIC_PM_THRESHOLD,
     NV_RS_PROC_PARAM_GRDMA_TOPO_CHECK,
 };
 
@@ -109,8 +113,8 @@ static const struct nv_rs_proc_param nv_rs_proc_params_580[] = {
     { "PreserveVideoMemoryAllocations", 0, NV_RS_PROC_PARAM_FIXED },
     { "EnableS0ixPowerManagement", 0, NV_RS_PROC_PARAM_FIXED },
     { "S0ixPowerManagementVideoMemoryThreshold", 256, NV_RS_PROC_PARAM_FIXED },
-    { "DynamicPowerManagement", 3, NV_RS_PROC_PARAM_FIXED },
-    { "DynamicPowerManagementVideoMemoryThreshold", 200, NV_RS_PROC_PARAM_FIXED },
+    { "DynamicPowerManagement", 3, NV_RS_PROC_PARAM_DYNAMIC_PM },
+    { "DynamicPowerManagementVideoMemoryThreshold", 200, NV_RS_PROC_PARAM_DYNAMIC_PM_THRESHOLD },
     { "RegisterPCIDriver", 1, NV_RS_PROC_PARAM_FIXED },
     { "EnablePCIERelaxedOrderingMode", 0, NV_RS_PROC_PARAM_PCIE_RELAXED_ORDERING },
     { "EnableResizableBar", 0, NV_RS_PROC_PARAM_RESIZABLE_BAR },
@@ -165,8 +169,8 @@ static const struct nv_rs_proc_param_615 nv_rs_proc_params_615[] = {
     { { "UseKernelSuspendNotifiers", 1, NV_RS_PROC_PARAM_FIXED }, NV_RS_PROC_PARAM_ALL },
     { { "EnableS0ixPowerManagement", 0, NV_RS_PROC_PARAM_FIXED }, NV_RS_PROC_PARAM_ALL },
     { { "S0ixPowerManagementVideoMemoryThreshold", 256, NV_RS_PROC_PARAM_FIXED }, NV_RS_PROC_PARAM_ALL },
-    { { "DynamicPowerManagement", 3, NV_RS_PROC_PARAM_FIXED }, NV_RS_PROC_PARAM_ALL },
-    { { "DynamicPowerManagementVideoMemoryThreshold", 200, NV_RS_PROC_PARAM_FIXED }, NV_RS_PROC_PARAM_ALL },
+    { { "DynamicPowerManagement", 3, NV_RS_PROC_PARAM_DYNAMIC_PM }, NV_RS_PROC_PARAM_ALL },
+    { { "DynamicPowerManagementVideoMemoryThreshold", 200, NV_RS_PROC_PARAM_DYNAMIC_PM_THRESHOLD }, NV_RS_PROC_PARAM_ALL },
     { { "TegraGpuPgMask", 0xffffffffu, NV_RS_PROC_PARAM_FIXED }, NV_RS_PROC_PARAM_ALL },
     { { "RegisterPCIDriver", 1, NV_RS_PROC_PARAM_FIXED }, NV_RS_PROC_PARAM_ALL },
     { { "EnablePCIERelaxedOrderingMode", 0, NV_RS_PROC_PARAM_PCIE_RELAXED_ORDERING }, NV_RS_PROC_PARAM_ALL },
@@ -208,6 +212,10 @@ static inline u32 nv_rs_proc_param_value(const struct nv_rs_proc_param *p,
         return live->enable_pcie_relaxed_ordering;
     case NV_RS_PROC_PARAM_RESIZABLE_BAR:
         return live->enable_resizable_bar ? 1u : 0u;
+    case NV_RS_PROC_PARAM_DYNAMIC_PM:
+        return live->dynamic_power_management;
+    case NV_RS_PROC_PARAM_DYNAMIC_PM_THRESHOLD:
+        return live->dynamic_power_management_vram_threshold;
     case NV_RS_PROC_PARAM_GRDMA_TOPO_CHECK:
         return live->grdma_pci_topo_check_override;
     case NV_RS_PROC_PARAM_FIXED:

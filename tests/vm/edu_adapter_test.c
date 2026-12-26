@@ -39,6 +39,7 @@
 #include <asm/unaligned.h>
 #endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+void nv_rs_uvm_hmm_roots_trim(void) {}
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);

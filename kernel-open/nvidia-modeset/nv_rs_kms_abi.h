@@ -270,7 +270,10 @@ struct nv_rs_kms_ops {
 	u32 (*enumerate_gpus)(u32 *gpu_ids, u32 max_gpus);
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
 
+	/* -EBUSY: a GPU removed from that address still has open devices. */
 	int (*open_device)(u32 gpu_id, struct nv_rs_kms_device **out_dev);
+	/* Also accepts a PCI device nvidia_rs is not bound to; it then has no RM session. */
+	int (*open_unbound_device)(u32 gpu_id, struct nv_rs_kms_device **out_dev);
 	void (*close_device)(struct nv_rs_kms_device *dev);
 
 	int (*get_gpu_caps)(struct nv_rs_kms_device *dev,
@@ -352,7 +355,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      8U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

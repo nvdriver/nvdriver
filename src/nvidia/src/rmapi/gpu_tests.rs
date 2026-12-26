@@ -1170,6 +1170,37 @@ fn device_node_open_attaches_and_last_close_frees_devices() {
     assert_eq!(node.close(who.owner), 1);
 }
 
+/// The instance of a GPU is the one of its attach, whatever is removed or bound around it.
+#[test]
+fn device_instance_outlives_the_removal_of_other_gpus() {
+    let gpu = |minor: u32| {
+        let mut gpu = v100(minor);
+        gpu.card.gpu_id += minor;
+        gpu
+    };
+    let ids = [0, 1, 2].map(|minor| gpu(minor).card.gpu_id);
+    for removed in 0..3 {
+        let mut gpus = super::system::GpuTable::new();
+        for minor in 0..3 {
+            gpus.add(gpu(minor)).unwrap();
+            assert_eq!(gpus.device_instance_of(ids[minor as usize]), None);
+            gpus.open(minor).unwrap();
+        }
+        gpus.remove(ids[removed]).unwrap();
+        for (instance, &id) in ids.iter().enumerate() {
+            let attached = instance != removed;
+            assert_eq!(
+                gpus.device_instance_of(id),
+                attached.then_some(instance as u32)
+            );
+            assert_eq!(
+                gpus.attached_device(instance as u32),
+                attached.then_some(id)
+            );
+        }
+    }
+}
+
 #[test]
 fn every_unavailable_command_is_exported_and_has_no_body() {
     for (command, handler, _) in UNAVAILABLE {
@@ -10057,6 +10088,15 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         node.escape_target_gpu_id(0x2b, &alloc_dev, &1u32.to_le_bytes()),
         Some(gb203_id)
     );
+
+    // Only minor 1 is attached, as instance 0: nobody is instance 1.
+    node.gpus.open(1).unwrap();
+    for (instance, gpu) in [(0u32, Some(gb203_id)), (1, None)] {
+        assert_eq!(
+            node.escape_target_gpu_id(0x2b, &alloc_dev, &instance.to_le_bytes()),
+            gpu
+        );
+    }
 
     // NV_ESC_RM_FREE (0x29) and NV_ESC_RM_MAP_MEMORY_DMA (0x57) route strictly per GPU.
     let mut free_gb = [0u8; 12];

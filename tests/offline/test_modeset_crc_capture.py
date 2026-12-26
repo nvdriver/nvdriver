@@ -40,10 +40,11 @@ struct nv_rs_kms_head_state {
 };
 struct nv_rs_kms_device {
     void *disp_bar0; bool hw_channels_ready, notify_ready;
-    struct pb core_pb, notify_pb; u32 core_put, notify_slot;
+    struct pb core_pb, notify_pb; u32 core_put, notify_slot, table_index;
     struct nv_rs_kms_head_state heads[4];
 };
-static unsigned long jiffies = 1000;
+static struct { bool lost; } nv_rs_kms_table_indexes[2];
+static unsigned long jiffies = 1000, lost_at;
 static u32 notifier[4 * NVDISP_NOTIFIER_SLOTS], crc[336], room;
 static u32 methods[256], values[256], pushed;
 /* the engine: update n completes latency[n] ms after its kickoff; -1 is never */
@@ -70,6 +71,7 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {
 }
 static void usleep_range(unsigned long a, unsigned long b) {
     (void)b; jiffies += a / 1000U;
+    if (lost_at && jiffies >= lost_at) nv_rs_kms_table_indexes[1].lost = true;
     for (int i = 0; i < updates; i++) if (upd[i].pending && !time_after(upd[i].at, jiffies)) {
         notifier[upd[i].slot * 4U] = 2U << 30; upd[i].pending = false; if (crc_done) crc[0] = (1U << 16) | 1U;
     }
@@ -82,7 +84,7 @@ static int run(bool pending, const long *l, unsigned long *took) {
     unsigned long t0 = jiffies; int rc;
     memset(&dev, 0, sizeof(dev)); memcpy(latency, l, sizeof(latency));
     updates = 0; memset(upd, 0, sizeof(upd)); memset(notifier, 0, sizeof(notifier));
-    dev.disp_bar0 = &dev; dev.hw_channels_ready = dev.notify_ready = true;
+    dev.table_index = 1; dev.disp_bar0 = &dev; dev.hw_channels_ready = dev.notify_ready = true;
     dev.core_pb.cpu_va = &dev; dev.notify_pb.cpu_va = notifier;
     dev.heads[1] = (struct nv_rs_kms_head_state){ .hw_active = true, .crc_notifier_ready = true,
         .crc_stop_pending = pending, .crc_notifier_ctxdma = 5, .crc_notifier_buf = { crc, sizeof(crc) } };
@@ -104,6 +106,10 @@ int main(void) {
     /* nothing completes: the start and the stop time out, and the head stays marked */
     assert(run(false, never, &t) == -ETIMEDOUT && dev.heads[1].crc_stop_pending && t <= 6010);
     assert(run(true, never, &t) == -ETIMEDOUT && updates == 1 && dev.heads[1].crc_stop_pending && t <= 3010);
+    /* the GPU is pulled out during the start: no wait goes on, its removal needs commit_lock */
+    lost_at = jiffies + 50;
+    assert(run(false, never, &t) == -ETIMEDOUT && dev.heads[1].crc_stop_pending && t <= 60);
+    lost_at = 0; nv_rs_kms_table_indexes[1].lost = false;
     /* an old stop to retry, and a start that nobody saw complete */
     assert(run(true, start_lost, &t) == -ETIMEDOUT && updates == 3 && !dev.heads[1].crc_stop_pending);
     /* the start completes while the stop is waited for: that must not pass for the stop */
@@ -126,11 +132,11 @@ static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
 static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 struct nv_rs_kms_ioctl_params { u64 address; u32 size; };
 struct nv_rs_kms_device { int refs; };
-struct nv_rs_kms_device_slot { u32 rm_device_id, handle; };
+struct nv_rs_kms_device_slot { u32 rm_device_id, handle, table_index; };
 struct nv_rs_modeset_file { struct mutex lock; };
 static struct mutex nv_rs_modeset_owner_lock;
 static struct nv_rs_kms_device kms;
-static struct nv_rs_kms_device_slot slot = { 3, 1 };
+static struct nv_rs_kms_device_slot slot = { 9, 1, 3 };
 static bool owner, sub_owner; static int captures;
 static int copy_from_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }
 static int copy_to_user(void *d, const void *s, size_t n) { memcpy(d, s, n); return 0; }

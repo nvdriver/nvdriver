@@ -880,6 +880,17 @@ impl PermissionTable {
         }
     }
 
+    /// The number goes to another GPU next.
+    pub fn reset_gpu(&mut self, rm_device_id: u32) {
+        for g in &mut self.grants {
+            if g.rm_device_id == rm_device_id {
+                g.in_use = false;
+                g.pending_commit = false;
+            }
+        }
+        self.clear_acquires_and_cascade(|a| a.rm_device_id == rm_device_id);
+    }
+
     pub fn release_device(&mut self, file_id: u64, device_handle: u32) {
         for g in &mut self.grants {
             if g.in_use && g.owner_file_id == file_id && g.owner_device_handle == device_handle {
@@ -2387,6 +2398,23 @@ impl DisplayControlState {
         Ok(self.mux_state[rm_device_id as usize])
     }
 
+    /// The number goes to another GPU next: its settings are the defaults again.
+    pub fn reset_gpu(&mut self, rm_device_id: u32) {
+        for e in &mut self.dpy_attrs {
+            e.in_use &= e.rm_device_id != rm_device_id;
+        }
+        for e in &mut self.disp_attrs {
+            e.in_use &= e.rm_device_id != rm_device_id;
+        }
+        for e in &mut self.vblank_syncs {
+            e.in_use &= e.rm_device_id != rm_device_id;
+        }
+        let gpu = rm_device_id as usize;
+        if gpu < self.mux_state.len() {
+            self.mux_state[gpu] = 1;
+        }
+    }
+
     pub fn release_device(&mut self, file_id: u64, device_handle: u32) {
         for e in &mut self.vblank_syncs {
             if e.in_use && e.file_id == file_id && e.device_handle == device_handle {
@@ -2455,6 +2483,62 @@ pub const fn _state_error_codes_check() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_gpu_clears_only_that_gpu() {
+        let payload = [1u8; PERM_PAYLOAD_BYTES];
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+        let mut pt = PermissionTable::new();
+        let mut ctrl = DisplayControlState::new();
+        let mut owners = crate::nvkms::OwnershipTable::new();
+        for gpu in [0, 1] {
+            let file = u64::from(gpu) * 100;
+            pt.grant(file + 1, 1, gpu, file + 2, PERM_TYPE_MODESET, &payload)
+                .unwrap();
+            let (_, token) = pt.acquire(file + 3, 1, gpu, file + 2, &mut out).unwrap();
+            pt.commit_acquire(file + 2, token);
+            pt.grant(file + 1, 1, gpu, file + 4, PERM_TYPE_MODESET, &payload)
+                .unwrap();
+            // A sub-owner, and a grant it made to somebody else.
+            let zero = [0u8; PERM_PAYLOAD_BYTES];
+            pt.grant(file + 1, 1, gpu, file + 5, PERM_TYPE_SUB_OWNERSHIP, &zero)
+                .unwrap();
+            let (_, token) = pt.acquire(file + 6, 2, gpu, file + 5, &mut out).unwrap();
+            assert!(pt.commit_acquire(file + 5, token));
+            for fd in [file + 7, file + 9] {
+                pt.grant_with_authority(file + 6, 2, gpu, fd, PERM_TYPE_MODESET, &payload, true)
+                    .unwrap();
+            }
+            let (_, token) = pt.acquire(file + 8, 3, gpu, file + 7, &mut out).unwrap();
+            assert!(pt.commit_acquire(file + 7, token));
+            owners.grab(gpu, file + 1, 1).unwrap();
+            ctrl.set_dpy_attr(gpu, 2, 29, 3).unwrap();
+            ctrl.enable_vblank_sync(file + 1, 1, gpu, 0).unwrap();
+        }
+        let default = DisplayControlState::new().get_dpy_attr(0, 2, 29);
+        assert_ne!(default, Ok(3));
+        owners.reset_gpu(0);
+        pt.reset_gpu(0);
+        ctrl.reset_gpu(0);
+        for (gpu, kept) in [(0, false), (1, true)] {
+            let file = u64::from(gpu) * 100;
+            assert_eq!(pt.has_permission(file + 3, gpu, PERM_TYPE_MODESET), kept);
+            assert_eq!(pt.grant_rm_device(file + 4).is_ok(), kept);
+            assert_eq!(owners.is_owner(gpu, file + 1, 1), kept);
+            assert_eq!(
+                ctrl.get_dpy_attr(gpu, 2, 29),
+                if kept { Ok(3) } else { default }
+            );
+            assert_eq!(pt.sub_owner_dpy_scope(file + 6, gpu).is_some(), kept);
+            assert_eq!(pt.grant_rm_device(file + 9).is_ok(), kept);
+            for holder in [file + 3, file + 6, file + 8] {
+                assert_eq!(pt.has_head_layer_permission(holder, gpu, 0, 0, 1, 1), kept);
+            }
+            assert_eq!(ctrl.active_vblank_syncs_for_head(gpu, 0), u32::from(kept));
+        }
+        owners.reset_gpu(MAX_RM_DEVICES);
+        ctrl.reset_gpu(MAX_RM_DEVICES);
+    }
 
     #[test]
     fn permissions_grant_acquire_revoke_lifecycle() {

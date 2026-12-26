@@ -40,6 +40,8 @@ void nv_rs_pci_power_put(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci);
 void nv_rs_pci_power_get_noresume(struct nv_rs_pci *pci);
 int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev);
+/* The same for any device, e.g. of a platform GPU. */
+int nv_rs_dev_power_get_if_active(struct device *dev);
 bool nv_rs_pci_dev_pm_may_need_wake(struct pci_dev *pdev);
 void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev);
 #ifndef NV_RS_PCI_HOST_FIXTURE

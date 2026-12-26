@@ -75,8 +75,8 @@ def function(source, prefix):
 class BootDisplaysTests(unittest.TestCase):
     def test_disconnect_and_hotplug_do_not_redefine_boot_outputs(self):
         source = SOURCE.read_text()
-        init = function(source, "static void kms_init_rm_display_session(")
-        selected = "\n".join(line for line in init.splitlines() if "kms_get_boot_displays(" in line)
+        selected = "\n".join(line for line in source.splitlines()
+                             if "dev->boot_display_mask = kms_get_boot_displays(" in line)
         self.assertIn("kms_get_boot_displays(", selected)
         prefix = "static u32 kms_get_boot_displays("
         helper = function(source, prefix) if prefix in source else ""

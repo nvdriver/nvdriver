@@ -520,10 +520,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let class = word(top, 12);
                 if class == 0x80 && params.len() >= 4 {
                     let instance = word(params, 0);
-                    return self
-                        .gpus
-                        .gpu_id_of_instance(instance)
-                        .or_else(|| self.gpus.gpu_id_of_minor(instance));
+                    // A minor stands in for the instance only of a GPU that has none yet.
+                    return self.gpus.attached_device(instance).or_else(|| {
+                        self.gpus
+                            .gpu_id_of_minor(instance)
+                            .filter(|&id| self.gpus.device_instance_of(id).is_none())
+                    });
                 }
                 self.classes
                     .find(client, parent)

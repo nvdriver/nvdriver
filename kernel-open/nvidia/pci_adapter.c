@@ -976,15 +976,18 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
     pm_runtime_put_noidle(&p->pdev->dev);
 }
 
+int nv_rs_dev_power_get_if_active(struct device *dev)
+{
+#ifdef NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
+    return pm_runtime_get_if_active(dev, true);
+#else
+    return pm_runtime_get_if_active(dev);
+#endif
+}
+
 int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 {
-    if (!pdev)
-        return -ENODEV;
-#ifdef NV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
-    return pm_runtime_get_if_active(&pdev->dev, true);
-#else
-    return pm_runtime_get_if_active(&pdev->dev);
-#endif
+    return pdev ? nv_rs_dev_power_get_if_active(&pdev->dev) : -ENODEV;
 }
 
 bool nv_rs_pci_dev_pm_may_need_wake(struct pci_dev *pdev)

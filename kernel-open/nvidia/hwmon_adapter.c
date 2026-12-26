@@ -31,12 +31,14 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/spinlock.h>
 #include <linux/sysfs.h>
 #include <linux/time64.h>
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include "hwmon_adapter.h"
+#include "pci_adapter.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
 #define NV_RS_HWMON_POLL_MAX_MS 60000u
@@ -625,6 +627,8 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
     nv_rs_hwmon_poll_fn poll_fn;
     void *poll_cookie;
     u32 gpu_id;
+    struct device *pm_dev = NULL;
+    bool pm_held = false;
     bool warn_pin = false;
     int rc;
     int i;
@@ -649,6 +653,21 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         return;
     }
 
+    /* Do not touch BAR0 or wake an RTD3-suspended GPU just for passive hwmon
+     * polling; live readings expire on their age bound and return -ENODATA.
+     * The gate is the runtime-PM state, not the usage count: an active GPU
+     * nobody holds (the autosuspend delay after its last close) is polled. */
+    pm_dev = READ_ONCE(slot->dev);
+    if (!READ_ONCE(slot->removing) && pm_dev && pm_runtime_enabled(pm_dev)) {
+        int pm_rc = nv_rs_dev_power_get_if_active(pm_dev);
+
+        if (pm_rc == 0) {
+            mutex_unlock(&slot->poll_lock);
+            return;
+        }
+        pm_held = (pm_rc > 0);
+    }
+
     gpu_id = READ_ONCE(slot->gpu_id);
     poll_fn = slot->poll_fn;
     poll_cookie = slot->poll_cookie;
@@ -659,7 +678,7 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         if (READ_ONCE(slot->removing)) {
             nv_rs_rmapi_node_unlock();
             mutex_unlock(&slot->poll_lock);
-            return;
+            goto out_pm_put;
         }
     }
     spin_lock_irqsave(&slot->sample_lock, flags);
@@ -682,7 +701,7 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         if (!poll_fn)
             nv_rs_rmapi_node_unlock();
         mutex_unlock(&slot->poll_lock);
-        return;
+        goto out_pm_put;
     }
     if (rc == -ENODEV) {
         /* No active acquisition attempt was possible: no provider/owner
@@ -702,7 +721,7 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         WRITE_ONCE(slot->last_poll_jiffies, jiffies);
         WRITE_ONCE(slot->attempted, true);
         mutex_unlock(&slot->poll_lock);
-        return;
+        goto out_pm_put;
     }
 
     /* The attempted acquisition is authoritative per channel, with
@@ -814,6 +833,17 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         schedule_delayed_work(&slot->observe_work, nv_rs_hwmon_observe_ttl());
     }
     mutex_unlock(&slot->poll_lock);
+
+out_pm_put:
+    /* Drop the reference and requeue autosuspend without renewing last_busy: a passive poll
+     * is not activity, or a reader faster than the autosuspend delay would hold the GPU in D0.
+     * These are the flags of the kernel's put-autosuspend helper before 6.17 and of its
+     * double-underscore variant from 6.17, without the last_busy mark. Do not replace it
+     * with either helper: the first marks last busy from 6.17, the second is missing before
+     * 6.9. Not put_noidle either: it would not rearm an autosuspend timer that fired (and was
+     * dropped) while the reference was held. */
+    if (pm_held && pm_dev)
+        __pm_runtime_suspend(pm_dev, RPM_GET_PUT | RPM_ASYNC | RPM_AUTO);
 }
 
 static void nv_rs_hwmon_maybe_refresh(struct nv_rs_hwmon_slot *slot)
@@ -1521,7 +1551,6 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             WRITE_ONCE(slot->removing, true);
             spin_unlock_irqrestore(&slot->sample_lock, flags);
             slot->hwmon_dev = NULL;
-            slot->dev = NULL;
             mutex_unlock(&nv_rs_hwmon_lock);
             if (hwmon)
                 hwmon_device_unregister(hwmon);
@@ -1535,6 +1564,7 @@ void nv_rs_hwmon_unregister_dev(struct device *dev)
             slot->poll_cookie = NULL;
             mutex_unlock(&slot->poll_lock);
             mutex_lock(&nv_rs_hwmon_lock);
+            WRITE_ONCE(slot->dev, NULL);
             nv_rs_hwmon_release_slot(slot, false);
             mutex_unlock(&nv_rs_hwmon_lock);
             return;

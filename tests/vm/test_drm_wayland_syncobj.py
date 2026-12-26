@@ -437,6 +437,55 @@ int main(void) {
             )
             run_probe(exe, "drm_semsurf_wait_cb_fifo_and_atomic_safety")
 
+    def test_dumb_create_allocates_only_while_the_device_is_plugged(self) -> None:
+        source = DRM_SOURCE.read_text(encoding="utf-8")
+        code = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32; typedef uint64_t u64;
+#define ALIGN(x, a) (((x) + (a) - 1) & ~((u64)(a) - 1))
+#define PAGE_ALIGN(x) ALIGN(x, 4096)
+#define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+#define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
+#define PTR_ERR(p) ((int)(intptr_t)(p))
+struct drm_file { void *filp; };
+#define NV_RS_KMS_ALLOC_FORCE_SYSMEM 2U
+ struct drm_device { int x; }; struct drm_gem_object { int x; };
+struct nv_rs_drm_device { int x; }; struct nv_rs_gem_object { struct drm_gem_object base; };
+struct drm_mode_create_dumb { u32 width, height, bpp, handle, pitch; u64 size; };
+static struct nv_rs_drm_device nvd; static struct nv_rs_gem_object gem;
+static bool plugged, fail; static int inside, allocs;
+static struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) { (void)d; return &nvd; }
+static bool drm_dev_enter(struct drm_device *d, int *i) { (void)d; *i = 7; inside += plugged; return plugged; }
+static void drm_dev_exit(int i) { assert(i == 7); inside--; }
+static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(struct nv_rs_drm_device *d, u64 s, int b, int c, u32 f,
+                                                           bool fbdev) {
+    (void)d; (void)s; (void)b; (void)c; (void)f; assert(!fbdev);
+    assert(inside == 1); allocs++;
+    return fail ? (void *)(intptr_t)-ENOMEM : &gem;
+}
+static int drm_gem_handle_create(struct drm_file *f, struct drm_gem_object *o, u32 *h) { (void)f; (void)o; *h = 1; return 0; }
+static void drm_gem_object_put(struct drm_gem_object *o) { (void)o; }
+""" + extract_function(source, "static int nv_rs_dumb_create(") + r"""
+int main(void) {
+    struct drm_device d; struct drm_file f;
+    struct drm_mode_create_dumb a = { .width = 64, .height = 64, .bpp = 32 };
+    assert(nv_rs_dumb_create(&f, &d, &a) == -ENODEV && allocs == 0 && inside == 0);
+    plugged = true; fail = true;
+    assert(nv_rs_dumb_create(&f, &d, &a) == -ENOMEM && allocs == 1 && inside == 0);
+    fail = false;
+    assert(nv_rs_dumb_create(&f, &d, &a) == 0 && allocs == 2 && inside == 0 && a.handle == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            c_file, binary = Path(tmp) / "dumb.c", Path(tmp) / "dumb"
+            c_file.write_text(code, encoding="utf-8")
+            subprocess.run([*cc_cmd(), "-Wall", "-Werror", "-o", str(binary), str(c_file)], check=True)
+            run_probe(binary, "dumb_create_allocates_only_while_the_device_is_plugged", timeout=30)
+
     def test_drm_module_refcount_zero_on_orphan_wait_and_fence_teardown_races(self) -> None:
         source = DRM_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
@@ -2432,6 +2481,7 @@ struct nv_rs_kms_device {
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
+    bool gpu_left;
 };
 
 static int live_mem_handles = 0;
@@ -3139,6 +3189,9 @@ static void nv_rs_gem_attach_bar1_revoker(struct nv_rs_gem_object *nv_gem) {
 }
 
 static void drm_dev_get(struct drm_device *dev) { (void)dev; }
+static int dev_sections; /* open drm_dev_enter() sections */
+static bool drm_dev_enter(struct drm_device *dev, int *idx) { (void)dev; *idx = 11; dev_sections++; return true; }
+static void drm_dev_exit(int idx) { if (idx != 11 || --dev_sections < 0) abort(); }
 
 static void free_mock_gem(struct nv_rs_gem_object *g) {
     if (!g) return;
@@ -3523,7 +3576,7 @@ int run_fbdev_ttm_tests(void) {
             return 70;
     }
     drm_gem_object_put(&fb_gem->base);
-    if (kms_enter_depth != 0 || live_kms_mems != 0 || tracked_gems != 0)
+    if (kms_enter_depth != 0 || live_kms_mems != 0 || tracked_gems != 0 || dev_sections != 0)
         return 71;
     return 0;
 }

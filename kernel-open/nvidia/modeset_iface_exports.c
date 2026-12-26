@@ -59,6 +59,7 @@ extern void nv_rs_modeset_close_gpu_reset_aware(u32 gpu_id, void *sp, u8 reset_a
 extern u32 nv_rs_modeset_interface(void);
 extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
+extern bool nv_rs_modeset_gsp_session(u32 gpu_id);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
                                                u32 head_or_dpy_mask,
@@ -294,6 +295,7 @@ extern int nv_rs_nvkms_mux_switch(u32 rm_device_id, u32 target_state);
 extern int nv_rs_nvkms_mux_get(u32 rm_device_id, u32 *out_state);
 extern int nv_rs_nvkms_decode_crc32_notifier(const u32 *words, u32 *comp_out, u32 *rg_out, u32 *out_out);
 extern void nv_rs_nvkms_state_rel_dev(u64 file_id, u32 device_handle);
+extern void nv_rs_nvkms_state_reset_gpu(u32 table_index);
 extern void nv_rs_nvkms_state_rel_file(u64 file_id);
 extern int nv_rs_drm_validate_gem_alloc_nvkms(u8 modeset_enabled, u16 pad0, u32 pad1,
                                               u64 memory_size, u64 page_size,
@@ -961,6 +963,22 @@ void nv_rs_modeset_dma_drain(void)
 		pr_warn("nvidia_rs: drained %u parked buffer(s) and backing(s), the GPU is gone\n", drained);
 }
 
+/* An open of a GPU whose removed predecessor still has modeset opens (modeset_ffi.rs). */
+/* `opens` 0: no open of this GPU is left to close, but too many removed GPUs have some. */
+void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens);
+void nv_rs_modeset_open_refused_log(u32 gpu_id, u32 opens)
+{
+	if (opens == 0) {
+		pr_warn_ratelimited("nvidia_rs: modeset open of GPU %04x:%02x:%02x refused: too many removed GPUs are still open; close their DRM and modeset clients\n",
+				    gpu_id >> 16, (gpu_id >> 8) & 0xffU, gpu_id & 0xffU);
+		return;
+	}
+	pr_warn_ratelimited("nvidia_rs: modeset open of GPU %04x:%02x:%02x refused: %u open(s) of the GPU removed from that address remain; close its DRM and modeset clients, then unbind and bind the GPU again\n",
+			    gpu_id >> 16, (gpu_id >> 8) & 0xffU, gpu_id & 0xffU, opens);
+}
+
+EXPORT_SYMBOL(nv_rs_modeset_open_refused_log);
+
 struct nv_rs_hda_wake_ctx {
 	struct device **devs;
 	unsigned int max_devs;
@@ -1056,6 +1074,7 @@ EXPORT_SYMBOL(nv_rs_modeset_interface);
 EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
+EXPORT_SYMBOL(nv_rs_modeset_gsp_session);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_rearm_vblank_intr);
@@ -1191,6 +1210,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_mux_switch);
 EXPORT_SYMBOL(nv_rs_nvkms_mux_get);
 EXPORT_SYMBOL(nv_rs_nvkms_decode_crc32_notifier);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_dev);
+EXPORT_SYMBOL(nv_rs_nvkms_state_reset_gpu);
 EXPORT_SYMBOL(nv_rs_nvkms_state_rel_file);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_alloc_nvkms);
 EXPORT_SYMBOL(nv_rs_drm_validate_gem_import_userspace);

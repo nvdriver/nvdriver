@@ -4766,6 +4766,12 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
+        self.collect_client_video_extents(gpu)
+    }
+
+    /// The part of [`Self::collect_video_extents`] that clients hold (objects and pins), appended to the
+    /// cleared `self.scratch`.
+    fn collect_client_video_extents(&mut self, gpu: u32) -> Result<bool, NvStatus> {
         for object in self.objects.iter().flatten() {
             if object.gpu == gpu {
                 collect_backing_extent_or_scatter(
@@ -8482,7 +8488,9 @@ impl<A: RmAlloc> Table<A> {
             self.drop_mappings(client, handle, |mapping| {
                 release_video_mapping(os, gpu, mapping);
             });
-            let _ = self.remove(client, handle);
+            if self.remove(client, handle).is_some() && !self.has_backing_ref(gpu, obj.backing) {
+                self.release_video_scatter(obj.backing);
+            }
         }
     }
     /// Returns `true` if any remaining live memory handle or FD export slot still references
@@ -8788,6 +8796,18 @@ impl<A: RmAlloc> Table<A> {
         self.ensure_video_cache(gpu)?;
         Ok(Self::sum_extents_bytes(
             &self.video_cache.as_slice()[..self.video_cache_len],
+        ))
+    }
+    /// Distinct bytes of video memory that clients hold on `gpu`: [`Self::video_allocated_bytes`] without the
+    /// retired pages, which hold no data. A retired page inside a client's memory still counts.
+    pub fn client_video_bytes(&mut self, gpu: u32) -> Result<u64, NvStatus> {
+        self.scratch.clear();
+        self.scatter_id_scratch.clear();
+        self.collect_client_video_extents(gpu)?;
+        sort_extents_by_base(self.scratch.as_mut_slice());
+        let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
+        Ok(Self::sum_extents_bytes(
+            &self.scratch.as_slice()[..merged_len],
         ))
     }
     /// Like [`Self::video_allocated_bytes`], retrying pending dynamic BAR1 unmaps and counting
@@ -10203,6 +10223,80 @@ mod tests {
                 spilled: false,
             }
         ));
+    }
+
+    /// A KMS scanout buffer outlives its removed GPU: the replacement must not see its frames as taken.
+    #[test]
+    fn remove_client_gpu_frees_the_frames_of_the_removed_gpu_only() {
+        const KMS: u32 = crate::rmapi::server::INTERNAL_CLIENT_MODESET_VRAM;
+        let object = |client, gpu, handle: u32| Object {
+            client,
+            handle,
+            gpu,
+            size: PAGE_4K,
+            backing: Backing::Video {
+                offset: u64::from(handle) << 20,
+                bytes: PAGE_4K,
+                page: PAGE_4K,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let mut table: Table = Table::new();
+        for (client, gpu, handle) in [(KMS, 2, 1), (KMS, 2, 2), (KMS, 3, 3), (7, 3, 4)] {
+            table.insert(object(client, gpu, handle)).unwrap();
+        }
+        table.remove_client_gpu(&mut NoOs, KMS, 2);
+        assert!(table.video_extent(2, 0).is_none());
+        assert!(table.video_extent(3, 1).is_some() && table.video_extent(3, 2).is_none());
+        table.remove_client_gpu(&mut NoOs, KMS, 3);
+        assert!(table.find(7, 4).is_some() && table.video_extent(3, 1).is_none());
+    }
+
+    /// The segments of a scattered scanout buffer go with its last handle on the removed GPU, not before.
+    #[test]
+    fn remove_client_gpu_frees_a_scatter_chain_with_its_last_handle() {
+        const KMS: u32 = crate::rmapi::server::INTERNAL_CLIENT_MODESET_VRAM;
+        const MIB: u64 = 1 << 20;
+        let object = |client, handle, offset, bytes, scatter_id| Object {
+            client,
+            handle,
+            gpu: 2,
+            size: bytes,
+            backing: Backing::Video {
+                offset,
+                bytes,
+                page: PAGE_2M,
+                pte_kind: 0,
+                scatter_id,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        };
+        let region = VideoRegion {
+            base: 0,
+            last: 16 * MIB - 1,
+        };
+        let mut table: Table = Table::new();
+        // [4 MiB, 8 MiB) is taken, so 10 MiB need two segments.
+        table.insert(object(7, 1, 4 * MIB, 4 * MIB, 0)).unwrap();
+        let mut block = make_video_block(10 * MIB, 3, 0, 0);
+        let got = table.video_alloc(2, &mut block, &region).unwrap();
+        for (client, handle) in [(KMS, 2), (7, 3)] {
+            table
+                .insert(object(client, handle, got.offset, got.size, got.scatter_id))
+                .unwrap();
+        }
+        let segments = table.scatter_segment_count();
+        assert!(segments > 0);
+        table.remove_client_gpu(&mut NoOs, KMS, 2);
+        assert_eq!(table.scatter_segment_count(), segments);
+        table.remove_client_gpu(&mut NoOs, 7, 2);
+        assert_eq!(table.scatter_segment_count(), 0);
     }
 
     #[test]
@@ -11624,6 +11718,9 @@ mod tests {
         // Each distinct scatter chain must only be walked once (1 contiguous blocker + 2 scatter segments = 3).
         table.collect_video_extents(5).unwrap();
         assert_eq!(table.scratch.as_slice().len(), 3);
+        // The chains of GPU 5 that this walk left behind do not count for another GPU.
+        assert_eq!(table.client_video_bytes(6), Ok(0));
+        assert_eq!(table.client_video_bytes(5), Ok(0x00e0_0000));
         assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
         assert_eq!(
             table.video_heap_stats(
@@ -14469,6 +14566,24 @@ mod tests {
         // Unrelated GPU 8 sees no retired pages from GPU 7.
         table.ensure_video_cache(8).unwrap();
         assert_eq!(table.video_cache_len, 0);
+    }
+
+    /// Runtime suspend asks what clients hold: retired pages alone must not keep the GPU in D0, and one
+    /// inside a client's memory must not hide that memory.
+    #[test]
+    fn client_video_bytes_leaves_out_retired_pages_no_client_holds() {
+        let mut table: Table = Table::new();
+        table.set_retired_pfns(7, &[0, 0x100]).unwrap();
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x2000));
+        assert_eq!(table.client_video_bytes(7), Ok(0));
+        let object = video_object(7, 1, 0, 0x1000, 0);
+        table.insert(object).unwrap();
+        assert_eq!(table.client_video_bytes(7), Ok(0x1000));
+        assert_eq!(table.client_video_bytes(8), Ok(0));
+        // The heap figure still counts both, from its own cache.
+        assert_eq!(table.video_allocated_bytes(7), Ok(0x2000));
+        assert_eq!(table.remove(1, 1), Some(object));
+        assert_eq!(table.client_video_bytes(7), Ok(0));
     }
 
     /// Pages that a client holds when a list names them stay with that client. After the free they

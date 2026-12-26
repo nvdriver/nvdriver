@@ -2299,19 +2299,37 @@ static bool nv_rs_uvm_hmm_gpu_evictable(void *block, u64 hmm_pfn, void *ctx)
     return block && !nv_rs_uvm_hmm_page_busy(block, hmm_pfn);
 }
 
-/* Every device's empty roots go back (nv_rs_uvm_hmm_slot_release). The RM API node lock comes before the device mutex,
- * so the device mutex is never held while waiting for the node lock: a GPU teardown holding that lock can wait for the
- * fault worker, which may wait for the device mutex in nv_rs_uvm_devmem_get. Called with no lock held. */
-static void nv_rs_uvm_hmm_roots_release(void)
+/* Every device's empty roots go back (nv_rs_uvm_hmm_slot_release). Under the RM API node lock and the device mutex. */
+static void nv_rs_uvm_hmm_roots_release_locked(void)
 {
     u32 i;
 
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_devmem_mutex);
     for (i = 0; i < NV_RS_UVM_DEVMEM_GPUS; i++)
         nv_rs_uvm_hmm_slot_release(i);
+}
+
+/* The RM API node lock comes before the device mutex, so the device mutex is never held while waiting for the node
+ * lock: a GPU teardown holding that lock can wait for the fault worker, which may wait for the device mutex in
+ * nv_rs_uvm_devmem_get. Called with no lock held. */
+static void nv_rs_uvm_hmm_roots_release(void)
+{
+    nv_rs_rmapi_node_lock();
+    mutex_lock(&nv_rs_uvm_devmem_mutex);
+    nv_rs_uvm_hmm_roots_release_locked();
     mutex_unlock(&nv_rs_uvm_devmem_mutex);
     nv_rs_rmapi_node_unlock();
+}
+
+/* Before the runtime suspend counts the video memory in use: a root can be left empty after its VA space ended (its
+ * only fault failed, or its last page moved back later), and would keep the GPU awake. Under the RM API node lock.
+ * Never waits for the device mutex: if it is busy the roots stay, and the suspend is tried again. Freeing a root
+ * scrubs it, which can wait for room in the scrub ring (bounded). */
+void nv_rs_uvm_hmm_roots_trim(void)
+{
+    if (!mutex_trylock(&nv_rs_uvm_devmem_mutex))
+        return;
+    nv_rs_uvm_hmm_roots_release_locked();
+    mutex_unlock(&nv_rs_uvm_devmem_mutex);
 }
 
 /* Tries of an eviction before the device pages left are given up. Stock retries until done (uvm_hmm.c:340-368): its

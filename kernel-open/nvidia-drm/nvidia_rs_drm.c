@@ -4093,7 +4093,7 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_gem_object *nv_gem;
 	u64 pitch, size;
-	int ret;
+	int idx, ret;
 
 	if (!args->width || !args->height || !args->bpp)
 		return -EINVAL;
@@ -4101,6 +4101,9 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	pitch = ALIGN((u64)args->width * DIV_ROUND_UP(args->bpp, 8), 256);
 	size = PAGE_ALIGN(pitch * args->height);
 
+	/* Unplug waits for this section, so the allocation cannot land on a replacement GPU. */
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
 	{
 		bool is_kernel_client = (!file_priv || !file_priv->filp);
 #if defined(DRM_FBDEV_TTM_DRIVER_OPS) && defined(NV_RS_HAVE_DRM_IOSYS_MAP)
@@ -4125,16 +4128,17 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 			if (!IS_ERR(nv_gem)) {
 				struct nv_rs_kms_device *kms;
 				bool kms_gone;
-				int idx;
+				int kms_idx;
 
-				kms = nv_rs_kms_enter(nv_dev, &idx);
+				kms = nv_rs_kms_enter(nv_dev, &kms_idx);
 				kms_gone = (!kms || !nv_gem->kms_mem);
 				if (!kms_gone)
 					retry_sysmem = nv_rs_fbdev_mem_needs_sysmem(
 						nv_dev, nv_gem->kms_mem);
-				nv_rs_kms_exit(idx);
+				nv_rs_kms_exit(kms_idx);
 				if (kms_gone) {
 					drm_gem_object_put(&nv_gem->base);
+					drm_dev_exit(idx);
 					return -ENODEV;
 				}
 				if (retry_sysmem)
@@ -4160,6 +4164,7 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 			false);
 #endif
 	}
+	drm_dev_exit(idx);
 	if (IS_ERR(nv_gem))
 		return PTR_ERR(nv_gem);
 
@@ -5753,10 +5758,26 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 
 static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);
 
+/* The display function at the GPU's bus and slot (the gpu_id has no function number), with a reference. */
+static struct pci_dev *nv_rs_drm_gpu_pci_dev(u32 gpu_id)
+{
+	struct pci_dev *pdev;
+	u32 fn;
+
+	for (fn = 0; fn < 8U; fn++) {
+		pdev = pci_get_domain_bus_and_slot(gpu_id >> 16, (gpu_id >> 8) & 0xffU,
+						   PCI_DEVFN(gpu_id & 0xffU, fn));
+		if (pdev && pdev->vendor == PCI_VENDOR_ID_NVIDIA &&
+		    (pdev->class >> 16) == PCI_BASE_CLASS_DISPLAY)
+			return pdev;
+		pci_dev_put(pdev);
+	}
+	return NULL;
+}
+
 static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 {
 	struct nv_rs_drm_device *nv_dev, *placeholder = NULL;
-	struct drm_device *placeholder_dev = NULL;
 	struct device *parent_dev = NULL;
 	int ret;
 
@@ -5770,15 +5791,11 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id) {
 			/* If nvidia_rs binds a real GPU after nvidia_rs_drm created a
-			 * placeholder for it, unplug the placeholder and register the
-			 * live display device in its place (#1674). */
+			 * placeholder for it, the live display device takes its place
+			 * (#1674), below, once it is set up. nv_rs_drm_reg_lock keeps the
+			 * placeholder until then. */
 			if (!fallback_pdev && nv_dev->is_placeholder && !nv_dev->removing) {
-				nv_dev->removing = true;
 				placeholder = nv_dev;
-				if (nv_dev->dev) {
-					drm_dev_get(nv_dev->dev);
-					placeholder_dev = nv_dev->dev;
-				}
 				break;
 			}
 			mutex_unlock(&nv_rs_drm_list_lock);
@@ -5787,17 +5804,6 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
-
-	if (placeholder) {
-		nv_rs_drm_clear_master(placeholder);
-		nv_rs_drm_unplug_locked(placeholder, placeholder_dev);
-		if (placeholder_dev) {
-			drm_dev_put(placeholder_dev); /* temporary ref */
-			drm_dev_put(placeholder_dev); /* list ownership ref */
-		} else {
-			nv_rs_drm_destroy_device(placeholder);
-		}
-	}
 
 	nv_dev = kzalloc(sizeof(*nv_dev), GFP_KERNEL);
 	if (!nv_dev) {
@@ -5814,15 +5820,34 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	atomic64_set(&nv_dev->master_start_time, 0);
 
 	nv_dev->gpu_id = gpu_id;
-	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
-	if (ret)
+	ret = (fallback_pdev ? nv_kms.open_unbound_device : nv_kms.open_device)(gpu_id,
+										&nv_dev->kms_dev);
+	if (ret && ret != -ENODEV && !modeset) {
+		/* The GPU, its display session or Core did not come up, or retained sessions
+		 * block its open.  As in stock, the render node of modeset=0 does not
+		 * need them: register it without a KMS device.  -ENODEV means that the GPU is gone. */
+		nv_dev->pdev = nv_rs_drm_gpu_pci_dev(gpu_id);
+		if (!nv_dev->pdev)
+			goto err_free;
+		/* no KMS device to detach: the release of an import must not wait for one */
+		complete_all(&nv_dev->kms_detached);
+	} else if (ret) {
 		goto err_free;
-	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
-	if (ret)
-		goto err_close_kms;
-	nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
+	} else {
+		ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);
+		if (ret)
+			goto err_close_kms;
+		nv_dev->is_placeholder = (nv_dev->caps.os_device_ptr == 0);
+		/* The GPU went away again: this is the KMS device of the placeholder itself. */
+		if (placeholder && nv_dev->is_placeholder) {
+			ret = -ENODEV;
+			goto err_close_kms;
+		}
+	}
 
-	if (nv_dev->caps.os_device_ptr) {
+	if (nv_dev->pdev) {
+		parent_dev = &nv_dev->pdev->dev;
+	} else if (nv_dev->caps.os_device_ptr) {
 		parent_dev = (struct device *)nv_dev->caps.os_device_ptr;
 		if (parent_dev->bus == &pci_bus_type)
 			nv_dev->pdev = pci_dev_get(to_pci_dev(parent_dev));
@@ -5851,13 +5876,27 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		ret = nv_rs_setup_kms_objects(nv_dev);
 		if (ret)
 			goto err_drm_put;
-		/* Hand off simpledrm/efifb/vesafb only after KMS setup succeeds and before
-		 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact.
-		 * Without a connector there is nothing to show the console on instead
-		 * (stock divergence SD-62). */
-		if (nv_dev->pdev && nv_dev->caps.display_present && nv_dev->num_connectors)
-			nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
 	}
+
+	/* A failure above leaves the placeholder to its clients. It goes before the live device is registered:
+	 * the vblank callback and the recorded DRM master go by gpu_id, so clients must not use both at once. */
+	if (placeholder) {
+		struct drm_device *placeholder_dev = placeholder->dev;
+
+		mutex_lock(&nv_rs_drm_list_lock);
+		placeholder->removing = true;
+		mutex_unlock(&nv_rs_drm_list_lock);
+		nv_rs_drm_clear_master(placeholder);
+		nv_rs_drm_unplug_locked(placeholder, placeholder_dev);
+		drm_dev_put(placeholder_dev); /* list ownership ref */
+	}
+
+	/* Hand off simpledrm/efifb/vesafb only after KMS setup succeeds and before
+	 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact.
+	 * Without a connector there is nothing to show the console on instead
+	 * (stock divergence SD-62). */
+	if (modeset && nv_dev->pdev && nv_dev->caps.display_present && nv_dev->num_connectors)
+		nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
 
 	ret = drm_dev_register(nv_dev->dev, 0);
 	if (ret)

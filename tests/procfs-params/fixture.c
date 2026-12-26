@@ -18,6 +18,8 @@ int main(int argc, char **argv)
         .unpriv_profiling = true,
         .nvlink = true,
         .enable_resizable_bar = true,
+        .dynamic_power_management = 3,
+        .dynamic_power_management_vram_threshold = 200,
         .profile_major = 580,
     };
     const char *mode = argc > 1 ? argv[1] : "";
@@ -36,6 +38,8 @@ int main(int argc, char **argv)
         live.enable_msi = 0;
         live.unpriv_profiling = false;
         live.nvlink = false;
+        live.dynamic_power_management = 1;
+        live.dynamic_power_management_vram_threshold = 77;
         live.enable_resizable_bar = false;
         live.enable_pcie_relaxed_ordering = 1;
         live.grdma_pci_topo_check_override = 1;

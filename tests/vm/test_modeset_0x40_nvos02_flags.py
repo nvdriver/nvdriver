@@ -227,6 +227,7 @@ struct nv_rs_kms_device {
     struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
+    bool gpu_left;
 };
 
 enum mock_ev {
