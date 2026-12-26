@@ -3193,6 +3193,7 @@ fn run_runtime_engines(
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
                                     let is_1hz_tick = tick_aux.tick_pace.start();
+                                    let work_us = tick_aux.busy_watch.work_us_since_last(regs);
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
@@ -3556,6 +3557,10 @@ fn run_runtime_engines(
                                             video: pmu_pmgr::peek_video_idle_counters(regs),
                                         });
                                         tick_aux.last_hw_util = u;
+                                        if sample.is_some() {
+                                            // The counters start again below. `work_us` has their last value.
+                                            tick_aux.busy_watch = pmu_pmgr::BusyWatch::default();
+                                        }
                                         (sample, u)
                                     } else {
                                         (None, tick_aux.last_hw_util)
@@ -4712,7 +4717,12 @@ fn run_runtime_engines(
                                         // Not read: the cap stays, unless the last read failed.
                                         tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed)
                                     } else {
-                                        tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
+                                        tick_aux.power_cap_gov.tick_with_work(
+                                            tick_limit_mw,
+                                            new_gpc,
+                                            hw_power_mw,
+                                            work_us,
+                                        )
                                     };
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
@@ -5177,6 +5187,7 @@ fn run_runtime_engines(
 #[cfg(not(nv_rs_edu_guest))]
 struct TickAux {
     tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
+    busy_watch: pmu_pmgr::BusyWatch,
     wake_pending: bool,
     wake_fallback_cap: u16,
     pending_idle_volt_ndiv: u16,
@@ -5272,6 +5283,7 @@ fn runtime_init_tick_aux(
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
+        busy_watch: pmu_pmgr::BusyWatch::default(),
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,

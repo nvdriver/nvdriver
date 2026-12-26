@@ -315,7 +315,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
             "else if power_not_asked { // Not read: the cap stays, unless the last read failed. "
             "tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed) } "
-            "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
+            "else { tick_aux.power_cap_gov.tick_with_work( tick_limit_mw, new_gpc, hw_power_mw, work_us, ) };",
             source,
         )
         # The governor sets the pace, and a change of it reaches the wait of the worker.
@@ -325,6 +325,9 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             source,
         )
         self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
+        # The busy counter is read at each tick, before the work of once a second resets it.
+        work = source.index("let work_us = tick_aux.busy_watch.work_us_since_last(regs);")
+        self.assertLess(work, source.index("if is_1hz_tick || lock_changed {"))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),

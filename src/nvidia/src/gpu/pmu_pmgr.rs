@@ -713,6 +713,28 @@ const fn is_bad_read(val: u32) -> bool {
     val == u32::MAX || (val & 0xfff0_0000) == 0xbad0_0000
 }
 
+/// Graphics/copy busy time since the last read from counter 1 (no reset; the 1 Hz sample resets).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BusyWatch {
+    last: u32,
+}
+
+impl BusyWatch {
+    /// 540 MHz counter clock (112.2M counts in 208 ms of full load on two Quadro GV100s).
+    const COUNTS_PER_US: u32 = 540;
+
+    /// Microseconds worked (>= 1 if any). Failed reads return a full tick so they cannot hold caps.
+    pub fn work_us_since_last<R: RegisterIo>(&mut self, regs: &mut R) -> u32 {
+        let now = match regs.read32(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE) {
+            Ok(raw) if !is_bad_read(raw) => raw & PMU_IDLE_COUNT_MASK,
+            _ => return super::thermal_power::TickPace::NORMAL_TICK_US,
+        };
+        let from = if now < self.last { 0 } else { self.last };
+        self.last = now;
+        (now - from).div_ceil(Self::COUNTS_PER_US)
+    }
+}
+
 /// Raw + percentage sample of GV100 hardware PMU idle counters 0 (total), 1 (GR), and 2 (FB).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HwIdleSample {
@@ -1016,6 +1038,32 @@ mod tests {
         }
         assert_eq!(started.map.range(fb_alone).count(), 0);
         assert_eq!(peek_video_idle_counters(&mut started), VideoUtil::default());
+    }
+
+    #[test]
+    fn work_since_last_is_found_also_across_a_reset() {
+        let (mut regs, mut watch) = (
+            MockRegs {
+                map: BTreeMap::new(),
+            },
+            BusyWatch::default(),
+        );
+        for (count, want) in [
+            (0x8000_0000, 0),
+            (540 * 900, 900),
+            (540 * 900, 0),
+            (0x8000_0000, 0),
+            (540 * 900, 900),
+            (3, 1),
+            (3, 0),
+            (0xbadf_1100, 200_000),
+            (u32::MAX, 200_000),
+            (3, 0),
+        ] {
+            *regs.map.entry(0x10_a528).or_insert(0) += 9;
+            regs.map.insert(0x10_a518, count);
+            assert_eq!(watch.work_us_since_last(&mut regs), want, "{count:#x}");
+        }
     }
 
     #[test]
