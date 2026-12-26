@@ -4127,3 +4127,21 @@ a new entry starts at SD-26.
 - **Suspect it when:** a 610.43.03 CUDA process's `cuDeviceGetAttribute(88)` reports 0 under a 580 GSP-RM with `driver_version=auto`, or a 610.43.03 build-version query reports the 580 fallback; the `UVM open` runtime log line shows which release and mask were latched.
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version` exported), `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_open`, `nv_rs_uvm_file_init(file, caller_version, len)`), `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_init`, `nv_rs_uvm_file_open_module`), `src/nvidia/kernel/rmapi_node.rs` (`negotiated_major_for_pid`), `src/nvidia/src/rmapi/node.rs` (`caller_lib_version_major`, `hint_caller_build_version`), `src/nvidia/src/rmapi/client.rs` (`caller_hint_major_supported`).
 - **Status:** open.
+
+## Thermal instruction list
+
+### SD-238: Native thermal execute v2 has partial opcode and cache coverage
+
+- **Stock:** 580.178.04 `_nv058657rm` (cache pass at `0x5ce640..0x5ce696` for the sensor range, followed by
+  `_nv058656rm` and `_nv059402rm`) uses the cache for sensor range, GPU provider type and provider index only
+  when earlier queries have filled it. The execution pass also handles instructions such as `0x530` and the
+  temperature simulation instructions `0x555`, `0x556` and `0x559`.
+- **nvdriver:** supplies the static range, provider type and provider index as from a filled cache and executes
+  unimplemented instructions with `INVALID_ARGUMENT`, like unknown instructions.
+- **Why:** the native handler covers the single GPU sensor used by thermal settings. It has no provider cache lifecycle
+  or temperature simulation implementation.
+- **Stock's likely reason:** guess: the same interface serves dynamic providers and clients that request simulation.
+- **Suspect it when:** a caller puts a static sensor query after a failing instruction on a cold cache, or requests an
+  unimplemented instruction and sees `INVALID_ARGUMENT`.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
+- **Status:** open.

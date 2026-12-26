@@ -10360,7 +10360,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
     );
     assert_eq!(nvml_ctrl::thermal_channel_status(42, &mut tchs), status::OK);
 
-    // 3. thermal_system_execute_v2 leaves temp-read opcode unexecuted when temp_celsius == 0,
+    // 3. thermal_system_execute_v2 fails the temp-read opcode when temp_celsius == 0,
     //    and succeeds once a valid live reading arrives.
     let mut therm = [0u8; 1432];
     therm[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -10372,7 +10372,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 0); // ok_count == 0
-    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 0); // executed == 0
+    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 1); // executed == 1
     assert_eq!(
         u32::from_le_bytes(therm[24..28].try_into().unwrap()),
         status::NOT_SUPPORTED.0
