@@ -14,7 +14,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
         setup = json.loads((ROOT / ".agents/environment.json").read_text())["install"]
         self.assertNotIn("PIP_BREAK_SYSTEM_PACKAGES", setup)
         self.assertIn('SCARF_ANALYTICS=false npm install -g --prefix "$HOME/.local" gitnexus@1.6.3', setup)
-        start = setup.index('python3 -I -m venv --upgrade "$PWD/target/agent-venv";')
+        start = setup.index('PIP_CONFIG_FILE=/dev/null python3 -I -m venv --upgrade "$PWD/target/agent-venv";')
         end = setup.index('; need_gitnexus=0;', start)
         fragment = setup[start:end]
         with tempfile.TemporaryDirectory() as tmp:
@@ -24,11 +24,13 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
             fake = bindir / "python3"
             fake.write_text(
                 '#!/bin/sh\n'
+                'test "$PIP_CONFIG_FILE" = /dev/null || exit 89\n'
                 'test "$1 $2 $3 $4" = "-I -m venv --upgrade" || exit 90\n'
                 'test ! -f fail-venv || exit 94\n'
                 'mkdir -p "$5/bin"\n'
                 'cat > "$5/bin/python" <<\'EOF\'\n'
                 '#!/bin/sh\n'
+                'test "$PIP_CONFIG_FILE" = /dev/null || exit 88\n'
                 'test "$1 $2 $3 $4 $5" = "-I -m pip --isolated install" || exit 91\n'
                 'test "$6 $7 $8" = "--disable-pip-version-check -r requirements-ci.txt" || exit 92\n'
                 'test ! -f fail-pip || exit 93\n'
@@ -37,7 +39,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
                 'chmod +x "$5/bin/python"\n'
             )
             fake.chmod(0o755)
-            env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
+            env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", PIP_CONFIG_FILE=str(root / "hostile-pip.conf"))
 
             def run():
                 return subprocess.run(

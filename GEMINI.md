@@ -8,7 +8,7 @@ Remote-agent and development-loop rules for Antigravity working in `nvdriver`. A
    - During development, iterate using fast checks: `ruff`, `actionlint`, targeted `tests/offline` (or specific unit test filters), and `cargo check` / targeted `cargo test -p <crate> <filter>`.
    - Run full LTO and `make modules` (and heavy full-suite gates) **only once at the very end** before opening or updating a PR (exception: per `AGENTS.md` §1.5/§2, always run `tools/validate_all.sh` — which includes `make modules` — before every hardware run).
    - GitNexus requires Node.js 20 or newer; install a supported Node version before setup if the distro npm package supplies an older one.
-   - Activate the setup’s isolated Python environment in each new shell with `export PATH="$PWD/target/agent-venv/bin:$PATH"`; this supplies the pinned `python3`, `ruff` and `actionlint`. Re-run setup to restore dependencies after a Python upgrade or interrupted install.
+   - From the repository root, activate the setup’s isolated Python environment in each new shell with `export PATH="$PWD/target/agent-venv/bin:$PATH"`; this supplies the pinned `python3`, `ruff` and `actionlint`. Re-run setup to restore dependencies after a Python upgrade or interrupted install.
    - If `/lib/modules/$(uname -r)/build` is absent, pass `KERNEL_OUTPUT=/usr/src/linux-headers-<ver> KERNEL_UNAME=<ver>` on `make modules` or `tools/validate_all.sh --offline`, without exporting them globally. The full live gate requires matching running-kernel headers and remains mandatory before hardware work.
 
 2. **Reuse the active Remote Agents conversation across small changes.**
