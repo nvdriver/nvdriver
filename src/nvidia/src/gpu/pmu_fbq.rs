@@ -1178,12 +1178,18 @@ impl Transport {
     ///   an active request, or retiring a cancelled slot.
     pub fn receive<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
         self.pass_receive_err = false;
-        let res = self.receive_inner(io, reply);
-        self.pass_receive_err = res.is_err();
+        let mut retire_err = false;
+        let res = self.receive_inner(io, reply, &mut retire_err);
+        self.pass_receive_err = res.is_err() && !retire_err;
         res
     }
 
-    fn receive_inner<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
+    fn receive_inner<S: Io>(
+        &mut self,
+        io: &mut S,
+        reply: &mut [u8],
+        retire_err: &mut bool,
+    ) -> Result<(), NvStatus> {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
@@ -1320,7 +1326,10 @@ impl Transport {
                     // double-release or re-retire the slot. Release late
                     // VOLT and VF ownership only after retirement succeeds.
                     if let Some(slot) = self.take_cancelled(sequence) {
-                        self.retire(io, slot)?;
+                        if let Err(err) = self.retire(io, slot) {
+                            *retire_err = true;
+                            return Err(err);
+                        }
                         self.release_cancelled_after_retire(sequence);
                         continue;
                     }
@@ -1468,10 +1477,11 @@ impl Transport {
         status
     }
 
-    /// One pass inside `poll_inner`: keep validated Falcon halts and IRQ-service
-    /// errors (including any gated receive error that skipped `IRQSCLR` or a
-    /// failed `IRQSCLR` write) visible; let later MSGQ errors yield only to a
-    /// settled command on the ungated receive path.
+    /// One pass inside `poll_inner`: keep validated Falcon halts, late cancelled
+    /// retirement errors, and IRQ-service errors (including any gated receive
+    /// error that skipped `IRQSCLR` or a failed `IRQSCLR` write) visible; let
+    /// later MSGQ errors yield only to a settled command on the ungated receive
+    /// path.
     fn poll_pass<S: Io>(&mut self, io: &mut S, scratch: &mut [u8]) -> Result<(), NvStatus> {
         self.pass_halt_err = None;
         self.pass_receive_err = false;

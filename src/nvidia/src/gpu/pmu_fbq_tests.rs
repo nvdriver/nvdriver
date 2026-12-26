@@ -5450,4 +5450,33 @@ fn poll_keeps_completed_command_on_later_error_and_reports_falcon_halt() {
         let out = t.execute_outcome(&mut m, &mut hshub_update());
         assert_eq!((out.status, out.published), (Err(NvStatus(0x999)), false));
     }
+    // Active reply settles first, then a late cancelled reply's retirement fails in the same pass:
+    // direct poll must propagate the retirement error without releasing retained voltage ownership.
+    for fail_late_retire in [true, false] {
+        let (mut m, mut t) = ready();
+        m.registers.insert(HPQ_HEAD, 0);
+        timeout_live_voltage(&mut m, &mut t);
+        assert!(t.has_unretired_voltage_set() && t.cancelled_mask == (1 << 1));
+        (m.passes, m.trailing, m.reply_sequence, m.checks) = (0, 1, Some(2), vec![TIMEOUT.0]);
+        m.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        let late_slot = (MSGQ_OFFSET + 2 * MESSAGE_ELEMENT) as usize;
+        m.surface[late_slot..late_slot + MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&reply_message(1, (1, 2, 2, 0, 0, 0, 4)));
+        if fail_late_retire {
+            m.read_overrides.push_back((LPQ_HEAD, Err(NvStatus(0x999))));
+            assert_eq!(
+                t.execute_on(&mut m, Queue::High, &mut hshub_update()),
+                Err(NvStatus(0x999))
+            );
+            assert!(t.has_unretired_voltage_set());
+            assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+        } else {
+            assert_eq!(
+                t.execute_on(&mut m, Queue::High, &mut hshub_update()),
+                Ok(NvStatus::OK)
+            );
+            assert!(!t.has_unretired_voltage_set());
+            assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+        }
+    }
 }
