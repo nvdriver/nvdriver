@@ -4,6 +4,19 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-GTX1070-GL. OpenGL and Vulkan on a GTX 1070, in progress (2026-12-26, branch `gtx1070-gl` on `gtx1070-all`)
+
+Goal: the 580.178.04 user libraries draw on the GPU through `nvidia_rs`, up to a GNOME desktop on them. Same board and
+machine as in the next section.
+
+- **Contents:** graphics commits of her2604d (GP106: 5399cf5e, 42e584a0, d2fb99b6, 1428aaf6, 7601bd86, caf09baa) and
+  Rewindiam (#2938: bba31980), adapted, plus the GP104 replies for ZCULL and the copy engines (95f05adc) and the
+  default fast clear tables (e89e5628).
+- **Load:** as below, plus `compat_chardev_major=1`, which gives the user libraries `/dev/nvidiactl` and `/dev/nvidia0`.
+- **Reference:** ioctl captures of stock 580.178.04 on this card for an EGL device, a GBM and two Vulkan programs,
+  glmark2 and gnome-shell. Before this branch every one of them failed on `nvidia_rs` at context creation.
+- **Offline:** RM API tests 1332 pass, kernel unit tests 1071 pass, clippy clean. No hardware run yet.
+
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
 One board: Gigabyte `1458:3703`, VBIOS 86.04.26.00.AE, bare metal without an IOMMU, kernel 7.3.0-15, PCIe Gen2 x16. The
