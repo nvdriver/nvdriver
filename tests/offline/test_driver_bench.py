@@ -687,14 +687,14 @@ class DriverBenchTest(unittest.TestCase):
                 if name == "cuCtxSynchronize" and (self.drain_fails or self.operations.count(name) == 1):
                     raise cuda.CudaError(999, name)
 
-        for mode, copy in (("d2d", "cuMemcpyDtoD_v2"), ("pageable", "cuMemcpyHtoD_v2")):
+        for mode, copy_op in (("d2d", "cuMemcpyDtoD_v2"), ("pageable", "cuMemcpyHtoD_v2")):
             for drain_fails in (False, True):
                 with self.subTest(mode=mode, drain_fails=drain_fails):
                     cu = FakeCuda(drain_fails)
                     with (patch.object(cuda, "TRANSFER_BYTES", 4),
                           self.assertRaises(cuda.ProbeError if drain_fails else cuda.CudaError)):
                         cuda.transfer(cu, 1, Mock(return_value=nullcontext(Mock())), mode)
-                    expected = [copy, "cuCtxSynchronize", "cuCtxSynchronize"]
+                    expected = [copy_op, "cuCtxSynchronize", "cuCtxSynchronize"]
                     if not drain_fails:
                         expected += ["cuMemFree_v2"] * (2 if mode == "d2d" else 1) + ["cuCtxDestroy_v2"]
                     self.assertEqual(cu.operations, expected)
