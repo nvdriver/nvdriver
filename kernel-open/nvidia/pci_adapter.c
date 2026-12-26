@@ -2853,3 +2853,38 @@ void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *p)
 {
     mutex_unlock(&p->mmu_invalidate_lock);
 }
+
+/* Maps a remote GPU's PCIe BAR1 identity window into `local`'s DMA/IOVA space
+ * via `dma_map_resource` so direct BAR1 PCIe P2P works behind a translating IOMMU
+ * (e.g. Intel VT-d DMA-FQ) and on chips without the 0x139000 P2P mailbox (GM107). */
+u64 nv_rs_pci_map_peer_bar1(struct nv_rs_pci *local, u64 remote_phys, u64 size)
+{
+    dma_addr_t addr;
+    if (!local || !remote_phys || !size)
+        return 0;
+    mutex_lock(&local->access);
+    if (nv_rs_pci_is_removed(local)) {
+        mutex_unlock(&local->access);
+        return 0;
+    }
+    addr = dma_map_resource(&local->pdev->dev, (phys_addr_t)remote_phys,
+                            (size_t)size, DMA_BIDIRECTIONAL,
+                            DMA_ATTR_SKIP_CPU_SYNC);
+    if (dma_mapping_error(&local->pdev->dev, addr))
+        addr = 0;
+    mutex_unlock(&local->access);
+    return (u64)addr;
+}
+
+void nv_rs_pci_unmap_peer_bar1(struct nv_rs_pci *local, u64 dma_addr, u64 size)
+{
+    if (!local || !local->pdev || !dma_addr || !size)
+        return;
+    mutex_lock(&local->access);
+    /* Release existing DMA mappings even if the device was disconnected, as long
+     * as the PCI lease remains valid. */
+    dma_unmap_resource(&local->pdev->dev, (dma_addr_t)dma_addr,
+                       (size_t)size, DMA_BIDIRECTIONAL,
+                       DMA_ATTR_SKIP_CPU_SYNC);
+    mutex_unlock(&local->access);
+}

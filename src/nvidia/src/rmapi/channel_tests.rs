@@ -107,6 +107,8 @@ pub(super) struct RecordingEngine {
     pub irq: Option<u32>,
     /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
     pub peer_ids: Option<(u8, u8)>,
+    /// Optional error returned by `p2p_mailbox_setup` to simulate hardware setup failure.
+    pub p2p_setup_error: Option<NvStatus>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
 }
@@ -154,6 +156,7 @@ impl Default for RecordingEngine {
             bar0: BTreeMap::new(),
             irq: None,
             peer_ids: None,
+            p2p_setup_error: None,
             p2p_link: None,
         }
     }
@@ -223,10 +226,15 @@ impl Engine for RecordingEngine {
         gpu_b: u32,
         _: u64,
         _: u64,
-    ) -> Option<(u8, u8)> {
-        let (a, b) = self.peer_ids?;
+    ) -> Result<Option<(u8, u8)>, NvStatus> {
+        if let Some(st) = self.p2p_setup_error {
+            return Err(st);
+        }
+        let Some((a, b)) = self.peer_ids else {
+            return Ok(None);
+        };
         self.p2p_link = Some([(gpu_a, gpu_b, a), (gpu_b, gpu_a, b)]);
-        Some((a, b))
+        Ok(Some((a, b)))
     }
     fn p2p_mailbox_teardown(&mut self, _: u32, _: u32) {
         self.p2p_link = None;

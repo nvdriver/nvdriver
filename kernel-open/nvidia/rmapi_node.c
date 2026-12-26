@@ -187,6 +187,7 @@ struct nv_rs_rmapi_cpu_info {
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+extern int nv_rs_rmapi_set_sli_over_pcie(void *node, bool enable);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -1413,6 +1414,15 @@ module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+
+/*
+ * Opt-in bridgeless PCIe-SLI peer topology (0x219 GET_VIDEO_LINKS + direct
+ * BAR1 PCIe P2P via dma_map_resource across identical GPUs, default 0).
+ */
+static bool sli_over_pcie = false;
+module_param(sli_over_pcie, bool, 0444);
+MODULE_PARM_DESC(sli_over_pcie,
+                 "Opt-in bridgeless PCIe-SLI RMAPI peer topology (0x219 GET_VIDEO_LINKS + direct BAR1 PCIe P2P across identical GPUs, default 0)");
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:
@@ -16289,6 +16299,7 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
+        nv_rs_rmapi_set_sli_over_pcie(state, sli_over_pcie);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);
