@@ -295,7 +295,9 @@ impl CardRequest {
         self.highest = match &self.card {
             _ if self.wanted == 0 => MAX_SAFE_GPC_NDIV,
             Some(card) => card.max_ndiv(max_uv),
-            // For the line only: without a curve this does not limit the clock.
+            // For the line only: without a curve this does not limit the clock. A board without usable limits (SD-215)
+            // has 0 here and gets no voltage request, so a limit is not the reason.
+            None if max_uv == 0 => MAX_SAFE_GPC_NDIV,
             None => {
                 max_ndiv_for_volt_ceiling(MAX_SAFE_GPC_NDIV, max_uv).unwrap_or(MIN_SAFE_GPC_NDIV)
             }

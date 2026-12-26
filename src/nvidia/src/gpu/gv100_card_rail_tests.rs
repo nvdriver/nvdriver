@@ -1433,3 +1433,18 @@ fn card_rail_uses_last_valid_bit_c_v2_token() {
         assert_eq!(card_of(&rom, Some(1949)), Some(good));
     }
 }
+
+/// A board whose VBIOS has no usable voltage limits (SD-215) has the limit 0 and no curve. The line names the voltage
+/// control that is not in use, not a limit of 0 mV.
+#[test]
+fn a_board_without_voltage_limits_is_not_reported_with_a_limit_of_zero() {
+    let mut request = CardRequest::NONE;
+    let tick = ask(&mut request, 204, UNLOCKED, 0);
+    assert_eq!((tick.ndiv, tick.raise), (204, false));
+    let mut reasons = Vec::new();
+    for _ in 0..100 {
+        reasons.extend(request.take_lowered(172, RailControl::NotLoaded, false));
+    }
+    let reasons: Vec<_> = reasons.iter().map(|line| line.reason).collect();
+    assert_eq!(reasons, [LoweredReason::NotLoaded]);
+}
