@@ -1191,6 +1191,37 @@ fn drop_failed_pbdma_method(
     Ok(())
 }
 
+/// 1 Hz backoff (`4 -> 8 -> 16 -> 32 -> 60 s`) for quarantined sources (`stock divergence SD-291`).
+pub const fn storm_retry_backoff_step(raw: u32) -> (u32, bool) {
+    let (w, b) = (raw as u16, (raw >> 16) as u16);
+    let (nw, nb, due) = match (b, w) {
+        (0, _) => (4, 4, false),
+        (_, 2..) => (w - 1, b, false),
+        _ if b >= 30 => (60, 60, true),
+        _ => (b * 2, b * 2, true),
+    };
+    (((nb as u32) << 16) | (nw as u32), due)
+}
+
+/// Read-only BAR0 precheck before retrying a quarantined stall source (`stock divergence SD-291`).
+pub fn storm_retry_precheck<I: RegisterIo>(io: &mut I, stuck_mask: u32) -> bool {
+    let mut ok = |r| {
+        io.read32(r)
+            .ok()
+            .filter(|&v| !crate::gpu::bar0_poll::is_pri_fault_word(v))
+    };
+    let Some(pmc0) = (stuck_mask != 0 && ok(0).is_some_and(|b| b != 0))
+        .then(|| ok(PMC_INTR_0))
+        .flatten()
+    else {
+        return false;
+    };
+    [(PMC_BIT_PFIFO, PFIFO_INTR_0), (PMC_BIT_PGRAPH, PGRAPH_INTR)]
+        .into_iter()
+        .all(|(b, r)| (stuck_mask & b) == 0 || ok(r).is_some_and(|v| (pmc0 & b) == 0 || v != 0))
+        && (pmc0 & (stuck_mask & !(PMC_BIT_PFIFO | PMC_BIT_PGRAPH))) == 0
+}
+
 // stock divergence SD-80: retry once on a PRI fault word, then refuse persistent fault words.
 fn read_non_pri_fault(io: &mut impl RegisterIo, reg: u32) -> Result<Option<u32>, NvStatus> {
     let word = io.read32(reg)?;
@@ -1396,6 +1427,27 @@ impl StormGuardedServicer {
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.service_with_sink(io, outcome, sink, true)
+    }
+
+    /// Quiesced refresh pass (`stock divergence SD-291`): suppresses `PMC_INTR_EN_SET_0`
+    /// on partial recovery so a remaining quarantined source never transiently enables its sibling.
+    pub fn quiesced_refresh_into_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.service_with_sink(io, outcome, sink, false)
+    }
+
+    fn service_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+        rearm_on_partial: bool,
     ) -> Result<(), NvStatus> {
         let mut pfifo_deferred_for_batch = false;
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
@@ -1624,10 +1676,11 @@ impl StormGuardedServicer {
             self.stuck_mask |= remaining;
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
+        let rearm = self.active_mask != 0 && (rearm_on_partial || self.stuck_mask == 0);
         outcome.stuck_mask = self.stuck_mask;
-        outcome.rearmed_mask = self.active_mask;
+        outcome.rearmed_mask = if rearm { self.active_mask } else { 0 };
 
-        if self.active_mask != 0 {
+        if rearm {
             io.write32(XVE_EOI, 0)?;
             io.write32(PMC_INTR_EN_SET_0, self.active_mask)?;
             let _ = io.read32(PMC_INTR_EN_0)?;
@@ -4521,5 +4574,42 @@ mod tests {
             assert_eq!((o.pfifo_bind_error, o.pfifo_sched_error), (3, ws));
             assert_eq!((o.stuck_mask, o.rearmed_mask), (st, ra));
         }
+    }
+
+    #[test]
+    fn storm_retry_backoff_and_precheck_cover_pri_faults_and_unclearable_bits() {
+        let mut r = 0u32;
+        let due: std::vec::Vec<u32> = (1..=125)
+            .filter(|_| {
+                let (n, fire) = storm_retry_backoff_step(r);
+                r = n;
+                fire
+            })
+            .collect();
+        assert_eq!(due, [5, 13, 29, 61, 121]);
+        let (f, g) = (PMC_BIT_PFIFO, PMC_BIT_PGRAPH);
+        let (e, pri) = (Err(NvStatus(0x65)), Ok(0xbadf_1300));
+        for (reg, value, stuck) in [
+            (PMC_BOOT_0, e, 0),
+            (PMC_BOOT_0, Ok(0), f),
+            (PMC_BOOT_0, Ok(u32::MAX), f),
+            (PMC_BOOT_0, pri, f),
+            (PMC_BOOT_0, e, f),
+            (PMC_INTR_0, pri, f),
+            (PFIFO_INTR_0, pri, f),
+            (PGRAPH_INTR, e, g),
+            (PMC_INTR_0, Ok(f), f),
+            (PMC_INTR_0, Ok(g), g),
+            (PMC_INTR_0, Ok(PMC_BIT_HUB), PMC_BIT_HUB),
+        ] {
+            let mut io = mk_pri(&[], Some((reg, value, 1)));
+            assert!(!storm_retry_precheck(&mut io, stuck) && io.2.is_empty());
+        }
+        let mut io = mk_pri(&[(PFIFO_INTR_0, 1)], None);
+        assert!(storm_retry_precheck(&mut io, f) && io.2.is_empty());
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1400_00a1);
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        assert!(storm_retry_precheck(&mut gpu, g));
     }
 }

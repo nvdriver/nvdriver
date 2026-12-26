@@ -11182,16 +11182,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 /// Caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32, work: u8) {
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = gpu_id;
+        let _ = (gpu_id, work);
     }
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds `nv_rs_rmapi_lock` per the function contract.
     unsafe {
         if gpu_id == 0 {
             return;
         }
+        let poll = work & crate::rmapi_engine::IRQ_WORK_POLL != 0;
         let pci_precheck = {
             let engines = &*ptr::addr_of!(LIVE_ENGINES);
             engines
@@ -11201,9 +11203,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
             // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
             // kthread owns GR0: record a deferred poll and replay as soon as GR0 reset ends.
-            crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
-            if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
-                crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
+            if poll {
+                crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
+                if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+                    crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
+                }
             }
             return;
         }
@@ -11219,16 +11223,24 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
+            let deferred_rearm = poll && crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
+            let storm = irq_quiesced && work & crate::rmapi_engine::IRQ_WORK_STORM != 0;
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                if deferred_rearm {
-                    eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                if deferred_rearm || storm {
+                    eng.refresh_pgraph_irq_servicer(!deferred_rearm, &mut follow_up_faults);
+                }
+                if poll && storm {
+                    // Preserve the accepted PGRAPH poll without acknowledging quarantined PFIFO.
+                    let pfifo_safe = eng.irq_servicer.stuck_mask & nv_rs_core::gpu::gv100_irq_service::PMC_BIT_PFIFO == 0;
+                    eng.service_interrupts_with_pfifo(pfifo_safe);
                 }
             }
-            engines.service_interrupts_for_gpu(gpu_id);
+            if poll && !storm {
+                engines.service_interrupts_for_gpu(gpu_id);
+            }
             engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
@@ -16714,7 +16726,7 @@ unsafe fn execute(
                             // Service pending PFIFO/PGRAPH interrupts only AFTER full RMAPI
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
-                            nv_rs_rmapi_service_interrupts_for_gpu(gid);
+                            nv_rs_rmapi_service_interrupts_for_gpu(gid, crate::rmapi_engine::IRQ_WORK_POLL);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);

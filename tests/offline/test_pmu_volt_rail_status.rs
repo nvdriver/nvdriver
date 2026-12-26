@@ -569,6 +569,8 @@ mod pmu_pmgr {
     }
 }
 
+mod rmapi_engine { pub fn tick_stuck_irq_retry(_: u32, _: u32, _: &mut impl super::RegisterIo) {} }
+
 mod rmapi_node {
     use super::*;
     pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {

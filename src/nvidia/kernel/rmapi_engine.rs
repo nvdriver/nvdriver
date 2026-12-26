@@ -21,6 +21,8 @@ use nv_rs_core::gpu::gv100_irq_service::{
     PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
     XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::gpu::gv100_irq_service::{storm_retry_backoff_step, storm_retry_precheck};
 use nv_rs_core::gpu::legacy_hal::{
     self,
     chip::{ChipId, ChipProfile as LegacyChipProfile},
@@ -101,7 +103,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_pgraph_rc_release_slots(gpu_id: u32, reservation_epoch: u64, slots: u32);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32);
+    fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32, work: u8);
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         gpu_id: u32,
@@ -572,6 +574,7 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
+    retry_backoff: AtomicU32,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
 }
@@ -586,6 +589,7 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
+            retry_backoff: AtomicU32::new(0),
             sm_errors: SmErrors::new(),
         }
     }
@@ -603,6 +607,7 @@ impl LiveIrqContext {
         self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
+        if servicer.stuck_mask == 0 { self.retry_backoff.store(0, Ordering::Release); }
         self.pci.store(pci, Ordering::Release);
     }
 
@@ -848,6 +853,27 @@ pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32) -> bool {
     false
 }
 
+pub(crate) const IRQ_WORK_POLL: u8 = 1;
+pub(crate) const IRQ_WORK_STORM: u8 = 2;
+
+/// 1 Hz `nvidia_rs_rtN` retry (no `nv_rs_rmapi_lock`, `stock divergence SD-291`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn tick_stuck_irq_retry(gpu_id: u32, pci: *mut c_void, io: &mut impl RegisterIo) {
+    let Some(ctx) = (gpu_id != 0 && !pci.is_null()).then(|| LIVE_IRQ_CONTEXTS.iter().find(|c| c.pci.load(Ordering::Acquire) == pci && c.gpu_id.load(Ordering::Acquire) == gpu_id)).flatten() else { return };
+    let stuck = ctx.stuck_mask.load(Ordering::Acquire);
+    if stuck == 0 || lookup_live_irq_handle(gpu_id).is_null() {
+        if ctx.retry_backoff.load(Ordering::Relaxed) != 0 { ctx.retry_backoff.store(0, Ordering::Release); }
+        return;
+    }
+    let (next, due) = storm_retry_backoff_step(ctx.retry_backoff.load(Ordering::Acquire));
+    ctx.retry_backoff.store(next, Ordering::Release);
+    if due && storm_retry_precheck(io, stuck) {
+        // SAFETY: `nv_rs_rmapi_pgraph_rc_request_poll` takes only its spinlock and queues work.
+        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id, IRQ_WORK_STORM) };
+    }
+}
+
 fn clear_gr_reset_deferred(gpu_id: u32) {
     if gpu_id == 0 {
         return;
@@ -877,7 +903,8 @@ pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
         {
             let gpu_id = GR_RESET_DEFER_GPU[i].load(Ordering::Acquire);
             if gpu_id != 0 {
-                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
+                // SAFETY: the queue accepts a GPU ID and an ordinary poll bit.
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id, IRQ_WORK_POLL) };
             }
             return;
         }
@@ -2541,6 +2568,7 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
             self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
+            irq_ctx.retry_backoff.store(0, Ordering::Release);
             irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
         }
         if self.irq_armed && !self.pci.is_null() {
@@ -2572,10 +2600,19 @@ impl LiveEngine {
             return;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        let _ = StormGuardedServicer::mask_all(self);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
-        let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
+        if StormGuardedServicer::mask_all(self).is_err()
+            || servicer
+                .quiesced_refresh_into_with_sink(self, &mut outcome, batch)
+                .is_err()
+        {
+            (servicer.stuck_mask, servicer.active_mask) =
+                (servicer.stuck_mask | servicer.active_mask, 0);
+        }
+        if servicer.stuck_mask != 0 || servicer.active_mask == 0 {
+            let _ = StormGuardedServicer::mask_stall(self, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        }
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -9785,10 +9822,15 @@ impl LiveEngine {
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
     #[inline(never)]
     pub fn service_interrupts(&mut self) {
+        self.service_interrupts_with_pfifo(true);
+    }
+
+    #[inline(never)]
+    pub(crate) fn service_interrupts_with_pfifo(&mut self, include_pfifo: bool) {
         if !self.active || self.pci.is_null() {
             return;
         }
-        let fifo = self.rd32(0x2100);
+        let fifo = if include_pfifo { self.rd32(0x2100) } else { 0 };
         if fifo == u32::MAX {
             return;
         }
@@ -14903,7 +14945,9 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(_gpu_id: u32) {}
+    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32, work: u8) {
+        POLL_REQUESTS.with(|v| v.borrow_mut().push((gpu_id, work)));
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
@@ -14922,6 +14966,7 @@ mod tests {
     std::thread_local! {
         /// RC faults the engine queued, as `(inst_ptr, xid, ex_mask, detail, warp_esr)`.
         static SCHEDULED_RC: RefCell<Vec<(u64, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+        static POLL_REQUESTS: RefCell<Vec<(u32, u8)>> = const { RefCell::new(Vec::new()) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
@@ -14929,6 +14974,7 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
+        static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
@@ -14936,7 +14982,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        false
+        LIVE_PCI_IRQ.get()
     }
 
     #[unsafe(no_mangle)]
@@ -28963,6 +29009,77 @@ mod tests {
             assert_eq!(kept, [None, Some(INFO)], "{case}");
             pool.clear_test_engine();
         }
+    }
+
+    #[test]
+    fn stuck_irq_1hz_retry_requests_poll_and_keeps_failed_refresh_disarmed() {
+        const GPU: u32 = 0x51a0;
+        let (mut dummy, ctx) = (0u8, &LIVE_IRQ_CONTEXTS[MAX_LIVE_GPUS - 1]);
+        let pci = (&raw mut dummy).cast::<c_void>();
+        struct PreIo(u32, usize, usize);
+        impl RegisterIo for PreIo {
+            fn read32(&mut self, r: u32) -> Result<u32, NvStatus> { self.1 += 1; Ok(if r == 0 { 0x1400_00a1 } else if r == 0x2100 { self.0 } else { 0 }) }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> { self.2 += 1; Ok(()) }
+        }
+        let (full, mut io) = (StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH), PreIo(0xbadf_1300, 0, 0));
+        let part = StormGuardedServicer { active_mask: PMC_BIT_PGRAPH, stuck_mask: PMC_BIT_PFIFO, total_serviced: 1 };
+        let step = |n, io: &mut PreIo| for _ in 0..n { tick_stuck_irq_retry(GPU, pci, io); };
+        let polls = || POLL_REQUESTS.with(|v| v.borrow().clone());
+        POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+        ctx.sync_from_engine(pci, GPU, 1, part);
+        step(5, &mut io); assert_eq!((io.1, io.2, polls().len()), (0, 0, 0));
+        register_live_irq_handle(GPU, pci);
+        ctx.sync_from_engine(pci, GPU, 1, full);
+        step(1, &mut io); assert_eq!((io.1, io.2), (0, 0));
+        ctx.sync_from_engine(pci, GPU, 1, part);
+        step(4, &mut io); assert_eq!(io.1, 0);
+        step(1, &mut io); assert!(io.1 > 0 && io.2 == 0 && polls().is_empty());
+        let saved = ctx.retry_backoff.load(Ordering::Acquire);
+        ctx.sync_from_engine(pci, GPU, 1, part);
+        assert_eq!(ctx.retry_backoff.load(Ordering::Acquire), saved);
+        io.0 = 0; step(7, &mut io); assert!(polls().is_empty());
+        step(1, &mut io);
+        assert_eq!(polls(), std::vec![(GPU, IRQ_WORK_STORM)]);
+        assert!(!GR_RESET_DEFER_GPU.iter().any(|slot| slot.load(Ordering::Acquire) == GPU));
+        let (mock, mut eng) = (MockPraminGuard::install(), LiveEngine::new());
+        (eng.active, eng.gpu_id, eng.pci, eng.irq_ctx_slot) = (true, GPU, mock.pci(), (MAX_LIVE_GPUS - 1) as u8);
+        let mut batch = FatalFaultBatch::new(GPU);
+        LIVE_PCI_IRQ.set(true);
+        let (saved2, set_reg) = (ctx.retry_backoff.load(Ordering::Acquire), u64::from(PMC_INTR_EN_SET_0));
+        for (pmc, fail, want_stuck, want_set) in [
+            (PMC_BIT_PFIFO, None, PMC_BIT_PFIFO, false),
+            (0, Some(0x184u64), PMC_BIT_PFIFO | PMC_BIT_PGRAPH, false),
+            (0, Some(set_reg), PMC_BIT_PFIFO | PMC_BIT_PGRAPH, true),
+        ] {
+            ctx.sync_from_engine(mock.pci(), GPU, 1, part);
+            mock.with(|m| {
+                m.reg_writes.clear();
+                m.fail_reg_writes.clear();
+                m.plain_regs.insert(u64::from(PMC_INTR_0), pmc);
+                m.plain_regs.insert(0x2100, u32::from(pmc != 0));
+                if let Some(r) = fail { m.fail_reg_writes.push(r); }
+            });
+            eng.refresh_pgraph_irq_servicer(true, &mut batch);
+            let saw_set = mock.with(|m| m.reg_writes.iter().any(|&(r, _)| r == set_reg));
+            assert_eq!((eng.irq_servicer.stuck_mask, saw_set, ctx.retry_backoff.load(Ordering::Acquire)), (want_stuck, want_set, saved2));
+            assert_eq!(ctx.active_mask.load(Ordering::Acquire), if fail.is_some() { 0 } else { PMC_BIT_PGRAPH });
+            if fail.is_some() {
+                // SAFETY: The static context has no active sources and cannot issue MMIO.
+                assert_eq!(unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) }, -5);
+                mock.with(|m| {
+                    m.plain_regs.insert(0x2100, 1);
+                    m.read_seq.insert(0x40_0100, [0x20, 0].into());
+                });
+                eng.service_interrupts_with_pfifo(false);
+                assert_eq!((mock_writes_to(0x2100), mock_writes_to(0x40_0100)), (std::vec![], std::vec![0x20]));
+            }
+        }
+        mock.with(|m| { m.reg_writes.clear(); m.fail_reg_writes.clear(); m.plain_regs.insert(0x2100, 0); m.plain_regs.insert(u64::from(PMC_INTR_0), 0); });
+        eng.refresh_pgraph_irq_servicer(true, &mut batch);
+        LIVE_PCI_IRQ.set(false);
+        assert!(mock.with(|m| m.reg_writes.contains(&(set_reg, PMC_BIT_PFIFO | PMC_BIT_PGRAPH))));
+        assert_eq!((eng.irq_servicer.stuck_mask, ctx.retry_backoff.load(Ordering::Acquire)), (0, 0));
+        eng.disarm_pgraph_irq();
     }
 
     #[test]
