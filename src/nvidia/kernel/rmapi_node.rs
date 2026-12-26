@@ -10730,6 +10730,7 @@ unsafe fn rc_recover_fault_inner(
     stale_out: *mut bool,
     retry_out: *mut bool,
 ) -> u32 {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`; output pointers are null-checked before write.
     unsafe {
         if !stale_out.is_null() {
             ptr::write(stale_out, false);
@@ -11181,6 +11182,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let _ = gpu_id;
     }
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`; `LIVE_ENGINES` access does not alias IRQ callbacks.
     unsafe {
         if gpu_id == 0 {
             return;
@@ -17165,6 +17167,8 @@ fn reconcile_gsp_clients(node: &mut Node, owner: u64) {
 /// node exit has exclusive access to the initialized node and holds neither lock.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
+    // SAFETY: Caller upholds `nv_rs_rmapi_close`'s `# Safety` contract (node mutex
+    // for file close, exclusive shutdown for `CLOSE_SHUTDOWN_OWNER`).
     unsafe {
         if !valid(node) {
             return EINVAL;

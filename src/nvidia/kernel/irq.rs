@@ -72,6 +72,10 @@ unsafe extern "C" {
     fn nv_rs_irq_close_notify(irq: *mut c_void, retire: extern "C" fn(*mut c_void)) -> i32;
     fn nv_rs_irq_vectors(irq: *const c_void) -> u32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    fn nv_rs_test_irq_alloc() -> *mut c_void;
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    fn nv_rs_test_irq_free_raw(ptr: *mut c_void);
 }
 /// Inputs from registry policy, physical PCI capabilities and RM admission.
 pub struct ColdPciPolicy {
@@ -93,6 +97,8 @@ impl ColdRegistration {
     /// The caller admitted the GV100 physical profile and retains D0 and the
     /// device-open gate. No producer can enable sources until HAL binding.
     pub(crate) unsafe fn register(guard: &mut LockedGpuRegisters) -> Result<Self, i32> {
+        // SAFETY: Caller upholds `ColdRegistration::register`'s `# Safety` contract
+        // (admitted profile, D0, device-open gate); `raw` out-pointer is valid on stack.
         unsafe {
             #[cfg(not(nv_rs_edu_guest))]
             {
@@ -316,6 +322,8 @@ impl LinuxIrq {
         ops: &IrqCallbacks,
         context: NonNull<c_void>,
     ) -> Result<Self, i32> {
+        // SAFETY: Caller upholds `LinuxIrq::prepare`'s `# Safety` contract; `raw`
+        // out-pointer is valid on stack and `pci` lease stays live across the call.
         unsafe {
             #[cfg(not(nv_rs_edu_guest))]
             let reserved = ReservedDeferredSlot::reserve(pci.lease_pointer()).ok_or(-16)?;
@@ -353,6 +361,8 @@ impl LinuxIrq {
         ops: &IrqCallbacks,
         context: NonNull<c_void>,
     ) -> Result<Self, i32> {
+        // SAFETY: Caller upholds `LinuxIrq::prepare_cold_pci`'s `# Safety` contract;
+        // `raw` out-pointer is valid on stack and `pci` lease stays live across the call.
         unsafe {
             #[cfg(not(nv_rs_edu_guest))]
             let reserved = ReservedDeferredSlot::reserve(pci.lease_pointer()).ok_or(-16)?;
@@ -759,9 +769,6 @@ pub(crate) unsafe fn alloc_and_arm_flaky_test_irq(
     fail_flag: &core::sync::atomic::AtomicBool,
 ) -> *mut c_void {
     use core::sync::atomic::AtomicBool;
-    unsafe extern "C" {
-        fn nv_rs_test_irq_alloc() -> *mut c_void;
-    }
     unsafe extern "C" fn flaky_mask(ctx: *mut c_void) -> i32 {
         // SAFETY: `ctx` points to the caller's `AtomicBool` fail flag.
         let fail = unsafe { &*ctx.cast::<AtomicBool>() };
@@ -787,8 +794,8 @@ pub(crate) unsafe fn alloc_and_arm_flaky_test_irq(
     // SAFETY: host test IRQ slot simulator in `tests/kernel-unit/ffi.c`.
     let owner = unsafe { nv_rs_test_irq_alloc() };
     assert!(!owner.is_null());
-    // SAFETY: `owner` is freshly allocated and `fail_flag` outlives the IRQ owner.
     assert_eq!(
+        // SAFETY: `owner` is freshly allocated and `fail_flag` outlives the IRQ owner.
         unsafe {
             nv_rs_irq_bind(
                 owner,
@@ -911,9 +918,6 @@ mod deferred_slot_tests {
     #[test]
     fn deferred_cold_irq_table_full_rejects_without_leak_or_permanent_lockout() {
         use core::sync::atomic::AtomicBool;
-        unsafe extern "C" {
-            fn nv_rs_test_irq_free_raw(ptr: *mut c_void);
-        }
 
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         assert!(!retry_all_deferred_cold_irq_closes());
@@ -942,8 +946,8 @@ mod deferred_slot_tests {
         let extra_fail = AtomicBool::new(false);
         // SAFETY: `extra_fail` outlives `extra_raw`.
         let extra_raw = unsafe { alloc_and_arm_flaky_test_irq(&extra_fail) };
-        // SAFETY: `extra_raw` is a live test IRQ slot; failure leaves ownership with caller.
         assert_eq!(
+            // SAFETY: `extra_raw` is a live test IRQ slot; failure leaves ownership with caller.
             unsafe { LinuxIrq::try_from_test_raw(pci_b, extra_raw) }.err(),
             Some(-16)
         );

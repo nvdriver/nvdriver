@@ -233,13 +233,7 @@ impl DeferredFifoUnload {
             timer: self.timer,
             default_us: self.default_us,
             deadline_ns: 0,
-            observed: Observed {
-                first: core::array::from_fn(|_| black_box(None)),
-                preempt_reads: 0,
-                preempt_pending: 0,
-                unload_pending: None,
-                stop: 0,
-            },
+            observed: Observed::new(),
         };
         let unloaded = run_unload(
             &mut io,
@@ -407,6 +401,19 @@ struct Observed {
     preempt_pending: u32,
     unload_pending: Option<u32>,
     stop: u32,
+}
+
+impl Observed {
+    fn new() -> Self {
+        Self {
+            // hygiene-allow: black_box (prevent LLVM memset lowering for Option<u32> array in kernel object)
+            first: core::array::from_fn(|_| black_box(None)),
+            preempt_reads: 0,
+            preempt_pending: 0,
+            unload_pending: None,
+            stop: 0,
+        }
+    }
 }
 
 struct FifoIo<'a, R = LockedGpuRegisters> {
@@ -927,13 +934,7 @@ fn level(
         timer: software.timer,
         default_us: software.default_us,
         deadline_ns: 0,
-        observed: Observed {
-            first: core::array::from_fn(|_| black_box(None)),
-            preempt_reads: 0,
-            preempt_pending: 0,
-            unload_pending: None,
-            stop: 0,
-        },
+        observed: Observed::new(),
     };
     let started = crate::clock::LinuxClock.monotonic_ns();
     let outcome = run_load(&mut io, &inputs, &mut state);

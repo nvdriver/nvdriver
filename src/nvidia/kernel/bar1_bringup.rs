@@ -769,6 +769,8 @@ impl DeferredRuntimeHold {
         let storage = Storage::zeroed(size_of::<RuntimeHoldState>())
             .filter(|storage| storage.aligned_for::<RuntimeHoldState>())?;
         let state = storage.pointer.cast::<RuntimeHoldState>().as_ptr();
+        // SAFETY: `storage` is exclusively owned, zeroed, and verified sized and
+        // aligned for `RuntimeHoldState`; each field is initialized in place below.
         unsafe {
             addr_of_mut!((*state).plan).write(*plan);
             addr_of_mut!((*state).deferred_fifo_unload).write(None);
