@@ -698,6 +698,9 @@ struct PmuIo<'a, 'b> {
     silent_after: Option<usize>,
     /// What the PMU writes for each cooler that a fan status query asks for.
     fan_row: [u8; 0x30],
+    /// The GPC clock when the last fan status query came, and whether the PMU halts at the next one.
+    gpc_at_fan_status: Option<u16>,
+    halt_at_fan_status: bool,
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -809,6 +812,8 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             deadline_ns: 0,
             silent_after: None,
             fan_row: fan_row(2, 0x469),
+            gpc_at_fan_status: None,
+            halt_at_fan_status: false,
         };
         io.map_surface();
         let init = init_message(command_bytes);
@@ -1161,6 +1166,12 @@ impl Io for PmuIo<'_, '_> {
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
         }
         if self.surface[at + 1..at + 3] == FAN_STATUS[..2] && self.surface[at + 0x10..at + 0x12] == FAN_STATUS[2..] {
+            self.gpc_at_fan_status =
+                self.registers.clocks.contains_key(&GPC_REQUEST).then(|| self.registers.gpc_ndiv());
+            if self.halt_at_fan_status {
+                self.registers.cpuctl.set(0x10);
+                return Ok(false);
+            }
             // PMU 0x178b1: the rows of the asked slots, each at its own place. The header stays.
             let mask = self.surface[0x1_2288];
             for slot in (0..8).filter(|slot| mask >> slot & 1 != 0) {
@@ -1723,6 +1734,28 @@ fn the_tick_asks_for_the_fan_state_once_a_second_if_it_has_the_time() {
         io.registers.cpuctl.set(0x10);
         runtime_pmu_fan_status(io);
         assert!(io.state.transport.borrow().has_failed());
+    });
+}
+
+/// A query without an answer waits for seconds, so the tick first sets the clock that its power reading asks for. A halt
+/// that the query finds still counts in the same tick.
+#[test]
+fn the_tick_asks_for_the_fan_state_after_it_has_set_the_clock() {
+    with_running_fan(|io| {
+        clock::NS.set(0);
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        let mut run = started(io, 750_000);
+        seconds(io, &mut run, 1);
+        assert_eq!((io.gpc_at_fan_status, io.registers.gpc_ndiv()), (Some(172), 172));
+        io.copy_out_power = vec![(0, 400_000)];
+        tick_once(io, &mut run);
+        let capped = io.registers.gpc_ndiv();
+        assert!(capped < 172 && io.gpc_at_fan_status == Some(capped), "{:?} {capped}", io.gpc_at_fan_status);
+        io.halt_at_fan_status = true;
+        assert!(run.p0_state.pmu_volt_loaded);
+        seconds(io, &mut run, 1);
+        assert!(io.state.transport.borrow().has_failed() && !run.p0_state.pmu_volt_loaded);
     });
 }
 

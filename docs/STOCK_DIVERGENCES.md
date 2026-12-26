@@ -2834,8 +2834,9 @@ a new entry starts at SD-26.
   through as well (`0x5e559b`); the poller then runs once a client asks, for what it asks. Only for the RM with `+0xe01`
   does the key start it at init (`0x5e5922`, `0x5e5987`). No other sender was found in the RM's own init.
 - **nvdriver:** `runtime_pmu_fan_status` sends the same query once a second from the runtime worker while the PMU's fan
-  control is confirmed, and keeps the last answer. A failed query replaces it. A query without an answer holds the
-  worker once for the default RM timeout. While any PMU request that timed out has no answer, also one for the voltage
+  control is confirmed, and keeps the last answer. A failed query replaces it. It is the last thing that a tick does,
+  after the clock is set and the readings are published: a query without an answer holds the worker once for the
+  default RM timeout. While any PMU request that timed out has no answer, also one for the voltage
   or the power, queries are refused with 0x63: they would fill the queue in about 14 s, and then each one would hold
   the worker. No query goes to a halted PMU, after the fan close, or to a board without a fan session. On a board whose
   PMU took the power tables, a tick with too little time left for a power read (SD-47) skips the query too and keeps

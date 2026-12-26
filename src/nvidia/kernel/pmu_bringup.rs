@@ -4609,21 +4609,6 @@ fn run_runtime_engines(
                                             #[cfg(nv_rs_edu_guest)]
                                             None
                                         });
-                                    // Before the check below, which acts on a PMU found halted here.
-                                    #[cfg(not(nv_rs_edu_guest))]
-                                    if is_1hz_tick {
-                                        let mut pio = PmuIo {
-                                            registers: &mut *regs,
-                                            // SAFETY: only this worker uses `Parts`, which outlives
-                                            // the runtime, and no other borrow is live here.
-                                            parts: unsafe { &mut *parts_ptr },
-                                        };
-                                        // A query without its full time could end as an open request, which
-                                        // stops the power reads (SD-186).
-                                        if !pmu_power_read_has_no_time(&mut pio) {
-                                            runtime_pmu_fan_status(&mut pio);
-                                        }
-                                    }
                                     #[cfg(not(nv_rs_edu_guest))]
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
@@ -4986,8 +4971,6 @@ fn run_runtime_engines(
                                             }
                                         }
                                     }
-                                    #[cfg(not(nv_rs_edu_guest))]
-                                    set_parts_budget(parts_ptr, None);
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5000,6 +4983,32 @@ fn run_runtime_engines(
                                             false,
                                         );
                                     }
+                                    // Last, because a query without an answer waits for seconds: the clock of this tick
+                                    // is set by now, and its values are published.
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    if is_1hz_tick {
+                                        let mut pio = PmuIo {
+                                            registers: &mut *regs,
+                                            // SAFETY: only this worker uses `Parts`, which outlives
+                                            // the runtime, and no other borrow is live here.
+                                            parts: unsafe { &mut *parts_ptr },
+                                        };
+                                        // A query without its full time could end as an open request, which
+                                        // stops the power reads (SD-186).
+                                        if !pmu_power_read_has_no_time(&mut pio) {
+                                            runtime_pmu_fan_status(&mut pio);
+                                        }
+                                        // The query can find the PMU halted.
+                                        clear_pmu_volt_if_transport_failed(
+                                            parts_ptr,
+                                            &mut p0_state.pmu_volt_loaded,
+                                            &mut tick_aux.pending_idle_volt_uv,
+                                            &mut tick_aux.pending_idle_volt_ndiv,
+                                            &mut tick_aux.pending_volt_drop_uv,
+                                        );
+                                    }
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    set_parts_budget(parts_ptr, None);
                                 };
                                 let mut on_hshub_update = |regs: &mut LockedGpuRegisters,
                                                            c0: u32,
