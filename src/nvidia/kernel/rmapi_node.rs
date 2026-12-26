@@ -18778,7 +18778,8 @@ fn a_failed_read_takes_no_thermal_policy_away() {
     };
     // The reads of the words in `bad` fail: `TABLE` names the thermal policies, `POWER` the power policies, `NAME` the
     // board. With `ABSENT` all reads work (no word starts at 1), and the image has no table of thermal policies. With
-    // `OFFSET` it has one without policies, only with the hot spot offset, 0.
+    // `OFFSET` it has one without policies, only with the hot spot offset, 0. With `NAMELESS` the image does not say
+    // which board it is: the pointer of its `i` token is 0.
     const NONE: &[u64] = &[];
     const ABSENT: &[u64] = &[1];
     const OFFSET: &[u64] = &[2];
@@ -18786,6 +18787,7 @@ fn a_failed_read_takes_no_thermal_policy_away() {
     const POWER: &[u64] = &[0x22c];
     const NAME: &[u64] = &[0x434];
     const BOTH: &[u64] = &[0x22c, 0x434];
+    const NAMELESS: &[u64] = &[3];
     let reader = |channel: u8, bad: &'static [u64]| {
         let mut rom = image(channel);
         if bad == ABSENT {
@@ -18793,6 +18795,9 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         }
         if bad == OFFSET {
             rom[0x303] = 0;
+        }
+        if bad == NAMELESS {
+            put_u32(&mut rom, 0x116, 0);
         }
         move |addr: u64| {
             let at = addr.checked_sub(0x30_0000).filter(|at| !bad.contains(at))?;
@@ -18819,6 +18824,8 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         (ABSENT, NONE, Some((5, 0, false))),
         (ABSENT, BOTH, Some((5, 3, true))),
         (ABSENT, TABLE, Some((0xff, 0, false))),
+        (NAMELESS, NONE, Some((5, 0, false))),
+        (NAMELESS, NAMELESS, Some((3, 2, false))),
     ] {
         let read = select_vbios_thermal_policy(reader(3, acpi), reader(5, prom));
         let policy = decoded_policy(&read);

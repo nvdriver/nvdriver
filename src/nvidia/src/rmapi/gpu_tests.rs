@@ -21058,7 +21058,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
     assert_eq!(word(&info, 0x04), 1);
     assert_eq!(word(&info, 0x10), 0xffff_ffff);
     assert_eq!(word(&info, 0x40), 0x5900);
-    assert_eq!(word(&info, 0x8c), 0);
+    assert_eq!(word(&info, 0x8c), 1);
     assert_eq!(
         crate::gpu::hwmon_telemetry::parse_thermal_policy_info(&info),
         None
@@ -21076,8 +21076,8 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
     assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
     assert_eq!(word(&info, 0x8c), 1);
 
-    // Limits of another policy than the total GPU power one leave the byte at 0, and policy
-    // index 1 (`nvidia-smi -pl`, also its reset) cannot be set, as `_nv058597rm` answers.
+    // The byte does not depend on the power limits. With those of another policy than the total GPU
+    // power one, policy index 1 (`nvidia-smi -pl`, also its reset) cannot be set, as `_nv058597rm` answers.
     gp104
         .node
         .gpus
@@ -21085,7 +21085,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
         .unwrap()
         .vbios_pwr_limits_not_tgp = true;
     assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
-    assert_eq!(word(&info, 0x8c), 0);
+    assert_eq!(word(&info, 0x8c), 1);
     for mw in [60_000u32, u32::MAX] {
         let mut set = std::vec![0u8; 12];
         set[..2].copy_from_slice(&[1, 0xfd]);

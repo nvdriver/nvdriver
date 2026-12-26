@@ -3552,8 +3552,8 @@ pub fn read_prom_vbios_thermal_policy_into(
 
 /// Adds to a table from [`read_prom_vbios_thermal_policy_into`] what stock takes for it from other tables: what the
 /// short headers of some Tesla V100 boards leave out (`_nv059219rm`), and whether the Power Policy Table names a policy
-/// of thermal control. A failed read costs only the one of the two that it belongs to, and counts in
-/// [`VbiosThermalPolicy::board_unread`].
+/// of thermal control. A failed read, or an image that does not name the board, costs only the one of the two that it
+/// belongs to, and counts in [`VbiosThermalPolicy::board_unread`].
 #[inline(never)]
 pub fn add_prom_thermal_policy_board(
     mut prom: impl FnMut(u64) -> Option<u32>,
@@ -3565,7 +3565,7 @@ pub fn add_prom_thermal_policy_board(
     }
     let mut status = PromReadStatus::default();
     let found = prom_short_thermal_policy_header(status.reader(&mut prom));
-    let short_header = status.finish(Some(found));
+    let short_header = status.finish(found);
     let (no_offset, no_slowdown_index) = short_header.unwrap_or_default();
     if no_offset {
         out.hotspot_offset_fxp = 0xf00;
@@ -3581,8 +3581,9 @@ pub fn add_prom_thermal_policy_board(
         2 * u8::from(short_header.is_none()) + u8::from(no_thermal_pwr_policy.is_none());
 }
 
-/// Whether the board is one whose table header leaves out the hottest spot offset, or the last policy index.
-fn prom_short_thermal_policy_header(mut rd32: impl FnMut(u64) -> u32) -> (bool, bool) {
+/// Whether the board is one whose table header leaves out the hottest spot offset, or the last policy index. `None`
+/// if the image does not say which board it is.
+fn prom_short_thermal_policy_header(mut rd32: impl FnMut(u64) -> u32) -> Option<(bool, bool)> {
     const TESLA_V100: [&[u8; 8]; 5] = [
         b"G5000200",
         b"G5000201",
@@ -3592,9 +3593,9 @@ fn prom_short_thermal_policy_header(mut rd32: impl FnMut(u64) -> u32) -> (bool, 
     ];
     let mut older_than = |build| {
         let boards = TESLA_V100.iter().map(|name| (&name[..], build));
-        prom_board_listed(&mut rd32, boards) == Some(true)
+        prom_board_listed(&mut rd32, boards)
     };
-    (older_than(0x0157_3ccf), older_than(0x015a_35da))
+    Some((older_than(0x0157_3ccf)?, older_than(0x015a_35da)?))
 }
 
 /// Whether the Power Policy Table names no policy of thermal control.
@@ -3638,7 +3639,6 @@ fn prom_pwr_policy_built(rd32: &mut impl FnMut(u64) -> u32, table: u32, hdr_sz: 
 #[inline(never)]
 pub fn thermal_policy_info_with_vbios(
     policy: Option<&VbiosThermalPolicy>,
-    has_pwr_policy: bool,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 1784 {
@@ -3685,11 +3685,9 @@ pub fn thermal_policy_info_with_vbios(
         if e.policy_type == 4 {
             let flags_word = u32::from(e.pwr_flags & 1) | (u32::from((e.pwr_flags >> 1) & 1) << 8);
             // `_nv016326rm` (`0xa830c2..0xa83141`): `base + 0x54` (`+0x8c`) is 1-byte
-            // `bPowerPolicy` (`1` iff a valid VBIOS TGP power policy exists, the power policy header
-            // names one of thermal control and `pwr_policy_type != 2`), and `base + 0x55` (`+0x8d`)
-            // is `pwr_policy_type`.
-            let b_power_policy =
-                u32::from(has_pwr_policy && !tp.no_thermal_pwr_policy && e.pwr_policy_type != 2);
+            // `bPowerPolicy` (`1` iff the power policy header names a policy of thermal control
+            // and `pwr_policy_type != 2`), and `base + 0x55` (`+0x8d`) is `pwr_policy_type`.
+            let b_power_policy = u32::from(!tp.no_thermal_pwr_policy && e.pwr_policy_type != 2);
             put(params, base + 0x48, flags_word);
             put(params, base + 0x50, u32::from(e.pwr_threshold));
             put(
@@ -3706,7 +3704,7 @@ pub fn thermal_policy_info_with_vbios(
 /// GPU Max Operating Temp (83 C = 0x5300) and Memory Max Operating Temp (85 C = 0x5500).
 #[inline(never)]
 pub fn thermal_policy_info(params: &mut [u8]) -> NvStatus {
-    thermal_policy_info_with_vbios(None, false, params)
+    thermal_policy_info_with_vbios(None, params)
 }
 
 #[inline(never)]
@@ -3714,14 +3712,9 @@ pub fn thermal_policy_info_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
-    // Besides the policy that header byte 0x20 names, the limits of the total GPU power policy have to be
-    // readable here; those of another policy do not count (stock divergence SD-218).
-    let has_pwr_policy = gpu.vbios_pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp;
     match gpu.vbios_thermal_policy {
-        Some(handle) => {
-            handle.with_table(|tp| thermal_policy_info_with_vbios(tp, has_pwr_policy, params))
-        }
-        None => thermal_policy_info_with_vbios(None, has_pwr_policy, params),
+        Some(handle) => handle.with_table(|tp| thermal_policy_info_with_vbios(tp, params)),
+        None => thermal_policy_info_with_vbios(None, params),
     }
 }
 
@@ -13444,7 +13437,7 @@ mod tests {
         let info = |table: Option<&VbiosThermalPolicy>| {
             let mut params = [0u8; 1784];
             assert_eq!(
-                thermal_policy_info_with_vbios(table, true, &mut params),
+                thermal_policy_info_with_vbios(table, &mut params),
                 status::OK
             );
             params
@@ -13585,7 +13578,7 @@ mod tests {
 
         let mut info = [0u8; 1784];
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&tp), true, &mut info),
+            thermal_policy_info_with_vbios(Some(&tp), &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x00), 0xff);
@@ -13608,9 +13601,10 @@ mod tests {
         assert_eq!(get(&info, 0x8c), 0x1);
         assert_eq!(get(&info, 0xa4), 0);
 
-        // Without a TGP power policy table, `bPowerPolicy` (`+0x8c`) is 0 while flags/threshold remain.
+        // Without a power policy of thermal control, `bPowerPolicy` (`+0x8c`) is 0 while flags/threshold remain.
+        tp.no_thermal_pwr_policy = true;
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&tp), false, &mut info),
+            thermal_policy_info_with_vbios(Some(&tp), &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x80), 0x1);
@@ -13629,7 +13623,7 @@ mod tests {
         assert_eq!(p40_tp.entries[0].pwr_flags, 0b11);
         assert_eq!(p40_tp.entries[0].pwr_policy_type, 0);
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&p40_tp), true, &mut info),
+            thermal_policy_info_with_vbios(Some(&p40_tp), &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x80), 0x101);
@@ -13647,12 +13641,21 @@ mod tests {
         ));
         assert_eq!(bit31_tp.entries[0].pwr_policy_type, 1);
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&bit31_tp), true, &mut info),
+            thermal_policy_info_with_vbios(Some(&bit31_tp), &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x8c), 0x0101);
+        // Subtype 2 takes no power policy, whatever the power policy table names (`0xa8312b`).
+        bit31_tp.entries[0].pwr_policy_type = 2;
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&bit31_tp), false, &mut info),
+            thermal_policy_info_with_vbios(Some(&bit31_tp), &mut info),
+            status::OK
+        );
+        assert_eq!(get(&info, 0x8c), 0x0200);
+        bit31_tp.entries[0].pwr_policy_type = 1;
+        bit31_tp.no_thermal_pwr_policy = true;
+        assert_eq!(
+            thermal_policy_info_with_vbios(Some(&bit31_tp), &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x8c), 0x0100);
@@ -13896,7 +13899,7 @@ mod tests {
         assert_eq!(gp107_tp.therm_channel_mask, 0x1);
         assert_eq!(gp107_tp.entries[1], VbiosThermalPolicyEntry::ZERO);
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&gp107_tp), true, &mut info),
+            thermal_policy_info_with_vbios(Some(&gp107_tp), &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x04), 0x5);
@@ -13977,7 +13980,7 @@ mod tests {
         assert_eq!(tp_v2_pos.entries[1].dtc_deltas_raw, [64, -32, -96, -160]);
         let mut v2_info = [0u8; 1784];
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&tp_v2_pos), true, &mut v2_info),
+            thermal_policy_info_with_vbios(Some(&tp_v2_pos), &mut v2_info),
             status::OK
         );
         assert_eq!(get(&v2_info, 0x04), 0x2);
