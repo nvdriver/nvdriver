@@ -74,13 +74,18 @@ def clean_line(line: str) -> str:
     return re.sub(r"^\.{2,}", "", line)  # unittest progress dots in front of a message
 
 
-def sanitize(line: str, limit: int | None = MAX_LINE) -> str:
-    """Make one log line safe to paste into an issue."""
+def redact_secrets(line: str) -> str:
     for rx in SECRETS:
         if rx.groups >= 2:
             line = rx.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", line)
         else:
             line = rx.sub("[redacted]", line)
+    return line
+
+
+def sanitize(line: str, limit: int | None = MAX_LINE) -> str:
+    """Make one log line safe to paste into an issue."""
+    line = redact_secrets(line)
     test = NAMED_TEST.match(line)
     name = (test["method"] or test["cargo"].split("::")[-1]) if test else None
     # An abbreviated Python 3.9 heading does not independently confirm a long arbitrary method name.
@@ -133,8 +138,8 @@ def error_lines(log: str, *, for_fingerprint: bool = False) -> list[str]:
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
     lines = error_lines(log, for_fingerprint=True) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
     def key(text: str) -> str:
-        # Paths go first, so the blob pass cannot cut one in half. No length limit: nothing here is published.
-        return normalize(sanitize(PATH.sub("<path>", text), limit=None))
+        # Redact secrets first; paths still precede blob redaction so they are not split.
+        return normalize(sanitize(PATH.sub("<path>", redact_secrets(text)), limit=None))
 
     def heading(match: re.Match[str]) -> str:
         text = match[0]

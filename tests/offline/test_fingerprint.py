@@ -56,6 +56,13 @@ class Fingerprint(unittest.TestCase):
         b = "error: module built for 6.11.4 cafe00112299 at 0x1000\n"
         self.assertEqual(fp.fingerprint(a), fp.fingerprint(b))
 
+    def test_bearer_tokens_are_redacted_before_paths(self):
+        a = "error: Bearer abc/def+ghi=kl"
+        b = "error: Bearer abc/def+ghi=xy"
+        self.assertEqual(fp.fingerprint(a), fp.fingerprint(b))
+        self.assertNotIn("abc/def+ghi", fp.title(a))
+        self.assertNotIn("abc/def+ghi", fp.excerpt(a))
+
     def test_different_error_differs(self):
         self.assertNotEqual(fp.fingerprint(LOG_A, ["j"]), fp.fingerprint(LOG_OTHER, ["j"]))
 
