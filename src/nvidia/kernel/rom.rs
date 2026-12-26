@@ -51,6 +51,8 @@ impl PromSnapshot {
     ) -> Result<T, i32> {
         self.owner.identity()?;
         let backing =
+            // SAFETY: `self.buffer` is an exclusively owned initialized ROM allocation of
+            // `self.capacity` bytes valid for the lifetime of `&mut self`.
             unsafe { core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.capacity) };
         Ok(apply(backing, &mut self.bytes))
     }
@@ -68,6 +70,11 @@ impl PromSnapshot {
         runtime: RuntimeVariant,
         bytes: usize,
     ) -> Result<Self, i32> {
+        // SAFETY: `nv_rs_rom_buffer_alloc(bytes)` returns `bytes` initialized bytes or null
+        // (checked via `NonNull::new`), `snapshot` owns `buffer` immediately so any error drops
+        // it, `lock_register_io()` serializes this GPU's operation mutex in sleepable non-recursive
+        // context and drops `registers` before returning, and caller upholds
+        // `capture_selected_prom`'s factory/context contract.
         unsafe {
             let (architecture, implementation) = owner.identity()?;
             let source =
@@ -103,6 +110,8 @@ impl PromSnapshot {
     /// Removal may begin after this check; storage remains owned by self.
     pub fn bytes(&self) -> Result<&[u8], i32> {
         self.owner.identity()?;
+        // SAFETY: `self.buffer` is an owned initialized ROM allocation with `self.bytes <= self.capacity`
+        // and no mutable borrow exists while `&self` is held.
         Ok(unsafe { core::slice::from_raw_parts(self.buffer.as_ptr(), self.bytes) })
     }
     pub const fn source(&self) -> PromSelection {
@@ -125,6 +134,8 @@ impl PromSnapshot {
     /// change even when the final signature is rejected. No source publication.
     pub fn normalize_prefix(&mut self) -> Result<rom_descriptors::Normalized, ImageError> {
         self.owner.identity().map_err(ImageError::Unavailable)?;
+        // SAFETY: `&mut self` grants exclusive access to the owned initialized ROM allocation
+        // of `self.bytes <= self.capacity` bytes at `self.buffer`.
         let bytes = unsafe { core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.bytes) };
         let result = rom_descriptors::normalize_prefix(bytes).map_err(ImageError::Validation)?;
         self.bytes = result.bytes;
@@ -189,6 +200,9 @@ impl PromSnapshot {
         bit_offset: u32,
         registers: &mut R,
     ) -> Result<nv_rs_abi::NvStatus, ImageError> {
+        // SAFETY: `&mut self` grants exclusive access to the owned initialized ROM allocation
+        // of `self.capacity` bytes at `self.buffer`; caller upholds `transform_candidate`'s
+        // register-route and lock contract.
         unsafe {
             self.owner.identity().map_err(ImageError::Unavailable)?;
             let data = core::slice::from_raw_parts_mut(self.buffer.as_ptr(), self.capacity);
@@ -240,6 +254,8 @@ unsafe impl OwnedCandidate for PromSnapshot {
 }
 impl Drop for PromSnapshot {
     fn drop(&mut self) {
+        // SAFETY: `self.buffer` was allocated by `nv_rs_rom_buffer_alloc`, is owned exclusively
+        // by `self`, and `Drop` runs at most once while `self.owner` still pins the module.
         unsafe { nv_rs_rom_buffer_free(self.buffer.as_ptr().cast()) }
         // owner drops afterwards, keeping module and GPU storage alive through
         // the allocation destructor. No PCI/ROM mapping escapes the snapshot.
