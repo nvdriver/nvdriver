@@ -78,8 +78,8 @@ static uint64_t fnv1a_64(const void *data, size_t len) {
         return 2;                                          \
     }
 
-/* Name the first CUDA call that fails: the JSON carries only its code, and an early failure
- * leaves zero mismatches and digests behind (#522). */
+/* Name failed calls in the main test chain; the optional PTX capability query falls back
+ * independently. Early failures otherwise leave zero mismatches and digests (#522). */
 static CUresult report(CUresult rc, const char *call, int gpu) {
     if (rc != 0) fprintf(stderr, "GPU %d: %s failed with %d\n", gpu, call, rc);
     return rc;
