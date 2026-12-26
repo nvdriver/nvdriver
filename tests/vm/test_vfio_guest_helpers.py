@@ -2680,7 +2680,7 @@ class MainEndToEndTests(unittest.TestCase):
              signal_after: float = 0.0, trees=None, extra_argv=(), stock_module: bool = False, stock_version="580.1",
              ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
-             taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = "",
+             taint_on_bind: str = "", with_audio: bool = False, audio_in_group: bool = False, taint_after_qemu: str = "",
              through_main: bool = False, real_devices: bool = False):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
@@ -2693,10 +2693,15 @@ class MainEndToEndTests(unittest.TestCase):
             (d / "vendor").write_text("0x10de\n")
             (d / "class").write_text("0x030200\n")
             (d / "driver").symlink_to(sysfs / "bus/pci/drivers/nouveau")
-            if with_audio:  # the card's HDA function sits in its own IOMMU group and has no host driver
+            if with_audio:  # the card's HDA function sits in its own IOMMU group unless audio_in_group is set
                 a = sysfs / "bus/pci/devices" / (b[:-1] + "1")
-                (a / "iommu_group/devices").mkdir(parents=True)
-                (a / "iommu_group/devices" / a.name).write_text("")
+                if audio_in_group:
+                    (d / "iommu_group/devices" / a.name).write_text("")
+                    a.mkdir(parents=True)
+                    (a / "iommu_group").symlink_to(d / "iommu_group")
+                else:
+                    (a / "iommu_group/devices").mkdir(parents=True)
+                    (a / "iommu_group/devices" / a.name).write_text("")
                 (a / "vendor").write_text("0x10de\n")
                 (a / "class").write_text("0x040300\n")
         (repo / "kernel-open").mkdir(parents=True)
@@ -2934,6 +2939,26 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual([b["bdf"] for b in report["bindings"]], [gpu])
         self.assertFalse(qemu_ran)
         self.assertFalse(any(aud in c for c in steps))
+
+    def test_pass_audio_records_effective_attachment_not_raw_flag(self) -> None:
+        gpu = "0000:01:00.0"
+        # --pass-audio on a GPU with no .1 HDA sibling passes no audio device -> config.pass_audio is False.
+        rc, report, _, _, _ = self._run(bdfs=(gpu,), extra_argv=["--pass-audio"], with_audio=False)
+        self.assertEqual(rc, 0, report)
+        self.assertIs(report["config"]["pass_audio"], False)
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {})
+
+        # --with-companions when .1 sits in a separate IOMMU group does not attach .1 -> config.pass_audio is False.
+        rc, report, _, _, _ = self._run(bdfs=(gpu,), extra_argv=["--with-companions"], with_audio=True, audio_in_group=False)
+        self.assertEqual(rc, 0, report)
+        self.assertIs(report["config"]["pass_audio"], False)
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {gpu: []})
+
+        # --with-companions on a GPU with an in-group .1 HDA sibling attaches it -> config.pass_audio is True.
+        rc, report, _, _, _ = self._run(bdfs=(gpu,), extra_argv=["--with-companions"], with_audio=True, audio_in_group=True)
+        self.assertEqual(rc, 0, report)
+        self.assertIs(report["config"]["pass_audio"], True)
+        self.assertEqual(self.calls["qemu_build"][1]["companions"], {gpu: ["0000:01:00.1"]})
 
     def test_an_oops_taint_during_the_switches_stops_before_the_next_device_and_before_qemu(self) -> None:
         first, last = self.BDFS
