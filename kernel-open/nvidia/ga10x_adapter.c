@@ -83,6 +83,58 @@ bool nv_rs_uvm_kchan_enabled(void)
     return uvm_kchan;
 }
 
+/* Off by default. probe: after GSP-RM is up, send only the read-only internal NVLink queries stock's CPU-RM sends
+ * (device and IOCTRL info, ARE_LINKS_TRAINED, link and clock info) and log the answers (nvlink_gsp.rs). */
+static char *ga10x_nvlink = "off";
+module_param(ga10x_nvlink, charp, 0444);
+MODULE_PARM_DESC(ga10x_nvlink, "GA10x path on GSP-RM: probe = after GSP-RM is up, send only the read-only internal "
+                 "NVLink queries (discovery, IOCTRL info, links trained, link state and clocks) and log what GSP-RM "
+                 "answers; nothing is trained or kept. status = discover NVLink as stock does and answer the "
+                 "NVLINK_GET_NVLINK_CAPS/STATUS controls from it on the kernel side (GA102-GA107). stateload = "
+                 "status, then the NVLink StateLoad controls stock sends GSP-RM (link-mask sync, ENABLE_LINKS, ...; "
+                 "experimental). train = stateload, then the GPU joins the driver's NVLink core library, which runs "
+                 "stock's link discovery, pairing and activation over CORE_CALLBACK at the first NVLink status, CE "
+                 "caps or P2P caps query, and trains the links of a GPU pair to ACTIVE at a P2P caps query "
+                 "(experimental). off (default) sends none. See docs/MODULE_PARAMETERS.md");
+
+const char *nv_rs_ga10x_nvlink(void);
+const char *nv_rs_ga10x_nvlink(void)
+{
+    return ga10x_nvlink ? ga10x_nvlink : "off";
+}
+
+/* Off by default while it is checked on hardware: stock sends this remap at every boot (nvlink_ce.rs state_load). */
+static bool ga10x_ce_remap;
+module_param(ga10x_ce_remap, bool, 0444);
+MODULE_PARM_DESC(ga10x_ce_remap, "GA102-GA107 on GSP-RM: send the copy-engine PCE-LCE remap stock's CE StateLoad "
+                 "sends at boot (the DECOMP PCE config query, then the class DB, hub PCE masks, sysmem link mask, "
+                 "the map, the class DB again); a failure is logged and the boot goes on (default: 0, experimental). "
+                 "See docs/MODULE_PARAMETERS.md");
+
+bool nv_rs_ga10x_ce_remap(void);
+bool nv_rs_ga10x_ce_remap(void)
+{
+    return ga10x_ce_remap;
+}
+
+/* The per-node NVLink core library's lock (ga10x.rs, ga10x_nvlink=train): stock's top-level core-library lock
+ * (nvlink_lib_top_lock_acquire, a semaphore, nvlink_linux.c), held for a whole library operation, which also covers
+ * stock's per-link locks. Taken under the RM API node lock, never the other way round; it may sleep (each GSP-RM
+ * control it sends waits for the answer). */
+static DEFINE_MUTEX(nv_rs_nvlink_lib_mutex);
+
+void nv_rs_nvlink_lib_lock(void);
+void nv_rs_nvlink_lib_lock(void)
+{
+    mutex_lock(&nv_rs_nvlink_lib_mutex);
+}
+
+void nv_rs_nvlink_lib_unlock(void);
+void nv_rs_nvlink_lib_unlock(void)
+{
+    mutex_unlock(&nv_rs_nvlink_lib_mutex);
+}
+
 /* The UVM kernel channel's producer mutexes (uvm_kchan.rs), one per push port (MAX_GPUS in ga10x.rs), as stock has one
  * lock per channel pool: held for each push's submit and wait on that port, and while the port is claimed, published
  * or withdrawn. Leaves: nothing holding one takes another lock that may wait, another port's included. One entry per

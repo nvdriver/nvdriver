@@ -3081,90 +3081,45 @@ pub const HSHUB_GET_NUM_UNITS: u32 = 0x2080_0a8b;
 
 /// The PCE-LCE map NVIDIA's kernel side sends a single PCIe GA100 with no NVLink peer at load (OGKM 580.178.04
 /// `kceTopLevelPceLceMappingsUpdate_IMPL`, kernel_ce.c:708; `kceGetMappings_GA100` and the functions it calls,
-/// kernel_ce_ga100.c): FBHUB PCEs to the sysmem LCEs 2 and 3 in turn; the default async LCE 4 on the two lowest
-/// hub-0 PCEs; each GRCE shares the LCE of the next FBHUB PCE if that LCE is exposed, else gets that PCE as LCE 0/1;
-/// at PCIe Gen4 a shared LCE 3 moves to the lowest free HSHUB PCE. `hub` is the GET_HUB_PCE_MASK_V2 reply, `out` the
-/// UPDATE_PCE_LCE_MAPPINGS_V2 params. Returns exposeCeMask. Hub masks hold disjoint PCEs, so one taken mask serves
-/// all hubs.
+/// kernel_ce_ga100.c; [`super::nvlink_ce::get_mappings`] with GA100's HAL picks): FBHUB PCEs to the sysmem LCEs 2 and
+/// 3 in turn; the default async LCE 4 on the two lowest hub-0 PCEs; each GRCE shares the LCE of the next FBHUB PCE if
+/// that LCE is exposed, else gets that PCE as LCE 0/1; at PCIe Gen4 a shared LCE 3 moves to the lowest free HSHUB PCE.
+/// `hub` is the GET_HUB_PCE_MASK_V2 reply, `out` the UPDATE_PCE_LCE_MAPPINGS_V2 params (580's layout). Returns
+/// exposeCeMask. Sent as computed: no max-topology cache (the boot's map is the first).
 pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]) -> Result<u32> {
-    const NONE: u32 = 0xf;
-    const PCES: usize = 18; // NV_CE_PCE2LCE_CONFIG__SIZE_1 (ga100 dev_ce.h)
-    const PCE_MASK: u32 = (1 << PCES) - 1; // a reply bit at or above PCES names no PCE
+    use super::nvlink_ce::{self as ce, CeQueries, HubMasks};
+    /// The boot's queries: the hub masks already read, sysmem over PCIe, no NVLink peer to ask about.
+    struct Boot<'a>(&'a [u8]);
+    impl CeQueries for Boot<'_> {
+        fn hub_pce_masks(&mut self, out: &mut HubMasks) -> bool {
+            out.decode(self.0, &ce::GA100)
+        }
+        fn sysmem_link_mask(&mut self) -> Option<u32> {
+            Some(0)
+        }
+        fn hshub_ids(&mut self, _: u32) -> Option<[u8; 32]> {
+            None
+        }
+        fn next_hshub(&mut self, _: u8) -> Option<u8> {
+            None
+        }
+    }
     if hub.len() < CE_HUB_PCE_V2_BYTES || out.len() < CE_PCE_LCE_V2_BYTES {
         return Err(Error::Truncated);
     }
-    // CE_GET_LOWEST_AVAILABLE_IDX: no bit -> 0xffffffff; a bit of an index >= 32 wraps as on x86
-    let low = |x: u32| {
-        if x == 0 || x == u32::MAX {
-            u32::MAX
-        } else {
-            x.trailing_zeros()
-        }
-    };
-    let bit = |i: u32| 1u32.wrapping_shl(i);
-    let fb = rd32(hub, 0x80)? & PCE_MASK;
-    let mut map = [NONE; 32];
-    let mut taken = 0u32;
-    // A. sysmem over PCIe: the FBHUB PCEs to LCE 2, 3 (NV_CE_SYS_ALLOWED_LCE_MASK)
-    let mut expose = 0x0cu32;
-    let (mut lces, mut f) = (0x0cu32, fb);
-    // When no LCE remains, the remaining PCEs keep NONE in the 4-bit PCE2LCE field.
-    while f != 0 && lces != 0 {
-        map[low(f) as usize] = low(lces);
-        f &= f - 1;
-        lces &= lces.wrapping_sub(1);
-    }
-    // B. no peer: the first even async LCE (4) on NV_CE_NUM_DEFAULT_PCES = 2 PCEs of hub 0
-    let h0 = rd32(hub, 0)? & PCE_MASK;
-    for _ in 0..2 {
-        let p = low(h0 & !taken);
-        taken |= bit(p);
-        map[(p & 31) as usize] = 4;
-    }
-    expose |= 1 << 4;
-    // C. the GRCEs (NV_CE_GRCE_ALLOWED_LCE_MASK) on the FBHUB PCEs again
-    let mut lces = 0x3u32;
-    expose |= lces;
-    let mut f = fb;
-    let mut grce = [0u32; 2];
-    for g in grce.iter_mut() {
-        if f == 0 {
-            break;
-        }
-        let p = low(f) as usize;
-        f &= !bit(p as u32);
-        let l = map[p];
-        if bit(l) & expose != 0 {
-            *g = 1 << 30 | (l & 0xf);
-            if gen4 && bit(l) & 0x8 != 0 {
-                for h in 0..num_hshubs.min(32) as usize {
-                    let free = rd32(hub, 4 * h)? & PCE_MASK & !taken;
-                    if free != 0 {
-                        let q = low(free);
-                        taken |= bit(q);
-                        map[q as usize] = l;
-                        map[p] = NONE;
-                        break;
-                    }
-                }
-            }
-        } else {
-            let l = low(lces);
-            map[p] = l;
-            lces &= !bit(l);
-        }
-    }
-    for (i, &m) in map.iter().enumerate() {
-        wr32(out, 4 * i, if i < PCES { m } else { NONE })?;
-    }
-    wr32(out, 0x80, grce[0])?;
-    wr32(out, 0x84, grce[1])?;
-    wr32(out, 0x88, NONE)?;
-    wr32(out, 0x8c, NONE)?;
-    wr32(out, 0x90, expose)?;
-    wr32(out, 0x94, 1)?;
-    wr32(out, 0x98, 0)?;
-    Ok(expose)
+    let mut m = ce::Mapping::invalid();
+    let mut hubs = HubMasks::empty();
+    ce::get_mappings(
+        &ce::GA100,
+        &[],
+        gen4.then_some(num_hshubs),
+        &mut Boot(hub),
+        &mut hubs,
+        &mut m,
+    );
+    ce::encode_update_v2(super::nvlink_gsp::Layout::R580, &ce::GA100, &m, out)
+        .ok_or(Error::Truncated)?;
+    Ok(m.expose)
 }
 
 /// Builds one command-queue element for `abi`, zeroing the bytes it uses.
@@ -4103,6 +4058,8 @@ fn for_each_boot_registry_entry<F: FnMut(&'static [u8], u32)>(
     if opts.enable_dyn_bar1_p2p {
         f(b"RMDynBar1P2PEnable\0", 1);
         f(b"RMDisableFeatureDisablement\0", 1);
+        // 2 = NV_REG_STR_RM_FORCE_P2P_TYPE_NVLINK (nvrm_registry.h:1066), not BAR1 P2P: stock reads it on CPU-RM
+        // only (kernel_bif.c:770), where 2 keeps NVLink P2P (p2p_caps.c:138/190); see `pack_unlock_registry`
         f(b"RMForceP2PType\0", 2);
     }
     if opts.unpriv_profiling {
@@ -4130,7 +4087,7 @@ pub fn populate_boot_registry(
 }
 
 /// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
-/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
+/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType` (2 = NVLink, not BAR1),
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
 ///
 /// `RmLogonRC` is stock's `nv-reg.h` default (`NV_DEFINE_REG_ENTRY(__NV_RM_LOGON_RC, 1)`), which stock CPU-RM sends
