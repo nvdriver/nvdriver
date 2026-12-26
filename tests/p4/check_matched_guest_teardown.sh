@@ -15,7 +15,7 @@ mkdir -p "$tmp/pci"
 # Stub every privileged command so host-side tests can never invoke them.
 poweroff() { return 99; }; reboot() { return 99; }; halt() { return 99; }
 sync() { return 99; }; insmod() { return 99; }; mount() { return 99; }; mknod() { return 99; }
-rmmod() { printf 'rmmod:%s\n' "$*" >> "$tmp/log"; return 99; }
+rmmod() { printf 'rmmod:%s\n' "$*" >> "$tmp/log"; return "${rmmod_rc:-99}"; }
 umount() { printf 'umount:%s\n' "$*" >> "$tmp/log"; return 1; }
 step() {
     printf 'step:%s:%s\n' "$1" "$2" >> "$tmp/log"
@@ -54,7 +54,11 @@ expect_teardown 1 'BUG: unable to handle page fault'
 printf 'nvidia_rs 16384 0 - Live 0x0\n' > "$tmp/modules"
 printf 'tmpfs /sys/module tmpfs rw 0 0\ntmpfs /dev/nvidiactl tmpfs rw 0 0\n' > "$tmp/mounts"
 expect_teardown 1 'nvidia_rs: module unloaded'
-grep -qx 'step:umount-module:10' "$tmp/log" && grep -qx 'step:umount-nvidiactl:10' "$tmp/log" && grep -qx 'step:rust-rmmod:12' "$tmp/log"
+grep -qx 'step:umount-module:10' "$tmp/log"
+grep -qx 'step:umount-nvidiactl:10' "$tmp/log"
+grep -qx 'step:rust-rmmod:12' "$tmp/log"
+: > "$tmp/mounts"
+rmmod_rc=0 expect_teardown 1 'nvidia_rs: module unloaded'
 : > "$tmp/modules"; : > "$tmp/mounts"
 
 # Missing/unreadable module list or failing dmesg must fail closed.
