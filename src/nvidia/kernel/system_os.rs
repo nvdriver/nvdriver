@@ -27,12 +27,19 @@ pub(crate) fn release<T>(
     let Some(pointer) = *slot else {
         return Ok(());
     };
+    // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+    // with no pointer arguments or preconditions.
     if !unsafe { nv_rs_clock_store_process_context() } {
         return Err(-11);
     }
+    // SAFETY: While `*slot` is `Some`, the owner holds a live reference count on the
+    // initialized `T` allocation, so `pointer.as_ref()` is valid for reading its refcount.
     if references(unsafe { pointer.as_ref() }).load(Ordering::Acquire) != 1 {
         return Err(-16);
     }
+    // SAFETY: Process context was checked above, the Acquire load of 1 proves no external
+    // `OsReference`/`PlatformReference` exists (and `&mut slot` prevents new ones), `pointer`
+    // came from `nv_rs_clock_store_alloc`, and `*slot` is cleared immediately on status 0.
     let status = unsafe { nv_rs_clock_store_free(pointer.as_ptr().cast()) };
     if status != 0 {
         return Err(status);
@@ -55,13 +62,19 @@ unsafe impl Send for OsReference {}
 unsafe impl Sync for OsReference {}
 impl SystemOs {
     pub fn construct(logical: NonZeroU64) -> Result<Self, i32> {
+        // SAFETY: `nv_rs_clock_store_process_context` is a read-only kernel context check
+        // with no pointer arguments or preconditions.
         if !unsafe { nv_rs_clock_store_process_context() } {
             return Err(-11);
         }
         let pointer = NonNull::new(
+            // SAFETY: Process context was checked above; returns null or a zeroed
+            // `size_of::<Stored>()` kernel allocation suitable for `Stored`.
             unsafe { nv_rs_clock_store_alloc(mem::size_of::<Stored>()) }.cast::<Stored>(),
         )
         .ok_or(-12)?;
+        // SAFETY: `pointer` is a freshly allocated, exclusively owned `Stored` buffer from
+        // `nv_rs_clock_store_alloc`, initialized once before sharing.
         unsafe {
             pointer.as_ptr().write(Stored {
                 references: AtomicU32::new(1),
@@ -75,6 +88,8 @@ impl SystemOs {
     }
     pub fn reference(&self) -> Result<OsReference, i32> {
         let pointer = self.pointer.ok_or(-19)?;
+        // SAFETY: While `self.pointer` is `Some`, `self` holds a live reference on the
+        // initialized immutable `Stored` allocation, keeping `pointer` valid.
         unsafe {
             pointer
                 .as_ref()
@@ -96,18 +111,25 @@ impl SystemOs {
 }
 impl OsReference {
     pub fn logical_base(&self) -> NonZeroU64 {
+        // SAFETY: This `OsReference` holds a live refcount > 1 on the initialized immutable
+        // `Stored` allocation, which `release` refuses to free while refcount != 1.
         unsafe { self.pointer.as_ref().logical }
     }
     pub fn is_sim_mods(&self) -> bool {
+        // SAFETY: This `OsReference` holds a live refcount on the initialized immutable `Stored`.
         unsafe { self.pointer.as_ref().state.is_sim_mods() }
     }
     pub(crate) fn state(&self) -> State {
+        // SAFETY: This `OsReference` holds a live refcount on the initialized immutable `Stored`.
         unsafe { self.pointer.as_ref().state }
     }
     pub fn properties(&self) -> [u8; 16] {
+        // SAFETY: This `OsReference` holds a live refcount on the initialized immutable `Stored`.
         unsafe { *self.pointer.as_ref().state.properties() }
     }
     pub fn try_clone(&self) -> Result<Self, i32> {
+        // SAFETY: This `OsReference` holds a live refcount > 1 on the initialized immutable
+        // `Stored` allocation, so `self.pointer` stays live through the atomic increment.
         unsafe {
             self.pointer
                 .as_ref()
@@ -128,6 +150,8 @@ impl OsReference {
 }
 impl Drop for OsReference {
     fn drop(&mut self) {
+        // SAFETY: This `OsReference` holds a live refcount > 1 on the initialized `Stored`
+        // allocation; `Release` synchronizes with `release`'s `Acquire` check before freeing.
         let old = unsafe {
             self.pointer
                 .as_ref()
