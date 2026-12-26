@@ -10253,19 +10253,21 @@ unsafe fn rc_recover_fault_inner(
                 crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
             } else if gr_reset_in_flight || crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note)
             {
-                // Do not rearm PGRAPH IRQs while the runtime kthread still owns GR0; defer
+                // Do not rearm PGRAPH IRQs while the runtime kthread still owns GR0; mask
+                // all PMC sources (preserving any Pascal HUB restoration intent) and defer
                 // servicer refresh + IRQ rearm until `nv_rs_runtime_gr_reset_complete` wakes
                 // the deferred PGRAPH worker. Re-check after setting the flag so a reset that
                 // completed right before the store still schedules the wakeup.
+                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+                    eng.mask_all_after_rearm_failure();
+                }
                 crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id, pci_for_note);
                 if !crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
-                if rearm_err != 0 {
-                    crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
-                }
+                finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
             }
         }
         if stale {
@@ -10545,11 +10547,47 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             // will provide a wakeup, and skip rearming until PMC mask verification succeeds.
             crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         } else if irq_quiesced {
-            let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
-            if rearm_err != 0 {
-                crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err);
-            }
+            finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
         }
+    }
+}
+
+/// Rearms a quiesced live IRQ handle and reconciles any pending Pascal
+/// `PMC_BIT_HUB` restoration strictly after `nv_rs_irq_arm` succeeds.
+/// On rearm failure, re-masks all PMC sources (including HUB), retains
+/// `pascal_fault_intr_restore_pending`, and schedules a bounded delayed retry.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` with no `&mut LiveEngine` borrow active,
+/// and `irq_handle` / `pci_for_note` belong to `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn finish_quiesced_irq_rearm(
+    gpu_id: u32,
+    irq_handle: *mut core::ffi::c_void,
+    pci_for_note: *mut core::ffi::c_void,
+) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no `&mut LiveEngine` borrow active.
+    let rearm_err = unsafe { crate::rmapi_engine::rearm_irq_handle(irq_handle) };
+    if rearm_err != 0 {
+        // SAFETY: Caller guarantees `pci_for_note` is the GPU's live PCI handle or null.
+        unsafe { crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err) };
+        // SAFETY: Caller holds `nv_rs_rmapi_lock` and `rearm_irq_handle` has returned.
+        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+        if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+            eng.mask_all_after_rearm_failure();
+        }
+        crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
+        return;
+    }
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` and `rearm_irq_handle` has returned.
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    let restored = engines
+        .by_gpu_mut(gpu_id)
+        .is_none_or(crate::rmapi_engine::LiveEngine::restore_pascal_replayable_fault_if_pending);
+    if restored {
+        crate::rmapi_engine::reset_irq_refresh_retries(gpu_id);
+    } else {
+        crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
     }
 }
 
