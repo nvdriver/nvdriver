@@ -732,13 +732,12 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
                             crate::gp106_acr_boot::clear_wpr1_obligation_and_release(guard, lease);
                             return Ok(());
                         }
-                        Err(err) if guard.gp104_pmu_i2c_recovery().pmu_unresolved() => {
-                            // Standalone PMU unloader started and was not confirmed stopped;
-                            // fail closed instead of falling back to packed unload so the next
-                            // start runs `reconcile_non_wpr_under_guard`'s PMU reset first.
+                        Ok(false) => {}
+                        Err(err) => {
+                            // Propagate hardware/read/image errors from `unload_wpr1_with_fw`
+                            // instead of falling through to packed unload.
                             return Err(err);
                         }
-                        _ => {}
                     }
                 }
                 let fuse = crate::gp106_acr_boot::read_checked_fuse_word(&mut guard)?;
@@ -2506,11 +2505,15 @@ mod tests {
             fn fixture_gp104_set_sec2_halted(halted: bool);
             fn fixture_gp104_set_pramin_window(win: u32, fail_write: bool, fail_at: u32);
             fn fixture_gp104_set_pramin_read_fault(after_reads: u32, fault_word: u32);
+            fn fixture_gp104_set_pramin_drop_data(drop: bool, drop_win: u32);
             fn fixture_gp104_pramin_window() -> u32;
             fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32);
             fn fixture_gp104_set_fuse_word(word: u32, fail: bool);
             fn fixture_gp104_set_flush_word(word: u32, drop_write: bool);
             fn fixture_gp104_flush_word_value() -> u32;
+            fn fixture_gp104_flush_writes_count() -> u32;
+            fn fixture_gp104_last_nonzero_flush_word() -> u32;
+            fn fixture_firmware_set(data: *const u8, size: usize);
             fn fixture_gp104_reset_counters();
             fn fixture_gp104_carve_writes_count() -> u32;
             fn fixture_gp104_pramin_writes_count() -> u32;
@@ -4281,6 +4284,64 @@ mod tests {
                 }
                 fixture_gp104_set_fuse_word(0, false);
 
+                // Standalone `unload_wpr1_with_fw` errors (PRI-fault/BAR0 fuse read failure
+                // `-5` or malformed HS image `-22`) must propagate directly in BOTH
+                // `reconcile_recovery_with_gp106_fw` and `retire_stage1_wpr1` when
+                // `pmu_unresolved() == false` (never falling through to packed unload's `-2`),
+                // whereas `Ok(false)` (absent `ucode_unload.bin`) still falls back cleanly.
+                let dummy_unload = [0u8; 16];
+                fixture_firmware_set(dummy_unload.as_ptr(), dummy_unload.len());
+                let standalone_fw = crate::gp106_acr_boot::Gp106Stage1Firmware::request(pci)
+                    .expect("fixture firmware loads standalone slot");
+                fixture_firmware_set(core::ptr::null(), 0);
+                fixture_gp104_set_fuse_word(0xbadf_0000, false);
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(
+                        &lease,
+                        Some(&missing_pack),
+                        Some(&standalone_fw),
+                    ),
+                    Err(-5)
+                );
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(
+                        &lease,
+                        Some(&standalone_fw),
+                        Some(&missing_pack),
+                        true,
+                    ),
+                    Err(-5)
+                );
+                fixture_gp104_set_fuse_word(0, false);
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(
+                        &lease,
+                        Some(&missing_pack),
+                        Some(&standalone_fw),
+                    ),
+                    Err(-22)
+                );
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(
+                        &lease,
+                        Some(&standalone_fw),
+                        Some(&missing_pack),
+                        true,
+                    ),
+                    Err(-22)
+                );
+                assert!(!lease.gp104_pmu_i2c_recovery().pmu_unresolved());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                let empty_fw = crate::gp106_acr_boot::Gp106Stage1Firmware::empty_for_test();
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(
+                        &lease,
+                        Some(&missing_pack),
+                        Some(&empty_fw),
+                    ),
+                    Err(-2)
+                );
+
                 // Next start's recovery reconciliation sees the retained Stage 1 WPR1
                 // obligation with WPR1 still locked and a valid fuse word, failing closed
                 // on the missing unload pack instead of falling back.
@@ -4375,13 +4436,18 @@ mod tests {
                 // and fails closed (`Err(-5)`) if the flush-address restore readback mismatches.
                 fixture_gp104_set_wpr_words(0, 0, 0, 0);
                 fixture_gp104_set_flush_word(0xdead_0000, false);
-                let _ = crate::adapter_start::boot_maxwell_pascal_pre_gsp_inner(
-                    &lease,
-                    gp106_profile,
-                    1,
-                    true,
-                    Some(0x0012_3400),
+                fixture_gp104_reset_counters();
+                assert_eq!(
+                    crate::adapter_start::boot_maxwell_pascal_pre_gsp_inner(
+                        &lease,
+                        gp106_profile,
+                        1,
+                        true,
+                        Some(0x0012_3400),
+                    ),
+                    Err(-22)
                 );
+                assert_eq!(fixture_gp104_flush_writes_count(), 1);
                 assert_eq!(fixture_gp104_flush_word_value(), 0x0012_3400);
 
                 fixture_gp104_set_flush_word(0xdead_0000, true);
@@ -4447,38 +4513,77 @@ mod tests {
                     }
                     fixture_gp104_set_pramin_read_fault(0, 0);
                     fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
+                    // Dropped VRAM writes (either primary+shadow or shadow-only) return `0`
+                    // on readback != `0x5a5a_5a5a` and must fail closed with `Err(-5)`.
+                    for &drop_win in &[0u32, (wpr_shadow >> 16) as u32] {
+                        fixture_gp104_set_pramin_drop_data(true, drop_win);
+                        fixture_gp104_reset_counters();
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &blob,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                        assert!(fixture_gp104_carve_writes_count() > 0);
+                    }
+                    // When VRAM writes land intact, both readbacks match `blob[..4]` (`0x5a5a_5a5a`).
+                    fixture_gp104_set_pramin_drop_data(false, 0);
                     fixture_gp104_reset_counters();
-                    assert!(
+                    assert_eq!(
                         crate::gp106_acr_boot::upload_wpr_pair(
                             &mut guard,
                             wpr_primary,
                             wpr_shadow,
                             &blob,
                             4096,
-                        )
-                        .is_ok()
+                        ),
+                        Ok((0x5a5a_5a5a, 0x5a5a_5a5a))
                     );
                     assert!(fixture_gp104_carve_writes_count() > 0);
                 }
 
-                // End-to-end GP106 runtime wrapper pass with unlocked WPR1: programs
-                // `FLUSH_ADDRESS_REGISTER`, runs `boot_maxwell_pascal_pre_gsp_inner`,
+                // End-to-end GP106 runtime wrapper pass with unlocked WPR1: register the
+                // test GPU in `gpu_registry` so `PascalFlushPage` actually allocates and
+                // programs a non-zero `FLUSH_ADDRESS_REGISTER`, runs
+                // `boot_maxwell_pascal_pre_gsp_inner` (Stage 1 preflight + flush restore),
                 // and cleanly retires the flush page back to `0` on exit.
-                let _ = crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                let mut reg_key = crate::gpu_registry::Key::invalid();
+                assert_eq!(
+                    crate::gpu_registry::nv_rs_gpu_registry_publish(gpu, pci, &mut reg_key),
+                    0
+                );
+                fixture_gp104_reset_counters();
+                let boot_res = crate::adapter_start::boot_maxwell_pascal_pre_gsp(
                     &lease,
                     gp106_profile,
                     1,
                     true,
                 );
-                assert_eq!(fixture_gp104_flush_word_value(), 0);
-                assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+                let flush_writes = fixture_gp104_flush_writes_count();
+                let last_nonzero_flush = fixture_gp104_last_nonzero_flush_word();
+                let final_flush = fixture_gp104_flush_word_value();
+                let recovery_clean = lease.gp104_pmu_i2c_recovery().is_clean();
 
                 drop(lease);
+                assert_eq!(
+                    crate::gpu_registry::nv_rs_gpu_registry_retire(gpu, &reg_key),
+                    0
+                );
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
                 assert_eq!(fixture_pci_close(pci), 0);
                 assert_eq!(fixture_module_pins(), 0);
                 fixture_gp104_disable();
+
+                assert_eq!(boot_res, Err(-22));
+                assert_eq!(flush_writes, 2);
+                assert_ne!(last_nonzero_flush, 0);
+                assert_eq!(final_flush, 0);
+                assert!(recovery_clean);
             }
         }
 

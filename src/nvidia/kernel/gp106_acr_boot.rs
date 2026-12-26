@@ -356,20 +356,13 @@ struct Stage1Preflight {
 
 #[inline]
 fn read_checked_u32_io<I: RegisterIo>(io: &mut I, reg: u32) -> Result<u32, i32> {
-    let word = io.read32(reg).map_err(|_| -5)?;
-    if is_pri_fault_word(word) {
-        return Err(-5);
-    }
-    Ok(word)
+    PriCheckedIo(io).read32(reg).map_err(|_| -5)
 }
 
 #[inline]
 fn read_checked_u32_guard(guard: &mut LockedGpuRegisters, reg: u32) -> Result<u32, i32> {
-    let word = guard.read(reg)?;
-    if is_pri_fault_word(word) {
-        return Err(-5);
-    }
-    Ok(word)
+    let mut io = LockedIo { guard };
+    read_checked_u32_io(&mut io, reg)
 }
 
 #[inline]
@@ -914,11 +907,8 @@ fn wait_falcon_halt_io<R: RegisterIo>(
     let mut cpuctl = 0u32;
     let mut irqstat = 0u32;
     for iter in 0..max_iters {
-        cpuctl = io.read32(base + 0x100).map_err(|_| -5)?;
-        irqstat = io.read32(base + 0x8).map_err(|_| -5)?;
-        if is_pri_fault_word(cpuctl) || is_pri_fault_word(irqstat) {
-            return Err(-5);
-        }
+        cpuctl = read_checked_u32_io(io, base + 0x100)?;
+        irqstat = read_checked_u32_io(io, base + 0x8)?;
         if (cpuctl & 0x10) != 0 || (irqstat & 0x10) != 0 {
             return Ok((iter, cpuctl, irqstat, true));
         }
@@ -954,7 +944,7 @@ fn is_pri_fault_word(w: u32) -> bool {
 #[inline]
 fn is_valid_sctl_ls_ready(word: Result<u32, i32>) -> bool {
     match word {
-        Ok(w) if !is_pri_fault_word(w) => (w & 1) != 0,
+        Ok(w) if !is_pri_fault_word(w) => (w & 0x3) == 0x1,
         _ => false,
     }
 }
@@ -971,10 +961,7 @@ fn rmw_reg_checked_io<R: RegisterIo>(
     clear_mask: u32,
     set_mask: u32,
 ) -> Result<u32, i32> {
-    let cur = io.read32(reg).map_err(|_| -5)?;
-    if is_pri_fault_word(cur) {
-        return Err(-5);
-    }
+    let cur = read_checked_u32_io(io, reg)?;
     let next = (cur & !clear_mask) | set_mask;
     io.write32(reg, next).map_err(|_| -5)?;
     Ok(next)
@@ -1011,10 +998,7 @@ fn pulse_falcon_engctl_io<R: RegisterIo>(
     base: u32,
     mut delay: impl FnMut(),
 ) -> Result<(), i32> {
-    let ctl = io.read32(base + 0x3c0).map_err(|_| -5)?;
-    if is_pri_fault_word(ctl) {
-        return Err(-5);
-    }
+    let ctl = read_checked_u32_io(io, base + 0x3c0)?;
     io.write32(base + 0x3c0, ctl | 1).map_err(|_| -5)?;
     delay();
     io.write32(base + 0x3c0, ctl & !1).map_err(|_| -5)?;
@@ -1087,13 +1071,15 @@ pub(crate) fn upload_wpr_pair(
     alloc_bytes: u32,
 ) -> Result<(u32, u32), i32> {
     let alloc = alloc_bytes as usize;
-    if blob.len() > alloc
+    if blob.len() < 4
+        || blob.len() > alloc
         || wpr_primary <= wpr_shadow
         || u64::from(alloc_bytes) > (wpr_primary - wpr_shadow)
         || u64::from(alloc_bytes) > WPR_PRIMARY_OFFSET_FROM_TOP
     {
         return Err(-22);
     }
+    let expected = idx::u32(blob, 0);
     let zero_page = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
     let mut win = pramin::Window::new();
     crate::gp104_pmu_i2c::refresh_pramin_window(guard, &mut win).map_err(|_| -5)?;
@@ -1120,7 +1106,11 @@ pub(crate) fn upload_wpr_pair(
                 let mut bus = Bus(guard);
                 win.read(&mut bus, addr, &mut rb).map_err(|_| -5)?;
             }
-            readbacks[slot] = idx::u32(&rb, 0);
+            let word = idx::u32(&rb, 0);
+            if word != expected {
+                return Err(-5);
+            }
+            readbacks[slot] = word;
         }
         Ok((readbacks[0], readbacks[1]))
     })();
@@ -2299,6 +2289,15 @@ pub(crate) fn unload_wpr1_with_fw(
     Ok(true)
 }
 
+fn retain_wpr1_under_guard(guard: &mut LockedGpuRegisters, set_pmu_unresolved: bool) {
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    rec.set_wpr_obligation(true);
+    if set_pmu_unresolved {
+        rec.set_pmu_unresolved(true);
+    }
+    guard.set_gp104_pmu_i2c_recovery(rec);
+}
+
 fn retain_wpr1_obligation_without_guard(lease: &GpuLease) {
     let mut rec = Gp104PmuI2cRecovery::default();
     rec.set_wpr_obligation(true);
@@ -2307,10 +2306,8 @@ fn retain_wpr1_obligation_without_guard(lease: &GpuLease) {
 
 fn retain_wpr1_obligation(lease: &GpuLease) {
     // SAFETY: called in sleepable runtime stop/rollback context with no register lock held.
-    if let Ok(guard) = unsafe { lease.lock_register_io() } {
-        let mut rec = guard.gp104_pmu_i2c_recovery();
-        rec.set_wpr_obligation(true);
-        guard.set_gp104_pmu_i2c_recovery(rec);
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        retain_wpr1_under_guard(&mut guard, false);
     } else {
         retain_wpr1_obligation_without_guard(lease);
     }
@@ -2344,9 +2341,7 @@ pub(crate) fn retire_stage1_wpr1(
     };
     let rec = guard.gp104_pmu_i2c_recovery();
     if rec.stage1_sec2_unresolved() || rec.stage1_nvdec_unresolved() {
-        let mut rec = rec;
-        rec.set_wpr_obligation(true);
-        guard.set_gp104_pmu_i2c_recovery(rec);
+        retain_wpr1_under_guard(&mut guard, false);
         drop(guard);
         return Err(-16);
     }
@@ -2358,9 +2353,7 @@ pub(crate) fn retire_stage1_wpr1(
             Err(err) => {
                 // Fail closed on a PRI-faulting or unreadable WPR1 descriptor:
                 // retain ownership without running standalone or packed unload.
-                let mut rec = guard.gp104_pmu_i2c_recovery();
-                rec.set_wpr_obligation(true);
-                guard.set_gp104_pmu_i2c_recovery(rec);
+                retain_wpr1_under_guard(&mut guard, false);
                 drop(guard);
                 return Err(err);
             }
@@ -2377,23 +2370,37 @@ pub(crate) fn retire_stage1_wpr1(
         // Standalone PMU unloader started and was NOT confirmed stopped (halt + HS exit);
         // never fall back to the packed helper (which accepts an unlocked descriptor
         // without verifying prior PMU quiescence). Retain both obligations for next open.
-        let mut rec = guard.gp104_pmu_i2c_recovery();
-        rec.set_wpr_obligation(true);
-        rec.set_pmu_unresolved(true);
-        guard.set_gp104_pmu_i2c_recovery(rec);
+        retain_wpr1_under_guard(&mut guard, true);
         drop(guard);
         return Err(-5);
     }
-    let mut unloaded = matches!(standalone_res, Ok(true));
-    if unloaded {
-        clear_wpr1_obligation_and_release(guard, lease);
-        return Ok(());
+    match standalone_res {
+        Ok(true) => {
+            clear_wpr1_obligation_and_release(guard, lease);
+            return Ok(());
+        }
+        Ok(false) => {}
+        Err(err) => {
+            // Propagate hardware/read/image errors from `unload_wpr1_with_fw` instead of
+            // falling through to the packed unload path.
+            retain_wpr1_under_guard(&mut guard, false);
+            drop(guard);
+            return Err(err);
+        }
     }
-    let fuse_word = read_checked_fuse_word(&mut guard).ok();
+    let fuse_word = match read_checked_fuse_word(&mut guard) {
+        Ok(word) => word,
+        Err(err) => {
+            retain_wpr1_under_guard(&mut guard, false);
+            drop(guard);
+            return Err(err);
+        }
+    };
     drop(guard);
-    if let (Some(fuse), Some(Ok(loaded))) = (fuse_word, gp104_runtime_fw) {
+    let mut unloaded = false;
+    if let Some(Ok(loaded)) = gp104_runtime_fw {
         if let Ok(pack) = loaded.pack() {
-            unloaded = crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(lease, &pack, fuse);
+            unloaded = crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(lease, &pack, fuse_word);
         }
     }
     if unloaded {
@@ -2757,7 +2764,8 @@ mod tests {
         assert!(!is_valid_sctl_ls_ready(Ok(0x0000_0000)));
         assert!(!is_valid_sctl_ls_ready(Ok(0x0000_0002)));
         assert!(is_valid_sctl_ls_ready(Ok(0x0000_0001)));
-        assert!(is_valid_sctl_ls_ready(Ok(0x0000_0003)));
+        // HS bit 1 still asserted (`0x3`) must NOT report LS ready.
+        assert!(!is_valid_sctl_ls_ready(Ok(0x0000_0003)));
     }
 
     #[test]
