@@ -6381,14 +6381,30 @@ fn nvml_complete_parity_controls() {
         u32::from_le_bytes(nested[28..32].try_into().unwrap()),
         0x0022_2000
     );
-    // Unknown index -> NOT_SUPPORTED (so Host Max reports N/A)
-    let mut bad_nested = [0u8; 8];
-    bad_nested[0..4].copy_from_slice(&0x1cu32.to_le_bytes());
+    let mut bad_nested = [0xa5u8; 8];
+    let mut v2_params = [0xa5u8; 12];
     bus_params[0..4].copy_from_slice(&1u32.to_le_bytes());
-    assert_eq!(
-        bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
-        status::NOT_SUPPORTED
-    );
+    v2_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+    for (index, v1_status) in [
+        (0x04u32, status::NOT_SUPPORTED),
+        (0x1c, status::NOT_SUPPORTED),
+        (0x33, status::NOT_SUPPORTED),
+        (0x34, status::INVALID_ARGUMENT),
+        (0xffff, status::INVALID_ARGUMENT),
+    ] {
+        bad_nested[0..4].copy_from_slice(&index.to_le_bytes());
+        v2_params[4..8].copy_from_slice(&index.to_le_bytes());
+        assert_eq!(
+            bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
+            v1_status
+        );
+        assert_eq!(
+            bus_info_v2(0x0000_0100, &mut v2_params),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(&bad_nested[4..8], &[0xa5; 4]);
+        assert_eq!(&v2_params[8..12], &[0xa5; 4]);
+    }
 
     // 2. 0x20800802 BIOS_GET_INFO v1 converter (nested_plan + bios_info_v1)
     top[8..12].copy_from_slice(&CMD_BIOS_INFO.to_le_bytes());
@@ -7572,6 +7588,95 @@ fn pcie_power_control_mask_is_the_no_key_reply() {
             "boot0 {boot0:#x}"
         );
     }
+}
+
+#[test]
+fn encoder_sessions_016e_reports_empty_only_without_live_sessions() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut top = [0u8; 0x20];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    top[8..12].copy_from_slice(&super::ctrl_ext3::CMD_GPU_016E.to_le_bytes());
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[24..28].copy_from_slice(&16u32.to_le_bytes());
+    let query = |node: &mut Node, want: nv_rs_abi::NvStatus| {
+        const TABLE: u64 = 0x7fff_1234_0000;
+        // Stock refuses a user's list before the control runs: a count without a table, the reverse, and more
+        // than 1 MiB of 32-byte entries.
+        for (count, ptr, refused) in [
+            (0u32, 0u64, false),
+            (512, TABLE, false),
+            (0x8000, TABLE, false),
+            (0x8001, TABLE, true),
+            (u32::MAX, TABLE, true),
+            (u32::MAX, 0, true),
+            (512, 0, true),
+            (0, TABLE, true),
+        ] {
+            let want = if refused {
+                status::INVALID_ARGUMENT
+            } else {
+                want
+            };
+            let mut params = std::vec![0xa5; 16];
+            params[0..4].copy_from_slice(&count.to_le_bytes());
+            params[8..16].copy_from_slice(&ptr.to_le_bytes());
+            let before = params.clone();
+            let (rc, reply) = escape_call(node, &call, &top, &mut params);
+            assert_eq!((rc, word(&reply, 28)), (0, want.0), "{count:#x} {ptr:#x}");
+            assert_eq!(&params[4..16], &before[4..16]);
+            assert_eq!(word(&params, 0), if want == status::OK { 0 } else { count });
+        }
+    };
+    query(&mut node, status::OK);
+    let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+    assert_eq!(res, 0);
+    query(&mut node, status::NOT_SUPPORTED);
+
+    let mut free = [0u8; 0x10];
+    free[0..4].copy_from_slice(&client.to_le_bytes());
+    free[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    free[8..12].copy_from_slice(&session.to_le_bytes());
+    let call_free = Call {
+        escape: escape::RM_FREE,
+        ..call
+    };
+    let (rc, reply) = escape_call(&mut node, &call_free, &free, &mut Vec::new());
+    assert_eq!((rc, word(&reply, 12)), (0, 0));
+    query(&mut node, status::OK);
+
+    // Stock does not check the list of a kernel caller, and the control ignores the count.
+    let mut kernel = call;
+    kernel.caller.owner = super::server::KERNEL_MODESET_OWNER;
+    let who = kernel.caller;
+    let client = root(&mut node, &who);
+    let mut parent = client;
+    for (class, block) in [
+        (CLASS_DEVICE, &device_block(client)[..]),
+        (CLASS_SUBDEVICE, &[0; 4]),
+    ] {
+        let (res, object) = alloc_for_client(&mut node, &who, client, parent, class, block);
+        assert_eq!(res, 0);
+        parent = object;
+    }
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&parent.to_le_bytes());
+    let mut params = std::vec![0xff; 16];
+    let (rc, reply) = escape_call(&mut node, &kernel, &top, &mut params);
+    assert_eq!((rc, word(&reply, 28), word(&params, 0)), (0, 0, 0));
 }
 
 #[test]
@@ -10386,7 +10491,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
         assert_eq!(channel(0x648), expected, "{boot0:#x}");
     }
 
-    // 3. thermal_system_execute_v2 leaves temp-read opcode unexecuted when temp_celsius == 0,
+    // 3. thermal_system_execute_v2 fails the temp-read opcode when temp_celsius == 0,
     //    and succeeds once a valid live reading arrives.
     let mut therm = [0u8; 1432];
     therm[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -10398,7 +10503,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 0); // ok_count == 0
-    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 0); // executed == 0
+    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 1); // executed == 1
     assert_eq!(
         u32::from_le_bytes(therm[24..28].try_into().unwrap()),
         status::NOT_SUPPORTED.0
@@ -20354,7 +20459,7 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     let mut rom = std::vec![0u8; 0x1000];
     rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
     rom[0x108..0x10b].copy_from_slice(&[12, 6, 1]);
-    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x41, 0, 0x00, 0x02]);
     rom[0x230..0x23c].copy_from_slice(b"892\0\0\0\0\0\0\0\0\0");
     let read = |rom: &[u8]| {
         crate::rmapi::nvml_ctrl::read_prom_chip_sku(|addr: u64| {
@@ -20368,7 +20473,7 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     blank[0x230..0x233].fill(0xff);
     assert_eq!(read(&blank), None);
     let mut short = rom.clone();
-    short[0x10e] = 0x32;
+    short[0x10e] = 0x40;
     assert_eq!(read(&short), None);
     let mut v1 = rom.clone();
     v1[0x10d] = 1;
@@ -20378,17 +20483,25 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     let mut two = rom.clone();
     two[0x10a] = 2;
     two[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x20, 0, 0x00, 0x03]);
-    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x41, 0, 0x00, 0x02]);
     assert_eq!(read(&two), Some(*b"892\0"));
-    // 8-byte tokens: a field that ends on the last PROM byte is read, one byte further is not.
+    // 8-byte tokens: a 0x41-byte token ending on the last PROM byte is read, one byte further is not.
     let mut end = std::vec![0u8; 0x10_0000];
     end[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
     end[0x108..0x10b].copy_from_slice(&[12, 8, 1]);
-    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x33, 0, 0xcd, 0xff, 0x0f, 0]);
-    end[0xf_fffd..].copy_from_slice(b"892");
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x41, 0, 0xbf, 0xff, 0x0f, 0]);
+    end[0xf_ffef..0xf_fff2].copy_from_slice(b"892");
     assert_eq!(read(&end), Some(*b"892\0"));
-    end[0x110] = 0xce;
+    end[0x110] = 0xc0;
     assert_eq!(read(&end), None);
+    // Nor is a longer one whose name is inside but whose end is not, although a complete one comes before it.
+    end[0x10a] = 2;
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x41, 0, 0, 2, 0, 0]);
+    end[0x230..0x233].copy_from_slice(b"893");
+    for (size, want) in [(0x41, Some(*b"892\0")), (0x42, None), (0x60, None)] {
+        end[0x114..0x11c].copy_from_slice(&[b'i', 2, size, 0, 0xbf, 0xff, 0x0f, 0]);
+        assert_eq!(read(&end), want, "{size:#x}");
+    }
 
     let part = |sub: &mut Gp100Subdevice| {
         let mut params = std::vec![0u8; 16];
@@ -21459,6 +21572,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             pwr_policy_type: 0,
             pwr_threshold: 0x1388,
             dtc_deltas_raw: [32, 0, -32, -96],
+            pwr_steps: [3, 1],
         };
         crate::rmapi::nvml_ctrl::VbiosThermalPolicy {
             policy_mask: 1,
@@ -35838,6 +35952,93 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     assert_eq!(word(&clk, 28), 1);
 }
 
+#[test]
+fn pre_gsp_bus_info_reports_live_irq_line() {
+    use super::channel_tests::RecordingEngine;
+    use crate::gpu::cpu_rm_info::{
+        LinkCaps, BUS_INFO_INDEX_INTLINE, BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS,
+    };
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de);
+    let call = Call {
+        caller: sub.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    // The answers of V2 and V1 while the kernel has the number `irq` for the GPU.
+    let ask = |sub: &mut Gp100Subdevice, irq: Option<u32>, index: u32| {
+        let mut engine = RecordingEngine::default();
+        engine.irq = irq;
+        let mut v2 = [0u8; 420];
+        v2[0..4].copy_from_slice(&1u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&index.to_le_bytes());
+        v2[8..12].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
+        let mut top = [0u8; 16];
+        top[..4].copy_from_slice(&1u32.to_le_bytes());
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut v1 = [0u8; 8];
+        v1[..4].copy_from_slice(&index.to_le_bytes());
+        v1[4..8].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
+        let object = [sub.client, sub.subdevice];
+        let node = &mut sub.node;
+        let st2 = capability_control(
+            node,
+            &mut engine,
+            &call,
+            object,
+            CMD_BUS_INFO_V2,
+            &mut v2,
+            &mut [],
+        );
+        let st1 = capability_control(
+            node,
+            &mut engine,
+            &call,
+            object,
+            CMD_BUS_INFO,
+            &mut top,
+            &mut v1,
+        );
+        [(st2, word(&v2, 8)), (st1, word(&v1, 4))]
+    };
+    let refused = [
+        (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5),
+        (status::NOT_SUPPORTED.0, 0xa5a5_a5a5),
+    ];
+    assert_eq!(
+        ask(&mut sub, Some(29), BUS_INFO_INDEX_INTLINE),
+        [(0, 29); 2],
+        "without PCIe link data"
+    );
+    assert_eq!(
+        ask(&mut sub, Some(29), BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS),
+        [
+            (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5),
+            (status::NOT_SUPPORTED.0, 0xa5a5_a5a5),
+        ],
+        "Host Max with no root link data"
+    );
+    sub.facts().pcie_link_caps = Some(LinkCaps {
+        gpu: 0x0045_4103,
+        gpu_ctrl_status: 0x1103_0040,
+        irq: 29,
+        ..LinkCaps::default()
+    });
+    // The number of now, not the stored one: the driver may have given that interrupt back.
+    for (irq, answer) in [
+        (Some(29), [(0, 29); 2]),
+        (Some(11), [(0, 11); 2]),
+        (Some(0), [(0, 0); 2]),
+        (None, refused),
+    ] {
+        assert_eq!(
+            ask(&mut sub, irq, BUS_INFO_INDEX_INTLINE),
+            answer,
+            "{irq:?}"
+        );
+    }
+}
+
 /// `PCIE_GEN_INFO` against stock 580.178.04. A GTX 750 Ti in a slot that runs at Gen2 x4 answered `0x211000` with
 /// LNKSTA `0x1042` and these three words; the other expected words are stock `_nv017281rm` then `_nv017456rm` run
 /// offline with that value of `0x8c1c0`. `0x222000` is a V100's recorded reply, with the words of another V100.
@@ -39905,4 +40106,59 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
             assert_ne!(short, 0, "{pci:#x} {ok:?}");
         }
     }
+}
+
+#[test]
+fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
+    use crate::gpu::gsp_clk_offset::{parse_prog_domains, CONTROL_BYTES, GET_INFO_BYTES};
+    use crate::rmapi::ctrl_ext4::{CMD_CLK_9029, CMD_CLK_9030};
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    let mut info = std::vec![0xa5; GET_INFO_BYTES];
+    assert_eq!(sub.control(CMD_CLK_9029, &mut info), status::OK.0);
+    assert_eq!(&info[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
+    let domains = parse_prog_domains(&info).unwrap();
+    assert_eq!(domains.prog_mask, 3);
+    for (index, range) in [domains.gpc, domains.mclk].into_iter().enumerate() {
+        let range = range.unwrap();
+        assert_eq!(range.index as usize, index);
+        assert_eq!((range.min_khz, range.max_khz), (0, 0));
+        let base = 8 + index * 28;
+        assert_eq!(&info[base..base + 2], &[1, 1]);
+        assert_eq!(word(&info, base + 8), [1, 4][index]);
+        assert_eq!(&info[base + 2..base + 4], &[0xa5; 2]);
+        assert_eq!(&info[base + 12..base + 16], &[0xa5; 4]);
+        assert_eq!(&info[base + 24..base + 28], &[0xff, 0xff, 0xa5, 0xa5]);
+    }
+    assert!(info[64..].iter().all(|&byte| byte == 0xa5));
+
+    for mask in [0, 1, 2, 3] {
+        let mut control = std::vec![0xa5; CONTROL_BYTES];
+        control[4..8].copy_from_slice(&u32::to_le_bytes(mask));
+        assert_eq!(sub.control(CMD_CLK_9030, &mut control), status::OK.0);
+        assert_eq!(&control[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
+        assert_eq!(word(&control, 4), mask);
+        for index in 0..2 {
+            let base = 8 + index * 48;
+            let mut expected = [0xa5; 48];
+            if mask & (1 << index) != 0 {
+                expected[..2].fill(1);
+                expected[4..12].fill(0);
+            }
+            assert_eq!(&control[base..base + 48], &expected);
+        }
+        assert!(control[104..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    let mut invalid = std::vec![0; CONTROL_BYTES];
+    invalid[4..8].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_CLK_9030, &mut invalid),
+        status::INVALID_DATA.0
+    );
+    let mut other = Gp100Subdevice::new();
+    assert_eq!(
+        other.control(CMD_CLK_9029, &mut info),
+        status::INVALID_STATE.0
+    );
 }

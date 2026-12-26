@@ -3112,6 +3112,9 @@ pub struct GpuFacts {
     pub l2_layout: Option<super::l2_layout::L2Layout>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
+    /// Whether `ecc_enabled` has received a valid non-PRI reading of `0x9a050c`
+    /// (stock divergence SD-237).
+    pub ecc_enabled_known: bool,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
@@ -3573,6 +3576,7 @@ impl GpuFacts {
             fb_geo: None,
             l2_layout: None,
             ecc_enabled: false,
+            ecc_enabled_known: false,
             gv100_ecc_units: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
@@ -3961,7 +3965,13 @@ impl GpuFacts {
     pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
         if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
             self.ecc_enabled = (ecc_ctl & 1) != 0;
+            self.ecc_enabled_known = true;
         }
+    }
+    /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
+    /// ECC mode is still unknown (stock divergence SD-237).
+    pub fn known_ecc_enabled(&self) -> Option<bool> {
+        self.ecc_enabled_known.then_some(self.ecc_enabled)
     }
     /// Whether the ECC units are on: `None` where `0x2080012f` answers NOT_SUPPORTED.
     fn ecc_units_enabled(&self) -> Option<bool> {
@@ -5308,15 +5318,19 @@ fn bus_info_lookup(
     gpu_id: u32,
     family: Option<ArchFamily>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
+    irq: Option<u32>,
     idx: u32,
 ) -> Option<u32> {
+    // Stock _nv029319rm (0x144ec0) copies its stored IntLine, including zero. Without an
+    // active engine there is no live number to give (stock divergence SD-283).
+    if idx == cpu_rm_info::BUS_INFO_INDEX_INTLINE {
+        return irq;
+    }
     let domain = gpu_id >> 16;
     let bus = (gpu_id >> 8) & 0xff;
     let slot = gpu_id & 0xff;
     if let Some(caps) = link_caps {
-        // `caps.irq` may predate the MSI vector here (read at attach), so INTLINE stays unanswered.
-        if idx != cpu_rm_info::BUS_INFO_INDEX_INTLINE && cpu_rm_info::bus_info_needs_link_caps(idx)
-        {
+        if cpu_rm_info::bus_info_needs_link_caps(idx) {
             return cpu_rm_info::bus_info(idx, caps);
         }
     }
@@ -5342,25 +5356,50 @@ fn bus_info_lookup(
 
 /// 0x20801823 `NV2080_CTRL_CMD_BUS_GET_INFO_V2` (`_nv057427rm` -> `_nv029319rm` [D], 420 bytes).
 pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
-    bus_info_v2_for_family(gpu_id, None, None, params)
+    bus_info_v2_for_family(gpu_id, None, None, None, params)
 }
 
 fn bus_info_v2_for_family(
     gpu_id: u32,
     family: Option<ArchFamily>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
+    irq: Option<u32>,
     params: &mut [u8],
 ) -> NvStatus {
     let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > BUS_INFO_MAX_LIST_SIZE || params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
-    for i in 0..count {
-        let idx = get(params, 4 + 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, idx) else {
-            return status::INVALID_ARGUMENT;
+    bus_info_list(
+        gpu_id,
+        family,
+        link_caps,
+        irq,
+        &mut params[4..4 + 8 * count],
+        false,
+    )
+}
+
+fn bus_info_list(
+    gpu_id: u32,
+    family: Option<ArchFamily>,
+    link_caps: Option<cpu_rm_info::LinkCaps>,
+    irq: Option<u32>,
+    entries: &mut [u8],
+    legacy: bool,
+) -> NvStatus {
+    for entry in entries.as_chunks_mut::<8>().0 {
+        let idx = get(entry, 0);
+        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, idx) else {
+            // Stock divergence SD-283: stock knows 0..=0x33 (0x144aa0–0x144ee0). Where we
+            // have no data, V1 says "not supported" and NVML shows N/A.
+            return if legacy && idx <= 0x33 {
+                status::NOT_SUPPORTED
+            } else {
+                status::INVALID_ARGUMENT
+            };
         };
-        put(params, 8 + 8 * i, val);
+        put(entry, 4, val);
     }
     status::OK
 }
@@ -5377,7 +5416,7 @@ fn legacy_caps_table<'a>(params: &[u8], nested: &'a mut [u8], size: usize) -> Op
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
 pub fn bus_info_v1(gpu_id: u32, params: &[u8], nested: &mut [u8]) -> NvStatus {
-    bus_info_v1_for_family(gpu_id, None, None, params, nested)
+    bus_info_v1_for_family(gpu_id, None, None, None, params, nested)
 }
 
 #[inline(never)]
@@ -5385,6 +5424,7 @@ fn bus_info_v1_for_family(
     gpu_id: u32,
     family: Option<ArchFamily>,
     link_caps: Option<cpu_rm_info::LinkCaps>,
+    irq: Option<u32>,
     params: &[u8],
     nested: &mut [u8],
 ) -> NvStatus {
@@ -5392,14 +5432,15 @@ fn bus_info_v1_for_family(
         Ok(n) => n,
         Err(st) => return st,
     };
-    for i in 0..count {
-        let idx = get(nested, 8 * i);
-        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, idx) else {
-            return status::NOT_SUPPORTED;
-        };
-        put(nested, 8 * i + 4, val);
-    }
-    status::OK
+    // The node copies the nested list back only on success, as _nv012976rm does at 0xf3f88.
+    bus_info_list(
+        gpu_id,
+        family,
+        link_caps,
+        irq,
+        &mut nested[..8 * count],
+        true,
+    )
 }
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes).
@@ -15843,13 +15884,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
                 let family = ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4);
+                // The cached IRQ can outlive the MSI vector after PCI error recovery.
+                let irq = self.engine.irq_line(entry.gpu_id);
                 if method.id == CMD_BUS_INFO_V2 {
-                    bus_info_v2_for_family(entry.gpu_id, family, gpu.pcie_link_caps, params)
+                    bus_info_v2_for_family(entry.gpu_id, family, gpu.pcie_link_caps, irq, params)
                 } else {
                     bus_info_v1_for_family(
                         entry.gpu_id,
                         family,
                         gpu.pcie_link_caps,
+                        irq,
                         params,
                         self.nested,
                     )
@@ -16153,6 +16197,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
+            ctrl_ext4::CMD_CLK_9029 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_info(params)
+            }
+            ctrl_ext4::CMD_CLK_9030 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_control(params)
+            }
             // GP100 (recorded board): NVIDIA's clock units (`gp100_clock_domains::units_info`),
             // which NVML reads on the way to `-ac` and for the supported clocks; nothing is
             // sampled from them.
@@ -17049,6 +17099,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     }
                     _ => status::NOT_SUPPORTED,
                 }
+            }
+            ctrl_ext3::CMD_GPU_016E => {
+                if params.len() < 16 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                // Stock divergence SD-280: active sessions cannot be enumerated.
+                // The list is per GPU, across all clients. Use the same object table
+                // that owns A0BC allocations so freeing one immediately updates this test.
+                if self.classes.entries.iter().flatten().any(|object| {
+                    object.gpu_id == entry.gpu_id
+                        && object.kind == Kind::BinaryApi
+                        && object.instance == CLASS_NVENC_SW_SESSION
+                }) {
+                    return status::NOT_SUPPORTED;
+                }
+                // Stock _nv057827rm writes just sessionCount for an empty list.
+                put(params, 0, 0);
+                status::OK
             }
             // 0x2080016d `_nv057828rm` [A]: NV2080_CTRL_CMD_GPU_GET_ENCODER_STATS (12 bytes).
             // 0x2080017b `_nv057830rm` [A]: NV2080_CTRL_CMD_GPU_GET_FBC_STATS (12 bytes).

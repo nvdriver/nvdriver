@@ -1310,6 +1310,21 @@ fn collect_backing_extent_or_scatter<A: RmAlloc>(
     Ok(())
 }
 
+/// Calls `f` for each 28-bit PFN in `lists`, in order. A PFN that came earlier is left out.
+fn for_each_unique_pfn(lists: &[&[u32]], mut f: impl FnMut(u32)) {
+    const PFN_MASK: u32 = 0x0fff_ffff;
+    for (list_idx, list) in lists.iter().enumerate() {
+        for (elem_idx, &raw_pfn) in list.iter().enumerate() {
+            let pfn = raw_pfn & PFN_MASK;
+            let earlier_lists = lists[..list_idx].iter().copied().flatten();
+            let mut earlier = earlier_lists.chain(&list[..elem_idx]);
+            if !earlier.any(|&prev| prev & PFN_MASK == pfn) {
+                f(pfn);
+            }
+        }
+    }
+}
+
 fn push_scatter_chain_extents<A: RmAlloc>(
     scatters: &Slab<ScatterSegment, 0, A>,
     scatter_id: u32,
@@ -4670,6 +4685,13 @@ impl<A: RmAlloc> Table<A> {
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
     /// existing retired-page list and `video_cache` coherent.
     pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        self.set_retired_pfn_lists(gpu, &[pfns])
+    }
+
+    /// Replaces the retired-page ledger for `gpu` with the deduplicated union of one or
+    /// more PFN slices (used when ECC mode is unknown and both ECC-on and ECC-off PFNs
+    /// must be excluded, stock divergence SD-237).
+    pub fn set_retired_pfn_lists(&mut self, gpu: u32, lists: &[&[u32]]) -> Result<(), NvStatus> {
         let mut kept = 0usize;
         for &(rgpu, _) in self.retired_pages.as_slice() {
             if rgpu != gpu {
@@ -4677,19 +4699,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let mut add_count = 0usize;
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup {
-                add_count += 1;
-            }
-        }
+        for_each_unique_pfn(lists, |_| add_count += 1);
         if !self
             .retired_pages
             .reserve_total(kept.saturating_add(add_count))
@@ -4712,20 +4722,10 @@ impl<A: RmAlloc> Table<A> {
         while self.retired_pages.len() > write {
             let _ = self.retired_pages.pop();
         }
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
-                }
-            }
-            if !dup {
-                let base = u64::from(pfn) << 12;
-                let _ = self.retired_pages.try_push((gpu, base));
-            }
-        }
+        for_each_unique_pfn(lists, |pfn| {
+            let base = u64::from(pfn) << 12;
+            let _ = self.retired_pages.try_push((gpu, base));
+        });
         Ok(())
     }
 

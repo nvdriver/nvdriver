@@ -51,6 +51,7 @@ struct State {
     input_power_mw: RefCell<[u32; 4]>,
     input_limit_logged: RefCell<bool>,
     power_floor_logged: RefCell<bool>,
+    memory_power_limit: RefCell<nv_rs_core::gpu::thermal_power::ThermalPowerLimit>,
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
@@ -65,6 +66,8 @@ struct State {
 struct PmuVbios(Vec<u8>);
 
 impl PmuVbios {
+    fn bytes(&self) -> &[u8] { &self.0 }
+
     fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
         gv100_pmu_tables::Vbios::new(&self.0, 0, 0x400, 0)
     }
@@ -141,6 +144,7 @@ struct Reg {
     clocks: BTreeMap<u32, u32>,
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
+    hbm_celsius: Cell<Option<u8>>,
 }
 
 impl RegisterIo for Reg {
@@ -183,6 +187,7 @@ impl Default for Reg {
             fan_reads: 0,
             clocks: BTreeMap::new(),
             gpc_writes: Vec::new(),
+            hbm_celsius: Cell::new(None),
         }
     }
 }
@@ -290,6 +295,8 @@ thread_local! {
     static FORBID_SET: Cell<bool> = const { Cell::new(false) };
     static FAN_CONTROL: Cell<bool> = const { Cell::new(true) };
     static FAN_LOGS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
+    /// The last value that hwmon got: mask, pwm1, fan1_input.
+    static HWMON_FAN: Cell<Option<(u32, u32, u32)>> = const { Cell::new(None) };
     static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
     static CLAMP_LOGS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
     static VBIOS_LIMIT_OPS: RefCell<Vec<Option<(u32, u32, u32)>>> = const { RefCell::new(Vec::new()) };
@@ -393,6 +400,10 @@ fn nv_rs_v100_fan_control() -> bool {
     FAN_CONTROL.get()
 }
 
+fn nv_rs_hwmon_update_fan(_: u32, mask: u32, pwm: u32, rpm: u32) {
+    HWMON_FAN.set(Some((mask, pwm, rpm)));
+}
+
 fn nv_rs_fan_start_log(_: u32, step: u32, status: u32, open_fails: bool) {
     FAN_LOGS.with(|v| v.borrow_mut().push((step, status, open_fails)));
 }
@@ -469,6 +480,8 @@ struct Asked {
     activity: u32,
     gpu_pct: u32,
     idle_khz: u32,
+    /// The total that the CPU reads from its INA3221 now.
+    ina3221_mw: Option<u32>,
 }
 
 const DEFAULTS: Asked = Asked {
@@ -478,6 +491,7 @@ const DEFAULTS: Asked = Asked {
     activity: 0,
     gpu_pct: 100,
     idle_khz: 0,
+    ina3221_mw: None,
 };
 
 thread_local! {
@@ -507,6 +521,18 @@ mod pmu_pmgr {
 
 mod rmapi_node {
     use super::*;
+    pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
+        use nv_rs_core::rmapi::nvml_ctrl::{VbiosThermalPolicy, read_prom_vbios_thermal_policy_into};
+        let mut policy = VbiosThermalPolicy::EMPTY;
+        let mut failed = false;
+        let valid = read_prom_vbios_thermal_policy_into(|addr| {
+            addr.checked_sub(nv_rs_core::gpu::rom::PROM_BASE.into())
+                .and_then(|offset| rom.get(offset as usize..offset as usize + 4).map(|d| nv_rs_core::le::idx::u32(d, 0)))
+                .unwrap_or_else(|| { failed = true; 0 })
+        }, &mut policy);
+        if !valid || failed { return None; }
+        policy.memory_power_policy()
+    }
     pub fn gpu_locked_gpc_clocks(_: u32) -> (GpcClockLock, u32) {
         ASKED.get().lock
     }
@@ -549,7 +575,9 @@ fn nv_rs_idle_pcie_gen() -> bool {
 }
 
 // These registers have no memory sensors; `gpu/hbm_temperature.rs` tests the reading.
-fn runtime_hbm_temperature(_: &mut Reg) {}
+fn runtime_hbm_temperature(regs: &mut Reg) -> Option<u8> {
+    regs.hbm_celsius.get()
+}
 
 fn step_idle_pcie_speed(
     _: &mut Reg,
@@ -585,7 +613,7 @@ fn log_p0_gpc_clamp(_: u32, requested: u16, applied: u16) {
 }
 
 fn runtime_ina3221_poll(_: &mut Reg, _: u32, _: u8) -> Option<u32> {
-    None
+    ASKED.get().ina3221_mw
 }
 
 macro_rules! field {
@@ -694,6 +722,7 @@ struct PmuIo<'a, 'b> {
     /// Where the rail ends after a SET, and the PWM period from then on.
     set_lands: Option<(u32, u32)>,
     halt_after_get: bool,
+    halt_on_fan_status: bool,
     sync_pwm: bool,
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
@@ -814,6 +843,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             pwm_pending_on_get: None,
             set_lands: None,
             halt_after_get: false,
+            halt_on_fan_status: false,
             sync_pwm: false,
             fail_on_func: None,
             fw_on_func: None,
@@ -1190,6 +1220,10 @@ impl Io for PmuIo<'_, '_> {
             let mask = self.surface[0x1_2288];
             for slot in (0..8).filter(|slot| mask >> slot & 1 != 0) {
                 self.surface[0x1_2290 + slot * 0x30..][..0x30].copy_from_slice(&self.fan_row);
+            }
+            if self.halt_on_fan_status {
+                self.surface[at + 5] = 0x41;
+                self.registers.cpuctl.set(0x10);
             }
         }
         if let Mode::ReplyWithClass(reply_class) = self.mode {
@@ -1638,6 +1672,10 @@ const DETACH: [u8; 4] = [0x0f, 1, 0, 0];
 const FAN_STATUS: [u8; 4] = [0x12, 0, 0x16, 1];
 const NO_FAN_CONTROL: u32 = pmu_fbq::INVALID_STATE.0;
 
+fn fan_queries(io: &PmuIo<'_, '_>) -> usize {
+    io.posts.iter().filter(|post| post.command == FAN_STATUS).count()
+}
+
 fn fan_row(kind: u8, rpm: u32) -> [u8; 0x30] {
     let mut row = [0xeeu8; 0x30];
     row[0] = kind;
@@ -1658,9 +1696,13 @@ fn with_running_fan(test: impl FnOnce(&mut PmuIo<'_, '_>)) {
 
 /// One tick. The speed that the session holds after it, or why it has none.
 fn fan_rpm(io: &mut PmuIo<'_, '_>) -> Option<Result<u32, u32>> {
+    HWMON_FAN.set(None);
     runtime_pmu_fan_status(io);
     let fan = io.state.fan.borrow();
-    fan.as_ref().and_then(|fan| fan.status).map(|status| status.map(|cooler| cooler.rpm))
+    let rpm = fan.as_ref().and_then(|fan| fan.status).map(|status| status.map(|cooler| cooler.rpm));
+    // 0x4c8b of 0x10000 is 30 %. Any status but a good one clears both files.
+    assert_eq!(HWMON_FAN.get(), rpm.map(|rpm| rpm.map_or((0, 0, 0), |rpm| (3, 76, rpm))));
+    rpm
 }
 
 fn fan_status_logs() -> Vec<(u32, u32, u32, u32)> {
@@ -1686,7 +1728,48 @@ fn fan_status_query_asks_for_the_accepted_coolers_and_keeps_the_answer() {
         }
         // Logged once, not every second.
         assert_eq!(fan_status_logs(), [(13, 0, 0x469, 0x5c8c)]);
+        // The row is taken from the slot that the PMU has the cooler in.
+        io.state.fan.borrow_mut().as_mut().unwrap().coolers = 4;
+        assert_eq!(fan_rpm(io), Some(Ok(0x500)));
+        assert_eq!((io.surface[0x1_2284], io.surface[0x1_2288], io.surface[0x1_2290]), (3, 4, 0));
     });
+}
+
+#[test]
+fn the_fan_close_clears_the_speed_in_hwmon() {
+    for mode in [Mode::AutoReply, Mode::Silent] {
+        with_running_fan(|io| {
+            assert_eq!(fan_rpm(io), Some(Ok(0x469)));
+            io.mode = mode;
+            teardown_gv100_pmu_fan(io);
+            assert_eq!(HWMON_FAN.get(), Some((0, 0, 0)), "{mode:?}");
+        });
+    }
+}
+
+#[test]
+fn a_fan_status_answer_that_is_not_clean_gives_no_speed() {
+    for (mode, kind, status) in [
+        (Mode::Fw(2), 2, 0x1f),
+        (Mode::Unclean(2, 0, 0), 2, 0x8000_0000),
+        // A row that the PMU did not write, and one of another type.
+        (Mode::Ack, 0, 0x85),
+        (Mode::Ack, 1, 0x85),
+    ] {
+        with_running_fan(|io| {
+            assert_eq!(fan_rpm(io), Some(Ok(0x469)));
+            (io.mode, io.fan_row) = (if kind == 2 { mode } else { io.mode }, fan_row(kind, 0x500));
+            assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
+            assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
+            assert_eq!(fan_status_logs(), [(13, 0, 0x469, 0x5c8c), (13, status, 0, 0)], "{mode:?} {kind}");
+        });
+    }
+    for loss in [ClaimLoss::Revoked, ClaimLoss::Remapped] {
+        with_running_fan(|io| {
+            io.claim_loss_on_reply = Some(loss);
+            assert_eq!(fan_rpm(io), Some(Err(0x85)), "{loss:?}");
+        });
+    }
 }
 
 #[test]
@@ -1705,6 +1788,74 @@ fn a_bad_active_fan_reply_releases_only_the_command() {
         fan_on(io);
         assert_eq!(fan_rpm(io), Some(Ok(0x469)));
     });
+}
+
+#[test]
+fn an_unanswered_fan_status_query_is_not_repeated_until_its_late_reply() {
+    with_running_fan(|io| {
+        let auto = std::mem::replace(&mut io.mode, Mode::Silent);
+        assert_eq!(fan_rpm(io), Some(Err(0x8000_0065)));
+        let seq = io.posts.last().unwrap().seq;
+        assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x63)), 1);
+        assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x63)), 1);
+        io.enqueue_reply(seq);
+        io.mode = auto;
+        assert_eq!(fan_rpm(io), Some(Ok(0x469)));
+    });
+    // Any other open request holds the query back too.
+    with_running_fan(|io| {
+        let auto = std::mem::replace(&mut io.mode, Mode::Silent);
+        assert_eq!(runtime_pmu_volt_rail_status(io, 0).0, pmu_fbq::TIMEOUT.0);
+        let seq = io.posts.last().unwrap().seq;
+        assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x63)), 1);
+        io.enqueue_reply(seq);
+        io.mode = auto;
+        assert_eq!(fan_rpm(io), Some(Ok(0x469)));
+    });
+    // The open query does not change the fan close.
+    let start = |io: &mut PmuIo<'_, '_>| {
+        fan_on(io);
+        let auto = std::mem::replace(&mut io.mode, Mode::Silent);
+        assert_eq!(fan_rpm(io), Some(Err(0x8000_0065)));
+        io.mode = auto;
+        reset_logs();
+    };
+    unload_with_fan(Some(PmuVbios::with_fan()), start, |io, sent, log| {
+        assert_eq!((sent, log), (&[FAN_OFF, COOLERS, POLICIES, DETACH][..], Some((0, 0, 0))));
+        assert_without_bar2_or_posts(io, fan_rpm, Some(Err(NO_FAN_CONTROL)), 0);
+    });
+}
+
+#[test]
+fn an_irregular_late_fan_reply_quarantines_only_the_buffer() {
+    for (bad_checksum, ordinary_drain) in [(true, false), (true, true), (false, false)] {
+        with_running_fan(|io| {
+            let auto = std::mem::replace(&mut io.mode, Mode::Silent);
+            assert_eq!(fan_rpm(io), Some(Err(0x8000_0065)));
+            let seq = io.posts.last().unwrap().seq;
+            // With a valid checksum, skip a number to exercise the other framing check.
+            io.number += u16::from(!bad_checksum);
+            let mut message = io.reply_frame(seq);
+            message[0xe] ^= u8::from(bad_checksum);
+            io.enqueue_raw(&message);
+            if ordinary_drain {
+                // It takes messages only after the PMU's INIT message.
+                io.state.kernel_state.replace(irq::STATE_INIT_DONE);
+                assert_eq!(take_messages(io), Ok(()));
+            }
+            assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x63)), usize::from(!ordinary_drain));
+            assert!(io.surface_held(FixedSurface::FanCoolerStatus));
+
+            io.mode = auto;
+            let first = io.posts.len();
+            // The command queue keeps making progress and can reuse the fan's sequence.
+            for _ in 0..64 {
+                assert_eq!(runtime_pmu_volt_rail_status(io, 0).0, 0);
+            }
+            assert!(io.posts[first..].iter().any(|post| post.seq == seq));
+            assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x63)), 0);
+        });
+    }
 }
 
 #[test]
@@ -1728,6 +1879,10 @@ fn no_fan_status_query_without_confirmed_fan_control() {
         teardown_gv100_pmu_fan(io);
         io.mode = auto;
     });
+    with_running_fan(|io| {
+        io.space.revoke_surface_claims();
+        assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x84)), 0);
+    });
 }
 
 #[test]
@@ -1739,22 +1894,48 @@ fn the_tick_asks_for_the_fan_state_once_a_second_if_it_has_the_time() {
         // The raise of the start does not land, so each tick has one deadline for all its PMU waits.
         io.set_lands = Some((693_750, 160));
         let mut run = started(io, 750_000);
-        let queries = |io: &PmuIo<'_, '_>| io.posts.iter().filter(|post| post.command == FAN_STATUS).count();
-        let before = queries(io);
+        let before = fan_queries(io);
         seconds(io, &mut run, 3);
-        assert_eq!(queries(io), before + 3);
+        assert_eq!(fan_queries(io), before + 3);
         // The power read of each tick is answered, but leaves too little time for the query.
         run.p0_state.start_volt_tries = 0;
         io.reply_ns = Some(5 * S / 2);
         seconds(io, &mut run, 1);
-        assert_eq!(queries(io), before + 3);
+        assert_eq!(fan_queries(io), before + 3);
         io.reply_ns = None;
         seconds(io, &mut run, 1);
-        assert_eq!(queries(io), before + 4);
+        assert_eq!(fan_queries(io), before + 4);
         // The query itself notices a PMU that has halted.
         io.registers.cpuctl.set(0x10);
         runtime_pmu_fan_status(io);
         assert!(io.state.transport.borrow().has_failed());
+    });
+}
+
+/// A GR reset waits 5 s for the thread of the tick, so two slow answers in one tick must not take longer. The start of
+/// this test is clean and gives the rest of the tick no deadline.
+#[test]
+fn the_fan_query_ends_four_seconds_after_the_start_of_its_tick() {
+    with_running_fan(|io| {
+        clock::NS.set(0);
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        let mut run = started(io, 750_000);
+        seconds(io, &mut run, 1);
+        assert!(run.volt_raised && run.p0_state.tick_budget().is_none());
+        // (power read, fan query, longest tick, queries): no query with 2 s or less left, or one that is cut short.
+        for (power, fan, longest, sent) in [(21, 1, 21, 0), (15, 20, 35, 1), (15, 39, 40, 1)] {
+            (io.power_reply_ns, io.reply_ns) = (Some(power * S / 10), Some(fan * S / 10));
+            let before = fan_queries(io);
+            let took = (0..5).map(|_| tick_once(io, &mut run)).max().unwrap();
+            assert_eq!((took, fan_queries(io) - before), (longest * S / 10, sent), "{power} {fan}");
+        }
+        // The same without power tables, where only the voltage steps can take the time.
+        *io.state.status_shape.borrow_mut() = None;
+        for (left_us, short) in [(POWER_READ_US, true), (POWER_READ_US + 1, false)] {
+            io.state.budget.replace(Some(level_guard::Budget::lasting(clock::NS.get(), left_us)));
+            assert_eq!((pmu_tick_is_short(io), pmu_power_read_has_no_time(io)), (short, false), "{left_us}");
+        }
     });
 }
 
@@ -1777,6 +1958,24 @@ fn the_tick_asks_for_the_fan_state_after_it_has_set_the_clock() {
         assert!(run.p0_state.pmu_volt_loaded);
         seconds(io, &mut run, 1);
         assert!(io.state.transport.borrow().has_failed() && !run.p0_state.pmu_volt_loaded);
+    });
+}
+
+#[test]
+fn a_pmu_found_halted_by_the_fan_query_ends_the_voltage_control_in_that_tick() {
+    with_running_fan(|io| {
+        clock::NS.set(0);
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        let mut run = started(io, 750_000);
+        seconds(io, &mut run, 1);
+        assert!(run.p0_state.pmu_volt_loaded);
+        io.halt_on_fan_status = true;
+        while !io.state.transport.borrow().has_failed() {
+            assert!(io.posts.len() < 100, "no query went out");
+            tick_once(io, &mut run);
+        }
+        assert!(!run.p0_state.pmu_volt_loaded);
     });
 }
 
@@ -2650,6 +2849,78 @@ fn power_input_limits_use_the_rows_of_the_same_copy_out() {
 }
 
 #[test]
+fn power_sample_rejects_missing_total_channel_and_zero_total_with_positive_input() {
+    let limit = gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000, sampled: true };
+    // 1. Tick path: missing bit 0 in mask (0x40) or 0 mW total contradicted by a 190 W watched
+    //    input (0x41) must fail the sample (logging stage 8 with unread=1) and cap the clock
+    //    below `before` instead of treating 0 W as spare power; valid 250 W total lowers normally.
+    for (mask, total, input) in [(0x40, 0, 190_000), (0x41, 0, 190_000), (0x41, 250_000, 190_000)] {
+        runtime_case(693_750, |io| {
+            let mut run = started(io, 750_000);
+            watch_an_input(io);
+            *io.state.input_limits.borrow_mut() = [limit; 4];
+            *io.state.status_shape.borrow_mut() = Some((0x41, 1));
+            ask(|a| a.power_limit_mw = 250_000);
+            io.copy_out_power = vec![(0, 310_000), (6, 190_000)];
+            tick_once(io, &mut run);
+            let before = io.registers.gpc_ndiv();
+            assert!(before < 172 && before > 74, "{before}");
+            reset_logs();
+            *io.state.status_shape.borrow_mut() = Some((mask, 1));
+            io.copy_out_power = vec![(6, input)];
+            if mask & 1 != 0 {
+                io.copy_out_power.push((0, total));
+            }
+            tick_once(io, &mut run);
+            let after = io.registers.gpc_ndiv();
+            assert!(after < before, "mask={mask:#x} total={total} input={input} before={before} after={after}");
+            assert_eq!(io.state.power_pacing.borrow().has_failed(), total == 0);
+            assert_eq!(
+                POWER_LOGS.with(|l| l.borrow().contains(&(8, pmu_fbq::INVALID_STATE.0, 0, 1))),
+                total == 0
+            );
+        });
+    }
+    // 2. Startup poll accepts a genuine all-zero sample (channel 0 present, 0 total, 0 watched
+    //    input) and rejects missing bit 0 (even without input limits) or 0 total with a positive
+    //    watched input without overwriting input_power_mw.
+    for (mask, has_limit, total, input, want_ok) in [
+        (0x41, true, 0, 0, true),
+        (0x40, false, 0, 0, false),
+        (0x40, true, 0, 190_000, false),
+        (0x41, true, 0, 190_000, false),
+    ] {
+        runtime_case(693_750, |io| {
+            io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+            if has_limit {
+                io.state.input_limits.borrow_mut()[0] = limit;
+                *io.state.input_power_mw.borrow_mut() = [42_000, 0, 0, 0];
+            }
+            io.copy_out_power = vec![(6, input)];
+            if mask & 1 != 0 {
+                io.copy_out_power.push((0, total));
+            }
+            runtime_pmu_power_poll_status(io, mask, 1, 9);
+            assert_eq!(!io.state.power_pacing.borrow().has_failed(), want_ok, "{mask:#x} {has_limit} {total} {input}");
+            if has_limit {
+                assert_eq!(io.state.input_power_mw.borrow()[0], if want_ok { 0 } else { 42_000 });
+            }
+        });
+    }
+    // 3. The input at 0 W comes before the one with power: neither value is stored.
+    runtime_case(693_750, |io| {
+        io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+        io.state.input_limits.borrow_mut()[..2]
+            .copy_from_slice(&[gv100_pmu_tables::PwrInputLimit { channel: 3, ..limit }, limit]);
+        *io.state.input_power_mw.borrow_mut() = [42_000, 43_000, 0, 0];
+        io.copy_out_power = vec![(0, 0), (3, 0), (6, 190_000)];
+        runtime_pmu_power_poll_status(io, 0x49, 1, 9);
+        assert!(io.state.power_pacing.borrow().has_failed());
+        assert_eq!(*io.state.input_power_mw.borrow(), [42_000, 43_000, 0, 0]);
+    });
+}
+
+#[test]
 fn answered_fw_errors_and_pre_publication_failures_do_not_hold_surface() {
     for mode in [
         Mode::Fw(4),
@@ -3344,27 +3615,33 @@ struct Runtime {
     tick_aux: TickAux,
     volt_raised: bool,
     boot_volt_cap: u16,
+    /// The INA3221 that the CPU found at the start.
+    ina3221_loc: Option<(u32, u8)>,
 }
 
 /// A start that asks for 1290 MHz and `target_uv`, up to its first tick.
 fn started(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
+    started_with(io, target_uv, None)
+}
+
+fn started_with(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32, u8)>) -> Runtime {
     ASKED.set(DEFAULTS);
-    started_as_asked(io, target_uv)
+    started_as_asked(io, target_uv, ina3221_loc)
 }
 
 /// A start with the clock lock and the other settings that are there already.
-fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
+fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32, u8)>) -> Runtime {
     io.registers.set_boot_clocks();
     io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
     let (pwm0, pwm1) = read_vid0_pwm_pair(&mut io.registers);
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
     let (mut p0_state, volt_raised, live_volt_uv) = start_up_to(io, target_uv);
     let ndiv = 172;
-    let start_ndiv = startup_gpc_within_power_cap(io, false, ndiv);
+    let start_ndiv = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), ndiv);
     let supported = rail_supports_ndiv(volt_raised, live_volt_uv, start_ndiv);
     let regs = &mut io.registers;
     let step = runtime_startup_p0_boost(regs, start_ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
-    let tick_aux = TickAux {
+    let mut tick_aux = TickAux {
         slow_tick_div: 0,
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
@@ -3383,7 +3660,8 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
         applied_gpc_ndiv: step.applied,
         pending_volt_drop_uv: None,
     };
-    Runtime { p0_state, tick_aux, volt_raised, boot_volt_cap }
+    seed_power_cap_gov(io, ina3221_loc.is_some(), &mut tick_aux.power_cap_gov, step.applied);
+    Runtime { p0_state, tick_aux, volt_raised, boot_volt_cap, ina3221_loc }
 }
 
 /// One tick, 200 ms after the last one. Returns how long it takes.
@@ -3424,7 +3702,10 @@ const WRITERS: [Writer; 8] = [
         }
     }),
     ("power limit without a reading", |io, run| {
+        // A board that never had a reading: its clock follows the limit down and up (SD-186).
         *io.state.status_shape.borrow_mut() = None;
+        run.tick_aux.power_cap_gov =
+            nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, run.tick_aux.applied_gpc_ndiv);
         for power_limit_mw in [150_000, 300_000] {
             ask(|asked| asked.power_limit_mw = power_limit_mw);
             seconds(io, run, 2);
@@ -3900,7 +4181,7 @@ fn a_start_without_a_power_reading_stays_at_the_floor() {
     for (slot, at, b) in [
         (0x00, 0x200usize, &[0x50u8, 6, 3, 0, 6, 0][..]), (0x20, 0x210, &[0x30, 8, 22, 0, 24, 0]),
         (0x28, 0x220, &[0x20, 8, 21, 1, 0, 0, 0, 0, 0x11, 0, 1]), (0x2c, 0x250, &[0x30, 39, 54, 0]),
-        (0x38, 0x280, &[0x10, 8, 4, 0, 4, 0]), (0x3c, 0x290, &[0x20, 10, 16, 1, 0, 0, 0, 0, 0, 0, 1]),
+        (0x38, 0x280, &[0x20, 11, 4, 0, 4, 0]), (0x3c, 0x290, &[0x20, 10, 16, 1, 0, 0, 0, 0, 0, 0, 1]),
         (0x40, 0x2b0, &[0x20, 6, 25, 0]), (0x4c, 0x2d0, &[0x10, 4, 3, 0]), (0x6c, 0x2c0, &[0x50, 4]),
     ] {
         rom[0x40 + slot..0x44 + slot].copy_from_slice(&(at as u32).to_le_bytes());
@@ -3976,7 +4257,7 @@ fn the_start_logs_its_clock_limit_and_a_reading_or_the_teardown_ends_it() {
         without_a_reading(io);
         ASKED.set(DEFAULTS);
         ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 0, max_ndiv: 74 }, 1));
-        let mut run = started_as_asked(io, 750_000);
+        let mut run = started_as_asked(io, 750_000, None);
         assert_eq!((logs(), io.registers.gpc_ndiv()), (vec![], 74));
         seconds(io, &mut run, 1);
         assert_eq!(logs(), []);
@@ -4039,6 +4320,7 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
         run.tick_aux.live_volt_uv = None;
         io.copy_out_power = vec![(0, 100_000)];
         io.reply_ns = Some(6 * S / 5);
+        ask(|asked| asked.power_limit_mw = 150_000);
         let posts = io.posts.len();
         tick_once(io, &mut run);
         assert_eq!((io.posts.len(), run.tick_aux.wake_fallback_cap), (posts + 2, u16::MAX));
@@ -4049,19 +4331,175 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
     });
 }
 
-/// Without input limits a power read that failed leaves no ceiling behind: the clock goes back to the target.
+/// Lets the reading of 320 W lower the cap for a second, then fails every read. Returns the clock of that moment.
+fn lose_the_reading_under_a_lowered_cap(io: &mut PmuIo<'_, '_>, run: &mut Runtime) -> u16 {
+    io.copy_out_power = vec![(0, 320_000)];
+    seconds(io, run, 1);
+    let held = io.registers.gpc_ndiv();
+    assert!(74 < held && held < 148);
+    io.copy_out_read_fails = Some(0);
+    io.registers.gpc_writes.clear();
+    held
+}
+
+fn no_write_above(io: &PmuIo<'_, '_>, max: u16) {
+    assert!(io.registers.gpc_writes.iter().all(|(n, _)| *n <= max), "{max}: {:?}", io.registers.gpc_writes);
+}
+
+/// Without input limits a power read that failed keeps the ceiling of the last reading (SD-186).
 #[test]
-fn a_failed_power_reading_ends_the_ceiling_of_a_board_without_input_limits() {
+fn a_failed_power_reading_keeps_the_ceiling_of_a_board_without_input_limits() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        let held = lose_the_reading_under_a_lowered_cap(io, &mut run);
+        tick_once(io, &mut run);
+        assert!(io.state.power_pacing.borrow().has_failed() && !io.state.power_pacing.borrow().is_cut());
+        seconds(io, &mut run, 3);
+        assert_eq!(io.registers.gpc_ndiv(), held);
+        no_write_above(io, held);
+        // With a reading the cap rises again.
+        (io.copy_out_read_fails, io.copy_out_power) = (None, vec![(0, 100_000)]);
+        seconds(io, &mut run, 40);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+}
+
+/// A limit set below the default (`nvidia-smi -pl`): without a reading the clock is the lower of the kept cap and the
+/// estimate from the limit, 74 + 98 * (limit - 100 W) / 200 W. It never goes above the kept cap. A board that never had
+/// a reading follows the estimate alone.
+#[test]
+fn a_power_limit_without_a_reading_lowers_but_never_raises_a_kept_ceiling() {
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
         io.copy_out_power = vec![(0, 320_000)];
-        seconds(io, &mut run, 1);
-        assert!(io.registers.gpc_ndiv() < 172);
+        seconds(io, &mut run, 2);
+        // Ten readings 20 W over the limit, 5 steps down each.
+        assert_eq!(io.registers.gpc_ndiv(), 122);
         io.copy_out_read_fails = Some(0);
-        tick_once(io, &mut run);
-        assert!(io.state.power_pacing.borrow().has_failed() && !io.state.power_pacing.borrow().is_cut());
-        seconds(io, &mut run, 1);
+        io.registers.gpc_writes.clear();
+        // The estimates of 250 and 300 W are 147 and none: they change nothing.
+        for (power_limit_mw, ndiv) in
+            [(300_000, 122), (150_000, 98), (125_000, 86), (250_000, 122), (150_000, 98), (300_000, 122)]
+        {
+            ask(|asked| asked.power_limit_mw = power_limit_mw);
+            seconds(io, &mut run, 2);
+            assert_eq!(io.registers.gpc_ndiv(), ndiv, "{power_limit_mw}");
+        }
+        no_write_above(io, 122);
+        // A wake does not go above the estimate either.
+        ask(|asked| asked.power_limit_mw = 150_000);
+        seconds(io, &mut run, 2);
+        io.registers.gpc_writes.clear();
+        ask(|asked| asked.gpu_pct = 0);
+        seconds(io, &mut run, 3);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        seconds(io, &mut run, 5);
+        assert_eq!(io.registers.gpc_ndiv(), 98);
+        no_write_above(io, 98);
+        // The first reading, 50 W under the limit, raises it by 3 steps and not to the kept cap.
+        (io.copy_out_read_fails, io.copy_out_power) = (None, vec![(0, 100_000)]);
+        for _ in 0..5 * 40 {
+            tick_once(io, &mut run);
+            if io.registers.gpc_ndiv() != 98 {
+                break;
+            }
+        }
+        assert_eq!(io.registers.gpc_ndiv(), 101);
+        // With the limit back up the estimate of the failed reads is gone: the clock reaches the top.
+        ask(|asked| asked.power_limit_mw = 300_000);
+        seconds(io, &mut run, 40);
         assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+    // Never a reading.
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_read_fails = Some(0);
+        ask(|asked| asked.power_limit_mw = 150_000);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 98);
+    });
+}
+
+/// A board whose total the CPU reads (INA3221), when that read and the PMU's both fail: with the PMU's power tables
+/// (`v100_pmu_power=1`) and without them, which is the default for such a board.
+#[test]
+fn a_cpu_sensor_and_pmu_read_that_both_fail_keep_the_ceiling() {
+    for pmu_tables in [false, true] {
+        runtime_case(693_750, |io| {
+            let mut run = started_with(io, 750_000, Some((2, 0x40)));
+            watch_an_input(io);
+            if !pmu_tables {
+                *io.state.status_shape.borrow_mut() = None;
+            }
+            ask(|asked| asked.ina3221_mw = Some(320_000));
+            seconds(io, &mut run, 1);
+            let held = io.registers.gpc_ndiv();
+            assert!(74 < held && held < 148);
+            ask(|asked| asked.ina3221_mw = None);
+            io.copy_out_read_fails = Some(0);
+            io.registers.gpc_writes.clear();
+            seconds(io, &mut run, 5);
+            assert_eq!(io.registers.gpc_ndiv(), held, "{pmu_tables}");
+            no_write_above(io, held);
+        });
+    }
+}
+
+/// A sensor that never comes back: neither time, idle, the next load, the default limit nor a clock lock and its
+/// reset ends the kept ceiling. The next start of the runtime does: it has had no reading.
+#[test]
+fn a_sensor_that_never_comes_back_leaves_the_ceiling_until_the_next_start() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        let held = lose_the_reading_under_a_lowered_cap(io, &mut run);
+        seconds(io, &mut run, 120);
+        ask(|asked| asked.gpu_pct = 0);
+        seconds(io, &mut run, 3);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        seconds(io, &mut run, 5);
+        assert_eq!(io.registers.gpc_ndiv(), held);
+        for power_limit_mw in [150_000, 300_000] {
+            ask(|asked| asked.power_limit_mw = power_limit_mw);
+            seconds(io, &mut run, 2);
+        }
+        for (epoch, lock) in [(1, GpcClockLock { min_ndiv: 204, max_ndiv: 204 }), (2, GpcClockLock::UNLOCKED)] {
+            ask(|asked| asked.lock = (lock, epoch));
+            seconds(io, &mut run, 2);
+        }
+        assert_eq!(io.registers.gpc_ndiv(), held);
+        no_write_above(io, held);
+        // The next start, still without a reading: no cap at the default limit.
+        unload(io, &run);
+        let mut run = started(io, 750_000);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+}
+
+/// After a failed read, a tick that has no time to read follows the limit of now, within the kept cap (SD-186).
+#[test]
+fn a_skipped_read_after_a_failed_one_follows_the_current_limit() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        run.p0_state.start_volt_missed = true;
+        let held = lose_the_reading_under_a_lowered_cap(io, &mut run);
+        ask(|asked| asked.power_limit_mw = 150_000);
+        seconds(io, &mut run, 1);
+        assert_eq!(io.registers.gpc_ndiv(), 98);
+        for (limit_mw, ndiv) in [(300_000, held), (150_000, 98)] {
+            ask(|asked| asked.power_limit_mw = limit_mw);
+            // The two answers of a rail measurement leave too little time for the read.
+            (run.tick_aux.slow_tick_div, run.p0_state.start_volt_tries) = (0, 0);
+            (run.tick_aux.wake_fallback_cap, run.tick_aux.live_volt_uv) = (148, None);
+            io.reply_ns = Some(6 * S / 5);
+            let posts = io.posts.len();
+            tick_once(io, &mut run);
+            assert_eq!((io.posts.len(), io.registers.gpc_ndiv()), (posts + 2, ndiv), "{limit_mw}");
+            io.reply_ns = None;
+        }
+        no_write_above(io, held);
     });
 }
 
@@ -4620,10 +5058,16 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
             io.copy_out_power = vec![(0, 100_000)];
             if silent_s != 0 {
-                io.silent_after = Some(io.posts.len());
+                let asked_before = io.posts.len();
+                io.silent_after = Some(asked_before);
                 seconds(io, &mut run, silent_s);
                 io.silent_after = None;
-                io.enqueue_reply(io.posts.last().unwrap().seq);
+                // The late replies, to every request: without them no power read is sent again, and the ceiling
+                // of the last reading stays (SD-186).
+                let late: Vec<_> = io.posts[asked_before..].iter().map(|post| post.seq).collect();
+                for seq in late {
+                    io.enqueue_reply(seq);
+                }
             }
             seconds(io, &mut run, 70);
             assert_eq!(io.registers.gpc_ndiv(), 190, "{case}");
@@ -4641,6 +5085,8 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         let mut run = started(io, 750_000);
         io.set_lands = None;
         io.copy_out_power = vec![(0, 100_000)];
+        // The governor has had a reading.
+        run.tick_aux.power_cap_gov.tick(300_000, run.tick_aux.applied_gpc_ndiv, Some(100_000));
         // The late raise of the first tick takes 1.75 s. The reading gets the rest, 2.25 s, and needs 2.5 s.
         (io.reply_ns, io.power_reply_ns) = (Some(350_000_000), Some(2_500_000_000));
         let posts = io.posts.len();
@@ -4652,10 +5098,13 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         // Until the next try the ceiling stays, here below the target. Without a reading and at the default power limit
         // the governor would go to the target at once.
         let (late, posts, ndiv) = (io.posts.last().unwrap().seq, io.posts.len(), io.registers.gpc_ndiv());
+        // A cut read is no failed one: a lower limit waits for the next read.
+        ask(|asked| asked.power_limit_mw = 150_000);
         for _ in 0..4 {
             tick_once(io, &mut run);
             assert_eq!((io.registers.gpc_ndiv(), io.state.power_pacing.borrow().is_cut()), (ndiv, true));
         }
+        ask(|asked| asked.power_limit_mw = 300_000);
         assert!(ndiv < 172, "{ndiv}");
         // That try finds no answer: now the reading has failed. The copy-out region is not written before the answer.
         seconds(io, &mut run, 1);
@@ -4669,6 +5118,32 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         (io.reply_ns, io.silent_after) = (Some(1), Some(io.posts.len()));
         seconds(io, &mut run, 1);
         assert!(io.state.power_pacing.borrow().has_failed());
+    });
+}
+
+#[test]
+fn hot_memory_lowers_the_clock_through_the_runtime_tick_and_recovers() {
+    use nv_rs_core::gpu::thermal_power::{NvTemp, ThermalPowerLimit, ThermalPowerPolicy};
+    runtime_case(750_000, |io| {
+        let mut run = started(io, 750_000);
+        let policy = ThermalPowerPolicy {
+            fast_above: NvTemp::from_celsius(86), down_above: NvTemp::from_celsius(85),
+            hold_from: NvTemp::from_celsius(84), release_below: NvTemp((85 * 32 - 159) << 3),
+            fast_mw: 15_000, down_mw: 5_000, up_mw: 5_000,
+        };
+        *io.state.memory_power_limit.borrow_mut() = ThermalPowerLimit::new(Some(policy), 100_000, 250_000);
+        io.copy_out_power = vec![(0, 200_000)];
+        io.registers.hbm_celsius.set(Some(87));
+        for _ in 0..5 { tick_once(io, &mut run); }
+        let hot_ndiv = io.registers.gpc_ndiv();
+        assert!(hot_ndiv < 172, "hot memory must lower GPC clock: {hot_ndiv}");
+        io.registers.hbm_celsius.set(None);
+        for _ in 0..5 { tick_once(io, &mut run); }
+        assert!(io.registers.gpc_ndiv() <= hot_ndiv, "missing temp must not raise clock");
+        io.registers.hbm_celsius.set(Some(79));
+        io.copy_out_power = vec![(0, 100_000)];
+        seconds(io, &mut run, 10);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
     });
 }
 

@@ -1182,6 +1182,11 @@ pub trait Engine {
         None
     }
 
+    /// The number of the interrupt that the kernel has for `gpu` now. `None` without an active engine for it.
+    fn irq_line(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `0x20801816` `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` on `gpu`: the PEX lane error
     /// status and the four lane error counters, read from BAR0 into `params`.
     /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine is

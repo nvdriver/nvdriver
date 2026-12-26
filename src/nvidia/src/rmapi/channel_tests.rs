@@ -103,6 +103,8 @@ pub(super) struct RecordingEngine {
     pub reused: Vec<u64>,
     /// The BAR0 registers a control can read; every other one is refused.
     pub bar0: BTreeMap<u32, u32>,
+    /// The number of the GPU's interrupt.
+    pub irq: Option<u32>,
     /// The peer ids the next P2P link gets on its two GPUs; `None` refuses it.
     pub peer_ids: Option<(u8, u8)>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
@@ -150,6 +152,7 @@ impl Default for RecordingEngine {
             pinned_userd_block_owner: None,
             instances: 0,
             bar0: BTreeMap::new(),
+            irq: None,
             peer_ids: None,
             p2p_link: None,
         }
@@ -184,6 +187,9 @@ impl Engine for RecordingEngine {
     fn write_bar0(&mut self, _: u32, register: u32, value: u32) -> Result<(), NvStatus> {
         self.log.push(format!("bar0 {register:#x} = {value:#x}"));
         Ok(())
+    }
+    fn irq_line(&mut self, _: u32) -> Option<u32> {
+        self.irq
     }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel

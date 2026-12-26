@@ -381,13 +381,13 @@ fn names_guest_heap(top: &[u8]) -> bool {
 }
 
 fn quad(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(bytes, offset)
 }
 fn set_word(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 fn set_quad(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 fn parse_version_major(bytes: &[u8]) -> Option<u32> {
@@ -1952,7 +1952,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(address) => address,
                         Err(status) => return status,
                     };
-                    top[32..40].copy_from_slice(&address.to_le_bytes());
+                    set_quad(top, 32, address);
                     set_word(top, 44, flags);
                     let _ = self.classes.memory.add_mapping(memory::Mapping {
                         client,
@@ -1986,7 +1986,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(address) => address,
                     Err(status) => return status,
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
+                set_quad(top, 32, address);
                 set_word(top, 44, flags);
                 // rm_create_mmap_context: the page of the allocation behind the address,
                 // then the context the later mmap consumes.
@@ -2180,7 +2180,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     }
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
+                set_quad(top, 32, address);
                 // Register mappings return caching type 6 (default/uncached; observed on
                 // 0xc361 and 0x90e6 in rmapi-userspace.md).
                 set_word(top, 44, flags & !(7 << 23) | (6 << 23));
@@ -4276,8 +4276,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if ((flags >> 16) & 3) != 1 {
                 return status::INVALID_FLAGS;
             }
-            top[24..32].fill(0);
-            top[32..40].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
+            crate::le::idx::zero(&mut top[24..32]);
+            set_quad(top, 32, 0xffff_ffff);
             let mut alloc = Alloc {
                 root,
                 parent,
@@ -4306,7 +4306,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // (`NV01_MEMORY_VIRTUAL`, 24-byte params with `hVASpace = 0xffffffff` at `+0x10`)
         // and writes `limit = fb_length - 1`.
         if class == memory::CLASS_VIDEO && ((flags >> 16) & 3) == 1 {
-            top[24..32].fill(0);
+            crate::le::idx::zero(&mut top[24..32]);
             let mut p = [0u8; 24];
             let mut alloc = Alloc {
                 root,
@@ -4329,7 +4329,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if result == status::OK {
                 set_word(top, 8, alloc.new);
                 let fb_len = quad(&p, 0);
-                top[32..40].copy_from_slice(&fb_len.saturating_sub(1).to_le_bytes());
+                set_quad(top, 32, fb_len.saturating_sub(1));
                 return result;
             }
             if result == status::INSUFFICIENT_PERMISSIONS {
@@ -4395,9 +4395,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if (flags & 0x80000) != 0 {
             set_word(&mut block, 8, 0x2000000);
         }
-        block[64..72].copy_from_slice(&size.to_le_bytes());
-        block[88..96].copy_from_slice(&limit.to_le_bytes());
-        top[24..32].fill(0);
+        set_quad(&mut block, 64, size);
+        set_quad(&mut block, 88, limit);
+        crate::le::idx::zero(&mut top[24..32]);
         let mut alloc = Alloc {
             root,
             parent,
@@ -4418,7 +4418,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if result != status::OK {
             return result;
         }
-        top[32..40].copy_from_slice(&block[88..96]);
+        crate::le::idx::copy(&mut top[32..40], &block[88..96]);
         if class != memory::CLASS_SYSTEM || (flags >> 30) != 0 {
             return status::OK;
         }
@@ -4454,7 +4454,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status;
                 }
             };
-            top[24..32].copy_from_slice(&address.to_le_bytes());
+            set_quad(top, 24, address);
             let _ = self.classes.memory.add_mapping(memory::Mapping {
                 client: root,
                 memory: alloc.new,
@@ -4484,11 +4484,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status;
             }
         };
-        top[24..32].copy_from_slice(&address.to_le_bytes());
+        set_quad(top, 24, address);
         let base = address & !0xfff;
         let Some(page_index) = os.match_offset(pages, base) else {
             os.user_unmap(pages, address);
-            top[24..32].fill(0);
+            crate::le::idx::zero(&mut top[24..32]);
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -4514,7 +4514,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         });
         if ctx_status != status::OK {
             os.user_unmap(pages, address);
-            top[24..32].fill(0);
+            crate::le::idx::zero(&mut top[24..32]);
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -4585,7 +4585,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Some(Backing::Virtual { space, .. }) => space,
                 _ => 0,
             };
-            vparams[16..20].copy_from_slice(&source_space.to_le_bytes());
+            set_word(&mut vparams, 16, source_space);
             let mut req = Alloc {
                 root: h_client,
                 parent: h_parent,
@@ -4603,8 +4603,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             set_word(&mut block, 0, h_subdev);
             set_word(&mut block, 4, flags);
             set_word(&mut block, 8, h_memory);
-            block[16..24].copy_from_slice(&offset.to_le_bytes());
-            block[24..32].copy_from_slice(&limit.to_le_bytes());
+            set_quad(&mut block, 16, offset);
+            set_quad(&mut block, 24, limit);
             let mut alloc = Alloc {
                 root: h_client,
                 parent: h_parent,
@@ -4670,8 +4670,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if ((flags >> 16) & 3) != 1 {
             return status::INVALID_FLAGS;
         }
-        top[24..32].fill(0);
-        top[32..40].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
+        crate::le::idx::zero(&mut top[24..32]);
+        set_quad(top, 32, 0xffff_ffff);
         let mut alloc = Alloc {
             root,
             parent,
@@ -4744,7 +4744,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         let mem_size = u64::from(word(&fb_params, 8)) << 10;
-        top[24..32].fill(0);
+        crate::le::idx::zero(&mut top[24..32]);
         let mut virt_params = [0u8; 24];
         set_word(&mut virt_params, 16, 0xffff_ffff);
         let mut alloc = Alloc {
@@ -4766,7 +4766,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .alloc(caller, &mut alloc, true, &mut virt_params, &mut bound);
         if st == status::OK {
             set_word(top, 8, alloc.new);
-            top[32..40].copy_from_slice(&mem_size.saturating_sub(1).to_le_bytes());
+            set_quad(top, 32, mem_size.saturating_sub(1));
         }
         st
     }
@@ -4832,8 +4832,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 | read_only
                 | if request.unprotected { 2 << 25 } else { 0 },
         );
-        block[16..24].copy_from_slice(&lock.to_le_bytes());
-        block[24..32].copy_from_slice(&limit.to_le_bytes());
+        set_quad(&mut block, 16, lock);
+        set_quad(&mut block, 24, limit);
         set_word(&mut block, 32, 1);
         let pinned = Caller {
             pinned: true,
@@ -5260,7 +5260,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if rc == status::OK {
                     self.record_client_object_gpus(alloc.root, alloc.new);
                     set_word(top, 8, alloc.new);
-                    top[32..40].copy_from_slice(&0xffff_ffff_ffff_ffffu64.to_le_bytes());
+                    set_quad(top, 32, 0xffff_ffff_ffff_ffff);
                 }
                 rc
             }
@@ -7268,10 +7268,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             0
         };
-        let mut words = [0u32; kernel_ce::REGISTERS.len()];
-        words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
-        let mut fs_words = [0u32; 9];
-        fs_words.copy_from_slice(&values[13..22]);
+        let words: [u32; kernel_ce::REGISTERS.len()] = core::array::from_fn(|i| values[2 + i]);
+        let fs_words: [u32; 9] = core::array::from_fn(|i| values[13 + i]);
         facts.gr_fs = crate::rmapi::gpu::GrFloorsweeping::from_read(&fs_words).or(facts.gr_fs);
         let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
         facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
