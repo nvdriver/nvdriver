@@ -1,7 +1,7 @@
 //! Ordered GV100 OBJBIF StateLoad core _nv017632, not whole GPU StateLoad.
 //! Untranslated children are mandatory backend operations, never success stubs.
 use super::power::{self, PowerInputs, PowerIo, PowerState};
-use crate::gpu::registers::RegisterIo;
+use crate::gpu::registers::{rmw32 as rmw, RegisterIo};
 use core::num::NonZeroU32;
 use nv_rs_abi::NvStatus;
 
@@ -107,10 +107,6 @@ pub trait LoadIo: PowerIo + crate::gpu::clock_pool::Io {
     /// Execute the original timer check (_nv059505, source line0x2a3).
     /// Outer Err means unavailable/backend failure; Ok(0x65) is clock expiry.
     fn check_bif_timeout(&mut self, source_line: u32) -> Result<NvStatus, NvStatus>;
-}
-fn rmw<B: RegisterIo>(io: &mut B, offset: u32, clear: u32, set: u32) -> Result<(), NvStatus> {
-    let old = io.read32(offset)?;
-    io.write32(offset, (old & !clear) | set)
 }
 fn predicate_424(p: &LoadInputs, s: &LoadState) -> bool {
     if s.bif_95b {

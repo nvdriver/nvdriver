@@ -442,6 +442,12 @@ struct nv_rs_drm_file_priv {
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
+	struct drm_pending_vblank_event *pending_event;
+	struct drm_framebuffer *recovery_fb;
+	struct nv_rs_kms_head_commit recovery_commit;
+	bool recovery_active;
+	u32 recovery_attempts;
+	struct delayed_work recovery_work;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
 };
@@ -466,6 +472,7 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	bool has_physical_connectors;
 	bool is_placeholder;
 	bool removing;
 	/* GEM objects of this device (nv_rs_gem_track), so the GPU's removal can take each off its KMS memory. */
@@ -598,6 +605,17 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
 	return (struct nv_rs_drm_device *)dev->dev_private;
 }
 
+/* Stops the connector poll worker and waits for a running pass to finish, so no
+ * output_poll_execute() -> .detect() runs once teardown has started.  Needed before
+ * drm_dev_unplug()/drm_atomic_helper_shutdown() and before dev_private is cleared:
+ * on a guest reboot the poll worker hit nv_rs_conn_detect() with dev_private already
+ * NULL (NULL dereference at nv_rs_conn_detect+0x29 from output_poll_execute). */
+static void nv_rs_drm_stop_polling(struct drm_device *dev)
+{
+	if (dev && dev->mode_config.poll_enabled)
+		drm_kms_helper_poll_disable(dev);
+}
+
 static inline struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *obj)
 {
 	return container_of(obj, struct nv_rs_gem_object, base);
@@ -619,7 +637,8 @@ DEFINE_STATIC_SRCU(nv_rs_kms_srcu);
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx)
 {
 	*idx = srcu_read_lock(&nv_rs_kms_srcu);
-	return READ_ONCE(nv_dev->kms_dev);
+	/* dev_private is gone once nv_rs_drm_release() ran; a late poll finds no device then. */
+	return nv_dev ? READ_ONCE(nv_dev->kms_dev) : NULL;
 }
 
 static void nv_rs_kms_exit(int idx)
@@ -670,6 +689,16 @@ static const u32 nv_rs_primary_formats[] = {
 #ifdef DRM_FORMAT_XBGR16161616F
 	DRM_FORMAT_XBGR16161616F,
 #endif
+	DRM_FORMAT_RGB565,
+};
+
+static const u32 nv_rs_evo_primary_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR8888,
+	DRM_FORMAT_ABGR2101010,
+	DRM_FORMAT_XBGR2101010,
 	DRM_FORMAT_RGB565,
 };
 
@@ -4426,6 +4455,75 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 #endif
 #endif
 
+/* Physical EVO (pre-C370) primary plane: what the 987D base channel can scan out. */
+static int nv_rs_evo_primary_atomic_check(struct drm_plane *plane,
+					  struct drm_plane_state *new_state)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+
+	if (nv_dev->has_physical_connectors &&
+	    nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U) {
+		struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
+		u64 mod = nv_fb->has_modifier ?
+			  new_state->fb->modifier : DRM_FORMAT_MOD_INVALID;
+		u32 pitch = new_state->fb->pitches[0];
+		bool is_bl;
+
+		/* Physical EVO primary scanout requires a KMS memory object with a bound
+		 * ContextDMA and 256-byte-aligned offset (`fb_offset >> 8` hardware field). */
+		if (!nv_fb->nv_gem || nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF ||
+		    !nv_fb->nv_gem->kms_mem ||
+		    nv_fb->nv_gem->kms_mem->rm_ctxdma_handle == 0U)
+			return -EINVAL;
+		if ((new_state->fb->offsets[0] & 0xffU) != 0U)
+			return -EINVAL;
+
+		is_bl = (mod == 0ULL) ? false :
+			(((mod >> 56) == 0x03ULL) ?
+			 ((mod & 0x10ULL) != 0ULL) :
+			 (nv_fb->nv_gem->kms_mem->block_linear != 0));
+		/* A source origin (a CRTC placed inside a shared desktop framebuffer) is folded
+		 * into the surface OFFSET by the EVO commit: the surface SIZE cannot exceed the
+		 * raster, so VIEWPORT_POINT_IN over a larger surface is not usable. That needs a
+		 * pitch-linear surface and a 256-byte-aligned start. */
+		if (new_state->src_x != 0U || new_state->src_y != 0U) {
+			u64 start = (u64)new_state->fb->offsets[0] +
+				    (u64)(new_state->src_y >> 16) * pitch +
+				    (u64)(new_state->src_x >> 16) * new_state->fb->format->cpp[0];
+
+			if (is_bl || (start & 0xffULL) != 0ULL || start > 0xffffffffULL)
+				return -EINVAL;
+		}
+
+		if (is_bl) {
+			if (pitch < 64U || (pitch & 0x3fU) != 0U || (pitch >> 6) > 0x1fffU)
+				return -EINVAL;
+		} else {
+			if (pitch < 256U || (pitch & 0xffU) != 0U || (pitch >> 8) > 0x1fffU)
+				return -EINVAL;
+		}
+		/* A Pascal GOP head scans out only a framebuffer laid out like the GOP's. */
+		if (nv_kms.check_gop_surface && new_state->crtc) {
+			int rc = 0, idx;
+			struct nv_rs_kms_device *kms = nv_rs_kms_enter(nv_dev, &idx);
+
+			if (kms)
+				rc = nv_kms.check_gop_surface(kms,
+							      to_nv_crtc(new_state->crtc)->head,
+							      new_state->fb->width -
+							      (new_state->src_x >> 16),
+							      new_state->fb->height -
+							      (new_state->src_y >> 16), pitch,
+							      new_state->fb->format->format,
+							      is_bl);
+			nv_rs_kms_exit(idx);
+			if (rc)
+				return rc;
+		}
+	}
+	return 0;
+}
+
 static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -4442,6 +4540,12 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	    nv_rs_has_window(to_nv_drm_dev(plane->dev)) &&
 	    to_nv_fb(new_state->fb)->nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
+		int rc = nv_rs_evo_primary_atomic_check(plane, new_state);
+
+		if (rc)
+			return rc;
+	}
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
@@ -4770,6 +4874,123 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 	return 0;
 }
 
+#define NV_RS_EVO_RECOVERY_MAX_ATTEMPTS 8U
+
+static void nv_rs_crtc_finish_recovery_locked(struct nv_rs_drm_crtc *nv_crtc,
+					      struct drm_framebuffer **out_fb,
+					      struct drm_pending_vblank_event **out_ev)
+{
+	nv_crtc->recovery_active = false;
+	nv_crtc->recovery_attempts = 0U;
+	*out_fb = nv_crtc->recovery_fb;
+	nv_crtc->recovery_fb = NULL;
+	*out_ev = nv_crtc->pending_event;
+	nv_crtc->pending_event = NULL;
+}
+
+static void nv_rs_crtc_complete_failed_event_locked(
+	struct drm_crtc *crtc,
+	struct drm_pending_vblank_event *ev,
+	int err)
+{
+	if (!ev)
+		return;
+	if (ev->base.fence)
+		dma_fence_set_error(ev->base.fence, err ? err : -EIO);
+	drm_crtc_send_vblank_event(crtc, ev);
+}
+
+static void nv_rs_crtc_recovery_work(struct work_struct *work)
+{
+	struct nv_rs_drm_crtc *nv_crtc =
+		container_of(work, struct nv_rs_drm_crtc, recovery_work.work);
+	struct drm_crtc *crtc = &nv_crtc->base;
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct nv_rs_kms_head_commit commit;
+	struct drm_framebuffer *held_fb = NULL;
+	struct drm_framebuffer *drop_fb = NULL;
+	struct drm_pending_vblank_event *ev = NULL;
+	struct nv_rs_kms_device *kms;
+	u32 attempt = 0U;
+	unsigned long flags;
+	int rc, idx;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (!nv_crtc->recovery_active || !READ_ONCE(nv_dev->kms_dev) || nv_dev->removing) {
+		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+		nv_rs_crtc_complete_failed_event_locked(
+			crtc, ev, nv_dev->removing ? -ENODEV : -ECANCELED);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (drop_fb)
+			drm_framebuffer_put(drop_fb);
+		return;
+	}
+	commit = nv_crtc->recovery_commit;
+	held_fb = nv_crtc->recovery_fb;
+	if (held_fb)
+		drm_framebuffer_get(held_fb);
+	attempt = ++nv_crtc->recovery_attempts;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	rc = kms ? nv_kms.commit_head(kms, &commit) : -ENODEV;
+	nv_rs_kms_exit(idx);
+	if (held_fb)
+		drm_framebuffer_put(held_fb);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (!nv_crtc->recovery_active) {
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		return;
+	}
+	if (rc == 0) {
+		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+		if (ev) {
+			if (drm_crtc_vblank_get(crtc) == 0)
+				drm_crtc_arm_vblank_event(crtc, ev);
+			else
+				drm_crtc_send_vblank_event(crtc, ev);
+		}
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (drop_fb)
+			drm_framebuffer_put(drop_fb);
+		return;
+	}
+	if (attempt < NV_RS_EVO_RECOVERY_MAX_ATTEMPTS && !nv_dev->removing) {
+		schedule_delayed_work(&nv_crtc->recovery_work, msecs_to_jiffies(16));
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		return;
+	}
+	nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+	nv_rs_crtc_complete_failed_event_locked(crtc, ev, rc ? rc : -EIO);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (drop_fb)
+		drm_framebuffer_put(drop_fb);
+	pr_warn_ratelimited("nvidia_rs_drm: head %u EVO flip recovery exhausted (%d)\n",
+			    nv_crtc->head, rc);
+}
+
+static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *nv_crtc)
+{
+	struct drm_crtc *crtc = &nv_crtc->base;
+	struct drm_framebuffer *drop_fb = NULL;
+	struct drm_pending_vblank_event *ev = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	nv_crtc->recovery_active = false;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+
+	cancel_delayed_work_sync(&nv_crtc->recovery_work);
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
+	nv_rs_crtc_complete_failed_event_locked(crtc, ev, -ECANCELED);
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (drop_fb)
+		drm_framebuffer_put(drop_fb);
+}
+
 /* nv_rs_crtc_atomic_check_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for */
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
@@ -4797,6 +5018,10 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 	struct nv_rs_kms_head_commit commit;
 
 	(void)state;
+	/* Stop any autonomous EVO flip recovery before detaching scanout, and
+	 * complete any accepted atomic event via drm_crtc_send_vblank_event()
+	 * so OUT_FENCE_PTR and flip_done terminate cleanly. */
+	nv_rs_crtc_cancel_recovery(nv_crtc);
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
@@ -4934,8 +5159,35 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
-
 	int commit_rc = 0;
+	bool is_phys_evo = nv_dev->has_physical_connectors &&
+			   nv_dev->caps.disp_class != 0U &&
+			   nv_dev->caps.disp_class < 0xc370U;
+
+	if (is_phys_evo) {
+		/* Stop any in-flight recovery retry before issuing the newer commit so
+		 * the worker can never program a stale framebuffer after this flush, and
+		 * cancel any superseded unconfirmed predecessor event with -ECANCELED so
+		 * this flush's success branch cannot signal the predecessor as succeeded. */
+		struct drm_framebuffer *stale_fb = NULL;
+		struct drm_pending_vblank_event *stale_event = NULL;
+
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		nv_crtc->recovery_active = false;
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		cancel_delayed_work_sync(&nv_crtc->recovery_work);
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		stale_fb = nv_crtc->recovery_fb;
+		nv_crtc->recovery_fb = NULL;
+		nv_crtc->recovery_attempts = 0U;
+		stale_event = nv_crtc->pending_event;
+		nv_crtc->pending_event = NULL;
+		nv_rs_crtc_complete_failed_event_locked(crtc, stale_event, -ECANCELED);
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (stale_fb)
+			drm_framebuffer_put(stale_fb);
+	}
+
 
 	if (kms && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
@@ -5049,16 +5301,53 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	if (crtc_state && crtc_state->event) {
+	if (is_phys_evo && commit_rc != 0) {
+		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
+		struct drm_framebuffer *new_fb = (ps && ps->fb) ? ps->fb : NULL;
+		struct drm_framebuffer *old_fb = NULL;
+		struct drm_pending_vblank_event *old_pending = NULL;
+
+		if (new_fb)
+			drm_framebuffer_get(new_fb);
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip && commit_rc == 0)
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		else if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
-		else
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		crtc_state->event = NULL;
+		old_pending = nv_crtc->pending_event;
+		old_fb = nv_crtc->recovery_fb;
+		nv_rs_crtc_complete_failed_event_locked(crtc, old_pending, -ECANCELED);
+		nv_crtc->pending_event = crtc_state ? crtc_state->event : NULL;
+		if (crtc_state)
+			crtc_state->event = NULL;
+		nv_crtc->recovery_commit = commit;
+		nv_crtc->recovery_fb = new_fb;
+		nv_crtc->recovery_active = true;
+		nv_crtc->recovery_attempts = 0U;
+		schedule_delayed_work(&nv_crtc->recovery_work, msecs_to_jiffies(16));
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (old_fb)
+			drm_framebuffer_put(old_fb);
+	} else {
+		struct drm_framebuffer *drop_fb = NULL;
+		struct drm_pending_vblank_event *deferred = NULL;
+
+		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &deferred);
+		if (deferred) {
+			if (drm_crtc_vblank_get(crtc) == 0)
+				drm_crtc_arm_vblank_event(crtc, deferred);
+			else
+				drm_crtc_send_vblank_event(crtc, deferred);
+		}
+		if (crtc_state && crtc_state->event) {
+			if (crtc_state->async_flip && commit_rc == 0)
+				drm_crtc_send_vblank_event(crtc, crtc_state->event);
+			else if (drm_crtc_vblank_get(crtc) == 0)
+				drm_crtc_arm_vblank_event(crtc, crtc_state->event);
+			else
+				drm_crtc_send_vblank_event(crtc, crtc_state->event);
+			crtc_state->event = NULL;
+		}
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		if (drop_fb)
+			drm_framebuffer_put(drop_fb);
 	}
 }
 
@@ -5125,6 +5414,12 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 	u8 *edid_buf;
 	u32 edid_len = 0;
 	int count = 0;
+	struct nv_rs_kms_mode_timings fixed;
+	/* A DP output a Pascal GOP lit offers only the GOP's own mode (kms_gop_fixed_mode). Its
+	 * EDID still updates the connector's EDID property, display info and ELD; its modes are
+	 * not added. */
+	bool has_fixed = kms && nv_kms.get_fixed_mode &&
+			 nv_kms.get_fixed_mode(kms, nv_conn->info.dpy_id, &fixed) == 0;
 
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
 	if (edid_buf && kms &&
@@ -5138,7 +5433,8 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 
 		drm_edid_connector_update(connector, drm_edid);
 		if (drm_edid) {
-			count = drm_edid_connector_add_modes(connector);
+			if (!has_fixed)
+				count = drm_edid_connector_add_modes(connector);
 			drm_edid_free(drm_edid);
 		}
 #ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
@@ -5147,8 +5443,33 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 			drm_detect_monitor_audio((const struct edid *)edid_buf);
 #endif
 #else
+		/* The legacy helpers read as many blocks as the extension count (0x7e) gives:
+		 * cut it to the blocks that were read, keeping the base block's checksum
+		 * (0x7f), as drm_edid_read_custom() keeps only the blocks it could read. */
+		u32 have = edid_len / 128U - 1U;
+
+		if (edid_buf[0x7e] > have) {
+			edid_buf[0x7f] += edid_buf[0x7e] - (u8)have;
+			edid_buf[0x7e] = (u8)have;
+		}
 		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
-		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
+		if (!has_fixed) {
+			count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
+		} else {
+			/* drm_add_edid_modes() is the only exported helper on these kernels that
+			 * fills the connector's ELD: call it for the ELD and drop the modes it
+			 * probed, keeping any probed before it. */
+			struct drm_display_mode *mode, *tmp;
+			LIST_HEAD(kept);
+
+			list_splice_init(&connector->probed_modes, &kept);
+			drm_add_edid_modes(connector, (struct edid *)edid_buf);
+			list_for_each_entry_safe(mode, tmp, &connector->probed_modes, head) {
+				list_del(&mode->head);
+				drm_mode_destroy(connector->dev, mode);
+			}
+			list_splice(&kept, &connector->probed_modes);
+		}
 #ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 		nv_conn->edid_has_audio =
 			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
@@ -5167,6 +5488,27 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 #endif
 	}
 	kfree(edid_buf);
+
+	if (has_fixed) {
+		struct drm_display_mode *mode = drm_mode_create(connector->dev);
+
+		if (!mode)
+			return 0;
+		mode->clock = fixed.pixel_clock_khz;
+		mode->hdisplay = fixed.hdisplay;
+		mode->hsync_start = fixed.hsync_start;
+		mode->hsync_end = fixed.hsync_end;
+		mode->htotal = fixed.htotal;
+		mode->vdisplay = fixed.vdisplay;
+		mode->vsync_start = fixed.vsync_start;
+		mode->vsync_end = fixed.vsync_end;
+		mode->vtotal = fixed.vtotal;
+		mode->flags = fixed.flags;
+		mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		return 1;
+	}
 
 	if (count == 0) {
 		count = drm_add_modes_noedid(connector, 1920, 1080);
@@ -5191,8 +5533,17 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 						       struct nv_rs_kms_device *kms)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(connector->dev);
+	bool is_evo;
 
-	if (force && kms) {
+	/* Torn-down device (release cleared dev_private) or unplugged: report the
+	 * last known state without touching KMS. */
+	if (!nv_dev || drm_dev_is_unplugged(connector->dev))
+		return nv_conn->info.connected ? connector_status_connected
+					       : connector_status_disconnected;
+	is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
+
+	if ((force || is_evo) && kms) {
 		struct nv_rs_kms_connector_info *conns;
 		u32 count = 0, i;
 
@@ -5363,60 +5714,6 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	if (nv_dev->num_heads == 0 || nv_dev->num_heads > NV_RS_KMS_MAX_HEADS)
 		nv_dev->num_heads = 1;
 
-	/* The atomic helpers flush CRTCs in DRM index order. Register the
-	 * firmware head first, keeping the hardware arrays indexed by head. */
-	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
-	if (boot >= nv_dev->num_heads)
-		boot = 0;
-	for (order = 0; order < nv_dev->num_heads; order++) {
-		u32 crtc_mask = BIT(order);
-
-		i = !order ? boot : (order <= boot ? order - 1U : order);
-
-		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_primary_formats,
-					       ARRAY_SIZE(nv_rs_primary_formats),
-					       nv_dev->modifiers,
-					       DRM_PLANE_TYPE_PRIMARY, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->primary_planes[i],
-				     &nv_rs_plane_helper_funcs);
-#ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->primary_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
-#endif
-
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_cursor_plane_helper_funcs);
-#ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
-#endif
-
-		nv_dev->crtcs[i].head = i;
-		mutex_init(&nv_dev->crtcs[i].cursor_lock);
-		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
-						&nv_dev->primary_planes[i],
-						&nv_dev->cursor_planes[i],
-						&nv_rs_crtc_funcs, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
-	}
-
-	ret = drm_vblank_init(dev, nv_dev->num_heads);
-	if (ret)
-		goto err_cleanup;
-
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 	if (!conns) {
 		ret = -ENOMEM;
@@ -5440,6 +5737,87 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	}
 	if (conn_count > NV_RS_KMS_MAX_CONNECTORS)
 		conn_count = NV_RS_KMS_MAX_CONNECTORS;
+
+	nv_dev->has_physical_connectors = false;
+	for (i = 0; i < conn_count; i++) {
+		if (!conns[i].is_virtual)
+			nv_dev->has_physical_connectors = true;
+	}
+
+	/* The atomic helpers flush CRTCs in DRM index order. Register the
+	 * firmware head first, keeping the hardware arrays indexed by head. */
+	nv_rs_kms_boot_route(nv_dev->kms_dev, &boot, &dpy, &sides);
+	if (boot >= nv_dev->num_heads)
+		boot = 0;
+	for (order = 0; order < nv_dev->num_heads; order++) {
+		u32 crtc_mask = BIT(order);
+		bool is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
+		bool is_phys_evo = nv_dev->has_physical_connectors && is_evo;
+		struct drm_plane *cursor_plane = NULL;
+
+		i = !order ? boot : (order <= boot ? order - 1U : order);
+
+		ret = drm_universal_plane_init(dev, &nv_dev->primary_planes[i],
+					       crtc_mask, &nv_rs_plane_funcs,
+					       is_evo ? nv_rs_evo_primary_formats
+						      : nv_rs_primary_formats,
+					       is_evo ? ARRAY_SIZE(nv_rs_evo_primary_formats)
+						      : ARRAY_SIZE(nv_rs_primary_formats),
+					       nv_dev->modifiers,
+					       DRM_PLANE_TYPE_PRIMARY, NULL);
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
+		drm_plane_helper_add(&nv_dev->primary_planes[i],
+				     &nv_rs_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+		drm_plane_create_blend_mode_property(&nv_dev->primary_planes[i],
+						     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
+
+		/* Omit the hardware cursor plane on physical EVO until EVO cursor
+		 * programming consumes cursor_mem so compositors fall back cleanly to
+		 * software-composited cursors instead of invisible pointers. */
+		if (!is_phys_evo) {
+			ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
+						       crtc_mask, &nv_rs_plane_funcs,
+						       nv_rs_cursor_formats,
+						       ARRAY_SIZE(nv_rs_cursor_formats),
+						       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+			if (ret) {
+				kfree(conns);
+				goto err_cleanup;
+			}
+			drm_plane_helper_add(&nv_dev->cursor_planes[i],
+					     &nv_rs_cursor_plane_helper_funcs);
+#ifdef DRM_MODE_BLEND_PREMULTI
+			drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
+							     BIT(DRM_MODE_BLEND_PREMULTI));
+#endif
+			cursor_plane = &nv_dev->cursor_planes[i];
+		}
+
+		nv_dev->crtcs[i].head = i;
+		mutex_init(&nv_dev->crtcs[i].cursor_lock);
+		INIT_DELAYED_WORK(&nv_dev->crtcs[i].recovery_work,
+				  nv_rs_crtc_recovery_work);
+		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
+						&nv_dev->primary_planes[i],
+						cursor_plane,
+						&nv_rs_crtc_funcs, NULL);
+		if (ret) {
+			kfree(conns);
+			goto err_cleanup;
+		}
+		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
+	}
+
+	ret = drm_vblank_init(dev, nv_dev->num_heads);
+	if (ret) {
+		kfree(conns);
+		goto err_cleanup;
+	}
 
 	for (i = 0; i < conn_count; i++) {
 		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
@@ -5467,7 +5845,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 			goto err_cleanup;
 		}
 		drm_connector_helper_add(&nv_conn->base, &nv_rs_conn_helper_funcs);
-		nv_conn->base.polled = DRM_CONNECTOR_POLL_HPD;
+		nv_conn->base.polled = (nv_dev->caps.disp_class != 0U &&
+					nv_dev->caps.disp_class < 0xc370U)
+					       ? (DRM_CONNECTOR_POLL_CONNECT |
+						  DRM_CONNECTOR_POLL_DISCONNECT)
+					       : DRM_CONNECTOR_POLL_HPD;
 		nv_conn->base.status = conns[i].connected
 					       ? connector_status_connected
 					       : connector_status_disconnected;
@@ -5615,9 +5997,17 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	if (!nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
+	/* Stop the poll worker and the recovery work while dev_private is still valid;
+	 * only then clear it. */
+	if (nv_dev->mode_config_inited) {
+		u32 i;
+
+		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
+			nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
+		drm_kms_helper_poll_fini(dev);
+	}
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
-		drm_kms_helper_poll_fini(dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}
@@ -5749,6 +6139,7 @@ static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
 	/* Keep nv_dev on nv_rs_drm_devices while unplug/shutdown run so
 	 * nv_rs_drm_cb_vblank() keeps delivering vblanks to teardown commits. */
 	if (dev) {
+		nv_rs_drm_stop_polling(dev);
 		drm_dev_unplug(dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(dev);
@@ -5921,6 +6312,7 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		return;
 	nv_rs_drm_clear_master(nv_dev);
 	if (nv_dev->dev) {
+		nv_rs_drm_stop_polling(nv_dev->dev);
 		drm_dev_unplug(nv_dev->dev);
 		if (modeset)
 			drm_atomic_helper_shutdown(nv_dev->dev);
@@ -6178,6 +6570,7 @@ static void __exit nv_rs_drm_exit(void)
 		}
 		mutex_unlock(&nv_rs_drm_list_lock);
 		for (i = 0; i < n; i++) {
+			nv_rs_drm_stop_polling(devs[i]);
 			drm_atomic_helper_shutdown(devs[i]);
 			drm_dev_put(devs[i]);
 		}

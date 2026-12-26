@@ -33,6 +33,17 @@ pub trait RegisterIo {
     /// before the registers are cleared; must not wait.
     fn sm_error(&mut self, _instance: u64, _error: &super::sm_errors::SmError) {}
 }
+/// Read-modify-write: one read of `offset`, then one write of `(old & !clear) | set`. A failed
+/// read writes nothing.
+pub fn rmw32<R: RegisterIo + ?Sized>(
+    io: &mut R,
+    offset: u32,
+    clear: u32,
+    set: u32,
+) -> Result<(), NvStatus> {
+    let old = io.read32(offset)?;
+    io.write32(offset, (old & !clear) | set)
+}
 /// Selects only the verified BAR0 PCI-config-window HAL variant.
 pub struct ConfigWindow<B: RegisterIo> {
     backend: B,

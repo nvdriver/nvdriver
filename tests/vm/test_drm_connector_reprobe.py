@@ -20,7 +20,8 @@ MOCK = r'''
 typedef unsigned int u32;
 enum drm_connector_status { connector_status_connected, connector_status_disconnected };
 struct nv_rs_kms_connector_info { u32 dpy_id, connected, sor_index, type; };
-struct nv_rs_drm_device { void *kms_dev; };
+struct nv_rs_drm_caps { u32 disp_class; };
+struct nv_rs_drm_device { void *kms_dev; struct nv_rs_drm_caps caps; };
 struct drm_connector { struct nv_rs_drm_device *dev; };
 struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connector_info info; };
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
@@ -28,6 +29,8 @@ struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connect
 #define kcalloc(n, s, flags) calloc(n, s)
 #define kfree free
 #define NV_RS_KMS_MAX_CONNECTORS 2
+static bool unplugged;
+static bool drm_dev_is_unplugged(struct nv_rs_drm_device *dev) { assert(dev); return unplugged; }
 static struct nv_rs_kms_connector_info listed[NV_RS_KMS_MAX_CONNECTORS];
 static u32 count, calls;
 static int query_error;
@@ -62,12 +65,34 @@ int main(void) {
     assert(conn.info.sor_index == 3 && conn.info.type == 5);
     count = 0;
     assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected);
+
+    /* EVO has no hotplug interrupt: a non-forced detect still refreshes the snapshot. */
+    dev.caps.disp_class = 0x987d;
+    listed[0] = (struct nv_rs_kms_connector_info){8, 1, 2, 3};
+    count = 1;
+    calls = 0;
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected && calls == 1);
+    assert(conn.info.sor_index == 2);
+    count = 0;
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_disconnected && calls == 2);
+
+    /* An unplugged or torn-down device reports the last state without querying KMS. */
+    listed[0] = (struct nv_rs_kms_connector_info){8, 1, 0, 3};
+    count = 1;
+    unplugged = true;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected && calls == 2);
+    unplugged = false;
+    conn.base.dev = NULL;
+    assert(nv_rs_conn_detect(&conn.base, true) == connector_status_disconnected && calls == 2);
+    conn.base.dev = &dev;
+    assert(nv_rs_conn_detect(&conn.base, false) == connector_status_connected && calls == 3);
 }
 '''
 
 
 class ConnectorReprobeTests(unittest.TestCase):
     def test_detect_reflects_completed_snapshots(self):
+        """Non-EVO probes on force only; EVO refreshes on every detect."""
         source = SOURCE.read_text()
         start = source.index("static enum drm_connector_status nv_rs_conn_detect_kms(")
         wrapper = source.index("static enum drm_connector_status nv_rs_conn_detect(", start)

@@ -416,6 +416,7 @@ void *nv_rs_rmapi_current_tgid(bool retain)
 }
 /* gp10x_mclk_p0 module parameter (gpu_owner.c): off in the host fixture. */
 u32 nv_rs_gp10x_mclk_p0(void) { return 0; }
+bool nv_rs_gp104_runtime_boost(void) { return false; }
 /* GP102 power-limit rejection logging (gpu_owner.c): no-op in the host fixture. */
 void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
 {
@@ -1012,6 +1013,9 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar0_fill32, void *, u64, u32, u32)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_os_busy_ms, u32)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_os_context, void)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_pci_get, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)

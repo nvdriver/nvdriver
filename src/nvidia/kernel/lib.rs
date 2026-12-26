@@ -22,6 +22,10 @@ mod gp104_pmu_i2c;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]
+mod evo_display;
+#[cfg(not(nv_rs_edu_guest))]
+mod evo_dp;
+#[cfg(not(nv_rs_edu_guest))]
 mod gp100_devinit;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp100_pmu_reset;

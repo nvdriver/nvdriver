@@ -879,6 +879,126 @@ const fn fec_parity_sym_sst(lanes: u32, x: u32) -> u32 {
     partial + (x / tot) * par + par + 1
 }
 
+/// Symbols of a transfer unit; both SST calculations always use the largest.
+const SST_TU_SYMBOLS: u64 = 64;
+/// Fixed-point scale of both SST calculations.
+const SST_PRECISION: u64 = 100_000;
+
+const fn sst_check_parameters(
+    rate_10m: u64,
+    lanes: u32,
+    pclk_hz: u64,
+    hactive: u32,
+    htotal: u32,
+    bpp: u32,
+) -> Result<(), DscError> {
+    let link = matches!(rate_10m, 162 | 270 | 540 | 810) && matches!(lanes, 1 | 2 | 4);
+    if link && pclk_hz != 0 && bpp != 0 && hactive > 60 && htotal > hactive {
+        Ok(())
+    } else {
+        Err(DscError::InvalidParameter)
+    }
+}
+
+/// `(adjust, minimum)` of the SST watermark.
+const fn watermark_limits(increased: bool) -> (u32, u32) {
+    if increased {
+        (
+            DP_CONFIG_INCREASED_WATERMARK_ADJUST,
+            DP_CONFIG_INCREASED_WATERMARK_LIMIT,
+        )
+    } else {
+        (DP_CONFIG_WATERMARK_ADJUST, DP_CONFIG_WATERMARK_LIMIT)
+    }
+}
+
+/// How full the stream fills the link (`ratioF`) and the symbols a transfer unit buffers for it
+/// (`watermarkF`), both times [`SST_PRECISION`].
+fn sst_link_fill(
+    lane_data_rate: u64,
+    lanes: u64,
+    dsc_factor: u64,
+    pclk_hz: u64,
+    depth: u64,
+) -> Result<(u64, u64), DscError> {
+    let ratio_den = dsc_factor
+        .checked_mul(8)
+        .and_then(|v| v.checked_mul(lane_data_rate))
+        .and_then(|v| v.checked_mul(lanes))
+        .ok_or(DscError::InvalidParameter)?;
+    let pclk_depth = pclk_hz
+        .checked_mul(depth)
+        .ok_or(DscError::InsufficientBandwidth)?;
+    let ratio_f =
+        mul_div_u64(pclk_depth, SST_PRECISION, ratio_den).ok_or(DscError::InsufficientBandwidth)?;
+    if ratio_f > SST_PRECISION {
+        return Err(DscError::InsufficientBandwidth);
+    }
+    let wm_f = (ratio_f * SST_TU_SYMBOLS * (SST_PRECISION - ratio_f)) / SST_PRECISION;
+    Ok((ratio_f, wm_f))
+}
+
+/// SST watermark and blanking symbols on a display without FEC or DSC (`isModePossibleSST`,
+/// `[S]` 580.178.04 `_nv001697kms` in `nv-modeset-kernel.o_binary`): what stock uses before
+/// Turing. [`calc_sst_watermark`] is the later calculation; the two differ even with FEC off.
+///
+/// `[R]` On a GTX 1070 stock programs these values with the increased watermark limits
+/// (1280x1024 at 135 MHz on two HBR lanes, 1024x768 at 78.75 MHz on one).
+#[allow(clippy::too_many_arguments)]
+pub fn calc_sst_watermark_no_fec(
+    rate_10m: u64,
+    lanes: u32,
+    enhanced_framing: bool,
+    pclk_hz: u64,
+    hactive: u32,
+    htotal: u32,
+    bpp: u32,
+    increased_watermark_limits: bool,
+) -> Result<DpSstWatermark, DscError> {
+    sst_check_parameters(rate_10m, lanes, pclk_hz, hactive, htotal, bpp)?;
+    let (wm_adjust, wm_min) = watermark_limits(increased_watermark_limits);
+    let rate = dp14_lane_data_rate_bytes_per_sec(rate_10m, false);
+    let lanes_u64 = u64::from(lanes);
+    let line_bits = u64::from(hactive) * u64::from(bpp);
+    if pclk_hz.saturating_mul(u64::from(bpp)) >= 8 * rate * lanes_u64 {
+        return Err(DscError::InsufficientBandwidth);
+    }
+    let (_, wm_f) = sst_link_fill(rate, lanes_u64, 1, pclk_hz, u64::from(bpp))?;
+    let pixel = u64::from(bpp) * SST_PRECISION / (8 * lanes_u64);
+    let watermark = wm_adjust + ((2 * pixel + wm_f) / SST_PRECISION) as u32;
+    if u64::from(watermark) > (line_bits / (8 * lanes_u64)).min(39) {
+        return Err(DscError::WatermarkFailed);
+    }
+
+    // BS and BE on every lane, twice that with enhanced framing; VBID, MVID and MAUD four times;
+    // the pixels that fill the last lanes of a line.
+    let framing = if enhanced_framing { 2 } else { 1 };
+    let padding = (lanes - hactive % lanes) % lanes;
+    let blanking_bits = u64::from(24 * lanes * framing + 3 * 8 * 4 + padding * bpp);
+    let clocks = blanking_bits * SST_PRECISION / (8 * lanes_u64);
+    let min_hblank =
+        mul_div_u64(clocks, pclk_hz, rate).ok_or(DscError::InvalidParameter)? / SST_PRECISION + 12;
+    let hblank = u64::from(htotal - hactive);
+    if hblank < min_hblank {
+        return Err(DscError::WatermarkFailed);
+    }
+
+    // Lane skew and FIFO latency, by lane count.
+    let (hblank_cost, vblank_cost) = match lanes {
+        1 => (9, 39),
+        2 => (6, 21),
+        _ => (3, 12),
+    };
+    let hblank_sym = (hblank - min_hblank) * rate / pclk_hz;
+    let vblank_sym = (u64::from(hactive) - 40) * rate / pclk_hz;
+    Ok(DpSstWatermark {
+        tu_size: SST_TU_SYMBOLS as u32,
+        watermark: watermark.max(wm_min),
+        hblank_sym: hblank_sym.saturating_sub(4 + hblank_cost) as u32,
+        vblank_sym: vblank_sym.saturating_sub(1 + vblank_cost) as u32,
+    })
+}
+
 /// Computes exact DP 1.4a SST TU/watermark/HBlank/VBlank symbols matching
 /// `DisplayPort::isModePossibleSSTWithFEC` (`dp_watermark.cpp:402-756`).
 #[allow(clippy::too_many_arguments)]
@@ -895,24 +1015,8 @@ pub fn calc_sst_watermark(
     dual_mode: bool,
     increased_watermark_limits: bool,
 ) -> Result<DpSstWatermark, DscError> {
-    if !matches!(rate_10m, 162 | 270 | 540 | 810) {
-        return Err(DscError::InvalidParameter);
-    }
-    if pclk_hz == 0 || bpp_or_bpp_x16 == 0 || hactive <= 60 || htotal <= hactive {
-        return Err(DscError::InvalidParameter);
-    }
-    if lanes != 1 && lanes != 2 && lanes != 4 {
-        return Err(DscError::InvalidParameter);
-    }
-
-    let (wm_adjust, wm_min) = if increased_watermark_limits {
-        (
-            DP_CONFIG_INCREASED_WATERMARK_ADJUST,
-            DP_CONFIG_INCREASED_WATERMARK_LIMIT,
-        )
-    } else {
-        (DP_CONFIG_WATERMARK_ADJUST, DP_CONFIG_WATERMARK_LIMIT)
-    };
+    sst_check_parameters(rate_10m, lanes, pclk_hz, hactive, htotal, bpp_or_bpp_x16)?;
+    let (wm_adjust, wm_min) = watermark_limits(increased_watermark_limits);
     let dsc_factor: u64 = if enable_dsc { 16 } else { 1 };
     let lane_data_rate = dp14_lane_data_rate_bytes_per_sec(rate_10m, enable_fec);
     let peak_data_rate = rate_10m * 1_000_000;
@@ -933,23 +1037,9 @@ pub fn calc_sst_watermark(
         return Err(DscError::WatermarkFailed);
     }
 
-    let tu_size: u64 = 64;
-    let precision: u64 = 100_000;
-    let ratio_den = dsc_factor
-        .checked_mul(8)
-        .and_then(|v| v.checked_mul(lane_data_rate))
-        .and_then(|v| v.checked_mul(lanes_u64))
-        .ok_or(DscError::InvalidParameter)?;
-    let pclk_depth = pclk_hz
-        .checked_mul(depth_u64)
-        .ok_or(DscError::InsufficientBandwidth)?;
-    let ratio_f =
-        mul_div_u64(pclk_depth, precision, ratio_den).ok_or(DscError::InsufficientBandwidth)?;
-    if ratio_f > precision {
-        return Err(DscError::InsufficientBandwidth);
-    }
-
-    let wm_f = (ratio_f * tu_size * (precision - ratio_f)) / precision;
+    let tu_size = SST_TU_SYMBOLS;
+    let precision = SST_PRECISION;
+    let (ratio_f, wm_f) = sst_link_fill(lane_data_rate, lanes_u64, dsc_factor, pclk_hz, depth_u64)?;
     let w0: i64 = (8 / lanes) as i64;
     let s_coeff: i64 = if enable_fec {
         if lanes == 1 {
