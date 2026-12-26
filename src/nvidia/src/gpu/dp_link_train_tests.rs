@@ -7,6 +7,9 @@ use crate::nvkms::modes::NvkmsModeTiming;
 use std::vec;
 use std::vec::Vec;
 
+/// What the AUX driver returns for a request the sink did not answer (`AuxError::HwError`).
+const UNANSWERED: NvStatus = NvStatus(crate::gpu::display::display_channels::NV_ERR_GENERIC);
+
 const SRC: SourceCaps = SourceCaps {
     max_rate: LinkRate::Hbr2,
     max_lanes: 4,
@@ -223,7 +226,7 @@ impl SimSink {
     fn answers(&mut self) -> Result<(), NvStatus> {
         if self.asleep > 0 {
             self.asleep -= 1;
-            return Err(crate::rmapi::status::GENERIC);
+            return Err(UNANSWERED);
         }
         Ok(())
     }
@@ -700,7 +703,7 @@ fn a_sink_that_never_wakes_leaves_the_source_alone() {
     let (pclk, bpp) = rgb888(&uhd60());
     assert_eq!(
         train_link(&mut sink, &SRC, pclk, bpp),
-        Err(TrainError::Hw(crate::rmapi::status::GENERIC))
+        Err(TrainError::Hw(UNANSWERED))
     );
     assert!(sink.log.is_empty());
 }
