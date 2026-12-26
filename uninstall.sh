@@ -129,7 +129,7 @@ if [ "$UNLOAD" = "1" ]; then
       fi
       if ! sudo umount "$f" 2>/dev/null; then
         echo "ERROR: could not unmount verified alias $f." >&2
-        echo "       A process still has it open. Stop the GPU users and rerun; 'sudo fuser -v -m $f' lists them." >&2
+        echo "       Check GPU users with 'sudo fuser -v /dev/nvidia*', stop them, and retry." >&2
         cleanup_failed=1
         continue
       fi

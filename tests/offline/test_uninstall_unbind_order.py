@@ -382,7 +382,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                 self.assertIn('manual alias cleanup incomplete', stderr)
                 self.assertNotIn('has open clients', stderr)
                 if alias_case == 'owned-busy':
-                    self.assertIn('fuser -v -m /dev/nvidia0', stderr)
+                    self.assertIn('fuser -v /dev/nvidia*', stderr)
 
     def test_remaining_lower_mount_blocks_device_handoff(self):
         _, stderr = self.exercise(modules=[CORE], alias_case='owned-stack',
