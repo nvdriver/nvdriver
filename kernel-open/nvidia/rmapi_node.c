@@ -6637,6 +6637,14 @@ bool nv_rs_rmapi_gtt_evict_enabled(void)
     return gtt && gtt_evict && PAGE_SIZE == 4096;
 }
 
+static bool lock_park;
+module_param(lock_park, bool, 0644);
+MODULE_PARM_DESC(lock_park, "Let other RM calls run while GSP-RM answers control 0x2080a0d1 (default: 0)");
+bool nv_rs_rmapi_lock_park_enabled(void)
+{
+    return READ_ONCE(lock_park);
+}
+
 bool nv_rs_rmapi_evict_mapped_enabled(void)
 {
     return gtt_evict_mapped && nv_rs_rmapi_gtt_evict_enabled();
@@ -13000,7 +13008,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    /* An allocation of video memory may release nv_rs_rmapi_lock in here for a while (stock divergence SD-278). */
+    /* An allocation of video memory (stock divergence SD-278) or, with lock_park, a control (SD-3145) may release
+     * nv_rs_rmapi_lock in here for a while. */
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &pp, &build_major);

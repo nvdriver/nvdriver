@@ -1077,6 +1077,9 @@ pub(crate) struct Ga10xGsp {
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
     stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
+    parked: fw::Parked,
+    /// The parked request's reply; allocated by the first one.
+    park_buf: Option<Bytes>,
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
@@ -2853,6 +2856,9 @@ impl Ga10xGsp {
                     return Err(ended.err().unwrap_or(ENODEV));
                 }
             };
+            if self.park_reply(&m) {
+                continue;
+            }
             let n = m.payload_len();
             if m.function == function {
                 let event = function >= 0x1000;
@@ -2904,6 +2910,11 @@ impl Ga10xGsp {
             self.flush_ecc_acks_in_poll();
         }
     }
+}
+
+/// A header that does not parse is no post: `recv` drops the message.
+fn head_is_post(head: &[u8]) -> bool {
+    fw::parse_reply_abi(head, RPC_ABI).is_ok_and(|r| r.function == function::EVENT_POST_EVENT)
 }
 
 impl fw::LargeRpcIo for Ga10xGsp {
@@ -3696,8 +3707,7 @@ impl Ga10xGsp {
         if self.msgq_head(timeout_us, &mut head)?.is_none() {
             return Ok(false);
         }
-        // a header that does not parse is no post: `recv` drops the message
-        if fw::parse_reply_abi(&head, RPC_ABI).is_ok_and(|r| r.function == function::EVENT_POST_EVENT) {
+        if head_is_post(&head) {
             return Err(self.no_posted_room(function, seq));
         }
         Ok(true)
@@ -3874,7 +3884,7 @@ impl Ga10xGsp {
                 Ok(Some(m)) => m,
                 Ok(None) | Err(_) => break,
             };
-            if self.take_stale(m.function, m.sequence) {
+            if self.park_reply(&m) || self.take_stale(m.function, m.sequence) {
                 continue;
             }
             if m.function >= 0x1000 {
@@ -3933,6 +3943,106 @@ impl Ga10xGsp {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         drained
+    }
+
+    /// Sends `tx` without waiting. The caller may then give the RM API node's lock away until [`Self::park_over`], and
+    /// takes the reply with [`Self::park_collect`]. `Err((_, false))`: not sent, so it goes the ordinary way.
+    #[inline(never)]
+    pub fn park_send(&mut self, function: u32, tx: &[u8]) -> Result<u32, (i32, bool)> {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        // two transports of one GPU that follow each other do not share them
+        static TICKETS: AtomicU32 = AtomicU32::new(0);
+        if self.rpc_refused() {
+            return Err((ENODEV, false));
+        }
+        if self.gmc || self.parked != fw::Parked::Free || tx.len() > fw::max_rpc_payload(RPC_ABI) {
+            return Err((EBUSY, false));
+        }
+        if self.park_buf.is_none() {
+            self.park_buf = Some(Bytes::zeroed(fw::MAX_ELEMENT_BYTES).map_err(|e| (e, false))?);
+        }
+        let seq = fw::LargeRpcIo::take_seq(self);
+        self.push(function, tx, seq).map_err(|e| (e, false))?;
+        let ticket = TICKETS.fetch_add(1, Relaxed);
+        let deadline_ns = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        self.parked = fw::Parked::Sent { ticket, function, seq, deadline_ns };
+        Ok(ticket)
+    }
+
+    /// Keeps the message in the element scratch when it is the parked request's reply.
+    fn park_reply(&mut self, m: &fw::RpcReply) -> bool {
+        let fw::Parked::Sent { ticket, .. } = self.parked else {
+            return false;
+        };
+        let Some(kept) = self.park_buf.as_mut().filter(|_| self.parked.is_reply(m.function, m.sequence)) else {
+            return false;
+        };
+        let len = m.payload_len().min(fw::MAX_ELEMENT_BYTES - fw::RPC_HEADER_BYTES);
+        // SAFETY: `elem` is `MAX_ELEMENT_BYTES` long, owned by this transport and apart from `park_buf`.
+        let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+        fw::copy(&mut kept.get()[..len], &elem[fw::RPC_HEADER_BYTES..][..len]);
+        self.parked = fw::Parked::Answered { ticket, result: m.result, len };
+        true
+    }
+
+    /// Reads what GSP-RM has queued, at most 64 messages, without waiting. `true` once `ticket` was answered or is not
+    /// here, or GSP-RM will not answer it. A reply that is there counts also after the deadline or a loss: others may
+    /// have held the lock until then.
+    pub fn park_over(&mut self, ticket: u32) -> bool {
+        let ended = !self.parked.pending(ticket, now_ns()) || self.rpc_refused();
+        for _ in 0..64 {
+            if !self.parked.is_sent(ticket) {
+                return true;
+            }
+            if !self.posted_room() {
+                let mut head = [0u8; MSGQ_HEAD_BYTES];
+                if self.msgq_head(0, &mut head).is_ok_and(|h| h.is_some()) && head_is_post(&head) {
+                    // the event pass empties the ring while the lock is free
+                    // SAFETY: as in `flush_new_ecc_acks`.
+                    unsafe { nv_rs_rmapi_engine_events_later() };
+                    return ended;
+                }
+            }
+            let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
+            match self.recv(0) {
+                Ok(Some(m)) => {
+                    if !self.park_reply(&m) && !self.take_stale(m.function, m.sequence) && m.function >= 0x1000 {
+                        let _ = self.event(&m);
+                        self.flush_ecc_acks_in_poll();
+                    }
+                }
+                // a malformed message was dropped, and the reply may be behind it
+                Ok(None) if self.shm_rd32(self.queues.msgq_read_ptr()) != rptr => {}
+                Ok(None) => return ended,
+                Err(_) => return true,
+            }
+        }
+        ended || !self.parked.is_sent(ticket)
+    }
+
+    /// Ends `ticket`: its reply, `(rpc_result, reply bytes)` with up to `rx.len()` copied, or why there is none.
+    /// `None` when it is not here.
+    #[inline(never)]
+    pub fn park_collect(&mut self, ticket: u32, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
+        Some(match self.parked.take(ticket)? {
+            fw::Parked::Answered { result, len, .. } => {
+                let n = len.min(rx.len());
+                fw::copy(&mut rx[..n], &self.park_buf.as_mut()?.get()[..n]);
+                Ok((result, len))
+            }
+            fw::Parked::Sent { function, seq, deadline_ns, .. } => {
+                self.mark_stale(function, seq);
+                if self.rpc_refused() {
+                    Err(ENODEV)
+                } else if now_ns() < deadline_ns {
+                    Err(EIO)
+                } else {
+                    self.rpc_timed_out();
+                    Err(ETIMEDOUT)
+                }
+            }
+            fw::Parked::Free => return None,
+        })
     }
 
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
@@ -5447,6 +5557,7 @@ impl Ga10xGsp {
             self.booter_load(meta_dma)?;
         }
         self.running = true;
+        self.parked = fw::Parked::Free;
         if self.gmc {
             return self.init_gmc(t0);
         }
@@ -5840,6 +5951,8 @@ impl Ga10xGsp {
             unsafe { nv_rs_clock_store_free(self.elem.cast()) };
             self.elem = ptr::null_mut();
         }
+        self.parked = fw::Parked::Free;
+        self.park_buf = None;
     }
 
     /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped and
@@ -7168,6 +7281,24 @@ impl Ga10xGsp {
         self.shm_rd32(self.queues.cmdq_write_ptr())
     }
 
+    /// Sets how many MSGQ pages GSP-RM has written; the old number.
+    pub(crate) fn test_replies_written(&mut self, pages: u32) -> u32 {
+        let at = self.queues.msgq_write_ptr();
+        let old = self.shm_rd32(at);
+        self.shm_wr32(at, pages).unwrap();
+        old
+    }
+
+    /// As a transport that was started again: it does not know the request.
+    pub(crate) fn test_forget_parked(&mut self) {
+        self.parked = fw::Parked::Free;
+    }
+
+    /// `(a request is parked, one ever was, requests that timed out)`.
+    pub(crate) fn test_parked(&self) -> (bool, bool, u32) {
+        (self.parked != fw::Parked::Free, self.park_buf.is_some(), u32::from(self.rpc_timeouts))
+    }
+
     /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
     pub(crate) fn test_cmdq_payload(&mut self, page: u32, len: usize) -> std::vec::Vec<u8> {
         let off = fw::element_header_bytes(RPC_ABI) + fw::RPC_HEADER_BYTES;
@@ -7612,6 +7743,43 @@ fn test_pci_remove(pci: *mut c_void) {
     }
     // SAFETY: the callers pass a handle of [`with_test_pci`] or [`with_test_gmc_pci`]
     unsafe { fixture_pci_remove(pci) };
+}
+
+/// A parked request's reply that is in the queue counts, also behind a malformed message, with the ring of posted events
+/// full, after the deadline, or from a GPU that is lost by now.
+#[cfg(test)]
+#[test]
+fn a_parked_reply_that_is_there_counts() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_clock_advance(ns: u64);
+    }
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    for (fatal, late_ns) in [(false, 0), (true, 0), (false, RPC_TIMEOUT_MS * 1_000_000)] {
+        with_test_rm_replies(&[(control, &[1; 8]), (control, &[2; 8])], |gsp| {
+            // the page count before it stays good: the message can be skipped
+            let rpc_header = gsp.queues.msgq_entry(0) + fw::element_header_bytes(RPC_ABI) as u64;
+            gsp.shm_write(rpc_header, &[0xff; fw::RPC_HEADER_BYTES]).unwrap();
+            gsp.rpc_seq = 1;
+            let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+            assert_eq!(gsp.park_send(control, &[0; 8]), Err((EBUSY, false)), "one at a time");
+            gsp.posted_count = POSTED_EVENT_RING as u16;
+            gsp.fatal = fatal;
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(late_ns) };
+            assert!(gsp.park_over(ticket));
+            let mut reply = [0u8; 8];
+            assert_eq!(gsp.park_collect(ticket, &mut reply), Some(Ok((0, 8))), "fatal {fatal}, late {late_ns}");
+            assert_eq!(reply, [2; 8]);
+            assert_eq!(gsp.park_collect(ticket, &mut reply), None);
+            assert_eq!(gsp.test_parked(), (false, true, 0));
+            gsp.posted_count = 0;
+        });
+    }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
 }
 
 /// A GPU that is gone and a GSP-RM marked fatal get no RPC, and every wait for GSP-RM ends soon after, not at its
