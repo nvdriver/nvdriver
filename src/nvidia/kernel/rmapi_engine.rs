@@ -7422,14 +7422,14 @@ impl LiveEngine {
     /// ([`nv_rs_core::gpu::gv100_gr_halt`]): preempts the runlist, so that no PBDMA holds or loads the context
     /// of another program (it would lose its channel to the reset, Xid 32), and halts the SMs, so that none
     /// still stores to memory. Returns the `DBGR_CONTROL0` word for [`Self::gv100_resume_sms`], whether all
-    /// SMs halted, and whether no PBDMA has a channel loaded. An SM with an MMU fault pending never halts. The
+    /// SMs halted, and whether the preempt went out and no PBDMA has a channel loaded. An SM with an MMU fault pending never halts. The
     /// reset clears the stop trigger.
     #[inline(never)]
     fn gv100_halt_gr0(&mut self) -> (Option<u32>, bool, bool) {
         use nv_rs_core::gpu::gv100_gr_halt as halt;
         // An idle SM halts at once, a running one within 2 ms (measured).
         const HALT_LIMIT_US: u32 = 20_000;
-        self.wr32(RUNLIST_PREEMPT_REG, 1);
+        let preempted = self.pci_write32_checked(RUNLIST_PREEMPT_REG, 1).is_ok();
         // The word of an earlier halt that is not over is the one to go back to.
         let control = self
             .read_pri_register(halt::SM0_DBGR_CONTROL0)
@@ -7445,8 +7445,9 @@ impl LiveEngine {
         let halted = stopped
             && wait_while(HALT_LIMIT_US, || halt::sm_running(|reg| self.read_pri_register(reg)))
                 == status::OK;
-        let unloaded =
-            wait_while(HALT_LIMIT_US, || halt::pbdma_loaded(0, |reg| self.read_pri_register(reg)))
+        // Without the preempt, a PBDMA that is idle now can load a channel at any time.
+        let unloaded = preempted
+            && wait_while(HALT_LIMIT_US, || halt::pbdma_loaded(0, |reg| self.read_pri_register(reg)))
                 == status::OK;
         (control, halted, unloaded)
     }
@@ -7614,7 +7615,7 @@ impl LiveEngine {
             // without a look at the context; else it must be there and of the group.
             let must_see_ours = only_halted || !allow_shared_gr_reset;
             let ctx_after = self.read_pri_register(0x40_9b00);
-            let still_there = is_faulting_context.is_none_or(|is_ours| {
+            let still_there = is_faulting_context.map_or(!must_see_ours, |is_ours| {
                 ctx_after.map_or(!must_see_ours, |ctx| {
                     nv_rs_core::gpu::gr_golden::rc_may_reset_gr(ctx, is_ours)
                         && (!must_see_ours || ctx & 0x8000_0000 != 0)
@@ -28027,11 +28028,67 @@ mod tests {
                 (u64::from(halt::SM0_DBGR_CONTROL0), 0x1c00),
                 (u64::from(halt::SM0_DBGR_STATUS0), 0x11),
                 (u64::from(halt::SM0_DBGR_STATUS0) + 0x80, 0x11),
+                (u64::from(halt::PBDMA_MAP), 1),
+                (u64::from(halt::PBDMA_STATUS), 0),
             ] {
                 m.plain_regs.insert(reg, value);
             }
         });
         eng
+    }
+
+    /// When the preempt of runlist 0 can't be written, or no PBDMA of it is found, idle PBDMAs prove nothing:
+    /// only the recovery of the sole occupant resets GR0 then.
+    #[test]
+    fn gr0_is_not_reset_beside_others_without_a_preempt_and_a_pbdma_to_look_at() {
+        use nv_rs_core::gpu::gv100_gr_halt as halt;
+        use nv_rs_core::rmapi::channel::Engine;
+        const OURS: u64 = 0x1_7c4a_8000;
+        for (preempt_fails, pbdma_map, unknown) in [(false, 1, false), (true, 1, true), (false, 0, true)] {
+            for (is_teardown, sole) in [(true, false), (true, true), (false, false), (false, true)] {
+                let case = format!("{preempt_fails} {pbdma_map} {is_teardown} {sole}");
+                let mock = MockPraminGuard::install();
+                let mut eng = gr0_halt_test_engine(&mock, OURS);
+                mock.with(|m| {
+                    m.plain_regs.insert(u64::from(halt::PBDMA_MAP), pbdma_map);
+                    if preempt_fails {
+                        m.fail_reg_writes.push(RUNLIST_PREEMPT_REG);
+                    }
+                    m.reg_writes.clear();
+                });
+                // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+                unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+                let done = if is_teardown {
+                    eng.rc_reset_stuck_gr0(sole, &|inst| inst == OURS)
+                } else {
+                    eng.rc_recover_preempt_timeout_for_context(0x100, 0, sole, &|inst| inst == OURS)
+                };
+                let reset = !unknown || (sole && !is_teardown);
+                assert_eq!(done, reset, "{case}");
+                // SAFETY: as above.
+                assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, u32::from(reset), "{case}");
+                let resumed = (u64::from(halt::SMS_DBGR_CONTROL0), 0x4000_1c00);
+                assert_eq!(mock.with(|m| m.reg_writes.contains(&resumed)), !reset, "{case}");
+                assert_eq!(mock.with(|m| m.sched_disabled & 1), 0, "{case}");
+            }
+        }
+    }
+
+    /// A recovery that names no context resets GR0 only as sole occupant of the runlist.
+    #[test]
+    fn a_recovery_without_a_context_to_look_for_resets_only_alone() {
+        use nv_rs_core::rmapi::channel::Engine;
+        const OURS: u64 = 0x1_7c4a_8000;
+        for sole in [false, true] {
+            let mock = MockPraminGuard::install();
+            let mut eng = gr0_halt_test_engine(&mock, OURS);
+            // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+            unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+            eng.rc_recover_preempt_timeout(0x100, 0, sole);
+            // SAFETY: as above.
+            assert_eq!(unsafe { nv_rs_test_gr_reset_calls() }, u32::from(sole));
+            assert_eq!(mock.with(|m| m.sched_disabled & 1), 0, "{sole}");
+        }
     }
 
     /// The teardown of a group that is not on GR0 resets nothing, and leaves the pending faults of the
@@ -28291,27 +28348,7 @@ mod tests {
             [(0x8000_1c01, &[(bcast, 0x1c00), (bcast, 0x4000_1c00)][..]), (0x1c00, &[][..])]
         {
             let mock = MockPraminGuard::install();
-            let mut eng = LiveEngine::new();
-            eng.active = true;
-            eng.gpu_id = 0x100;
-            eng.pci = mock.pci();
-            eng.arch_mode = EngineArchMode::VoltaGv100;
-            mock.with(|m| {
-                for (reg, value) in [
-                    (0x40_9b00, 0x8000_0000 | (INST >> 12) as u32),
-                    (0x40_0700, 0x0124_2081),
-                    (0x2640, 0x9000_d000),
-                    (TSG_PREEMPT_REG, 0),
-                    (0x2284, 0),
-                    (u64::from(halt::FECS_FS), 1),
-                    (u64::from(halt::GPC0_FS_GPC), 1),
-                    (u64::from(halt::SM0_DBGR_CONTROL0), 0x1c00),
-                    (u64::from(halt::SM0_DBGR_STATUS0), 0x11),
-                    (u64::from(halt::SM0_DBGR_STATUS0) + 0x80, 0x11),
-                ] {
-                    m.plain_regs.insert(reg, value);
-                }
-            });
+            let mut eng = gr0_halt_test_engine(&mock, INST);
             // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
             unsafe { nv_rs_test_gr_reset_arm(true, -115) };
             assert!(!eng.rc_reset_stuck_gr0(false, &|inst| inst == INST));
@@ -28398,6 +28435,7 @@ mod tests {
         mock.with(|m| {
             m.sched_disabled = 0;
             m.plain_regs.insert(0x40_9b00, fault_ctx_word);
+            m.plain_regs.insert(u64::from(nv_rs_core::gpu::gv100_gr_halt::PBDMA_MAP), 1);
             m.plain_regs.insert(0x40_0700, 0x0124_2081);
             m.plain_regs.insert(0x2640, 0x9009_d009);
             m.plain_regs.insert(TSG_PREEMPT_REG, 0);

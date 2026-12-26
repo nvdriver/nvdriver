@@ -3669,7 +3669,7 @@ pub(crate) unsafe fn stop_channel_context(
 /// Ends the kernel of a group that did not leave GR0 in time, while its memory is still mapped: turns the
 /// group off for good, halts the SMs and resets GR0 (`LiveEngine::rc_reset_stuck_gr0`). Without it the
 /// kernel runs on until it faults on what UVM unmapped (Xid 31). When the SMs do not halt there is no
-/// reset, and the unmap and RC end the kernel as before (stock divergence SD-258).
+/// reset, and the unmap and RC end the kernel as before (stock divergence SD-2960).
 /// `going` is the GPU and the RM VA space that UVM tears down. A channel that does not run there is left alone:
 /// its group may live on.
 #[cfg(not(nv_rs_edu_guest))]

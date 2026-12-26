@@ -69,6 +69,9 @@ fn only_the_pbdmas_of_the_runlist_count() {
     }
     regs.remove(&PBDMA_STATUS);
     assert_eq!(pbdma_loaded(0, |reg| regs.get(&reg).copied()), None);
+    // No PBDMA serves runlist 4, or none at all: nothing was checked.
+    assert_eq!(pbdma_loaded(4, |reg| regs.get(&reg).copied()), None);
+    assert_eq!(pbdma_loaded(0, |_| Some(0)), None);
     // A fault word is no answer, also where its bits would say "not of this runlist" or "not loaded".
     regs.insert(PBDMA_STATUS, 0);
     assert_eq!(pbdma_loaded(0, |reg| regs.get(&reg).copied()), Some(false));

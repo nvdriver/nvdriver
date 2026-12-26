@@ -1505,7 +1505,7 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
-### SD-258: a GV100 kernel that outlives its program is ended by a GR0 reset, not by a compute preempt
+### SD-2960: a GV100 kernel that outlives its program is ended by a GR0 reset, not by a compute preempt
 
 - **Stock**: 580.178.04 runs CUDA on a V100 with compute-instruction-level preemption (CILP): the group preempt of UVM's channel stop saves the kernel in the middle of an instruction stream and completes, and UVM then unmaps (`docs/FIELD-REPORT-v100-sxm2-stock-baseline.md`; no Xid after a kill [O]).
 - **nvdriver**: without CILP a running kernel does not leave GR0 in 100 ms (TIMEOUT 0x65). When all channels of the GPU VA space stop for good, `recover_stuck_group` checks that the channel runs in the RM VA space of that GPU VA space, turns the group off, preempts runlist 0, raises the stop trigger of all SMs, and resets GR0 once every SM reports `LOCKED_DOWN`, no PBDMA of the runlist has a context loaded and GR0 still has a context of the group. Without that confirmation there is no reset, and UVM unmaps under the running kernel as before. The recovery of a channel halts the SMs too, but resets GR0 also when they do not halt (with an MMU fault pending they never do); while a PBDMA has a context loaded it resets GR0 only if no other group is on the runlist.
