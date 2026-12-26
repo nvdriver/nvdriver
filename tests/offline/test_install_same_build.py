@@ -14,12 +14,12 @@ class SameBuildTests(unittest.TestCase):
             tmp = Path(d)
             (tmp / "readelf").write_text(f"#!/bin/sh\nprintf '%s' '{readelf_output}'\n")
             (tmp / "readelf").chmod(0o755)
-            (tmp / "module/notes").mkdir(parents=True)
+            (tmp / "sys/module/notes").mkdir(parents=True)
             if loaded_id is not None:
                 header = b"".join(n.to_bytes(4, "little") for n in (4, len(loaded_id), 3)) + b"GNU\0"
-                (tmp / "module/notes/.note.gnu.build-id").write_bytes(header + loaded_id)
-            script = 'set -euo pipefail; PATH="$1:$PATH"; . "$2"; nvdriver_same_build x.ko "$1/module"'
-            return subprocess.run(["bash", "-c", script, "bash", d, str(ROOT / "tools/install_host_helpers.sh")],
+                (tmp / "sys/module/notes/.note.gnu.build-id").write_bytes(header + loaded_id)
+            script = 'set -euo pipefail; PATH="$1:$PATH"; . "$2"; nv_rs_module_runs_file module x.ko "$1/sys"'
+            return subprocess.run(["bash", "-c", script, "bash", d, str(ROOT / "tools/desktop_release.sh")],
                                   capture_output=True).returncode
 
     def test_the_same_build_passes(self):
@@ -28,12 +28,12 @@ class SameBuildTests(unittest.TestCase):
     def test_another_build_with_the_same_c_sources_fails(self):
         self.assertEqual(self.run_check(bytes(20)), 1)
 
-    def test_a_module_without_a_build_id_is_left_to_srcversion(self):
-        self.assertEqual(self.run_check(None), 0)
-        self.assertEqual(self.run_check(ID, readelf_output=""), 0)
+    def test_a_missing_build_id_is_not_verified(self):
+        self.assertNotEqual(self.run_check(None), 0)
+        self.assertNotEqual(self.run_check(ID, readelf_output=""), 0)
 
     def test_install_runs_the_check(self):
-        self.assertIn("nvdriver_same_build kernel-open/nvidia_rs.ko /sys/module/nvidia_rs ||",
+        self.assertIn("nv_rs_module_runs_file nvidia_rs kernel-open/nvidia_rs.ko ||",
                       (ROOT / "install.sh").read_text())
 
 

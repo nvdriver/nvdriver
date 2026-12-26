@@ -17,6 +17,8 @@ fi
 
 # shellcheck source=tools/install_host_helpers.sh
 source tools/install_host_helpers.sh
+# shellcheck source=tools/desktop_release.sh
+source tools/desktop_release.sh
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -830,8 +832,8 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   exit 1
 }
-nvdriver_same_build kernel-open/nvidia_rs.ko /sys/module/nvidia_rs || {
-  echo "ABORT: loaded nvidia_rs is an older build than the freshly built module (build ID differs); unload it or reboot" >&2
+nv_rs_module_runs_file nvidia_rs kernel-open/nvidia_rs.ko || {
+  echo "ABORT: cannot verify loaded nvidia_rs matches the freshly built module (build ID missing or different); check the loaded module or reboot" >&2
   exit 1
 }
 # Only report successful binding when the explicit single-device target
