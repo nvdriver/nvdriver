@@ -4502,8 +4502,10 @@ fn ga10x_dma_map_call_sites_use_the_read_only_decision() {
     let native = fn_body(engine, "map_rm_default_sysmem");
     assert!(native.contains("page_count, read_only, true, false,"));
     let with_flags = fn_body(engine, "map_rm_default_sysmem_with_flags");
+    // The trailing `true` is the caller's statement that it ensured this engine's own default root,
+    // which is the one number a colliding host registration cannot answer for.
     assert!(flat(with_flags)
-        .contains("start_page, page_count, 0, read_only, volatile, restore_sparse, )"));
+        .contains("start_page, page_count, 0, read_only, volatile, restore_sparse, true, )"));
     let in_pdb = fn_body(engine, "map_sysmem_in_pdb_full");
     assert!(flat(in_pdb).contains("APERTURE_SYSMEM_COHERENT, pte_kind, read_only, volatile, )"));
 }
