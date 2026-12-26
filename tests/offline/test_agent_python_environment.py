@@ -14,6 +14,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
         setup = json.loads((ROOT / ".agents/environment.json").read_text())["install"]
         self.assertNotIn("PIP_BREAK_SYSTEM_PACKAGES", setup)
         self.assertIn('SCARF_ANALYTICS=false npm install -g --prefix "$HOME/.local" gitnexus@1.6.3', setup)
+        self.assertIn("python3 -I -c 'import fcntl, json,", setup)
         start = setup.index('PIP_CONFIG_FILE=/dev/null python3 -I -m venv --upgrade "$PWD/target/agent-venv";')
         end = setup.index('; need_gitnexus=0;', start)
         fragment = setup[start:end]
