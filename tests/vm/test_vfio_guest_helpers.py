@@ -3770,6 +3770,18 @@ class SignalPolicyTests(unittest.TestCase):
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
             self.assertEqual(cm.exception.pid, started[0])
 
+    def _wait_ready(self, ready: Path, pids: list | None = None):
+        """on_start callback: record the child's PID, then wait until the child has created `ready`."""
+        def wait(pid):
+            if pids is not None:
+                pids.append(pid)
+            for _ in range(200):
+                if ready.exists():
+                    return
+                time.sleep(0.02)
+            self.fail("child never installed SIGTERM handler")
+        return wait
+
     def test_late_log_write_failure_keeps_returned_output_matching_log_file(self) -> None:
         import hashlib
         with tempfile.TemporaryDirectory() as td:
@@ -3813,18 +3825,11 @@ class SignalPolicyTests(unittest.TestCase):
                 def __exit__(self, *a):
                     return self._f.__exit__(*a)
 
-            def wait_ready(_pid):
-                for _ in range(200):
-                    if ready.exists():
-                        return
-                    time.sleep(0.02)
-                self.fail("child never installed SIGTERM handler")
-
             digest = hashlib.sha256()
             with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: EnospcOnLate(real_fdopen(fd, *a, **k))), \
                  mock.patch.object(vfio.time, "monotonic", lambda: real_monotonic() + clock_bump[0]):
                 out, _rc, timed_out = vfio.run_qemu_streaming(
-                    [sys.executable, "-c", script], log_path, 10.0, digest=digest, on_start=wait_ready,
+                    [sys.executable, "-c", script], log_path, 10.0, digest=digest, on_start=self._wait_ready(ready),
                 )
             self.assertTrue(timed_out)
             persisted = log_path.read_bytes()
@@ -3868,14 +3873,6 @@ class SignalPolicyTests(unittest.TestCase):
                 def __exit__(self, *a):
                     return self._f.__exit__(*a)
 
-            def wait_ready(pid):
-                started.append(pid)
-                for _ in range(200):
-                    if ready.exists():
-                        return
-                    time.sleep(0.02)
-                self.fail("child never installed SIGTERM handler")
-
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.25), \
                     mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.1), \
                     mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
@@ -3883,7 +3880,7 @@ class SignalPolicyTests(unittest.TestCase):
                 with self.assertRaises(vfio.QemuStillRunning):
                     vfio.run_qemu_streaming(
                         [sys.executable, "-c", script], p / "l.log", 0.2,
-                        on_start=wait_ready,
+                        on_start=self._wait_ready(ready, started),
                     )
             self.assertEqual(late_writes, [])
 
