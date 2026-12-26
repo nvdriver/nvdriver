@@ -16,6 +16,7 @@ cublas_include=${CUBLAS_INCLUDE_DIR:-$cuda/include}
 curand_include=${CURAND_INCLUDE_DIR:-$cuda/include}
 math_lib=${CUDA_MATH_LIB_DIR:-$cuda/lib64}
 mkdir -p "$out"
+rm -f "$out/SHA256SUMS" "$out/SHA256SUMS.new"
 
 "$nvcc" "$@" -O2 -arch=sm_61 --cudart=static -I"$cudart_include" -L"$cudart_lib" \
     "$repo/tests/p4/p4_smoke.cu" -o "$out/p4_smoke"

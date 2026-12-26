@@ -145,6 +145,10 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
     def test_build_payloads_fails_closed_on_compiler_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
+            out_dir = tmp / "out"
+            out_dir.mkdir()
+            (out_dir / "SHA256SUMS").write_text("stale manifest\n", encoding="utf-8")
+            (out_dir / "SHA256SUMS.new").write_text("stale temp\n", encoding="utf-8")
             log = tmp / "invocations.log"
             nvcc = tmp / "fake-nvcc"
             cc = tmp / "fake-cc"
@@ -156,7 +160,9 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
                 env=self._build_env(tmp, nvcc, cc),
             )
             self.assertEqual(res.returncode, 42)
-            self.assertFalse((tmp / "out" / "SHA256SUMS").exists())
+            self.assertTrue((out_dir / "p4_smoke").is_file())
+            self.assertFalse((out_dir / "SHA256SUMS").exists())
+            self.assertFalse((out_dir / "SHA256SUMS.new").exists())
 
 
 if __name__ == "__main__":
