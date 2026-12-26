@@ -2232,6 +2232,23 @@ a new entry starts at SD-26.
   `kms_release_retained_mem_list`), `kernel-open/nvidia/modeset_iface_exports.c` (`nv_rs_modeset_sysmem_park`).
 - **Status:** open.
 
+### SD-42: a CRC stop that did not complete is retried before the next capture
+- **Stock:** `nvReadCRC32Evo` (580.178.04 `nvkms-evo.c:9399`) allocates a notifier per query, starts and stops the
+  capture with one synchronous update each, and always frees the notifier. When an update's completion is lost,
+  `EvoCheckNotifier` logs "Lost display notification" (`nvkms-dma.c:316`) and goes on as if it had completed. There
+  is no retry.
+- **nvdriver:** each head keeps one notifier buffer for all queries. A stop whose completion was not seen leaves the
+  head marked, and the next query repeats the stop first. Until one is confirmed, no capture starts, the buffer is
+  not cleared, and the query fails with `-ETIMEDOUT`. All waits of one query, retries included, share the 9 s that
+  stock's three waits can take; past that an update counts as not completed.
+- **Why:** an armed head writes an entry per frame without limit, so clearing or re-arming a buffer that may still
+  be written corrupts the next result.
+- **Stock's likely reason:** guess: a lost notification was treated as cosmetic, for a debug query.
+- **Suspect it when:** CRC reads keep failing on one head after a single timeout. dmesg:
+  `pending CRC stop still not FINISHED; not capturing`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_capture_crc32`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
