@@ -7268,6 +7268,32 @@ pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
 static GP10X_TELEMETRY: nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetryTable =
     nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetryTable::new();
 
+/// The telemetry of a GP10x as it is now. Tells `f` whether the Boost 3.0 governor runs.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn follow_gp10x_telemetry(
+    f: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+) -> nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetrySnapshot {
+    let now = GP10X_TELEMETRY.snapshot(gpu_id, crate::clock::LinuxClock.monotonic_ns());
+    if nv_rs_core::gpu::gp10x_boost3::boost3_in_scope(f.boot0, f.pci_device_id) {
+        f.follow_boost3_governor(&now);
+    }
+    now
+}
+
+/// Brings up to date what the power policy controls answer from: the limits of the VBIOS, and the governor of a
+/// GP10x. `nvidia-smi -pl` can come before the worker's first telemetry tick, but not before the governor's first sample.
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_power_policy_facts(f: &mut nv_rs_core::rmapi::gpu::GpuFacts, gpu_id: u32) {
+    if let Some(limits) = gpu_vbios_power_limits(gpu_id) {
+        f.set_vbios_pwr_limits(limits);
+    } else {
+        f.clear_vbios_pwr_limits();
+    }
+    let _ = follow_gp10x_telemetry(f, gpu_id);
+}
+
 /// Publishes validated GP10x PTHERM VID PWM calibration for live BAR0 voltage readback.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -7697,10 +7723,7 @@ unsafe fn update_live_telemetry_with_guard(
             nv_rs_core::gpu::telemetry_validity::sampled_state(f.mclk_state, mclk_khz, mclk_state);
         let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
         f.live_video_util = hw_util.map(|util| util.video).unwrap_or_default();
-        let cached = GP10X_TELEMETRY.snapshot(gpu_id, crate::clock::LinuxClock.monotonic_ns());
-        if boost3_scope {
-            f.follow_boost3_governor(&cached);
-        }
+        let cached = follow_gp10x_telemetry(f, gpu_id);
         if boost3_scope
             && hw_volt_uv.is_none()
             && !((500_000..=1_200_000).contains(&cached.volt_uv))
@@ -7915,6 +7938,30 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_mmio_disable();
         fixture_pci_close(pci);
+    }
+}
+
+/// `nvidia-smi -pl` right after the driver loaded: the governor has published its first sample, but no telemetry tick
+/// has copied it into the facts yet. A GPU without Boost 3.0 gets no governor from such a sample.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn a_power_policy_control_sees_the_governor_before_the_first_telemetry_tick() {
+    let _engines = lock_test_engine_pool();
+    let test = test_rmapi_node();
+    let cards = [(0x5e, 0x1b81, 0x1340_00a1, true), (0x5f, 0x1c82, 0x1370_00a1, false)];
+    for (bus, device, boot0, boost3) in cards {
+        let gpu = add_test_gpu(test.node, bus, device, boot0);
+        // SAFETY: the test owns the node, and no other reference into it lives here.
+        let facts = unsafe { (*test.node).gpus.facts_mut(gpu) }.unwrap();
+        refresh_power_policy_facts(facts, gpu);
+        assert!(!facts.has_power_governor(), "{device:#x}");
+        let now = crate::clock::LinuxClock.monotonic_ns();
+        assert!(GP10X_TELEMETRY.publish_power_volt(gpu, 0, 41_000, 180_000, now));
+        refresh_power_policy_facts(facts, gpu);
+        assert_eq!(facts.has_power_governor(), boost3, "{device:#x}");
+        GP10X_TELEMETRY.clear(gpu);
+        refresh_power_policy_facts(facts, gpu);
+        assert!(!facts.has_power_governor(), "{device:#x}");
     }
 }
 
@@ -16225,11 +16272,7 @@ unsafe fn execute(
                                 | 0x2080_e61e
                         ) {
                             if let Some(f) = (&mut *node).gpus.facts_mut(target_gpu) {
-                                if let Some(limits) = gpu_vbios_power_limits(target_gpu) {
-                                    f.set_vbios_pwr_limits(limits);
-                                } else {
-                                    f.clear_vbios_pwr_limits();
-                                }
+                                refresh_power_policy_facts(f, target_gpu);
                             }
                         }
                         if matches!(
