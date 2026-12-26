@@ -1,8 +1,7 @@
 //! Stops GPU work on a GV100 after a power-balancing or PMU fault.
 //!
 //! Nothing here talks to the PMU or takes a lock; the caller lowers the clock and sets the
-//! runlist fault hold before calling [`stop_runlists`]. Wired into the runtime tick by a later
-//! change.
+//! runlist fault hold before calling [`stop_runlists`].
 
 use super::{
     bar0_poll::is_pri_fault_word,

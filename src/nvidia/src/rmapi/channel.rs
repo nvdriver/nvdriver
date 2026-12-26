@@ -5487,13 +5487,14 @@ impl<A: RmAlloc> Table<A> {
         self.live_instance_tsg(gpu, instance_address).is_some()
     }
 
-    /// Visits one enabled live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
+    /// Visits one enabled or unconfirmed live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
     pub fn each_running_group(&mut self, gpu: u32, xid: u32, visit: &mut dyn FnMut(u64) -> bool) {
         let live = |c: &Channel| Self::is_live_rc_channel(c, gpu, c.instance.address);
+        let needs_stop = |c: &Channel| c.enabled || c.recovery_unconfirmed;
         for idx in 0..self.channels.len() {
             let Some((cl, gr, inst)) = self.channels.as_slice()[idx]
                 .as_ref()
-                .filter(|c| c.enabled && live(c))
+                .filter(|c| needs_stop(c) && live(c))
                 .map(|c| (c.client, c.group, c.instance.address))
             else {
                 continue;
@@ -5502,7 +5503,7 @@ impl<A: RmAlloc> Table<A> {
                 s.as_ref().is_some_and(|o| {
                     live(o)
                         && (o.client, o.group) == (cl, gr)
-                        && (o.fault_rc_queued.is_some() || (o.enabled && i < idx))
+                        && (o.fault_rc_queued.is_some() || (needs_stop(o) && i < idx))
                 })
             });
             if !covered
@@ -5514,12 +5515,21 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    fn fault_rc_matches(c: &Channel, gpu: u32, instance: u64, xid: u32) -> bool {
+        Self::is_live_rc_channel(c, gpu, instance) && c.fault_rc_queued == Some(xid)
+    }
+
+    pub fn has_fault_rc_queued(&self, gpu: u32, instance: u64, xid: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|c| Self::fault_rc_matches(c, gpu, instance, xid))
+    }
+
     /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
     pub fn clear_fault_rc_queued(&mut self, gpu: u32, instance_address: u64, xid: u32) -> bool {
         let mut live = self.channels.iter_mut().flatten();
-        let Some(ch) = live.find(|c| {
-            Self::is_live_rc_channel(c, gpu, instance_address) && c.fault_rc_queued == Some(xid)
-        }) else {
+        let Some(ch) = live.find(|c| Self::fault_rc_matches(c, gpu, instance_address, xid)) else {
             return false;
         };
         ch.fault_rc_queued = None;
@@ -9310,5 +9320,14 @@ mod unit_tests {
             (run(&mut t, true), run(&mut t, true).1),
             (([0x2000, 0, 0, 0], 1), 0)
         );
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.fail_disable_channel = Some(t.channel(1, 0x21).unwrap().id);
+        t.rc_recover_by_instance(&mut engine, &mut NoOs, 0, 0x3000, 62, 0)
+            .unwrap();
+        assert_eq!(run(&mut t, true), ([0x3000, 0, 0, 0], 1));
+        engine.fail_disable_channel = None;
+        t.rc_recover_by_instance(&mut engine, &mut NoOs, 0, 0x3000, 62, 0)
+            .unwrap();
+        assert_eq!(run(&mut t, true).1, 0);
     }
 }

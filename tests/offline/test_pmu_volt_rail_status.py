@@ -35,6 +35,8 @@ FUNCTIONS = [
     "pmu_handle_if_halted",
     "take_messages",
     "runtime_take_messages",
+    "runtime_fault_stop",
+    "runtime_clear_sched_fault_hold",
     "pmu_stage_volt_group",
     "pmu_encode_rpc_status",
     "pmu_finish_rpc_status",
@@ -255,11 +257,15 @@ def extract_production(bringup_path: Path) -> str:
     chunks.append(source[start:source.index("\n}", start) + 2])
     chunks.append(extract_tick(source))
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
-    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
+    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "#[derive(Clone, Copy, Default)]\nstruct FaultStopState {", "struct FanSession {", no_fan):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])
     start = source.index("    if field!(io, fan).is_none() {")
     chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
+    s_reopen = source.index("let ce_ready = ce_ready && {", source.index("let ce_ready = runtime_prepare_ce_and_video("))
+    e_reopen = source.index("if ce_ready {", s_reopen)
+    reopen = source[s_reopen:e_reopen].replace("unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) }", "1").replace("RuntimeHoldError::Startup", "crate::bar1_bringup::RuntimeHoldError::Startup")
+    chunks.append("fn reopen_gate(io: &mut PmuIo<'_, '_>, ce_ready: bool, runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> bool {\n" + reopen + "ce_ready\n}")
 
     # The fan start in the start-up, through the shared failure assignment after power polling.
     start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")

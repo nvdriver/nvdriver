@@ -1121,14 +1121,18 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
+fn nafll_locked<R: RegisterIo>(regs: &mut R, base: u32) -> bool {
+    let ctrl = rd(regs, base + NAFLL_OFF_CTRL);
+    !is_bus_error(ctrl) && (ctrl & NAFLL_LOCKED_MASK) == NAFLL_LOCKED_MASK
+}
+
 /// The requested NDIVs in [`NAFLLS`] order, or the base of the first NAFLL that is not locked or whose request is not
 /// a clock.
 fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
     let mut ndivs = [0u16; 4];
     let mut i = 0usize;
     while i < 4 {
-        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
-        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
+        if !nafll_locked(regs, NAFLLS[i]) {
             return Err(NAFLLS[i]);
         }
         let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
@@ -1205,6 +1209,29 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     let arrived = moved && ramp_naflls(regs, [x, n, s, to], [xbar, nvd, sys, to], delay_us);
     *pending = !arrived;
     (cur, arrived)
+}
+
+/// Lowers only the clocks for fault fallback, retaining any lower idle request (SD-3224).
+#[inline(never)]
+pub fn lower_gv100_p0_for_fault<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    mut delay: D,
+) -> Option<u16> {
+    if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
+        return None;
+    }
+    let from = read_gv100_gpc_nafll_ndiv(regs)
+        .filter(|n| (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(n))?;
+    let floor = MIN_SAFE_GPC_NDIV;
+    if from > floor {
+        lower_fabric(regs, floor, &mut delay);
+        if !ramp_single_gpc(regs, from, floor, &mut delay).1 {
+            return None;
+        }
+    }
+    nafll_locked(regs, NAFLL_GPC)
+        .then(|| read_gv100_gpc_nafll_ndiv(regs))?
+        .filter(|n| (MIN_IDLE_GPC_NDIV..=floor).contains(n))
 }
 
 /// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
