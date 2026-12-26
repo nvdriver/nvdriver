@@ -29,7 +29,16 @@ machine as in the next section.
   (`src/nvidia/src/fifo/sw_method.rs`, `src/nvidia/src/rmapi/disp_sw.rs`, SD-283). PFIFO's stall interrupt is on for them
   on GP102, GP104, GP106 and GP107 (`gp102_events` bit 2, on by default), and the waits for a preempt or a runlist update
   take them too, because they hold the lock that the interrupt thread needs.
-- **Offline:** core tests 5517 pass, kernel unit tests 1074 pass, clippy clean.
+- **Third hardware run (367b6a95), no Xid, health fine throughout:** the first frames drawn by the GPU under `nvidia_rs`.
+  The EGL device test and the GBM test read back 4096 of 4096 pixels as expected. Two things were left:
+  - `vkCreateDevice` still failed. The third graphics queue adds a second graphics channel to a group that already runs,
+    and that `RM_ALLOC` was refused.
+  - glmark2-drm finished, but at one frame per 5 s (stock: 1839 FPS). `nvidia-drm` waited 5000 ms for a semaphore that held
+    its value (`nv_rs_semsurf_force_complete`): a frame ends with the channel's own interrupt method, PFIFO's `0x2100` bit 31,
+    which nothing enabled or read on Pascal.
+- **Next step, in the two commits after it:** a graphics channel may join a running group (43387a41), and `gp102_events`
+  delivers that interrupt as an event of the HOST engine (4606386b).
+- **Offline:** core tests 5519 pass, kernel unit tests 1075 pass, clippy clean.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
