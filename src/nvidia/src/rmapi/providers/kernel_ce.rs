@@ -146,10 +146,12 @@ impl CeMapping {
             pce2lce: [0; PCE_COUNT],
             grce: [0; GRCE_COUNT],
         };
-        for (dst, &src) in mapping.pce2lce.iter_mut().zip(&values[..PCE_COUNT]) {
-            *dst = src;
-        }
-        for (dst, &src) in mapping.grce.iter_mut().zip(&values[PCE_COUNT..]) {
+        for (dst, &src) in mapping
+            .pce2lce
+            .iter_mut()
+            .chain(&mut mapping.grce)
+            .zip(values)
+        {
             *dst = src;
         }
         Some(mapping)
