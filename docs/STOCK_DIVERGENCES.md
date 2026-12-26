@@ -420,8 +420,15 @@ a new entry starts at SD-26.
 - **Why**: One order for every record. Letting a later record pass the busy head would deliver subdevice notifications out of fault order and could hand a SINGLE action to the later fault instead of the waiting one; per-channel ordering alone would not prevent that. The wait ends with the unmap that made the memory busy.
 - **Stock's likely reason**: Stock has nothing to wait for: its notifier memory is mapped for CPU-RM, so the write cannot be refused.
 - **Suspect it when**: A client's RC notification (error notifier, error context DMA event, `NV2080_NOTIFIERS_RC_ERROR` on a subdevice) arrives late, after another client's channel faulted while a DMA unmap of its notifier memory was in progress; when the wait outlasts the Xid hold, the trace shows `RC: error notifier still busy, Xid lines no longer wait for it`.
-- **Code**: `src/nvidia/kernel/gsp_route.rs` (`write_rc_notifiers`, comment `stock divergence SD-32`), `src/nvidia/kernel/ga10x_gsp.rs` (`keep_rc_notify`, `RcXidHold`).
-- **Status**: Open.
+- **Code**: `src/nvidia/kernel/gsp_route.rs` (`write_rc_notifiers`), `src/nvidia/kernel/rmapi_memory.rs` (`wait_out_unmaps`), `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_wait_pending_unmap`).
+- **Status**: **Closed** by the commit that makes the RC notifier writes wait out the unmap. The only part of an unmap
+  that runs without `nv_rs_rmapi_alloc_lock` is its `dma_unmap_*` call (`nv_rs_rmapi_dma_map_unmap_hw`), which takes
+  none of the driver's locks and waits for nothing of it, so a write that finds its memory busy now sleeps until that
+  call ends (`wait_out_unmaps`) and is then made. Every record is handled in one go, in order, as in stock; the Xid
+  lines follow the writes without a hold, and the work-submit token and `SET_ERROR_NOTIFIER` writes, which share the
+  writer, no longer answer `BUSY_RETRY` either. The other kernel writes and compare-and-swaps into client memory
+  (`alloc_locked_kernel_write`, `alloc_locked_cmpxchg_u64`/`_u32`, used by the `0x00da` fast path and the GSP-RM
+  semaphore and notifier releases) wait the same way instead of giving up after about 1 ms.
 
 ### SD-118 — The RC error list stays empty on a GPU without GSP-RM
 
@@ -1923,8 +1930,7 @@ a new entry starts at SD-26.
 - **nvdriver**: a full teardown. Every program's channel gets `ROBUST_CHANNEL_PREEMPTIVE_REMOVAL` (45) in its error
   notifier and its listeners are woken, then GSP-RM's clients are freed, then GSP-RM is unloaded with `bInPMTransition`
   0. After the resume GSP-RM boots anew: OpenGL reports a guilty reset, CUDA returns an error, programs must start over.
-  A busy notifier (an overlapping DMA unmap) is waited for at most 100 ms over all channels (`RC_ALL_BUSY_MS`); then
-  the channel's listeners are woken without an error code. In normal operation the wait has no limit (SD-32).
+  A notifier busy with an overlapping DMA unmap is waited for, then written.
   When such a program exits, UVM gives its memory back without an unmap or an `UNSET_PAGE_DIRECTORY`, which the new
   GSP-RM could not confirm (`SysmemPageTree::lost_and_stopped`); after a stop that was not confirmed it stays held.
 - **Why**: nothing saves GSP-RM's state or the video memory yet.
@@ -2025,8 +2031,8 @@ a new entry starts at SD-26.
   - the driver's own copy channels (`uvm_kchan`, `ga10x_scrub`) get no code: nothing reads their notifiers, and a
     quarantined GPU takes no more work;
   - callbacks of kernel clients are queued, and normally dropped with the GPU's event state before they run;
-  - a busy notifier is waited for as in SD-48: at most 100 ms over all channels, then the listeners are woken without
-    an error code.
+  - a notifier busy with an overlapping DMA unmap is waited for as in SD-48, with no time limit, then written; the
+    listeners of a notifier that cannot be written are woken all the same, without an error code.
 - **Why**: the quarantine is the one place that knows of the loss and may not touch the GPU; callbacks cannot run under
   the RM API node lock, which it holds.
 - **Stock's likely reason**: every program should hear of the loss as soon as anything notices it.

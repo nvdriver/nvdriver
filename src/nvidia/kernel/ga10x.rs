@@ -2373,32 +2373,6 @@ impl Ga10xGpu {
         }
     }
 
-    /// A pass found the head of the RC queue busy at `now_ns`: whether the GPU's Xid lines still wait for it
-    /// (`Ga10xGsp::rc_busy_holds_xids`); `false` without GSP-RM state.
-    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
-        if self.gsp.is_null() {
-            return false;
-        }
-        // SAFETY: as in `pop_rc_notify`.
-        unsafe { (*self.gsp).rc_busy_holds_xids(now_ns) }
-    }
-
-    /// A pass wrote every queued RC without a busy write (`Ga10xGsp::rc_not_busy`).
-    pub(crate) fn rc_not_busy(&mut self) {
-        if !self.gsp.is_null() {
-            // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).rc_not_busy() };
-        }
-    }
-
-    /// Keeps the record [`Self::peek_rc_notify`] returned queued with its progress (`Ga10xGsp::keep_rc_notify`).
-    pub(crate) fn keep_rc_notify(&mut self, rc: crate::ga10x_gsp::RcNotify) {
-        if !self.gsp.is_null() {
-            // SAFETY: as in `pop_rc_notify`.
-            unsafe { (*self.gsp).keep_rc_notify(rc) };
-        }
-    }
-
     /// A channel was allocated with `alloc_seq` `last + 1`: the queued RCs reach no TSG member allocated from now on
     /// (`Ga10xGsp::limit_rc_notify_members`).
     pub(crate) fn limit_rc_notify_members(&mut self, last: u64) {
