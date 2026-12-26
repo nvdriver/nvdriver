@@ -120,8 +120,15 @@ static int leases;
 static int allocations;
 static int page_allocs;
 static int mappings;
+#define MAX_SYNC_LOG 512
+struct sync_call {
+    dma_addr_t addr;
+    size_t size;
+};
 static int sync_cpu_calls;
 static int sync_dev_calls;
+static struct sync_call sync_cpu_log[MAX_SYNC_LOG];
+static struct sync_call sync_dev_log[MAX_SYNC_LOG];
 static int calls;
 static int fail_at;
 static unsigned int max_alloc_order = 32;
@@ -304,6 +311,9 @@ static void dma_sync_single_for_cpu(struct device *dev, dma_addr_t addr,
 {
     assert(dev != NULL && addr != DMA_MAPPING_ERROR && size >= PAGE_SIZE && dir == DMA_BIDIRECTIONAL);
     pthread_mutex_lock(&mock_lock);
+    assert(sync_cpu_calls < MAX_SYNC_LOG);
+    sync_cpu_log[sync_cpu_calls].addr = addr;
+    sync_cpu_log[sync_cpu_calls].size = size;
     ++sync_cpu_calls;
     pthread_mutex_unlock(&mock_lock);
 }
@@ -313,6 +323,9 @@ static void dma_sync_single_for_device(struct device *dev, dma_addr_t addr,
 {
     assert(dev != NULL && addr != DMA_MAPPING_ERROR && size >= PAGE_SIZE && dir == DMA_BIDIRECTIONAL);
     pthread_mutex_lock(&mock_lock);
+    assert(sync_dev_calls < MAX_SYNC_LOG);
+    sync_dev_log[sync_dev_calls].addr = addr;
+    sync_dev_log[sync_dev_calls].size = size;
     ++sync_dev_calls;
     pthread_mutex_unlock(&mock_lock);
 }
@@ -435,8 +448,9 @@ static void test_fallback_and_fault_injection(void)
     for (size_t k = 0; k < idx; ++k) {
         u64 dma = 0;
         u64 sz = nv_rs_sleep_buffer_chunk(out, k, &dma);
-        unsigned char *base = nv_rs_sleep_buffer_at(out, chunk_start);
+        unsigned char *base = (unsigned char *)(uintptr_t)dma;
         assert(base != NULL);
+        assert(nv_rs_sleep_buffer_at(out, chunk_start) == base);
         for (u64 o = 0; o < sz; o += PAGE_SIZE)
             assert(nv_rs_sleep_buffer_at(out, chunk_start + o) == base + o);
         assert(nv_rs_sleep_buffer_at(out, chunk_start + sz - 1) == base + sz - 1);
@@ -464,6 +478,12 @@ static void test_fallback_and_fault_injection(void)
     assert(sync_dev_calls == (int)idx && sync_cpu_calls == 0);
     nv_rs_sleep_buffer_sync(out, true);
     assert(sync_dev_calls == (int)idx && sync_cpu_calls == (int)idx);
+    for (size_t k = 0; k < idx; ++k) {
+        u64 dma = 0;
+        u64 sz = nv_rs_sleep_buffer_chunk(out, k, &dma);
+        assert(sync_dev_log[k].addr == (dma_addr_t)dma && sync_dev_log[k].size == (size_t)sz);
+        assert(sync_cpu_log[k].addr == (dma_addr_t)dma && sync_cpu_log[k].size == (size_t)sz);
+    }
 
     nv_rs_sleep_buffer_free(out);
     assert_clean();
