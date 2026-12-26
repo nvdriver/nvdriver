@@ -2248,22 +2248,22 @@ fn the_clock_floor_is_logged_once_when_it_starts_and_once_when_it_ends() {
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let mut io = PmuIo::started(&state, &rpc);
     let mut expected = Vec::new();
-    // Nothing before the first failure, nor for each failed request.
-    for (held, line) in [
-        (false, false),
-        (false, false),
-        (true, true),
-        (true, false),
-        (true, false),
-        (false, true),
-        (false, false),
-        (true, true),
+    // Nothing before the first failure, nor for each failed request, nor for a clock that the floor does not lower.
+    for (unwatched, req_gpc, line) in [
+        (false, 172, None),
+        (true, 0, None),
+        (true, 74, None),
+        (true, 75, Some(true)),
+        (true, 172, None),
+        (true, 74, Some(false)),
+        (true, 172, Some(true)),
+        (false, 172, Some(false)),
+        (false, 172, None),
+        (true, 172, Some(true)),
     ] {
-        pmu_log_power_floor(&mut io, held);
-        if line {
-            expected.push((555_000, held));
-        }
-        FLOOR_LOGS.with(|logs| assert_eq!(*logs.borrow(), expected));
+        pmu_log_power_floor(&mut io, unwatched, req_gpc);
+        expected.extend(line.map(|held| (555_000, held)));
+        FLOOR_LOGS.with(|logs| assert_eq!(*logs.borrow(), expected, "{unwatched} {req_gpc}"));
     }
 }
 
@@ -3745,35 +3745,59 @@ fn a_start_without_a_power_reading_stays_at_the_floor() {
     }
 }
 
-/// The start and the ticks share one record of what was logged: each change gives one line, whoever sees it first.
+/// The start, the ticks and the teardown share one record of what was logged: each change gives one line, whoever sees it
+/// first.
 #[test]
-fn the_start_logs_its_clock_limit_and_a_reading_that_ends_it() {
-    runtime_case(693_750, |io| {
-        let logs = || FLOOR_LOGS.take();
-        let (start, end) = ((555_000, true), (555_000, false));
-        let mut gov = nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, 0);
+fn the_start_logs_its_clock_limit_and_a_reading_or_the_teardown_ends_it() {
+    let (start, end) = ((555_000, true), (555_000, false));
+    let logs = || FLOOR_LOGS.take();
+    let without_a_reading = |io: &mut PmuIo<'_, '_>| {
         watch_an_input(io);
-        assert_eq!((startup_gpc_within_power_cap(io, true, 172), logs()), (172, vec![]), "the CPU reads the power");
         io.copy_out_power = vec![(0, 100_000)];
         io.copy_out_read_fails = Some(0);
+    };
+    runtime_case(693_750, |io| {
+        without_a_reading(io);
+        assert_eq!((startup_gpc_within_power_cap(io, true, 172), logs()), (172, vec![]), "the CPU reads the power");
+        assert_eq!((startup_gpc_within_power_cap(io, false, 0), logs()), (0, vec![]), "no clock was asked for");
         let mut run = started(io, 750_000);
         assert_eq!(logs(), [start]);
-        seed_power_cap_gov(io, false, &mut gov, 74);
         seconds(io, &mut run, 1);
         assert_eq!(logs(), []);
-        // The last read before the first tick brings a reading back, and a tick loses it again.
+        // The operator takes the request back and asks again, or locks the clock at the floor and then above it. It counts
+        // at once, also while the card is idle.
+        let mut epoch = 0;
+        for gpu_pct in [100, 0] {
+            ask(|asked| asked.gpu_pct = gpu_pct);
+            seconds(io, &mut run, 4);
+            assert_eq!(logs(), []);
+            for (gpc_ndiv, max_ndiv, line) in [(0, 0, end), (172, 0, start), (172, 74, end), (172, 90, start)] {
+                epoch += 1;
+                let lock = GpcClockLock { min_ndiv: 0, max_ndiv }; // a minimum above the floor ends the idle state
+                ask(|asked| (asked.gpc_ndiv, asked.lock) = (gpc_ndiv, (lock, epoch)));
+                tick_once(io, &mut run);
+                assert_eq!(logs(), [line], "{gpu_pct} {gpc_ndiv} {max_ndiv}");
+            }
+        }
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
         io.copy_out_read_fails = None;
-        clock::NS.set(clock::NS.get() + 40 * S);
-        assert!(pmu_power_read(io).is_some());
-        seed_power_cap_gov(io, false, &mut gov, 74);
+        seconds(io, &mut run, 40);
         assert_eq!(logs(), [end]);
-        io.copy_out_read_fails = Some(0);
-        tick_once(io, &mut run);
-        assert_eq!(logs(), [start]);
-        io.copy_out_read_fails = None;
-        seconds(io, &mut run, 10);
-        assert_eq!(logs(), [end]);
+        unload(io, &run);
+        assert_eq!(logs(), []);
     });
+    // The runtime ends while no reading comes, also before the first tick.
+    for ticks in [0, 1, 7] {
+        runtime_case(693_750, |io| {
+            without_a_reading(io);
+            let mut run = started(io, 750_000);
+            for _ in 0..ticks {
+                tick_once(io, &mut run);
+            }
+            unload(io, &run);
+            assert_eq!(logs(), [start, end], "{ticks}");
+        });
+    }
 }
 
 /// The idle clock set above the floor follows the cap (SD-186), and rises again only with the next load.

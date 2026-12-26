@@ -3107,15 +3107,16 @@ fn run_runtime_engines(
                                 // live voltage meeting `start_gpc`'s full V/F requirement, matching
                                 // the slow retune path so a lower voltage override cannot admit
                                 // an unsupported high NDIV at startup.
+                                // 0 writes no clock: a failed fan start ends in the teardown.
+                                let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };
                                 let start_gpc =
-                                    startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);
+                                    startup_gpc_within_power_cap(io, ina3221_loc.is_some(), start_gpc);
                                 let startup_volt_supports_req =
                                     rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc);
                                 let mut p0_boost_khz = None;
                                 let gpc_step = runtime_startup_p0_boost(
                                     io.registers,
-                                    // 0 writes no clock: a failed fan start ends in the teardown.
-                                    if runtime_result.is_ok() { start_gpc } else { 0 },
+                                    start_gpc,
                                     startup_volt_supports_req,
                                     boot_volt_cap,
                                     &mut p0_state,
@@ -4600,10 +4601,17 @@ fn run_runtime_engines(
                                                     if power_not_asked { None } else { pmu_power_read(&mut pio) };
                                                 inputs_unwatched =
                                                     board_inputs_unwatched(&mut pio, ina3221_loc.is_some());
-                                                pmu_log_power_floor(
-                                                    &mut pio,
-                                                    inputs_unwatched && effective_pl_mw != 0,
-                                                );
+                                                let floor_holds = inputs_unwatched && effective_pl_mw != 0;
+                                                // What is asked for now: while the card is idle, `last_req_gpc` is older.
+                                                let req_gpc = if floor_holds {
+                                                    gpc_lock.clamp_active_ndiv(effective_v100_p0_gpc_ndiv(
+                                                        pio.registers.pci_token(),
+                                                        vbios_vf,
+                                                    ))
+                                                } else {
+                                                    0
+                                                };
+                                                pmu_log_power_floor(&mut pio, floor_holds, req_gpc);
                                                 let Some(mw) = reading else {
                                                     // Nor is a read that the deadline of the tick cut short, until
                                                     // the next one (SD-47).
@@ -5895,6 +5903,8 @@ fn poll_and_publish_ecc(
 ///    boost or UP from P8 undervolt so `VID0_PWM_1` returns to the pre-VOLT boot value).
 /// 3. Run full `teardown_gv100_p0` (restoring LDIVs, verifying `VID0_PWM_0/1` match boot, and
 ///    ramping any P8-downclocked domains back UP to `orig_ndiv`).
+///
+/// From here on the driver asks for no clock, so a limit that was logged ends too.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn teardown_gv100_p0_and_volt(
@@ -5966,6 +5976,7 @@ fn teardown_gv100_p0_and_volt(
     if p0_restored && pmu_volt_restored {
         io.registers.release_clean_gv100_recovery_slot();
     }
+    pmu_log_power_floor(io, false, 0);
 }
 
 /// Restores GV100 P0 NAFLL clocks, derived LDIVs, and `VID0_PWM` on runtime teardown,
@@ -7144,12 +7155,14 @@ fn board_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool
 }
 
 /// One kernel log line when the clock limit of stock divergence SD-186 starts, and one when it ends. It
-/// names what the driver asks for, not a clock that it has measured.
+/// names what the driver asks for, not a clock that it has measured. A `req_gpc` at or below the limit is not limited,
+/// and 0 asks for no clock.
 #[cfg(not(nv_rs_edu_guest))]
-fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, held: bool) {
+fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
+    let floor = nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
+    let held = unwatched && req_gpc > floor;
     if *field!(io, power_floor_logged) != held {
         *field!(io, power_floor_logged) = held;
-        let floor = nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
         let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
         // SAFETY: the locked GPU registers provide the live PCI token.
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
@@ -7158,20 +7171,14 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, held: bool) {
     }
 }
 
-/// `board_inputs_unwatched` for the start, which logs a change itself: until the first tick a reading can come back or
-/// get lost again, and the runtime can end before it.
-#[cfg(not(nv_rs_edu_guest))]
-fn startup_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool {
-    let unwatched = board_inputs_unwatched(io, cpu_reads_power);
-    pmu_log_power_floor(io, unwatched);
-    unwatched
-}
-
 /// The GPC clock for the start: `req_gpc`, or the floor of the power cap if the start got no reading on a board with
-/// input limits (stock divergence SD-186). From there the ticks raise it.
+/// input limits (stock divergence SD-186). From there the ticks raise it. The limit is logged here, because the runtime
+/// can end before the first tick.
 #[cfg(not(nv_rs_edu_guest))]
 fn startup_gpc_within_power_cap(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool, req_gpc: u16) -> u16 {
-    if startup_inputs_unwatched(io, cpu_reads_power) {
+    let unwatched = board_inputs_unwatched(io, cpu_reads_power);
+    pmu_log_power_floor(io, unwatched, req_gpc);
+    if unwatched {
         req_gpc.min(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
     } else {
         req_gpc
@@ -7184,7 +7191,7 @@ fn seed_power_cap_gov(
     io: &mut PmuIo<'_, '_>, cpu_reads_power: bool,
     gov: &mut nv_rs_core::gpu::thermal_power::PowerCapGovernor, applied: u16,
 ) {
-    if startup_inputs_unwatched(io, cpu_reads_power) {
+    if board_inputs_unwatched(io, cpu_reads_power) {
         gov.tick_without_reading(applied);
     }
 }
