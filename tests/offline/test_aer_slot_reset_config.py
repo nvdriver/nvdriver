@@ -33,11 +33,14 @@ FIXTURE = r"""
 
 typedef uint16_t u16;
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define U16_MAX UINT16_MAX
 #define PCI_COMMAND 0x04
 #define PCI_COMMAND_MEMORY 0x2
 #define PCI_COMMAND_MASTER 0x4
 #define PCI_BASE_ADDRESS_0 0x10
+#define PCI_BASE_ADDRESS_1 0x14
+#define IORESOURCE_MEM_64 0x00100000UL
 #define PCI_BASE_ADDRESS_MEM_MASK (~0x0fUL)
 #define BAR0 (0x10 / 4)
 #define BAR1 (0x14 / 4)
@@ -102,6 +105,8 @@ static int pci_read_config_dword(struct pci_dev *p, int where, u32 *value)
     return 0;
 }
 static const u32 bars[3] = { 0xf0000000, 0xc000000c, 0xe000000c };
+/* BAR0 has 32 bits here; pci-fixtures.c has the case of 64 bits. */
+static unsigned long pci_resource_flags(struct pci_dev *p, int bar) { (void)p; assert(bar == 0); return 0; }
 static uint64_t pci_bus_address(struct pci_dev *p, int bar) { (void)p; assert(bar == 0); return bars[0]; }
 static void pci_set_master(struct pci_dev *p) { p->config[1] |= PCI_COMMAND_MASTER; }
 /* As __pci_set_master(): it writes back what it read, also all ones from a GPU that does not answer. */

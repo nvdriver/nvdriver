@@ -1823,11 +1823,15 @@ int nv_rs_pci_keep_state_for_reset(struct nv_rs_pci *p)
 static bool nv_rs_pci_decodes_bar0(struct pci_dev *pdev)
 {
     u16 command;
-    u32 bar0;
+    u32 low, high = 0;
 
-    return !pci_read_config_word(pdev, PCI_COMMAND, &command) && command != U16_MAX &&
-           (command & PCI_COMMAND_MEMORY) && !pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar0) &&
-           (bar0 & (u32)PCI_BASE_ADDRESS_MEM_MASK) == (u32)pci_bus_address(pdev, 0);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == U16_MAX || !(command & PCI_COMMAND_MEMORY) ||
+        pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &low))
+        return false;
+    /* A 64-bit BAR0 has the upper half of its address in the next register. */
+    if ((pci_resource_flags(pdev, 0) & IORESOURCE_MEM_64) && pci_read_config_dword(pdev, PCI_BASE_ADDRESS_1, &high))
+        return false;
+    return ((u64)high << 32 | (low & (u32)PCI_BASE_ADDRESS_MEM_MASK)) == pci_bus_address(pdev, 0);
 }
 
 /* Puts the PCI configuration back when a reset cleared it, with Bus Master off. The lease keeps memory decoding on, and

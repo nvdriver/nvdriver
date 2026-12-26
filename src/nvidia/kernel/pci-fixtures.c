@@ -202,6 +202,11 @@ int main(void){
   CHECK(!nv_rs_pci_restore_after_reset(lease)&&!p.config_cleared&&!p.master&&!p.state_saved);
  }
  p.bar0_cleared=true;CHECK(!nv_rs_pci_restore_after_reset(lease)&&!p.bar0_cleared&&!p.master&&!p.state_saved);
+ /* A 64-bit BAR0 above 4 GB: a wrong upper half alone is enough to put the configuration back. */
+ {resource_size_t start=p.start;p.start=0x1200000000ULL;p.flags|=IORESOURCE_MEM_64;p.master=true;
+  CHECK(!nv_rs_pci_restore_after_reset(lease)&&p.master);
+  p.bar0_high_cleared=true;CHECK(!nv_rs_pci_restore_after_reset(lease)&&!p.bar0_high_cleared&&!p.master);
+  p.start=start;p.flags&=~IORESOURCE_MEM_64;}
  p.config_cleared=true;nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_restore_after_reset(lease)==-ENODEV&&p.config_cleared);
  nv_rs_pci_put(lease);clean(&p);
  /* Exercise the real remove and deferred-drain paths. */
