@@ -9835,8 +9835,12 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_3002, 27_704),
         (0x2080_3083, 40),
         (0x2080_852e, 1_432),
+        (0x2080_8530, 980),
         (0x2080_a612, 54_352),
         (0x2080_a618, 20_512),
+        (0x2080_a61a, 13_876),
+        (0x2080_c531, 980),
+        (0x2080_e61b, 13_876),
         (0x2081_0108, 1_376),
     ] {
         assert_eq!(r620_resized_control(cmd), Some(r620_sz));
@@ -9849,6 +9853,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_3002, 13_864),
         (0x2080_852e, 596),
         (0x2080_8530, 980),
+        (0x2080_c531, 980),
         (0x2080_a618, 8_632),
         (0x2080_a61a, 6_356),
     ] {
@@ -11447,6 +11452,8 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_853a, 17_392),
         (0x2080_853b, 76_540),
         (0x2080_a61a, 13_876),
+        (0x2080_c531, 980),
+        (0x2080_e61b, 13_876),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,
