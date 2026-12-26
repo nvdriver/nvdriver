@@ -1433,7 +1433,9 @@ pub const fn validate_flip_580(
         || device_handle == 0
         || p_flip_head == 0
         || num_flip_heads == 0
-        || num_flip_heads > (MAX_HEADS_PER_DISP * 8)
+        // FlipPrepUser (_nv000402kms) bounds the count by NV_MAX_SUBDEVICES
+        // times NV_MAX_HEADS. NVKMS_MAX_HEADS_PER_DISP is a different limit.
+        || num_flip_heads > 8 * 4
     {
         return Err(EINVAL);
     }
@@ -2380,6 +2382,15 @@ mod tests {
         assert_eq!(validate_flip(0x1000, 3_112, 1, 1), Ok(()));
         assert_eq!(validate_flip(0x1000, 3_112, 1, 0), Err(EINVAL));
         assert_eq!(validate_flip(0x1000, 3_108, 1, 1), Err(EINVAL));
+        for count in [1, 32] {
+            assert_eq!(validate_flip_580(0x1000, 3_112, 1, 0x2000, count), Ok(()));
+        }
+        for count in [0, 33, 64] {
+            assert_eq!(
+                validate_flip_580(0x1000, 3_112, 1, 0x2000, count),
+                Err(EINVAL)
+            );
+        }
     }
 
     #[test]

@@ -13208,18 +13208,42 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 	{
 		struct nv_rs_kms_device *kms_dev = NULL;
 		u32 num_heads = 0;
-		u32 fh_hdr[2] = { 0, 0 }; /* NvKmsFlipRequestOneHead: sd, head */
+		/* R580 NvKmsFlipRequestOneHead is 0x1188 bytes on both user ABIs.
+		 * Leave the layer and LUT payload opaque until FLIP can commit. */
+		struct {
+			u32 sd, head;
+			u8 flip[0x1188 - 2 * sizeof(u32)];
+		} *fh_hdr;
+		size_t bytes = req.num_flip_heads * sizeof(*fh_hdr);
+		u32 i, used_heads = 0;
 
-		/* Read before the KMS reference: the GPU's removal waits for every one of them, and
-		 * a user page that faults or never resolves must not hold it. */
-		if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head,
-				   sizeof(fh_hdr)))
+		/* FlipPrepUser copies the complete array. Take one snapshot before
+		 * the KMS reference so a user fault cannot stall GPU removal. */
+		fh_hdr = kvzalloc(bytes, GFP_KERNEL);
+		if (!fh_hdr)
+			return -ENOMEM;
+		if (copy_from_user(fh_hdr, (const void __user *)(uintptr_t)req.p_flip_head, bytes)) {
+			kvfree(fh_hdr);
 			return -EFAULT;
+		}
 		if (!nv_rs_modeset_get_device_info(f, req.device_handle, NULL, NULL, &num_heads,
 						   &kms_dev) ||
-		    !kms_dev)
+		    !kms_dev) {
+			kvfree(fh_hdr);
 			return -ENODEV;
-		if (fh_hdr[0] != 0 || fh_hdr[1] >= num_heads) {
+		}
+		/* ValidateFlipHeads (_nv000399kms) rejects repeated (sd, head)
+		 * pairs even on a validation-only flip. We expose one subdevice. */
+		for (i = 0; i < req.num_flip_heads; i++) {
+			u32 head = fh_hdr[i].head;
+
+			if (fh_hdr[i].sd || head >= num_heads || head >= NV_RS_KMS_MAX_HEADS ||
+			    (used_heads & BIT(head)))
+				break;
+			used_heads |= BIT(head);
+		}
+		kvfree(fh_hdr);
+		if (i != req.num_flip_heads) {
 			kms_close_device(kms_dev);
 			return -EINVAL;
 		}
