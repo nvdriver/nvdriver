@@ -5764,9 +5764,10 @@ impl Backend for KernelUvmBackend {
             let map_err = map_res.err();
             let final_st = finish_or_rollback_external_map(tree, base, mapped_bytes, map_err);
             #[cfg(not(nv_rs_edu_guest))]
-            if map_err.is_some()
+            if final_st != status::OK
                 && acquired_direct_bar1
-                && !unsafe { rmapi_node::pt_quiescence_unconfirmed(tree.gpu_id) }
+                && !tree.tlb_rollback_pending
+                && !tree.clear_refused
             {
                 unsafe {
                     rmapi_node::teardown_p2p_mailbox_pair_unlocked(tree.gpu_id, mem_gpu_id);

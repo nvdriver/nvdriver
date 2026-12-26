@@ -2260,12 +2260,6 @@ pub(crate) unsafe fn has_direct_bar1_slot(local_gpu: u32, owner_gpu: u32) -> boo
     unsafe { (*ptr::addr_of!(LIVE_ENGINES)).has_direct_bar1_slot(local_gpu, owner_gpu) }
 }
 
-/// Returns `true` when `gpu_id`'s live engine has unconfirmed page-table quiescence.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn pt_quiescence_unconfirmed(gpu_id: u32) -> bool {
-    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).pt_quiescence_unconfirmed(gpu_id) }
-}
-
 /// Returns `true` when `gpu_id` sits behind a translating IOMMU.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn has_translating_iommu(gpu_id: u32) -> bool {
