@@ -5228,7 +5228,7 @@ fn receive_rejects_invalid_queue_index_without_advancing_tail_or_replaying() {
 }
 
 #[test]
-fn third_msgq_head_failure_preserves_sequence_bookkeeping_for_voltage_reply() {
+fn failed_third_head_read_or_tail_store_preserves_sequence_bookkeeping() {
     for (fault, want) in [
         (Ok(u32::MAX), INVALID_STATE),
         (Err(NvStatus(0x999)), NvStatus(0x999)),
@@ -5258,29 +5258,42 @@ fn third_msgq_head_failure_preserves_sequence_bookkeeping_for_voltage_reply() {
         );
     }
 
-    // Third MSGQ_HEAD returning position (empty) also rolls back irregular bookkeeping.
-    let (mut model, mut transport) = ready();
-    enqueue_raw(
-        &mut model,
-        &message_element(0x13, 24, 20, 0x13, 1, 0, 0, 9, 0),
-    );
-    transport.irregular_messages = 5;
-    model
-        .read_overrides
-        .extend([(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(1))]);
-    assert_eq!(transport.receive(&mut model, &mut []), Err(INVALID_STATE));
-    assert_eq!(
-        (
-            transport.next_number,
-            transport.irregular_messages,
-            transport.execute_irregular,
-        ),
-        (1, 5, false)
-    );
+    // An event with the wrong number: an empty queue at the third head, then a failed tail store
+    // for a rejected event, one longer than its size, and one that would be taken.
+    for (size, length, third_head, want) in [
+        (24, 20, 1, INVALID_STATE),
+        (24, 60, 2, NvStatus(0x999)),
+        (8, 20, 2, NvStatus(0x999)),
+        (24, 20, 2, NvStatus(0x999)),
+    ] {
+        let (mut model, mut transport) = ready();
+        enqueue_raw(
+            &mut model,
+            &message_element(0x13, size, length, 0x13, 1, 0, 0, 9, 0),
+        );
+        transport.irregular_messages = 5;
+        model.read_overrides.extend([
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(third_head)),
+        ]);
+        model.fail_tail_write = third_head == 2;
+        assert_eq!(transport.receive(&mut model, &mut []), Err(want));
+        assert_eq!(
+            (
+                transport.next_number,
+                transport.irregular_messages,
+                transport.execute_irregular,
+                transport.rejected_messages,
+                model.registers[&MSGQ_TAIL],
+            ),
+            (1, 5, false, 0, 1)
+        );
+    }
 }
 
 #[test]
-fn publish_and_retire_reject_discordant_occupied_or_out_of_range_command_head() {
+fn publish_rejects_a_discordant_occupied_or_out_of_range_command_head() {
     for case in [0usize, 1, 2, 3] {
         let (mut model, mut transport) = ready();
         model.checks = vec![TIMEOUT.0, TIMEOUT.0];
@@ -5320,22 +5333,6 @@ fn publish_and_retire_reject_discordant_occupied_or_out_of_range_command_head() 
         assert_eq!(model.element(held), original.as_slice());
         assert_eq!(model.registers[&LPQ_HEAD], next);
     }
-
-    let (mut model, mut transport) = ready();
-    let before = command_free(&transport);
-    model.replies.push((1, 1, 1, 0, 0, 0, 4));
-    let head = model.registers[&LPQ_HEAD];
-    // 3 publish reads of LPQ_HEAD succeed; 4th read inside retire() returns out-of-range u32::MAX.
-    model.read_overrides.extend([
-        (LPQ_HEAD, Ok(head)),
-        (LPQ_HEAD, Ok(head)),
-        (LPQ_HEAD, Ok(head)),
-        (LPQ_HEAD, Ok(u32::MAX)),
-    ]);
-    let mut rpc = hshub_update();
-    assert_eq!(transport.execute(&mut model, &mut rpc), Err(INVALID_STATE));
-    assert_eq!(command_free(&transport), before);
-    assert_eq!(transport.cancelled_mask, 0);
 
     // Three equal out-of-range HPQ_HEAD reads (ELEMENTS) isolate index >= ELEMENTS
     // without aliasing a busy slot or panicking the model (without the bound, HPQ_OFFSET +

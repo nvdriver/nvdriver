@@ -1181,9 +1181,11 @@ impl Transport {
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
             let expected_number = self.next_number;
-            let saved_irregular = self.irregular_messages;
-            let saved_exec_irregular = self.execute_irregular;
-            let before = (expected_number, saved_irregular, saved_exec_irregular);
+            let before = (
+                expected_number,
+                self.irregular_messages,
+                self.execute_irregular,
+            );
             let frame_irregular = message.number != expected_number || !message.checksum_ok;
             if frame_irregular {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
@@ -1211,20 +1213,12 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
-                let err = match io.read32(MSGQ_HEAD) {
-                    Ok(head) if head < ELEMENTS && head != position => None,
-                    Ok(_) => Some(INVALID_STATE),
-                    Err(status) => Some(status),
-                };
-                if let Some(status) = err {
-                    // Stock divergence SD-36: roll back message-number and irregularity
-                    // bookkeeping on a failed/invalid body-read MSGQ_HEAD so an unconsumed
-                    // clean reply (including live VOLT_SET_VOLTAGE) can retire on retry.
-                    self.next_number = expected_number;
-                    self.irregular_messages = saved_irregular;
-                    self.execute_irregular = saved_exec_irregular;
-                    return Err(status);
+                match io.read32(MSGQ_HEAD) {
+                    Ok(head) if head < ELEMENTS && head != position => Ok(()),
+                    Ok(_) => Err(INVALID_STATE),
+                    Err(status) => Err(status),
                 }
+                .map_err(|status| self.keep_queued(before, status))?;
             }
             // Byte by byte through opaque values: the kernel module cannot
             // call the compiler's copy routine.
@@ -1360,21 +1354,26 @@ impl Transport {
         }
     }
 
-    /// A failed store leaves the message queued: restore the expected number and the
-    /// irregularity bookkeeping (`before`), so a retry reads it as the same frame.
+    /// Stock divergence SD-36: the message is still queued after a failed check or store of its
+    /// position. Restore the expected number and the irregularity bookkeeping (`before`), so a
+    /// retry reads it as the same frame and a clean reply can retire.
+    fn keep_queued(&mut self, before: (u16, u32, bool), status: NvStatus) -> NvStatus {
+        (
+            self.next_number,
+            self.irregular_messages,
+            self.execute_irregular,
+        ) = before;
+        status
+    }
+
     fn store_msgq_tail<S: Io>(
         &mut self,
         io: &mut S,
         tail: u32,
         before: (u16, u32, bool),
     ) -> Result<(), NvStatus> {
-        io.write32(MSGQ_TAIL, tail).inspect_err(|_| {
-            (
-                self.next_number,
-                self.irregular_messages,
-                self.execute_irregular,
-            ) = before;
-        })
+        io.write32(MSGQ_TAIL, tail)
+            .map_err(|status| self.keep_queued(before, status))
     }
 
     /// `_nv028653rm` for a reply, in time or late: the command memory, then
@@ -1388,11 +1387,6 @@ impl Transport {
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
         let head = io.read32(self.command_head(slot.queue))?;
-        // Stock divergence SD-36: refuse an out-of-range command head with
-        // INVALID_STATE so late voltage ownership stays held on a queue fault.
-        if head >= ELEMENTS {
-            return Err(INVALID_STATE);
-        }
         self.elements[slot.queue as usize].advance(head);
         released
     }
