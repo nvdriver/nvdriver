@@ -2048,9 +2048,9 @@ fn nth_active_phys_fbpa(active_subp_mask: u32, logical_p: usize) -> usize {
 /// `+0x20` and `+0x30` with `{ u64 corrected_sbe (+0x00), u64 uncorrected_dbe (+0x08) }`.
 /// Maps logical partition index `p` to its physical FBPA slot via `active_subp_mask` so
 /// floorswept holes never drop higher active partitions.
-/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, when
-/// `dram_ecc_enabled` is true without a valid live FBPA sample, or when `ltc_ecc_enabled` is true
-/// (stock divergence SD-148: volatile GP100 LTC ECC counters are not wired yet, so fail closed).
+/// Returns `NV_ERR_NOT_SUPPORTED` (`0x56`) when hardware FB geometry is unavailable, or when
+/// `dram_ecc_enabled` is true without a valid live FBPA sample. When `ltc_ecc_enabled` is true the
+/// header says 0 slices (stock divergence SD-148: volatile GP100 LTC ECC counters are not wired yet).
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_counts(
     geo: C0e1EccGeometry,
@@ -2063,8 +2063,7 @@ pub fn fb_c0e1_get_ecc_counts(
     if params.len() < 0x410 {
         return status::INVALID_PARAM_STRUCT;
     }
-    // stock divergence SD-148: fail closed instead of returning fabricated zero volatile LTC counts on GP100.
-    if !geo.geometry_valid || geo.ltc_ecc_enabled || (geo.dram_ecc_enabled && !live_ecc_valid) {
+    if !geo.geometry_valid || (geo.dram_ecc_enabled && !live_ecc_valid) {
         return status::NOT_SUPPORTED;
     }
     let in_slices = get(params, 0x00);
@@ -2072,7 +2071,8 @@ pub fn fb_c0e1_get_ecc_counts(
     let in_part = get(params, 0x08);
     let parts = in_part.min(geo.partition_count.min(16));
     let subp = in_subp.min(geo.subpartition_count.min(2));
-    let slices = if parts == 0 {
+    // stock divergence SD-148: 0 slices instead of fabricated zero volatile LTC counts on GP100.
+    let slices = if parts == 0 || geo.ltc_ecc_enabled {
         0
     } else {
         in_slices.min(geo.ltc_slice_count.min(2))
@@ -2225,13 +2225,14 @@ pub fn fb_c0e1_get_latest_ecc_addresses(
 
 /// 0xc0e10108 `_nv029290rm` (`GET_ECC_GEOMETRY` / enabled mask, 4 B):
 /// bit 0 = DRAM ECC enabled (`OBJFB+0x1330`), bit 1 = LTC ECC enabled (`OBJFB+0x1332`).
+/// Stock divergence SD-148: bit 1 stays 0 on GP100 too, although its LTC has ECC. With the bit set,
+/// nvidia-smi shows the LTC counts, and nothing reads the volatile ones.
 #[inline(never)]
 pub fn fb_c0e1_get_ecc_enabled_mask(geo: C0e1EccGeometry, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let mask = u32::from(geo.dram_ecc_enabled) | (u32::from(geo.ltc_ecc_enabled) << 1);
-    put(params, 0, mask);
+    put(params, 0, u32::from(geo.dram_ecc_enabled));
     status::OK
 }
 
@@ -4708,10 +4709,18 @@ pub fn perf_current_clocks_throttle_reasons(points: Option<u32>, params: &mut [u
 }
 
 /// 0x2080a081 `_nv058499rm` (`NV2080_CTRL_CMD_PERF_GET_CLOCKS_THROTTLE_REASONS_COUNTERS`,
-/// 1872 bytes): the active reasons (`GpuFacts::clock_reasons`) and GV100 counters (all 0: stock
-/// divergence SD-136).
+/// 1872 bytes): the active reasons (`GpuFacts::clock_reasons`) and, of the times, only that of the
+/// power policy (stock divergence SD-136). Stock puts PTIMER in ns at `+0x10` and the time of
+/// policy `i` at `+0x68 + 0x38 * i` (`_nv015023rm`, `_nv015037rm`); NVML 580.178.04 gives policy 0's
+/// as field 74, which `nvidia-smi` shows as SW Power Capping. Stock's times from `+0x1c` on are
+/// not per reason but per reference point, for any cause (`_nv050860rm`): they stay 0.
 #[inline(never)]
-pub fn perf_clocks_throttle_reasons_counters(active: u32, params: &mut [u8]) -> NvStatus {
+pub fn perf_clocks_throttle_reasons_counters(
+    active: u32,
+    power_cap_ns: u64,
+    now_ns: u64,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 1872 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -4722,8 +4731,10 @@ pub fn perf_clocks_throttle_reasons_counters(active: u32, params: &mut [u8]) -> 
     put(params, 0x04, 0x3f);
     put(params, 0x08, 0x20);
     put(params, 0x0c, mask);
-    put(params, 0x10, 0x1000_0000); // non-zero timestamp_lo
-    put(params, 0x14, 0x0000_0001); // timestamp_hi
+    for (offset, ns) in [(0x10, now_ns), (0x68, power_cap_ns)] {
+        put(params, offset, ns as u32);
+        put(params, offset + 4, (ns >> 32) as u32);
+    }
     put(params, 0x4c, active);
     status::OK
 }

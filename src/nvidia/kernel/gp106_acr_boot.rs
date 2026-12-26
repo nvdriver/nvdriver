@@ -354,6 +354,33 @@ struct Stage1Preflight {
     has_pmu: bool,
 }
 
+#[inline]
+fn read_checked_u32_io<I: RegisterIo>(io: &mut I, reg: u32) -> Result<u32, i32> {
+    let word = io.read32(reg).map_err(|_| -5)?;
+    if is_pri_fault_word(word) {
+        return Err(-5);
+    }
+    Ok(word)
+}
+
+#[inline]
+fn read_checked_u32_guard(guard: &mut LockedGpuRegisters, reg: u32) -> Result<u32, i32> {
+    let word = guard.read(reg)?;
+    if is_pri_fault_word(word) {
+        return Err(-5);
+    }
+    Ok(word)
+}
+
+#[inline]
+fn checked_dmem_bytes(hwcfg: u32) -> Option<u32> {
+    if is_pri_fault_word(hwcfg) {
+        None
+    } else {
+        Some(wpr_blob::dmem_bytes(hwcfg))
+    }
+}
+
 #[inline(never)]
 fn resolve_stage1_clients_into<'a>(
     runtime_pack: Option<&Pack<'a>>,
@@ -364,9 +391,9 @@ fn resolve_stage1_clients_into<'a>(
     out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Result<Option<bool>, i32> {
     let ptr = out.as_mut_ptr();
-    if !is_pri_fault_word(pmu_hwcfg) && !is_pri_fault_word(sec2_hwcfg) {
-        let pmu_dmem = wpr_blob::dmem_bytes(pmu_hwcfg);
-        let sec2_dmem = wpr_blob::dmem_bytes(sec2_hwcfg);
+    if let (Some(pmu_dmem), Some(sec2_dmem)) =
+        (checked_dmem_bytes(pmu_hwcfg), checked_dmem_bytes(sec2_hwcfg))
+    {
         if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
             if let Some(pack) = runtime_pack {
                 if let Ok(scratch_len) = gp106_wpr::scratch_bytes(pack)
@@ -477,17 +504,11 @@ pub(crate) fn read_wpr1_region_checked_under_guard(
 #[inline(never)]
 fn read_vpr_wpr2_state_io<R: RegisterIo>(io: &mut R) -> Result<(u32, u32, u32), i32> {
     io.write32(VPR_INDEX_REG, 2).map_err(|_| -5)?;
-    let vpr_idx2 = io.read32(VPR_INDEX_REG).map_err(|_| -5)?;
+    let vpr_idx2 = read_checked_u32_io(io, VPR_INDEX_REG)?;
     io.write32(WPR_INDEX_REG, 4).map_err(|_| -5)?;
-    let wpr2_lo_raw = io.read32(WPR_INDEX_REG).map_err(|_| -5)?;
+    let wpr2_lo_raw = read_checked_u32_io(io, WPR_INDEX_REG)?;
     io.write32(WPR_INDEX_REG, 5).map_err(|_| -5)?;
-    let wpr2_hi_raw = io.read32(WPR_INDEX_REG).map_err(|_| -5)?;
-    if is_pri_fault_word(vpr_idx2)
-        || is_pri_fault_word(wpr2_lo_raw)
-        || is_pri_fault_word(wpr2_hi_raw)
-    {
-        return Err(-5);
-    }
+    let wpr2_hi_raw = read_checked_u32_io(io, WPR_INDEX_REG)?;
     Ok((vpr_idx2, wpr2_lo_raw >> 4, wpr2_hi_raw >> 4))
 }
 
@@ -638,11 +659,8 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     if (acr_pack.is_none() && !has_ucode_load) || (!has_unload && !has_pack_unload) {
         return Ok(None);
     }
-    let pmu_hwcfg = io.read32(PMU_BASE + 0x108).map_err(|_| -5)?;
-    let sec2_hwcfg = io.read32(SEC2_BASE + 0x108).map_err(|_| -5)?;
-    if is_pri_fault_word(pmu_hwcfg) || is_pri_fault_word(sec2_hwcfg) {
-        return Err(-5);
-    }
+    let pmu_hwcfg = read_checked_u32_io(io, PMU_BASE + 0x108)?;
+    let sec2_hwcfg = read_checked_u32_io(io, SEC2_BASE + 0x108)?;
     let Some(has_pmu) = resolve_stage1_clients_into(
         runtime_pack,
         pmu_hwcfg,
@@ -1458,10 +1476,7 @@ fn run_nvdec_vpr_scrubber(
     guard.write(NVDEC_BASE + 0x40, ACR_SENTINEL_MB0)?;
     guard.write(NVDEC_BASE + 0x44, 0)?;
     guard.write(NVDEC_BASE + 0x104, 0)?;
-    let pre_ctl = guard.read(NVDEC_BASE + 0x100)?;
-    if is_pri_fault_word(pre_ctl) {
-        return Err(-5);
-    }
+    let pre_ctl = read_checked_u32_guard(guard, NVDEC_BASE + 0x100)?;
     // Persist unresolved NVDEC state before starting the HS scrubber so any start/poll
     // error, timeout, or failed HS exit requires confirmed NVDEC quiescence on the next open.
     {
@@ -1534,20 +1549,18 @@ fn pulse_nvdec_pmc_reset_io<I: RegisterIo, F: FnMut()>(
     io: &mut I,
     mut delay_5us: F,
 ) -> Result<(), i32> {
-    let pmc_now = io.read32(PMC_ENABLE).map_err(|_| -5)?;
-    if is_pri_fault_word(pmc_now) {
-        return Err(-5);
-    }
+    let pmc_now = read_checked_u32_io(io, PMC_ENABLE)?;
     io.write32(PMC_ENABLE, pmc_now & !PMC_ENABLE_NVDEC)
         .map_err(|_| -5)?;
     // Once NVDEC is disabled, always attempt to re-enable it even if the
-    // intermediate flush read fails so NVDEC is never left gated on error.
-    let disable_flush = io.read32(PMC_ENABLE).map_err(|_| -5);
+    // intermediate flush read fails or returns a PRI-fault word so NVDEC is
+    // never left gated on error.
+    let disable_flush = read_checked_u32_io(io, PMC_ENABLE);
     delay_5us();
     let enable_write = io
         .write32(PMC_ENABLE, pmc_now | PMC_ENABLE_NVDEC)
         .map_err(|_| -5);
-    let enable_flush = io.read32(PMC_ENABLE).map_err(|_| -5);
+    let enable_flush = read_checked_u32_io(io, PMC_ENABLE);
     let _ = disable_flush?;
     enable_write?;
     let _ = enable_flush?;
@@ -1911,16 +1924,33 @@ fn restore_flush_address_register(
     flush_word: Option<u32>,
 ) -> Result<(), i32> {
     if let Some(expected) = flush_word {
-        let cur = guard.read(FLUSH_ADDRESS_REGISTER)?;
+        let cur = read_checked_u32_guard(guard, FLUSH_ADDRESS_REGISTER)?;
         if cur != expected {
             notes.note(0x4c47_010e, cur);
             guard.write(FLUSH_ADDRESS_REGISTER, expected)?;
-            if guard.read(FLUSH_ADDRESS_REGISTER)? != expected {
+            if read_checked_u32_guard(guard, FLUSH_ADDRESS_REGISTER)? != expected {
                 return Err(-5);
             }
         }
     }
     Ok(())
+}
+
+/// Unified GP106 pre-ACR precondition guard enforced before BOTH Stage 1 ACR
+/// and any legacy ACR fallback (regardless of `runtime` or firmware presence):
+/// 1. Verifies WPR1 ownership through `PriCheckedIo` (refusing foreign-locked
+///    WPR1 with `-EBUSY` and PRI faults with `-EIO`).
+/// 2. Restores and verifies `FLUSH_ADDRESS_REGISTER` when `flush_word` was
+///    programmed by the runtime wrapper (recovering from Devinit overwrites
+///    before either Stage 1 or legacy ACR touches hardware).
+#[inline(never)]
+pub(crate) fn prepare_gp106_acr_preconditions(
+    guard: &mut LockedGpuRegisters,
+    flush_word: Option<u32>,
+) -> Result<(), i32> {
+    let _ = check_wpr1_ownership_under_guard(guard)?;
+    let notes = Notes(guard.pci_token());
+    restore_flush_address_register(guard, &notes, flush_word)
 }
 
 /// Execute Stage 1 GP106 pre-WPR1 prep, WPR1 composition/upload, and SEC2 HS ACR boot.
@@ -2147,11 +2177,7 @@ pub(crate) fn run_stage1_acr(
 /// Reads `hs::REG_10AC08` (PMU/SEC2 HS signature debug-fuse word) and rejects
 /// register read errors as well as `0xbad*` / `u32::MAX` PRI-fault words.
 pub(crate) fn read_checked_fuse_word(guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
-    let word = guard.read(hs::REG_10AC08)?;
-    if is_pri_fault_word(word) {
-        return Err(-5);
-    }
-    Ok(word)
+    read_checked_u32_guard(guard, hs::REG_10AC08)
 }
 
 /// Clears the WPR1 ownership obligation on the active recovery record, drops the
@@ -2316,13 +2342,22 @@ pub(crate) fn retire_stage1_wpr1(
         drop(guard);
         return Err(-16);
     }
-    let already_unlocked = !guard.gp104_pmu_i2c_recovery().pmu_unresolved()
-        && {
-            let mut io = LockedIo { guard: &mut guard };
-            read_wpr1_region_checked_io(&mut io)
-                .ok()
-                .is_some_and(is_wpr_unlocked)
-        };
+    let already_unlocked = if guard.gp104_pmu_i2c_recovery().pmu_unresolved() {
+        false
+    } else {
+        match read_wpr1_region_checked_under_guard(&mut guard) {
+            Ok(r1) => is_wpr_unlocked(r1),
+            Err(err) => {
+                // Fail closed on a PRI-faulting or unreadable WPR1 descriptor:
+                // retain ownership without running standalone or packed unload.
+                let mut rec = guard.gp104_pmu_i2c_recovery();
+                rec.set_wpr_obligation(true);
+                guard.set_gp104_pmu_i2c_recovery(rec);
+                drop(guard);
+                return Err(err);
+            }
+        }
+    };
     let standalone_res = if already_unlocked {
         Ok(true)
     } else if let Some(fw) = gp106_fw {
@@ -3461,6 +3496,33 @@ mod tests {
             ff.writes,
             std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
         );
+
+        // PRI-fault words (`0xbadf_0000`, `u32::MAX`) on either `disable_flush` or
+        // `enable_flush` must be rejected with `Err(-5)` while still writing re-enable
+        // after disable so NVDEC is never left gated.
+        for &fault_word in &[0xbadf_0000u32, u32::MAX] {
+            let mut dis_fault = MockIo::new(&[
+                (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+                (PMC_ENABLE, fault_word),
+                (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            ]);
+            assert_eq!(pulse_nvdec_pmc_reset_io(&mut dis_fault, || {}), Err(-5));
+            assert_eq!(
+                dis_fault.writes,
+                std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
+            );
+
+            let mut en_fault = MockIo::new(&[
+                (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+                (PMC_ENABLE, 0x1),
+                (PMC_ENABLE, fault_word),
+            ]);
+            assert_eq!(pulse_nvdec_pmc_reset_io(&mut en_fault, || {}), Err(-5));
+            assert_eq!(
+                en_fault.writes,
+                std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
+            );
+        }
     }
 
     #[test]

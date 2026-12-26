@@ -7729,8 +7729,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
             ptr::write(cancelled_va_out, 0);
         }
         let mut mapper = ManagedFaultMapper { faulting_gpu_id: 0 };
-        // the legacy rings are skipped once they gave the worker up (a ring disabled, stock nvidia-uvm.ko taking the
-        // interrupt) while an R620 buffer keeps it running
+        // the legacy rings are skipped once none wants the worker (the last ring nvidia_rs services disabled or taken
+        // by stock nvidia-uvm.ko) while an R620 buffer keeps it running; a ring stock owns is skipped in the pass
         let serviced = if legacy {
             with_rmapi_lock(|| rmapi_node::service_replayable_faults(&mut mapper))
         } else {
@@ -9287,8 +9287,9 @@ pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall) {
 #[cfg(not(nv_rs_edu_guest))]
 const MAPPED_RETURN_MAX: u64 = 256 << 20;
 
-/// Moves memory that [`evict_mapped`] took from programs in use back to its old place in video memory, where that is
-/// free. Nothing else moves for it, and only idle programs lose memory: two programs in use take none from each other.
+/// Moves mapped memory of programs in use that [`evict_mapped`] took, or `gtt_evict` before it was mapped, back to its
+/// old place in video memory, where that is free. Nothing else moves for it, and only idle programs lose memory: two
+/// programs in use take none from each other.
 /// Stock divergence SD-243.
 ///
 /// # Safety
@@ -9330,6 +9331,15 @@ unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
         let file = tree.owner as *mut UvmFile;
         (unsafe { &*file }.space_of_pins(pins) == Some(tree.token)).then_some((file, tree.rm_space_id))
     })
+}
+
+/// `f` with [`space_of_pins`] for `gpu`.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn with_space_of_pins<T>(gpu: u32, f: impl FnOnce(&dyn Fn(&[u32]) -> Option<u64>) -> T) -> T {
+    unsafe { with_rmapi_lock(|| f(&|pins| space_of_pins(gpu, pins).map(|(_, space)| space))) }
 }
 
 /// One move that `step` begins, with the page table entries. The bytes moved; `None`: no memory to move, or it failed.

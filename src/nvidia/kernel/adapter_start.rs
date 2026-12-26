@@ -27,6 +27,7 @@ use nv_rs_core::mmu::{bar2_setup, placement, pramin};
 
 unsafe extern "C" {
     fn nv_rs_rm_api_lock();
+    fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
     fn nv_rs_hardware_inventory() -> bool;
     fn nv_rs_bringup_level() -> u32;
@@ -127,11 +128,35 @@ struct ApiGuard;
 
 impl ApiGuard {
     unsafe fn acquire() -> Self {
+        // SAFETY: Caller ensures `rm_api` is not already held on this thread and lock order is respected.
         unsafe {
             nv_rs_rm_api_lock();
             Self
         }
     }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe fn try_acquire() -> Option<Self> {
+        // SAFETY: Caller ensures `rm_api` is not already held on this thread; `Drop` releases it.
+        if unsafe { nv_rs_rm_api_trylock() } {
+            Some(Self)
+        } else {
+            None
+        }
+    }
+}
+
+/// Runs a parked LS PMU power poll while holding a non-blocking `rm_api` guard so PRAMIN
+/// window (`0x1700`) moves cannot race with concurrent `rmapi_engine` accesses. Returns
+/// `None` when the lock is busy so the caller skips telemetry update on that tick rather
+/// than clobbering the previous power reading, and drops the guard before returning.
+#[cfg(not(nv_rs_edu_guest))]
+fn poll_parked_pmu_power_with<G>(
+    try_lock: impl FnOnce() -> Option<G>,
+    poll: impl FnOnce() -> Option<u32>,
+) -> Option<Option<u32>> {
+    let _guard = try_lock()?;
+    Some(poll())
 }
 
 impl Drop for ApiGuard {
@@ -2989,7 +3014,7 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
 }
 
 #[inline(never)]
-fn boot_maxwell_pascal_pre_gsp_inner(
+pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     level: u32,
@@ -3307,15 +3332,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 #[cfg(not(nv_rs_edu_guest))]
-                let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
-                    // Guard legacy ACR fallback even when `gp106_stage1_fw` is `None`
-                    // or `boot_maxwell_pascal_pre_gsp_inner` is called directly.
-                    if let Err(err) =
-                        crate::gp106_acr_boot::check_wpr1_ownership_under_guard(&mut guard)
-                    {
+                if profile.id == ChipId::Gp106 {
+                    // Enforce WPR1 ownership and Pascal flush-address restoration before
+                    // EVERY GP106 ACR path (Stage 1 or legacy fallback, runtime or diagnostic).
+                    if let Err(err) = crate::gp106_acr_boot::prepare_gp106_acr_preconditions(
+                        &mut guard,
+                        flush_word,
+                    ) {
                         acr = Some(Err(err));
                         return Err(err);
                     }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
                     if let (Some(fw), Some(vram)) = (gp106_stage1_fw.as_ref(), vram_bytes) {
                         match crate::gp106_acr_boot::run_stage1_acr(
                             &mut guard,
@@ -3591,19 +3620,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             crate::rmapi_engine::notify_gr_reset_complete(pci);
                         }
                         2 => {
-                            let hw_power_mw = if let Some(session) = pmu_i2c.as_mut() {
-                                legacy_ina3221.and_then(|cfg| session.poll_power_mw(lease, cfg))
+                            let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
+                                if let Some(cfg) = legacy_ina3221 {
+                                    // Serialize PRAMIN window (`0x1700`) access against
+                                    // `rmapi_engine.rs`, which moves `0x1700` under `rm_api`
+                                    // without `lock_register_io()`. Skip this tick when `rm_api`
+                                    // is busy instead of racing or clearing the last reading.
+                                    poll_parked_pmu_power_with(
+                                        // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
+                                        // while parked; `ApiGuard` releases it on drop.
+                                        || ApiGuard::try_acquire(),
+                                        || session.poll_power_mw(lease, cfg),
+                                    )
+                                } else {
+                                    Some(None)
+                                }
                             } else {
-                                poll_cpu_board_power(
+                                Some(poll_cpu_board_power(
                                     lease,
                                     profile.id,
                                     &mut legacy_ina3221,
                                     false,
-                                )
+                                ))
                             };
-                            crate::rmapi_node::update_live_telemetry(
-                                pci, 0, None, hw_power_mw, None, false,
-                            );
+                            if let Some(hw_power_mw) = telemetry_power {
+                                crate::rmapi_node::update_live_telemetry(
+                                    pci, 0, None, hw_power_mw, None, false,
+                                );
+                            }
                             if pascal_ecc_mask != 0 {
                                 poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                             }
@@ -4306,6 +4350,11 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
                     NOTE_PM_ALIVE,
                     if devinit_done { observed } else { observed | 1 },
                 );
+                // Checked at every resume and before a runtime suspend, which may cut the power.
+                if let Ok(identity) = lease.pci_identity() {
+                    nv_rs_core::gpu::gp100_cold_post::DeviceLatch::new(identity.domain_bus_device())
+                        .retire_if_started(|register| guard.read(register));
+                }
                 0
             }
             Err(err) => {
@@ -4730,6 +4779,77 @@ mod pm_verify_tests {
                 runtime,
                 "runtime {runtime}, error {error}"
             );
+        }
+    }
+
+    /// A fixture GPU at bus 0x7a and `slot` that `gp100_cold_post` started, with its latch.
+    fn started_p100(slot: u32) -> (GpuFixture, nv_rs_core::gpu::gp100_cold_post::DeviceLatch) {
+        use nv_rs_core::gpu::gp100_cold_post::{DeviceLatch, Latch};
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1300_0000);
+        // SAFETY: nothing else refers to this fixture's GPU yet.
+        unsafe { assert_eq!(gpu::nv_rs_gpu_set_probe_identity(gpu.raw, 0, 0x7a, slot, 0, 0), 0) };
+        let mut latch = DeviceLatch::new(gpu.lease().pci_identity().unwrap().domain_bus_device());
+        assert!(latch.claim());
+        latch.finish(true);
+        (gpu, latch)
+    }
+
+    /// Only the PM core's resume from a system sleep lets a P100 that `gp100_cold_post` started
+    /// be started again: not runtime suspend, a sleep that was rolled back, or the way back after
+    /// a suspend that failed.
+    #[test]
+    fn only_a_system_resume_releases_the_cold_start_latch() {
+        use nv_rs_core::gpu::gp100_cold_post::Latch;
+        const STANDBY: u32 = 1;
+        let (gpu, mut latch) = started_p100(3);
+        let parked = std::sync::atomic::AtomicBool::new(false);
+        let none = core::ptr::null_mut();
+        // SAFETY: the fixture's GPU and `parked` outlive the calls.
+        unsafe {
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_suspend(gpu.raw, false, &parked), 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_resume(gpu.raw, none), 1);
+            assert_eq!(latch.attempted(), Some(true));
+
+            assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 1);
+            gpu::nv_rs_gpu_pm_suspend_rollback(gpu.raw);
+            assert_eq!(gpu::nv_rs_gpu_pm_resume_begin(gpu.raw, none, none), 0);
+            assert_eq!(latch.attempted(), Some(true));
+
+            // `nv_rs_pm_do_suspend` after an error on the way down.
+            assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_resume_begin(gpu.raw, none, none), 1);
+            gpu::nv_rs_gpu_pm_resume_finish(gpu.raw);
+            assert_eq!(latch.attempted(), Some(true));
+
+            gpu::nv_rs_gpu_pm_system_slept(gpu.raw);
+        }
+        assert_eq!(latch.attempted(), None);
+        assert!(latch.claim());
+    }
+
+    /// What a sleep allowed ends when the card still reads as started, so that it does not serve
+    /// a card that loses its power in a later runtime suspend. A card that does not read as
+    /// started keeps it: nobody may have opened it before the runtime suspend.
+    #[test]
+    fn a_p100_that_kept_its_power_in_a_system_sleep_is_not_started_after_a_later_power_loss() {
+        use nv_rs_core::gpu::gp100_cold_post::Latch;
+        let (gpu, latch) = started_p100(4);
+        for (post, cstatus, left) in [
+            (0, 0, None),
+            (2, 0, None),
+            (0, 0x209, None),
+            (u32::MAX, 0x209, None),
+            (2, 0xbad0_0200, None),
+            (2, 0x209, Some(true)),
+        ] {
+            // SAFETY: the fixture owns this register map and its GPU.
+            unsafe {
+                fixture_mmio_set(0x2240c, post);
+                fixture_mmio_set(0x100ce0, cstatus);
+                gpu::nv_rs_gpu_pm_system_slept(gpu.raw);
+                assert_eq!(super::nv_rs_gpu_pm_verify_alive(gpu.raw), 0);
+            }
+            assert_eq!(latch.attempted(), left, "{post:#x} {cstatus:#x}");
         }
     }
 
@@ -5267,5 +5387,59 @@ mod pm_verify_tests {
         ] {
             assert!(!pascal_cold_post_chip(chip), "{chip:?}");
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn parked_pmu_power_poll_skips_when_rm_api_busy_and_releases_before_return() {
+        use super::poll_parked_pmu_power_with;
+        use core::cell::Cell;
+
+        struct MockGuard<'a>(&'a Cell<bool>);
+        impl Drop for MockGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+
+        // Busy lock: poll is never invoked and caller gets `None` (skip telemetry update).
+        let polled = Cell::new(false);
+        let busy = poll_parked_pmu_power_with::<MockGuard<'_>>(
+            || None,
+            || {
+                polled.set(true);
+                Some(25_000)
+            },
+        );
+        assert_eq!(busy, None);
+        assert!(!polled.get());
+
+        // Free lock: poll executes with lock held and guard is dropped before returning.
+        let held = Cell::new(false);
+        let observed_held = Cell::new(false);
+        let ok = poll_parked_pmu_power_with(
+            || {
+                held.set(true);
+                Some(MockGuard(&held))
+            },
+            || {
+                observed_held.set(held.get());
+                Some(27_500)
+            },
+        );
+        assert_eq!(ok, Some(Some(27_500)));
+        assert!(observed_held.get());
+        assert!(!held.get());
+
+        // Free lock with hardware poll failure: returns `Some(None)` so fail-safe clears power.
+        let failed = poll_parked_pmu_power_with(
+            || {
+                held.set(true);
+                Some(MockGuard(&held))
+            },
+            || None,
+        );
+        assert_eq!(failed, Some(None));
+        assert!(!held.get());
     }
 }
