@@ -588,6 +588,7 @@ struct Pending {
     sequence: u8,
     bytes: usize,
     done: bool,
+    settled: bool,
     reply_copy: ReplyCopy,
     fixed_surface: Option<FixedSurface>,
     /// True when the original outbound request before copy was a live
@@ -695,6 +696,8 @@ pub struct Transport {
     /// via `mark_falcon_halted` (stock divergence SD-36); never set by non-halt
     /// transport failures such as failed `receive_init` or plain `mark_failed`.
     falcon_halted: bool,
+    pub(super) pass_halt_err: Option<NvStatus>,
+    pass_receive_err: bool,
     falcon_value: u16,
     last_sequence: u8,
     next_number: u16,
@@ -775,6 +778,8 @@ impl Default for Transport {
             ready: false,
             failed: false,
             falcon_halted: false,
+            pass_halt_err: None,
+            pass_receive_err: false,
             falcon_value: 0,
             last_sequence: 0,
             next_number: 1,
@@ -1163,6 +1168,13 @@ impl Transport {
     ///   advancing `MSGQ_TAIL` without emitting a synthetic event, completing
     ///   an active request, or retiring a cancelled slot.
     pub fn receive<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
+        self.pass_receive_err = false;
+        let res = self.receive_inner(io, reply);
+        self.pass_receive_err = res.is_err();
+        res
+    }
+
+    fn receive_inner<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
@@ -1312,6 +1324,7 @@ impl Transport {
             // and retires the sequence.
             self.pending = Some(Pending {
                 done: true,
+                settled: false,
                 reply_copy: ReplyCopy::None,
                 ..pending
             });
@@ -1330,6 +1343,9 @@ impl Transport {
             }
             // The copy failed first, so its status is the one to report.
             copied.map(|_| ()).and(retired)?;
+            if let Some(active) = self.pending.as_mut() {
+                active.settled = true;
+            }
         }
     }
 
@@ -1443,6 +1459,23 @@ impl Transport {
         status
     }
 
+    /// One pass inside `poll_inner`: keep validated Falcon halts and IRQ-service
+    /// errors visible; let later MSGQ errors yield only to a settled command.
+    fn poll_pass<S: Io>(&mut self, io: &mut S, scratch: &mut [u8]) -> Result<(), NvStatus> {
+        self.pass_halt_err = None;
+        self.pass_receive_err = false;
+        let res = self.pass(io, scratch);
+        let settled = self.pending.is_some_and(|pending| pending.settled);
+        if let Some(err) = self.pass_halt_err.take() {
+            return Err(res.err().filter(|_| !settled).unwrap_or(err));
+        }
+        res.or_else(|err| {
+            (self.pass_receive_err && settled && !self.is_falcon_halted())
+                .then_some(())
+                .ok_or(err)
+        })
+    }
+
     fn poll_inner<S: Io>(
         &mut self,
         io: &mut S,
@@ -1453,7 +1486,7 @@ impl Transport {
     ) -> Result<NvStatus, NvStatus> {
         loop {
             if io.interrupt_pass()? {
-                self.pass(io, scratch)?;
+                self.poll_pass(io, scratch)?;
             }
             if done(self) {
                 return Ok(NvStatus::OK);
@@ -1461,7 +1494,7 @@ impl Transport {
             let status = io.timeout_check(timeout, line)?;
             if status == TIMEOUT {
                 if io.interrupt_pass()? {
-                    self.pass(io, scratch)?;
+                    self.poll_pass(io, scratch)?;
                 }
                 return Ok(if done(self) { NvStatus::OK } else { TIMEOUT });
             }
@@ -1733,6 +1766,7 @@ impl Transport {
             sequence,
             bytes: request.len(),
             done: false,
+            settled: false,
             reply_copy: ReplyCopy::None,
             fixed_surface,
             live_voltage_set,
@@ -1741,7 +1775,7 @@ impl Transport {
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
         let waited = self.poll(io, REPLY_CHECK_LINE, request, &mut timeout, |transport| {
-            transport.pending.is_some_and(|pending| pending.done)
+            transport.pending.is_some_and(|pending| pending.settled)
         });
         // `_nv028625rm` (0x5726f2): phase = 3, DMEM kept. `_nv052441rm`
         // (0xa07258) returns 0x65 without a transport-wide failed flag.

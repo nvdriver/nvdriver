@@ -707,6 +707,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         sequence: 5,
         bytes: 0x18,
         done: false,
+        settled: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
         live_voltage_set: false,
@@ -1369,11 +1370,11 @@ fn a_refusal_after_the_reply_cancels_nothing() {
     // The trailing zeroed slot has number 0 != expected 2 before unit 0 refusal.
     assert_eq!(
         outcome,
-        outcome_of(Err(NOT_SUPPORTED), true, ReplyCopy::CallerFull, true)
+        outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true)
     );
     assert_eq!(
         classify_pmu_fan_load_reply(outcome, transport.has_failed()),
-        PmuFanLoadReply::Uncertain(0x8000_0056)
+        PmuFanLoadReply::Uncertain(0x8000_0000)
     );
     assert_eq!(transport.pending, None);
     assert_eq!(transport.cancelled_mask, 0);
@@ -1762,6 +1763,7 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         sequence: 1,
         bytes: 0x18,
         done: false,
+        settled: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
         live_voltage_set: false,
@@ -2661,7 +2663,7 @@ fn fixed_surface_attaches_only_on_actual_cancellation() {
                 scratch,
                 surface,
             ),
-            Err(NOT_SUPPORTED)
+            Ok(NvStatus::OK)
         );
         assert_eq!(transport.cancelled_mask, 0);
         assert!(!transport.is_fixed_surface_held(surface));
@@ -5382,4 +5384,29 @@ fn publish_rejects_a_discordant_occupied_or_out_of_range_command_head() {
     );
     assert_eq!(model.element(0), low0.as_slice());
     assert_eq!(model.registers[&HPQ_HEAD], ELEMENTS);
+}
+
+#[test]
+fn poll_keeps_completed_command_on_later_error_and_reports_falcon_halt() {
+    for (checks, pass) in [(vec![], 1), (vec![TIMEOUT.0], 2)] {
+        let (mut m, mut t) = ready();
+        (m.trailing, m.checks, m.replies) = (1, checks, vec![(pass, 1, 1, 0, 0, 0, 4)]);
+        assert_eq!(t.execute(&mut m, &mut hshub_update()), Ok(NvStatus::OK));
+    }
+    let (mut g, mut t) = EventModel::gated();
+    (g.inner.trailing, g.inner.replies) = (1, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    g.irqstat = pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT;
+    g.halted_result = Err(INVALID_STATE);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(INVALID_STATE));
+    assert_eq!(g.halted_calls, 1);
+    for checks in [vec![0, TIMEOUT.0], vec![TIMEOUT.0, TIMEOUT.0]] {
+        let (mut m, mut t) = ready();
+        let n = command_free(&t) / 0x40;
+        leave_unanswered(&mut m, &mut t, Queue::Low, n);
+        (m.passes, m.reply_sequence, m.checks) = (0, Some(1), checks);
+        m.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+        m.read_overrides.push_back((LPQ_HEAD, Err(NvStatus(0x999))));
+        let out = t.execute_outcome(&mut m, &mut hshub_update());
+        assert_eq!((out.status, out.published), (Err(NvStatus(0x999)), false));
+    }
 }
