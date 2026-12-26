@@ -88,9 +88,7 @@ jobs:
               return commits
 
 
-          def run_base_policy(event, kind):
-              if os.environ.get('ATTRIBUTION_BASE_LOADED') == '1':
-                  return False
+          def load_base_policy(event, kind):
               base = event['pull_request']['base']['sha'] if kind == 'pull_request' else event['merge_group']['base_sha']
               if not isinstance(base, str) or not SHA.fullmatch(base):
                   raise ValueError('invalid base SHA')
@@ -103,15 +101,34 @@ jobs:
                   if not isinstance(entries, list) or any(entry['name'] == 'attribution.yml' for entry in entries):
                       raise ValueError('cannot confirm base policy is absent')
                   print('Base policy not present; using introducing workflow')
-                  return False
+                  return check_text, check_commit
               if source['encoding'] != 'base64' or source['type'] != 'file':
                   raise ValueError('invalid base policy')
               raw = base64.b64decode(''.join(source['content'].split()), validate=True).decode('utf-8')
               script = raw.split("          python3 - <<'PYCODE'\n", 1)[1].split('          PYCODE\n', 1)[0]
               script = '\n'.join(line[10:] if line.startswith('          ') else line for line in script.splitlines())
-              os.environ['ATTRIBUTION_BASE_LOADED'] = '1'
-              exec(compile(script, 'base-attribution-policy', 'exec'), {'__name__': '__main__'})
-              return True
+              policy = {'__name__': 'base_attribution_policy'}
+              exec(compile(script, 'base-attribution-policy', 'exec'), policy)
+              return policy['check_text'], policy['check_commit']
+
+
+          def pr_commits(base, head):
+              path = '/compare/' + base + '...' + head
+              data = api(path + '?per_page=1&page=1')
+              count = data['total_commits']
+              if (data['base_commit']['sha'] != base or type(count) is not int or count < 0
+                      or data['ahead_by'] != count or not isinstance(data['commits'], list)
+                      or len(data['commits']) != min(count, 1)
+                      or data['status'] not in (('ahead', 'diverged') if count else ('behind', 'identical'))):
+                  raise ValueError('inconsistent PR comparison')
+              commits = collect(path, count, compare=True) if count else []
+              if commits and head not in {c['sha'] for c in commits}:
+                  raise ValueError('PR head missing from comparison')
+              return commits
+
+
+          def pr_identity(pr):
+              return pr['number'], pr['base']['repo']['full_name'], pr['base']['ref'], pr['head']['sha']
 
 
           def main():
@@ -120,34 +137,41 @@ jobs:
               kind = os.environ['GITHUB_EVENT_NAME']
               if kind not in ('pull_request', 'merge_group'):
                   raise ValueError('unsupported event')
-              if run_base_policy(event, kind):
-                  return
+              policy_text, policy_commit = load_base_policy(event, kind)
               if kind == 'pull_request':
                   number = event['number']
                   if not isinstance(number, int) or isinstance(number, bool) or number < 1:
                       raise ValueError('invalid PR number')
                   path = '/pulls/' + str(number)
-                  base = event['pull_request']['base']['sha']
-                  head = event['pull_request']['head']['sha']
+                  payload = event['pull_request']
+                  base = payload['base']['sha']
+                  head = payload['head']['sha']
                   merge = os.environ['GITHUB_SHA']
                   if not all(SHA.fullmatch(sha) for sha in (base, head, merge)):
                       raise ValueError('invalid PR SHA')
-                  # The event's merge_commit_sha may be stale or null.
+                  expected = (number, os.environ['GITHUB_REPOSITORY'], payload['base']['ref'], head)
+                  if pr_identity(payload) != expected:
+                      raise ValueError('invalid PR event identity')
                   run_commit = api('/commits/' + merge)
-                  if run_commit['sha'] != merge or [p['sha'] for p in run_commit['parents']] != [base, head]:
-                      raise ValueError('PR merge commit does not match event base and head')
+                  parents = [parent['sha'] for parent in run_commit['parents']]
+                  if (run_commit['sha'] != merge or len(parents) != 2
+                          or not SHA.fullmatch(parents[0]) or parents[1] != head):
+                      raise ValueError('PR merge commit does not match event head')
                   pr = api(path)
-                  if pr['head']['sha'] != head or pr['base']['sha'] != base:
-                      raise ValueError('PR refs changed; rerun check')
+                  if pr_identity(pr) != expected:
+                      raise ValueError('PR identity or head changed; rerun check')
                   if not isinstance(pr['title'], str) or not isinstance(pr['body'], (str, type(None))):
                       raise ValueError('invalid PR title or body')
-                  if check_text(pr['title']) or check_text(pr['body'] or ''):
+                  if policy_text(pr['title']) or policy_text(pr['body'] or ''):
                       raise ValueError('AI co-author in PR title or body')
-                  commits = collect(path + '/commits', pr['commits'])
-                  if pr['head']['sha'] not in {c['sha'] for c in commits}:
+                  # A moving base may absorb PR commits. Check both pinned ranges.
+                  commits = {c['sha']: c for pinned in dict.fromkeys((base, parents[0]))
+                             for c in pr_commits(pinned, head)}
+                  if head not in commits:
                       raise ValueError('PR head missing from commit range')
+                  commits = list(commits.values())
                   latest = api(path)
-                  if any(latest[k] != pr[k] for k in ('head', 'base', 'title', 'body', 'commits')):
+                  if pr_identity(latest) != expected or any(latest[k] != pr[k] for k in ('title', 'body')):
                       raise ValueError('PR changed during check; rerun')
               elif kind == 'merge_group':
                   group = event['merge_group']
@@ -161,7 +185,7 @@ jobs:
                   commits = collect(path, data['total_commits'], compare=True)
               else:
                   raise ValueError('unsupported event')
-              bad = [c['sha'] for c in commits if check_commit(c)]
+              bad = [c['sha'] for c in commits if policy_commit(c)]
               if bad:
                   raise ValueError('AI author or co-author in: ' + ', '.join(bad))
               print('Checked', len(commits), 'commits')

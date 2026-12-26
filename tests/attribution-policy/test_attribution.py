@@ -8,6 +8,8 @@ text = workflow.read_text().split("          python3 - <<'PYCODE'\n", 1)[1].spli
 namespace = {'__name__': 'attribution_test'}
 exec('\n'.join(line[10:] if line.startswith('          ') else line for line in text.splitlines()), namespace)
 
+POLICIES = namespace['check_text'], namespace['check_commit']
+
 
 def commit(n, message='ordinary prose', name='A Person', email='person@example.com'):
     return {'sha': f'{n:040x}', 'commit': {'message': message, 'author': {'name': name, 'email': email}}}
@@ -67,11 +69,16 @@ class AttributionTests(unittest.TestCase):
         import urllib.error
         base = 'a' * 40
         event = {'pull_request': {'base': {'sha': base}}}
-        source = "          python3 - <<'PYCODE'\n          raise ValueError('base executed')\n          PYCODE\n"
+        source = ("          python3 - <<'PYCODE'\n"
+                  "          def check_text(text): return text == 'base policy'\n"
+                  "          def check_commit(commit): return False\n"
+                  "          if __name__ == '__main__': raise ValueError('ran base entry point')\n"
+                  "          PYCODE\n")
         payload = {'type': 'file', 'encoding': 'base64', 'content': base64.b64encode(source.encode()).decode()}
         with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': lambda path: payload}):
-            with self.assertRaisesRegex(ValueError, 'base executed'):
-                namespace['run_base_policy'](event, 'pull_request')
+            check_text, check_commit = namespace['load_base_policy'](event, 'pull_request')
+            self.assertTrue(check_text('base policy'))
+            self.assertFalse(check_commit({}))
         def missing(path):
             if path.startswith('/contents/.github/workflows/attribution.yml'):
                 raise urllib.error.HTTPError(path, 404, 'missing', {}, None)
@@ -79,24 +86,27 @@ class AttributionTests(unittest.TestCase):
                 return {'sha': base}
             return [{'name': 'other.yml'}]
         with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': missing}):
-            self.assertFalse(namespace['run_base_policy'](event, 'pull_request'))
+            self.assertEqual(namespace['load_base_policy'](event, 'pull_request'), POLICIES)
         def inconsistent(path):
             if path.startswith('/contents/.github/workflows?'):
                 return [{'name': 'attribution.yml'}]
             return missing(path)
         with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': inconsistent}):
             with self.assertRaises(ValueError):
-                namespace['run_base_policy'](event, 'pull_request')
+                namespace['load_base_policy'](event, 'pull_request')
         with patch.dict(os.environ, {}, clear=True), patch.dict(namespace, {'api': lambda path: (_ for _ in ()).throw(OSError('API unavailable'))}):
             with self.assertRaises(OSError):
-                namespace['run_base_policy'](event, 'pull_request')
+                namespace['load_base_policy'](event, 'pull_request')
 
     def test_pr_sha_and_non_head_commit(self):
         import os
         import tempfile
         base, head, merge = 'a' * 40, 'b' * 40, 'c' * 40
-        event = {'number': 42, 'pull_request': {'base': {'sha': base}, 'head': {'sha': head}}}
-        pr = {'base': {'sha': base}, 'head': {'sha': head}, 'title': 'Normal title', 'body': '', 'commits': 2}
+        repo = 'owner/repo'
+        base_ref = {'sha': base, 'repo': {'full_name': repo}, 'ref': 'main'}
+        payload = {'number': 42, 'base': base_ref, 'head': {'sha': head}}
+        event = {'number': 42, 'pull_request': payload}
+        pr = {**payload, 'title': 'Normal title', 'body': ''}
         commits = [commit(1), commit(2)]
         commits[1]['sha'] = head
         run_commit = {'sha': merge, 'parents': [{'sha': base}, {'sha': head}]}
@@ -109,8 +119,8 @@ class AttributionTests(unittest.TestCase):
             raise AssertionError(path)
 
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
-            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_SHA': merge}
-            replacements = {'run_base_policy': lambda event, kind: False, 'api': api, 'collect': lambda path, count: commits}
+            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_SHA': merge, 'GITHUB_REPOSITORY': repo}
+            replacements = {'load_base_policy': lambda event, kind: POLICIES, 'api': api, 'pr_commits': lambda base, head: commits}
             with patch.dict(os.environ, env, clear=True), patch.dict(namespace, replacements):
                 for stale in (None, 'd' * 40):
                     with self.subTest(merge_commit_sha=stale):
@@ -129,12 +139,12 @@ class AttributionTests(unittest.TestCase):
                         with patch.dict(pr, {field: prefix + 'Co-authored-by: Claude Smith <human@example.com>' + suffix}):
                             namespace['main']()
 
-                for parents in ([head, base], [base, 'e' * 40], [base], [base, head, head]):
+                for parents in ([head, base], [base, 'e' * 40], ['invalid', head], [base], [base, head, head]):
                     with self.subTest(parents=parents), patch.dict(run_commit, parents=[{'sha': sha} for sha in parents]):
-                        with self.assertRaisesRegex(ValueError, 'does not match event base and head'):
+                        with self.assertRaisesRegex(ValueError, 'does not match event head'):
                             namespace['main']()
                 with patch.dict(run_commit, sha='f' * 40):
-                    with self.assertRaisesRegex(ValueError, 'does not match event base and head'):
+                    with self.assertRaisesRegex(ValueError, 'does not match event head'):
                         namespace['main']()
                 with patch.dict(run_commit, {'sha': merge}, clear=True):
                     with self.assertRaises(KeyError):
@@ -144,7 +154,7 @@ class AttributionTests(unittest.TestCase):
                         namespace['main']()
                 changed_pr = {**pr, 'head': {'sha': 'e' * 40}}
                 with patch.dict(namespace, {'api': Mock(side_effect=[run_commit, changed_pr])}):
-                    with self.assertRaisesRegex(ValueError, 'PR refs changed'):
+                    with self.assertRaisesRegex(ValueError, 'PR identity or head changed'):
                         namespace['main']()
                 with patch.dict(namespace, {'api': Mock(side_effect=[run_commit, pr, changed_pr])}):
                     with self.assertRaisesRegex(ValueError, 'PR changed during check'):
@@ -156,6 +166,51 @@ class AttributionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'head missing'):
                     namespace['main']()
 
+    def test_advanced_base_does_not_hide_pr_commits(self):
+        import os
+        import tempfile
+        event_base, merge_base, head, merge = (c * 40 for c in 'abcd')
+        repo = 'owner/repo'
+        base = {'sha': event_base, 'repo': {'full_name': repo}, 'ref': 'main'}
+        event_pr = {'number': 42, 'base': base, 'head': {'sha': head}}
+        pr = {**event_pr, 'base': {**base, 'sha': merge_base}, 'title': 'Title', 'body': None}
+        hidden = commit(1, 'Co-authored-by: Claude 4 <noreply@example.com>')
+        tip = commit(2)
+        tip['sha'] = head
+        comparisons = {event_base: [hidden, tip], merge_base: [tip]}
+
+        def api(path):
+            if path == '/commits/' + merge:
+                return {'sha': merge, 'parents': [{'sha': merge_base}, {'sha': head}]}
+            if path == '/pulls/42':
+                return pr
+            for pinned, commits in comparisons.items():
+                compare = '/compare/' + pinned + '...' + head
+                if path == compare + '?per_page=1&page=1':
+                    return {'base_commit': {'sha': pinned}, 'commits': commits[:1],
+                            'total_commits': len(commits), 'ahead_by': len(commits), 'status': 'ahead'}
+                if path == compare + '?per_page=100&page=1':
+                    return {'total_commits': len(commits), 'commits': commits}
+            raise AssertionError(path)
+
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
+            json.dump({'number': 42, 'pull_request': event_pr}, f)
+            f.flush()
+            env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'pull_request',
+                   'GITHUB_SHA': merge, 'GITHUB_REPOSITORY': repo}
+            replacements = {'load_base_policy': lambda event, kind: POLICIES, 'api': api}
+            with patch.dict(os.environ, env, clear=True), patch.dict(namespace, replacements):
+                with self.assertRaisesRegex(ValueError, hidden['sha']):
+                    namespace['main']()
+                hidden['commit']['message'] = 'Human-authored change'
+                namespace['main']()
+                with patch.dict(comparisons, {merge_base: [hidden]}):
+                    with self.assertRaisesRegex(ValueError, 'head missing from comparison'):
+                        namespace['main']()
+                with patch.dict(pr, number=43):
+                    with self.assertRaisesRegex(ValueError, 'PR identity or head changed'):
+                        namespace['main']()
+
     def test_merge_group_sha(self):
         import os
         import tempfile
@@ -164,7 +219,7 @@ class AttributionTests(unittest.TestCase):
             json.dump(event, f)
             f.flush()
             env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'merge_group', 'GITHUB_SHA': 'c' * 40}
-            with patch.dict(os.environ, env, clear=True), patch.dict(namespace, {'run_base_policy': lambda event, kind: False}):
+            with patch.dict(os.environ, env, clear=True), patch.dict(namespace, {'load_base_policy': lambda event, kind: POLICIES}):
                 with self.assertRaisesRegex(ValueError, 'merge group refs'):
                     namespace['main']()
 
