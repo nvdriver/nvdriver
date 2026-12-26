@@ -3517,6 +3517,7 @@ fn try_gp107_runtime_pmu(
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0d12, gp107_firmware::clock_prep_stage()) };
             return Ok(false);
         }
     };
@@ -3561,6 +3562,22 @@ fn try_gp107_runtime_pmu(
             Err(restore_err.unwrap_or(error))
         }
     }
+}
+
+/// Chips that take the signed-PMU clock path: GP102 and GP107, and GP104 only with
+/// `gp104_runtime_boost=1` (the board scope is checked in `prepare_runtime_pmu`).
+#[cfg(not(nv_rs_edu_guest))]
+fn runtime_clock_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
+    nv_rs_core::gpu::gp107_boost::runtime_clock_chip(id, gp104_runtime_boost())
+}
+
+/// The `gp104_runtime_boost` module parameter.
+pub(crate) fn gp104_runtime_boost() -> bool {
+    unsafe extern "C" {
+        fn nv_rs_gp104_runtime_boost() -> bool;
+    }
+    // SAFETY: reads a load-time (0400) module parameter of gpu_owner.c.
+    unsafe { nv_rs_gp104_runtime_boost() }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3697,16 +3714,17 @@ fn try_gp107_signed_runtime(
             return Err(error);
         }
     };
-    // A session that cold-POSTed the board itself stays at boot clocks: PMU clock control
-    // after our own cold POST has not been run on any card (it is only verified on
-    // firmware-POSTed boards), so it falls through to the no-clock runtime below.
+    // A session that cold-POSTed the board itself stays at boot clocks unless clock control
+    // after our own cold POST has been run on that board
+    // (`ChipId::clock_control_after_cold_post`): it falls through to the no-clock runtime below.
     const NOTE_GP102_CLOCK_SKIPPED_AFTER_COLD_POST: u32 = 0x4c47_01f6;
     let cold_posted = signed_post_fw.is_some();
-    if cold_posted {
+    let boot_clocks_only = cold_posted && !profile.id.clock_control_after_cold_post(device);
+    if boot_clocks_only {
         unsafe { nv_rs_bringup_note(pci, NOTE_GP102_CLOCK_SKIPPED_AFTER_COLD_POST, 1) };
     }
-    if !cold_posted
-        && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
+    if !boot_clocks_only
+        && runtime_clock_chip(profile.id)
         && try_gp107_runtime_pmu(lease, profile, &graphics, shadow, fb_bytes)?
     {
         return Ok(true);

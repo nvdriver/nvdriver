@@ -292,6 +292,14 @@ pub mod chip {
                 && (matches!(self, Self::Gp102)
                     || (matches!(self, Self::Gp104) && pci_device == GTX_1070_PCI_DEVICE))
         }
+
+        /// Boards whose signed PMU clock runtime may start in the session that cold-POSTed
+        /// the board itself. Only the GTX 1070 has been run that way (bare metal, one module
+        /// load after a mains power cycle); the others are verified on firmware-POSTed boards
+        /// only and keep their boot clocks in that session.
+        pub const fn clock_control_after_cold_post(self, pci_device: u16) -> bool {
+            matches!(self, Self::Gp104) && pci_device == GTX_1070_PCI_DEVICE
+        }
     }
 
     /// PCI device ID of the Tesla P4 (GP104), one of the
@@ -6203,6 +6211,15 @@ mod tests {
         assert!(!chip::ChipId::Gp107.posts_in_signed_runtime_gate(chip::GTX_1080_TI_PCI_DEVICE));
     }
 
+    #[test]
+    fn only_the_gtx_1070_controls_clocks_in_its_own_cold_post_session() {
+        assert!(chip::ChipId::Gp104.clock_control_after_cold_post(chip::GTX_1070_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp104.clock_control_after_cold_post(chip::GTX_1080_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp104.clock_control_after_cold_post(chip::TESLA_P4_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp102.clock_control_after_cold_post(chip::GTX_1080_TI_PCI_DEVICE));
+        assert!(!chip::ChipId::Gp107.clock_control_after_cold_post(chip::QUADRO_P400_PCI_DEVICE));
+    }
+
     /// Cargo does not compile the kernel glue; pin that its three cold-POST gates ask the
     /// predicate, and that a failed POST leaves the open before any framebuffer read.
     #[test]
@@ -6240,9 +6257,12 @@ mod tests {
             .find("&& try_gp107_runtime_pmu(")
             .expect("signed gate tries the PMU clock runtime");
         let skip = signed
-            .find("if !cold_posted")
+            .find("if !boot_clocks_only")
             .expect("a session that cold-POSTed skips the PMU clock runtime");
         assert!(signed.contains("let cold_posted = signed_post_fw.is_some();"));
+        assert!(signed.contains(
+            "let boot_clocks_only = cold_posted && !profile.id.clock_control_after_cold_post(device);"
+        ));
         assert!(
             post < skip && skip < clock,
             "clock runtime is no longer gated on the cold POST"

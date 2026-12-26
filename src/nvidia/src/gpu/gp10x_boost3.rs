@@ -30,6 +30,7 @@
 
 use super::{
     chip_arch::BootId,
+    gp104_mclk::{PCI_ID_GTX_1070, PCI_ID_GTX_1070_TI, PCI_ID_GTX_1080},
     gp107_clock_domains::ClockDomains,
     gp107_clock_fll::{self, LUT_POINTS},
     gp107_clock_points::evaluated_point,
@@ -166,6 +167,46 @@ pub const MAX_RATED_POWER_MW: u32 = 250_000;
 /// Sanity ceiling on a VBIOS Power Policy 3.x max: some GTX 1080 Ti VBIOS tables declare
 /// up to 400 W (this card's `86.02.39.00.9E` declares 375 W).
 pub const MAX_POWER_LIMIT_MW: u32 = 400_000;
+
+/// GP104 GTX 1070 Ti (`10de:1b82`) and GTX 1080 (`10de:1b80`) TOTAL_GPU power policy bounds.
+/// The VBIOS on the 1070 Ti (BIT `P` +0x2c, entry 2, type 0x21) reads min 90,000 / rated 180,000 /
+/// max 252,000 mW; GTX 1080 FE shares the same 180 W GP104 power class.
+pub const GP104_MIN_POWER_LIMIT_MW: u32 = 90_000;
+pub const GP104_MAX_RATED_POWER_MW: u32 = 180_000;
+pub const GP104_MAX_POWER_LIMIT_MW: u32 = 252_000;
+
+/// GTX 1070 (`10de:1b81`) TOTAL_GPU power policy bounds. The PCI id covers boards with different
+/// power tables (BIT `P` +0x2c, entry 2, type 0x21), so these are the outer bounds of the ones
+/// read so far. The limit the governor holds is the board's own rated value:
+///
+/// | VBIOS | board | min / rated / max mW |
+/// |---|---|---|
+/// | 86.04.26.00.89 | first GTX 1070 | 76,000 / 151,000 / 170,000 |
+/// | 86.04.26.00.AE | Gigabyte `1458:3703` | 90,000 / 180,000 / 200,000 |
+///
+/// The original driver's `nvidia-smi` reports a 180.00 W power limit on the second one.
+pub const GTX1070_MIN_POWER_LIMIT_MW: u32 = 76_000;
+pub const GTX1070_MAX_RATED_POWER_MW: u32 = 180_000;
+pub const GTX1070_MAX_POWER_LIMIT_MW: u32 = 200_000;
+
+/// `(min floor, rated ceiling, max ceiling)` accepted for this board's TOTAL_GPU power policy.
+pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
+    if matches!(pci_id, PCI_ID_GTX_1070_TI | PCI_ID_GTX_1080) {
+        (
+            GP104_MIN_POWER_LIMIT_MW,
+            GP104_MAX_RATED_POWER_MW,
+            GP104_MAX_POWER_LIMIT_MW,
+        )
+    } else if pci_id == PCI_ID_GTX_1070 {
+        (
+            GTX1070_MIN_POWER_LIMIT_MW,
+            GTX1070_MAX_RATED_POWER_MW,
+            GTX1070_MAX_POWER_LIMIT_MW,
+        )
+    } else {
+        (MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW)
+    }
+}
 pub const DEFAULT_THERMAL_TARGET_C: u32 = 84;
 pub const MIN_THERMAL_TARGET_C: u32 = 65;
 /// Lowest allowed user-specified thermal target override (`gp10x_thermal_target_c`).
@@ -1023,20 +1064,26 @@ where
 }
 
 /// The `(min, default, max)` power-limit envelope in mW of a VBIOS TOTAL_GPU policy entry,
-/// or `None` for one this driver does not accept. The default is the VBIOS rated power
-/// capped at `MAX_RATED_POWER_MW`. An entry whose minimum is above that cap is refused
-/// rather than clamped: a clamped minimum would advertise and accept limits the table
-/// itself excludes.
-pub fn power_envelope_mw(min_mw: u32, rated_mw: u32, max_mw: u32) -> Option<(u32, u32, u32)> {
-    if min_mw < MIN_POWER_LIMIT_MW
+/// or `None` for one this driver does not accept on that board ([`power_policy_bounds`]). The
+/// default is the VBIOS rated power capped at the board's rated ceiling. An entry whose minimum
+/// is above that cap is refused rather than clamped: a clamped minimum would advertise and
+/// accept limits the table itself excludes.
+pub fn power_envelope_mw(
+    pci_id: u32,
+    min_mw: u32,
+    rated_mw: u32,
+    max_mw: u32,
+) -> Option<(u32, u32, u32)> {
+    let (min_floor_mw, rated_ceiling_mw, max_ceiling_mw) = power_policy_bounds(pci_id);
+    if min_mw < min_floor_mw
         || min_mw > rated_mw
         || rated_mw > max_mw
-        || max_mw > MAX_POWER_LIMIT_MW
-        || min_mw > MAX_RATED_POWER_MW
+        || max_mw > max_ceiling_mw
+        || min_mw > rated_ceiling_mw
     {
         return None;
     }
-    Some((min_mw, rated_mw.min(MAX_RATED_POWER_MW), max_mw))
+    Some((min_mw, rated_mw.min(rated_ceiling_mw), max_mw))
 }
 
 /// Diagnostic code emitted via `io.note(0x4c47_0260, reason as u32)` on clean refusal.
@@ -1109,6 +1156,44 @@ pub struct Boost3VbiosConfig {
     pub ina3221: Ina3221Config,
 }
 
+/// Scope check for GP104 GTX 1070 Ti (`10de:1b82`), GTX 1080 (`10de:1b80`) and GTX 1070
+/// (`10de:1b81`), `arch == 0x130 && impl == 0x4`.
+///
+/// Evidence (owner-approved one-time stock 580.178.04 mmiotrace on this board, run31,
+/// `gp104-boost/traces/run31-stock-gp104-mclk-mmiotrace.txt.xz`): the stock driver sends the
+/// same PMU sequence the GP102 governor uses, with the same encodings and super-surface
+/// offsets: PMGR SET classes 0x2a/0x26/0x27/0x28/0x29 then `PMGR_LOAD` (L763316-L879086;
+/// I2C_DEVICE slot 0 = INA3221 8-bit 0x80, flags 0x0c28, port 2; PWR_DEVICE slot 0 = INA3221
+/// shunts 5/2/2 mOhm, config 0x7407, maskEnable 2), `CLK_LOAD` sub 4 arg 4 (L808734),
+/// `VFE_EQU_MONITOR_SET` slot 0 = eq 0 type 2 (L816969) and `VFE_EQU_MONITOR_GET` (L817390).
+///
+/// GTX 1070 (`10de:1b81`, VBIOS 86.04.26.00.89), owner-approved mmiotrace of the original driver
+/// on that board under load (2026-12-22): the same sequence at the same offsets (PMGR classes
+/// 0x2a/0x26/0x27/0x28/0x29 and `PMGR_LOAD`, `CLK_LOAD` sub 4 arg 4, `VFE_EQU_MONITOR_SET` and
+/// `_GET` with slot 0 = 1,068,750 uV in both reads). Its CLK_DOMAIN group carries 51,000 kHz on
+/// GPC2CLK, and its requests are the top of this ladder: 3,822,000 kHz at 1,062,500 uV at the
+/// start of the load, 3,796,000 kHz at 1,050,000 uV 3.6 s later on the curve of the warmer board
+/// (`gtx1070_fixture`).
+///
+/// GTX 1070 (`10de:1b81`, Gigabyte `1458:3703`, VBIOS 86.04.26.00.AE), owner-approved mmiotrace of
+/// the original driver's first load on that board (2026-12-26): the same PMGR groups (INA3221 at
+/// port 2, shunts 5/5/2 mOhm) and `VFE_EQU_MONITOR_GET` slot 0 = 1,068,750 uV. Its CLK_DOMAIN group
+/// carries 102,000 kHz on GPC2CLK.
+pub const fn gp104_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
+    if !matches!(
+        pci_id,
+        PCI_ID_GTX_1070_TI | PCI_ID_GTX_1080 | PCI_ID_GTX_1070
+    ) {
+        return false;
+    }
+    let id = BootId::decode(boot0, 0);
+    id.boot0_arch == 0x130 && id.boot0_impl == 0x4
+}
+
+/// Boards the Boost 3.0 governor accepts: GP102 GTX 1080 Ti or GP104 GTX 1070 Ti / GTX 1080.
+pub const fn boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
+    gp102_boost3_in_scope(boot0, pci_id) || gp104_boost3_in_scope(boot0, pci_id)
+}
 /// Scope check for GP102 GTX 1080 Ti (`10de:1b06`, `arch == 0x130 && impl == 0x2`).
 pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     if pci_id != PCI_ID_GTX_1080_TI {
@@ -1180,13 +1265,17 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     Ok(rel_vfe)
 }
 
-fn parse_power_limits_mw(rom: &[u8], perf: &[u8]) -> Result<(u32, u32, u32), Boost3Refusal> {
+fn parse_power_limits_mw(
+    rom: &[u8],
+    perf: &[u8],
+    pci_id: u32,
+) -> Result<(u32, u32, u32), Boost3Refusal> {
     let ptr = le::get::u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
         .ok_or(Boost3Refusal::PowerPolicyTable)? as usize;
     let (min_mw, rated_mw, max_mw) = super::gv100_pmu_tables::pwr_policy_tgp_limits_at(rom, ptr)
         .ok_or(Boost3Refusal::PowerPolicyTable)?;
-    power_envelope_mw(min_mw, rated_mw, max_mw).ok_or(Boost3Refusal::PowerPolicyTable)
+    power_envelope_mw(pci_id, min_mw, rated_mw, max_mw).ok_or(Boost3Refusal::PowerPolicyTable)
 }
 
 fn parse_thermal_target_c(rom: &[u8], perf: &[u8]) -> Result<u32, Boost3Refusal> {
@@ -1371,7 +1460,7 @@ impl Boost3VbiosConfig {
 
     /// Parse and structurally validate all VBIOS inputs required for GP102 Boost 3.0.
     pub fn from_rom(rom: &[u8], boot0: u32, pci_id: u32) -> Result<Self, Boost3Refusal> {
-        if !gp102_boost3_in_scope(boot0, pci_id) {
+        if !boost3_in_scope(boot0, pci_id) {
             return Err(Boost3Refusal::UnsupportedDevice);
         }
         let perf = locate_perf(rom)?;
@@ -1385,7 +1474,8 @@ impl Boost3VbiosConfig {
             Err(e) => return Err(e),
         };
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
-        let (min_power_mw, rated_power_mw, max_power_mw) = parse_power_limits_mw(rom, perf)?;
+        let (min_power_mw, rated_power_mw, max_power_mw) =
+            parse_power_limits_mw(rom, perf, pci_id)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
         let ina3221 = parse_ina3221_vbios(rom, perf)?;
         Ok(Self {
@@ -2702,29 +2792,41 @@ mod tests {
     #[test]
     fn power_envelope_refuses_a_minimum_above_the_rated_cap() {
         assert_eq!(
-            power_envelope_mw(125_000, 250_000, 300_000),
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 125_000, 250_000, 300_000),
             Some((125_000, 250_000, 300_000))
         );
         // The GTX 1080 Ti VBIOS Power Policy 3.x max is 375 W on 86.02.39.00.9E and up
         // to 400 W on other tables; the ceiling accepts 400 W and refuses 400.001 W.
         assert_eq!(
-            power_envelope_mw(125_000, 250_000, 375_000),
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 125_000, 250_000, 375_000),
             Some((125_000, 250_000, 375_000))
         );
         assert_eq!(
-            power_envelope_mw(125_000, 250_000, 400_000),
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 125_000, 250_000, 400_000),
             Some((125_000, 250_000, 400_000))
         );
         // Rated above the cap is capped; the minimum is still inside the envelope.
         assert_eq!(
-            power_envelope_mw(250_000, 280_000, 300_000),
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 250_000, 280_000, 300_000),
             Some((250_000, 250_000, 300_000))
         );
         // A minimum above the cap used to be lowered to 250 W, below the table's own minimum.
-        assert_eq!(power_envelope_mw(260_000, 280_000, 300_000), None);
-        assert_eq!(power_envelope_mw(100_000, 250_000, 300_000), None);
-        assert_eq!(power_envelope_mw(125_000, 250_000, 400_001), None);
-        assert_eq!(power_envelope_mw(260_000, 250_000, 300_000), None);
+        assert_eq!(
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 260_000, 280_000, 300_000),
+            None
+        );
+        assert_eq!(
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 100_000, 250_000, 300_000),
+            None
+        );
+        assert_eq!(
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 125_000, 250_000, 400_001),
+            None
+        );
+        assert_eq!(
+            power_envelope_mw(PCI_ID_GTX_1080_TI, 260_000, 250_000, 300_000),
+            None
+        );
     }
 
     #[test]
@@ -2733,6 +2835,117 @@ mod tests {
         assert!(!gp102_boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1080_TI));
         assert!(!gp102_boost3_in_scope(0x1320_00a1, 0x1b00_10de));
         assert!(!gp102_boost3_in_scope(0x1340_00a1, 0x1b80_10de));
+    }
+
+    #[test]
+    fn scope_guard_accepts_gp104_1070ti_1080_and_1070_boards_only() {
+        assert!(gp104_boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070_TI));
+        assert!(boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070_TI));
+        assert!(gp104_boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1080));
+        assert!(boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1080));
+        assert!(gp104_boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070));
+        assert!(boost3_in_scope(0x1340_00a1, PCI_ID_GTX_1070));
+        assert!(boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1080_TI));
+        // GP104 die with another board id (GTX 1060 6GB on GP104, Tesla P4) stays out.
+        assert!(!gp104_boost3_in_scope(0x1340_00a1, 0x1b83_10de));
+        assert!(!gp104_boost3_in_scope(0x1340_00a1, 0x1bb3_10de));
+        // GTX 1070 id with a non-GP104 PMC_BOOT_0 stays out.
+        assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1070));
+        // 1070 Ti / 1080 id with a non-GP104 PMC_BOOT_0 stays out.
+        assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1070_TI));
+        assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_GTX_1080));
+        assert!(!boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1070_TI));
+        assert!(!boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1080));
+    }
+
+    fn set_power_policy(rom: &mut [u8], min_mw: u32, rated_mw: u32, max_mw: u32) {
+        let pp = 0x0500 + 38;
+        rom[pp + 2..pp + 6].copy_from_slice(&min_mw.to_le_bytes());
+        rom[pp + 6..pp + 10].copy_from_slice(&rated_mw.to_le_bytes());
+        rom[pp + 10..pp + 14].copy_from_slice(&max_mw.to_le_bytes());
+    }
+
+    #[test]
+    fn gp104_power_policy_bounds_match_the_1070ti_and_1080_vbios() {
+        // Values read from the owner's 1070 Ti VBIOS power policy entry 2 (type 0x21).
+        let mut rom = make_synthetic_gp102_rom(0, 180_000, 83, 5);
+        set_power_policy(&mut rom, 90_000, 180_000, 252_000);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI).unwrap();
+        assert_eq!(cfg.rated_power_mw, 180_000);
+        assert_eq!(cfg.thermal_target_c, 83);
+        // GTX 1080 FE shares the 180 W class (90 W / 180 W / 216 W).
+        set_power_policy(&mut rom, 90_000, 180_000, 216_000);
+        let cfg_1080 = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1080).unwrap();
+        assert_eq!(cfg_1080.rated_power_mw, 180_000);
+        // The GP102 gate keeps its own 125 W floor.
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        // A GP104 table with a max above the 252 W ceiling is refused.
+        set_power_policy(&mut rom, 90_000, 180_000, 300_000);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1080),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        // A rated limit above 180 W is clamped to 180 W.
+        set_power_policy(&mut rom, 90_000, 200_000, 252_000);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI).unwrap();
+        assert_eq!(cfg.rated_power_mw, 180_000);
+    }
+
+    #[test]
+    fn gtx1070_power_policy_bounds_match_its_vbioses() {
+        // Power policy entry 2 (type 0x21) of the two GTX 1070 VBIOSes read so far: 86.04.26.00.89
+        // (76 W / 151 W / 170 W) and 86.04.26.00.AE (90 W / 180 W / 200 W). Each board keeps its
+        // own rated limit.
+        let mut rom = make_synthetic_gp102_rom(0, 151_000, 83, 5);
+        for (min_mw, rated_mw, max_mw) in [(76_000, 151_000, 170_000), (90_000, 180_000, 200_000)] {
+            set_power_policy(&mut rom, min_mw, rated_mw, max_mw);
+            let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070).unwrap();
+            assert_eq!(cfg.rated_power_mw, rated_mw);
+        }
+        // The 1070 Ti / 1080 gate keeps its 90 W floor.
+        set_power_policy(&mut rom, 76_000, 151_000, 170_000);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        // A table with a max above 200 W is refused.
+        set_power_policy(&mut rom, 90_000, 180_000, 200_001);
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
+        // A rated limit above 180 W is clamped to 180 W.
+        set_power_policy(&mut rom, 90_000, 190_000, 200_000);
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070).unwrap();
+        assert_eq!(cfg.rated_power_mw, 180_000);
+    }
+
+    #[test]
+    fn gp104_accepts_37_byte_power_policy_v30_header() {
+        let mut rom = make_synthetic_gp102_rom(0, 180_000, 83, 5);
+        rom[0x0500 + 1] = 37;
+        let entry_bytes: [u8; 46] = rom[0x0500 + 38..0x0500 + 38 + 46].try_into().unwrap();
+        rom[0x0500 + 37..0x0500 + 37 + 46].copy_from_slice(&entry_bytes);
+        let pp = 0x0500 + 37;
+        rom[pp + 2..pp + 6].copy_from_slice(&90_000u32.to_le_bytes());
+        rom[pp + 6..pp + 10].copy_from_slice(&180_000u32.to_le_bytes());
+        rom[pp + 10..pp + 14].copy_from_slice(&217_000u32.to_le_bytes());
+
+        let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1080).unwrap();
+        assert_eq!(cfg.rated_power_mw, 180_000);
+
+        rom[0x0500 + 1] = 36;
+        assert_eq!(
+            Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1080),
+            Err(Boost3Refusal::PowerPolicyTable)
+        );
     }
 
     #[test]
@@ -5986,5 +6199,231 @@ mod tests {
         // An empty ladder falls back to the point it was handed (no rated entry exists).
         let empty = Boost3Ladder::empty();
         assert_eq!(empty.select_wake_point(top, 1_068_750), top);
+    }
+}
+
+/// GTX 1070 (`10de:1b81`) against the original driver on the same board: VBIOS 86.04.26.00.89
+/// (owner-approved mmiotrace of 2026-12-22 with the board under load) and 86.04.26.00.AE
+/// (owner-approved mmiotrace of 2026-12-26, first load, no load run). `BOARDS` holds what differs.
+///
+/// `GTX1070_BOARD_ROM`: raw PROM image. `GTX1070_STOCK_TABLES`: folder with the groups the
+/// original driver wrote (`clk-domain.bin`, `pmgr-i2c-device.bin`, `pmgr-pwr-device.bin`,
+/// `pmgr-pwr-channel.bin`). `GTX1070_VF_CURVES`: folder with the curve the PMU returned to it,
+/// `index MHz uV` per line: `load-start.txt` (start of the load session) and `load-warm.txt`
+/// (the read 15 s later, 47 C).
+#[cfg(test)]
+mod gtx1070_fixture {
+    extern crate std;
+
+    use super::*;
+    use crate::gpu::gp104_mclk::PCI_ID_GTX_1070;
+    use crate::gpu::{
+        gp107_clock_domains, gp107_clock_points, gp107_clock_transition, gp10x_gpc_absent,
+    };
+
+    /// PMC_BOOT_0 of the board.
+    const BOOT0: u32 = 0x1340_00a1;
+    /// Slot 0 of the original driver's VFE_EQU_MONITOR_GET, in every read on both boards.
+    const STOCK_VREL_UV: u32 = 1_068_750;
+
+    /// What the original driver uses on one board.
+    struct Board {
+        vbios: &'static [u8],
+        rated_power_mw: u32,
+        factory_delta_khz: i32,
+    }
+
+    const BOARDS: [Board; 2] = [
+        Board {
+            vbios: b"86.04.26.00.89",
+            rated_power_mw: 151_000,
+            factory_delta_khz: 51_000,
+        },
+        Board {
+            vbios: b"86.04.26.00.AE",
+            rated_power_mw: 180_000,
+            factory_delta_khz: 102_000,
+        },
+    ];
+
+    fn board(rom: &[u8]) -> &'static Board {
+        BOARDS
+            .iter()
+            .find(|board| {
+                rom.windows(board.vbios.len())
+                    .any(|text| text.eq_ignore_ascii_case(board.vbios))
+            })
+            .expect("PROM image of a board without captured values")
+    }
+
+    fn rom() -> std::vec::Vec<u8> {
+        let raw = std::fs::read(std::env::var_os("GTX1070_BOARD_ROM").unwrap()).unwrap();
+        let mut assembled = std::vec![0u8; raw.len()];
+        let len = gp107_voltage::assemble_prom_image(&raw, &mut assembled).unwrap();
+        assembled.truncate(len);
+        assembled
+    }
+
+    fn stock_table(name: &str) -> std::vec::Vec<u8> {
+        let folder = std::path::PathBuf::from(std::env::var_os("GTX1070_STOCK_TABLES").unwrap());
+        std::fs::read(folder.join(name)).unwrap()
+    }
+
+    /// The status surface as the PMU fills it: class 5 header, one bit per point, 0xa0-byte
+    /// records after the 0x110-byte header with the frequency at +12 and the voltage at +16.
+    fn status_from_curve(name: &str) -> std::vec::Vec<u8> {
+        let folder = std::path::PathBuf::from(std::env::var_os("GTX1070_VF_CURVES").unwrap());
+        let curve = std::fs::read_to_string(folder.join(name)).unwrap();
+        let mut status = std::vec![0u8; gp107_clock_points::STATUS_BYTES];
+        status[..3].copy_from_slice(&[5, 0xff, 5]);
+        for line in curve
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+        {
+            let mut words = line
+                .split_whitespace()
+                .map(|word| word.parse::<u32>().unwrap());
+            let (index, mhz, uv) = (
+                words.next().unwrap() as usize,
+                words.next().unwrap(),
+                words.next().unwrap(),
+            );
+            status[8 + index / 8] |= 1 << (index % 8);
+            let row = 0x110 + index * 0xa0;
+            status[row] = 2;
+            status[row + 12..row + 14].copy_from_slice(&(mhz as u16).to_le_bytes());
+            status[row + 16..row + 20].copy_from_slice(&uv.to_le_bytes());
+        }
+        status
+    }
+
+    /// The Boost 3.0 inputs read from the VBIOS are the ones the original driver uses on the
+    /// board: its CLK_DOMAIN group carries the factory offset on GPC2CLK and is otherwise the
+    /// group built from the VBIOS, and its VFE monitor slot 0 is equation 0.
+    #[test]
+    #[ignore = "requires a GTX 1070 (10de:1b81) PROM image and its captured CLK_DOMAIN group"]
+    fn gtx1070_boost3_inputs_are_the_original_drivers() {
+        let rom = rom();
+        let cfg = Boost3VbiosConfig::from_rom(&rom, BOOT0, PCI_ID_GTX_1070).unwrap();
+        std::eprintln!("GTX1070 BOOST3 {cfg:?}");
+        let board = board(&rom);
+        assert_eq!(cfg.rated_power_mw, board.rated_power_mw);
+        assert_eq!(cfg.factory_delta_khz, board.factory_delta_khz);
+        assert_eq!(cfg.rel_vfe_idx, 0);
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut built = std::vec![0u8; gp107_clock_domains::GROUP_BYTES];
+        domains
+            .serialize_group_with_gpc_delta(&mut built, cfg.factory_delta_khz)
+            .unwrap();
+        let stock = stock_table("clk-domain.bin");
+        let differing: std::vec::Vec<usize> = (0..built.len().min(stock.len()))
+            .filter(|&at| built[at] != stock[at])
+            .collect();
+        assert!(
+            built.len() == stock.len() && differing.is_empty(),
+            "CLK_DOMAIN: {} bytes built, {} captured, differing at {:x?}",
+            built.len(),
+            stock.len(),
+            &differing[..differing.len().min(16)]
+        );
+    }
+
+    /// The top of the ladder is the original driver's request under load: with the curve of the
+    /// session start it asks for GPC2CLK 3,822,000 kHz at 1,062,500 uV, and 3.6 s later, on the
+    /// curve of the warmer board, for 3,796,000 kHz at 1,050,000 uV (commands of the load session).
+    #[test]
+    #[ignore = "requires a GTX 1070 (10de:1b81) PROM image and the curves the PMU returned under the original driver"]
+    fn gtx1070_ladder_tops_are_the_original_drivers_load_points() {
+        let rom = rom();
+        let cfg = Boost3VbiosConfig::from_rom(&rom, BOOT0, PCI_ID_GTX_1070).unwrap();
+        let domains = ClockDomains::from_rom(&rom).unwrap();
+        let mut fll = std::vec![0u8; gp107_clock_fll::GROUP_BYTES];
+        gp107_clock_fll::serialize_group(&rom, &domains, &mut fll).unwrap();
+        // FLL controller 3 is not on the die of this board.
+        assert_eq!(gp10x_gpc_absent::drop_fll_controller(&mut fll, 3), Ok(true));
+        for (curve, clocks, target_uv) in [
+            (
+                "load-start.txt",
+                (3_822_000, 3_695_000, 3_417_000),
+                1_062_500,
+            ),
+            (
+                "load-warm.txt",
+                (3_796_000, 3_670_000, 3_391_000),
+                1_050_000,
+            ),
+        ] {
+            let status = status_from_curve(curve);
+            let rated = gp107_clock_transition::boost_operating_point(&rom, &fll, &status).unwrap();
+            let mut ladder = Boost3Ladder::empty();
+            let len = ladder
+                .populate_from_curve(
+                    &rom,
+                    &fll,
+                    &status,
+                    rated,
+                    cfg.factory_delta_khz,
+                    STOCK_VREL_UV,
+                )
+                .unwrap();
+            let top = ladder
+                .get(ladder.cap_index_for_voltage(STOCK_VREL_UV))
+                .unwrap();
+            std::eprintln!(
+                "GTX1070 LADDER {curve}: {len} points, rated {} kHz at {} uV, top {} / {} / {} kHz at {} uV (minimum {})",
+                rated.clocks.gpc_khz,
+                rated.rail.target_uv,
+                top.clocks.gpc_khz,
+                top.clocks.xbar_khz,
+                top.clocks.sys_khz,
+                top.rail.target_uv,
+                top.rail.minimum_uv
+            );
+            assert_eq!(
+                (top.clocks.gpc_khz, top.clocks.xbar_khz, top.clocks.sys_khz),
+                clocks,
+                "{curve}"
+            );
+            assert_eq!(top.rail.target_uv, target_uv, "{curve}");
+        }
+    }
+
+    /// The INA3221 the governor reads power from is the device the original driver sets up: the
+    /// I2C device group is identical and so is the INA3221 row of the power device group (shunts
+    /// 5 / 5 / 2 mOhm, configuration 0x7407). The original driver also declares two more power
+    /// devices and its own channel set; this driver reads the three INA3221 channels only, as on
+    /// the GTX 1070 Ti.
+    #[test]
+    #[ignore = "requires a GTX 1070 (10de:1b81) PROM image and its captured PMGR groups"]
+    fn gtx1070_power_sensor_is_the_original_drivers_ina3221() {
+        let rom = rom();
+        let cfg = Boost3VbiosConfig::from_rom(&rom, BOOT0, PCI_ID_GTX_1070).unwrap();
+        assert_eq!(
+            cfg.ina3221,
+            Ina3221Config {
+                port: 2,
+                addr_7bit: 0x40,
+                shunt_mohm: [5, 5, 2]
+            }
+        );
+        let mut i2c = std::vec![0u8; PMGR_I2C_DEVICE_BYTES];
+        serialize_pmgr_i2c_device_group(cfg.ina3221, &mut i2c).unwrap();
+        let stock_i2c = stock_table("pmgr-i2c-device.bin");
+        // The original driver writes only the used part of the group; the rest of it is zero.
+        let differing = (0..i2c.len())
+            .filter(|&at| i2c[at] != stock_i2c.get(at).copied().unwrap_or(0))
+            .count();
+        assert_eq!(differing, 0, "I2C device group");
+        let mut device = std::vec![0u8; PMGR_PWR_DEVICE_BYTES];
+        serialize_pmgr_pwr_device_group(cfg.ina3221, &mut device).unwrap();
+        let stock_device = stock_table("pmgr-pwr-device.bin");
+        assert_eq!(device.len(), stock_device.len());
+        assert_eq!(
+            &device[0x20..0x48],
+            &stock_device[0x20..0x48],
+            "INA3221 row"
+        );
+        // Object mask of the original driver's group: the INA3221 and two devices this driver leaves out.
+        assert_eq!((device[4], stock_device[4]), (0x01, 0x07));
     }
 }

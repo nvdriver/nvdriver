@@ -251,6 +251,13 @@ static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable signed-PMU runtime clock control (CUDA boost) on GP107 and GP102 (GTX 1080 Ti); 0 keeps boot clocks and starts the runtime without clock control");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
+
+/* GP104 GTX 1070 Ti (10de:1b82) takes the signed-PMU CUDA boost path only when asked.
+ * Every check in that path still fails closed to boot clocks. */
+static bool gp104_runtime_boost = false;
+module_param(gp104_runtime_boost, bool, 0400);
+MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82), GTX 1080 (10de:1b80) and GTX 1070 (10de:1b81) into the signed-PMU CUDA boost path (default: 0)");
+bool nv_rs_gp104_runtime_boost(void) { return gp104_runtime_boost; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
 MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
@@ -320,7 +327,7 @@ u32 nv_rs_gp10x_mclk_p0_gen(void)
 }
 static unsigned int gp10x_fan_pmu = 0;
 module_param(gp10x_fan_pmu, uint, 0644);
-MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12); read when the PMU starts with the runtime, so a change applies at the next runtime start");
+MODULE_PARM_DESC(gp10x_fan_pmu, "GP102 (and GTX 1070, 10de:1b81) PMU fan curve control via unit 0x12 (0=off, 1=upload and load, 2=dry-run: build and log payloads in hex without sending to unit 0x12); read when the PMU starts with the runtime, so a change applies at the next runtime start");
 u32 nv_rs_gp10x_fan_pmu(void) { return READ_ONCE(gp10x_fan_pmu); }
 static char gp10x_fan_curve[128] = "";
 module_param_string(gp10x_fan_curve, gp10x_fan_curve, sizeof(gp10x_fan_curve), 0644);
@@ -415,7 +422,7 @@ size_t nv_rs_gp10x_thermal_target_c_map_copy(u8 *out, size_t cap, u32 *gen_out)
 }
 static unsigned int gp10x_boost3 = 0;
 module_param(gp10x_boost3, uint, 0444);
-MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled, 2=assume-power workaround using gp10x_boost3_assume_mw with no PMGR sample and no real power protection)");
+MODULE_PARM_DESC(gp10x_boost3, "GP102 (10de:1b06) / GP104 1070 Ti (10de:1b82) / GTX 1080 (10de:1b80) / GTX 1070 (10de:1b81) GPU Boost 3.0 PMU VFE + INA3221 power/thermal-bounded core boost (0=off/rated 1582MHz, 1=enabled, 2=assume-power workaround using gp10x_boost3_assume_mw with no PMGR sample and no real power protection)");
 u32 nv_rs_gp10x_boost3(void) { return READ_ONCE(gp10x_boost3); }
 static unsigned int gp10x_boost3_assume_mw = 0;
 module_param(gp10x_boost3_assume_mw, uint, 0644);

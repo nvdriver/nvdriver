@@ -17,8 +17,8 @@ use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
     gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
-    gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan,
-    gp10x_idle_park, gp10x_mclk_p0, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
+    gp104_mclk, gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan,
+    gp10x_gpc_absent, gp10x_idle_park, gp10x_mclk_p0, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_pmgr, pmu_reply, pmu_unload, pmu_volt,
 };
 
@@ -333,7 +333,11 @@ pub(super) fn read_vin_fuses(
 }
 
 pub(super) struct BoardGroups {
+    /// Runs the GP102 board path (GP102, and GP104 with `gp104_runtime_boost=1`).
     gp102: bool,
+    /// The P8 idle park (host divider, 650 mV rail, video client, PCIe Gen1) may run. Only the
+    /// GTX 1080 Ti has been run that way; a GP104 idles at its boot clocks.
+    p8_idle_park: bool,
     voltage: ImageBuffer,
     clock: ClockBoard,
 }
@@ -367,6 +371,7 @@ struct BoostOwner {
 
 struct ClockHardware {
     gp102: bool,
+    p8_idle_park: bool,
     fll: ImageBuffer,
     rom: Option<ImageBuffer>,
     vid: gp107_voltage::ThermalVid,
@@ -1160,6 +1165,26 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
     },
 ];
 
+/// Last failed step of the board-group builders: step number in the upper half, NvStatus in the
+/// lower half; 0 = none. Diagnostic only (note 0x4c47_0d12).
+static CLOCK_PREP_STAGE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+pub(super) fn clock_prep_stage_reset() {
+    CLOCK_PREP_STAGE.store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn clock_prep_stage() -> u32 {
+    CLOCK_PREP_STAGE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// `errno` that also records which builder step failed: 1 PROM image, 2 voltage groups,
+/// 3 clock domains, 4 clock programs, 5..8 VFE (table, check, variables, equations),
+/// 9..11 thermal (table, devices, channels), 0x11..0x16 clock group classes 1..6.
+fn staged(step: u32, status: NvStatus) -> i32 {
+    CLOCK_PREP_STAGE.store((step << 16) | (status.0 & 0xffff), core::sync::atomic::Ordering::Relaxed);
+    errno(status)
+}
+
 impl BoardGroups {
     fn from_image(
         image: ImageBuffer,
@@ -1167,14 +1192,15 @@ impl BoardGroups {
         gp102: bool,
         boost3_delta_khz: i32,
         disabled_gpcs: u32,
+        p8_idle_park: bool,
     ) -> Result<Self, i32> {
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
+        gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(|status| staged(2, status))?;
         let clock = ClockBoard {
             groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz, disabled_gpcs)?,
             rom: image,
         };
-        Ok(Self { voltage, clock, gp102 })
+        Ok(Self { voltage, clock, gp102, p8_idle_park })
     }
 
     pub(super) fn is_gp102(&self) -> bool { self.gp102 }
@@ -1199,7 +1225,7 @@ impl BoardGroups {
                 groups: Self::make_clock_groups(image.bytes(), fuses, 0, disabled_gpcs)?,
                 rom: image,
             };
-            Ok(Self { voltage, clock, gp102 })
+            Ok(Self { voltage, clock, gp102, p8_idle_park: false })
         }
     }
 
@@ -1207,7 +1233,7 @@ impl BoardGroups {
     /// runtime image (skipping UEFI 0x03) when ACPI `_ROM` is unavailable.
     #[inline(never)]
     pub(super) fn from_prom(
-        guard: &mut LockedGpuRegisters, fuses: &gp107_clock_vin::Fuses, disabled_gpcs: u32,
+        guard: &mut LockedGpuRegisters, fuses: &gp107_clock_vin::Fuses, disabled_gpcs: u32, p8_idle_park: bool,
     ) -> Result<Self, i32> {
         let mut raw = ImageBuffer::allocate(PROM_BYTES)?;
         for (index, chunk) in raw.bytes_mut().chunks_exact_mut(4).enumerate() {
@@ -1216,7 +1242,7 @@ impl BoardGroups {
         }
         let mut assembled = ImageBuffer::allocate(PROM_BYTES)?;
         let len = gp107_voltage::assemble_prom_image(raw.bytes(), assembled.bytes_mut())
-            .map_err(errno)?;
+            .map_err(|status| staged(1, status))?;
         drop(raw);
         let mut image = ImageBuffer::allocate(len)?;
         nv_rs_core::le::idx::copy(image.bytes_mut(), &assembled.bytes()[..len]);
@@ -1231,7 +1257,7 @@ impl BoardGroups {
         } else {
             0
         };
-        Self::from_image(image, fuses, true, boost3_delta_khz, disabled_gpcs)
+        Self::from_image(image, fuses, true, boost3_delta_khz, disabled_gpcs, p8_idle_park)
     }
 
     unsafe fn acquire_board_rom(pci: *mut c_void) -> Result<ImageBuffer, i32> {
@@ -1314,8 +1340,8 @@ impl BoardGroups {
     fn make_clock_groups(
         rom: &[u8], fuses: &gp107_clock_vin::Fuses, boost3_delta_khz: i32, disabled_gpcs: u32,
     ) -> Result<ImageBuffer, i32> {
-        let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
-        let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
+        let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(|status| staged(3, status))?;
+        let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(|status| staged(4, status))?;
         let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
         let thermal_bytes = THERMAL_GROUPS.iter().map(|group| group.bytes).sum();
         let clock_bytes: usize = CLOCK_GROUPS.iter().map(|group| group.bytes).sum();
@@ -1330,22 +1356,26 @@ impl BoardGroups {
             match group.class {
                 1 => domains.serialize_group_with_gpc_delta(payload, boost3_delta_khz),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
-                3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
-                4 => {
-                    gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
+                3 => gp107_clock_vin::serialize_group(rom, fuses, payload).and_then(|()| {
+                    gp10x_gpc_absent::drop_absent_controllers(payload, disabled_gpcs, gp10x_gpc_absent::drop_vin_sensor)
+                }),
+                4 => gp107_clock_fll::serialize_group(rom, &domains, payload).and_then(|()| {
+                    gp10x_gpc_absent::drop_absent_controllers(payload, disabled_gpcs, gp10x_gpc_absent::drop_fll_controller)?;
                     for (domain, id) in FLL_READBACK {
                         if !gp107_clock_fll::controller_present(id, disabled_gpcs) {
                             continue;
                         }
-                        gp107_clock_fll::frequency_scale(payload, domain, Some(id)).map_err(errno)?;
+                        gp107_clock_fll::frequency_scale(payload, domain, Some(id))?;
                     }
                     Ok(())
-                }
+                }),
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
-                6 => gp107_clock_control::serialize_group(rom, &domains, payload),
+                6 => gp107_clock_control::serialize_group(rom, &domains, payload).and_then(|()| {
+                    gp10x_gpc_absent::drop_absent_controllers(payload, disabled_gpcs, gp10x_gpc_absent::drop_frequency_controller)
+                }),
                 _ => Err(INVALID_STATE),
             }
-            .map_err(errno)?;
+            .map_err(|status| staged(0x10 + u32::from(group.class), status))?;
         }
         Ok(groups)
     }
@@ -1356,21 +1386,21 @@ impl BoardGroups {
         programs: &gp107_clock_programs::ClockPrograms<'_>,
         groups: &mut [u8],
     ) -> Result<(), i32> {
-        let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(errno)?;
-        programs.validate_vfe(&vfe).map_err(errno)?;
+        let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(|status| staged(5, status))?;
+        programs.validate_vfe(&vfe).map_err(|status| staged(6, status))?;
         let (variables, equations) = groups.split_at_mut(gp107_clock_vfe::VARIABLE_GROUP_BYTES);
         // Variable dependencies walk the complete equation graph, rejecting
         // missing or unsupported branch targets before any group is submitted.
-        vfe.serialize_variables(variables).map_err(errno)?;
-        vfe.serialize_equations(equations).map_err(errno)
+        vfe.serialize_variables(variables).map_err(|status| staged(7, status))?;
+        vfe.serialize_equations(equations).map_err(|status| staged(8, status))
     }
 
     #[inline(never)]
     fn make_thermal_groups(rom: &[u8], groups: &mut [u8]) -> Result<(), i32> {
-        let thermal = gp107_clock_thermal::ClockThermal::from_rom(rom).map_err(errno)?;
+        let thermal = gp107_clock_thermal::ClockThermal::from_rom(rom).map_err(|status| staged(9, status))?;
         let (devices, channels) = groups.split_at_mut(gp107_clock_thermal::DEVICE_GROUP_BYTES);
-        thermal.serialize_devices(devices).map_err(errno)?;
-        thermal.serialize_channels(channels).map_err(errno)
+        thermal.serialize_devices(devices).map_err(|status| staged(10, status))?;
+        thermal.serialize_channels(channels).map_err(|status| staged(11, status))
     }
 
     unsafe fn read_rom(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Result<(), i32> {
@@ -1632,7 +1662,7 @@ impl BoardGroups {
                 {
                     let boot0 = io.register(0x0000_0000)?;
                     let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-                    if gp10x_boost3::gp102_boost3_in_scope(boot0, pci_id) {
+                    if gp10x_boost3::boost3_in_scope(boot0, pci_id) {
                         Self::load_fll(io, transport)?;
                     }
                 }
@@ -2832,7 +2862,7 @@ impl Session {
         }
         let (vid_period, vid_base_uv, vid_scale_uv) = vid.calibration();
         let levels = gp107_clock_pstate::ClockPstates::from_rom(tables.rom)?;
-        let deep_idle_point = if board.is_gp102() {
+        let deep_idle_point = if board.p8_idle_park {
             match gp107_clock_transition::p8_min_operating_point(
                 tables.rom,
                 tables.fll,
@@ -2854,7 +2884,7 @@ impl Session {
         } else {
             None
         };
-        let video_client = if board.is_gp102() {
+        let video_client = if board.p8_idle_park {
             match gp107_clock_transition::p8_video_client(tables.rom) {
                 Ok(client) => client,
                 Err(status) => {
@@ -2865,7 +2895,7 @@ impl Session {
         } else {
             None
         };
-        let deep_idle_fallback = if board.is_gp102() {
+        let deep_idle_fallback = if board.p8_idle_park {
             match gp107_clock_transition::p8_fallback_operating_point(
                 tables.rom,
                 tables.fll,
@@ -2878,7 +2908,7 @@ impl Session {
         } else {
             None
         };
-        let deep_idle_divider = if board.is_gp102() {
+        let deep_idle_divider = if board.p8_idle_park {
             match gp107_clock_transition::p8_host_divider_operating_point(
                 tables.rom,
                 tables.fll,
@@ -2909,6 +2939,7 @@ impl Session {
             point,
             levels.highest_target(),
             board.gp102,
+            board.p8_idle_park,
             thermal_hard_latched,
             boost3,
             deep_idle_point,
@@ -3371,6 +3402,7 @@ impl RuntimeClock {
         peak: OperatingPoint,
         highest_target: u32,
         gp102: bool,
+        p8_idle_park: bool,
         thermal_hard_latched: bool,
         boost3: Option<Boost3Box>,
         deep_idle_point: Option<OperatingPoint>,
@@ -3406,6 +3438,7 @@ impl RuntimeClock {
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
             core::ptr::addr_of_mut!((*hardware).gp102).write(gp102);
+            core::ptr::addr_of_mut!((*hardware).p8_idle_park).write(p8_idle_park);
             core::ptr::addr_of_mut!((*hardware).fll).write(fll_group);
             core::ptr::addr_of_mut!((*hardware).rom).write(rom_image);
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
@@ -4249,10 +4282,10 @@ impl ClockHardware {
         )
     }
 
-    /// Whether the GP102 idle park may run: Boost 3.0 present, hardware healthy, and
+    /// Whether the GP102 idle park may run: a board it was run on, Boost 3.0 present, hardware healthy, and
     /// the thermal/MCLK/rollback latches clear.
     fn idle_park_allowed(&self, transport_failed: bool) -> bool {
-        self.gp102
+        self.p8_idle_park
             && self.boost3.is_some()
             && !transport_failed
             && !self.mclk_restore_failed
@@ -5033,7 +5066,7 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) {
-        if !self.gp102 || self.boost3.is_none() {
+        if !self.p8_idle_park || self.boost3.is_none() {
             return;
         }
         let pci = io.aperture.guard.pci_token();
@@ -5997,7 +6030,7 @@ impl ClockHardware {
         let peak_gpc_khz = self.peak.clocks.gpc_khz;
         let running_khz = self.current.clocks.gpc_khz;
         let baseline = self.baseline;
-        let gp102 = self.gp102;
+        let p8_idle_park = self.p8_idle_park;
         let video_client_active = self.video_client.is_some();
         let Some(b3) = self.boost3.as_mut() else {
             return Ok(());
@@ -6025,21 +6058,21 @@ impl ClockHardware {
         );
         // Refresh the parked P8 targets from the same live V/F curve so a warm V/F floor
         // cannot rise above a cached cold-boot deep-idle rail.
-        let live_deep_idle_point = gp102
+        let live_deep_idle_point = p8_idle_park
             .then(|| {
                 gp107_clock_transition::p8_min_operating_point(rom, fll, baseline, vf_bytes)
                     .ok()
                     .flatten()
             })
             .flatten();
-        let live_deep_idle_fallback = gp102
+        let live_deep_idle_fallback = p8_idle_park
             .then(|| {
                 gp107_clock_transition::p8_fallback_operating_point(rom, fll, baseline, vf_bytes)
                     .ok()
                     .flatten()
             })
             .flatten();
-        let live_deep_idle_divider = gp102
+        let live_deep_idle_divider = p8_idle_park
             .then(|| {
                 gp107_clock_transition::p8_host_divider_operating_point(
                     rom, fll, baseline, vf_bytes,
@@ -6056,7 +6089,7 @@ impl ClockHardware {
         b3.rated_point = rated_point;
         // The rebuild can move every index: put the governor back on the running point.
         b3.gov.rebase(ladder.index_at_or_below(running_khz));
-        if gp102 {
+        if p8_idle_park {
             self.deep_idle_fallback = live_deep_idle_fallback;
             self.deep_idle_divider = live_deep_idle_divider;
             if video_client_active {
@@ -6430,7 +6463,7 @@ impl ClockHardware {
     ) -> gp10x_mclk_p0::TeardownOutcome {
         let transport_failed = transport.has_failed();
         let unretired_request = transport.has_cancelled_request();
-        let retry_mclk = latched_before && self.mclk_p0_active;
+        let retry_mclk = gp10x_mclk_p0::teardown_retries_mclk(latched_before, self.mclk_p0_active, self.mclk_active_subp0);
         let restoring_from_deep =
             restore_fll_ascending(self.deep_idle, self.upward_restore_pending);
         let fll = self.fll.bytes();
@@ -6467,7 +6500,13 @@ impl ClockHardware {
             |(io, transport, seq_buf, _, mclk_active_flag)| {
                 Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
             },
-            |(io, _, _, _, _)| Self::read_mclk_p8_status(io, true).is_ok(),
+            |(io, _, _, _, _)| {
+                // GP104: a P8 clock is not enough after a failed retrain; DRAM training must
+                // also read complete on every FBP, or the board stays quarantined.
+                Self::read_mclk_p8_status(io, true).is_ok()
+                    && (active_subp0 != gp104_mclk::SCOPE_TAG
+                        || gp104_mclk::training_clean(|reg| io.register(reg).ok()))
+            },
             |(io, transport, _, packet_buf, _)| {
                 BoardGroups::raise_baseline_rail(io, transport, vid, baseline.rail, packet_buf, true)
             },
@@ -6566,15 +6605,20 @@ impl ClockHardware {
     /// or latches the MCLK transition it describes. It is not read-only: the frequency
     /// sample arms the `0x132128` counter and puts its configuration back.
     #[inline(never)]
-    fn log_mclk_snapshot(io: &mut PmuIo<'_, '_>, tag: u32) {
+    fn log_mclk_snapshot(io: &mut PmuIo<'_, '_>, tag: u32) -> Option<(u32, u32, u32)> {
         io.note(0x4c47_01d0, tag);
-        if let Err(err) = Self::read_mclk_snapshot(io) {
-            io.note(0x4c47_01ee, err.0);
+        match Self::read_mclk_snapshot(io) {
+            Ok(values) => Some(values),
+            Err(err) => {
+                io.note(0x4c47_01ee, err.0);
+                None
+            }
         }
     }
 
+    /// Returns `(0x132000, 0x132024, MCLK counter kHz)` from the same sample it notes.
     #[inline(never)]
-    fn read_mclk_snapshot(io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
+    fn read_mclk_snapshot(io: &mut PmuIo<'_, '_>) -> Result<(u32, u32, u32), NvStatus> {
         let cnt = Self::read_mclk_counter_khz(io)?;
         io.note(0x4c47_01d1, cnt);
         let r24 = io.register(0x0013_2024)?;
@@ -6596,7 +6640,7 @@ impl ClockHardware {
             st_pack |= (st & 0xf) << (fbp * 4);
         }
         io.note(0x4c47_01ea, st_pack);
-        Ok(())
+        Ok((r00, r24, cnt))
     }
 
     #[inline(never)]
@@ -6758,11 +6802,141 @@ impl ClockHardware {
         Ok(())
     }
 
+    /// GP104 GDDR5 scope guard: reads only (`gp104_mclk::gp104_gddr5_scope`).
+    #[inline(never)]
+    fn gp104_in_scope(io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
+        let probe = gp104_mclk::ScopeProbe {
+            boot0: io.register(0x0000_0000)?,
+            pci_id: io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?,
+            strap: io.register(0x0010_1000)?,
+            fbp_count: io.register(0x0002_2438)?,
+            fuse_subp0: io.register(0x0002_1c00)?,
+            timing: io.register(gp104_mclk::MEMORY_TIMING_REG)?,
+        };
+        let ok = gp104_mclk::gp104_gddr5_scope(&probe);
+        io.note(0x4c47_0240, u32::from(ok) | ((probe.fbp_count & 0xff) << 8) | (probe.pci_id & 0xffff_0000));
+        Ok(ok)
+    }
+
+    /// The traced GP104 board this GPU is, by PCI ID and memory timing; reads only.
+    #[inline(never)]
+    fn gp104_board(io: &mut PmuIo<'_, '_>) -> Result<Option<&'static gp104_mclk::Board>, NvStatus> {
+        let pci_id = io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
+        Ok(gp104_mclk::board_for(pci_id, io.register(gp104_mclk::MEMORY_TIMING_REG)?))
+    }
+
+    /// Replays one traced GP104 transition (`gp104_mclk::UP_P8_TO_P0` / `DOWN_P0_TO_P8`).
+    /// Note 0x4c470241 = step index reached; 0x4c470242 = failing training status.
+    #[inline(never)]
+    fn run_gp104_steps(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        seq_buf: &mut ImageBuffer,
+        steps: &[gp104_mclk::Step],
+    ) -> Result<(), NvStatus> {
+        use gp104_mclk::Step;
+        let board = Self::gp104_board(io)?.ok_or(NvStatus::NOT_SUPPORTED)?;
+        for (index, step) in steps.iter().enumerate() {
+            io.note(0x4c47_0241, index as u32);
+            match *step {
+                Step::Fbpa050(high) => {
+                    for fbp in 0..gp104_mclk::FBP_COUNT {
+                        let reg = gp104_mclk::FBPA_050_BASE + (fbp as u32) * gp104_mclk::FBP_STRIDE;
+                        let cur = io.register(reg)?;
+                        io.write_register(reg, board.fbpa_050_rmw(cur, high))?;
+                    }
+                }
+                Step::Pairs(pairs) => Self::write_pairs(io, pairs)?,
+                Step::Write(reg, val) => io.write_register(reg, val)?,
+                Step::Seq(script, id) => {
+                    let n = Self::write_seq_words_in(seq_buf, |w| {
+                        let dst = w.get_mut(..script.len())?;
+                        for (d, &s) in dst.iter_mut().zip(script) {
+                            *d = core::hint::black_box(s);
+                        }
+                        Some(script.len())
+                    })?;
+                    Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
+                }
+                Step::SeqPad(script, id) => {
+                    let mut pad = [0u32; 4];
+                    for (slot, &reg) in pad.iter_mut().zip(gp104_mclk::PAD_CAL_REGS.iter()) {
+                        *slot = io.register(reg)?;
+                    }
+                    let n = Self::write_seq_words_in(seq_buf, |w| {
+                        let dst = w.get_mut(..script.len())?;
+                        for (d, &s) in dst.iter_mut().zip(script) {
+                            *d = core::hint::black_box(s);
+                        }
+                        gp104_mclk::patch_pad_cal(dst, |reg| {
+                            gp104_mclk::PAD_CAL_REGS.iter().position(|&r| r == reg).map(|i| pad[i])
+                        })?;
+                        Some(script.len())
+                    })?;
+                    Self::run_seq_words_in(seq_buf, io, transport, n, id)?;
+                }
+                Step::TrainingPatternsX(entries) => {
+                    for (index, &(sel, data)) in entries.iter().enumerate() {
+                        let idx = (index as u32) << 8;
+                        Self::write_pairs(io, &[
+                            (0x009a_0968, idx), (0x009a_0920, sel), (0x009a_0918, data),
+                            (0x009a_0920, sel | 0x100), (0x009a_0918, data),
+                            (0x009a_096c, idx), (0x009a_0924, sel), (0x009a_091c, data),
+                            (0x009a_0924, sel | 0x100), (0x009a_091c, data),
+                        ])?;
+                    }
+                }
+                Step::WriteIf(reg, expect, val) => {
+                    let cur = io.register(reg)?;
+                    if cur == expect {
+                        io.write_register(reg, val)?;
+                    } else {
+                        io.note(0x4c47_0244, cur);
+                    }
+                }
+                Step::TrainingPatterns => {
+                    for (index, &(sel, data)) in gp104_mclk::PATTERN_A.iter().enumerate() {
+                        let idx = (index as u32) << 8;
+                        Self::write_pairs(io, &[
+                            (0x009a_0968, idx), (0x009a_0920, sel), (0x009a_0918, data),
+                            (0x009a_0920, sel | 0x100), (0x009a_0918, data),
+                            (0x009a_096c, idx), (0x009a_0924, sel), (0x009a_091c, data),
+                            (0x009a_0924, sel | 0x100), (0x009a_091c, data),
+                        ])?;
+                    }
+                    for (reg_idx, reg_data) in [(0x009a_0968, 0x009a_0900), (0x009a_096c, 0x009a_0904)] {
+                        for (index, &data) in gp104_mclk::PATTERN_B.iter().enumerate() {
+                            io.write_register(reg_idx, index as u32)?;
+                            io.write_register(reg_data, data)?;
+                        }
+                    }
+                }
+                Step::CheckTraining => {
+                    for fbp in 0..gp104_mclk::FBP_COUNT {
+                        let st = io.register(0x0090_0974 + (fbp as u32) * gp104_mclk::FBP_STRIDE)?;
+                        if !gp104_mclk::training_status_ok(st) {
+                            io.note(0x4c47_0242, ((index as u32) << 16) | ((fbp as u32) << 8) | (st & 0xff));
+                            return Err(INVALID_STATE);
+                        }
+                    }
+                }
+            }
+        }
+        io.note(0x4c47_0241, 0xffff);
+        Ok(())
+    }
+
     /// Scope of the MCLK switch, cached after the first conclusive answer. `Ok(false)` is a
     /// board outside the observed scope; nothing has been written and nothing is latched.
     #[inline(never)]
     fn mclk_in_scope(&mut self, io: &mut PmuIo<'_, '_>) -> Result<bool, NvStatus> {
         if !self.mclk_scope_checked {
+            if Self::gp104_in_scope(io)? {
+                self.mclk_active_subp0 = gp104_mclk::SCOPE_TAG;
+                self.mclk_supported = true;
+                self.mclk_scope_checked = true;
+                return Ok(true);
+            }
             let scope = gp10x_mclk_p0::mclk_scope_decision(Self::verify_gp102_scope(io))?;
             if let Some(active_subp0) = scope {
                 self.mclk_active_subp0 = active_subp0;
@@ -6785,7 +6959,7 @@ impl ClockHardware {
         if self.mclk_init_done {
             return Ok(());
         }
-        if !self.mclk_in_scope(io)? {
+        if !self.mclk_in_scope(io)? || self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         let active_subp0 = self.mclk_active_subp0;
@@ -6827,6 +7001,47 @@ impl ClockHardware {
             return Ok(());
         }
         self.mclk_touched = false;
+        if self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
+            // Only replay the recorded P8 -> P0 steps from the P8 state they were recorded in,
+            // judged from the same sample the 0x0400 snapshot notes (run37: a second counter
+            // sample taken right after the first one did not read back the clock).
+            // A card fresh from power-on (no stock load this boot) takes the traced cold-load
+            // steps instead (run42).
+            let Some(board) = Self::gp104_board(io)? else {
+                io.note(0x4c47_0243, 4);
+                return Ok(());
+            };
+            let steps: &[gp104_mclk::Step] = match Self::log_mclk_snapshot(io, 0x0400) {
+                Some((r00, r24, cnt)) if gp104_mclk::p8_entry_state_ok(r00, r24, cnt) => board.up,
+                Some((r00, r24, cnt))
+                    if board.cold_up.is_some() && gp104_mclk::cold_entry_state_ok(r00, r24, cnt) =>
+                {
+                    // The cold table's opening `WriteIf` registers must be at a recorded value
+                    // too; otherwise leave the memory clock alone (note 0x4c470243 = 3).
+                    let cold = board.cold_up.unwrap_or(&[]);
+                    if !gp104_mclk::cold_prewrite_state_ok_for(cold, |reg| io.register(reg).ok()) {
+                        io.note(0x4c47_0243, 3);
+                        return Ok(());
+                    }
+                    io.note(0x4c47_0243, 2);
+                    board.cold_up.unwrap_or(&[])
+                }
+                _ => {
+                    // Leave the memory clock where it is; the core boost still goes ahead.
+                    io.note(0x4c47_0243, 1);
+                    return Ok(());
+                }
+            };
+            self.mclk_touched = true;
+            let res = Self::run_gp104_steps(io, transport, self.seq_buf.as_mut().ok_or(INVALID_STATE)?, steps);
+            if res.is_ok() {
+                self.mclk_p0_active = true;
+            } else if let Err(err) = res {
+                io.note(0x4c47_01df, err.0 | 0x0400_0000);
+            }
+            Self::log_mclk_snapshot(io, 0x0402);
+            return gp10x_mclk_p0::settle_mclk_operation(self.mclk_touched, &mut self.mclk_restore_failed, res);
+        }
         let res: Result<(), NvStatus> = (|| {
             self.init_mclk_once(io, transport)?;
             let active_subp0 = self.mclk_active_subp0;
@@ -6898,6 +7113,24 @@ impl ClockHardware {
         }
         if !*mclk_p0_active {
             return Ok(());
+        }
+        if active_subp0 == gp104_mclk::SCOPE_TAG {
+            let down = match Self::gp104_board(io)? {
+                Some(board) => board.down,
+                None => return Err(NvStatus::NOT_SUPPORTED),
+            };
+            let res = Self::run_gp104_steps(io, transport, seq_buf, down);
+            match res {
+                Ok(()) => {
+                    *mclk_p0_active = false;
+                    Self::log_mclk_snapshot(io, 0x0404);
+                }
+                Err(err) => {
+                    io.note(0x4c47_01df, err.0 | 0x8400_0000);
+                    Self::log_mclk_restore_fault(io);
+                }
+            }
+            return res;
         }
         let res: Result<(), NvStatus> = (|| {
             // Phase D1: P0 (5508 MHz) -> P5 (810 MHz) (0x137300 at L1044177).
@@ -7045,7 +7278,7 @@ impl ClockHardware {
             1 => self.probe_mclk_seq(io, transport),
             // Gate 2 (Probe 2): FBIO shadow bank init + pattern RAM + SEQ1_init at 405 MHz.
             2 => self.init_mclk_once(io, transport)
-                .map(|()| Self::log_mclk_snapshot(io, 0x0201)),
+                .map(|()| { let _ = Self::log_mclk_snapshot(io, 0x0201); }),
             // Mode 3 activates P0 automatically during CUDA boost (ClockHardware::raise).
             3 => self.mclk_in_scope(io).and_then(|supported| {
                 if supported {
@@ -7074,7 +7307,8 @@ impl ClockHardware {
         io: &mut PmuIo<'_, '_>,
         transport: &mut pmu_fbq::Transport,
     ) -> Result<(), NvStatus> {
-        if !self.mclk_in_scope(io)? {
+        // The GP102 framebuffer stop/resume probe is not for the GP104 board (mode 3 only).
+        if !self.mclk_in_scope(io)? || self.mclk_active_subp0 == gp104_mclk::SCOPE_TAG {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Self::log_mclk_snapshot(io, 0x0100);

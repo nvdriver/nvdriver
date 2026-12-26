@@ -2386,6 +2386,11 @@ impl From<i32> for Gp107ClockRunError {
     }
 }
 
+/// Failed step and status of the last board-group build (diagnostic note 0x4c47_0d12).
+pub(crate) fn clock_prep_stage() -> u32 {
+    pmu::clock_prep_stage()
+}
+
 pub(crate) struct RuntimeClockBoard(pmu::BoardGroups);
 
 /// The signed ACR and LS bootstraps do not require a clock policy.
@@ -2400,11 +2405,26 @@ pub(crate) fn prepare_runtime_pmu(
     // excludes concurrent BAR0 users.
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
-    let gp102 = chip == ChipId::Gp102;
-    if gp102 && guard.read(0x0008_8000)? != 0x1b06_10de {
-        return Err(-95);
+    // GP104 runs the GP102 board path: six VIN fuse words, the PROM image, GP102 FLL restore
+    // and the MCLK hooks.
+    let gp102 = matches!(chip, ChipId::Gp102 | ChipId::Gp104);
+    // GP104: GTX 1070 Ti (10de:1b82, verified by the #554 author), GTX 1080 (10de:1b80) and
+    // GTX 1070 (10de:1b81, VBIOS 86.04.26.00.89: boost rows 3012 / 3364 MHz, pstate GPC bounds
+    // 278..3822 MHz; the original driver reaches 3870 MHz on this board under load).
+    let board_ids: &[u32] = match chip {
+        ChipId::Gp102 => &[0x1b06_10de],
+        ChipId::Gp104 => &[0x1b82_10de, 0x1b80_10de, 0x1b81_10de],
+        _ => &[],
+    };
+    if !board_ids.is_empty() {
+        let id = guard.read(0x0008_8000)?;
+        if !board_ids.contains(&id) {
+            return Err(-95);
+        }
     }
-    let disabled_gpcs = read_pri_status(&mut guard, GPC_DISABLE_FUSE)? & GPC_MASK;
+    let disabled_gpcs = read_pri_status(&mut guard, GPC_DISABLE_FUSE)?;
+    // GP107 has two physical GPCs; the wider boards use every bit of the fuse word.
+    let disabled_gpcs = if gp102 { disabled_gpcs } else { disabled_gpcs & GPC_MASK };
     let clocks = if !gp102 {
         // The clock policy reads back both GPC controllers. A board with a fused-off
         // GPC therefore boots the signed PMU without it.
@@ -2413,9 +2433,18 @@ pub(crate) fn prepare_runtime_pmu(
         }
         clocks && disabled_gpcs == 0
     } else {
+        // Physical GPCs whose FLL controller the PMU groups must not name.
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0d13, disabled_gpcs) };
         clocks
     };
     let fuses = clocks.then(|| pmu::read_vin_fuses(&mut guard, gp102)).transpose()?;
+    // Which step of the clock preparation refuses a board: 0d10 = VIN fuse revision word,
+    // 0d12 = failed step and status of the board-group builders (`pmu::clock_prep_stage`,
+    // noted with 01b5 by the caller).
+    if let Some(fuses) = fuses.as_ref() {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0d10, fuses.revision) };
+    }
+    pmu::clock_prep_stage_reset();
     let debug = read_pri_status(&mut guard, PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
         pmu_hwcfg: read_pri_status(&mut guard, PMU + 0x108)?,
@@ -2439,6 +2468,7 @@ pub(crate) fn prepare_runtime_pmu(
                 &mut guard,
                 &fuses,
                 disabled_gpcs,
+                chip == ChipId::Gp102,
             )?))
         }
         Some(fuses) => match unsafe {

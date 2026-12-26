@@ -1812,6 +1812,15 @@ pub(crate) fn pascal_userd_bar1_active(gpu_id: u32) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn pascal_userd_bar1_window_end(gpu_id: u32) -> Option<u64> {
+    unsafe {
+        (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .and_then(|e| e.pascal_userd_bar1_window_end())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn pascal_userd_offset(
     gpu_id: u32,
     address: u64,
@@ -7204,7 +7213,7 @@ fn refresh_live_pcie_link_caps(
 pub(crate) fn poll_legacy_hwmon_locked(gpu_id: u32) {
     unsafe {
         if RMAPI_NODE_PTR.is_null() || !(*RMAPI_NODE_PTR).gpus.facts(gpu_id)
-            .is_some_and(|f| (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de) {
+            .is_some_and(|f| nv_rs_core::gpu::gp10x_boost3::boost3_in_scope(f.boot0, f.pci_device_id)) {
             return;
         }
         let pci = (&*ptr::addr_of!(LIVE_ENGINES))
@@ -7509,7 +7518,7 @@ unsafe fn update_live_telemetry_with_guard(
                 None
             };
         }
-        let boost3_scope = (f.boot0 >> 20) & 0x1ff == 0x132 && f.pci_device_id == 0x1b06_10de;
+        let boost3_scope = nv_rs_core::gpu::gp10x_boost3::boost3_in_scope(f.boot0, f.pci_device_id);
         let cur_gpc_khz = if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
                 let mut v = 0;
@@ -7593,8 +7602,8 @@ unsafe fn update_live_telemetry_with_guard(
                         }
                     },
                 ),
-                Some(ChipId::Gp102) if f.pci_device_id == 0x1b06_10de => {
-                    // GP102 REFMPLL/DRAMPLL decode, sampled only while the MCLK switch is opted in.
+                Some(ChipId::Gp102 | ChipId::Gp104) if boost3_scope => {
+                    // GP102/GP104 REFMPLL/DRAMPLL decode (same registers in both traces), sampled only while the MCLK switch is opted in.
                     let sample = if nv_rs_gp10x_mclk_p0() != 0 {
                         nv_rs_core::gpu::gp10x_mclk_p0::live_mclk_khz(|off| {
                             let mut v = 0;
@@ -8416,12 +8425,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             Some(v)
         };
         let mut inforom_seed = None;
+        // Pascal: keep VRAM allocations out of the USERD BAR1 window [2 MiB, 2 MiB + pool) so BAR1
+        // offsets of allocations stay usable.
+        let video_base = pascal_userd_bar1_window_end(gpu_id).unwrap_or(0);
         if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
             if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
                 facts.gp104_topology = read_p4_ce_topology(pci);
             }
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
-                base: 0,
+                base: video_base,
                 last: legacy_video_last,
             });
             facts.vram_total_bytes = total_vram;
@@ -8471,8 +8483,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM and the retired-page selector see the live ECC state.
             refresh_ecc_enabled(facts, pci);
-            let boot_id = nv_rs_core::gpu::chip_arch::BootId::decode(facts.boot0, 0);
-            if boot_id.boot0_arch == 0x130 && boot_id.boot0_impl == 0x2 && facts.pci_device_id == 0x1b06_10de {
+            if nv_rs_core::gpu::gp10x_boost3::boost3_in_scope(facts.boot0, facts.pci_device_id) {
                 let stored = gpu_power_limit_mw(gpu_id);
                 // Checked reads only: a failed BAR0 access must not assemble a
                 // partially zeroed limit that still passes the envelope check.
@@ -8484,7 +8495,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     }
                     v
                 };
-                if let Some(lim) = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_power_limits(&mut checked_rd)
+                if let Some(lim) = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_power_limits(facts.pci_device_id, &mut checked_rd)
                     .filter(|_| prom_ok)
                 {
                     if lim.is_ordered() {
@@ -16346,9 +16357,7 @@ unsafe fn execute(
                         (&*node).escape_target_gpu_id(escape, top, block(params, params_length))
                     {
                         if let Some(f) = (&*node).gpus.facts(gid) {
-                            if (f.boot0 >> 20) & 0x1ff == 0x132
-                                && f.pci_device_id == 0x1b06_10de
-                            {
+                            if nv_rs_core::gpu::gp10x_boost3::boost3_in_scope(f.boot0, f.pci_device_id) {
                                 let p = block(params, params_length);
                                 let req_mw = if p.len() >= 8 {
                                     nv_rs_core::le::idx::u32(p, 4)

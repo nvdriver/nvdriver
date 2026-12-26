@@ -57,10 +57,10 @@ impl EngineArchMode {
     }
 
     /// Chips whose CUDA boost (PERF_BOOST) is served by the signed PMU clock runtime: GP107 and
-    /// GP102. The other signed-runtime chips have no provider and answer PERF_BOOST with the
+    /// GP102, and GP104 with `gp104_runtime_boost=1`. The other signed-runtime chips have no provider and answer PERF_BOOST with the
     /// generic `OK`.
-    pub const fn has_cuda_boost_provider(self) -> bool {
-        matches!(self, Self::Pascal(ChipId::Gp102 | ChipId::Gp107))
+    pub const fn has_cuda_boost_provider(self, gp104_runtime_boost: bool) -> bool {
+        matches!(self, Self::Pascal(chip) if super::gp107_boost::runtime_clock_chip(chip, gp104_runtime_boost))
     }
 
     /// NVENC (engines `0x1b..=0x1d`) on a signed-runtime Pascal chip other than GP107 must be

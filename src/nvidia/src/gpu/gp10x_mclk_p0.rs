@@ -1600,6 +1600,18 @@ pub struct TeardownFlags<'a> {
     pub voltage_changed: &'a mut bool,
 }
 
+/// Whether a latched teardown replays the P0 -> P8 scripts. GP102 does. The GP104 down path
+/// (`gp104_mclk::DOWN_P0_TO_P8`) was recorded only from a completed P0, and a failed earlier
+/// step-down can leave DRAM between phases, so GP104 keeps the fail-closed quarantine instead
+/// of replaying it; the rail still moves only on a positive P8 readback.
+pub const fn teardown_retries_mclk(
+    latched_before: bool,
+    mclk_p0_active: bool,
+    active_subp0: u8,
+) -> bool {
+    latched_before && mclk_p0_active && active_subp0 != super::gp104_mclk::SCOPE_TAG
+}
+
 /// Last resort at teardown once `mclk_restore_failed` is latched, so the next owner of
 /// the GPU does not inherit a raised rail when that can be shown to be avoidable.
 ///
@@ -3086,6 +3098,18 @@ mod tests {
         // An SDM whose low word alone reads 0xffff is not a PRI error word; the window
         // refuses its 398248 kHz decode.
         assert!(!mclk_reads_p8(1, 0x0004_3b01, 0x0667_ffff));
+    }
+
+    #[test]
+    fn gp104_teardown_never_replays_its_down_script() {
+        let gp104 = super::super::gp104_mclk::SCOPE_TAG;
+        // GP102 (any non-GP104 active subpartition tag) retries a latched P0 exactly as before.
+        assert!(teardown_retries_mclk(true, true, 0x01));
+        assert!(!teardown_retries_mclk(false, true, 0x01));
+        assert!(!teardown_retries_mclk(true, false, 0x01));
+        // GP104 stays quarantined: no replay from a possibly intermediate DRAM state.
+        assert!(!teardown_retries_mclk(true, true, gp104));
+        assert!(!teardown_retries_mclk(false, true, gp104));
     }
 
     /// Runs the teardown last resort and returns the outcome with the steps it took.

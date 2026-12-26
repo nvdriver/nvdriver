@@ -754,11 +754,15 @@ const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_00
 /// (`BIT 'P' +0x2c`, entry `tgpPolicyIdx` at header `+0x0a`, `type = 0x21`
 /// Total GPU, `ch = 0`).
 ///
-/// `default_mw` is the VBIOS rated power (capped at `MAX_RATED_POWER_MW`); `max_mw` is the
+/// `pci_id` selects the bounds accepted for the board (`gp10x_boost3::power_policy_bounds`).
+/// `default_mw` is the VBIOS rated power (capped at the board's rated ceiling); `max_mw` is the
 /// table's own max (300 W on the 1080 Ti), so `nvidia-smi -pl` may raise the limit up to the
 /// VBIOS-declared maximum, matching stock behaviour.
 #[inline(never)]
-pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
+pub fn read_prom_vbios_power_limits(
+    pci_id: u32,
+    mut rd32: impl FnMut(u64) -> u32,
+) -> Option<PwrLimits> {
     const BIT_P_POWER_POLICY_PTR: u32 = 0x2c;
 
     // The shared resolver picks the last usable BIT 'P' v2 token and keeps its
@@ -813,7 +817,7 @@ pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<
     let rated_mw = prom_u32(&mut rd32, e + 6);
     let max_mw = prom_u32(&mut rd32, e + 10);
     let (min_mw, default_mw, max_mw) =
-        crate::gpu::gp10x_boost3::power_envelope_mw(min_mw, rated_mw, max_mw)?;
+        crate::gpu::gp10x_boost3::power_envelope_mw(pci_id, min_mw, rated_mw, max_mw)?;
     Some(PwrLimits {
         min_mw,
         default_mw,
@@ -8225,6 +8229,7 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::gp10x_mclk_p0::PCI_ID_GTX_1080_TI;
 
     #[test]
     fn read_prom_bios_version_parses_bit_biosdata() {
@@ -10821,7 +10826,7 @@ mod tests {
                 rom
             };
         let read_rom = |rom: &[u8]| {
-            read_prom_vbios_power_limits(|addr| {
+            read_prom_vbios_power_limits(PCI_ID_GTX_1080_TI, |addr| {
                 let off = (addr - PROM_BASE) as usize;
                 if off + 4 <= rom.len() {
                     u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
@@ -10910,7 +10915,10 @@ mod tests {
             read_rom(&build_rom(125_000, 250_000, 300_000, 0x30, 32, 13)),
             None
         );
-        assert_eq!(read_prom_vbios_power_limits(|_| 0xffff_ffff), None);
+        assert_eq!(
+            read_prom_vbios_power_limits(PCI_ID_GTX_1080_TI, |_| 0xffff_ffff),
+            None
+        );
     }
 
     #[test]
@@ -10944,7 +10952,7 @@ mod tests {
             rom
         };
         let read_rom = |rom: &[u8]| {
-            read_prom_vbios_power_limits(|addr| {
+            read_prom_vbios_power_limits(PCI_ID_GTX_1080_TI, |addr| {
                 let off = (addr - PROM_BASE) as usize;
                 if off + 4 <= rom.len() {
                     u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
@@ -11033,7 +11041,7 @@ mod tests {
             }
         };
         assert_eq!(
-            read_prom_vbios_power_limits(rd),
+            read_prom_vbios_power_limits(PCI_ID_GTX_1080_TI, rd),
             Some(PwrLimits {
                 min_mw: 150_000,
                 default_mw: 250_000,
