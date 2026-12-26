@@ -2764,12 +2764,7 @@ fn poll_legacy_ina3221(
     }
 }
 
-/// One poll of the board power by the CPU's own I2C, with its note. Sets `sensor` to `None` when
-/// polling again cannot help.
-///
-/// The first poll notes every result. A later poll goes on silently, with one exception: it ends
-/// the polling, with the note, when it finds that the CPU may not write the port. The first poll
-/// misses that when it cannot read the port's mask.
+/// Configures Maxwell hardware PMU idle counters `0..5` under the runtime park lease.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn init_maxwell_idle_counters(
@@ -2780,31 +2775,43 @@ fn init_maxwell_idle_counters(
     nv_rs_core::gpu::pmu_pmgr::init_maxwell_hw_idle_counters(&mut McRegisters(&mut g))
 }
 
+/// Samples Maxwell hardware PMU idle counters `0..5` and resets them for the next window.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn sample_maxwell_idle_counters(
     lease: &GpuLease,
+    saved: &mut nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
 ) -> Option<(
     nv_rs_core::gpu::pmu_pmgr::HwIdleSample,
     nv_rs_core::gpu::pmu_pmgr::VideoUtil,
 )> {
     // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
     let mut g = unsafe { lease.lock_register_io() }.ok()?;
-    nv_rs_core::gpu::pmu_pmgr::sample_maxwell_hw_idle_counters(&mut McRegisters(&mut g))
+    nv_rs_core::gpu::pmu_pmgr::sample_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved)
 }
 
+/// Restores the Maxwell PMU idle counter masks and modes captured at park entry.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_maxwell_idle_counters(
     lease: &GpuLease,
     saved: &nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
-) {
+) -> Result<(), i32> {
     // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
-    if let Ok(mut g) = unsafe { lease.lock_register_io() } {
-        nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved);
+    let mut g = unsafe { lease.lock_register_io() }?;
+    if nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved) {
+        Ok(())
+    } else {
+        Err(-5)
     }
 }
 
+/// One poll of the board power by the CPU's own I2C, with its note. Sets `sensor` to `None` when
+/// polling again cannot help.
+///
+/// The first poll notes every result. A later poll goes on silently, with one exception: it ends
+/// the polling, with the note, when it finds that the CPU may not write the port. The first poll
+/// misses that when it cannot read the port's mask.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_cpu_board_power(
@@ -3552,6 +3559,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 let maxwell_idle_saved = if profile.id.is_maxwell() {
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut maxwell_idle_saved = if profile.id.is_maxwell() {
                     init_maxwell_idle_counters(lease)
                 } else {
                     None
@@ -3588,8 +3597,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 ))
                             };
                             let hw_util = maxwell_idle_saved
-                                .as_ref()
-                                .and_then(|_| sample_maxwell_idle_counters(lease))
+                                .as_mut()
+                                .and_then(|saved| sample_maxwell_idle_counters(lease, saved))
                                 .map(|(sample, video)| nv_rs_core::gpu::pmu_pmgr::HwUtil {
                                     gpu_pct: sample.gpu_pct,
                                     mem_pct: sample.mem_pct,
@@ -3618,7 +3627,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
                 if let Some(saved) = maxwell_idle_saved.as_ref() {
-                    restore_maxwell_idle_counters(lease, saved);
+                    if let Err(err) = restore_maxwell_idle_counters(lease, saved) {
+                        park_err = park_err.or(Some(err));
+                    }
                 }
             }
             #[cfg(not(nv_rs_edu_guest))]
