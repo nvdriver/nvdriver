@@ -364,12 +364,12 @@ impl CotChannel {
         packet: &[u8],
     ) -> core::result::Result<(), NvStatus> {
         if packet.is_empty() || packet.len() > CHANNEL_BYTES || !packet.len().is_multiple_of(4) {
-            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
+            return Err(NvStatus::INVALID_ARGUMENT);
         }
         io.write32(self.ememc, EMEMC_AINCW)?;
         let mut off = 0usize;
         while off < packet.len() {
-            let word = rd32(packet, off).map_err(|_| NvStatus(0x1f))?;
+            let word = rd32(packet, off).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
             io.write32(self.ememd, word)?;
             off += 4;
         }

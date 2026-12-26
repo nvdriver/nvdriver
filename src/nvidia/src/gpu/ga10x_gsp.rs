@@ -2597,6 +2597,17 @@ pub fn write_libos_arg(page: &mut [u8], index: usize, id8: u64, pa: u64, size: u
     wr8(page, o + 0x19, 1) // LIBOS_MEMORY_REGION_LOC_SYSMEM
 }
 
+/// The `LibosMemoryRegionInitArgument`s of `page` before its first all-zero one (the page is zero-filled before
+/// [`write_libos_arg`] fills it from index 0, so that one ends the array).
+pub fn libos_arg_count(page: &[u8]) -> usize {
+    const ZERO: [u8; LIBOS_ARG_BYTES] = [0; LIBOS_ARG_BYTES];
+    page.as_chunks::<LIBOS_ARG_BYTES>()
+        .0
+        .iter()
+        .take_while(|arg| !crate::le::idx::eq(arg.as_slice(), &ZERO))
+        .count()
+}
+
 /// A LibOS log buffer: its first u64 is the put pointer; then the PTE of each of its pages.
 pub fn write_log_ptes(buf: &mut [u8], dma: u64, len: u64) -> Result<()> {
     for i in 0..len / GSP_PAGE {
@@ -4759,6 +4770,22 @@ mod tests {
     use super::*;
     use std::vec;
     use std::vec::Vec;
+
+    #[test]
+    fn libos_arg_count_stops_at_the_first_zero_argument() {
+        let mut page = vec![0u8; GSP_PAGE as usize];
+        assert_eq!(libos_arg_count(&page), 0);
+        for i in 0..5 {
+            write_libos_arg(&mut page, i, libos_id8(b"LOGINIT"), 0x1000, 0x10000).unwrap();
+        }
+        assert_eq!(libos_arg_count(&page), 5);
+        // a full page has no terminator: every argument counts, and a partial tail does not
+        for i in 0..GSP_PAGE as usize / LIBOS_ARG_BYTES {
+            write_libos_arg(&mut page, i, 1, 2, 3).unwrap();
+        }
+        assert_eq!(libos_arg_count(&page), GSP_PAGE as usize / LIBOS_ARG_BYTES);
+        assert_eq!(libos_arg_count(&page[..LIBOS_ARG_BYTES * 2 + 5]), 2);
+    }
 
     /// Runs [`fb_flush_wait`] against a flush that reads `busy` for `busy_reads` reads (`u64::MAX`: never completes),
     /// with a clock that `pause` advances by 1 us. Returns (result, reads, elapsed ns).
@@ -8460,6 +8487,28 @@ mod tests {
         assert_eq!(fake.waits, vec![(F, 10)]);
         assert_eq!(fake.stale, vec![(C, 11)]);
         assert!(fake.wait_stale.is_empty());
+    }
+
+    /// 620.73.04 `_issueRpcLarge`: a split `GSP_RM_CONTROL` GSP-RM could not reassemble is answered with the header
+    /// alone and `rpc_result` `NV_ERR_NO_MEMORY`; stock returns `NV_ERR_NO_MEMORY` without waiting for the
+    /// continuation records. The short-record rule does the same: the control fails with that status.
+    #[test]
+    fn ga10x_large_rpc_reassembly_failure_returns_no_memory() {
+        const C: u32 = super::super::gsp_rpc::func::CONTINUATION_RECORD;
+        let abi = GspAbiVersion::R580;
+        let tx_len = max_rpc_payload(abi) + 1;
+        let mut buf = vec![0u8; 2 * MAX_ELEMENT_BYTES];
+        let no_memory = crate::rmapi::status::NO_MEMORY.0;
+        let mut fake = Fake::new(10, None, vec![(no_memory, 0)]);
+
+        let reply = rpc_large(&mut fake, function::GSP_RM_CONTROL, &mut buf, tx_len, abi);
+        assert_eq!(reply, Ok((no_memory, 0)));
+        assert_eq!(fake.waits, vec![(function::GSP_RM_CONTROL, 10)]);
+        assert_eq!(fake.stale, vec![(C, 11)]);
+        assert_eq!(
+            route_control_copyback(Ok((no_memory, false)), tx_len),
+            Some(Err(no_memory))
+        );
     }
 
     #[test]
