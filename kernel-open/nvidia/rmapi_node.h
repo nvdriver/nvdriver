@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef NV_RS_RMAPI_NODE_H
 #define NV_RS_RMAPI_NODE_H
+struct cdev;
+struct class;
 struct device;
 struct file;
+struct file_operations;
 struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
@@ -54,6 +57,11 @@ void nv_rs_rmapi_stop_backing_reclaim(void);
 bool nv_rs_rmapi_owns_standard_nodes(void);
 /* Initial devtmpfs mode derived from NVreg_DeviceFile{Mode,UID,GID} (#1955). */
 u16 nv_rs_device_file_initial_mode(void);
+/* The class of the nodes that are not misc devices ("nvidia-rs-compat"), with that initial mode. */
+struct class *nv_rs_devnode_class(void);
+/* Takes a new major `name` with `minors` minors, from *devno on, and serves the first `served` of them. */
+int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_t *devno, unsigned int served,
+                     unsigned int minors, const char *name);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
@@ -75,6 +83,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
@@ -129,4 +138,8 @@ void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
 
 /* gtt_evict is in effect: video memory may move to system memory. */
 bool nv_rs_rmapi_gtt_evict_enabled(void);
+/* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
+bool nv_rs_rmapi_evict_mapped_enabled(void);
+size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
+
 #endif

@@ -554,8 +554,7 @@ pub fn build_pmgr_load_rpc(patch_mask: u32) -> [u8; RPC_SIZE_PMGR_LOAD] {
     rpc[0] = 0x00;
     rpc[1] = UNIT_PMGR;
     rpc[2] = FUNC_PMGR_LOAD;
-    let b = patch_mask.to_le_bytes();
-    rpc[0x10..0x14].copy_from_slice(&b);
+    crate::le::idx::put_u32(&mut rpc, 0x10, patch_mask);
     rpc
 }
 

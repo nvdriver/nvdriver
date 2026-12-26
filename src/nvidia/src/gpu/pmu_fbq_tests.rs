@@ -76,7 +76,9 @@ impl Model {
     }
 }
 
-fn init_message(fields: &BTreeMap<String, u32>) -> [u8; MESSAGE_ELEMENT as usize] {
+pub(in crate::gpu) fn init_message(
+    fields: &BTreeMap<String, u32>,
+) -> [u8; MESSAGE_ELEMENT as usize] {
     let get = |name: &str, default: u32| fields.get(name).copied().unwrap_or(default);
     let mut message = [0u8; MESSAGE_ELEMENT as usize];
     message[0] = get("unit", 0xf) as u8;
@@ -92,7 +94,7 @@ fn init_message(fields: &BTreeMap<String, u32>) -> [u8; MESSAGE_ELEMENT as usize
 /// Build a 64-byte MSGQ element with arbitrary size, declared length,
 /// classification bytes, sequence, flags, message number and checksum error.
 #[allow(clippy::too_many_arguments)]
-fn message_element(
+pub(in crate::gpu) fn message_element(
     unit: u8,
     size: u8,
     length: u16,
@@ -2443,7 +2445,7 @@ fn voltage_authority_lost_on_dirty_shutdown_stays_lost_on_same_transport() {
             transport.shut_down();
             assert_eq!(transport.cancelled_mask, 0);
             assert_eq!(transport.pending, None);
-            assert_eq!(transport.fixed_surface_owners, u64::MAX);
+            assert_eq!(transport.fixed_surface_owners, u128::MAX);
             assert!(!transport.has_unretired_voltage_set() && !transport.has_failed());
             assert_eq!(transport.has_lost_voltage_authority(), lost);
             assert_eq!(
@@ -3563,6 +3565,33 @@ fn gv100_vf_output_copy_requires_clean_retirement() {
             assert!(out.iter().all(|&byte| byte == 0));
             assert!(!model.trace.contains(&output_read));
         }
+    }
+}
+
+#[test]
+fn seq_script_holds_surface_on_retire_error_and_irregular_reply() {
+    for (checksum_error, fail_retire, expected) in [
+        (0, false, Ok(NvStatus::OK)),
+        (1, false, Err(INVALID_STATE)),
+        (0, true, Err(NvStatus(0x999))),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.replies = vec![(1, 1, 1, 0, 0, checksum_error, 4)];
+        model.fail_head_after_successful_copy = fail_retire;
+        let mut rpc = [0u8; 0x20];
+        rpc[1] = 0x02;
+        let out = transport.execute_with_scratch_outcome(
+            &mut model,
+            Queue::Low,
+            &mut rpc,
+            0,
+            Some(FixedSurface::SeqScript),
+        );
+        assert_eq!(out.status, expected);
+        assert_eq!(
+            transport.is_fixed_surface_held(FixedSurface::SeqScript),
+            fail_retire || checksum_error != 0
+        );
     }
 }
 

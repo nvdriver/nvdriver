@@ -139,25 +139,19 @@ pub fn encode_caps(
     for b in out.iter_mut() {
         *b = core::hint::black_box(0);
     }
-    let ver = profile.version as u8;
-    let ver_word = u32::from_le_bytes([ver, ver, ver, ver]);
-    let put32 = |buf: &mut [u8], off: usize, v: u32| {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let put64 = |buf: &mut [u8], off: usize, v: u64| {
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    };
-    put32(out, 0x00, profile.caps_tbl);
-    put32(out, 0x04, ver_word);
-    put32(out, 0x08, discovered_mask as u32);
-    put32(out, 0x0c, enabled_mask as u32);
+    let ver = u32::from(profile.version as u8);
+    let ver_word = ver | (ver << 8) | (ver << 16) | (ver << 24);
+    crate::le::idx::put_u32(out, 0x00, profile.caps_tbl);
+    crate::le::idx::put_u32(out, 0x04, ver_word);
+    crate::le::idx::put_u32(out, 0x08, discovered_mask as u32);
+    crate::le::idx::put_u32(out, 0x0c, enabled_mask as u32);
     if discovered_mask != 0 {
-        put32(out, 0x10, 1);
-        put64(out, 0x18, discovered_mask);
+        crate::le::idx::put_u32(out, 0x10, 1);
+        crate::le::idx::put_u64(out, 0x18, discovered_mask);
     }
     if enabled_mask != 0 {
-        put32(out, 0x20, 1);
-        put64(out, 0x28, enabled_mask);
+        crate::le::idx::put_u32(out, 0x20, 1);
+        crate::le::idx::put_u64(out, 0x28, enabled_mask);
     }
     NvStatus::OK
 }
@@ -172,10 +166,10 @@ pub fn encode_status(enabled_mask: u64, out: &mut [u8]) -> NvStatus {
     for b in out.iter_mut() {
         *b = core::hint::black_box(0);
     }
-    out[0x00..0x04].copy_from_slice(&(enabled_mask as u32).to_le_bytes());
+    crate::le::idx::put_u32(out, 0x00, enabled_mask as u32);
     if enabled_mask != 0 {
-        out[0x08..0x0c].copy_from_slice(&1u32.to_le_bytes());
-        out[0x10..0x18].copy_from_slice(&enabled_mask.to_le_bytes());
+        crate::le::idx::put_u32(out, 0x08, 1);
+        crate::le::idx::put_u64(out, 0x10, enabled_mask);
     }
     NvStatus::OK
 }
@@ -343,15 +337,9 @@ pub fn encode_status_gv100_with_pci(
     if st != NvStatus::OK {
         return st;
     }
-    let put32 = |buf: &mut [u8], off: usize, v: u32| {
-        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    let put16 = |buf: &mut [u8], off: usize, v: u16| {
-        buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    };
-    let put64 = |buf: &mut [u8], off: usize, v: u64| {
-        buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
-    };
+    let put32 = crate::le::idx::put_u32;
+    let put16 = crate::le::idx::put_u16;
+    let put64 = crate::le::idx::put_u64;
     let loc_pci = if local_pci_dev_id != 0 {
         local_pci_dev_id
     } else {

@@ -36,9 +36,8 @@ fn dword(data: &[u8], declared: usize, offset: usize) -> Result<u32, Error> {
 }
 fn write(data: &mut [u8], offset: usize, bytes: &[u8]) -> Result<(), Error> {
     let end = offset.checked_add(bytes.len()).ok_or(SafetyError::Bounds)?;
-    data.get_mut(offset..end)
-        .ok_or(SafetyError::Bounds)?
-        .copy_from_slice(bytes);
+    let dst = data.get_mut(offset..end).ok_or(SafetyError::Bounds)?;
+    crate::le::idx::copy(dst, bytes);
     Ok(())
 }
 fn table_span(data: &[u8], declared: usize, base: usize) -> Result<usize, Error> {

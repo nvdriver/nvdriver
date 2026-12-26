@@ -28,8 +28,8 @@ impl<'a> Loader<'a> {
         let bytes =
             u32::try_from(code.len()).map_err(|_| Error::Loader(falcon_imem::Error::Bounds))?;
         let mut metadata = [0; 16];
-        metadata[..4].copy_from_slice(&entry_page.to_le_bytes());
-        metadata[12..16].copy_from_slice(&bytes.to_le_bytes());
+        crate::le::idx::put_u32(&mut metadata, 0, entry_page);
+        crate::le::idx::put_u32(&mut metadata, 12, bytes);
         // Validate the decoded record independently of the live IMEM capacity.
         falcon_imem::bootloader_transfer(&metadata, code, 511).map_err(Error::Loader)?;
         if bytes / 4 > max_words {

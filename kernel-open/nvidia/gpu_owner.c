@@ -63,7 +63,7 @@ struct nv_rs_gpu_owner {
     bool runtime_stopping;
     bool aer_recovering;
     struct mutex runtime_gr_reset_lock;
-    spinlock_t runtime_gr_reset_spin;
+    spinlock_t runtime_gr_reset_spin; /* also held while either request is posted */
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -217,11 +217,11 @@ MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
-MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
 bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
 static bool gp100_cold_post;
 module_param(gp100_cold_post, bool, 0400);
-MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load; default: 0)");
+MODULE_PARM_DESC(gp100_cold_post, "Opt-in: POST a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT on the PMU before the runtime starts (Nouveau gm200_devinit_post order; refuses anything not exactly cold; one attempt per device per module load, another after a system sleep if it succeeded; default: 0)");
 bool nv_rs_gp100_cold_post(void) { return gp100_cold_post; }
 static unsigned int gp100_cold_fb = 7;
 module_param(gp100_cold_fb, uint, 0400);
@@ -780,6 +780,15 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             gpu_id,
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
+}
+void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held)
+{
+    if (held)
+        pr_warn("nvidia_rs: GV100 gpu=0x%08x: no power reading from the PMU, so the driver limits the GPC clock to %u MHz (the power inputs of this board have limits)\n",
+                gpu_id, floor_khz / 1000);
+    else
+        pr_info("nvidia_rs: GV100 gpu=0x%08x: the driver no longer limits the GPC clock to %u MHz for want of a power reading\n",
+                gpu_id, floor_khz / 1000);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
@@ -1571,6 +1580,25 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
     complete(&owner->runtime_ready);
 }
 
+/* The worker leaves its loop for good, so nobody else will answer a request that it has not taken.
+ * The requester holds nv_rs_rmapi_lock, which the teardown needs next, and would wait out its 5 s.
+ * Requests are posted under runtime_gr_reset_spin after another look at runtime_stop_req: one that
+ * comes too late to be seen here sees the stop there. */
+static void nv_rs_runtime_refuse_requests(struct nv_rs_gpu_owner *owner)
+{
+    bool gr_reset, hshub;
+
+    spin_lock(&owner->runtime_gr_reset_spin);
+    gr_reset = atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1;
+    hshub = owner->runtime_hshub_req;
+    WRITE_ONCE(owner->runtime_hshub_req, false);
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    if (gr_reset)
+        nv_rs_runtime_gr_reset_complete(owner->pci, -ENODEV);
+    if (hshub)
+        nv_rs_runtime_hshub_complete(owner->pci, -ENODEV);
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1620,6 +1648,7 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    nv_rs_runtime_refuse_requests(owner);
     if (owner->runtime_pm_parked) {
         nv_rs_pci_power_get_noresume(pci);
         smp_store_release(&owner->runtime_pm_parked, false);
@@ -1682,8 +1711,10 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
             continue;
         }
-        if (READ_ONCE(owner->runtime_stop_req))
+        if (READ_ONCE(owner->runtime_stop_req)) {
+            nv_rs_runtime_refuse_requests(owner);
             return;
+        }
     }
 }
 
@@ -1713,6 +1744,11 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     unsigned long left;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    spin_lock(&owner->runtime_gr_reset_spin);
+    if (READ_ONCE(owner->runtime_stop_req)) {
+        spin_unlock(&owner->runtime_gr_reset_spin);
+        return -ENODEV;
+    }
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
     owner->runtime_hshub_cfg[1] = cfg1;
@@ -1720,6 +1756,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     owner->runtime_hshub_cfg[3] = cfg6;
     owner->runtime_hshub_rc = -EIO;
     WRITE_ONCE(owner->runtime_hshub_req, true);
+    spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
     if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread"))
@@ -1765,10 +1802,14 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
      * cannot claim an uninitialized request and a prior worker completion
      * cannot race with reinit_completion(). */
     spin_lock(&owner->runtime_gr_reset_spin);
-    if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0) {
+    if (READ_ONCE(owner->runtime_stop_req))
+        rc = -ENODEV;
+    else
+        rc = atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0 ? -EBUSY : 0;
+    if (rc) {
         spin_unlock(&owner->runtime_gr_reset_spin);
         mutex_unlock(&owner->runtime_gr_reset_lock);
-        return -EBUSY;
+        return rc;
     }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;

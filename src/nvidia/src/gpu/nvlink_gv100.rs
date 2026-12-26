@@ -175,12 +175,7 @@ fn wr<R: RegisterIo>(regs: &mut R, addr: u32, val: u32) {
 
 #[inline]
 fn word_le(buf: &[u8], byte_off: usize) -> u32 {
-    u32::from_le_bytes([
-        buf[byte_off],
-        buf[byte_off + 1],
-        buf[byte_off + 2],
-        buf[byte_off + 3],
-    ])
+    crate::le::idx::u32(buf, byte_off)
 }
 
 /// Returns `true` if GV100 NVLink IOCTRL (`0x00a0_0000`) is present and out of reset.

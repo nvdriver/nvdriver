@@ -182,9 +182,14 @@ pub enum FixedSurface {
     VoltRailSet,
     /// Full GV100 `CLK_VF_POINT` `CMD_GET_STATUS` output window.
     ClkVfPointStatus,
+    /// `RM_PMU_UNIT_SEQ` script staging window (`0x0020_6f60`, up to `255` bytes;
+    /// stock divergence SD-193).
+    SeqScript,
 }
 
 impl FixedSurface {
+    /// Held until the PMU stops, independent of any command's sequence.
+    const QUARANTINED: u8 = SEQUENCES;
     const RELEASE_BEFORE_RETIRE: [Self; 5] = [
         Self::FanCoolerStatus,
         Self::ThermDeviceSet,
@@ -200,11 +205,15 @@ impl FixedSurface {
         Self::FanCoolerSet,
         Self::FanPolicySet,
     ];
-    const RELEASE_AFTER_RETIRE: [Self; 3] = [
+    const RELEASE_AFTER_RETIRE: [Self; 4] = [
         Self::VoltRailStatus,
         Self::VoltRailSet,
         Self::ClkVfPointStatus,
+        Self::SeqScript,
     ];
+    /// Regions that only a clean reply and a completed retirement give back
+    /// (stock divergences SD-107 and SD-193).
+    const STRICT: [Self; 2] = [Self::ClkVfPointStatus, Self::SeqScript];
 
     const fn index(self) -> usize {
         match self {
@@ -216,6 +225,7 @@ impl FixedSurface {
             Self::ClkVfPointStatus => 5,
             Self::FanCoolerSet => 6,
             Self::FanPolicySet => 7,
+            Self::SeqScript => 8,
         }
     }
 
@@ -279,7 +289,7 @@ impl ExecuteOutcome {
 }
 
 /// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` or board
-/// object group SET result (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
+/// object group result (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
 /// untouched caller `+5` without requiring full copy or clean MSGQ framing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PmuFanLoadReply {
@@ -305,7 +315,7 @@ impl PmuFanLoadReply {
     }
 }
 
-/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` or board object group SET
+/// Classifies one `RM_PMU_RPC_ID_FAN_LOAD` or board object group
 /// [`ExecuteOutcome`] under fail-closed replacement policy (stock divergences
 /// SD-28 and SD-142).
 #[must_use]
@@ -702,9 +712,9 @@ pub struct Transport {
     cancelled_off_lo: [u16; 32],
     /// Cancelled sequence that still owns each [`FixedSurface`] super-surface
     /// region: one byte per [`FixedSurface::index`] (`0..SEQUENCES` = owner,
-    /// `0xff` = unowned). The scalar keeps `Transport::default()` free of
+    /// `SEQUENCES` = quarantined, `0xff` = unowned). The scalar keeps `Transport::default()` free of
     /// aggregate `memcpy`/`memset` lowering in the kernel object.
-    fixed_surface_owners: u64,
+    fixed_surface_owners: u128,
     /// Sticky same-object latch set when `shut_down` clears an active or
     /// cancelled live `0x0e/0x02` `VOLT_SET_VOLTAGE` or `VoltRailSet` command
     /// without confirmed retirement (stock divergence SD-36). Never cleared by
@@ -772,7 +782,7 @@ impl Default for Transport {
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off_lo: [core::hint::black_box(0); 32],
-            fixed_surface_owners: u64::MAX,
+            fixed_surface_owners: u128::MAX,
             voltage_authority_lost: false,
             cancelled_off_hi: [core::hint::black_box(0); 32],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
@@ -862,21 +872,24 @@ impl Transport {
         self.last_execute_published
     }
 
+    fn fixed_surface_owner_byte(&self, surface: FixedSurface) -> u8 {
+        (self.fixed_surface_owners >> (surface.index() * 8)) as u8
+    }
+
     fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
-        let owner = (self.fixed_surface_owners >> (surface.index() * 8)) as u8;
+        let owner = self.fixed_surface_owner_byte(surface);
         (owner < SEQUENCES).then_some(owner)
     }
 
     fn set_fixed_surface_owner(&mut self, surface: FixedSurface, sequence: u8) {
         let shift = surface.index() * 8;
         self.fixed_surface_owners =
-            (self.fixed_surface_owners & !(0xff << shift)) | (u64::from(sequence) << shift);
+            (self.fixed_surface_owners & !(0xffu128 << shift)) | (u128::from(sequence) << shift);
     }
 
-    /// Returns whether `surface` is still held after cancellation or failed
-    /// retirement and therefore cannot be overwritten yet.
+    /// Returns whether `surface` is held by a request or quarantined until PMU stop.
     pub fn is_fixed_surface_held(&self, surface: FixedSurface) -> bool {
-        self.fixed_surface_owner(surface).is_some()
+        self.fixed_surface_owner_byte(surface) != u8::MAX
     }
 
     /// Returns whether `sequence` currently belongs to a cancelled mutating
@@ -1061,7 +1074,7 @@ impl Transport {
         self.pending = None;
         self.cancelled_mask = 0;
         self.cancelled_volt_set_mask = 0;
-        self.fixed_surface_owners = u64::MAX;
+        self.fixed_surface_owners = u128::MAX;
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
@@ -1233,21 +1246,28 @@ impl Transport {
                     Some(pending) => pending.is_mutating_voltage(),
                     None => self.is_cancelled_mutating_voltage_owner(sequence),
                 };
-                let vf_status = match active {
-                    Some(pending) => pending.fixed_surface == Some(FixedSurface::ClkVfPointStatus),
-                    None => {
-                        self.fixed_surface_owner(FixedSurface::ClkVfPointStatus) == Some(sequence)
-                    }
+                let owns_surface = |surface| match active {
+                    Some(pending) => pending.fixed_surface == Some(surface),
+                    None => self.fixed_surface_owner(surface) == Some(sequence),
                 };
+                let strict_surface = FixedSurface::STRICT.into_iter().any(owns_surface);
+                if owns_surface(FixedSurface::FanCoolerStatus) {
+                    // Stock divergence SD-187: retire the command but keep its output
+                    // unavailable. Reusing this sequence cannot clear the quarantine.
+                    self.set_fixed_surface_owner(
+                        FixedSurface::FanCoolerStatus,
+                        FixedSurface::QUARANTINED,
+                    );
+                }
                 // Only a late reply: an active one completes, and its outcome
                 // says that it was irregular.
                 let late_group_set = active.is_none()
                     && FixedSurface::THERM_AND_FAN_SETS
                         .iter()
                         .any(|&surface| self.fixed_surface_owner(surface) == Some(sequence));
-                // Stock divergences SD-36, SD-107 and SD-142: irregular replies
-                // cannot complete or retire these owners.
-                if mutating_voltage || vf_status || late_group_set {
+                // Stock divergences SD-36, SD-107, SD-142 and SD-193: irregular
+                // replies cannot complete or retire these owners.
+                if mutating_voltage || strict_surface || late_group_set {
                     // A polling waiter can drain past an unrelated late reply.
                     // Active replies and direct service still report the refusal.
                     if active.is_none() && self.in_poll {
@@ -1286,10 +1306,13 @@ impl Transport {
                 active.reply_copy = reply_copy;
             }
             let retired = self.retire(io, pending.slot);
-            if retired.is_err() && pending.fixed_surface == Some(FixedSurface::ClkVfPointStatus) {
+            if retired.is_err()
+                && let Some(surface) = pending.fixed_surface
+                && FixedSurface::STRICT.contains(&surface)
+            {
                 // Retirement may have partially released the command slot.
-                // Keep VF output unavailable for the rest of this session.
-                self.set_fixed_surface_owner(FixedSurface::ClkVfPointStatus, sequence);
+                // Keep the fixed surface unavailable for the rest of this session.
+                self.set_fixed_surface_owner(surface, sequence);
             }
             // The copy failed first, so its status is the one to report.
             copied.map(|_| ()).and(retired)?;
@@ -1597,7 +1620,7 @@ impl Transport {
         if request.len() > REQUEST_BYTES_LIMIT {
             return Ok(TOO_LARGE);
         }
-        request[0xc..0x10].fill(0);
+        crate::le::idx::zero(&mut request[0xc..0x10]);
         request[4] = STATUS_PRESET;
         match request[0] & 3 {
             0 => {}
@@ -1984,4 +2007,4 @@ impl Transport {
 
 #[cfg(test)]
 #[path = "pmu_fbq_tests.rs"]
-mod tests;
+pub(super) mod tests;
