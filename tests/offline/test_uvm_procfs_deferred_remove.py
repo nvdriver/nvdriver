@@ -535,14 +535,20 @@ static int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t 
 }
 /* only for a pageable UVM_MIGRATE, which this fixture's ioctl never defers */
 static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
-                                     u64 serial)
+                                     bool have_target, u32 gpu_id, u64 va_space, u64 tree_gen, u64 serial)
 {
-    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
+    (void)handle; (void)buf; (void)size; (void)to_gpu; (void)have_target; (void)gpu_id; (void)va_space;
+    (void)tree_gen; (void)serial;
     abort();
 }
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
 {
     (void)handle; (void)buf; (void)size;
+    abort();
+}
+static bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *va_space, u64 *tree_gen)
+{
+    (void)file; (void)gpu_id; (void)va_space; (void)tree_gen;
     abort();
 }
 /* REGISTER_GPU's retain_gpu -> retain_parent_slot: the pending GPUs first, then the new one. */
