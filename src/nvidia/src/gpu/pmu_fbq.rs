@@ -698,6 +698,7 @@ pub struct Transport {
     falcon_halted: bool,
     pub(super) pass_halt_err: Option<NvStatus>,
     pass_receive_err: bool,
+    settled_receive_err: Option<NvStatus>,
     falcon_value: u16,
     last_sequence: u8,
     next_number: u16,
@@ -780,6 +781,7 @@ impl Default for Transport {
             falcon_halted: false,
             pass_halt_err: None,
             pass_receive_err: false,
+            settled_receive_err: None,
             falcon_value: 0,
             last_sequence: 0,
             next_number: 1,
@@ -857,6 +859,12 @@ impl Transport {
     /// failed `receive_init` or plain `mark_failed`).
     pub fn is_falcon_halted(&self) -> bool {
         self.falcon_halted
+    }
+
+    /// Receive error suppressed in `poll_pass` after the active command had
+    /// already settled during the most recent `execute*` call.
+    pub fn settled_receive_error(&self) -> Option<NvStatus> {
+        self.settled_receive_err
     }
 
     /// Marks the transport failed so subsequent `execute*` and acquire calls
@@ -1087,6 +1095,7 @@ impl Transport {
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
+        self.settled_receive_err = None;
         self.fan_cooling.rollover_allowed = true;
         self.in_poll = false;
     }
@@ -1460,7 +1469,9 @@ impl Transport {
     }
 
     /// One pass inside `poll_inner`: keep validated Falcon halts and IRQ-service
-    /// errors visible; let later MSGQ errors yield only to a settled command.
+    /// errors (including any gated receive error that skipped `IRQSCLR` or a
+    /// failed `IRQSCLR` write) visible; let later MSGQ errors yield only to a
+    /// settled command on the ungated receive path.
     fn poll_pass<S: Io>(&mut self, io: &mut S, scratch: &mut [u8]) -> Result<(), NvStatus> {
         self.pass_halt_err = None;
         self.pass_receive_err = false;
@@ -1470,9 +1481,16 @@ impl Transport {
             return Err(res.err().filter(|_| !settled).unwrap_or(err));
         }
         res.or_else(|err| {
-            (self.pass_receive_err && settled && !self.is_falcon_halted())
-                .then_some(())
-                .ok_or(err)
+            if self.interrupt_entry.is_none()
+                && self.pass_receive_err
+                && settled
+                && !self.is_falcon_halted()
+            {
+                self.settled_receive_err = Some(err);
+                Ok(())
+            } else {
+                Err(err)
+            }
         })
     }
 
@@ -1640,6 +1658,7 @@ impl Transport {
     ) -> ExecuteOutcome {
         self.execute_irregular = false;
         self.last_execute_published = false;
+        self.settled_receive_err = None;
         let mut reply_copy = ReplyCopy::None;
         let status = if self.failed {
             Err(INVALID_STATE)

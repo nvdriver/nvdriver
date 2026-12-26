@@ -5392,13 +5392,54 @@ fn poll_keeps_completed_command_on_later_error_and_reports_falcon_halt() {
         let (mut m, mut t) = ready();
         (m.trailing, m.checks, m.replies) = (1, checks, vec![(pass, 1, 1, 0, 0, 0, 4)]);
         assert_eq!(t.execute(&mut m, &mut hshub_update()), Ok(NvStatus::OK));
+        assert_eq!(t.settled_receive_error(), Some(NOT_SUPPORTED));
+        // A clean follow-up call resets the per-execution settled-receive error.
+        let tail = m.registers[&MSGQ_TAIL];
+        (m.trailing, m.passes, m.checks) = (0, 0, vec![]);
+        m.replies = vec![(1, tail, 1, 0, 0, 0, 4)];
+        assert_eq!(t.execute(&mut m, &mut hshub_update()), Ok(NvStatus::OK));
+        assert_eq!(t.settled_receive_error(), None);
     }
+    // Gated path: a rejected trailing frame returns Ok(()), writes IRQSCLR, and re-raises via IRQSSET.
+    let (mut g, mut t) = EventModel::gated();
+    enqueue_raw(
+        &mut g.inner,
+        &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 1, 0),
+    );
+    enqueue_raw(
+        &mut g.inner,
+        &message_element(0x03, 49, 20, 0x03, 0, 0, 0, 2, 0),
+    );
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Ok(NvStatus::OK));
+    assert_eq!(g.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE]);
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!(t.settled_receive_error(), None);
+
+    // Gated path: non-halt trailing unit-0 error skips IRQSCLR and preserves the error without cancelling.
+    let (mut g, mut t) = EventModel::gated();
+    (g.inner.trailing, g.inner.replies) = (1, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(NOT_SUPPORTED));
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+
+    // Gated path: failed IRQSCLR after settlement preserves the error without cancelling.
+    let (mut g, mut t) = EventModel::gated();
+    (g.fail_irqsclr, g.inner.replies) = (true, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(INVALID_STATE));
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+
+    // Gated path: mixed MESSAGE | HALT preserves the validated halt error over trailing unit-0.
     let (mut g, mut t) = EventModel::gated();
     (g.inner.trailing, g.inner.replies) = (1, vec![(1, 1, 1, 0, 0, 0, 4)]);
     g.irqstat = pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT;
     g.halted_result = Err(INVALID_STATE);
     assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(INVALID_STATE));
     assert_eq!(g.halted_calls, 1);
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(t.settled_receive_error(), None);
     for checks in [vec![0, TIMEOUT.0], vec![TIMEOUT.0, TIMEOUT.0]] {
         let (mut m, mut t) = ready();
         let n = command_free(&t) / 0x40;
