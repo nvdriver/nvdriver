@@ -36,7 +36,7 @@ class DesktopInitramfsTests(unittest.TestCase):
                     path = os.pathsep.join([str(commands), *abs_entries])
                     env = dict(os.environ, PATH=path, PYTHONPATH=str(TOOLS))
                     result = subprocess.run([sys.executable, "-O", "-c", invoke], cwd=root,
-                                            env=env, capture_output=True, text=True)
+                                            env=env, capture_output=True, text=True, timeout=30)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f"'{writer}'", result.stderr)
                     self.assertIn("exit status 17", result.stderr)
