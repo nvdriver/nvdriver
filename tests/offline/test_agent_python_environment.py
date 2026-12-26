@@ -13,7 +13,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
     def test_setup_isolated_and_recoverable(self):
         setup = json.loads((ROOT / ".agents/environment.json").read_text())["install"]
         self.assertNotIn("PIP_BREAK_SYSTEM_PACKAGES", setup)
-        start = setup.index('python3 -m venv --upgrade "$PWD/target/agent-venv";')
+        start = setup.index('python3 -I -m venv --upgrade "$PWD/target/agent-venv";')
         end = setup.index('; if ! type -P gitnexus', start)
         fragment = setup[start:end]
         with tempfile.TemporaryDirectory() as tmp:
@@ -23,17 +23,17 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
             fake = bindir / "python3"
             fake.write_text(
                 '#!/bin/sh\n'
-                'test "$1 $2 $3" = "-m venv --upgrade" || exit 90\n'
+                'test "$1 $2 $3 $4" = "-I -m venv --upgrade" || exit 90\n'
                 'test ! -f fail-venv || exit 94\n'
-                'mkdir -p "$4/bin"\n'
-                'cat > "$4/bin/python" <<\'EOF\'\n'
+                'mkdir -p "$5/bin"\n'
+                'cat > "$5/bin/python" <<\'EOF\'\n'
                 '#!/bin/sh\n'
-                'test "$1 $2 $3" = "-m pip install" || exit 91\n'
-                'test "$4 $5 $6" = "--disable-pip-version-check -r requirements-ci.txt" || exit 92\n'
+                'test "$1 $2 $3 $4 $5" = "-I -m pip --isolated install" || exit 91\n'
+                'test "$6 $7 $8" = "--disable-pip-version-check -r requirements-ci.txt" || exit 92\n'
                 'test ! -f fail-pip || exit 93\n'
                 'printf "installed\\n" >> installs\n'
                 'EOF\n'
-                'chmod +x "$4/bin/python"\n'
+                'chmod +x "$5/bin/python"\n'
             )
             fake.chmod(0o755)
             env = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}")
