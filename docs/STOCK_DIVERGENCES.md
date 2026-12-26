@@ -4342,6 +4342,16 @@ a new entry starts at SD-26.
   (`subdevice_control_tail`, comment `stock divergence SD-207`).
 - **Status:** open.
 
+### SD-310: Quadro K2200 (`GM107GL`) MCLK boost holds `DISP_FB_LOCK` without host/PMU `FB_PAUSE`
+
+- **Stock:** in 580.178.04 `nv-kernel.o_binary`, `_nv042819rm`–`_nv042823rm` only read `0x0010_a7ec` diagnostically; host RM never writes `PMU_OUTPUT_SET`/`CLR` (`0x0010_a7e0`/`0x0010_a7e4`) or `0x0000_1620`/`0x0000_26f0`, while display-lock helpers `_nv035165rm`/`_nv035198rm` reference `0x0062_c000`. Physical Quadro K2200 (`10de:13ba`) register captures around P8 (`405 MHz`) ↔ P0 (`2505.6 MHz`) confirm `DISP_FB_LOCK` (`0x0062_c000`) is `0x00ff_ffff` under active display and `0` headless, with `0x0000_1620`/`0x0000_26f0` unchanged from host.
+- **nvdriver:** `gm107_mclk_boost::fb_block` does not clear `0x0000_1620` / `0x0000_26f0` or assert `PMU_OUTPUT_SET` bit 2 over PCIe from the host CPU. Instead it holds only the display ISO FB lock (`DISP_FB_LOCK`, `0x0062_c000 = 0x0f0f_0000`) when non-zero (and skips writing it on headless boots where `DISP_FB_LOCK == 0`).
+- **Why:** driving host/PMU `FB_PAUSE` from the host CPU outside PMU Falcon microcode pauses host BAR completions and stalls PCIe. `boost_gm107_k2200_mclk` and `restore_gm107_k2200_mclk` require exclusive register, clock, and memory-controller access (no active scanout or CUDA channels).
+- **Stock's likely reason:** Guess: stock executes the framebuffer pause and MCLK switch inside the PMU Falcon microcontroller rather than from host PCIe MMIO.
+- **Suspect it when:** a future caller attempts a live K2200 MCLK switch while display scanout or active GPU channels are issuing VRAM traffic.
+- **Code:** `src/nvidia/src/gpu/gm107_mclk_boost.rs` (`fb_block`, `fb_unblock`).
+- **Status:** open.
+
 ## Open-module UVM environment
 
 ### SD-270: a 610.43.03 libcuda's UVM file open takes 610 from its mapped `libcuda.so` name, before any negotiation or build-version probe
