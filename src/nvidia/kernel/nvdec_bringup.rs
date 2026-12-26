@@ -363,16 +363,14 @@ pub(crate) fn software(
                 }
             })?;
             view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| nv_rs_core::le::idx::u32(bytes, 0))
-                };
                 mask_values.gpu_92b = image[0x92b] != 0;
-                mask_values.chip.architecture_d00 = dword(0xd00).unwrap_or(0);
-                mask_values.chip.implementation_d04 = dword(0xd04).unwrap_or(0);
-                mask_values.chip.selector_9e8 = dword(0x9e8).unwrap_or(0);
-                mask_values.gpu_5308 = dword(0x5308);
+                mask_values.chip.architecture_d00 =
+                    nv_rs_core::le::get::u32(image, 0xd00).unwrap_or(0);
+                mask_values.chip.implementation_d04 =
+                    nv_rs_core::le::get::u32(image, 0xd04).unwrap_or(0);
+                mask_values.chip.selector_9e8 =
+                    nv_rs_core::le::get::u32(image, 0x9e8).unwrap_or(0);
+                mask_values.gpu_5308 = nv_rs_core::le::get::u32(image, 0x5308);
             })?;
             let mut nbsi = InitialNbsi(view.platform);
             let mut registry = Registry {

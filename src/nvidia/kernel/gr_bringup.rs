@@ -269,11 +269,6 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                 .with_timeout_data(|data| data.default_us)
                 .map_err(|_| -95)?;
             let mut software = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| nv_rs_core::le::idx::u32(bytes, 0))
-                };
                 let byte = |at: usize| image.get(at).is_some_and(|value| *value != 0);
                 Software {
                     default_us,
@@ -289,9 +284,9 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                     gpu_90c: byte(0x90c),
                     gpu_91d: byte(0x91d),
                     gpu_4de4: nv_rs_core::le::idx::u16(image, 0x4de4),
-                    gpu_cac: dword(0xcac).unwrap_or(0),
-                    gpu_d2c: dword(0xd2c).unwrap_or(0),
-                    gpu_d30: dword(0xd30).unwrap_or(0),
+                    gpu_cac: nv_rs_core::le::get::u32(image, 0xcac).unwrap_or(0),
+                    gpu_d2c: nv_rs_core::le::get::u32(image, 0xd2c).unwrap_or(0),
+                    gpu_d30: nv_rs_core::le::get::u32(image, 0xd30).unwrap_or(0),
                     overrides: Err(NvStatus::NOT_SUPPORTED),
                     keys: Err(NvStatus::NOT_SUPPORTED),
                 }
