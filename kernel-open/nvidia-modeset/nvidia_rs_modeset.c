@@ -4882,9 +4882,12 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_mem_entry *entry;
 	u64 aligned_size, max_bytes;
 	u32 page_count, i;
+	bool evo_bl;
 
 	if (!dev || size == 0)
 		return NULL;
+	/* Only the pre-Volta display keeps every block-linear surface in VRAM, one nobody scans out included. */
+	evo_bl = block_linear && kms_is_evo(dev);
 
 	/* All three paths below allocate uncompressed memory; callers read back
 	 * entry->mem.compressible == 0 (DRM GEM_ALLOC_NVKMS_MEMORY IN/OUT). */
@@ -4920,7 +4923,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u32 owner_tag = 0x4b4d5300U; /* "KMS\0" */
 			u32 alloc_flags = 0U;
 			u32 alloc_attr = (2U << 27) | /* CONTIGUOUS | VIDMEM, on EVO also BLOCK_LINEAR */
-					 (block_linear && kms_is_evo(dev) ? 0x00020000U : 0U);
+					 (evo_bl ? 0x00020000U : 0U);
 			u32 alloc_attr2 = 2U << 2; /* GPU_CACHEABLE_NO */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
@@ -5082,7 +5085,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	}
 
 	if (dev->rm_open && dev->caps.bar1_phys != 0 &&
-	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && (!(flags & 1U) || block_linear)) {
+	    !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && (!(flags & 1U) || evo_bl)) {
 		struct nv_rs_modeset_vram_alloc va;
 		int vram_rc = -ENOMEM;
 
@@ -5090,7 +5093,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 		if (!(flags & 1U))
 			vram_rc = nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
 							   1U | (block_linear ? 2U : 0U), &va);
-		if (vram_rc != 0 && block_linear) {
+		if (vram_rc != 0 && evo_bl) {
 			memset(&va, 0, sizeof(va));
 			vram_rc = nv_rs_modeset_vram_alloc(dev->gpu_id, aligned_size, 65536ULL,
 							   2U, &va);
