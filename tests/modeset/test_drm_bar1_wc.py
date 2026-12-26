@@ -35,7 +35,7 @@ class DrmBar1WriteCombined(unittest.TestCase):
 
     def test_unmapped_before_the_memory_is_freed(self):
         # one tab: for every kind of object, not inside the fence context's if
-        self.assertIn("\n\tnv_rs_gem_unmap_bar1_wc(nv_gem);\n\tnv_kms.free_memory(", body("nv_rs_gem_release_kms"))
+        self.assertIn("\n\tnv_rs_gem_unmap_bar1_wc(nv_gem);\n\trelease(kms, nv_gem->kms_mem);", body("nv_rs_gem_release_kms"))
 
     def test_unmap_takes_the_mapping_once(self):
         self.assertRegex(body("nv_rs_gem_unmap_bar1_wc"),

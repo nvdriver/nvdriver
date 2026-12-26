@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compiled-C regression test for NVKMS cursor-off cache invalidation (#1741).
 
-Verifies that NV_RS_KMS_CMD_SET_CURSOR_IMAGE with surface 0 clears both
-hw_cursor_handle_id and hw_cursor_w (in addition to cursor_surface_handle)
+Verifies that NV_RS_KMS_CMD_SET_CURSOR_IMAGE with surface 0 leaves
+hw_cursor_handle_id and hw_cursor_w matching no cursor (and clears cursor_surface_handle)
 under commit_lock + nv_rs_kms_lock, so:
 1. A subsequent DRM commit using the same cursor handle and width sees
    cursor_changed == true and re-programs the cursor on Core.
@@ -107,7 +107,7 @@ struct nv_rs_kms_device {
     struct mutex commit_lock;
     bool removing;
     u8 *disp_bar0;
-    bool hw_channels_ready;
+    bool hw_channels_ready, gpu_removed;
     bool cursor_ready[4];
     struct nv_rs_kms_pb core_pb;
     u32 core_put;
@@ -227,10 +227,10 @@ int main(void) {
     assert(nv_rs_kms_lock.held == 0);
 
     /* Step 3: Cache must be invalidated so the next DRM commit with the same
-     * cursor handle + width sees cursor_changed == true and re-programs Core. */
+     * cursor handle + width, or with no cursor, pushes again and waits for Core. */
     assert(g_dev.heads[0].cursor_surface_handle == 0U);
-    assert(g_dev.heads[0].hw_cursor_handle_id == 0ULL);
-    assert(g_dev.heads[0].hw_cursor_w == 0U);
+    assert(g_dev.heads[0].hw_cursor_handle_id == ~0ULL);
+    assert(g_dev.heads[0].hw_cursor_w == ~0U);
     bool cursor_changed = (g_dev.heads[0].hw_cursor_handle_id != cur_handle_id) ||
                           (g_dev.heads[0].hw_cursor_w != cur_w);
     assert(cursor_changed);

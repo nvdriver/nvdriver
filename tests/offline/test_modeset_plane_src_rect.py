@@ -150,6 +150,7 @@ struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
 static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms = { .prepare_scanout = NULL };
+static struct nv_rs_kms_device mock_kms_dev; /* a primary-plane check refuses a removed device */
 static const int nv_rs_fb_funcs = 0;
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
     *idx = 0;
@@ -182,6 +183,8 @@ static void drm_gem_object_put(struct drm_gem_object *obj) {
     assert(obj->refs > 0);
     obj->refs--;
 }
+/* the scanout-source rule is covered by its own tests: every fb here has one */
+#define nv_rs_fb_has_scanout_source(d, f) ((void)(d), (void)(f), true)
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
@@ -222,6 +225,7 @@ static void check_fb_create_case(u32 width, u32 height, u32 pitch, u32 flags,
     struct drm_device dev = {
         .nv = {
             .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
+            .kms_dev = &mock_kms_dev,
             .caps = { .display_present = 1, .window_channel_class = 0xc97eU },
         },
     };
@@ -270,6 +274,7 @@ static void check_two_plane_bl_pitch_fail(u32 pitch0, u32 pitch1) {
     struct drm_device dev = {
         .nv = {
             .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
+            .kms_dev = &mock_kms_dev,
             .caps = { .display_present = 1, .window_channel_class = 0xc97eU },
         },
     };
@@ -304,6 +309,7 @@ static void check_unscannable_import_fb(u32 width, u32 height, u32 pitch,
     struct drm_device dev = {
         .nv = {
             .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
+            .kms_dev = &mock_kms_dev,
             .caps = { .display_present = 1, .window_channel_class = 0xc97eU },
         },
     };
@@ -390,7 +396,8 @@ int main(void) {
         .base = { 3840, 1080, { 3840U * 4U } },
         .has_unscannable_import = false,
     };
-    struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY };
+    struct drm_device drm = { .nv = { .kms_dev = &mock_kms_dev } };
+    struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &drm };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base,
         .src_x = 1920U << 16, .src_y = 0U,

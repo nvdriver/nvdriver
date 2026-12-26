@@ -2235,8 +2235,8 @@ Existing entries keep their original numbers.
   channel and every window channel with `nvRMSyncEvoChannel`, up to 2 s each. To idle layers, `nvIdleLayerChannels`
   (`nvkms-flip.c:1078-1180`) asks RM for up to 0.5 s whether methods are pending and then forces the channel idle.
 - **nvdriver:** after the window-off of a head that loses its primary framebuffer, the commit waits until the channel has
-  read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
-  On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer. Until the window-off is
+  read its methods (up to three waits of at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
+  On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, keeps the framebuffer pinned and retries. Until the window-off is
   confirmed or a new surface is sent, every later commit that keeps the head on without a surface waits again, cursor
   moves included: a head whose window is stuck feels frozen. A detach of the head waits for the window too, in a commit
   with the commit lock held, and goes on after a timeout (SD-89).
@@ -2356,7 +2356,8 @@ Existing entries keep their original numbers.
   `src/nvidia-modeset/src/nvkms-surface.c:146`), and RM only asserts GSP-RM's answer before it deletes its own object
   (`clientFreeResource_IMPL`, `src/nvidia/src/libraries/resserv/src/rs_client.c:843-849`).
 - **nvdriver:** if the free of a framebuffer's memory object or context DMA is not confirmed, the display module keeps
-  the video memory it took with `nv_rs_modeset_vram_alloc`, or the system pages mapped for scanout. They are freed when
+  the video memory it took with `nv_rs_modeset_vram_alloc`, or the system pages mapped for scanout. It keeps them too
+  if the GPU is removed and a head could not be confirmed off. They are freed when
   the free of the display's RM client is confirmed, or GSP-RM was confirmed stopped. If the display module is unloaded
   before that, `nvidia_rs` takes them over and sends the client's free again when the display module next opens the GPU.
   Not covered: the video memory of a framebuffer that is an RM object (class `0x0040`, the usual case). `nvidia_rs`
@@ -2460,16 +2461,22 @@ Existing entries keep their original numbers.
   `SET_INTERLOCK_FLAGS` and `SET_WINDOW_INTERLOCK_FLAGS`, so both take effect together.
 - **nvdriver:** turns the window off, waits until the armed surface is zero, and then sends the core update. If there
   is no room for the window-off, or it does not take effect in time, it logs a warning and tries to detach the head all
-  the same. A core channel without room still refuses that: the head stays and the commit fails. The window is off then,
+  the same. If the window may still hold a framebuffer of this driver, a disable then fails with `-EBUSY`, and DRM keeps
+  the framebuffer pinned until a later one sees the window off. An enable with a new framebuffer also ends the pin, but
+  not at once: a later flush drops it when the flip is at least two hardware vblanks and 100 ms old. Without another
+  flush the pin stays until a confirmed disable. Like any flip, it is not confirmed from the armed state. A core channel without
+  room still refuses the detach: the head stays and the commit fails. The window is off then,
   unless its own channel had no room or the window-off was not confirmed. The first takeover of a firmware head
   (`ca_sst`) does not touch the window and takes its owner away instead, so that a failed takeover can show the
   firmware's picture again. The wait has to end before the core update. In a commit it runs with the commit lock held:
   no other head can flip meanwhile, normally for up to a frame. With a stuck window it takes roughly 40 to 100 ms per
   try if the channel does not read its methods, and roughly 100 to 350 ms if it reads them but the surface stays armed.
+  The core update after it can wait another 3 s (SD-57). A deferred flip is not retried later than 5 s after it was
+  deferred, and the last quiesce of a teardown not later than 3 s after it began.
   The last close of the device (`kms_put_device_locked`) detaches the heads that use DSC or whose detach is still
   pending. It does so without that lock, because no commit can come any more.
-- **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because DRM
-  frees the framebuffer after the disable.
+- **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because that
+  ends its scanout.
 - **Stock's likely reason:** guess: no dark frame between the two steps, and the core never sees an active head without
   its window.
 - **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is

@@ -39,12 +39,14 @@ struct nv_rs_kms_head_state {
 struct nv_rs_kms_device {
     u32 gpu_id, num_heads;
     int vblank_sem_count;
+    bool gpu_removed;
     struct nv_rs_kms_head_state heads[1];
 };
 static u64 mock_now;
 static bool running;
 #define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
 #define EINVAL 22
+#define ENODEV 19
 #define nv_rs_kms_wq 1
 #define hrtimer_init(t, clock, mode) ((void)0)
 #define hrtimer_setup(t, fn, clock, mode) ((t)->function = (fn))

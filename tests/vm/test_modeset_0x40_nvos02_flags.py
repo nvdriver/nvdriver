@@ -78,6 +78,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_unmap_mem_entry("),
                 extract_function(source, "static void kms_retain_mem_entry("),
                 extract_function(source, "static void kms_release_retained_mem_list("),
                 extract_function(source, "static void kms_free_memory_entry("),
@@ -227,6 +228,7 @@ struct nv_rs_kms_device {
     struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
+    bool gpu_removed;
 };
 
 enum mock_ev {

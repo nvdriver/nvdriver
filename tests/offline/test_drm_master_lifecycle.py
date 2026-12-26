@@ -336,6 +336,12 @@ static u32 g_connectors = 1, g_firmware_fb_removed;
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { nv_dev->num_connectors = g_connectors; return 0; }
 static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; g_firmware_fb_removed++; }
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev) { (void)dev; }
+/* The #1008 commit gate and teardown around the detach; their own tests cover them (tests/modeset). */
+static int nv_rs_atomic_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+    return drm_atomic_helper_commit(d, s, nb);
+}
+static void nv_rs_drm_cancel_pending_flips(struct nv_rs_drm_device *d) { (void)d; }
+static void nv_rs_drm_teardown_kms(struct nv_rs_drm_device *d) { nv_rs_drm_detach_kms(d); }
 """
 
 HARNESS_MAIN = r"""
@@ -520,6 +526,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 extract_function(source, "static void nv_rs_drm_release("),
                 extract_function(source, "static void nv_rs_drm_unplug_locked("),
                 "static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);\n",
+                extract_function(source, "static void nv_rs_drm_drop_unplugged(struct nv_rs_drm_device *found, struct drm_device *dev)\n{"),
                 extract_function(source, "static int nv_rs_drm_register_gpu("),
                 extract_function(source, "static void nv_rs_drm_destroy_device("),
                 extract_function(source, "static void nv_rs_drm_cb_gpu_remove("),
