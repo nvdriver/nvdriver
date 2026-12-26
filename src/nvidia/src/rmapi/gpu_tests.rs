@@ -21986,7 +21986,7 @@ mod pr10_tests {
                 0x1400_00a1u32, // GV100: MMU version 2, 49-bit VA
                 0x1db5u32,
                 0x1_ffff_ffff_ffffu64,
-                0x100_0000_0000u64,
+                0x1_ffff_ffff_f000u64,
                 0x2_0000_0000_0000u64,
             ),
         ] {
