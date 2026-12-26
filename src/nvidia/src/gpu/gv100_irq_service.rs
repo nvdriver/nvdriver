@@ -1661,7 +1661,7 @@ mod tests {
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
-                PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR => {
+                PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR | MMU_FAULT_STATUS => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
                     if offset == PGRAPH_INTR
@@ -4244,7 +4244,7 @@ mod tests {
         let out = StormGuardedServicer::new(PMC_BIT_PFIFO)
             .thread_service(&mut gpu)
             .expect("PBDMA IRQ service succeeds");
-        assert_eq!(out.fatal_inst_ptr, 0);
+        assert_eq!((out.fatal_xid, out.fatal_inst_ptr), (XID_PBDMA_ERROR, 0));
         assert_eq!(gpu.read32(PPBDMA_METHOD0_BASE).unwrap(), 0x1234_5678);
 
         // PRI fault 0xbadf_2005 on PBDMA_STATUS (chan_status=1, ID_TYPE=CHID, chid=5) must not
