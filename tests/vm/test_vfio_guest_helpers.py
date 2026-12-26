@@ -1157,6 +1157,27 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                     vfio.publish_json(out, {"val": bad})
             self.assertEqual(list(p.iterdir()), [])
 
+    def test_publish_json_dir_fsync_failure_reports_already_published(self) -> None:
+        import errno
+        import stat
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            out = p / "report.json"
+            real_fsync = os.fsync
+
+            def fail_dir_fsync(fd: int) -> None:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "disk sync failed")
+                real_fsync(fd)
+
+            with mock.patch.object(vfio.os, "fsync", fail_dir_fsync):
+                with self.assertRaises(OSError) as cm:
+                    vfio.publish_json(out, {"state": "passed", "passed": True})
+            self.assertEqual(cm.exception.errno, errno.EIO)
+            self.assertIn("already renamed into place", str(cm.exception))
+            self.assertIn("disk sync failed", str(cm.exception))
+            self.assertEqual(json.loads(out.read_text())["state"], "passed")
+
 
 # ---- decoding and executing the emitted AML -----------------------------------------------------
 #

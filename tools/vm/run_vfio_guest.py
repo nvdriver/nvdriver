@@ -1597,7 +1597,14 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = ""
-        os.fsync(dfd)
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise OSError(
+                exc.errno,
+                f"{path} was already renamed into place (published on disk), but directory fsync failed: {detail}",
+            ) from exc
     finally:
         if tmp:
             try:
