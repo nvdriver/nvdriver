@@ -7876,6 +7876,45 @@ pub trait EvictionEngine: Engine {
     }
 }
 
+/// Shared DMA VA mapping policy of a target GPU: whether it runs through GSP-RM
+/// (so the server-reserved VA regions apply) and the shared default directory used
+/// for cross-client fixed-VA overlap checks on targets without GSP-RM.
+#[derive(Clone, Copy)]
+pub(crate) struct DmaVaPolicy {
+    pub is_gsp: bool,
+    pub shared_gpu: Option<(u32, u64)>,
+}
+
+impl DmaVaPolicy {
+    pub(crate) fn new(facts: Option<&GpuFacts>, gpu: u32, space_pdb: u64) -> Self {
+        Self {
+            is_gsp: facts.is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm()),
+            shared_gpu: match facts {
+                Some(f) if f.uses_gsp_rm() => None,
+                _ => Some((gpu, space_pdb)),
+            },
+        }
+    }
+    /// Alignment the fallback allocator asks for: 2 MiB for a large mapping of video
+    /// or system memory, 64 KiB otherwise.
+    pub(crate) fn fallback_align(map_len_for_va: u64, video_or_system: bool) -> u64 {
+        if map_len_for_va >= memory::PAGE_2M && video_or_system {
+            memory::PAGE_2M
+        } else {
+            0x1_0000
+        }
+    }
+}
+
+/// Target root resolved for a DMA VA search, shared by `alloc_dma_va` and
+/// `dma_va_available`.
+struct DmaVaTargetRoot {
+    target_explicit_new: bool,
+    target_space_id: Option<u64>,
+    t_sid: u64,
+    hw_space: Option<(u32, u64, u64)>,
+}
+
 /// State of the GPU-bound objects, beside the resource server's handle database.
 pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     // Owns the unpublished GTT allocation and an export pin on the source.
@@ -9133,30 +9172,21 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         });
     }
 
-    /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
-    /// same hardware root / `space_id` as well as all live and pending-cleanup `dma_maps` records
-    /// on the same `(gpu, space_pdb, space_id)` root (aligning with [`Self::reserve_dma_map`]).
+    /// Resolves the hardware root a DMA VA search targets and flushes unstamped virtual
+    /// roots. Both [`Self::alloc_dma_va`] and [`Self::dma_va_available`] use this so the
+    /// preflight and the allocation search the same target root. The flush only updates
+    /// the root index, not the VA table.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn alloc_dma_va(
+    fn dma_va_target_root(
         &mut self,
         client: u32,
         space: u32,
         dma: u32,
-        memory: u32,
         gpu: u32,
         space_pdb: u64,
         space_id: u64,
-        size: u64,
-        mapped_size: u64,
-        shared_gpu: Option<(u32, u64)>,
-        limit: u64,
-        gsp_reserved: bool,
-    ) -> Option<(u64, usize)> {
-        #[cfg(test)]
-        {
-            self.alloc_dma_va_calls += 1;
-        }
+    ) -> DmaVaTargetRoot {
         let space_entry = self.find_space_entry(client, space);
         let target_explicit_new =
             space_entry.is_some_and(|e| matches!(e.space, Constructed::New(_)));
@@ -9181,6 +9211,44 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             Some((gpu, space_pdb, t_sid))
         };
         self.flush_unstamped_virtual_roots(None);
+        DmaVaTargetRoot {
+            target_explicit_new,
+            target_space_id,
+            t_sid,
+            hw_space,
+        }
+    }
+
+    /// Allocates a dynamic DMA VA range checking reservations across all handles sharing the
+    /// same hardware root / `space_id` as well as all live and pending-cleanup `dma_maps` records
+    /// on the same `(gpu, space_pdb, space_id)` root (aligning with [`Self::reserve_dma_map`]).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn alloc_dma_va(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        gpu: u32,
+        space_pdb: u64,
+        space_id: u64,
+        size: u64,
+        mapped_size: u64,
+        shared_gpu: Option<(u32, u64)>,
+        limit: u64,
+        gsp_reserved: bool,
+    ) -> Option<(u64, usize)> {
+        #[cfg(test)]
+        {
+            self.alloc_dma_va_calls += 1;
+        }
+        let DmaVaTargetRoot {
+            target_explicit_new,
+            target_space_id,
+            t_sid,
+            hw_space,
+        } = self.dma_va_target_root(client, space, dma, gpu, space_pdb, space_id);
         if shared_gpu.is_none()
             && target_space_id.is_some()
             && self.memory.can_use_virt_root_index()
@@ -9269,32 +9337,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         limit: u64,
         gsp_reserved: bool,
     ) -> bool {
-        let space_entry = self.find_space_entry(client, space);
-        let target_explicit_new =
-            space_entry.is_some_and(|e| matches!(e.space, Constructed::New(_)));
-        let target_space_id = if space_id != 0 {
-            Some(space_id)
-        } else if let Some(e) = space_entry {
-            Some(e.space_id)
-        } else {
-            self.ancestor_device(client, dma)
-                .and_then(|e| {
-                    (e.gpu_id == gpu && e.default_space_id != 0).then_some(e.default_space_id)
-                })
-                .or_else(|| {
-                    self.shared_device_with_default_space(client, gpu)
-                        .map(|e| e.default_space_id)
-                })
-        };
-        let t_sid = target_space_id.unwrap_or(0);
-        let hw_space = if target_explicit_new && space_pdb == 0 {
-            None
-        } else {
-            Some((gpu, space_pdb, t_sid))
-        };
-        // Flush unstamped roots first, as `alloc_dma_va` does, so the preflight takes the
-        // same stamp-aware path. The flush only updates the root index, not the VA table.
-        self.flush_unstamped_virtual_roots(None);
+        let DmaVaTargetRoot {
+            target_explicit_new,
+            target_space_id,
+            t_sid,
+            hw_space,
+        } = self.dma_va_target_root(client, space, dma, gpu, space_pdb, space_id);
         if shared_gpu.is_none()
             && target_space_id.is_some()
             && self.memory.can_use_virt_root_index()

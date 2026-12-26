@@ -21966,6 +21966,198 @@ mod pr10_tests {
         );
     }
 
+    /// An unconfigured device (`default_va_limit == 0`, no `VASPACE_SIZE`) takes its VA
+    /// limit from the chip's default space: 40 bits on MMU version 1 (GM107), 49 bits on
+    /// version 2 (GV100). Through the device default space, an explicit whole-size `0x90f1`
+    /// space and the index-3 device-default alias, a fixed mapping at the last page of the
+    /// limit succeeds and the next page fails with `INVALID_ARGUMENT`.
+    #[test]
+    fn map_memory_dma_default_space_limit_is_chip_specific_at_boundaries() {
+        // (boot0, device_id, chip limit, last page, first page past the limit)
+        for (boot0, device_id, limit, accepted, rejected) in [
+            (
+                0x1170_00a2u32, // GM107: MMU version 1, 40-bit VA
+                0x1380u32,
+                0xff_ffff_ffffu64,
+                0xff_ffff_f000u64,
+                0x100_0000_0000u64,
+            ),
+            (
+                0x1400_00a1u32, // GV100: MMU version 2, 49-bit VA
+                0x1db5u32,
+                0x1_ffff_ffff_ffffu64,
+                0x100_0000_0000u64,
+                0x2_0000_0000_0000u64,
+            ),
+        ] {
+            // (what, racks the 0x70 handle's hVASpace: 0 = device default, 0x901 = alias,
+            //  0x902 = explicit whole-size space)
+            for (what, space_handle) in [
+                ("device default", 0u32),
+                ("index-3 alias", 0x901),
+                ("explicit whole-size space", 0x902),
+            ] {
+                let mut node = Box::new(Node::new());
+                let mut gpu = v100(0);
+                let pci = (device_id << 16) | 0x10de;
+                gpu.card.pci_info.device_id = device_id as u16;
+                let mut facts = GpuFacts::new(boot0, pci, pci, 0xa1);
+                facts.video = Some(VideoRegion {
+                    base: 0x1000_0000,
+                    last: 0x100f_ffff,
+                });
+                assert_eq!(facts.default_space().limit, limit, "boot0 {boot0:#x}");
+                gpu.facts = Some(facts);
+                node.gpus.add(gpu).unwrap();
+                node.gpu_open(0).unwrap();
+                let who = caller(21, false, 0b11);
+                let mut os = TestOs::default();
+                let mut eng = TestEngine::active();
+                let cl = root(&mut node, &who);
+                let mut dev_p = device_block(cl);
+                dev_p[48] = 0; // optional VA mode: device default space exists
+                assert_eq!(
+                    alloc_with(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        cl,
+                        cl,
+                        0x101,
+                        CLASS_DEVICE,
+                        &mut dev_p
+                    ),
+                    0,
+                    "boot0 {boot0:#x}"
+                );
+                assert_eq!(
+                    node.classes
+                        .ancestor_device(cl, 0x101)
+                        .map(|d| d.default_va_limit),
+                    Some(0),
+                    "boot0 {boot0:#x}"
+                );
+                // Device-default alias (index 3) and an explicit whole-size space (index 0,
+                // size 0) both resolve to the chip limit.
+                let mut alias_p = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+                alias_p[0..4].copy_from_slice(&3u32.to_le_bytes());
+                assert_eq!(
+                    alloc_with(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        cl,
+                        0x101,
+                        0x901,
+                        crate::rmapi::vaspace::CLASS_VASPACE,
+                        &mut alias_p,
+                    ),
+                    0,
+                    "boot0 {boot0:#x}"
+                );
+                let mut whole_p = [0u8; crate::rmapi::vaspace::PARAMS_BYTES];
+                assert_eq!(
+                    alloc_with(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        cl,
+                        0x101,
+                        0x902,
+                        crate::rmapi::vaspace::CLASS_VASPACE,
+                        &mut whole_p,
+                    ),
+                    0,
+                    "boot0 {boot0:#x}"
+                );
+                assert_eq!(
+                    node.classes.space(cl, 0x901).map(|s| s.limit),
+                    Some(limit),
+                    "alias limit boot0 {boot0:#x}"
+                );
+                assert_eq!(
+                    node.classes.space(cl, 0x902).map(|s| s.limit),
+                    Some(limit),
+                    "whole-space limit boot0 {boot0:#x}"
+                );
+                if space_handle == 0x902 {
+                    let whole_pdb = PageDir {
+                        address: 0x5000_0000,
+                        entries: 512,
+                        sysmem: false,
+                    };
+                    assert_eq!(
+                        node.classes
+                            .set_split_vas_directory(cl, 0x902, Some(whole_pdb)),
+                        status::OK
+                    );
+                }
+                let mut vid_p = [0u8; memory::PARAMS];
+                vid_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+                vid_p[64..72].copy_from_slice(&0x20000u64.to_le_bytes());
+                assert_eq!(
+                    alloc_with(
+                        &mut node,
+                        &mut os,
+                        &mut eng,
+                        who,
+                        cl,
+                        0x101,
+                        0x103,
+                        memory::CLASS_VIDEO,
+                        &mut vid_p
+                    ),
+                    0,
+                    "boot0 {boot0:#x}"
+                );
+                let mut vm_p = [0u8; 24];
+                vm_p[16..20].copy_from_slice(&space_handle.to_le_bytes());
+                let dma = 0x102u32;
+                assert_eq!(
+                    alloc_with(&mut node, &mut os, &mut eng, who, cl, 0x101, dma, 0x70, &mut vm_p),
+                    0,
+                    "boot0 {boot0:#x} {what}"
+                );
+                for (va, expected, boundary) in [
+                    (accepted, 0u32, "last page of the chip limit"),
+                    (rejected, status::INVALID_ARGUMENT.0, "past the chip limit"),
+                ] {
+                    let mut map_top = [0u8; 0x40];
+                    map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+                    map_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+                    map_top[8..12].copy_from_slice(&dma.to_le_bytes());
+                    map_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+                    map_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+                    map_top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+                    map_top[0x30..0x38].copy_from_slice(&va.to_le_bytes());
+                    assert_eq!(
+                        run_escape(
+                            &mut node,
+                            &mut os,
+                            &mut eng,
+                            who,
+                            0x57,
+                            &mut map_top,
+                            &mut []
+                        ),
+                        expected,
+                        "boot0 {boot0:#x} {what} va {va:#x}: {boundary}"
+                    );
+                    if expected == 0 {
+                        assert_eq!(
+                            u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap()),
+                            va,
+                            "boot0 {boot0:#x} {what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// A fixed `0x50a0` reservation that fails `reserve_page_tables` stays in the
     /// memory table as an orphan (`handle == 0, space == 0`) stamped with the target
     /// root. A dynamic fallback in the same space must use that stored stamp and keep
@@ -25258,6 +25450,135 @@ mod pr10_tests {
             );
             assert_eq!(node.classes.memory.find(cl, source.handle), Some(source));
             assert!(!eng.copy_endpoints.is_empty(), "fixed {fixed:?}");
+        }
+    }
+
+    /// A fixed-VA mapping that collides in the shared default directory with another
+    /// client's mapping must fail with `NO_MEMORY` before promoting the displaced object:
+    /// the preflight applies the same span and cross-client overlap checks as
+    /// `record_dma_va_transactional`, so no promotion copy runs and the backing stays in
+    /// system memory.
+    #[test]
+    fn eviction_fixed_va_overlap_with_other_client_does_not_promote() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        let fixed = 0x10_0000u64;
+        assert_eq!(
+            shared_dir_map_with(&mut node, 22, 0, Some(fixed), None, &mut eng),
+            (0, fixed)
+        );
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.copy_endpoints.clear();
+        let before = (
+            node.classes.memory.dma_mappings.len(),
+            node.classes.memory.dma_mappings.iter().flatten().count(),
+        );
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        dma[0x30..0x38].copy_from_slice(&fixed.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            status::NO_MEMORY.0
+        );
+        assert_eq!(
+            node.classes.memory.find(cl, source.handle).unwrap().backing,
+            host_backing,
+            "a fixed-VA overlap must leave the displaced object in system memory"
+        );
+        assert!(
+            eng.copy_endpoints.is_empty(),
+            "no promotion copy may run on a fixed-VA overlap"
+        );
+        assert_eq!(
+            (
+                node.classes.memory.dma_mappings.len(),
+                node.classes.memory.dma_mappings.iter().flatten().count(),
+            ),
+            before,
+            "the failed mapping must not leave a mapping record"
+        );
+    }
+
+    /// A fixed mapping into a region GSP-RM keeps for itself must fail with
+    /// `INVALID_ARGUMENT` before promoting the displaced object: the split-VAS server range
+    /// (`[0x1_0000_0000, 0x1_1fff_ffff]`) and the kernel context range
+    /// (`[0xf0_0000_0000, 0xff_ffff_ffff]`) are checked before `promote_before_map`, not
+    /// only after the VA reservation.
+    #[test]
+    fn eviction_fixed_va_in_gsp_reserved_range_does_not_promote() {
+        for fixed in [0x1_0000_0000u64, 0xf0_0000_0000u64] {
+            let mut g = v100(0);
+            g.facts = Some(GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x2204_10de, 0xa1));
+            let (mut node, mut os, mut eng, source, dev) = eviction_fixture_dev(g, 0);
+            let who = caller(74, false, 1);
+            let cl = source.client;
+            assert!(node.gpus.facts(source.gpu).is_some_and(|f| f.uses_gsp_rm()));
+            let mut va = [0u8; 24];
+            va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+                0
+            );
+            assert_eq!(
+                node.classes.evict_one(&mut os, &mut eng, source.gpu),
+                Ok(true)
+            );
+            let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+            assert!(matches!(host_backing, Backing::System { .. }));
+            eng.eviction = Some(ScrubCeOutcome::Done);
+            eng.copy_endpoints.clear();
+            let before = (
+                node.classes.memory.dma_mappings.len(),
+                node.classes.memory.dma_mappings.iter().flatten().count(),
+            );
+            let mut dma = [0u8; 0x40];
+            dma[..4].copy_from_slice(&cl.to_le_bytes());
+            dma[4..8].copy_from_slice(&dev.to_le_bytes());
+            dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+            dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+            dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+            dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+            dma[0x30..0x38].copy_from_slice(&fixed.to_le_bytes());
+            assert_eq!(
+                run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+                status::INVALID_ARGUMENT.0,
+                "fixed {fixed:#x}"
+            );
+            assert_eq!(
+                node.classes.memory.find(cl, source.handle).unwrap().backing,
+                host_backing,
+                "a GSP-reserved fixed VA must leave the displaced object in system memory (fixed {fixed:#x})"
+            );
+            assert!(
+                eng.copy_endpoints.is_empty(),
+                "no promotion copy may run on a GSP-reserved fixed VA (fixed {fixed:#x})"
+            );
+            assert_eq!(
+                (
+                    node.classes.memory.dma_mappings.len(),
+                    node.classes.memory.dma_mappings.iter().flatten().count(),
+                ),
+                before,
+                "the failed mapping must not leave a mapping record (fixed {fixed:#x})"
+            );
         }
     }
 

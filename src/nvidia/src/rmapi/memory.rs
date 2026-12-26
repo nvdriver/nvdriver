@@ -8215,11 +8215,7 @@ impl<A: RmAlloc> Table<A> {
         reserves_va: bool,
         shared_gpu: Option<(u32, u64)>,
     ) -> Option<(usize, Option<DmaMapping>)> {
-        let span = size.max(0x1000);
-        let last = base.checked_add(span - 1)?;
-        if self.shared_dma_va_taken(client, shared_gpu, base, last) {
-            return None;
-        }
+        let last = self.recordable_dma_va_span(client, shared_gpu, base, size)?;
         let key = dma_base_key(base);
         let mut prev = None;
         loop {
@@ -8269,6 +8265,35 @@ impl<A: RmAlloc> Table<A> {
                 None
             }
         }
+    }
+    /// Whether an explicit fixed-VA mapping of `size` bytes at `base` can be recorded
+    /// without changing the VA table: the span must be representable and no other client
+    /// may hold an overlapping mapping in the shared default directory. Mirrors the
+    /// checks of [`Self::record_dma_va_transactional`] for the pre-promotion preflight.
+    #[inline(never)]
+    pub fn dma_va_reservable(
+        &self,
+        client: u32,
+        shared_gpu: Option<(u32, u64)>,
+        base: u64,
+        size: u64,
+    ) -> bool {
+        self.recordable_dma_va_span(client, shared_gpu, base, size)
+            .is_some()
+    }
+    /// The last byte of the recorded span `[base, base + max(size, 4 KiB) - 1]`, or `None`
+    /// when it overflows or another client holds part of it in the shared default directory.
+    #[inline(never)]
+    fn recordable_dma_va_span(
+        &self,
+        client: u32,
+        shared_gpu: Option<(u32, u64)>,
+        base: u64,
+        size: u64,
+    ) -> Option<u64> {
+        let span = size.max(0x1000);
+        let last = base.checked_add(span - 1)?;
+        (!self.shared_dma_va_taken(client, shared_gpu, base, last)).then_some(last)
     }
     /// True when another client maps part of `[base, last]` in the same GPU-wide default directory.
     // ponytail: O(n) scan of all DMA mappings (dma_index is keyed by client); index by GPU if maps grow large.
