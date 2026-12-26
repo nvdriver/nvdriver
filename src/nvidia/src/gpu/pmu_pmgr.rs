@@ -89,6 +89,116 @@ pub const VIDEO_IDLE: [(u32, u32); 4] = [(3, 0x20), (6, 0x2_0000), (5, 0x40_0000
 /// Time between two samples of the idle counters, in microseconds.
 pub const IDLE_SAMPLE_PERIOD_US: u32 = 1_000_000;
 
+/// Maxwell `PMU_IDLE_MASK` bits from 580.178.04 `_nv050374rm` (`0x8ec980`) and
+/// `_nv050368rm` (`0x8ed2e0`): Maxwell does not use GV100's `MASK_1`/`MASK_2` registers.
+/// Graphics (bit 0) plus CE0 (bit 19) and CE2 (bit 21).
+pub const IDLE_MASK_MAXWELL_GR: u32 = 0x0028_0001;
+/// Memory controller / LTC busy (bit 7).
+pub const IDLE_MASK_MAXWELL_FB: u32 = 0x0000_0080;
+/// NVDEC busy (bit 5).
+pub const IDLE_MASK_MAXWELL_NVDEC: u32 = 0x0000_0020;
+/// NVENC0 busy (bit 17).
+pub const IDLE_MASK_MAXWELL_NVENC0: u32 = 0x0002_0000;
+
+/// Saved `(IDLE_MASK, IDLE_CTRL)` state for Maxwell PMU idle counters `0..5`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedMaxwellIdleCounters {
+    entries: [(u32, u32); 5],
+}
+
+/// Configures Maxwell hardware PMU idle counters `0..5` (total, GR+CE, FB, NVDEC, NVENC0).
+///
+/// Follows 580.178.04 `_nv050374rm` (`0x8ec980`) and `_nv050368rm` (`0x8ed2e0`): reads and
+/// validates all five `(mask, ctrl)` pairs before any write, RMWs only the low 2 mode bits of
+/// `IDLE_CTRL`, and never touches GV100's `PMU_IDLE_MASK_1_BASE` / `PMU_IDLE_MASK_2_BASE`.
+pub fn init_maxwell_hw_idle_counters<R: RegisterIo>(
+    regs: &mut R,
+) -> Option<SavedMaxwellIdleCounters> {
+    let mut entries = [(0u32, 0u32); 5];
+    for (i, slot) in entries.iter_mut().enumerate() {
+        let off = (i as u32) * PMU_IDLE_STRIDE;
+        let mask = regs.read32(PMU_IDLE_MASK_BASE + off).ok()?;
+        let ctrl = regs.read32(PMU_IDLE_CTRL_BASE + off).ok()?;
+        if is_bad_read(mask) || is_bad_read(ctrl) {
+            return None;
+        }
+        *slot = (mask, ctrl);
+    }
+    const CONFIG: [(u32, u32); 5] = [
+        (0, PMU_IDLE_CTRL_ALWAYS),
+        (IDLE_MASK_MAXWELL_GR, PMU_IDLE_CTRL_BUSY),
+        (IDLE_MASK_MAXWELL_FB, PMU_IDLE_CTRL_BUSY),
+        (IDLE_MASK_MAXWELL_NVDEC, PMU_IDLE_CTRL_BUSY),
+        (IDLE_MASK_MAXWELL_NVENC0, PMU_IDLE_CTRL_BUSY),
+    ];
+    for (i, &(mask, mode)) in CONFIG.iter().enumerate() {
+        let off = (i as u32) * PMU_IDLE_STRIDE;
+        let next_ctrl = (entries[i].1 & !3) | mode;
+        let _ = regs.write32(PMU_IDLE_MASK_BASE + off, mask);
+        let _ = regs.write32(PMU_IDLE_CTRL_BASE + off, next_ctrl);
+        let _ = regs.write32(PMU_IDLE_COUNT_BASE + off, PMU_IDLE_COUNT_RESET);
+    }
+    Some(SavedMaxwellIdleCounters { entries })
+}
+
+/// Samples Maxwell hardware PMU idle counters `0..5` and resets them for the next window.
+///
+/// Matches 580.178.04 `_nv050960rm` (`0x8ece60`). Returns `None` if any read fails, returns
+/// a fault word, or fewer than `100` total reference ticks elapsed since the last reset.
+pub fn sample_maxwell_hw_idle_counters<R: RegisterIo>(
+    regs: &mut R,
+) -> Option<(HwIdleSample, VideoUtil)> {
+    let mut raw = [0u32; 5];
+    for (i, slot) in raw.iter_mut().enumerate() {
+        let val = regs
+            .read32(PMU_IDLE_COUNT_BASE + (i as u32) * PMU_IDLE_STRIDE)
+            .ok()?;
+        if is_bad_read(val) {
+            return None;
+        }
+        *slot = val;
+    }
+    let total = raw[0] & PMU_IDLE_COUNT_MASK;
+    let denom = total / 100;
+    if denom == 0 {
+        return None;
+    }
+    let raw_gr_busy = raw[1] & PMU_IDLE_COUNT_MASK;
+    let raw_fb_busy = raw[2] & PMU_IDLE_COUNT_MASK;
+    let raw_dec = raw[3] & PMU_IDLE_COUNT_MASK;
+    let raw_enc = raw[4] & PMU_IDLE_COUNT_MASK;
+    for i in 0..5u32 {
+        let _ = regs.write32(
+            PMU_IDLE_COUNT_BASE + i * PMU_IDLE_STRIDE,
+            PMU_IDLE_COUNT_RESET,
+        );
+    }
+    Some((
+        HwIdleSample {
+            gpu_pct: (raw_gr_busy / denom).min(100),
+            mem_pct: (raw_fb_busy / denom).min(100),
+            raw_gr_busy,
+            raw_fb_busy,
+        },
+        VideoUtil {
+            encoder: Some((raw_enc / denom).min(100)),
+            decoder: Some((raw_dec / denom).min(100)),
+        },
+    ))
+}
+
+/// Restores the `(IDLE_MASK, IDLE_CTRL)` pairs captured by [`init_maxwell_hw_idle_counters`].
+pub fn restore_maxwell_hw_idle_counters<R: RegisterIo>(
+    regs: &mut R,
+    saved: &SavedMaxwellIdleCounters,
+) {
+    for (i, &(mask, ctrl)) in saved.entries.iter().enumerate() {
+        let off = (i as u32) * PMU_IDLE_STRIDE;
+        let _ = regs.write32(PMU_IDLE_MASK_BASE + off, mask);
+        let _ = regs.write32(PMU_IDLE_CTRL_BASE + off, ctrl);
+    }
+}
+
 /// Parsed summary of a single VBIOS `BIT 'P'` `P[10]` Power Device entry (v2.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosPwrDevice {
@@ -1359,5 +1469,110 @@ mod tests {
                 (IdlePstateMode::Active, 160),
             ]
         );
+    }
+
+    #[test]
+    fn maxwell_hw_idle_counters_init_sample_and_restore() {
+        let mut regs = MockRegs {
+            map: BTreeMap::new(),
+        };
+        let orig: [(u32, u32); 5] = [
+            (0x0000_0011, 0x0000_0100),
+            (0x0000_0022, 0x0000_0201),
+            (0x0000_0033, 0x0000_0400),
+            (0x0000_0044, 0x0000_0801),
+            (0x0000_0055, 0x0000_1002),
+        ];
+        for (i, &(mask, ctrl)) in orig.iter().enumerate() {
+            let off = (i as u32) * PMU_IDLE_STRIDE;
+            regs.map.insert(PMU_IDLE_MASK_BASE + off, mask);
+            regs.map.insert(PMU_IDLE_CTRL_BASE + off, ctrl);
+        }
+
+        let saved = init_maxwell_hw_idle_counters(&mut regs).expect("init should succeed");
+        let want_masks = [
+            0,
+            IDLE_MASK_MAXWELL_GR,
+            IDLE_MASK_MAXWELL_FB,
+            IDLE_MASK_MAXWELL_NVDEC,
+            IDLE_MASK_MAXWELL_NVENC0,
+        ];
+        for (i, &want_mask) in want_masks.iter().enumerate() {
+            let off = (i as u32) * PMU_IDLE_STRIDE;
+            let want_mode = if i == 0 {
+                PMU_IDLE_CTRL_ALWAYS
+            } else {
+                PMU_IDLE_CTRL_BUSY
+            };
+            assert_eq!(regs.map[&(PMU_IDLE_MASK_BASE + off)], want_mask);
+            assert_eq!(
+                regs.map[&(PMU_IDLE_CTRL_BASE + off)],
+                (orig[i].1 & !3) | want_mode
+            );
+            assert_eq!(regs.map[&(PMU_IDLE_COUNT_BASE + off)], PMU_IDLE_COUNT_RESET);
+        }
+        assert!(!regs.map.contains_key(&PMU_IDLE_MASK_1_BASE));
+        assert!(!regs.map.contains_key(&PMU_IDLE_MASK_2_BASE));
+
+        regs.map.insert(PMU_IDLE_COUNT_BASE, 1_000_000);
+        regs.map
+            .insert(PMU_IDLE_COUNT_BASE + PMU_IDLE_STRIDE, 740_000);
+        regs.map
+            .insert(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE, 250_000);
+        regs.map
+            .insert(PMU_IDLE_COUNT_BASE + 3 * PMU_IDLE_STRIDE, 120_000);
+        regs.map
+            .insert(PMU_IDLE_COUNT_BASE + 4 * PMU_IDLE_STRIDE, 1_500_000);
+        let (sample, video) =
+            sample_maxwell_hw_idle_counters(&mut regs).expect("sample should succeed");
+        assert_eq!(
+            sample,
+            HwIdleSample {
+                gpu_pct: 74,
+                mem_pct: 25,
+                raw_gr_busy: 740_000,
+                raw_fb_busy: 250_000,
+            }
+        );
+        assert_eq!(
+            video,
+            VideoUtil {
+                encoder: Some(100),
+                decoder: Some(12),
+            }
+        );
+        for i in 0..5u32 {
+            assert_eq!(
+                regs.map[&(PMU_IDLE_COUNT_BASE + i * PMU_IDLE_STRIDE)],
+                PMU_IDLE_COUNT_RESET
+            );
+        }
+
+        restore_maxwell_hw_idle_counters(&mut regs, &saved);
+        for (i, &(mask, ctrl)) in orig.iter().enumerate() {
+            let off = (i as u32) * PMU_IDLE_STRIDE;
+            assert_eq!(regs.map[&(PMU_IDLE_MASK_BASE + off)], mask);
+            assert_eq!(regs.map[&(PMU_IDLE_CTRL_BASE + off)], ctrl);
+        }
+    }
+
+    #[test]
+    fn maxwell_hw_idle_counters_reject_bad_reads_and_small_window() {
+        let mut regs = MockRegs {
+            map: BTreeMap::new(),
+        };
+        regs.map
+            .insert(PMU_IDLE_MASK_BASE + 3 * PMU_IDLE_STRIDE, 0xbadf_5000);
+        assert_eq!(init_maxwell_hw_idle_counters(&mut regs), None);
+        assert!(!regs.map.contains_key(&PMU_IDLE_COUNT_BASE));
+
+        regs.map.clear();
+        regs.map.insert(PMU_IDLE_COUNT_BASE, 99);
+        assert_eq!(sample_maxwell_hw_idle_counters(&mut regs), None);
+
+        regs.map.insert(PMU_IDLE_COUNT_BASE, 100_000);
+        regs.map
+            .insert(PMU_IDLE_COUNT_BASE + 2 * PMU_IDLE_STRIDE, 0xbadf_1234);
+        assert_eq!(sample_maxwell_hw_idle_counters(&mut regs), None);
     }
 }

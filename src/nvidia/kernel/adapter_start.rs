@@ -2772,6 +2772,41 @@ fn poll_legacy_ina3221(
 /// misses that when it cannot read the port's mask.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn init_maxwell_idle_counters(
+    lease: &GpuLease,
+) -> Option<nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters> {
+    // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
+    let mut g = unsafe { lease.lock_register_io() }.ok()?;
+    nv_rs_core::gpu::pmu_pmgr::init_maxwell_hw_idle_counters(&mut McRegisters(&mut g))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn sample_maxwell_idle_counters(
+    lease: &GpuLease,
+) -> Option<(
+    nv_rs_core::gpu::pmu_pmgr::HwIdleSample,
+    nv_rs_core::gpu::pmu_pmgr::VideoUtil,
+)> {
+    // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
+    let mut g = unsafe { lease.lock_register_io() }.ok()?;
+    nv_rs_core::gpu::pmu_pmgr::sample_maxwell_hw_idle_counters(&mut McRegisters(&mut g))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_maxwell_idle_counters(
+    lease: &GpuLease,
+    saved: &nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
+) {
+    // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
+    if let Ok(mut g) = unsafe { lease.lock_register_io() } {
+        nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn poll_cpu_board_power(
     lease: &GpuLease,
     chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
@@ -3515,6 +3550,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     });
                     gp102_events_started = true;
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                let maxwell_idle_saved = if profile.id.is_maxwell() {
+                    init_maxwell_idle_counters(lease)
+                } else {
+                    None
+                };
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
@@ -3546,9 +3587,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     false,
                                 ))
                             };
+                            let hw_util = maxwell_idle_saved
+                                .as_ref()
+                                .and_then(|_| sample_maxwell_idle_counters(lease))
+                                .map(|(sample, video)| nv_rs_core::gpu::pmu_pmgr::HwUtil {
+                                    gpu_pct: sample.gpu_pct,
+                                    mem_pct: sample.mem_pct,
+                                    video,
+                                });
                             if let Some(hw_power_mw) = telemetry_power {
                                 crate::rmapi_node::update_live_telemetry(
-                                    pci, 0, None, hw_power_mw, None, false,
+                                    pci, 0, hw_util, hw_power_mw, None, false,
                                 );
                             }
                             if pascal_ecc_mask != 0 {
@@ -3567,6 +3616,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             break;
                         }
                     }
+                }
+                if let Some(saved) = maxwell_idle_saved.as_ref() {
+                    restore_maxwell_idle_counters(lease, saved);
                 }
             }
             #[cfg(not(nv_rs_edu_guest))]
