@@ -139,7 +139,17 @@ static int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
 struct mutex { int dummy; };
 static inline void mutex_init(struct mutex *m) { m->dummy = 0; }
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
-static inline void mutex_lock(struct mutex *m) { (void)m; }
+/* kms_free_memory must not take dev->pm_mem_lock when dev is NULL (a disowned
+ * entry is freed with no device). run_tests arms g_pm_null_sentinel with the
+ * NULL-derived &((struct nv_rs_kms_device *)0)->pm_mem_lock; locking that pointer
+ * is the deadlock this guards against, so trap on it instead of silently
+ * computing a bad address. */
+static struct mutex *g_pm_null_sentinel;
+static inline void mutex_lock(struct mutex *m)
+{
+    if (g_pm_null_sentinel && m == g_pm_null_sentinel)
+        __builtin_trap();
+}
 static inline void mutex_unlock(struct mutex *m) { (void)m; }
 
 typedef struct { int dummy; } spinlock_t;
@@ -227,6 +237,7 @@ struct nv_rs_kms_device {
     struct list_head retained_mem_list;
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
+    struct mutex pm_mem_lock;
 };
 
 enum mock_ev {
@@ -454,8 +465,13 @@ static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
 int run_tests(void) {
     struct nv_rs_kms_device dev;
     struct nv_rs_kms_memory *mem;
+    struct nv_rs_kms_mem_entry *entry;
     u64 size_1440p = 2560ULL * 1440ULL * 4ULL; /* 14.0625 MiB -> 16 MiB at 2 MiB page */
     u64 size_1080p = 1920ULL * 1080ULL * 4ULL; /* 7.91 MiB -> 8 MiB at 2 MiB page */
+
+    /* Arm the NULL-derived pm_mem_lock sentinel so mutex_lock traps if any code
+     * takes dev->pm_mem_lock with a NULL device (the deep-S3 disowned-free path). */
+    g_pm_null_sentinel = &((struct nv_rs_kms_device *)0)->pm_mem_lock;
 
     memset(&dev, 0, sizeof(dev));
     INIT_LIST_HEAD(&dev.mem_list);
@@ -662,6 +678,22 @@ int run_tests(void) {
     mem = kms_alloc_memory(&dev, 65536ULL, 1, 1, 1U /* NO_SCANOUT -> sysmem */);
     if (!mem || mem->is_vidmem || mem->compressible != 0) return 52;
     kms_free_memory(&dev, mem);
+
+    /* 12. A disowned sysmem entry is freed with dev == NULL (its device is gone).
+     *     kms_free_memory must not take dev->pm_mem_lock in that case: the mock
+     *     traps on the NULL-derived pm_mem_lock pointer, so the old code that locked
+     *     it unconditionally aborts here, and the fix that skips it for a NULL dev
+     *     completes and frees the entry. */
+    entry = calloc(1, sizeof(*entry));
+    if (!entry) return 53;
+    INIT_LIST_HEAD(&entry->link);
+    entry->mem.is_vidmem = 0;
+    entry->mem.refcount = 1;
+    entry->disowned = true;
+    entry->dma_unconfirmed = false;
+    kms_free_memory(NULL, &entry->mem);
+    /* kms_free_memory_entry kfree'd the entry; reaching here means the NULL-dev
+     * path completed without trapping. */
 
     return 0;
 }

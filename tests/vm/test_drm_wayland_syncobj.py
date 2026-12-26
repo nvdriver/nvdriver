@@ -2414,6 +2414,7 @@ struct nv_rs_kms_mem_entry {
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
+    bool imported_vram;
     bool exported;
     bool disowned;
     bool dma_unconfirmed;
@@ -2432,6 +2433,7 @@ struct nv_rs_kms_device {
     u64 bar1_revoke_epoch;
     struct ida fb_slot_ida;
     struct mutex scanout_bind_lock;
+    struct mutex pm_mem_lock;
 };
 
 static int live_mem_handles = 0;

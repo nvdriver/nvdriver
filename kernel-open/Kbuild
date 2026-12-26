@@ -1,4 +1,6 @@
-# Diagnostic module only. Deliberately does not produce NVIDIA driver names.
+# Diagnostic module only. The PCI driver presents the compat name "nvidia"
+# (falling back to "nvidia_rs" if stock nvidia owns the bus name); module files
+# remain nvidia_rs* so modprobe policy stays separate.
 include $(src)/compat_probes.mk
 obj-m += nvidia_rs.o nvidia_rs_modeset.o nvidia_rs_peermem.o
 ifneq ($(CONFIG_DRM),)
