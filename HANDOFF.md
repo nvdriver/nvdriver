@@ -38,7 +38,22 @@ machine as in the next section.
     which nothing enabled or read on Pascal.
 - **Next step, in the two commits after it:** a graphics channel may join a running group (43387a41), and `gp102_events`
   delivers that interrupt as an event of the HOST engine (4606386b).
-- **Offline:** core tests 5519 pass, kernel unit tests 1075 pass, clippy clean.
+- **Fourth hardware run (4606386b, then b32af653), no Xid, health fine:** the GNOME login screen and a full GNOME session run on
+  NVIDIA's own OpenGL library, with OpenGL and Vulkan programs in windows. Monitor off and on, a console switch, and a
+  logout and login work. Firefox outside its snap draws WebGL on the GPU (57 FPS); inside the snap it falls back to
+  llvmpipe, because snap-confine looks for user libraries that match `/sys/module/nvidia/version`, which is `0.4.0` here.
+- **Render-target switches (b32af653, SD-284):** a switch took up to 50 times as long as on stock. Two tuning words of the
+  golden context were missing; with them it costs the same.
+- **Clocks (9b7377a7):** with `gp10x_load_boost=1` the start of a graphics program raises the clocks to P0 for 3.5 s, and a
+  load above 40 % keeps them there until 43 s after it ends. A desktop at rest stays in P8 (607/405 MHz, 18 W).
+- **Machine restart:** the box restarted by itself during a fragment shader test at full clocks. There was no oops and no
+  Xid, and `kernel.panic` is 0, so the power supply probably cut out. That test is off by default now
+  (`rates` without arguments) and must not run at full clocks on this machine.
+- **Speed against stock (off-screen glmark2, 1920x1080, same clocks):** 5385 against 17060. Fill rates and blends are
+  equal; clears take 4 to 25 times as long, blits and full-screen textures 3 to 4 times. Stock compresses color and depth
+  surfaces and maps them with 64 KiB and 2 MiB pages; this branch had 4 KiB pages and no compression.
+- **Next step (7bf97545):** 64 KiB pages for RM address spaces. Memory compression comes after it.
+- **Offline (7bf97545):** kernel unit tests 1081 pass, clippy clean. The core tests last ran in full on 4606386b (5519 pass).
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
