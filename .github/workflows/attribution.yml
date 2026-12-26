@@ -1,0 +1,120 @@
+name: Attribution policy
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  attribution-policy:
+    name: attribution-policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check commit and squash attribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PYCODE'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.request
+
+          AI = re.compile(r'(?i)(?:\b(?:anthropic|openai|codex|copilot|gemini|cursor|chatgpt|grok|xai)\b|\bclaude[\s._+-]+(?:opus|sonnet|haiku|code|ai|agent)\b|\bhermes[\s._+-]+agent\b)')
+          TRAILER = re.compile(r'(?im)^[ \t]*co-authored-by[ \t]*:[ \t]*([^\r\n]*)$')
+          SHA = re.compile(r'^[0-9a-f]{40}$')
+
+
+          def check_text(text):
+              if not isinstance(text, str):
+                  raise ValueError('missing message')
+              return any(AI.search(m.group(1)) for m in TRAILER.finditer(text))
+
+
+          def check_commit(commit):
+              if not SHA.fullmatch(commit['sha']):
+                  raise ValueError('invalid commit SHA')
+              data = commit['commit']
+              author = data['author']
+              if not isinstance(author['name'], str) or not isinstance(author['email'], str) or not author['name'] or not author['email']:
+                  raise ValueError('missing author')
+              return bool(AI.search(author['name'] + ' ' + author['email'])) or check_text(data['message'])
+
+
+          def api(path):
+              url = 'https://api.github.com/repos/' + os.environ['GITHUB_REPOSITORY'] + path
+              req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  return json.load(response)
+
+
+          def collect(path, expected, compare=False):
+              if not isinstance(expected, int) or isinstance(expected, bool) or expected < 1:
+                  raise ValueError('invalid commit count')
+              commits = []
+              for page in range(1, (expected + 99) // 100 + 1):
+                  data = api(path + ('&' if '?' in path else '?') + 'per_page=100&page=' + str(page))
+                  if compare:
+                      if data['total_commits'] != expected:
+                          raise ValueError('compare count changed')
+                      data = data['commits']
+                  if not isinstance(data, list) or not data:
+                      raise ValueError('missing commit page')
+                  commits.extend(data)
+              if len(commits) != expected or len({c['sha'] for c in commits}) != expected:
+                  raise ValueError('incomplete or duplicate commits')
+              return commits
+
+
+          def main():
+              with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as f:
+                  event = json.load(f)
+              kind = os.environ['GITHUB_EVENT_NAME']
+              if kind == 'pull_request_target':
+                  number = event['number']
+                  if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+                      raise ValueError('invalid PR number')
+                  path = '/pulls/' + str(number)
+                  pr = api(path)
+                  if pr['head']['sha'] != event['pull_request']['head']['sha'] or pr['base']['sha'] != event['pull_request']['base']['sha']:
+                      raise ValueError('PR refs changed; rerun check')
+                  if not isinstance(pr['title'], str) or not isinstance(pr['body'], (str, type(None))):
+                      raise ValueError('invalid PR title or body')
+                  if check_text(pr['title']) or check_text(pr['body'] or ''):
+                      raise ValueError('AI co-author in PR title or body')
+                  commits = collect(path + '/commits', pr['commits'])
+                  latest = api(path)
+                  if any(latest[k] != pr[k] for k in ('head', 'base', 'title', 'body', 'commits')):
+                      raise ValueError('PR changed during check; rerun')
+              elif kind == 'merge_group':
+                  group = event['merge_group']
+                  base, head = group['base_sha'], group['head_sha']
+                  if not SHA.fullmatch(base) or not SHA.fullmatch(head):
+                      raise ValueError('invalid merge group refs')
+                  path = '/compare/' + base + '...' + head
+                  data = api(path + '?per_page=1&page=1')
+                  if data['status'] not in ('ahead', 'identical'):
+                      raise ValueError('merge group base is not an ancestor')
+                  commits = collect(path, data['total_commits'], compare=True)
+              else:
+                  raise ValueError('unsupported event')
+              bad = [c['sha'] for c in commits if check_commit(c)]
+              if bad:
+                  raise ValueError('AI author or co-author in: ' + ', '.join(bad))
+              print('Checked', len(commits), 'commits')
+
+
+          if __name__ == '__main__':
+              try:
+                  main()
+              except (ValueError, KeyError, TypeError, OSError) as exc:
+                  print('Attribution check failed:', exc, file=sys.stderr)
+                  sys.exit(1)
+          PYCODE

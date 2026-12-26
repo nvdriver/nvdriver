@@ -127,7 +127,7 @@ loop from the ledger; a line-only change among them is reported as
 We recommend signing off every commit: `git commit -s` adds a `Signed-off-by:` line with your name and email, saying you wrote the change or have the right to submit it under the project license. No sign-off check blocks a PR today.
 
 - Add it to commits you already made: `git rebase --signoff origin/master`, then `git push --force-with-lease` to **your own** branch.
-- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. `Co-authored-by:` is optional and does not replace the sign-off.
+- An AI agent never signs off for itself. The person who directed the agent signs off with their own identity. Human `Co-authored-by:` trailers are optional and do not replace the sign-off.
 
 ## Your first pull request
 
@@ -173,3 +173,7 @@ ruff check --select E9,F63,F7,F82 \
 ```
 
 **Do not run `tools/validate_all.sh` on a shared or personal machine.** It has a live step (`sudo -n python3 tools/run_live_control.py`) that runs `insmod` on `nvidia_rs.ko` and opens `/dev/nvidia-rsctl`; `--offline` or `NV_RS_SKIP_LIVE=1` skips it. Run it live only on a dedicated test machine, as described in [Local Validation Gate](#local-validation-gate).
+
+## Commit attribution
+
+Use a human commit author. Human `Co-authored-by:` trailers are welcome, but do not attribute authorship to AI tools or vendors in commits or PR titles and descriptions. Human sign-offs remain separate from co-author trailers. The `attribution-policy` check inspects every PR commit and the PR title and body; maintainers must also review any manually edited merge message.
