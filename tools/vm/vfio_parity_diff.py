@@ -706,16 +706,20 @@ def compare_artifacts(
     stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
     rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
-        h = next(iter(HWMON_TO_RE.findall(log[log.rfind(HWMON_END) + 1:] if HWMON_END in log else "")[-1:]), None)  # the record after the probe block, never one the workload printed  # the probe runs after the workload: its record is the last
-        if h is None:  # the probe always prints it: a missing or garbled record is not "no timeouts"
-            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": "the NV_PARITY_HWMON_TIMEOUTS record is missing or malformed"})
-        elif int(h) != 0:  # a hung read is dropped from the block: name it, never read it as a missing channel
-            block_strict.append({"field": f"hwmon.timeouts.{arm}", "problem": f"{h} hwmon read(s) timed out in the guest"})
-        m = next(iter(SMI_RC_RE.findall(log[log.rfind(SMI_XML_END) + 1:] if SMI_XML_END in log else "")[-1:]), None)
-        if m is None:
-            block_strict.append({"field": f"smi.rc.{arm}", "problem": "the NV_PARITY_SMI_RC record is missing or malformed"})
-        elif int(m) != 0:  # nvidia-smi failed or timed out in the guest: say why the XML is empty
-            block_strict.append({"field": f"smi.rc.{arm}", "problem": f"nvidia-smi -q -x exited {m} in the guest"})
+        for field, marker, regex, label, nonzero_fmt in (
+            ("hwmon.timeouts", HWMON_END, HWMON_TO_RE, "NV_PARITY_HWMON_TIMEOUTS",
+             "{val} hwmon read(s) timed out in the guest"),
+            ("smi.rc", SMI_XML_END, SMI_RC_RE, "NV_PARITY_SMI_RC",
+             "nvidia-smi -q -x exited {val} in the guest"),
+        ):
+            tail = log[log.rfind(marker) + len(marker):] if marker in log else ""
+            matches = regex.findall(tail)
+            if not matches:  # the probe always prints it: a missing or garbled record is not a zero
+                block_strict.append({"field": f"{field}.{arm}", "problem": f"the {label} record is missing or malformed"})
+            elif len(matches) > 1:  # a later matching line must not overwrite an earlier probe record
+                block_strict.append({"field": f"{field}.{arm}", "problem": f"duplicate {label} records after the probe block"})
+            elif int(matches[0]) != 0:
+                block_strict.append({"field": f"{field}.{arm}", "problem": nonzero_fmt.format(val=matches[0])})
 
     stock_wl = parse_workload_summary(stock_log)
     rust_wl = parse_workload_summary(rust_log)
