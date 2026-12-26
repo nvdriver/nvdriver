@@ -1083,6 +1083,32 @@ fn k2200_preflight_fails_closed_on_bus_error_or_unexpected_baseline() {
     ));
     assert_eq!(io.write_count, 0);
 
+    // Boundary checks against target.pwm_duty (0x55) and K2200_MAX_DUTY (0x5c).
+    for rejected in [
+        K2200ClockPoint::STOCK_P0.pwm_duty + 1, // 0x56: would lower voltage before PLLs
+        K2200_MAX_DUTY + 1,                     // 0x5d: above K2200_MAX_DUTY
+    ] {
+        let mut io = Io::default();
+        io.regs.insert(PWM_DUTY, rejected);
+        assert!(matches!(
+            boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}),
+            Err(K2200BoostError::Preflight(ClockError::Readback {
+                offset: PWM_DUTY,
+                value
+            })) if value == rejected
+        ));
+        assert_eq!(io.write_count, 0, "must not write for duty {rejected:#x}");
+    }
+
+    // Exact upper boundary (0x55) is accepted and restored unchanged.
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, K2200ClockPoint::STOCK_P0.pwm_duty);
+    let saved = boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {})
+        .expect("0x55 entry duty accepted");
+    assert_eq!(saved.entry_duty(), K2200ClockPoint::STOCK_P0.pwm_duty);
+    restore_gm107_k2200_p0(&mut io, saved, |_| {}).expect("0x55 restore");
+    assert_eq!(io.regs[&PWM_DUTY], K2200ClockPoint::STOCK_P0.pwm_duty);
+
     let mut io = Io::default();
     io.regs.insert(GPC_COEFF, 0x0003_1208); // P != 2
     assert!(matches!(
@@ -1119,6 +1145,35 @@ fn k2200_mid_transition_failure_rolls_back_and_preserves_entry_duty_on_retry() {
     assert_eq!(io.regs[&HUBK07_PLL], PLL_IDLE);
     assert_eq!(io.regs[&PWM_DUTY], NON_DEFAULT_ENTRY_DUTY);
 
+    // Verify rollback keeps voltage elevated until GPC is back on bypass, mux cleared, and PLL disabled.
+    let drop_pwm_idx = io
+        .events
+        .iter()
+        .position(|e| *e == Event::Write(PWM_DUTY, PWM_PENDING | NON_DEFAULT_ENTRY_DUTY))
+        .expect("voltage restore write");
+    assert!(
+        !io.events[..drop_pwm_idx].iter().any(|e| matches!(
+            *e,
+            Event::Write(PWM_DUTY, v) if (v & !PWM_PENDING) < K2200ClockPoint::STOCK_P0.pwm_duty
+        )),
+        "voltage lowered before fallback completed"
+    );
+    let gpc_src_bypass = io.events[..drop_pwm_idx]
+        .iter()
+        .position(|e| matches!(*e, Event::Write(GPC_SOURCE, v) if (v & SOURCE_PLL) == 0))
+        .expect("GPC_SOURCE returned to bypass before lowering voltage");
+    let mux_cleared = io.events[..drop_pwm_idx]
+        .iter()
+        .position(|e| matches!(*e, Event::Write(MUX, v) if (v & GPC_MUX_BIT) == 0))
+        .expect("GPC mux cleared before lowering voltage");
+    let gpc_pll_off = io.events[..drop_pwm_idx]
+        .iter()
+        .position(|e| matches!(*e, Event::Write(GPC_PLL, v) if (v & PLL_ENABLE) == 0))
+        .expect("GPC PLL disabled before lowering voltage");
+    assert!(
+        gpc_src_bypass < drop_pwm_idx && mux_cleared < drop_pwm_idx && gpc_pll_off < drop_pwm_idx
+    );
+
     // If restore itself hits a read failure, saved.entry_duty is preserved for retry and voltage stays raised.
     let mut io = Io::default();
     io.regs.insert(PWM_DUTY, NON_DEFAULT_ENTRY_DUTY);
@@ -1133,6 +1188,31 @@ fn k2200_mid_transition_failure_rolls_back_and_preserves_entry_duty_on_retry() {
     restore_gm107_k2200_p0(&mut io, rerr.saved, |_| {}).expect("retry restore");
     assert_eq!(io.regs[&MUX], 0);
     assert_eq!(io.regs[&PWM_DUTY], NON_DEFAULT_ENTRY_DUTY);
+
+    // If the post-bypass GPC_SOURCE fallback readback disagrees, restore fails without lowering voltage.
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, NON_DEFAULT_ENTRY_DUTY);
+    io.regs.insert(0x137044, 0x0001_2c13);
+    let saved =
+        boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}).expect("boost");
+    io.events.clear();
+    io.drop_write = Some((GPC_SOURCE, 3));
+    let rerr = restore_gm107_k2200_p0(&mut io, saved, |_| {}).unwrap_err();
+    assert!(matches!(
+        rerr.cause,
+        ClockError::Readback {
+            offset: GPC_SOURCE,
+            value: 0x1000_0003
+        }
+    ));
+    assert_eq!(rerr.saved.entry_duty(), NON_DEFAULT_ENTRY_DUTY);
+    assert_eq!(io.regs[&PWM_DUTY], K2200ClockPoint::STOCK_P0.pwm_duty);
+    assert!(
+        !io.events
+            .iter()
+            .any(|e| matches!(*e, Event::Write(PWM_DUTY, _))),
+        "must not write PWM_DUTY when fallback readback fails"
+    );
 }
 
 #[test]
@@ -1167,4 +1247,22 @@ fn k2200_post_boost_verification_catches_dropped_write_and_rolls_back() {
     assert_eq!(io.regs[&HUBK07_PLL], PLL_IDLE);
     assert_eq!(io.regs[&HUBK06_PLL], PLL_IDLE);
     assert_eq!(io.regs[&PWM_DUTY], NON_DEFAULT_ENTRY_DUTY);
+}
+
+#[test]
+fn gpc_target_programs_nonzero_sdm_byte() {
+    let mut io = Io::default();
+    io.regs.insert(GPC_SDM, 0x0200_1234);
+    enable_gpc_target(&mut io, 44, 0x08, &mut |_| {}).expect("nonzero sdm");
+    let pre_trigger = io
+        .events
+        .iter()
+        .position(|e| matches!(*e, Event::Write(GPC_UPDATE, v) if v & UPDATE_TRIGGER != 0))
+        .expect("update trigger");
+    assert!(
+        io.events[..pre_trigger].contains(&Event::Write(GPC_SDM, 0x0200_0834)),
+        "expected SDM high byte staged before trigger: {:?}",
+        io.events
+    );
+    assert_eq!(io.regs[&GPC_SDM], 0x0200_0808);
 }
