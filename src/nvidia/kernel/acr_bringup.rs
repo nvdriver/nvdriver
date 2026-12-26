@@ -1800,13 +1800,12 @@ fn load_step(
     used: &wpr_blob::Gv100Inputs,
 ) -> Result<NvStatus, acr_load::Error> {
     let (software, buffers) = (prepared.software, prepared.buffers);
+    let image = prepared.region_image();
     // SAFETY: `Buffers::allocate` sized and aligned each distinct `Storage` field (`workspace`,
-    // `composed`, `load_scratch`, `copy`) and no other step holds mutable references into them.
-    // `composed` is immutable after `compose` finishes, so it is borrowed as a shared slice.
-    let (workspace, image, scratch, copy) = unsafe {
+    // `load_scratch`, `copy`) and no other step holds mutable references into them.
+    let (workspace, scratch, copy) = unsafe {
         (
             &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
-            core::slice::from_raw_parts(buffers.composed.pointer.cast::<u8>().as_ptr(), REGION_BYTES),
             slice(&buffers.load_scratch, prepared.sizes.1),
             slice(&buffers.copy, REGION_BYTES),
         )
