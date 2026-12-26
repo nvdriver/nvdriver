@@ -167,8 +167,10 @@ pub fn compute_targets(snap: Gm107Gddr5Snapshot, profile: Gm107Gddr5Profile) -> 
         Gm107Gddr5Profile::Tight => (16u8, 4u8, Some((17u8, 51u8, 70u8))),
         Gm107Gddr5Profile::Aggressive => (14u8, 4u8, Some((16u8, 48u8, 66u8))),
     };
-    let next_t0 = config3_t0(snap.config3).min(cap_t0).max(MIN_T0);
-    let next_t1 = config4_t1(snap.config4).min(cap_t1).max(MIN_T1);
+    let base_t0 = config3_t0(snap.config3);
+    let base_t1 = config4_t1(snap.config4);
+    let next_t0 = base_t0.min(cap_t0).max(MIN_T0).min(base_t0);
+    let next_t1 = base_t1.min(cap_t1).max(MIN_T1).min(base_t1);
     let next_c3 = with_t0(snap.config3, next_t0);
     let next_c4 = with_t1(snap.config4, next_t1);
 
@@ -458,5 +460,32 @@ mod tests {
         );
         assert!(matches!(res, Err(Gm107Gddr5Error::RollbackFailed(_))));
         assert_eq!((io.config0, io.config3, io.config4), orig);
+    }
+
+    #[test]
+    fn below_floor_t0_and_t1_baselines_are_never_raised() {
+        let snap = Gm107Gddr5Snapshot {
+            config0: 0x1042_7e30,
+            config3: with_t0(0x2200_32ef, 8),
+            config4: with_t1(0x4363_0033, 2),
+        };
+        for profile in [
+            Gm107Gddr5Profile::Mild,
+            Gm107Gddr5Profile::Tight,
+            Gm107Gddr5Profile::Aggressive,
+        ] {
+            let (c0, c3, c4) = compute_targets(snap, profile);
+            assert_eq!(config3_t0(c3), 8);
+            assert_eq!(config4_t1(c4), 2);
+            assert_eq!(c0, snap.config0);
+        }
+        let mild_stock = Gm107Gddr5Snapshot {
+            config0: 0x144a_7e37,
+            config3: with_t0(0x2200_32ef, 25),
+            config4: with_t1(0x4363_0033, 6),
+        };
+        let (_, c3, c4) = compute_targets(mild_stock, Gm107Gddr5Profile::Mild);
+        assert_eq!(config3_t0(c3), 20);
+        assert_eq!(config4_t1(c4), 5);
     }
 }

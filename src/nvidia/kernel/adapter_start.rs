@@ -63,6 +63,14 @@ unsafe extern "C" {
     fn nv_rs_gddr5x_timing_profile() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gddr5_profile() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gpu_module_init_committed() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gpu_module_get() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gpu_module_put();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_pci_dsn(pci: *mut core::ffi::c_void) -> u64;
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_pci_bdf(
@@ -3605,8 +3613,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
                 #[cfg(not(nv_rs_edu_guest))]
-                if let Some((snap, dev, subsys)) = gm107_gddr5_saved.as_ref() {
-                    if let Err(err) = restore_gm107_gddr5_timings(pci, lease, snap, *dev, *subsys) {
+                if let Some((snap, slot_idx)) = gm107_gddr5_saved.as_ref() {
+                    if let Err(err) = restore_gm107_gddr5_timings(pci, lease, snap, *slot_idx) {
                         park_err = park_err.or(Some(err));
                     }
                 }
@@ -3809,155 +3817,240 @@ fn restore_gp100_hbm_baseline(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-const RETAINED_GDDR5_FREE: u32 = 0;
-#[cfg(not(nv_rs_edu_guest))]
-const RETAINED_GDDR5_BUSY: u32 = 1;
-#[cfg(not(nv_rs_edu_guest))]
-const RETAINED_GDDR5_READY: u32 = 2;
-
-#[cfg(not(nv_rs_edu_guest))]
-struct RetainedGm107Gddr5Baseline {
-    state: core::sync::atomic::AtomicU32,
-    bdf_key: core::sync::atomic::AtomicU64,
-    pci_device: core::sync::atomic::AtomicU32,
-    subsys: core::sync::atomic::AtomicU32,
-    config0: core::sync::atomic::AtomicU32,
-    config3: core::sync::atomic::AtomicU32,
-    config4: core::sync::atomic::AtomicU32,
+#[derive(Clone, Copy)]
+struct Gm107DieIdentity {
+    boot0: u32,
+    pci_device: u16,
+    subsys: u32,
+    dsn: u64,
+    silicon_uuid: [u8; 16],
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-const EMPTY_RETAINED_GM107_GDDR5: RetainedGm107Gddr5Baseline = RetainedGm107Gddr5Baseline {
-    state: core::sync::atomic::AtomicU32::new(RETAINED_GDDR5_FREE),
-    bdf_key: core::sync::atomic::AtomicU64::new(0),
-    pci_device: core::sync::atomic::AtomicU32::new(0),
-    subsys: core::sync::atomic::AtomicU32::new(0),
-    config0: core::sync::atomic::AtomicU32::new(0),
-    config3: core::sync::atomic::AtomicU32::new(0),
-    config4: core::sync::atomic::AtomicU32::new(0),
+const EMPTY_GM107_DIE_IDENTITY: Gm107DieIdentity = Gm107DieIdentity {
+    boot0: 0,
+    pci_device: 0,
+    subsys: 0,
+    dsn: 0,
+    silicon_uuid: [0u8; 16],
 };
 
 #[cfg(not(nv_rs_edu_guest))]
-static RETAINED_GM107_GDDR5_BASELINES: [RetainedGm107Gddr5Baseline; 16] =
-    [EMPTY_RETAINED_GM107_GDDR5; 16];
-#[cfg(not(nv_rs_edu_guest))]
-static RETAINED_GM107_GDDR5_OVERFLOW: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-#[cfg(not(nv_rs_edu_guest))]
-fn has_retained_gm107_gddr5_baseline_for_bdf(pci: *mut core::ffi::c_void) -> bool {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    RETAINED_GM107_GDDR5_BASELINES.iter().any(|slot| {
-        slot.state.load(Ordering::Acquire) == RETAINED_GDDR5_READY
-            && slot.bdf_key.load(Ordering::Acquire) == key
-    })
+#[inline]
+fn copy_uuid16(dst: &mut [u8; 16], src: &[u8; 16]) {
+    let mut i = 0;
+    while i < 16 {
+        dst[i] = src[i];
+        i += 1;
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn retain_gm107_gddr5_baseline(
+fn read_gm107_die_identity(
     pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    guard: &mut LockedGpuRegisters,
     pci_device: u16,
-    subsys: u32,
-    snap: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+) -> Result<(Gm107DieIdentity, u32), i32> {
+    let boot0 = lease.boot()?.boot0;
+    if boot0 == 0 || nv_rs_core::gpu::hbm_clock::is_bus_error(boot0) {
+        return Err(-5);
+    }
+    let subsys = guard.read(0x0008_802c).map_err(|_| -5)?;
+    if nv_rs_core::gpu::hbm_clock::is_bus_error(subsys) {
+        return Err(-5);
+    }
+    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let silicon_uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
+        u32::try_from(off).ok().and_then(|o| guard.read(o).ok())
+    })
+    .filter(|u| !nv_rs_core::le::idx::eq(u, &[0u8; 16]))
+    .unwrap_or([0u8; 16]);
+    Ok((
+        Gm107DieIdentity {
+            boot0,
+            pci_device,
+            subsys,
+            dsn,
+            silicon_uuid,
+        },
+        subsys,
+    ))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_die_has_unique_id(ident: &Gm107DieIdentity) -> bool {
+    ident.dsn != 0 || !nv_rs_core::le::idx::eq(&ident.silicon_uuid, &[0u8; 16])
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_die_matches(stored: &Gm107DieIdentity, current: &Gm107DieIdentity) -> bool {
+    if stored.boot0 != current.boot0
+        || stored.pci_device != current.pci_device
+        || stored.subsys != current.subsys
+    {
+        return false;
+    }
+    if !gm107_die_has_unique_id(stored) {
+        return false;
+    }
+    if !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &[0u8; 16])
+        && !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &current.silicon_uuid)
+    {
+        return false;
+    }
+    if stored.dsn != 0 && stored.dsn != current.dsn {
+        return false;
+    }
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_die_may_match_ambiguous(stored: &Gm107DieIdentity, current: &Gm107DieIdentity) -> bool {
+    if stored.boot0 != current.boot0
+        || stored.pci_device != current.pci_device
+        || stored.subsys != current.subsys
+    {
+        return false;
+    }
+    if stored.dsn != 0 && current.dsn != 0 && stored.dsn != current.dsn {
+        return false;
+    }
+    if !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &[0u8; 16])
+        && !nv_rs_core::le::idx::eq(&current.silicon_uuid, &[0u8; 16])
+        && !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &current.silicon_uuid)
+    {
+        return false;
+    }
+    !gm107_die_matches(stored, current)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct Gm107Gddr5RecoverySlot {
+    occupied: bool,
+    pending: bool,
+    in_recovery: bool,
+    module_pinned: bool,
+    ident: Gm107DieIdentity,
+    saved: Option<nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot>,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_GM107_GDDR5_SLOT: Gm107Gddr5RecoverySlot = Gm107Gddr5RecoverySlot {
+    occupied: false,
+    pending: false,
+    in_recovery: false,
+    module_pinned: false,
+    ident: EMPTY_GM107_DIE_IDENTITY,
+    saved: None,
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm107Gddr5RecoveryTable(core::cell::UnsafeCell<[Gm107Gddr5RecoverySlot; 32]>);
+#[cfg(not(nv_rs_edu_guest))]
+unsafe impl Sync for Gm107Gddr5RecoveryTable {}
+
+#[cfg(not(nv_rs_edu_guest))]
+static GM107_GDDR5_LOCK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(not(nv_rs_edu_guest))]
+static GM107_GDDR5_PENDING_COUNT: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(not(nv_rs_edu_guest))]
+static GM107_GDDR5_RECOVERY: Gm107Gddr5RecoveryTable =
+    Gm107Gddr5RecoveryTable(core::cell::UnsafeCell::new([EMPTY_GM107_GDDR5_SLOT; 32]));
+
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm107Gddr5LockGuard;
+#[cfg(not(nv_rs_edu_guest))]
+impl Gm107Gddr5LockGuard {
+    fn lock() -> Self {
+        while GM107_GDDR5_LOCK
+            .compare_exchange_weak(
+                false,
+                true,
+                core::sync::atomic::Ordering::Acquire,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for Gm107Gddr5LockGuard {
+    fn drop(&mut self) {
+        GM107_GDDR5_LOCK.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn gm107_gddr5_module_get() -> bool {
+    unsafe { nv_rs_gpu_module_init_committed() && nv_rs_gpu_module_get() }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn gm107_gddr5_module_put() {
+    unsafe { nv_rs_gpu_module_put() }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_gddr5_release_reserved(slot_idx: usize) {
+    let was_pinned = {
+        let _lock = Gm107Gddr5LockGuard::lock();
+        let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+        let pinned = slots[slot_idx].module_pinned;
+        slots[slot_idx] = EMPTY_GM107_GDDR5_SLOT;
+        pinned
+    };
+    if was_pinned {
+        gm107_gddr5_module_put();
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_gddr5_retain_pending(
+    slot_idx: usize,
+    snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+) {
+    use core::sync::atomic::Ordering;
+    {
+        let _lock = Gm107Gddr5LockGuard::lock();
+        let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+        slots[slot_idx].pending = true;
+        slots[slot_idx].saved = Some(*snap);
+    }
+    GM107_GDDR5_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gm107_gddr5_has_pending_candidate(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
 ) -> bool {
     use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    let dev = u32::from(pci_device);
-    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
-        if slot.state.load(Ordering::Acquire) == RETAINED_GDDR5_READY
-            && slot.bdf_key.load(Ordering::Acquire) == key
-            && slot.pci_device.load(Ordering::Acquire) == dev
-            && slot.subsys.load(Ordering::Acquire) == subsys
-        {
-            // Preserve the original factory baseline if already retained.
-            return true;
-        }
+    if GM107_GDDR5_PENDING_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
     }
-    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
-        if slot
-            .state
-            .compare_exchange(
-                RETAINED_GDDR5_FREE,
-                RETAINED_GDDR5_BUSY,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            slot.bdf_key.store(key, Ordering::Relaxed);
-            slot.pci_device.store(dev, Ordering::Relaxed);
-            slot.subsys.store(subsys, Ordering::Relaxed);
-            slot.config0.store(snap.config0, Ordering::Relaxed);
-            slot.config3.store(snap.config3, Ordering::Relaxed);
-            slot.config4.store(snap.config4, Ordering::Relaxed);
-            slot.state.store(RETAINED_GDDR5_READY, Ordering::Release);
-            return true;
-        }
-    }
-    RETAINED_GM107_GDDR5_OVERFLOW.store(true, Ordering::Release);
-    false
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-fn load_retained_gm107_gddr5_baseline(
-    pci: *mut core::ffi::c_void,
-    pci_device: u16,
-    subsys: u32,
-) -> Option<nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot> {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    let dev = u32::from(pci_device);
-    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
-        if slot.state.load(Ordering::Acquire) == RETAINED_GDDR5_READY
-            && slot.bdf_key.load(Ordering::Acquire) == key
-            && slot.pci_device.load(Ordering::Acquire) == dev
-            && slot.subsys.load(Ordering::Acquire) == subsys
-        {
-            let config0 = slot.config0.load(Ordering::Acquire);
-            if config0 == 0 {
-                return None;
-            }
-            return Some(nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot {
-                config0,
-                config3: slot.config3.load(Ordering::Acquire),
-                config4: slot.config4.load(Ordering::Acquire),
-            });
-        }
-    }
-    None
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-fn clear_retained_gm107_gddr5_baseline(pci: *mut core::ffi::c_void, pci_device: u16, subsys: u32) {
-    use core::sync::atomic::Ordering;
-    let key = gddr5x_pci_key(pci);
-    let dev = u32::from(pci_device);
-    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
-        if slot.state.load(Ordering::Acquire) == RETAINED_GDDR5_READY
-            && slot.bdf_key.load(Ordering::Acquire) == key
-            && slot.pci_device.load(Ordering::Acquire) == dev
-            && slot.subsys.load(Ordering::Acquire) == subsys
-            && slot
-                .state
-                .compare_exchange(
-                    RETAINED_GDDR5_READY,
-                    RETAINED_GDDR5_BUSY,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-        {
-            slot.config0.store(0, Ordering::Relaxed);
-            slot.config3.store(0, Ordering::Relaxed);
-            slot.config4.store(0, Ordering::Relaxed);
-            slot.pci_device.store(0, Ordering::Relaxed);
-            slot.subsys.store(0, Ordering::Relaxed);
-            slot.bdf_key.store(0, Ordering::Relaxed);
-            slot.state.store(RETAINED_GDDR5_FREE, Ordering::Release);
-            return;
-        }
-    }
+    let Ok(boot) = lease.boot() else {
+        return true;
+    };
+    let dsn = unsafe { nv_rs_pci_dsn(pci) };
+    let _lock = Gm107Gddr5LockGuard::lock();
+    let slots = unsafe { &*GM107_GDDR5_RECOVERY.0.get() };
+    slots.iter().any(|slot| {
+        slot.occupied
+            && slot.pending
+            && slot.ident.boot0 == boot.boot0
+            && slot.ident.pci_device == pci_device
+            && (slot.ident.dsn == 0 || dsn == 0 || slot.ident.dsn == dsn)
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3967,55 +4060,166 @@ fn apply_gm107_gddr5_timings(
     lease: &GpuLease,
     pci_device: u16,
     profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
-) -> Result<Option<(nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot, u16, u32)>, i32> {
+) -> Result<Option<(nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot, usize)>, i32> {
     use core::sync::atomic::Ordering;
     use nv_rs_core::gpu::gm107_gddr5_timings as g5;
 
-    // Fast-path: zero BAR0 reads when disabled and no retained baseline exists for this BDF.
-    if !profile.writes_hardware() && !has_retained_gm107_gddr5_baseline_for_bdf(pci) {
+    if pci_device != g5::K2200_DEVICE_ID {
         return Ok(None);
     }
-    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
-        return if has_retained_gm107_gddr5_baseline_for_bdf(pci) {
-            Err(-5)
-        } else {
-            Ok(None)
-        };
-    };
-    let Ok(subsys) = guard.read(0x0008_802c) else {
-        return Ok(None);
-    };
-    // Validate exact board identity before replaying any retained baseline.
-    if pci_device != g5::K2200_DEVICE_ID || subsys != g5::K2200_SUBSYSTEM_ID {
+    let has_pending = gm107_gddr5_has_pending_candidate(pci, lease, pci_device);
+    // Fast-path: zero BAR0 reads when Stock and no pending record can match this die.
+    if !profile.writes_hardware() && !has_pending {
         return Ok(None);
     }
-    if let Some(retained) = load_retained_gm107_gddr5_baseline(pci, pci_device, subsys) {
-        let ok = g5::restore_gm107_gddr5(&mut guard, &retained).is_ok();
-        if ok {
-            clear_retained_gm107_gddr5_baseline(pci, pci_device, subsys);
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
+        Err(err) => {
+            return Err(if has_pending { -5 } else { err });
         }
-        drop(guard);
-        unsafe {
-            nv_rs_bringup_note(
-                pci,
-                NOTE_GM107_GDDR5_RESTORE,
-                if ok { 0 } else { 0x8000_0001 },
-            );
+    };
+    let Ok((ident, subsys)) = read_gm107_die_identity(pci, lease, &mut guard, pci_device) else {
+        return Err(-5);
+    };
+    // Skip genuinely unsupported boards only after subsystem ID read succeeded without PRI fault.
+    if subsys != g5::K2200_SUBSYSTEM_ID {
+        return Ok(None);
+    }
+    if has_pending {
+        let pending_entry = {
+            let _lock = Gm107Gddr5LockGuard::lock();
+            let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+            let mut found = None;
+            let mut busy = false;
+            let mut ambiguous = false;
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                if !slot.occupied {
+                    continue;
+                }
+                if gm107_die_matches(&slot.ident, &ident) {
+                    if slot.pending && !slot.in_recovery {
+                        if let Some(snap) = slot.saved {
+                            slot.in_recovery = true;
+                            found = Some((idx, snap));
+                        } else {
+                            busy = true;
+                        }
+                    } else {
+                        busy = true;
+                    }
+                    break;
+                } else if slot.pending && gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
+                }
+            }
+            if busy {
+                Err(-16)
+            } else if found.is_some() {
+                Ok(found)
+            } else if ambiguous {
+                Err(-5)
+            } else {
+                Ok(None)
+            }
+        }?;
+        if let Some((idx, retained)) = pending_entry {
+            let ok = g5::restore_gm107_gddr5(&mut guard, &retained).is_ok();
+            drop(guard);
+            if !ok {
+                {
+                    let _lock = Gm107Gddr5LockGuard::lock();
+                    let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+                    slots[idx].in_recovery = false;
+                }
+                unsafe {
+                    nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
+                }
+                return Err(-5);
+            }
+            let was_pinned = {
+                let _lock = Gm107Gddr5LockGuard::lock();
+                let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+                let pinned = slots[idx].module_pinned;
+                slots[idx] = EMPTY_GM107_GDDR5_SLOT;
+                pinned
+            };
+            GM107_GDDR5_PENDING_COUNT.fetch_sub(1, Ordering::AcqRel);
+            if was_pinned {
+                gm107_gddr5_module_put();
+            }
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0);
+            }
+            if !profile.writes_hardware() {
+                return Ok(None);
+            }
+            guard = unsafe { lease.lock_register_io() }?;
         }
-        if !ok {
-            return Err(-5);
-        }
-        if !profile.writes_hardware() {
-            return Ok(None);
-        }
-        guard = unsafe { lease.lock_register_io() }?;
     }
     if !profile.writes_hardware() {
         return Ok(None);
     }
-    if RETAINED_GM107_GDDR5_OVERFLOW.load(Ordering::Acquire) {
-        return Err(-28);
+    if !gm107_die_has_unique_id(&ident) {
+        return Err(-5);
     }
+    // Pre-reserve a recovery slot and one THIS_MODULE pin BEFORE any FBPA timing write,
+    // matching `RETAINED_GV100_RECOVERY`. On every opened DMA-owning GPU `pci_adapter.c`
+    // (`p->dma_module_pin`) already pins `THIS_MODULE` until explicit PCI unbind, and pre-pinning
+    // guarantees rollback ownership survives teardown even if unload races with a restore error.
+    if !gm107_gddr5_module_get() {
+        return Err(-19);
+    }
+    let slot_idx = {
+        let _lock = Gm107Gddr5LockGuard::lock();
+        let slots = unsafe { &mut *GM107_GDDR5_RECOVERY.0.get() };
+        let mut free_idx = None;
+        let mut duplicate = false;
+        let mut ambiguous = false;
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.occupied {
+                if gm107_die_matches(&slot.ident, &ident) {
+                    duplicate = true;
+                    break;
+                } else if gm107_die_may_match_ambiguous(&slot.ident, &ident) {
+                    ambiguous = true;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+        if duplicate {
+            Err(-16)
+        } else if ambiguous {
+            Err(-5)
+        } else if let Some(idx) = free_idx {
+            let mut stored_ident = ident;
+            copy_uuid16(&mut stored_ident.silicon_uuid, &ident.silicon_uuid);
+            slots[idx] = Gm107Gddr5RecoverySlot {
+                occupied: true,
+                pending: false,
+                in_recovery: false,
+                module_pinned: true,
+                ident: stored_ident,
+                saved: None,
+            };
+            Ok(idx)
+        } else {
+            Err(-28)
+        }
+    };
+    let slot_idx = match slot_idx {
+        Ok(idx) => idx,
+        Err(-28) => {
+            // Table full with no recovery debt for this die: skip optional timing tuning gracefully
+            // (matching `reserve_gp100_hbm_slot`) instead of failing GPU bringup.
+            gm107_gddr5_module_put();
+            return Ok(None);
+        }
+        Err(err) => {
+            gm107_gddr5_module_put();
+            return Err(err);
+        }
+    };
     let res = g5::apply_gm107_gddr5(&mut guard, pci_device, subsys, profile);
     drop(guard);
     match res {
@@ -4028,21 +4232,23 @@ fn apply_gm107_gddr5_timings(
                 nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_APPLIED, note);
                 nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_CONFIG0, applied.target_config0);
             }
-            Ok(Some((applied.snapshot, pci_device, subsys)))
+            Ok(Some((applied.snapshot, slot_idx)))
         }
-        Ok(None) => Ok(None),
+        Ok(None) => {
+            gm107_gddr5_release_reserved(slot_idx);
+            Ok(None)
+        }
         Err(g5::Gm107Gddr5Error::RollbackFailed(snap)) => {
-            let retained = retain_gm107_gddr5_baseline(pci, pci_device, subsys, snap);
+            gm107_gddr5_retain_pending(slot_idx, &snap);
             unsafe {
-                nv_rs_bringup_note(
-                    pci,
-                    NOTE_GM107_GDDR5_RESTORE,
-                    if retained { 0x8000_0001 } else { 0xc000_0001 },
-                );
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
             }
-            Err(if retained { -5 } else { -28 })
+            Err(-5)
         }
-        Err(_) => Ok(None),
+        Err(_) => {
+            gm107_gddr5_release_reserved(slot_idx);
+            Ok(None)
+        }
     }
 }
 
@@ -4052,48 +4258,36 @@ fn restore_gm107_gddr5_timings(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
     snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
-    pci_device: u16,
-    subsys: u32,
+    slot_idx: usize,
 ) -> Result<(), i32> {
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
-            let retained = retain_gm107_gddr5_baseline(pci, pci_device, subsys, *snap);
+            gm107_gddr5_retain_pending(slot_idx, snap);
             unsafe {
-                nv_rs_bringup_note(
-                    pci,
-                    NOTE_GM107_GDDR5_RESTORE,
-                    if retained { 0x8000_0001 } else { 0xc000_0001 },
-                );
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001);
             }
-            return Err(if retained { err } else { -28 });
+            return Err(err);
         }
     };
     let ok = nv_rs_core::gpu::gm107_gddr5_timings::restore_gm107_gddr5(&mut guard, snap).is_ok();
     drop(guard);
-    let retained = if ok {
-        clear_retained_gm107_gddr5_baseline(pci, pci_device, subsys);
-        true
+    if ok {
+        gm107_gddr5_release_reserved(slot_idx);
     } else {
-        retain_gm107_gddr5_baseline(pci, pci_device, subsys, *snap)
-    };
+        gm107_gddr5_retain_pending(slot_idx, snap);
+    }
     unsafe {
         nv_rs_bringup_note(
             pci,
             NOTE_GM107_GDDR5_RESTORE,
-            if ok {
-                0
-            } else if retained {
-                0x8000_0001
-            } else {
-                0xc000_0001
-            },
+            if ok { 0 } else { 0x8000_0001 },
         );
     }
     if ok {
         Ok(())
     } else {
-        Err(if retained { -5 } else { -28 })
+        Err(-5)
     }
 }
 
