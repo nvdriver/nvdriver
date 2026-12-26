@@ -1088,6 +1088,30 @@ def stage_host_kmod(kind: str, src: Path, dst_ko: Path) -> None:
         raise ValueError(f"unsupported kmod kind: {kind}")
 
 
+def stage_host_kernel(kver: str, dst: Path, host_root: Path = Path("/")) -> Path:
+    """Copies the image of kernel release `kver` to `dst` and returns the path it was read from.
+
+    `/boot/vmlinuz-<release>` is read first, as before. A host that keeps the image only next to its
+    modules (`/usr/lib/modules/<release>/vmlinuz`: Arch, CachyOS, a `/boot` that holds only unified
+    images) is read second. An image staged for another guest (`target/vm/vmlinuz`) is never reused:
+    it may belong to a release other than the one whose modules this runner stages.
+    Not shared with build_initramfs.sh and run_desktop_drm_guest.py: those run unprivileged, honour
+    NV_RS_VMLINUZ and need a privileged read of `/boot`; this runner is root and takes no override.
+    `host_root` is injectable so the lookup can be tested against a synthetic tree."""
+    candidates = (host_root / "boot" / f"vmlinuz-{kver}", host_root / "usr/lib/modules" / kver / "vmlinuz")
+    for src in candidates:
+        try:
+            shutil.copyfile(src, dst)
+        except FileNotFoundError as exc:
+            if exc.filename != str(src):  # the destination is what is missing, not this image
+                raise
+            continue
+        return src
+    raise FileNotFoundError(
+        f"no kernel image for kernel release {kver}: looked for " + " and ".join(str(c) for c in candidates)
+    )
+
+
 def lock_pci(bdf: str, sys_root: Path = Path("/sys")) -> int:
     """Exclusive non-blocking flock on a read-only fd of the device's sysfs directory.
 
@@ -2574,7 +2598,7 @@ def build_initramfs(
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
+    stage_host_kernel(kver, vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None
