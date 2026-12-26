@@ -4729,6 +4729,10 @@ impl Ga10xGpu {
 
     /// [`Self::sleep_allocate_gsp`] before the freeze.
     pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<ga10x_gsp::HeapRequest, i32> {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        if self.gsp.is_null() || !unsafe { (*self.gsp).sleep_supported() } {
+            return Err(EOPNOTSUPP);
+        }
         let i = &self.mem.info;
         self.sleep_allocate_gsp([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
     }
