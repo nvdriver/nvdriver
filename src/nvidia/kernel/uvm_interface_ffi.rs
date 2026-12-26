@@ -921,6 +921,7 @@ unsafe fn register_live_gpu_inner(
     pma_window: (u64, u64),
     active_nvlink_mask: u32,
 ) {
+    // SAFETY: caller holds `nv_rs_rm_api_lock`, serializing `iface_mut()` and `nv_rs_rmapi_gpu_dma_bits`.
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         desc.active_nvlink_mask = active_nvlink_mask;
@@ -972,6 +973,7 @@ pub(crate) unsafe fn register_live_gv100(
     pma_window: (u64, u64),
     active_nvlink_mask: u32,
 ) {
+    // SAFETY: caller guarantees `nv_rs_rm_api_lock` is held per this function's safety contract.
     unsafe {
         register_live_gpu_inner(
             gpu_id,
@@ -1013,6 +1015,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     bar0_vaddr: usize,
     pma_window: (u64, u64),
 ) {
+    // SAFETY: caller guarantees `nv_rs_rm_api_lock` is held per this function's safety contract.
     unsafe {
         register_live_gpu_inner(
             gpu_id,
