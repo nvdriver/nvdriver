@@ -46,6 +46,11 @@ class HbmFailedFanStartTests(unittest.TestCase):
         indent = runtime[runtime.rindex("\n", 0, start):start]
         after = runtime[runtime.index(indent + "}", start):]
         self.assertIn(indent + "crate::rmapi_node::end_live_state(", after)
+        # The runtime, and with it the first client, starts only if the clock check of this start passed.
+        check = runtime.index("let ce_ready = runtime_prepare_ce_and_video(")
+        self.assertIn("hbm_verified,", runtime[check:start])
+        self.assertLess(runtime.index("let hbm_verified = tick_aux.hbm_session.is_clock_verified("), check)
+        self.assertLess(start, runtime.index("crate::bar1_bringup::run_runtime_hold("))
 
 
 if __name__ == "__main__":

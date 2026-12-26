@@ -5344,6 +5344,8 @@ fn runtime_prepare_ce_and_video(
     hbm_verified: bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> bool {
+    // No client can use the GPU before this check. The video and NVLink processors run by then, as after a
+    // failed fan start: they load from the memory that the PMU and the graphics engine already use.
     if runtime_result.is_ok() && !hbm_verified {
         *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
     }
@@ -5609,6 +5611,8 @@ fn runtime_hbm_startup(
     use nv_rs_core::gpu::hbm_clock::{HbmSession, HbmUnlockStatus};
 
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let retained = registers.retained_gv100_hbm();
     let target = if goes_on && precharged { init_hbm_snap.ndiv } else { 0 };
     // SAFETY: this callback runs in the runtime worker and only busy-waits.
@@ -5622,6 +5626,8 @@ fn runtime_hbm_startup(
         if goes_on {
             if hbm_session.restore(registers, delay) {
                 registers.set_retained_gv100_hbm(None);
+                // The restore read the original clock back. If the next survey fails, it changed nothing.
+                crate::rmapi_node::set_hbm_clock_unknown(gpu_id, false);
                 (hbm_session, init_hbm_st) = HbmSession::begin(registers, target, delay);
                 hbm_session.baseline = Some(base);
             } else {
@@ -5655,8 +5661,6 @@ fn runtime_hbm_startup(
             init_hbm_snap.ndiv,
         );
     }
-    // SAFETY: the locked GPU registers provide the live PCI token.
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     if !goes_on && retained.is_none() && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
         // This open wrote no memory clock, so its teardown must not write one either. If an
         // earlier runtime left the clock unknown, the teardown still restores and checks it.
