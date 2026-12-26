@@ -5393,6 +5393,7 @@ fn runtime_startup_pmu_volt_and_pmgr(
     };
     // Before the optional power groups: their polls take seconds, and their failure must not cost the fan.
     let fan_ok = runtime_pmu_fan_start(io);
+    st.touched |= st.pending_pmu_volt.is_some();
     let mut power = None;
     // SAFETY: the parameter getter takes no arguments and only reads a flag.
     if fan_ok && runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
@@ -5412,8 +5413,6 @@ fn runtime_startup_pmu_volt_and_pmgr(
     }
     if runtime_result.is_ok() && (!fan_ok || !pmu_fan_startup_pmu_alive(io)) {
         *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
-        // No boost will mark it: if the voltage stays up, the next open needs the PWM from before.
-        st.touched |= st.pending_pmu_volt.is_some();
     }
     result
 }
@@ -6131,13 +6130,9 @@ fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHisto
 
 /// Restores GV100 P0 clocks and PMU LOGIC rail voltage in V/F-safe 3-phase order on teardown:
 ///
-/// 1. When a pending PMU VOLT rollback exists, first lower any NAFLL domains currently above
-///    `saved_p0.orig_ndiv` down to `saved_p0.orig_ndiv` (safe: voltage is still at or above boot;
-///    a no-op when tearing down from P8 idle where clocks are already `<= orig_ndiv`).
-/// 2. Step the PMU Level-3 LOGIC rail back to `pending_volt.target_uv` (stepping DOWN from P0
-///    boost or UP from P8 undervolt so `VID0_PWM_1` returns to the pre-VOLT boot value).
-/// 3. Run full `teardown_gv100_p0` (restoring LDIVs, verifying `VID0_PWM_0/1` match boot, and
-///    ramping any P8-downclocked domains back UP to `orig_ndiv`).
+/// 1. Lower clocks if needed and verify all four domains against the rollback rail ceiling.
+/// 2. Step the PMU LOGIC rail back to the recorded target (stock divergence SD-47).
+/// 3. Restore LDIVs and baseline clocks bounded by the voltage that was actually confirmed.
 ///
 /// From here on the driver asks for no clock, so a limit that was logged ends too.
 #[cfg(not(nv_rs_edu_guest))]
@@ -6158,9 +6153,14 @@ fn teardown_gv100_p0_and_volt(
         .copied()
         .or_else(|| io.registers.retained_gv100_pmu_volt());
     let (p0_restored, pmu_volt_restored) = if let Some(pending_volt) = pending_volt {
-        // Phase 1: Lower any NAFLL domains above baseline before PMU VOLT steps voltage,
-        // retrying once after 1 ms on a transient bus readback failure before deferring.
-        let clocks_safe_for_volt = if let Some(saved) = saved_p0 {
+        // A verified restore can settle just under its target.
+        let min_rollback_uv = pmu_volt::clamp_safe_volt_uv(pending_volt.target_uv)
+            .saturating_sub(pmu_volt::VOLT_STEP_UV - 1);
+        let limits = nv_rs_core::gpu::gv100_p0_boost::rollback_clock_limits(min_rollback_uv);
+        // Phase 1: Lower clocks to the bounded baseline, retrying once after a failed readback.
+        let clocks_lowered = if let Some(saved) = saved_p0 {
+            let saved = saved.with_rollback_clock_limits(limits);
+            // SAFETY: the bounded delay takes only a scalar duration.
             let mut delay = |us| unsafe { nv_rs_os_busy_us(us) };
             let (_, mut failed) =
                 nv_rs_core::gpu::gv100_p0_boost::lower_gv100_p0_clocks_to_baseline(
@@ -6181,28 +6181,40 @@ fn teardown_gv100_p0_and_volt(
         } else {
             true
         };
+        let clocks_safe_for_volt = clocks_lowered
+            && nv_rs_core::gpu::gv100_p0_boost::locked_clocks_at_most(io.registers, limits);
         // Phase 2: Restore PMU Level-3 LOGIC rail to boot voltage (bidirectional).
-        let volt_ok = if clocks_safe_for_volt {
+        let rail = if clocks_safe_for_volt {
             teardown_gv100_pmu_volt(io, pending_volt, pmu_volt_loaded)
         } else {
             io.registers.retain_gv100_pmu_volt(pending_volt);
-            false
+            None
         };
-        // Phase 3: Complete full P0 restore (LDIVs + VID0_PWM verify + P8->boot ramp-up).
-        let p0_ok = if let Some(saved) = saved_p0 {
-            if volt_ok {
-                teardown_gv100_p0(io.registers, saved)
-            } else {
+        // Phase 3: Use the verified rail, even if a newer snapshot saw an inherited warm PWM.
+        let p0_ok = match (saved_p0, rail) {
+            (Some(saved), Some(rail)) => {
+                let limits = nv_rs_core::gpu::gv100_p0_boost::rollback_clock_limits(rail.lower_uv());
+                let mut saved = saved.with_rollback_clock_limits(limits);
+                (saved.vid_pwm0, saved.vid_pwm1) = (rail.period(), rail.duty());
+                teardown_gv100_p0(io.registers, saved, true)
+            }
+            (Some(saved), None) => {
                 io.registers.retain_gv100_p0(saved);
                 false
             }
-        } else {
-            true
+            (None, _) => true,
         };
-        (p0_ok, volt_ok)
+        if rail.is_some() {
+            if p0_ok {
+                io.registers.clear_retained_gv100_pmu_volt();
+            } else {
+                io.registers.retain_gv100_pmu_volt(pending_volt);
+            }
+        }
+        (p0_ok, rail.is_some())
     } else {
         let p0_ok = if let Some(saved) = saved_p0 {
-            teardown_gv100_p0(io.registers, saved)
+            teardown_gv100_p0(io.registers, saved, false)
         } else {
             true
         };
@@ -6226,18 +6238,18 @@ fn teardown_gv100_p0_and_volt(
 fn teardown_gv100_p0(
     regs: &mut LockedGpuRegisters,
     saved_p0: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
+    verify_pwm_only: bool,
 ) -> bool {
-    let mut outcome =
-        nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(regs, saved_p0, |us| unsafe {
-            nv_rs_os_busy_us(us)
-        });
-    if outcome != nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored {
-        unsafe { nv_rs_os_busy_us(1_000) };
-        outcome = nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(regs, saved_p0, |us| unsafe {
-            nv_rs_os_busy_us(us)
-        });
+    use nv_rs_core::gpu::gv100_p0_boost::{P0RestoreOutcome, restore_gv100_p0_with_pwm_check};
+
+    // SAFETY: the bounded delay takes only a scalar duration.
+    let mut delay = |us| unsafe { nv_rs_os_busy_us(us) };
+    let mut outcome = restore_gv100_p0_with_pwm_check(regs, saved_p0, verify_pwm_only, &mut delay);
+    if outcome != P0RestoreOutcome::Restored {
+        delay(1_000);
+        outcome = restore_gv100_p0_with_pwm_check(regs, saved_p0, verify_pwm_only, &mut delay);
     }
-    if outcome == nv_rs_core::gpu::gv100_p0_boost::P0RestoreOutcome::Restored {
+    if outcome == P0RestoreOutcome::Restored {
         regs.clear_retained_gv100_p0();
         true
     } else {
@@ -6252,20 +6264,16 @@ fn teardown_gv100_p0(
 
 /// Completes a pending GV100 PMU VOLT rollback once P0 clocks are confirmed restored,
 /// loading PMU VOLT first if this session did not initialize it (e.g. a later session
-/// with `v100_p0_volt_uv=0`), and clears the retained PMU VOLT record only after the
-/// rail is confirmed back at `pending.target_uv`.
+/// with `v100_p0_volt_uv=0`). Returns the verified rail for the final clock restore.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn teardown_gv100_pmu_volt(
     io: &mut PmuIo<'_, '_>,
     pending: crate::gpu::PendingPmuVoltRestore,
     pmu_volt_loaded: bool,
-) -> bool {
+) -> Option<pmu_volt::VerifiedRail> {
     match runtime_pmu_volt_restore_to(io, pending.cur_uv, pending.target_uv, pmu_volt_loaded) {
-        Ok(()) => {
-            io.registers.clear_retained_gv100_pmu_volt();
-            true
-        }
+        Ok(rail) => Some(rail),
         Err(rem_uv) => {
             let next_pending = crate::gpu::PendingPmuVoltRestore {
                 cur_uv: rem_uv,
@@ -6274,7 +6282,7 @@ fn teardown_gv100_pmu_volt(
             io.registers.retain_gv100_pmu_volt(next_pending);
             Notes(io.registers.pci_token())
                 .note(NOTE_PMU_VOLT_RESTORE_INCOMPLETE, next_pending.cur_uv);
-            false
+            None
         }
     }
 }
@@ -9612,7 +9620,7 @@ fn runtime_pmu_volt_restore_to(
     pending_cur_uv: u32,
     target_uv: u32,
     pmu_volt_loaded: bool,
-) -> Result<(), u32> {
+) -> Result<pmu_volt::VerifiedRail, u32> {
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
     // duration of this locked runtime call.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
@@ -9710,7 +9718,7 @@ fn runtime_pmu_volt_restore_to(
             Err(worst_uv)
         } else {
             match final_rail {
-                Some(rail) if rail.within_quantum_of(target_uv) => Ok(()),
+                Some(rail) if rail.within_quantum_of(target_uv) => Ok(rail),
                 Some(rail) => Err(worst_uv.max(rail.upper_uv())),
                 None => Err(worst_uv),
             }
