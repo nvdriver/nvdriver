@@ -4092,8 +4092,8 @@ fn init_gm107_fan(
     // SAFETY: Caller holds the runtime park session for `lease`; BAR0 remains mapped until guard drop.
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
-        Err(err) => {
-            return Err(if has_pending { -5 } else { err });
+        Err(_) => {
+            return if has_pending { Err(-5) } else { Ok(None) };
         }
     };
     let Ok((ident, subsys)) = read_gm107_die_identity(pci, lease, &mut guard, pci_device) else {
