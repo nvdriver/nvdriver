@@ -15154,9 +15154,10 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, true);
 #endif
-    /* The worker is joined on every return from the unbounded removal stop, even when its
-     * recorded runtime error is nonzero. Facts were removed under this lock above; release the
-     * InfoROM bytes only now, after no activation writer can still touch them. */
+    /* Facts were removed under this lock above (or never added if registration failed), and every
+     * InfoROM reader or activation publisher rechecks the node's facts under this lock after its
+     * private staging. Retire the InfoROM slot now; live-state and power slots wait for the final
+     * owner join on PCI removal. */
     nv_rs_rmapi_lock_acquire();
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_rmapi_gpu_inforom_remove(remove_gpu_id, pdev ? PCI_FUNC(pdev->devfn) : 0);

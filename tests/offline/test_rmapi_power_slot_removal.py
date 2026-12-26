@@ -69,3 +69,26 @@ class PowerSlotRemovalTests(unittest.TestCase):
         drain = function("rmapi_node.c", "nv_rs_rmapi_drain_starts")
         self.assertIn("wait_event(nv_rs_rmapi_owner_wq,", drain)
         self.assertIn("atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) == 0", drain)
+
+    def test_live_state_releases_with_power_slot_not_inforom_remove(self):
+        inforom = (ROOT / "src/nvidia/kernel/rmapi_inforom.rs").read_text()
+        inforom_rm = re.search(
+            r'pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove\(.*?^\}',
+            inforom,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(inforom_rm)
+        self.assertNotIn("release_live_state", inforom_rm.group())
+
+        node_rs = (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text()
+        release_fn = re.search(
+            r'pub extern "C" fn nv_rs_rmapi_gpu_release_power_slot\(.*?^\}',
+            node_rs,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(release_fn)
+        body = release_fn.group()
+        call = "release_live_state(gpu_id);"
+        self.assertEqual(body.count(call), 1)
+        self.assertLess(body.index(call), body.index("power_limit_slot(gpu_id, false)"))
+        self.assertEqual(node_rs.count("release_live_state("), 2)
