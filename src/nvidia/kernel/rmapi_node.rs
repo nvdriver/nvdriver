@@ -12371,9 +12371,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             if crate::ga10x::any_active()
                 || crate::gsp_route::host_event_trigger_control(escape, top)
             {
-                if crate::gsp_route::pre(
+                if crate::gsp_route::pre_for_file(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                    &call.caller,
                     MODESET_OWNER,
                     control_node,
                     escape,
@@ -12657,7 +12658,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 if let Some(v) = crate::gsp_route::pre_for_file(
                     &mut *node,
                     &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                    owner,
+                    &caller,
                     file_owner,
                     control_node,
                     escape,
@@ -13257,7 +13258,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_drain_uvm_unpins() -> u32 {
 // Device removal may have erased the routing mirrors. Consult the node's
 // persistent client dependencies before ordinary file cleanup.
 #[cfg(not(nv_rs_edu_guest))]
-fn client_device_pinned(gpu: u32, client: u32, owner: Option<u64>) -> bool {
+pub(crate) fn client_device_pinned(gpu: u32, client: u32, owner: Option<u64>) -> bool {
     owner == Some(RETAINED_GSP_CLOSE_OWNER)
         || crate::gsp_bringup::dma_quarantined(gpu)
         || crate::ga10x::get(gpu)
