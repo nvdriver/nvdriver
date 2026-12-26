@@ -136,8 +136,11 @@ struct Reg {
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
     fail_read: Option<u32>,
-    half_fault: bool,
     temp_reads: usize,
+    /// Return a PRI fault once when reading this GPC request.
+    gpc_pri_at: Option<u16>,
+    /// (failed, retuned, dirty) before the power loop can retry in the same tick.
+    retune_result: Option<(bool, bool, bool)>,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
     fan_source: u32,
@@ -153,8 +156,8 @@ struct Reg {
 
 impl RegisterIo for Reg {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        if offset == GPC_REQUEST && self.half_fault && self.gpc_ndiv() == 174 {
-            self.half_fault = false;
+        if offset == GPC_REQUEST && self.gpc_pri_at.is_some_and(|ndiv| self.gpc_ndiv() == ndiv) {
+            self.gpc_pri_at = None;
             return Ok(0xbad0_0001);
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
@@ -193,8 +196,9 @@ impl Default for Reg {
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
             fail_read: None,
-            half_fault: false,
             temp_reads: 0,
+            gpc_pri_at: None,
+            retune_result: None,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
             fan_source: 0x0800_0000,
@@ -4331,13 +4335,33 @@ fn a_partial_thermal_downstep_keeps_the_hot_ceiling_in_the_same_tick() {
         assert_eq!(io.registers.gpc_ndiv(), 190);
         io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
         io.registers.gpc_writes.clear();
-        io.registers.half_fault = true;
+        io.registers.gpc_pri_at = Some(174);
         tick_once(io, &mut run);
-        assert!(!io.registers.half_fault, "{:?}", io.registers.gpc_writes);
+        assert!(io.registers.gpc_pri_at.is_none(), "{:?}", io.registers.gpc_writes);
         assert_eq!(run.p0_state.restore.unwrap().tier, ThermalTier::Hot);
         assert!(io.registers.gpc_ndiv() <= 174, "writes {:?}", io.registers.gpc_writes);
         seconds(io, &mut run, 2);
         assert_eq!(io.registers.gpc_ndiv(), 160);
+    });
+}
+
+/// A successful write with an unreadable confirmation still needs a retry.
+#[test]
+fn an_unreadable_gpc_confirmation_keeps_the_retune_dirty() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 100_000)];
+        ask(|a| a.gpc_ndiv = 172);
+        seconds(io, &mut run, 3);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+        ask(|a| a.gpc_ndiv = 166);
+        io.registers.gpc_pri_at = Some(166);
+        io.registers.retune_result = None;
+        tick_once(io, &mut run);
+        assert!(io.registers.gpc_pri_at.is_none());
+        assert_eq!(io.registers.retune_result, Some((true, false, true)));
+        seconds(io, &mut run, 2);
+        assert_eq!((io.registers.gpc_ndiv(), run.p0_state.boost_dirty), (166, false));
     });
 }
 

@@ -124,6 +124,10 @@ def extract_tick(source: str) -> str:
     after = body.index(end, hbm)
     assert not re.search(r"gv100_p0_boost|PmuIo|parts_ptr", body[hbm:after])
     body = body[:hbm] + body[after:]
+    # Observe the retune before the power loop can clear boost_dirty in the same tick.
+    report = "if gpc_step.report_clamp {"
+    assert body.count(report) == 1
+    body = body.replace(report, "regs.retune_result = Some((retune_failed, gpc_step.retuned, p0_state.boost_dirty));\n" + report)
     fields = source[source.index("struct TickAux {"):]
     fields = fields[:fields.index("\n}") + 2]
     fields = re.sub(r"    (?:\w*hbm\w*|prev_ecc_\w+|known_subp_dbe|seen_instability_epoch): .*\n", "", fields)
