@@ -95,14 +95,14 @@ fn look(card: &mut Card, looks: u64) -> (Quiet, u32) {
 #[test]
 fn the_pause_comes_before_the_preempt_and_the_engine_goes_quiet() {
     let mut card = Card::new(Some(2));
-    let stopped = stop_runlists(&mut card, true);
+    let stopped = stop_runlists(&mut card, &mut None);
     assert!(stopped.pause.paused);
     assert_eq!((stopped.due, stopped.preempted), (0x1fff, 0x1fff));
     assert_eq!(card.writes[0], (SCHEDULING_DISABLE, 0x1fff));
     let preempts: Vec<_> = (0..13).rev().map(|rl| (PREEMPT, 1 << rl)).collect();
     assert_eq!(card.writes[1..], preempts);
     assert_eq!(
-        look(&mut card, 10),
+        look(&mut card, 3), // Idle on the last allowed read, exactly at end_ns.
         (
             Quiet {
                 at_ns: Some(2),
@@ -117,15 +117,16 @@ fn the_pause_comes_before_the_preempt_and_the_engine_goes_quiet() {
 #[test]
 fn a_later_tick_writes_only_what_another_path_has_undone() {
     let mut card = Card::new(Some(0));
-    stop_runlists(&mut card, true);
+    let mut pending = None;
+    stop_runlists(&mut card, &mut pending);
     assert!(look(&mut card, 5).0.at_ns.is_some());
     card.writes.clear();
-    let s = stop_runlists(&mut card, false);
+    let s = stop_runlists(&mut card, &mut pending);
     assert_eq!((s.due, s.preempted), (0, 0));
     assert_eq!(card.writes, []);
     card.disabled &= !1;
     card.running = true;
-    let s = stop_runlists(&mut card, false);
+    let s = stop_runlists(&mut card, &mut pending);
     assert_eq!((s.due, s.preempted), (1, 1));
     assert_eq!(card.writes, [(SCHEDULING_DISABLE, 0x1fff), (PREEMPT, 1)]);
     assert!(look(&mut card, 5).0.at_ns.is_some());
@@ -135,7 +136,7 @@ fn a_later_tick_writes_only_what_another_path_has_undone() {
 fn the_first_call_preempts_also_what_was_paused_before() {
     let mut card = Card::new(Some(0));
     card.disabled = 0x1fff;
-    let stopped = stop_runlists(&mut card, true);
+    let stopped = stop_runlists(&mut card, &mut None);
     assert_eq!(
         (stopped.pause.added, stopped.due, stopped.preempted),
         (Some(0), 0x1fff, 0x1fff)
@@ -145,7 +146,7 @@ fn the_first_call_preempts_also_what_was_paused_before() {
 #[test]
 fn work_that_does_not_leave_is_reported_busy_at_the_end_of_the_wait() {
     let mut card = Card::new(None);
-    stop_runlists(&mut card, true);
+    stop_runlists(&mut card, &mut None);
     assert_eq!(
         look(&mut card, 7),
         (
@@ -185,7 +186,9 @@ fn pri_fault_or_bus_loss_ends_wait_quiet_at_once() {
 fn without_the_device_table_nothing_is_written() {
     let mut card = Card::new(Some(0));
     card.table_lost = true;
-    let stopped = stop_runlists(&mut card, true);
+    let mut pending = None;
+    let stopped = stop_runlists(&mut card, &mut pending);
+    assert_eq!(pending, None);
     assert!(!stopped.pause.paused);
     assert_eq!((stopped.due, stopped.preempted), (0, 0));
     assert_eq!(card.writes, []);
@@ -195,6 +198,28 @@ fn without_the_device_table_nothing_is_written() {
 fn refused_preempt_keeps_due_separate_from_preempted() {
     let mut card = Card::new(Some(0));
     card.fail_preempt = Some(1);
-    let stopped = stop_runlists(&mut card, true);
+    let mut pending = None;
+    let stopped = stop_runlists(&mut card, &mut pending);
     assert_eq!((stopped.due, stopped.preempted), (0x1fff, 0x1ffe));
+    assert_eq!(look(&mut card, 2).0.at_ns, None);
+    card.fail_preempt = None;
+    card.writes.clear();
+    card.table_lost = true;
+    assert_eq!(stop_runlists(&mut card, &mut pending).due, 0);
+    assert_eq!(pending, Some(1));
+    card.table_lost = false;
+    let retry = stop_runlists(&mut card, &mut pending);
+    assert_eq!((retry.due, retry.preempted), (1, 1));
+    assert_eq!(card.writes, [(PREEMPT, 1)]);
+    assert_eq!(look(&mut card, 1).0.at_ns, Some(0));
+    assert_eq!(stop_runlists(&mut card, &mut pending).due, 0);
+}
+
+#[test]
+fn failed_pause_read_preempts_all_known_runlists_even_on_a_later_tick() {
+    let mut card = Card::new(None);
+    card.disabled = u32::MAX;
+    let stopped = stop_runlists(&mut card, &mut Some(0));
+    assert_eq!(stopped.pause.added, None);
+    assert_eq!((stopped.due, stopped.preempted), (0x1fff, 0x1fff));
 }

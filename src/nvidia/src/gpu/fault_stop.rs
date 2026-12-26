@@ -24,22 +24,23 @@ pub struct Stopped {
 /// Pauses every runlist of the card (`NV_PFIFO_SCHED_DISABLE` `0x2630`) and preempts what runs
 /// on them (`NV_PFIFO_PREEMPT` `0x2638`), one runlist per write, with graphics runlist 0 last.
 /// Called on every tick while the fault holds so any runlist re-enabled elsewhere is paused and
-/// preempted again. `first` preempts even runlists that were already paused before this call.
-pub fn stop_runlists(io: &mut impl RegisterIo, first: bool) -> Stopped {
+/// preempted again. Start each fault with `pending = None` to include already paused runlists.
+/// Keep it across ticks to retry refused writes, including across an unreadable device table.
+/// stock divergence SD-322.
+pub fn stop_runlists(io: &mut impl RegisterIo, pending: &mut Option<u32>) -> Stopped {
     let pause = pause_gv100_runlists(io);
     // Without the card's device table nothing is known to be a runlist: no write.
     let runlists = pause.runlists.unwrap_or(0);
-    let due = if first {
-        runlists
-    } else {
-        pause.added.unwrap_or(runlists)
-    };
+    let due = (pending.unwrap_or(runlists) & runlists) | pause.added.unwrap_or(runlists);
     let mut preempted = 0;
     for runlist in (0..u32::BITS).rev() {
         let bit = 1 << runlist;
         if due & bit != 0 && io.write32(PREEMPT, bit).is_ok() {
             preempted |= bit;
         }
+    }
+    if pause.runlists.is_some() {
+        *pending = Some(due & !preempted);
     }
     Stopped {
         pause,
