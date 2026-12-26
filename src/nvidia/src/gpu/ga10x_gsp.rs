@@ -4103,6 +4103,8 @@ fn for_each_boot_registry_entry<F: FnMut(&'static [u8], u32)>(
     if opts.enable_dyn_bar1_p2p {
         f(b"RMDynBar1P2PEnable\0", 1);
         f(b"RMDisableFeatureDisablement\0", 1);
+        // 2 = NV_REG_STR_RM_FORCE_P2P_TYPE_NVLINK (nvrm_registry.h:1066), not BAR1 P2P: stock reads it on CPU-RM
+        // only (kernel_bif.c:770), where 2 keeps NVLink P2P (p2p_caps.c:138/190); see `pack_unlock_registry`
         f(b"RMForceP2PType\0", 2);
     }
     if opts.unpriv_profiling {
@@ -4130,7 +4132,7 @@ pub fn populate_boot_registry(
 }
 
 /// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
-/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
+/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType` (2 = NVLink, not BAR1),
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
 ///
 /// `RmLogonRC` is stock's `nv-reg.h` default (`NV_DEFINE_REG_ENTRY(__NV_RM_LOGON_RC, 1)`), which stock CPU-RM sends
