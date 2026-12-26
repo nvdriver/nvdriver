@@ -2256,6 +2256,40 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("digest mismatch", proc.stderr)
 
+            # Overlapping or repeated payload ranges are rejected (prevents hash amplification).
+            first_off, = struct.unpack_from("<I", valid_blob, 48 + 24)
+            second_off, = struct.unpack_from("<I", valid_blob, 48 + 64 + 24)
+            for label, patch in (
+                ("identical_range", lambda b: struct.pack_into("<I", b, 48 + 64 + 24, first_off)),
+                ("partial_overlap", lambda b: struct.pack_into("<I", b, 48 + 16, second_off - first_off + 2)),
+            ):
+                with self.subTest(overlap=label):
+                    bad = bytearray(valid_blob)
+                    patch(bad)
+                    if label == "partial_overlap":
+                        struct.pack_into("<I", bad, 48 + 12, second_off - first_off + 2)
+                    pack.write_bytes(bytes(bad))
+                    with self.assertRaisesRegex(SystemExit, "overlapping payload ranges"):
+                        mod.verify_pack(pack, "gp104-runtime")
+
+            # Header and record-table structural validation edge cases.
+            for label, patch, expected_msg in (
+                ("bad_magic", lambda b: b.__setitem__(slice(0, 8), b"BADMAGIC"), "bad magic"),
+                ("bad_version", lambda b: struct.pack_into("<I", b, 8, 2), "version or source digest"),
+                ("bad_source_digest", lambda b: b.__setitem__(16, b[16] ^ 0xff), "version or source digest"),
+                ("zero_count", lambda b: struct.pack_into("<I", b, 12, 0), "invalid record count"),
+                ("nonzero_reserved", lambda b: struct.pack_into("<I", b, 48 + 28, 1), "invalid record header"),
+                ("misaligned_offset", lambda b: struct.pack_into("<I", b, 48 + 24, first_off + 4), "invalid record header"),
+                ("offset_in_table", lambda b: struct.pack_into("<I", b, 48 + 24, 48), "invalid record header"),
+                ("payload_overflow", lambda b: struct.pack_into("<I", b, 48 + 16, len(b)), "payload overflow"),
+            ):
+                with self.subTest(header_case=label):
+                    bad = bytearray(valid_blob)
+                    patch(bad)
+                    pack.write_bytes(bytes(bad))
+                    with self.assertRaisesRegex(SystemExit, expected_msg):
+                        mod.verify_pack(pack, "gp104-runtime")
+
 
 # TestDevLoopScripts mostly waits on the one-second polls of the scripts it runs, and each test has its own temporary tree, so its tests run in a thread pool.
 # The slowest are submitted first, so that a free worker always takes the longest one left; a stale list only costs time.

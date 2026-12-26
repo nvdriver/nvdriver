@@ -312,6 +312,7 @@ def verify_pack(pack_path: Path, family: str) -> None:
     seen_bundles = set()
     seen_tagged = set()
     seen_descriptors = set()
+    payload_ranges = []
     for index in range(count):
         off = 48 + 64 * index
         descriptor_id, bundle, tag, decoded_size, stored_bytes, flags, pay_off, reserved = (
@@ -333,13 +334,27 @@ def verify_pack(pack_path: Path, family: str) -> None:
             raise SystemExit(
                 f"firmware pack duplicate descriptor {descriptor_id:#x} at {index}: {pack_path}"
             )
-        payload = blob[pay_off : pay_off + stored_bytes]
-        if hashlib.sha256(payload).digest() != stored_sha256:
-            raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
+        payload_ranges.append((pay_off, pay_off + stored_bytes, index, stored_sha256))
         if bundle != 0:
             seen_bundles.add(bundle)
             seen_tagged.add((bundle, tag))
         seen_descriptors.add(descriptor_id)
+    # Reject overlapping or repeated payload ranges before hashing so malformed
+    # packs cannot amplify SHA-256 work by up to MAX_RECORDS times the file size.
+    payload_ranges.sort()
+    prev_end = 0
+    prev_index = -1
+    for start, end, index, _ in payload_ranges:
+        if start < prev_end:
+            raise SystemExit(
+                f"firmware pack overlapping payload ranges at {prev_index} and {index}: {pack_path}"
+            )
+        prev_end = end
+        prev_index = index
+    view = memoryview(blob)
+    for start, end, index, stored_sha256 in payload_ranges:
+        if hashlib.sha256(view[start:end]).digest() != stored_sha256:
+            raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
     missing_bundles = sorted(expected_bundles - seen_bundles)
     # Match Pack::descriptor(), which looks up by descriptor ID regardless of
     # whether the extractor emitted it via a bundle (e.g. gp100 0x114f6b0/0x114f6c8).
