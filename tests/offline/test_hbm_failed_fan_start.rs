@@ -104,7 +104,7 @@ struct Open {
 
 const FAILED: Open = Open {
     goes_on: false,
-    precharged: true,
+    precharged: false,
     requested: 0,
     inherited: false,
     survey_fails: false,
@@ -140,16 +140,12 @@ fn a_failed_fan_start_writes_no_memory_clock() {
 }
 
 #[test]
-fn a_failed_fan_start_still_restores_a_clock_that_an_earlier_runtime_left_unknown() {
-    let unknown = HbmOutcome::ClockUnknown as u32;
+fn a_failed_fan_start_leaves_an_unknown_clock_without_writes_until_confirmed() {
     for requested in [0, 78] {
-        let open = Open { requested, inherited: true, ..FAILED };
-        assert_eq!(run(open), (vec![(HBMPLL_COEFF_MC, STOCK)], false, vec![]));
-        let open = Open { requested, inherited: true, lose_lock_on_write: true, ..FAILED };
-        assert_eq!(run(open), (vec![(HBMPLL_COEFF_MC, STOCK)], true, vec![(unknown, 65)]));
-        // Without a baseline there is nothing to restore, and the clock stays unknown.
-        let open = Open { requested, inherited: true, survey_fails: true, ..FAILED };
-        assert_eq!(run(open), (vec![], true, vec![]));
+        for survey_fails in [false, true] {
+            let open = Open { requested, inherited: true, survey_fails, lose_lock_on_write: true, ..FAILED };
+            assert_eq!(run(open), (vec![], survey_fails, vec![]));
+        }
     }
 }
 
@@ -171,120 +167,93 @@ fn an_unconfirmed_precharge_writes_no_memory_clock_until_the_next_start() {
 fn a_successful_start_and_its_close_write_as_before() {
     let (disabled, unlocked) = (HbmOutcome::Disabled as u32, HbmOutcome::Unlocked as u32);
     for inherited in [false, true] {
-        let open = Open { goes_on: true, inherited, ..FAILED };
+        let open = Open { goes_on: true, precharged: true, inherited, ..FAILED };
         assert_eq!(run(open), (vec![(HBMPLL_COEFF_MC, STOCK)], false, vec![(disabled, 0)]));
-        let open = Open { goes_on: true, inherited, requested: 78, ..FAILED };
+        let open = Open { goes_on: true, precharged: true, inherited, requested: 78, ..FAILED };
         let writes = vec![(HBMPLL_COEFF_MC, RAISED), (HBMPLL_COEFF_MC, STOCK)];
         assert_eq!(run(open), (writes, false, vec![(unlocked, 78)]));
     }
 }
 
-mod bar1_bringup {
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum RuntimeHoldError { Startup(i32) }
-}
+mod bar1_bringup { #[derive(Debug, PartialEq, Eq)] pub enum RuntimeHoldError { Startup(i32) } }
 
 fn failed_restore() -> LockedGpuRegisters {
     (REQUESTED.set(78), UNKNOWN.set(false), LOGS.take());
-    let mut regs = LockedGpuRegisters::with_stock_clock();
-    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert_eq!(regs.writes, [(HBMPLL_COEFF_MC, RAISED)]);
-    // Fail the canary before the teardown writes, leaving the raised clock on the card.
-    regs.gpu.boot0 = 0xbadf_1100;
-    runtime_hbm_teardown(&mut regs, &mut session);
-    assert!(UNKNOWN.get() && regs.gpu.coeff[0] == RAISED);
-    regs.writes.clear();
-    regs
+    let mut r = LockedGpuRegisters::with_stock_clock();
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
+    assert_eq!(r.writes, [(HBMPLL_COEFF_MC, RAISED)]);
+    r.gpu.boot0 = 0xbadf_1100; runtime_hbm_teardown(&mut r, &mut s);
+    assert!(UNKNOWN.get() && r.gpu.coeff[0] == RAISED); r.writes.clear(); r
 }
 
 #[test]
 fn retained_clock_recovers_waits_and_keeps_baseline() {
     let w = |c| (HBMPLL_COEFF_MC, c);
-    // Zero request on a healthy reopen restores the factory baseline and clears retained state.
-    let mut regs = failed_restore();
-    (regs.gpu.boot0, _) = (BOOT0_GV100, REQUESTED.set(0));
-    let (mut s, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert_eq!((s.baseline, regs.retained, regs.writes.as_slice()), (Some(HbmCoeff(STOCK)), None, &[w(STOCK)][..]));
-    runtime_hbm_teardown(&mut regs, &mut s);
-    assert!(!UNKNOWN.get() && regs.gpu.coeff[0] == STOCK);
-
-    // A failed canary recovery keeps the saved clock; once healthy, 82 restores STOCK first.
-    let mut regs = failed_restore();
-    REQUESTED.set(82);
-    let (mut s, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert!(s.write_inhibited() && !s.is_clock_verified(true) && regs.writes.is_empty());
-    runtime_hbm_teardown(&mut regs, &mut s);
-    assert_eq!(regs.retained, Some(HbmCoeff(STOCK)));
-    regs.gpu.boot0 = BOOT0_GV100;
-    let (mut s, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert_eq!(regs.writes, [w(STOCK), w(HbmCoeff(STOCK).with_ndiv(82).0)]);
-    runtime_hbm_teardown(&mut regs, &mut s);
-    assert!(!UNKNOWN.get() && regs.gpu.coeff[0] == STOCK);
-
-    // Unconfirmed precharge keeps retained; a failed fan start still restores on teardown.
-    let mut regs = failed_restore();
-    regs.gpu.boot0 = BOOT0_GV100;
-    let (mut s, _) = runtime_hbm_startup(&mut regs, true, false);
-    runtime_hbm_teardown(&mut regs, &mut s);
-    assert!(regs.writes.is_empty() && regs.retained == Some(HbmCoeff(STOCK)));
-    let (mut s, _) = runtime_hbm_startup(&mut regs, false, true);
-    assert!(regs.writes.is_empty());
-    runtime_hbm_teardown(&mut regs, &mut s);
-    assert_eq!((regs.writes.as_slice(), regs.retained, UNKNOWN.get()), (&[w(STOCK)][..], None, false));
-
-    // A failed lock on the startup retry refuses work (-5) and keeps the saved clock across teardown.
-    let mut regs = failed_restore();
-    (regs.gpu.boot0, regs.lose_lock_on_write) = (BOOT0_GV100, true);
-    REQUESTED.set(82);
-    let (mut s, _) = runtime_hbm_startup(&mut regs, true, true);
-    let mut res = Ok(());
-    assert!(!hbm_work_allowed(&s, &mut res) && res == Err(bar1_bringup::RuntimeHoldError::Startup(-5)));
-    assert_eq!(regs.writes, [w(STOCK)]);
-    runtime_hbm_teardown(&mut regs, &mut s);
-    assert_eq!((regs.writes.as_slice(), regs.retained, UNKNOWN.get()), (&[w(STOCK), w(STOCK)][..], Some(HbmCoeff(STOCK)), true));
+    // Zero request on a healthy reopen restores factory baseline and clears retained state.
+    let mut r = failed_restore(); (r.gpu.boot0, _) = (BOOT0_GV100, REQUESTED.set(0));
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
+    assert_eq!((s.baseline, r.retained, r.writes.as_slice()), (Some(HbmCoeff(STOCK)), None, &[w(STOCK)][..]));
+    runtime_hbm_teardown(&mut r, &mut s); assert!(!UNKNOWN.get() && r.gpu.coeff[0] == STOCK);
+    // Failed canary recovery keeps saved clock; once healthy, 82 restores STOCK first.
+    let mut r = failed_restore(); REQUESTED.set(82);
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
+    assert!(s.write_inhibited() && !s.is_clock_verified(true) && r.writes.is_empty());
+    runtime_hbm_teardown(&mut r, &mut s); assert_eq!(r.retained, Some(HbmCoeff(STOCK)));
+    r.gpu.boot0 = BOOT0_GV100;
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
+    assert_eq!(r.writes, [w(STOCK), w(HbmCoeff(STOCK).with_ndiv(82).0)]);
+    runtime_hbm_teardown(&mut r, &mut s); assert!(!UNKNOWN.get() && r.gpu.coeff[0] == STOCK);
+    // Unconfirmed precharge and failed fan starts make zero writes and keep retained + unknown
+    // until a later confirmed start restores STOCK first.
+    let mut r = failed_restore(); r.gpu.boot0 = BOOT0_GV100;
+    for goes_on in [true, false] {
+        let (mut s, _) = runtime_hbm_startup(&mut r, goes_on, false);
+        assert!(!hbm_work_allowed(&s, &r, &mut Ok(())));
+        runtime_hbm_teardown(&mut r, &mut s);
+        assert!(r.writes.is_empty() && r.retained == Some(HbmCoeff(STOCK)) && UNKNOWN.get());
+    }
+    REQUESTED.set(72);
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
+    assert_eq!(r.writes, [w(STOCK), w(HbmCoeff(STOCK).with_ndiv(72).0)]);
+    runtime_hbm_teardown(&mut r, &mut s);
+    assert_eq!((r.retained, UNKNOWN.get(), r.gpu.coeff[0]), (None, false, STOCK));
+    // Failed lock on startup retry refuses work (-5) and keeps saved clock across teardown.
+    let mut r = failed_restore(); (r.gpu.boot0, r.lose_lock_on_write) = (BOOT0_GV100, true); REQUESTED.set(82);
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true); let mut res = Ok(());
+    assert!(!hbm_work_allowed(&s, &r, &mut res) && res == Err(bar1_bringup::RuntimeHoldError::Startup(-5)) && r.writes == [w(STOCK)]);
+    runtime_hbm_teardown(&mut r, &mut s);
+    assert_eq!((r.writes.as_slice(), r.retained, UNKNOWN.get()), (&[w(STOCK), w(STOCK)][..], Some(HbmCoeff(STOCK)), true));
 }
 
 #[test]
 fn unverified_clock_and_reopen_refuse_work_but_survey_refusal_allows_it() {
     (REQUESTED.set(78), UNKNOWN.set(false));
-    let mut regs = LockedGpuRegisters::with_stock_clock();
-    regs.gpu.cfg[3] = 0;
-    let (s, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert!(regs.writes.is_empty() && hbm_work_allowed(&s, &mut Ok(())));
-
-    let mut regs = LockedGpuRegisters::with_stock_clock();
-    regs.lose_lock_on_write = true;
-    let (mut s, _) = runtime_hbm_startup(&mut regs, true, true);
-    let mut res = Ok(());
-    assert_eq!(regs.writes, [(HBMPLL_COEFF_MC, RAISED), (HBMPLL_COEFF_MC, STOCK)]);
-    assert!(!hbm_work_allowed(&s, &mut res) && res == Err(bar1_bringup::RuntimeHoldError::Startup(-5)));
-    runtime_hbm_teardown(&mut regs, &mut s);
-    assert!(UNKNOWN.get() && regs.retained == Some(HbmCoeff(STOCK)));
-    let (s, _) = runtime_hbm_startup(&mut regs, true, false);
-    assert!(!hbm_work_allowed(&s, &mut Ok(())));
-    regs.retained = None;
-    let (s, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert!(!hbm_work_allowed(&s, &mut Ok(())));
+    let mut r = LockedGpuRegisters::with_stock_clock(); r.gpu.cfg[3] = 0;
+    let (s, _) = runtime_hbm_startup(&mut r, true, true);
+    assert!(r.writes.is_empty() && hbm_work_allowed(&s, &r, &mut Ok(())));
+    let mut r = LockedGpuRegisters::with_stock_clock(); r.lose_lock_on_write = true;
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true); let mut res = Ok(());
+    assert!(r.writes == [(HBMPLL_COEFF_MC, RAISED), (HBMPLL_COEFF_MC, STOCK)] && !hbm_work_allowed(&s, &r, &mut res) && res == Err(bar1_bringup::RuntimeHoldError::Startup(-5)));
+    runtime_hbm_teardown(&mut r, &mut s); assert!(UNKNOWN.get() && r.retained == Some(HbmCoeff(STOCK)));
+    assert!(!hbm_work_allowed(&runtime_hbm_startup(&mut r, true, false).0, &r, &mut Ok(())));
+    r.retained = None;
+    assert!(!hbm_work_allowed(&runtime_hbm_startup(&mut r, true, true).0, &r, &mut Ok(())));
     UNKNOWN.set(false);
 }
 
 #[test]
 fn after_a_verified_restore_only_a_new_failed_clock_change_refuses_work() {
-    let survey_fails = |regs: &mut LockedGpuRegisters| regs.gpu.boot0 = 0xbadf_1100;
-    let fuses_fail = |regs: &mut LockedGpuRegisters| regs.gpu.fbio_fuse = 0xbadf_1100;
-    let lock_fails = |regs: &mut LockedGpuRegisters| regs.lose_lock_on_write = true;
-    let faults: [(u8, fn(&mut LockedGpuRegisters), bool, bool); 5] = [
-        (0, survey_fails, true, false), (78, survey_fails, true, false),
-        (0, fuses_fail, true, true), (78, fuses_fail, true, true), (78, lock_fails, false, false),
+    let f: [(u8, fn(&mut LockedGpuRegisters), bool, bool); 5] = [
+        (0, |r| r.gpu.boot0 = 0xbadf_1100, true, false), (78, |r| r.gpu.boot0 = 0xbadf_1100, true, false),
+        (0, |r| r.gpu.fbio_fuse = 0xbadf_1100, true, true), (78, |r| r.gpu.fbio_fuse = 0xbadf_1100, true, true),
+        (78, |r| r.lose_lock_on_write = true, false, false),
     ];
-    for (requested, fault, allowed, restored) in faults {
-        let mut regs = failed_restore();
-        (regs.gpu.boot0, regs.after_restore) = (BOOT0_GV100, Some(fault));
-        REQUESTED.set(requested);
-        let (mut s, _) = runtime_hbm_startup(&mut regs, true, true);
-        assert!(regs.after_restore.is_none() && regs.writes[0] == (HBMPLL_COEFF_MC, STOCK));
-        assert_eq!((regs.writes.len(), hbm_work_allowed(&s, &mut Ok(()))), (if allowed { 1 } else { 3 }, allowed));
-        runtime_hbm_teardown(&mut regs, &mut s);
-        assert_eq!((UNKNOWN.get(), regs.retained), (!restored, (!restored).then_some(HbmCoeff(STOCK))));
+    for (req, fault, ok, restored) in f {
+        let mut r = failed_restore(); (r.gpu.boot0, r.after_restore) = (BOOT0_GV100, Some(fault)); REQUESTED.set(req);
+        let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
+        assert!(r.after_restore.is_none() && r.writes[0] == (HBMPLL_COEFF_MC, STOCK));
+        assert_eq!((r.writes.len(), hbm_work_allowed(&s, &r, &mut Ok(()))), (if ok { 1 } else { 3 }, ok));
+        runtime_hbm_teardown(&mut r, &mut s);
+        assert_eq!((UNKNOWN.get(), r.retained), (!restored, (!restored).then_some(HbmCoeff(STOCK))));
     }
 }

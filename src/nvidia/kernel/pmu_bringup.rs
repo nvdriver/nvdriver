@@ -3161,9 +3161,9 @@ fn run_runtime_engines(
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
                                 // SAFETY: the locked registers hold a live PCI lease.
                                 let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                                let hbm_verified = tick_aux.hbm_session.is_clock_verified(
-                                    crate::rmapi_node::hbm_clock_unknown(gpu_id),
-                                );
+                                let hbm_unknown = crate::rmapi_node::hbm_clock_unknown(gpu_id);
+                                let hbm_verified = tick_aux.hbm_session.is_clock_verified(hbm_unknown)
+                                    && io.registers.retained_gv100_hbm().is_none();
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, p0_state.tick_budget());
@@ -5171,7 +5171,7 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
-    let precharged = !goes_on || runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    let precharged = goes_on && runtime_hbm_precharge(io, (xve_id >> 16) as u16);
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
@@ -5621,8 +5621,8 @@ fn runtime_hbm_startup(
     let (mut hbm_session, mut init_hbm_st) = HbmSession::begin(registers, first_target, delay);
     if let (true, Some(base)) = (precharged, retained) {
         hbm_session.baseline = Some(base);
-        // A failed fan start leaves recovery to teardown. A successful start restores
-        // the original coefficient before applying any new request.
+        // Precharge is only confirmed on starts that go on; restore the original
+        // coefficient before applying any new request.
         if goes_on {
             if hbm_session.restore(registers, delay) {
                 registers.set_retained_gv100_hbm(None);
@@ -5693,7 +5693,8 @@ fn runtime_hbm_teardown(
         }
         restored
     } else {
-        hbm_session.is_clock_verified(inherited_clock_unknown)
+        registers.retained_gv100_hbm().is_none()
+            && hbm_session.is_clock_verified(inherited_clock_unknown)
     };
     crate::rmapi_node::set_hbm_clock_unknown(teardown_gpu_id, !hbm_verified);
     if hbm_verified
