@@ -4790,7 +4790,7 @@ mod pm_verify_tests {
     #[test]
     fn a_region_that_cannot_be_released_is_in_the_log() {
         use crate::gp100_signed_gr::tests::{log_lines, take_stop, Files};
-        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, PCIE_16GB);
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
         let lease = gpu.lease();
         let retire = || {
             log_lines();
@@ -4812,7 +4812,7 @@ mod pm_verify_tests {
     fn a_stopped_gp100_is_not_started() {
         use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
         let _pool = crate::rmapi_node::lock_test_engine_pool();
-        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, PCIE_16GB);
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, PCIE_16GB);
         let (lease, before) = (gpu.lease(), gpu.writes());
         let refused = crate::gp100_signed_gr::tests::with_test_stop(gpu.pci, || {
             super::boot_maxwell_pascal_pre_gsp(&lease, profile_for_chip(ChipId::Gp100), 1, true)
