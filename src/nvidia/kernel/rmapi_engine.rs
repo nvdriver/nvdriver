@@ -13620,9 +13620,11 @@ impl Engine for LiveEnginePool {
         // Also while no copy can start (`copy_ready`): an earlier one may still hold memory that can go.
         let copies = crate::ga10x::get(gpu).is_some()
             || self.by_gpu(gpu).is_some_and(|e| e.arch_mode == EngineArchMode::VoltaGv100);
+        if !copies {
+            return None;
+        }
         // SAFETY: `nv_rs_rmapi_gtt_evict_enabled` reads a read-mostly module parameter boolean from the C shim.
-        let gtt_evict = unsafe { nv_rs_rmapi_gtt_evict_enabled() };
-        if copies && gtt_evict {
+        if unsafe { nv_rs_rmapi_gtt_evict_enabled() } {
             Some(self)
         } else {
             None
