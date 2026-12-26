@@ -141,7 +141,6 @@ unsafe extern "C" {
         cfg1: u32,
         cfg2: u32,
     );
-    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
 }
 
