@@ -387,14 +387,18 @@ a new entry starts at SD-26.
 
 ## Clocks and P0 Restore
 
-### SD-281: GV100 client clock-domain info reports unlinked voltage/frequency point indices
+### SD-281: the clock-domain info of a GV100 names no voltage/frequency points
 
-- **Stock:** On 580.178.04, _nv019506rm (0x18e813..0x18e818) initializes both indices to 0xff. _nv012322rm (0x18e0b0..0x18e195) replaces them when client voltage/frequency points are linked. _nv012317rm (0x18eea8..0x18eeb5) returns both bytes in command 0x20809029.
-- **nvdriver:** The two GV100 client clock domains return 0xff for both indices. The driver has no GV100 client voltage/frequency point list for command 0x2080902b.
-- **Why:** The read-only NVML clock-offset queries use the domain identities and the offset ranges, without reading the point indices (580.178.04 NVML 0x1043c8..0x104421 and 0x1051a7..0x105255).
-- **Stock's likely reason:** guess: a caller can use the linked indices to look up the endpoints of a domain's voltage/frequency curve.
-- **Suspect it when:** a raw client clock-domain query reports unlinked endpoints on a GV100 where stock has linked points.
-- **Code:** src/nvidia/src/gpu/gsp_clk_offset.rs (gv100_clk_domains_info, stock divergence SD-281).
+- **Stock:** `0x20809029` gives two indices per clock domain into a list of voltage/frequency points. `_nv019506rm` sets
+  both to `0xff` (`0x18e813`), `_nv012322rm` replaces them when points are linked (`0x18e0b0` to `0x18e195`), and
+  `_nv012317rm` puts them into the reply (`0x18eea8`).
+- **nvdriver:** both indices are always `0xff`.
+- **Why:** nvdriver has no such list for a GV100 (`0x2080902b`), and NVML's clock-offset calls do not read the indices
+  (`libnvidia-ml.so.580.178.04`, `0x104478` to `0x1044d1` and `0x105257` to `0x105305`).
+- **Stock's likely reason:** guess: with them a caller can look up a domain's voltage/frequency curve.
+- **Suspect it when:** a program that sends `0x20809029` itself finds no voltage/frequency points for a clock on a GV100
+  where stock names some.
+- **Code:** `src/nvidia/src/gpu/gsp_clk_offset.rs` (`gv100_clk_domains_info`).
 - **Status:** open.
 
 ### SD-43 — Final post-Phase-3 `LDIV_0/1` and settled `VID0_PWM_0/1` readback in `restore_gv100_p0`
