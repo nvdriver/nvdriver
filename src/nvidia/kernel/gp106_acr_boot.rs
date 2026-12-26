@@ -2036,19 +2036,23 @@ pub(crate) fn prepare_gp106_acr_preconditions(
     restore_flush_address_register(guard, &notes, flush_word)
 }
 
-/// Validates any present standalone `ucode_unload.bin` before touching hardware
-/// even when a packed unload image is also available: retirement and recovery always
-/// prefer a present standalone image and propagate parse errors rather than falling
-/// back to packed unload. Only permits falling back to packed unload when standalone
-/// `ucode_unload.bin` is absent.
+/// Validates any present standalone `ucode_unload.bin` (and rejects non-`-ENOENT`
+/// standalone unload acquisition errors) before touching hardware even when a packed
+/// unload image is also available: retirement and recovery always prefer a present
+/// standalone image and propagate parse or acquisition errors rather than falling back
+/// to packed unload. Only permits falling back to packed unload when standalone
+/// `ucode_unload.bin` is genuinely absent (`-ENOENT`).
 fn validate_standalone_unload_if_present(
     unload_blob: Option<&[u8]>,
+    unload_err: i32,
     has_pack_unload: bool,
     debug_mode: bool,
 ) -> Result<(), i32> {
     if let Some(blob) = unload_blob {
         let _ = prepare_hs_bin(blob, debug_mode)?;
         Ok(())
+    } else if unload_err != -2 {
+        Err(unload_err)
     } else if has_pack_unload {
         Ok(())
     } else {
@@ -2179,7 +2183,8 @@ pub(crate) fn run_stage1_acr(
     let unload_hs = if need_unload {
         Some(
             prepare_hs_bin(
-                fw.bytes(FW_ACR_UNLOAD).ok_or(Stage1Error::stopped(-2))?,
+                fw.bytes(FW_ACR_UNLOAD)
+                    .ok_or(Stage1Error::stopped(fw.unload_err))?,
                 debug_mode,
             )
             .map_err(Stage1Error::stopped)?,
@@ -2187,6 +2192,7 @@ pub(crate) fn run_stage1_acr(
     } else {
         validate_standalone_unload_if_present(
             fw.bytes(FW_ACR_UNLOAD),
+            fw.unload_err,
             has_pack_unload,
             debug_mode,
         )
@@ -2939,16 +2945,22 @@ pub(crate) mod tests {
         // Corrupt standalone `ucode_unload.bin` must fail pre-mutation validation even
         // when packed unload is available, because retirement prefers standalone unload.
         assert_eq!(
-            validate_standalone_unload_if_present(Some(&[0u8; 16]), true, false),
+            validate_standalone_unload_if_present(Some(&[0u8; 16]), 0, true, false),
             Err(-22)
         );
-        // Absent standalone unload is allowed only when packed unload is available.
+        // Non-`-ENOENT` standalone acquisition error (e.g. `-EIO`) must fail pre-mutation
+        // validation even when packed unload is available, matching retirement's policy.
         assert_eq!(
-            validate_standalone_unload_if_present(None, true, false),
+            validate_standalone_unload_if_present(None, -5, true, false),
+            Err(-5)
+        );
+        // Genuine `-ENOENT` absence is allowed only when packed unload is available.
+        assert_eq!(
+            validate_standalone_unload_if_present(None, -2, true, false),
             Ok(())
         );
         assert_eq!(
-            validate_standalone_unload_if_present(None, false, false),
+            validate_standalone_unload_if_present(None, -2, false, false),
             Err(-2)
         );
     }
