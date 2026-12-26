@@ -3149,7 +3149,7 @@ pub struct GpuFacts {
     pub bios_version_read: bool,
     /// Per-board P0 / Boost clock ratings parsed from PROM VBIOS (`BIT 'C'` + `BIT 'P'`).
     pub vbios_clocks: Option<crate::rmapi::nvml_ctrl::VbiosP0Clocks>,
-    /// Tesla P40 and P4 only ([`GpuFacts::refresh_tesla_clocks`]).
+    /// Cached Tesla P40/P4 clocks or GV100 P-state rows.
     pub vbios_tesla_clocks: Option<&'static crate::rmapi::nvml_ctrl::VbiosTeslaClocks>,
     /// Live `NV_THERM` threshold registers (`0x20054`, `0x204a0`, `0x2070c`, `0x20714`, `0x20718`)
     /// read after Devinit on Pascal/Volta (`0x20808546`); `None` falls back to board constants.
@@ -4053,8 +4053,12 @@ impl GpuFacts {
         self.vbios_tesla_clocks = None;
         if self.has_tesla_clocks() {
             crate::rmapi::nvml_ctrl::read_prom_vbios_tesla_clocks(try_rd32, slot);
-            self.vbios_tesla_clocks = Some(slot);
+        } else if self.is_gv100() {
+            crate::rmapi::nvml_ctrl::read_prom_gv100_pstates(try_rd32, slot);
+        } else {
+            return;
         }
+        self.vbios_tesla_clocks = Some(slot);
     }
 
     /// Whether this board answers `0x20809001`, `0x20809004`, `0x20809019`, `0x20809064`,
@@ -16188,11 +16192,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 use crate::rmapi::nvml_ctrl as nvml;
                 nvml::perf_vpstates_info_no_customer_boost(gpu.vbios_clocks, params)
             }
-            CMD_PERF_VPSTATES_GET_INFO => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_info_with_clocks(gpu.vbios_clocks, params)
+            CMD_PERF_VPSTATES_GET_INFO | CMD_PERF_VPSTATES_GET_CONTROL => {
+                crate::rmapi::nvml_ctrl::perf_vpstates_with_clocks(
+                    gpu.vbios_clocks,
+                    method.id == CMD_PERF_VPSTATES_GET_INFO,
+                    gpu.is_gv100(),
+                    params,
+                )
             }
-            CMD_PERF_VPSTATES_GET_CONTROL => {
-                crate::rmapi::nvml_ctrl::perf_vpstates_control_with_clocks(gpu.vbios_clocks, params)
+            CMD_PERF_PSTATES_GET_INFO | CMD_PERF_PSTATES_GET_STATUS
+                if gpu.is_gv100() && gpu.vbios_tesla_clocks.is_some_and(|c| c.read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_pstates_gv100(
+                    gpu.vbios_tesla_clocks.unwrap(),
+                    method.id == CMD_PERF_PSTATES_GET_INFO,
+                    params,
+                )
             }
             CMD_PERF_PSTATES_GET_INFO => {
                 use crate::rmapi::nvml_ctrl as nvml;

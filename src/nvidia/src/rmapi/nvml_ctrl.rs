@@ -19,7 +19,7 @@ fn get(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-use crate::le::idx::put_u32 as put;
+use crate::le::idx::{put_u16, put_u32 as put};
 
 #[inline(never)]
 fn apply_words(buf: &mut [u8], words: &[(usize, u32)]) {
@@ -1231,6 +1231,16 @@ pub fn with_factory_oc(
     Some(merged)
 }
 
+fn prom_pstate50_clock(rd: &mut impl FnMut(u64) -> u32, at: u32) -> [u16; 3] {
+    let nominal = prom_u16(rd, at) & 0x3fff;
+    let range = prom_u32(rd, at + 2);
+    [
+        (range & 0x3fff) as u16,
+        ((range >> 14) & 0x3fff) as u16,
+        nominal,
+    ]
+}
+
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables
 /// (`BIT 'C'` Clock Domains 3.0/3.5 `_nv013024rm`/`_nv059905rm`, `BIT 'P'` P-state 5.0
 /// `_nv013091rm`/`_nv013087rm`/`_nv000258rm`, Virtual P-state 2.0 `_nv013055rm`) through
@@ -1308,15 +1318,15 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
                     }
                     if prom_u8(&mut rd32, eo) == 0x0f {
                         let gpc_off = eo + bsz + gpc_idx * csz;
-                        let gpc_w0 = u32::from(prom_u16(&mut rd32, gpc_off)) & 0x3fff;
-                        let gpc_d1 = prom_u32(&mut rd32, gpc_off + 2);
-                        p0_gpc_nom = gpc_w0;
-                        p0_gpc_max = (gpc_d1 >> 14) & 0x3fff;
+                        let [_, max, nominal] =
+                            prom_pstate50_clock(&mut rd32, gpc_off).map(u32::from);
+                        p0_gpc_nom = nominal;
+                        p0_gpc_max = max;
 
                         let mclk_off = eo + bsz + mclk_idx * csz;
-                        let mclk_w0 = u32::from(prom_u16(&mut rd32, mclk_off)) & 0x3fff;
-                        let mclk_d1 = prom_u32(&mut rd32, mclk_off + 2);
-                        p0_mclk_mhz = mclk_w0.max((mclk_d1 >> 14) & 0x3fff);
+                        let [_, max, nominal] =
+                            prom_pstate50_clock(&mut rd32, mclk_off).map(u32::from);
+                        p0_mclk_mhz = nominal.max(max);
                         break;
                     }
                     pi += 1;
@@ -5916,14 +5926,21 @@ fn write_vpstate_clocks(
     slot_stride: usize,
     value_count: usize,
     clocks: VbiosP0Clocks,
+    gv100: bool,
 ) {
     let (base_mhz, boost_mhz, max_mhz, mclk_mhz) = resolve_vpstate_mhz(Some(clocks));
+    // GV100 lists the customer maximum in entry 1 and the turbo clock in entry 3.
+    let (entry_one, entry_three) = if gv100 {
+        (khz_to_mhz_u16(clocks.cuda_max_gpc_khz, max_mhz), boost_mhz)
+    } else {
+        (boost_mhz, max_mhz)
+    };
     let targets = [
         (0usize, 0usize, base_mhz),
         (0usize, 2usize, mclk_mhz),
-        (1usize, 0usize, boost_mhz),
+        (1usize, 0usize, entry_one),
         (2usize, 0usize, base_mhz),
-        (3usize, 0usize, max_mhz),
+        (3usize, 0usize, entry_three),
     ];
     for &(entry, slot, mhz) in &targets {
         let base = first_entry + entry * entry_stride + 6 + slot * slot_stride;
@@ -5962,34 +5979,38 @@ pub fn perf_pstates_status_with_clocks(
     st
 }
 
-/// `0x2080a0a4` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_INFO`, 67396 bytes) scaled to parsed
-/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_vpstates_info`.
-#[inline(never)]
+/// `0x2080a0a4` with VBIOS clocks in the standard VPState order.
 pub fn perf_vpstates_info_with_clocks(
     clocks: Option<VbiosP0Clocks>,
     params: &mut [u8],
 ) -> NvStatus {
-    let st = perf_vpstates_info(params);
-    if st == status::OK
-        && let Some(c) = clocks
-    {
-        write_vpstate_clocks(params, 0x4c, 0x108, 8, 4, c);
-    }
-    st
+    perf_vpstates_with_clocks(clocks, true, false, params)
 }
 
-/// `0x2080a0a6` (`NV2080_CTRL_CMD_PERF_VPSTATES_GET_CONTROL`, 34720 bytes) scaled to parsed
-/// PROM VBIOS P0/VPSTATE clocks when available, falling back to `perf_vpstates_control`.
-#[inline(never)]
+/// `0x2080a0a6` with VBIOS clocks in the standard VPState order.
 pub fn perf_vpstates_control_with_clocks(
     clocks: Option<VbiosP0Clocks>,
     params: &mut [u8],
 ) -> NvStatus {
-    let st = perf_vpstates_control(params);
+    perf_vpstates_with_clocks(clocks, false, false, params)
+}
+
+#[inline(never)]
+pub(crate) fn perf_vpstates_with_clocks(
+    clocks: Option<VbiosP0Clocks>,
+    info: bool,
+    gv100: bool,
+    params: &mut [u8],
+) -> NvStatus {
+    let (st, first, stride, slot, count) = if info {
+        (perf_vpstates_info(params), 0x4c, 0x108, 8, 4)
+    } else {
+        (perf_vpstates_control(params), 0x28, 0x88, 4, 2)
+    };
     if st == status::OK
-        && let Some(c) = clocks
+        && let Some(clocks) = clocks
     {
-        write_vpstate_clocks(params, 0x28, 0x88, 4, 2, c);
+        write_vpstate_clocks(params, first, stride, slot, count, clocks, gv100);
     }
     st
 }
@@ -6115,7 +6136,7 @@ fn put_pstate_rows(
 ) {
     for (index, (flags, first, second)) in rows.enumerate() {
         let entry = base + index * 0x1c;
-        put(params, entry, flags);
+        params[entry] = flags as u8;
         for k in 0..3 {
             put(params, entry + 4 + 8 * k, first[k]);
             put(params, entry + 8 + 8 * k, second[k]);
@@ -6137,6 +6158,79 @@ fn put_vpstate<const N: usize>(
             put16(params, entry + 6 + 2 * (N * domain + k), mhz);
         }
     }
+}
+
+/// GV100 emits the physical P2 and P0 ROM slots. A8 selects the rows using its input mask.
+#[inline(never)]
+pub(crate) fn perf_pstates_gv100(
+    clocks: &VbiosTeslaClocks,
+    info: bool,
+    params: &mut [u8],
+) -> NvStatus {
+    let (size, stride, first_clock) = if info {
+        (14988, 0x1d4, 0x14)
+    } else {
+        (19724, 0x268, 8)
+    };
+    if params.len() < size {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let supported = if clocks.gv100_pstate_flags[0] != 0 {
+        0xc
+    } else {
+        8
+    };
+    let mask = if info { supported } else { get(params, 4) };
+    if mask & !supported != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    if mask == 0 {
+        return status::OK;
+    }
+    params[0] = 4;
+    params[8] = 0x30;
+    if info {
+        put(params, 4, supported);
+    }
+    for index in 0..2 {
+        let slot = 2 + index;
+        if mask & (1 << slot) == 0 {
+            continue;
+        }
+        let base = 0xc + slot * stride;
+        params[base] = 3;
+        if info {
+            put(params, base + 4, 1 << (2 - index * 2));
+            put(
+                params,
+                base + 8,
+                u32::from(clocks.gv100_pstate_flags[index]),
+            );
+            params[base + 0xc] = 0;
+            put_u16(params, base + 0xd, 0x03ff);
+            put_u16(params, base + 0x12, 0xffff);
+        } else {
+            params[base + 1] = 3;
+        }
+        // A8's second programmable limits use the ROM values (stock divergence SD-236).
+        let rows = [5, 6, 5, 6, 6, 6, 3, 5, 3, 3]
+            .into_iter()
+            .enumerate()
+            .map(|(domain, class)| {
+                let limits = if domain == 9 {
+                    [0; 3]
+                } else {
+                    tesla_clock_row(clocks, index, domain)
+                };
+                (
+                    class,
+                    limits,
+                    if info || class != 3 { limits } else { [0; 3] },
+                )
+            });
+        put_pstate_rows(params, base + first_clock, rows);
+    }
+    status::OK
 }
 
 /// `0x2080a0a7` on a Tesla P40 and P4 (14988 bytes): P8 in slot 0 and P0 in slot 3 (stride
@@ -7054,10 +7148,12 @@ pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP
 /// PWRCLK, DISPCLK, PCIEGENCLK.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VbiosTeslaClocks {
+    /// GV100 Info flags for the P2 and P0 records. Zero marks an absent row.
+    pub gv100_pstate_flags: [u16; 2],
     /// The whole set below was read; the other fields mean nothing without it.
     pub read: bool,
-    /// P-state Table 5.0, `[P8, P0][domain][min, max, nominal]`: MHz, or the link generation
-    /// for PCIEGENCLK.
+    /// P-state Table 5.0, `[P8, P0]` on Pascal or `[P2, P0]` on GV100. Each domain
+    /// gives min, max and nominal MHz, or the PCIe generation for PCIEGENCLK.
     pub pstates: [[[u16; 3]; 9]; 2],
     /// Clock Domains table: first | last << 8 clock programming entry; 0 for a fixed domain.
     pub programming: [u16; 9],
@@ -7074,6 +7170,7 @@ pub struct VbiosTeslaClocks {
 impl VbiosTeslaClocks {
     /// Nothing read.
     pub const EMPTY: Self = Self {
+        gv100_pstate_flags: [0; 2],
         read: false,
         pstates: [[[0; 3]; 9]; 2],
         programming: [0; 9],
@@ -7086,6 +7183,7 @@ impl VbiosTeslaClocks {
     /// Clears every field in place. A bulk assignment would become a `memset`, which the
     /// kernel build cannot link; `black_box` keeps each store a scalar one.
     pub fn clear(&mut self) {
+        self.gv100_pstate_flags = [0; 2];
         self.read = core::hint::black_box(false);
         for pstate in &mut self.pstates {
             for domain in pstate {
@@ -7110,6 +7208,51 @@ impl VbiosTeslaClocks {
         }
         self.rail_mask = 0;
     }
+}
+
+/// Reads the GV100 P2 and P0 clock rows into the existing per-GPU PROM cache.
+#[inline(never)]
+pub fn read_prom_gv100_pstates(read: impl FnMut(u64) -> Option<u32>, out: &mut VbiosTeslaClocks) {
+    out.gv100_pstate_flags = [0; 2];
+    let mut status = PromReadStatus::default();
+    let mut rd = status.reader(read);
+    let parsed = (|| {
+        let tables = prom_perf_tables(&mut rd, 4)?;
+        let at = adjust_prom_ptr(
+            tables.perf_table_raw,
+            tables.image0_end,
+            tables.expansion_delta,
+        )?;
+        const HEADER: u32 = 10;
+        const STRIDE: u32 = 3 + 6 * 10;
+        if at + HEADER + 4 * STRIDE > PROM_BYTES
+            || [0x50, 10, 3, 4, 6, 10]
+                .into_iter()
+                .enumerate()
+                .any(|(offset, byte)| prom_u8(&mut rd, at + offset as u32) != byte)
+        {
+            return None;
+        }
+        for (index, level) in [0x0d, 0x0f].into_iter().enumerate() {
+            let row = at + HEADER + (index as u32 + 2) * STRIDE;
+            match prom_u8(&mut rd, row) {
+                0xff if index == 0 => continue,
+                value if value == level => {}
+                _ => return None,
+            }
+            let flags = prom_u8(&mut rd, row + 1);
+            if !matches!(flags, 8 | 12) || prom_u8(&mut rd, row + 2) != 0xff {
+                return None;
+            }
+            out.gv100_pstate_flags[index] = if flags & 4 == 0 { 0x480 } else { 0x400 };
+            for (domain, result) in out.pstates[index].iter_mut().enumerate() {
+                *result = prom_pstate50_clock(&mut rd, row + 3 + domain as u32 * 6);
+            }
+        }
+        (out.gv100_pstate_flags[1] != 0).then_some(())
+    })();
+    drop(rd);
+    out.read = status.finish(parsed).is_some();
 }
 
 /// Reads [`VbiosTeslaClocks`] into `out`, in place: the kernel build cannot link the `memcpy`
@@ -7187,10 +7330,7 @@ pub fn read_prom_vbios_tesla_clocks(
             let state = usize::from(slot != 0);
             for (domain, out_clock) in out.pstates[state].iter_mut().enumerate() {
                 let at = entry + 3 + domain as u32 * 6;
-                let nom = prom_u16(&mut rd32, at) & 0x3fff;
-                let range = prom_u32(&mut rd32, at + 2);
-                let min = (range & 0x3fff) as u16;
-                let max = ((range >> 14) & 0x3fff) as u16;
+                let [min, max, nom] = prom_pstate50_clock(&mut rd32, at);
                 if min == 0 || min > nom || nom > max {
                     return None;
                 }
@@ -12894,6 +13034,37 @@ mod tests {
     }
 
     #[test]
+    fn gv100_pstate_status_uses_the_requested_physical_slots() {
+        let mut prom = prom_with_tokens(6, &[(b'P', 2, 4, 0x300)]);
+        bit_header_at(&mut prom, 0x1b0, 12, 6, 1, true);
+        put(&mut prom, 0x300, 0x400);
+        prom[0x400..0x406].copy_from_slice(&[0x50, 10, 3, 4, 6, 10]);
+        for (slot, level, flags, domain, min, max) in
+            [(2, 0x0d, 8, 0, 135, 1447), (3, 0x0f, 12, 5, 555, 1717)]
+        {
+            let row = 0x40a + slot * 63;
+            prom[row..row + 3].copy_from_slice(&[level, flags, 0xff]);
+            let clock = row + 3 + domain * 6;
+            put_u16(&mut prom, clock, 555);
+            put(&mut prom, clock + 2, min | (max << 14));
+        }
+        let mut clocks = VbiosTeslaClocks::EMPTY;
+        read_prom_gv100_pstates(try_prom_reader(&prom), &mut clocks);
+        assert!(clocks.read);
+        assert_eq!(clocks.gv100_pstate_flags, [0x480, 0x400]);
+        let mut output = std::vec![0; 19724];
+        put(&mut output, 4, 0xc);
+        assert_eq!(perf_pstates_gv100(&clocks, false, &mut output), status::OK);
+        assert_eq!(get(&output, 0x4f0), 1_447_000);
+        assert_eq!(get(&output, 0x7e4), 1_717_000);
+        clocks.gv100_pstate_flags[0] = 0;
+        assert_eq!(
+            perf_pstates_gv100(&clocks, false, &mut output),
+            status::INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
     fn perf_pstate_and_vpstate_with_clocks_scale_to_vbios_and_keep_gv100_baseline() {
         extern crate std;
         let word =
@@ -12969,6 +13140,26 @@ mod tests {
         assert_eq!(gv_stat, p_stat_base);
         assert_eq!(gv_vp_info, vp_info_base);
         assert_eq!(gv_vp_ctrl, vp_ctrl_base);
+
+        let quadro = Some(VbiosP0Clocks {
+            boost_gpc_khz: 1_627_000,
+            cuda_max_gpc_khz: 1_912_000,
+            p0_gpc_max_khz: 2_000_000,
+            base_gpc_khz: 1_132_000,
+            p0_mclk_khz: 850_000,
+        });
+        assert_eq!(
+            perf_vpstates_with_clocks(quadro, true, true, &mut gv_vp_info),
+            status::OK
+        );
+        assert_eq!(
+            perf_vpstates_with_clocks(quadro, false, true, &mut gv_vp_ctrl),
+            status::OK
+        );
+        for (reply, customer, turbo) in [(&gv_vp_info, 0x154, 0x364), (&gv_vp_ctrl, 0xb0, 0x1c0)] {
+            assert_eq!(half(reply, customer + 6), 1912);
+            assert_eq!(half(reply, turbo + 6), 1627);
+        }
 
         // 3. Tesla P4 VBIOS ratings (885.5 / 1113.5 MHz base/boost, 1531 MHz P0 max, 3003 MHz MCLK).
         let p4 = Some(VbiosP0Clocks {

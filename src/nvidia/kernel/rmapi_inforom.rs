@@ -208,7 +208,7 @@ pub(super) unsafe fn activate_tesla_clocks(
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) {
     facts.vbios_tesla_clocks = None;
-    if !facts.has_tesla_clocks() {
+    if !facts.has_tesla_clocks() && !facts.is_gv100() {
         return;
     }
     let Some(function) = function else {

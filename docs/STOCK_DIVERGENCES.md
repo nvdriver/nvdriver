@@ -3236,6 +3236,16 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gv100_clock_steps.rs`, `CMD_PERF_E0_E0A6` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
+### SD-236: GV100 A8 reports the ROM limit in both programmable clock fields
+
+- **Stock:** `_nv050866rm` (`0x8a5454..0x8a5622`) clamps the second programmable limit in `0x2080a0a8` against the live clock program.
+- **nvdriver:** uses the VBIOS limit for both programmable fields. Fixed clocks keep zero in the second field. NVML's P0/P2 results read the first field.
+- **Why:** the query path has the VBIOS values but has no live program ceiling for each domain.
+- **Stock's likely reason:** guess: internal clients need both the board limit and the ceiling of the live clock program.
+- **Suspect it when:** a raw second limit is higher than stock's on a GV100 with a lower live program ceiling.
+- **Code:** `perf_pstates_gv100` in `src/nvidia/src/rmapi/nvml_ctrl.rs` (stock divergence SD-236).
+- **Status:** open.
+
 ### SD-178: the SMs of a GV100 are not numbered in stock's order
 
 - **Stock:** 580.178.04 `_nv033220rm` takes for each SM id the TPC that keeps the load between the GPCs and the PES
