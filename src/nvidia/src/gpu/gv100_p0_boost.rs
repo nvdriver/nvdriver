@@ -3941,10 +3941,12 @@ mod tests {
                 let mut gpu = MockGv100::new(BOOT0_GV100);
                 gpu.regs.insert(base + offset, word);
                 let before = gpu.regs.clone();
+                let mut gpu = Written(gpu, Vec::new(), 0);
                 assert_eq!(locked_ndivs(&mut gpu), Err(base), "{base:#x} + {offset:#x}");
                 let status = boost_gv100_p0(&mut gpu, 172, |_| {});
                 assert_eq!(status, P0BoostStatus::NafllNotReady(base));
-                assert_eq!(gpu.regs, before);
+                assert!(gpu.1.is_empty(), "{base:#x} + {offset:#x}: {:x?}", gpu.1);
+                assert_eq!(gpu.0.regs, before);
             }
         }
     }
