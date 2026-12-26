@@ -4282,15 +4282,10 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ### SD-218: a GV100 uses its VBIOS thermal policy table only if all required reads succeed
-- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C)
-  when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
-- **nvdriver:** the table counts only if all reads needed to decode the table succeeded, it has a policy, and the VBIOS
-  names the board (the five Tesla V100 names bound the short-header fixups, not table acceptance). Otherwise the other
-  VBIOS copy counts, then an earlier start's table; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an
-  offset, and on other chips, thresholds stay raw; offset 0 is used. `bPowerPolicy` is 0 on a GV100.
+- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C) when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
+- **nvdriver:** the table counts only if all reads needed to decode it succeeded, it has a policy, and the VBIOS names the board (the five Tesla V100 names bound the short-header fixups, not acceptance). Otherwise the other VBIOS copy or an earlier start's table counts; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset, and on other chips, thresholds stay raw; offset 0 is used; `bPowerPolicy` is 0 on GV100.
 - **Why:** 255 C less is no temperature; conversion was seen on GV100 only. **Stock's likely reason:** Guess: every board with such thresholds has the table.
-- **Suspect it when:** `nvidia-smi` shows slowdown/shutdown 15 C high or 83 C max on a Quadro.
-- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs`; `src/nvidia/kernel/rmapi_node.rs` (`decode_vbios_thermal_policy`). **Status:** open.
+- **Suspect it when:** `nvidia-smi` shows slowdown/shutdown 15 C high or 83 C max on a Quadro. **Code:** `nvml_ctrl.rs`; `rmapi_node.rs` (`decode_vbios_thermal_policy_for`). **Status:** open.
 
 ### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
 

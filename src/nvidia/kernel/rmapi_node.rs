@@ -4615,40 +4615,28 @@ fn with_live_vbios_thermal_policy(
 
 #[cfg(not(nv_rs_edu_guest))]
 struct VbiosThermalPolicyStorage(crate::nvdec_bringup::Storage);
-
 #[cfg(not(nv_rs_edu_guest))]
 impl VbiosThermalPolicyStorage {
     fn as_ref(&self) -> &nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy {
-        // SAFETY: constructed only by `decode_vbios_thermal_policy` after zero/align/init.
+        // SAFETY: constructed only by `decode_vbios_thermal_policy_for` after zero/align/init.
         unsafe { self.0.pointer.cast().as_ref() }
     }
 }
-
 /// Decodes a GPU's VBIOS Thermal Policy Table into heap scratch outside `nv_rs_rmapi_node_lock`.
-/// The table counts only if all reads needed to decode it succeeded. On a `gv100` it also needs a
-/// policy and a readable board identity (stock divergence SD-218).
 #[cfg(not(nv_rs_edu_guest))]
-fn decode_vbios_thermal_policy(
-    gv100: bool,
-    mut try_rd: impl FnMut(u64) -> Option<u32>,
-) -> Option<VbiosThermalPolicyStorage> {
-    use nv_rs_core::rmapi::nvml_ctrl::{
-        self, read_prom_vbios_thermal_policy_into, reset_vbios_thermal_policy, VbiosThermalPolicy,
-    };
+fn decode_vbios_thermal_policy(try_rd: impl FnMut(u64) -> Option<u32>) -> Option<VbiosThermalPolicyStorage> {
+    decode_vbios_thermal_policy_for(false, false, try_rd)
+}
+/// [`decode_vbios_thermal_policy`] with GV100 board rules (`SD-218`) and BAR0 PRI checking.
+#[cfg(not(nv_rs_edu_guest))]
+fn decode_vbios_thermal_policy_for(gv100: bool, bar0: bool, try_rd: impl FnMut(u64) -> Option<u32>) -> Option<VbiosThermalPolicyStorage> {
+    use nv_rs_core::rmapi::nvml_ctrl::{reset_vbios_thermal_policy, try_read_prom_vbios_thermal_policy_into, VbiosThermalPolicy};
     let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<VbiosThermalPolicy>())
         .filter(|storage| storage.aligned_for::<VbiosThermalPolicy>())?;
     // SAFETY: `scratch` is exclusively owned, sized, and aligned for `VbiosThermalPolicy`.
     let tmp = unsafe { scratch.pointer.cast::<VbiosThermalPolicy>().as_mut() };
     reset_vbios_thermal_policy(tmp);
-    let mut read_failed = false;
-    let mut rd32 = |off| {
-        let word = try_rd(off).filter(|word| !gv100 || word >> 20 != 0xbad);
-        read_failed |= word.is_none();
-        word.unwrap_or(0)
-    };
-    let decoded = read_prom_vbios_thermal_policy_into(&mut rd32, tmp)
-        && (!gv100 || nvml_ctrl::fill_short_thermal_policy_header(&mut rd32, tmp));
-    (!read_failed && decoded).then_some(VbiosThermalPolicyStorage(scratch))
+    try_read_prom_vbios_thermal_policy_into(gv100, gv100 && bar0, try_rd, tmp).then_some(VbiosThermalPolicyStorage(scratch))
 }
 
 /// The temperature limit of the memory in the captured `rom`, if it lowers the power limit.
@@ -4656,7 +4644,7 @@ fn decode_vbios_thermal_policy(
 pub(crate) fn vbios_memory_power_policy(
     rom: &[u8],
 ) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
-    let storage = decode_vbios_thermal_policy(false, |at| {
+    let storage = decode_vbios_thermal_policy(|at| {
         let at = usize::try_from(at.checked_sub(nv_rs_core::gpu::rom::PROM_BASE.into())?).ok()?;
         Some(nv_rs_core::le::idx::u32(rom.get(at..at.checked_add(4)?)?, 0))
     })?;
@@ -6331,9 +6319,9 @@ mod recovery_tests {
         VBIOS_THERMAL_POLICY.clear_all(nv_rs_core::rmapi::nvml_ctrl::reset_vbios_thermal_policy);
 
         // Failed decodes must not produce scratch or claim any owner slot.
-        assert!(decode_vbios_thermal_policy(false, |_| None).is_none());
+        assert!(decode_vbios_thermal_policy(|_| None).is_none());
         let slot50_addr = PROM_BASE + 0x250;
-        assert!(decode_vbios_thermal_policy(false, |addr| {
+        assert!(decode_vbios_thermal_policy(|addr| {
             if addr == slot50_addr {
                 None
             } else {
@@ -6343,7 +6331,7 @@ mod recovery_tests {
         .is_none());
 
         // Genuine zero at BIT 'P' + 0x50 decodes as EMPTY.
-        let storage = decode_vbios_thermal_policy(false, rd_rom).expect("valid empty slot");
+        let storage = decode_vbios_thermal_policy(rd_rom).expect("valid empty slot");
         let empty = storage.as_ref();
         assert_eq!(*empty, VbiosThermalPolicy::EMPTY);
 
@@ -6552,7 +6540,7 @@ mod recovery_tests {
         let mut acpi_page = [0u8; 4096];
         let mut acpi_cache = nv_rs_core::rmapi::nvml_ctrl::CachedPromPage::new(&mut acpi_page);
         assert_eq!(acpi_cache.read32(PROM_BASE + 0x1000, |_, _| false), 0);
-        let decoded_after_stale_err = decode_vbios_thermal_policy(false, |addr| {
+        let decoded_after_stale_err = decode_vbios_thermal_policy(|addr| {
             acpi_cache.read32_checked(addr, |pg, dst| {
                 if pg == 0 {
                     dst[..rom.len()].copy_from_slice(&rom);
@@ -6593,7 +6581,7 @@ mod recovery_tests {
             .is_none());
         assert!(acpi_cache.take_read_failure());
         acpi_cache.clear_failed_page();
-        let decoded_same_failed_page = decode_vbios_thermal_policy(false, |addr| {
+        let decoded_same_failed_page = decode_vbios_thermal_policy(|addr| {
             acpi_cache.read32_checked(addr + 0x2000, |pg, dst| {
                 if pg == 0x2000 {
                     dst.copy_from_slice(&rom_page2);
@@ -6931,7 +6919,7 @@ unsafe fn read_vbios_facts(
                 decode_vbios_thermal_slots(dev_slot, &mut thermal_channel, try_rd);
             }
             if let Some(slot) = thermal_policy.as_deref_mut() {
-                *slot = decode_vbios_thermal_policy(facts.is_gv100(), try_rd);
+                *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd);
             }
             facts.vbios_volt_pwm = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
             facts.vbios_volt3x_built =
@@ -7116,10 +7104,10 @@ unsafe fn read_vbios_facts(
                         // so subsequent cache users stay isolated.
                         acpi_cache.clear_failed_page();
                         if let Some(slot) = thermal_policy.as_deref_mut() {
-                            *slot = decode_vbios_thermal_policy(facts.is_gv100(), |addr| {
+                            *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), false, |addr| {
                                 acpi_cache.read32_checked(addr, acpi_fetch)
                             })
-                            .or_else(|| decode_vbios_thermal_policy(facts.is_gv100(), try_rd));
+                            .or_else(|| decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd));
                         }
                         acpi_cache.clear_failed_page();
                     }
@@ -7182,7 +7170,7 @@ unsafe fn read_vbios_facts(
                 vbios_pwr = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
                 if let Some(slot) = thermal_policy.as_deref_mut() {
-                    *slot = decode_vbios_thermal_policy(facts.is_gv100(), try_rd);
+                    *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd);
                 }
             }
         }
@@ -20143,32 +20131,30 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
 fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
     use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
     use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, VbiosThermalPolicy};
-    let mut rom = [0u8; 0x500];
-    nv_rs_core::le::idx::copy(&mut rom[0x100..0x10b], b"\xff\xb8BIT\0\0\0\x0c\x06\x03");
-    rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |s, b| s.wrapping_sub(*b));
-    for (at, id, sz, ptr) in [(0x10c, b'P', 0x58, 0x200), (0x112, b'i', 0x60, 0x400), (0x118, b'B', 5, 0x380)] {
-        prom_token(&mut rom, at, id, 2, sz, ptr);
-    }
-    for (at, v) in [(0x380, 0x8800_0000), (0x250, 0x300), (0x312, 0x4000_0000)] {
-        put_u32(&mut rom, at, v);
-    }
-    nv_rs_core::le::idx::copy(&mut rom[0x300..0x30c], &[0x10, 10, 28, 1, 255, 255, 255, 0, 0, 0, 1, 3]);
-    let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
-    facts.vbios_thermal_policy = Some(VbiosTableRef::Static(&VbiosThermalPolicy::EMPTY));
-    for (at, value, complete) in [
-        (0x4fc, None, true), (0x250, Some(0), false), (0x300, Some(0x001c_0a10), false),
-        (0x30c, None, false), (0x30c, Some(0xbadf_1300), false), (0x434, None, false), (0x114, Some(0x60), false),
-    ] {
-        let prom = |addr: u64| {
-            let off = usize::try_from(addr.checked_sub(0x30_0000)?).ok()?;
-            if off == at { value } else { rom.get(off..off + 4).map(|s| nv_rs_core::le::idx::u32(s, 0)) }
-        };
-        for version in [true, false] {
-            let (rd, mut read) = (|addr| if version { prom(addr).unwrap_or(0) } else { 0 }, None);
+    let (mut rom, hdr) = ([0u8; 0x1000], [0x10, 10, 28, 1, 255, 255, 255, 0, 0, 0, 1, 3]);
+    nv_rs_core::le::idx::copy(&mut rom[0x100..0x10b], b"\xff\xb8BIT\0\0\0\x0c\x06\x03"); rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |s, b| s.wrapping_sub(*b));
+    for (at, id, sz, ptr) in [(0x10c, b'P', 0x58, 0x200), (0x112, b'i', 0x60, 0x400), (0x118, b'B', 5, 0x380)] { prom_token(&mut rom, at, id, 2, sz, ptr); }
+    for (at, v) in [(0x380, 0x8800_0000), (0x250, 0x300), (0x312, 0x4000_0000)] { put_u32(&mut rom, at, v); }
+    nv_rs_core::le::idx::copy(&mut rom[0x300..0x30c], &hdr);
+    let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1); facts.vbios_thermal_policy = Some(VbiosTableRef::Static(&VbiosThermalPolicy::EMPTY));
+    let get = |b: &[u8], a: u64| usize::try_from(a.checked_sub(0x30_0000)?).ok().and_then(|o| b.get(o..o + 4).map(|s| nv_rs_core::le::idx::u32(s, 0)));
+    for (at, val, ok) in [(0x4fc, None, true), (0x80, Some(0xbadf_5040), true), (0x80, Some(0xbadf_1300), true), (0x250, Some(0), false), (0x300, Some(0x001c_0a10), false), (0x30c, None, false), (0x30c, Some(0xbadf_1300), false), (0x434, None, false), (0x114, Some(0x60), false)] {
+        let prom = |a: u64| if a == 0x30_0000 + at as u64 { val } else { get(&rom, a) };
+        for ver in [true, false] {
+            let (rd, mut got) = (|a| if ver { prom(a).unwrap_or(0) } else { 0 }, None);
             // SAFETY: `pci` is null (no ACPI); the closures read no hardware.
-            unsafe { read_vbios_facts(ptr::null_mut(), &mut facts, rd, prom, true, None, Some(&mut read), None) };
-            assert_eq!((read.is_some(), facts.vbios_thermal_policy.is_some()), (complete, true), "{at:#x} {value:x?} {version}");
+            unsafe { read_vbios_facts(ptr::null_mut(), &mut facts, rd, prom, true, None, Some(&mut got), None) };
+            assert_eq!((got.is_some(), facts.vbios_thermal_policy.is_some()), (ok, true), "{at:#x} {val:x?} {ver}");
         }
+    }
+    let (mut acpi, mut moved, mut got) = (rom, rom, None); for (at, v) in [(0x80, 0xbadf_5040), (0x30c, 0xbadf_1300), (0x434, 0xbadf_5040)] { put_u32(&mut acpi, at, v); }
+    // SAFETY: null PCI handle; test ACPI image outlives `read_vbios_facts`.
+    unsafe { nv_rs_test_rom_acpi_set_image(acpi.as_ptr(), acpi.len()); read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, true, None, Some(&mut got), None); nv_rs_test_rom_acpi_reset(); }
+    assert_eq!(got.as_ref().map(|s| s.as_ref().policy_mask), Some(1));
+    nv_rs_core::le::idx::copy(&mut moved[0..2], &[0x55, 0xaa]); nv_rs_core::le::idx::copy(&mut moved[0x40..0x56], b"PCIR\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\0\x80");
+    nv_rs_core::le::idx::copy(&mut moved[0x80..0x8c], &hdr); for (at, v) in [(0x18, 0x40), (0x250, 0x80), (0x92, 0x4000_0000)] { put_u32(&mut moved, at, v); }
+    for (at, bad, ok) in [(0usize, None, true), (0x18, None, false), (0x18, Some(0xbadf_0040), false), (0x80, None, false), (0x80, Some(0xbadf_0a10), false), (0x8c, None, false), (0x8c, Some(0xbadf_1300), false)] {
+        let mut n = 0usize; assert_eq!(decode_vbios_thermal_policy_for(true, true, |a| { n += usize::from(at != 0 && a == 0x30_0000 + at as u64); if at != 0 && a == 0x30_0000 + at as u64 && n == 5 { bad } else { get(&moved, a) } }).is_some(), ok, "{at:#x} {bad:x?}");
     }
 }
 
