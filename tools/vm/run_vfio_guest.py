@@ -476,8 +476,19 @@ def validate_iommu_group(bdf: str, members: Sequence[str], *, sys_root: Path = P
     return ordered
 
 
-def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, str, str]]:
-    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open.
+def char_device(path: str | Path) -> Optional[int]:
+    """Device number of the character device at `path`, None when it is something else."""
+    info = os.stat(path)
+    return info.st_rdev if stat.S_ISCHR(info.st_mode) else None
+
+
+def find_nvidia_dev_holders(
+    proc_root: Path = Path("/proc"), node: Optional[str] = None
+) -> List[Tuple[int, str, str]]:
+    """Returns `[(pid, comm, target_path), ...]` for processes holding `/dev/nvidia*` open,
+    or only those holding the device of `node` open, for one GPU's own `/dev/nvidia<minor>`.
+    `node` is compared by device number: a node that was removed and made again leaves the name
+    `/dev/nvidia0 (deleted)` in the file table of a process that still has the first one open.
 
     Scans both `/proc/<pid>/fd` and live worker threads under `/proc/<pid>/task/<tid>/fd`
     so an exited thread-group leader (e.g. `pthread_exit()`) or unshared worker FD table
@@ -491,6 +502,14 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
         raise RuntimeError(
             f"Cannot scan {proc_root} for active /dev/nvidia* holders (not a directory)"
         )
+    device: Optional[int] = None
+    if node is not None:
+        try:
+            device = char_device(node)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot look at {node} ({exc})") from exc
+        if device is None:
+            raise RuntimeError(f"{node} is not a character device")
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -532,7 +551,20 @@ def find_nvidia_dev_holders(proc_root: Path = Path("/proc")) -> List[Tuple[int, 
                         f"Incomplete /dev/nvidia* holder scan: cannot readlink {fd} ({exc}). "
                         "Re-run with sufficient privileges (e.g. sudo) or pass --force-unbind at your own risk."
                     ) from exc
-                if target.startswith("/dev/nvidia"):
+                if device is None:
+                    held = target.startswith("/dev/nvidia")
+                elif "/dev/" not in target:
+                    held = False  # not looked at: a file of a dead network or FUSE mount can hang or refuse
+                else:
+                    try:
+                        held = char_device(fd) == device
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    except OSError as exc:
+                        raise RuntimeError(
+                            f"Incomplete /dev/nvidia* holder scan: cannot look at {fd} ({exc})"
+                        ) from exc
+                if held:
                     if not comm:
                         try:
                             comm = (entry / "comm").read_text(errors="replace").strip()  # any byte may be in a name
@@ -1143,7 +1175,8 @@ class SignalFlag:
 
     `check()` is the one place the flag is read; callers invoke it at fixed points (between host
     phases, right before Popen, once per poll-loop pass, right before the final publish). The stop
-    path never calls it, so a signal can never abort a reap."""
+    path never calls it, so a signal can never abort a reap. A SIGHUP that was already ignored (nohup)
+    stays ignored, here and in QEMU."""
     SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def __init__(self) -> None:
@@ -1156,6 +1189,8 @@ class SignalFlag:
 
     def install(self) -> "SignalFlag":
         for sig in self.SIGNALS:
+            if sig == signal.SIGHUP and signal.getsignal(sig) == signal.SIG_IGN:
+                continue
             self._old[sig] = signal.signal(sig, self._on)
         return self
 
@@ -1296,6 +1331,16 @@ def _stat_kind(p: Any) -> Optional[int]:
         raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
 
 
+def _is_link(p: Any) -> bool:
+    """os.path.islink answers False for a path it cannot read; here that is a ValueError, as in `_stat_kind`."""
+    try:
+        return stat.S_ISLNK(os.lstat(p).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError(f"{p}: cannot look up ({exc.strerror})") from exc
+
+
 def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -> str:
     """One digest over `names` (relative to root, sorted): name, kind, exec bit and content. A symlink is hashed
     by its target text AND by what it resolves to (a file's bytes, a directory's whole tree), so retargeting it
@@ -1308,7 +1353,7 @@ def _hash_files(root: Path, names: Sequence[str], _seen: Optional[set] = None) -
         d.update(os.fsencode(name) + b"\0")
         if not _lexists(p):  # a tracked file deleted from the checkout is a defined state, not an unknown
             d.update(b"absent")
-        elif p.is_symlink():
+        elif _is_link(p):
             d.update(b"L" + os.fsencode(os.readlink(p)))
             real = os.path.realpath(p)
             mode = _stat_kind(real)
@@ -1343,7 +1388,7 @@ def _walk_names(top: Path) -> List[str]:
         raise ValueError(f"{exc.filename}: cannot list directory ({exc.strerror})")
     for dp, dns, fs in os.walk(top, onerror=fail):
         out += [os.path.relpath(os.path.join(dp, n), top) for n in fs]
-        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if os.path.islink(os.path.join(dp, n))]
+        out += [os.path.relpath(os.path.join(dp, n), top) for n in dns if _is_link(os.path.join(dp, n))]
     return out
 
 # `git rev-parse --local-env-vars`: an inherited GIT_DIR (e.g. from a git hook) would make git read another repository.
@@ -3059,6 +3104,9 @@ def run_qemu_streaming(
                     flag.check()
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if proc.poll() is not None:  # it finished; only this check came after the deadline
+                        _drain_available(fd, 0.0)
+                        break
                     timed_out = True
                     _stop(proc, drain_output=True)
                     break
@@ -3078,6 +3126,9 @@ def run_qemu_streaming(
                 while rc is None:
                     if flag is not None:
                         flag.check()
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
@@ -3483,6 +3534,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument("--require-stock-version", action="store_true",
+                    help="require a readable staged stock module version before any lock or unbind")
     ap.add_argument("--expect-stock-version", default=None, metavar="VER",
                     help="refuse (before the lock and any unbind) unless the stock nvidia.ko the guest loads has this version")
     ap.add_argument("--out-dir", default=None, metavar="DIR",
@@ -3681,6 +3734,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if stock and not stock["uvm_loaded"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
               "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+    if args.require_stock_version and not stock_version:
+        ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
         ap.error(f"stock nvidia.ko is {stock_version}, expected {args.expect_stock_version} (host phase: nothing was locked or unbound)")
     flag.check()
