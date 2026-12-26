@@ -750,6 +750,15 @@ struct PromPerfTables {
 #[inline(never)]
 fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32, perf_min: u32) -> Option<PromPerfTables> {
     let header = prom_bit_scan(rd32, true)?;
+    prom_perf_tables_in(rd32, header, perf_min)
+}
+
+#[inline(never)]
+fn prom_perf_tables_in(
+    rd32: &mut impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    perf_min: u32,
+) -> Option<PromPerfTables> {
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(rd32);
     let clocks_table_raw = prom_token_in_header(rd32, header, (BitTokenId::Clock, 2), 12)
         .map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x08));
@@ -992,7 +1001,16 @@ pub fn read_prom_vbios_factory_oc(rd32: impl FnMut(u64) -> u32) -> Option<VbiosF
 /// there and this decoder cannot use it.
 #[inline(never)]
 fn prom_factory_oc(mut rd32: impl FnMut(u64) -> u32) -> Option<Option<VbiosFactoryOcOverlay>> {
-    let tables = prom_perf_tables(&mut rd32, 0x9c)?;
+    let header = prom_bit_scan(&mut rd32, true)?;
+    prom_factory_oc_in(rd32, header)
+}
+
+#[inline(never)]
+fn prom_factory_oc_in(
+    mut rd32: impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+) -> Option<Option<VbiosFactoryOcOverlay>> {
+    let tables = prom_perf_tables_in(&mut rd32, header, 0x9c)?;
     if tables.perf_token_size < 0x9c {
         return Some(None);
     }
@@ -1239,6 +1257,15 @@ fn prom_pstate50_clock(rd: &mut impl FnMut(u64) -> u32, at: u32) -> [u16; 3] {
 /// [`read_prom_vbios_factory_oc`] (or combined via [`read_prom_vbios_clocks`]).
 #[inline(never)]
 pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
+    let header = prom_bit_scan(&mut rd32, true)?;
+    read_prom_vbios_p0_clocks_in(rd32, header)
+}
+
+#[inline(never)]
+fn read_prom_vbios_p0_clocks_in(
+    mut rd32: impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+) -> Option<VbiosP0Clocks> {
     let PromPerfTables {
         clocks_table_raw,
         perf_table_raw,
@@ -1248,7 +1275,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         image0_end,
         expansion_delta,
         ..
-    } = prom_perf_tables(&mut rd32, 4)?;
+    } = prom_perf_tables_in(&mut rd32, header, 4)?;
 
     // Maxwell (P-state Table 4.0): only the P0 memory clock is taken. The graphics clocks of
     // this table are not decoded here, and the Virtual P-state 1.0 table has its own entry
@@ -6745,7 +6772,17 @@ pub fn read_prom_vbios_vpstate_v10_khz(
     mut rd32: impl FnMut(u64) -> u32,
     clock: VpstateV10Clock,
 ) -> Option<u32> {
-    let tables = prom_perf_tables(&mut rd32, 4)?;
+    let header = prom_bit_scan(&mut rd32, true)?;
+    read_prom_vbios_vpstate_v10_khz_in(rd32, header, clock)
+}
+
+#[inline(never)]
+fn read_prom_vbios_vpstate_v10_khz_in(
+    mut rd32: impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    clock: VpstateV10Clock,
+) -> Option<u32> {
+    let tables = prom_perf_tables_in(&mut rd32, header, 4)?;
     let pstate50 = adjust_prom_ptr(
         tables.perf_table_raw,
         tables.image0_end,
@@ -6795,11 +6832,11 @@ pub fn with_vpstate_v10_from_acpi_or_bar0(
     clock: VpstateV10Clock,
     acpi: &mut CachedPromPage<'_>,
     mut fetch_page: impl FnMut(u32, &mut [u8]) -> bool,
-    rd32: impl FnMut(u64) -> u32,
+    rd32: impl FnMut(u64) -> Option<u32>,
 ) -> Option<VbiosP0Clocks> {
     let khz = read_prom_vbios_vpstate_v10_khz(|addr| acpi.read32(addr, &mut fetch_page), clock);
     let khz = if acpi.take_read_failure() { None } else { khz };
-    let khz = khz.or_else(|| read_prom_vbios_vpstate_v10_khz(rd32, clock));
+    let khz = khz.or_else(|| try_read_vpstate_v10(rd32, clock));
     with_vpstate_v10_khz(clocks, clock, khz)
 }
 
@@ -7166,14 +7203,43 @@ pub fn perf_vpstates_info_no_customer_boost(
     st
 }
 
-/// All VBIOS clock decoders through one reader, for sources that cannot fail (BAR0).
-pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
-    let clocks = read_prom_vbios_p0_clocks(&mut rd32);
-    let clocks = with_factory_oc(clocks, read_prom_vbios_factory_oc(&mut rd32));
-    let boost = read_prom_vbios_vpstate_v10_khz(&mut rd32, VpstateV10Clock::Boost);
+/// Fallible BAR0 clock wrappers rejecting PCI errors and PRI markers (`0xbad0_0000..=0xbadf_ffff`)
+/// on required directory and table reads without rejecting unrelated pre-BIT scan payload.
+pub fn try_read_prom_vbios_p0_clocks(
+    mut rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<VbiosP0Clocks> {
+    let mut s = PromReadStatus::default();
+    let h = s.find_bit(&mut rd, true, true)?;
+    let v = read_prom_vbios_p0_clocks_in(s.pri(true, rd), h);
+    s.finish(v)
+}
+pub fn try_read_prom_vbios_factory_oc(
+    mut rd: impl FnMut(u64) -> Option<u32>,
+) -> Option<VbiosFactoryOcOverlay> {
+    let mut s = PromReadStatus::default();
+    let h = s.find_bit(&mut rd, true, true)?;
+    let v = prom_factory_oc_in(s.pri(true, rd), h).flatten();
+    s.finish(v)
+}
+fn try_read_vpstate_v10(mut rd: impl FnMut(u64) -> Option<u32>, c: VpstateV10Clock) -> Option<u32> {
+    let mut s = PromReadStatus::default();
+    let h = s.find_bit(&mut rd, true, true)?;
+    let v = read_prom_vbios_vpstate_v10_khz_in(s.pri(true, rd), h, c);
+    s.finish(v)
+}
+/// All VBIOS clock decoders through a fallible BAR0 reader, isolated per decoder.
+#[inline(never)]
+pub fn try_read_prom_vbios_clocks(mut rd: impl FnMut(u64) -> Option<u32>) -> Option<VbiosP0Clocks> {
+    let clocks = try_read_prom_vbios_p0_clocks(&mut rd);
+    let clocks = with_factory_oc(clocks, try_read_prom_vbios_factory_oc(&mut rd));
+    let boost = try_read_vpstate_v10(&mut rd, VpstateV10Clock::Boost);
     let clocks = with_vpstate_v10_khz(clocks, VpstateV10Clock::Boost, boost);
-    let rated = read_prom_vbios_vpstate_v10_khz(&mut rd32, VpstateV10Clock::Rated);
+    let rated = try_read_vpstate_v10(&mut rd, VpstateV10Clock::Rated);
     with_vpstate_v10_khz(clocks, VpstateV10Clock::Rated, rated)
+}
+/// All VBIOS clock decoders through one BAR0 reader.
+pub fn read_prom_vbios_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosP0Clocks> {
+    try_read_prom_vbios_clocks(|addr| Some(rd32(addr)))
 }
 
 /// What the Tesla P40 / P4 clock controls take from the board's VBIOS
@@ -7606,6 +7672,32 @@ impl PromReadStatus {
             self.failed = word.is_none();
             word.unwrap_or(0)
         }
+    }
+
+    fn pri(&mut self, p: bool, mut rd: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
+        self.reader(move |a| if p { clock_prom_word(rd(a)) } else { rd(a) })
+    }
+    /// Scans for a BIT header ignoring `0xbad*` in pre-BIT scan payload, then re-checks the header on BAR0.
+    fn find_bit(
+        &mut self,
+        mut rd: impl FnMut(u64) -> Option<u32>,
+        pri: bool,
+        verify: bool,
+    ) -> Option<BitDirHeader> {
+        let h = prom_bit_scan(&mut self.reader(&mut rd), verify)?;
+        if !pri {
+            return (!self.failed).then_some(h);
+        }
+        let (h, ok) = {
+            let mut r = self.pri(true, rd);
+            let mut c = |at| prom_byte_opt(&mut r, at);
+            let h = BitDirHeader::read_with(&mut c, h.offset, PROM_BYTES as usize)?;
+            let ok = (1..=64).contains(&h.token_count)
+                && h.has_valid_sizes()
+                && (!verify || h.validate(&mut c, PROM_BYTES as usize).is_some());
+            (h, ok)
+        };
+        (!self.failed && ok).then_some(h)
     }
 
     fn finish<T>(self, result: Option<T>) -> Option<T> {
@@ -9565,6 +9657,59 @@ mod tests {
                 p0_mclk_khz: 877_000,
             })
         );
+        // BAR0 PRI error or read failure on CUDA_MAX (5th/6th read of 0x1c3c) discards the parse.
+        let v100_ok = read_rom(&v100);
+        for (at, bad) in [(0, None), (5, None), (6, Some(0xbadf_0600)), (6, None)] {
+            let mut hits = 0usize;
+            let got = try_read_prom_vbios_clocks(|a| {
+                let o = (a - PROM_BASE) as usize;
+                hits += usize::from(o == 0x1c3c);
+                (o != 0x1c3c || hits != at)
+                    .then_some(crate::le::u32(&v100, o))
+                    .or(bad)
+            });
+            assert_eq!(got, if at == 0 { v100_ok } else { None });
+        }
+        // Unrelated pre-BIT 0xbad* payload at 0x80 preserves 1530 MHz; moving the clock table to
+        // 0x80 (with PCIR at 0x40) still rejects None or 0xbad* on the 5th (consumed) read.
+        for word in [0xbadf_5040u32, 0xbad0_0000, 0xbadf_ffff] {
+            let mut pre = v100;
+            pre[0x80..0x84].copy_from_slice(&word.to_le_bytes());
+            assert_eq!(read_rom(&pre), v100_ok, "{word:#x}");
+            assert_eq!(
+                try_read_prom_vbios_clocks(|a| Some(prom_reader(&pre)(a))),
+                v100_ok
+            );
+        }
+        let mut moved = v100;
+        let clk_tbl = moved[0x400..0x408].to_vec();
+        moved[0x80..0x88].copy_from_slice(&clk_tbl);
+        moved[0x208..0x20c].copy_from_slice(&0x80u32.to_le_bytes());
+        for (at, bad, ok) in [
+            (0usize, None, true),
+            (0x18, None, false),
+            (0x18, Some(0xbadf_0040), false),
+            (0x80, None, false),
+            (0x80, Some(0xbad9_0710), false),
+            (0x84, None, false),
+            (0x84, Some(0xbadf_0003), false),
+        ] {
+            let mut hits = 0usize;
+            let got = try_read_prom_vbios_clocks(|a| {
+                let o = (a - PROM_BASE) as usize;
+                hits += usize::from(at != 0 && o == at);
+                if at != 0 && o == at && hits == 5 {
+                    bad
+                } else {
+                    Some(crate::le::u32(&moved, o))
+                }
+            });
+            assert_eq!(
+                got.map(|c| c.cuda_max_gpc_khz),
+                ok.then_some(1_530_000),
+                "5th read {at:#x} {bad:x?}"
+            );
+        }
 
         // 4. Corrupt BIT header checksum is rejected.
         let mut bad_cksum = v100;
