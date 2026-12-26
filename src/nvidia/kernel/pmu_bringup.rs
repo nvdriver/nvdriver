@@ -6045,9 +6045,10 @@ struct HbmEccHistory {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn init_hbm_ecc(history: &mut core::mem::MaybeUninit<HbmEccHistory>) -> &mut HbmEccHistory {
+    // An unreadable seed leaves no baseline. FBPA counts fit in 33 bits.
     // hygiene-allow: black_box (prevent memset lowering of the kernel history)
-    let zero = core::hint::black_box(0);
-    history.write(HbmEccHistory { sbe: [[zero; 2]; 16], dbe: [[zero; 2]; 16] })
+    let unknown = core::hint::black_box(u64::MAX);
+    history.write(HbmEccHistory { sbe: [[unknown; 2]; 16], dbe: [[unknown; 2]; 16] })
 }
 
 #[cfg(not(nv_rs_edu_guest))]

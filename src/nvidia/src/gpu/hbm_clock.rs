@@ -921,6 +921,7 @@ impl FbpaEccSnapshot {
         self.take_ecc_increases(&self.per_subp_sbe, known).0 != 0
     }
 
+    // u64::MAX denotes no prior reading. A first valid count replaces it without a delta.
     fn take_ecc_increases(&self, counts: &SubpDbe, known: &mut SubpDbe) -> (u32, u64) {
         let mut risen = 0;
         let mut delta = 0;
@@ -4359,13 +4360,21 @@ pub(crate) mod tests {
         mock_ecc.status[3] = [1 << 18, 2];
         for word in [0, 1, u32::MAX - 1] {
             // With the bit already set at the first poll, the next error is named too (the step to 0 is a fall there).
-            let mut fresh = SubpDbe::default();
-            poll_gv100_fbpa_ecc(&mut mock_ecc).take_risen_dbe(&mut fresh);
+            let previous = mock_ecc.dbe[3][0];
+            let mut fresh = [[u64::MAX; 2]; FBPA_COUNT];
+            assert_eq!(
+                poll_gv100_fbpa_ecc(&mut mock_ecc).take_dbe_increases(&mut fresh),
+                (0, 0)
+            );
             mock_ecc.dbe[3][0] = word;
             assert_eq!(part3(&mut mock_ecc).1, WRAP + u64::from(word) + 1);
             assert_eq!(risen(&mut mock_ecc), 1 << 6);
             let snap = poll_gv100_fbpa_ecc(&mut mock_ecc);
-            assert_eq!(snap.take_risen_dbe(&mut fresh), u32::from(word != 0) << 6);
+            let delta = u64::from(word.saturating_sub(previous));
+            assert_eq!(
+                snap.take_dbe_increases(&mut fresh),
+                (u32::from(delta != 0) << 6, delta)
+            );
         }
         // The second overflow cannot be told. The count falls, names nothing, and is the new base.
         mock_ecc.dbe[3][0] = 0;

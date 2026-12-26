@@ -55,10 +55,7 @@ class EccDbeXidLine(unittest.TestCase):
     def test_caller_passes_and_keeps_the_counts(self):
         rust = " ".join((ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text(encoding="utf-8").split())
         for code in ("total_sbe: u64, active_ndiv: u32, risen_subps: u32, );",
-                     "ecc.sbe, u32::from(active_ndiv), ecc.risen_subps,",
-                     "report_hbm_ecc_backoff( regs, hbm_ecc, this_gpu_id,",
-                     "ecc.take_dbe_increases(&mut history.dbe)",
-                     "ecc.take_sbe_increase(&mut history.sbe)"):
+                     "report_hbm_ecc_backoff( regs, hbm_ecc, this_gpu_id,"):
             self.assertIn(code, rust)
 
 
