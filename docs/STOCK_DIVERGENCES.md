@@ -7,8 +7,9 @@ often does a thing for a reason nobody wrote down: when a bug looks unexplained,
 Rules (AGENTS.md §1.4):
 - A divergence is any behaviour that differs from stock on purpose: a shortcut, a simplification, a different
   mechanism, a missing step. Unknown or accidental differences are bugs, not entries.
-- Each entry has an ID (`SD-<n>`, never reused). The code site says `stock divergence SD-<n>` in its comment, so
-  `rg 'SD-<n>\b'` finds both ends.
+- Each entry has a unique ID (`SD-<pr>`, or `SD-<pr>b`, `SD-<pr>c`, ... when one PR adds multiple entries; existing
+  sequential IDs `SD-1` through the 200s keep their numbers and are never reused). The code site says `stock divergence SD-<id>`
+  in its comment, so `rg 'SD-<id>\b'` finds both ends.
 - When a divergence is removed, mark the entry **Closed** with the commit instead of deleting it.
 - "Stock's likely reason" is a guess unless it cites a source; label it so.
 
@@ -16,9 +17,9 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 **Status**.
 
 Entries arrive with the change that introduces the divergence, filed under a section for its area (Memory and BAR1,
-Display, GSP, ...). IDs are handed out once and keep their number even when another change lands first, so the list
-may have gaps. SD-1 to SD-25 are taken by changes under review (SD-24 and SD-25 by the memory-ordering change);
-a new entry starts at SD-26.
+Display, GSP, ...). New entries use their GitHub PR number (`SD-<pr>`, with a lowercase letter suffix `b`, `c`, ... for
+additional entries in the same PR) so concurrent open PRs never collide on `test_stock_divergence_ids.py` (#2875).
+Existing entries keep their original numbers.
 
 ---
 
@@ -36,6 +37,18 @@ a new entry starts at SD-26.
 - **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `recover_running_groups`), comment `stock
   divergence SD-3224`.
+- **Status:** open.
+
+### SD-3265: `PERF_BOOST` is validated but not applied on the CPU-RM path
+
+- **Stock:** 580.178.04 `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` sets a boost for `BOOST_TO_MAX` and clears it
+  for `CLEAR` (`_nv000124rm`).
+- **nvdriver:** checks the command and the duration with stock's statuses and answers OK, without changing any clock
+  or keeping a boost. GSP-RM GPUs take the control in `src/nvidia/kernel/gsp_route.rs` and are not affected.
+- **Why:** this path has no timed clock boost to drive.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a program asks for a boost and the clocks do not rise.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`perf_boost`), comment `stock divergence SD-3265`.
 - **Status:** open.
 
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
@@ -133,12 +146,12 @@ a new entry starts at SD-26.
 
 ### SD-215 — GV100 `VOLT_DEVICE` PWM limits are clamped to 650–1,050 mV instead of stock's 300–1,300 mV
 
-- **Stock**: 580.178.04 `_nv060674rm` (`0x9cfe55..0x9cfe68`) writes `voltageMinuV = 300,000` and `voltageMaxuV = 1,300,000` in the `VOLT_DEVICE` (`0x0e/0x00` class `0x13`) row (observed in recorded starts on Quadro GV100 and V100 PCIe). PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
-- **nvdriver**: Writes `650,000` and `1,050,000` (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`) while keeping the hardware PWM base and offset scale (`300 mV` / `1,000 mV`).
+- **Stock**: 580.178.04 `_nv000275rm` (`0x2a92d7`/`0x2a9489`/`0x2a990e`/`0x2a9931`) decodes 24-bit `VOLT_DEVICE` bounds and `_nv060674rm` (`0x9cfe55..0x9cfe68`) copies them into `VOLT_DEVICE` (`0x0e/0x00` class `0x13`, 300–1,300 mV on Quadro GV100 and V100 PCIe); PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
+- **nvdriver**: Intersects the default LOGIC PWM device bounds with `[650,000, 1,050,000]` µV (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`). A null device pointer on a usable BIT 'P' keeps those limits. Skipped or failed capture, an unusable table view, a damaged table, or a disjoint range blocks voltage SETs.
 - **Why**: Keeps a hard floor and ceiling on the PWM rail inside the PMU even if a limit calculation underflows or requests a higher voltage.
 - **Stock's likely reason**: Guess: stock exposes the full hardware PWM range so lower idle V/F points and higher boost bins round inside the device range without clamping.
 - **Suspect it when**: V/F points computed by `PERF LOAD` below 650 mV round up to 650 mV (producing equal voltages on adjacent low-clock points), or a voltage above 1,050 mV is clamped.
-- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`).
+- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`); `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`vbios_volt_bounds`).
 - **Status**: Open.
 
 ### SD-292 — GV100 `VOLT_POLICY` sends single-rail type 1 instead of stock's multi-step type 4
@@ -151,14 +164,14 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_policy_single_rail_entry`, comment `stock divergence SD-292`).
 - **Status**: Open.
 
-### SD-219 — GV100 no-raise startup PMU VOLT groups and `VOLT_LOAD` run only when `v100_power_balance=1`
+### SD-219 — GV100 no-raise startup PMU VOLT groups and `UNIT_CLK` groups (classes 1..=5) run only when `v100_power_balance=1`
 
-- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d61`) and issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`) without gating on a startup voltage raise.
-- **nvdriver**: Without a startup voltage raise, `runtime_pmu_volt_load_for_power` runs only when `v100_power_balance=1` (default off). Starts that raise voltage still load VOLT groups unconditionally.
-- **Why**: Keeps no-raise starts free of optional VOLT RPCs whose silence would hold the outstanding-request guard, block PMGR power reads, and floor clocks (`SD-186`) until a consumer opts in.
-- **Stock's likely reason**: guess: stock runs the PMU's VF/AVFS and power-balancing stack during PMU init and treats a VOLT init failure as fatal to GPU init.
-- **Suspect it when**: With `v100_power_balance=0` and no startup voltage raise, stage 27 step 1 is absent and `volt_groups_loaded` stays `None`.
-- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_volt_load_for_power`, comment `stock divergence SD-219`), `kernel-open/nvidia/gpu_owner.c` (`v100_power_balance`).
+- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d94`), issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`), and on recorded GV100 starts (Quadro GV100 and V100 PCIe) sends `UNIT_CLK` (`0x0d`) BOARDOBJGRP SET classes 1..=5 (`Domain`, `Prog`, `Adc`, `Nafll`, `VfPoint`, with `Adc` before `Nafll`, `Prog` in `_nv020005rm` `0x1a6187..0x1a61ad`, and scratch `max(header, entry)` via `_nv017931rm` `0x942872`/`0x942879`) plus class 6 (`FreqController`) without gating on a startup voltage raise. In class 2 (`Prog`), recorded captures show `25`–`29` non-zero byte differences at entry offsets `+0x0f`, `+0x63`, `+0x67`, and on some boards `+0x5f` (consistent with alignment padding in `_nv052695rm` copies at `_nv020771rm` `0x1a87e2..0x1a87f4` and `_nv020773rm` `0x1abe43..0x1abe56`), which nvdriver zero-fills.
+- **nvdriver**: Without a startup voltage raise, `runtime_pmu_volt_load_for_power` runs only when `v100_power_balance=1` (default off; starts that raise voltage still load VOLT groups unconditionally). After the VOLT setup attempt, `runtime_pmu_clk_load_groups` uploads `UNIT_CLK` classes 1..=5 only when `v100_power_balance=1` and omits class 6 (`FreqController`, unused by PMGR power balancing).
+- **Why**: Keeps default starts free of optional VOLT and CLK groundwork RPCs whose silence would hold the outstanding-request guard, block PMGR power reads, and floor clocks (`SD-186`) while the balancing chain (`PERF LOAD`, clock notice, fault rules, and `PMGR LOAD`) is staged and verified.
+- **Stock's likely reason**: guess: stock runs the PMU's VF/AVFS and power-balancing stack during PMU init and treats a VOLT/CLK init failure as fatal to GPU init.
+- **Suspect it when**: With `v100_power_balance=0`, no-raise starts omit stage 27 step 1 (`volt_groups_loaded` stays `None`), and all starts omit stage 27 step 2 (`clk_groups_loaded` stays `false`, so the PMU has no clock groups for `PERF LOAD` or `PMGR LOAD`).
+- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_volt_load_for_power`, `runtime_pmu_clk_load_groups`, comment `stock divergence SD-219`), `kernel-open/nvidia/gpu_owner.c` (`v100_power_balance`).
 - **Status**: Open.
 
 ### SD-54 — GV100 PMGR encoder admission and host routing state
@@ -249,6 +262,23 @@ a new entry starts at SD-26.
 - **Suspect it when:** Graphics stays busy after a fault despite scheduling being disabled.
 - **Code:** `src/nvidia/src/gpu/fault_stop.rs` (`stop_runlists`).
 - **Status:** Open. Tested with simulated registers only.
+
+### SD-323: An OS descriptor of user I/O memory is refused with NOT_SUPPORTED
+
+- **Stock:** `RmCreateOsDescriptor` (620.85.02 `escape.c:165-179`) asks `os_lookup_user_io_memory`
+  (`os-mlock.c:165-215`) when `os_lock_user_pages` cannot pin the range. A range in one `VM_IO` or `VM_PFNMAP`
+  mapping whose PFNs are contiguous and have no `struct page` becomes an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` of
+  type `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`; any other range is refused with `NV_ERR_INVALID_ADDRESS`.
+- **nvdriver:** `NV_ESC_RM_ALLOC_MEMORY` asks the same VMA question before the node mutex is taken
+  (`nv_rs_rmapi_os_lookup_user_io`). A range outside such a mapping gets stock's `NV_ERR_INVALID_ADDRESS`. A range in
+  one is refused with `NV_ERR_NOT_SUPPORTED`, without following its PFNs, and no object is made.
+- **Why:** This driver does not build objects over I/O memory of a process.
+- **Stock's likely reason:** Guess: lets a process hand device memory it has mapped (another device's BAR) to the GPU.
+- **Suspect it when:** `cudaHostRegister` with `cudaHostRegisterIoMemory`, or another OS-descriptor import of a
+  device mapping, fails with `cudaErrorNotSupported` where stock succeeds.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_lookup_user_io`, its call in `nv_rs_rmapi_ioctl`),
+  `src/nvidia/src/rmapi/node.rs` (`alloc_os_descriptor`), `src/nvidia/kernel/rmapi_memory.rs` (`lookup_user_io`).
+- **Status:** Open.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 
@@ -583,7 +613,7 @@ a new entry starts at SD-26.
   whose last start succeeded and that reads cold may start once more, also when it lost its power before the sleep.
   This ends when the card reads as started at that resume or before a later runtime suspend. When a start is refused,
   the open fails with `-ENODEV`. On any other card without a measured size the open fails with `-EIO`, a log line and
-  note `4c470020`. It does not choose a size.
+  note `4c470020`. It does not choose a size. A P100's size counts only while `0x2240c` bit 1 says that devinit ran.
   The start after system sleep, or after D3cold with `rtd3_enable=1`, follows the same rule.
 - **Why:** devinit is not proven on the other cards, and a chosen size (16 GiB before) offers memory that does not exist.
 - **Stock's likely reason:** guess: a second card is often not initialized by the system firmware, and must work too.
@@ -952,16 +982,14 @@ a new entry starts at SD-26.
 - **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
   subpartition (`0x478588`, `0x4785cb`), if the address differs from the last one printed for the GPU (`0x478553`).
 - **nvdriver:** the 1 Hz runtime tick prints one Xid 48 line per poll, without an address and without Xid 171. It lists
-  each `partition/subpartition` whose count is above its last known value (physical partition numbers, as in stock), or
-  `unknown` if there is none. Known values are those at the start and at each line. A new error at the last address is
-  reported again; errors from before the runtime started are not, unless the partition could not be read then.
+  each `partition/subpartition` whose count is above its last readable value (physical partition numbers, as in stock).
+  Sampling starts before any startup memory-clock raise. An unreadable subpartition keeps its previous count.
+  A first readable count establishes a baseline without Xid 48 or clock backoff.
 - **Why:** there is no FBPA interrupt service here, and the address words are not read. `nvdriver-tune` lowers the memory
   clock once per Xid 48 line, so one poll must not print several.
 - **Stock's likely reason:** guess: the address is needed to retire the page.
-- **Suspect it when:** a script finds no `physAddr` or no Xid 171, a line comes late or lists several places, the place
-  reads `unknown` (the total rose only because a partition with known counts could be read again), or a place is missing
-  (its count fell after the last line and rose again, but not above its known value).
-- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_risen_dbe`), `kernel-open/nvidia/gpu_owner.c`
+- **Suspect it when:** a script finds no `physAddr` or no Xid 171, or a line comes late or lists several places.
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_dbe_increases`), `kernel-open/nvidia/gpu_owner.c`
   (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
 - **Status:** open.
 
@@ -970,8 +998,8 @@ a new entry starts at SD-26.
   single-bit, 18 double-bit), it adds 2^32 (`4787b4`, `478639`) and writes the status word back. `_nv044537rm` writes
   `0x60006` to the status words and 0 to the counts; the recorded first open of stock does the same.
 - **nvdriver:** writes none of them. A count is the word, plus 2^32 while its overflow bit is set. That bit stays set,
-  so a second overflow makes the count fall by 2^32: no Xid 48 line or lower memory clock until the total passes its old
-  maximum. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
+  so a second overflow makes the count fall by 2^32 without reporting a rise on that poll. Later increases compare with
+  the new reading. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
   to its new reading if smaller (too low, never too high), and an already-established subpartition preserves its runtime
   delta even on a poll where a previously unreadable sibling subpartition is first observed and baselined at 0 (matching
   stock's per-subpartition session start without exposing pre-start errors). Counts from before the start are only in
@@ -3000,16 +3028,22 @@ a new entry starts at SD-26.
 
 - **Stock:** 580.178.04 answers `0x2080852e` with the cooler mask and `0x2080852f` with the speed that it asks the PMU
   for (`_nv057639rm` `0x463880`). On two Quadro GV100 NVML shows one fan at 27 to 45 %, 1,010 to 1,699 rpm.
-- **nvdriver:** answers `0x2080852e` with OK and writes nothing for a 580 client, and `0x2080852f` with NOT_SUPPORTED,
-  as stock does for a board without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`,
-  which gives the fan speed of other chips here, is not read on GV100.
+- **nvdriver:** answers `0x2080852e` with OK and writes nothing for a 580 client, and `0x2080852f` and `0x20808530`
+  (the cooler's settings) with NOT_SUPPORTED, as stock does for a board without a fan. NVML and `nvidia-smi` show no
+  fan. The register pair `0x200d8`/`0x200dc`, which gives the fan speed of other chips here, is not read on GV100.
+  `0x2080c531` sets a cooler's speed, bounds and overrides, in stock for administrators only (`_nv027028rm` `0x464eb3`,
+  `_nv027029rm` `0x465e03`, `_nv013271rm` `0x466860`). It is not implemented here: an administrator gets NOT_SUPPORTED
+  (0x56), and the access check refuses everybody else before that with INSUFFICIENT_PERMISSIONS (0x1b). So NVML can show
+  the settings of a known cooler once published, but its calls that set a speed fail.
 - **Why:** the pair is not the GV100 fan's. On both boards it stayed at `0x010000d8`/0, "active, 0 %", while stock
   turned the fan; a passive Tesla V100 holds the same words. No answer is better than a wrong speed, and the speed
   from the PMU is not wired yet.
 - **Stock's likely reason:** not applicable: it has the PMU's answer.
-- **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`), comment `stock divergence SD-145`.
-- **Status:** open until the PMU's cooler status is published.
+- **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100, or NVML gives its settings but
+  refuses to set a speed.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`) and
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fan_cooler_get_control`), comment `stock divergence SD-145`.
+- **Status:** open until the PMU's cooler status is published, and for setting a speed.
 
 ### SD-232: the fan info reply of a Maxwell or Pascal clears the client's buffer
 
@@ -3085,6 +3119,10 @@ a new entry starts at SD-26.
   - Each of these cases logs one line. A board that its ROM calls passive logs nothing.
   - It comes after our voltage step, which may fail without failing the open. If that step stops the PMU, the fan
     commands fail too, and the open of a board with a fan now fails. Before, it went on at 1290 MHz.
+  - If the driver has recorded a PMU halt at any later step of the start (after a fan reply, during the power groups or
+    initial power read, or right before the worker parks), an open on a board with an active PMU-controlled fan fails
+    before clocks rise or before the opener is let go, and runs teardown. Passive boards, unknown tables, and
+    `v100_fan_control=0` keep their fallback.
 - **Why:** a card under load whose fan stands at one speed can overheat. Devinit sets bit 27 on cards with a fan: read as
   1 on two Quadro GV100 and as 0 on a passive Tesla V100.
 - **Without control for a moment:** from the stop of the ROM's image, in the ACR load, to FAN_LOAD(1), the fan keeps its
@@ -3098,7 +3136,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** a first open or a resume fails with -5 and the log has `GV100 fan ... so the open fails`.
   `v100_fan_control=0` lets it go on without fan control. Status 0xc0: the PMU had stopped or its queue had failed
   before the named step, which was not sent. The voltage line above it has the cause.
-- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_fan_start`, `pmu_fan_start_commands`), comment `stock
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_fan_startup_pmu_alive`, `runtime_pmu_fan_start`,
+  `pmu_fan_start_commands`) and `src/nvidia/kernel/bar1_bringup.rs` (`run_runtime_hold`), comment `stock
   divergence SD-185`. **Status:** open. This starts a fan session, so SD-135's "Nothing starts a fan session yet" is out
   of date.
 
@@ -3486,13 +3525,23 @@ a new entry starts at SD-26.
 - **nvdriver:** `fifo::init::clear_pending_pbdma_interrupts` uses the constant 2 on GM107 and GM108 too. On the other
   chips it reads `0x2004`: a PRI-fault word addresses no PBDMA, and a count above 16 is capped at 16
   (`mmu::engine_discovery` refuses above 16). The walk also stops at a PBDMA whose `INTR_0` word is a PRI fault.
-  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. Stock's accessors do not test the words.
+  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. At runtime on GV100,
+  `gv100_irq_service::StormGuardedServicer::thread_service_into_with_sink` retries a PRI-fault word once via
+  `read_non_pri_fault` across `PFIFO_INTR_0`, `PFIFO_INTR_RUNLIST`, `PFIFO_INTR_PBDMA_ID`, `NV_PPBDMA_INTR_0/1`,
+  `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
+  writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
+  accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
+  A checked initial drain and a later poll rearm use the remaining active mask, so quarantining PFIFO preserves PGRAPH.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
-  read and write back error words at registers that may not exist.
+  read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
+  would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
 - **Stock's likely reason:** guess: stock never expects this register read to fail.
-- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit, or
-  a chip reports more than 16 PBDMAs and units above 15 are not cleared.
-- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
+- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit,
+  more than 16 PBDMAs exist and units above 15 are not cleared, or a persistently unreadable PFIFO status register
+  is quarantined by the storm breaker instead of written back.
+- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`), `src/nvidia/src/gpu/gv100_irq_service.rs`
+  (`read_non_pri_fault`, `StormGuardedServicer::thread_service_into_with_sink`) and
+  `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept
@@ -4514,8 +4563,13 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ### SD-218: a GV100 uses its VBIOS thermal policy table only if all required reads succeed
-- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C) when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
-- **nvdriver:** the table counts only if all reads needed to decode it succeeded, it has a policy, and the VBIOS names the board (the five Tesla V100 names bound the short-header fixups, not acceptance). Otherwise the other VBIOS copy or an earlier start's table counts; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset, and on other chips, thresholds stay raw; offset 0 is used; `bPowerPolicy` is 0 on GV100.
+- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C)
+  when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
+- **nvdriver:** the GV100 table counts if its required reads succeeded, it has a policy, and the VBIOS BIT `'i'`
+  token is usable (`size <= 0x40` yields unlisted per `_nv037435rm`). Without a newly decoded table, the driver retains
+  an earlier table if present; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset and on other
+  chips, thresholds stay raw. On GV100, `bPowerPolicy` follows 3.x header byte `0x20` (`_nv013040rm`). A refused or
+  unsupported Power Policy Table leaves the flag clear and the decoded thermal rows usable. Other chips use TGP limits.
 - **Why:** 255 C less is no temperature; conversion was seen on GV100 only. **Stock's likely reason:** Guess: every board with such thresholds has the table.
 - **Suspect it when:** `nvidia-smi` shows slowdown/shutdown 15 C high or 83 C max on a Quadro. **Code:** `nvml_ctrl.rs`; `rmapi_node.rs` (`decode_vbios_thermal_policy_for`). **Status:** open.
 

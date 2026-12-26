@@ -11395,6 +11395,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
+    // A positive temperature: without the R620-size guard, `0x2080_853b` would reach the native
+    // handler and answer OK here, so the refusal assertions below would fail on a guard regression.
+    node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 42;
     let who = caller(0, true, 1);
     let client = root(&mut node, &who);
     let block = device_block(client);
@@ -11441,6 +11444,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_853a, 15_352),
         (0x2080_8536, 24_532),
         (0x2080_a0f1, 9_216),
+        (0x2080_853a, 17_392),
+        (0x2080_853b, 76_540),
+        (0x2080_a61a, 13_876),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,
@@ -21879,6 +21885,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             therm_channel_mask: 1,
             indices: [0xff; 4],
             hotspot_offset_fxp: 0xff00,
+            no_thermal_pwr_policy: true,
             entries,
         }
     };
@@ -40651,6 +40658,99 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     );
 }
 
+/// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that
+/// `r595_fan_control_reply_matches_the_stock_capture` holds.
+#[test]
+fn fan_control_reports_the_settings_of_a_gv100_cooler() {
+    use crate::gpu::fan_cooler::{LiveFanCoolerControl, LiveFanCoolerIdentity, LiveFanCoolerInfo};
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8530;
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    // Bytes that stock leaves alone keep the client's 0xa5.
+    let request = |wanted: &[(usize, u8)]| {
+        let mut params = std::vec![0xa5u8; 912];
+        params[4..13].fill(0);
+        for &(at, value) in wanted {
+            params[at] = value;
+        }
+        params
+    };
+    let mut ask = |cooler, wanted: &[(usize, u8)]| {
+        sub.facts().live_fan_cooler_identity = cooler;
+        let mut params = request(wanted);
+        (sub.control(CMD_THERM_8530, &mut params), params)
+    };
+    let cooler = |cooler_slot, control| {
+        Some(LiveFanCoolerIdentity {
+            cooler_slot,
+            cooler_type: 2,
+            info: LiveFanCoolerInfo {
+                control,
+                ..LiveFanCoolerInfo::DEFAULT
+            },
+        })
+    };
+    let control = LiveFanCoolerControl {
+        rpm: [1100, 3770],
+        pwm: [0x3333, 0x1_0000],
+        max_fan_pwm: 0xffff,
+        tach_gain: 0xb85,
+    };
+    // No fan, one without known settings, and slots past the 16 records: nothing is written.
+    let unknown = LiveFanCoolerInfo::DEFAULT.control;
+    for refused in [
+        None,
+        cooler(0, unknown),
+        cooler(16, control),
+        cooler(32, control),
+    ] {
+        let wanted = &[(8, 1)];
+        assert_eq!(ask(refused, wanted), (0x56, request(wanted)), "{refused:?}");
+    }
+
+    // The mask at +4 wins over the one at +8. The byte at +12 changes nothing here.
+    for slot in [0u8, 3, 15] {
+        let bit = 1u32 << slot;
+        let [low, high, ..] = bit.to_le_bytes();
+        for wanted in [
+            &[(4, low), (5, high)][..],
+            &[(8, low), (9, high), (12, 1)],
+            &[(4, low), (5, high), (8, 0xff)],
+        ] {
+            let (status, reply) = ask(cooler(slot, control), wanted);
+            let mut expected = request(wanted);
+            expected[0] = 0xff;
+            expected[4..8].copy_from_slice(&bit.to_le_bytes());
+            let row = &mut expected[16 + 56 * usize::from(slot)..][..56];
+            let words = [
+                1100, 3770, 0, 0, 0x3333, 0x1_0000, 0, 0, 0xffff, 0xb85, 0, 0, 0,
+            ];
+            for (at, word) in (4..).step_by(4).zip(words) {
+                // An override is one byte.
+                let len = if [0x0c, 0x1c, 0x30].contains(&at) {
+                    1
+                } else {
+                    4
+                };
+                row[at..at + len].copy_from_slice(&u32::to_le_bytes(word)[..len]);
+            }
+            row[0] = 2;
+            assert_eq!((status, reply), (0, expected), "{slot} {wanted:?}");
+        }
+    }
+    // Another cooler: only the mask of +8 is copied to +4 before the refusal (`0x4639cf`).
+    for (wanted, mask) in [(&[(4, 2)], 2), (&[(4, 3)], 3), (&[(8, 2)], 2)] {
+        let mut expected = request(wanted);
+        expected[4] = mask;
+        let reply = ask(cooler(0, control), wanted);
+        assert_eq!(reply, (0x1f, expected), "{wanted:?}");
+    }
+    let (status, reply) = ask(cooler(0, control), &[]);
+    assert_eq!(
+        (status, &reply[..5], reply[16]),
+        (0, &[0xff, 0xa5, 0xa5, 0xa5, 0][..], 0xa5)
+    );
+}
+
 /// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION` (0x20800301) for the FIFO method event on GPUs without GSP-RM, in the
 /// order of stock 580.178.04 `_nv057625rm`: INVALID_STATE with no event on the subdevice, then the action.
 #[test]
@@ -40775,4 +40875,76 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
     }
     // not run offline: GP100 keeps the refusal
     assert_eq!(ask(GP100, 9), refused);
+}
+
+#[test]
+fn perf_boost_validates_cmd_and_duration_like_stock_580() {
+    use super::channel_tests::RecordingEngine;
+
+    const GP104_P4: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(GP104_P4.0, GP104_P4.1);
+    let mut engine = RecordingEngine::default();
+    let mut run = |flags: u32, duration: u32| -> u32 {
+        let mut params = [0u8; 8];
+        params[0..4].copy_from_slice(&flags.to_le_bytes());
+        params[4..8].copy_from_slice(&duration.to_le_bytes());
+        let before = params;
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [client, subdevice],
+            CMD_PERF_BOOST,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params, before, "0x2080200a does not mutate params");
+        st
+    };
+
+    // CLEAR (cmd == 0): accepted even with out-of-range duration because _nv058095rm
+    // branches to _nv000124rm before checking duration.
+    for (flags, duration) in [(0, 0), (0x10, 0), (0x50, 3601), (0xffff_ff00, u32::MAX - 1)] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "CLEAR {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX (cmd == 2): duration in 0..=3600 or INFINITE (u32::MAX) is accepted.
+    for (flags, duration) in [
+        (2, 0),
+        (2, 3600),
+        (2, u32::MAX),
+        (0x12, 60),
+        (0xffff_ff02, 1),
+    ] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "BOOST {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX with duration in 3601..=u32::MAX-1 -> INVALID_ARGUMENT (0x1f).
+    for (flags, duration) in [(2, 3601), (2, u32::MAX - 1), (0x12, 3601)] {
+        assert_eq!(
+            run(flags, duration),
+            status::INVALID_ARGUMENT.0,
+            "bad duration {flags:#x} {duration}"
+        );
+    }
+
+    // Unsupported cmd values (1 = BOOST_1LEVEL_UP, 3) -> INVALID_ARGUMENT (0x1f).
+    for flags in [1, 3, 0x11, 0x13, 0xffff_ff01] {
+        assert_eq!(
+            run(flags, 10),
+            status::INVALID_ARGUMENT.0,
+            "bad cmd {flags:#x}"
+        );
+    }
+
+    // Direct helper short-buffer guard -> INVALID_PARAM_STRUCT (0x3a).
+    assert_eq!(perf_boost(&[0u8; 7]), status::INVALID_PARAM_STRUCT);
 }
