@@ -30,11 +30,12 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 reports Xid 62 for a halted power management unit (`_nv052650rm`, `0xa1875a`). It has no such
   hold.
 - **nvdriver:** a per-GPU flag refuses channel enables and keeps the paused runlists disabled through engine close and
-  memory clock restore, and a helper queues one recovery per running channel group. No runtime path sets the flag or
-  calls the helper yet.
+  memory clock restore. With a retained slot and a fault timestamp, the tick lowers GPC without a voltage change,
+  pauses runlists and queues Xid 62 for running or unconfirmed groups. Only fixtures supply the timestamp today.
+  Reopen clears the fault bits after runtime retirement and PMU init, preserving the HBM holds.
 - **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.
+- **Suspect it when:** with a fault timestamp supplied, stage 28 logs and channel enables fail with INVALID_STATE.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `recover_running_groups`), comment `stock
   divergence SD-3224`.
 - **Status:** open.

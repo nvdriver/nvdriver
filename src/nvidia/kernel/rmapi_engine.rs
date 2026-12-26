@@ -29031,6 +29031,7 @@ mod tests {
             let addr = |h| table.channel(1, h).unwrap().instance.address;
             (pool.by_gpu(GPU).unwrap().runtime_gen, addr(0x101), addr(0x102), addr(0x201))
         };
+        assert!(!rn::with_retired_fault_runtime(GPU, || panic!("old runtime still active")));
         SCHEDULED_RC.with(|v| v.borrow_mut().clear());
         rn::test_locks::TRYLOCK_BUSY.set(true);
         assert_eq!(rec(), None);
@@ -29050,7 +29051,18 @@ mod tests {
         }
         assert_eq!((rec(), rec()), (Some((1, 0)), Some((0, 0))));
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().clone()), std::vec![(i1, 62, 0, 0, 0), (i2, 62, 0, 0, 0), (i1_sib, 62, 0, 0, 0)]);
+        for (held, generation, inst) in [(true, rt_gen, i1), (false, rt_gen, i1_sib), (true, rt_gen + 1, i1_sib)] {
+            if held { rn::hold_sched_for_fault(GPU); } else { rn::clear_sched_fault_hold(GPU); }
+            let (mut stale, mut retry, none) = (false, true, core::ptr::null_mut());
+            // SAFETY: the pool lock is held and only the optional bool outputs are supplied.
+            let count = unsafe { rn::nv_rs_rmapi_rc_recover_pgraph_fault(
+                GPU, generation, inst, 62, 0, none, none, none, &mut stale, &mut retry,
+            ) };
+            assert_eq!((count, stale, retry), (0, true, false));
+        }
+        rn::clear_sched_fault_hold(GPU);
         // SAFETY: test holds pool lock with no remaining borrows of the engine pool.
         unsafe { (*rn::test_engine_pool()).clear_test_engine() };
+        assert!(rn::with_retired_fault_runtime(GPU, || true));
     }
 }

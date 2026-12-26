@@ -171,6 +171,9 @@ struct Reg {
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
     hbm_celsius: Cell<Option<u8>>,
+    fault_writes: Vec<(u32, u32)>,
+    pgraph_busy_looks: u32,
+    ignore_sched_write: bool,
 }
 
 impl RegisterIo for Reg {
@@ -180,6 +183,11 @@ impl RegisterIo for Reg {
             return Ok(0xbad0_0001);
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
+        if offset == nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS {
+            let busy = self.pgraph_busy_looks > 0;
+            self.pgraph_busy_looks = self.pgraph_busy_looks.saturating_sub(1);
+            return Ok(u32::from(busy));
+        }
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
             return Reg::read32(self, offset);
         }
@@ -196,8 +204,13 @@ impl RegisterIo for Reg {
             if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
             return Ok(());
         }
+        if offset == 0x2630 && self.ignore_sched_write { return Ok(()); }
         if offset == GPC_REQUEST {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
+        }
+        if matches!(offset, 0x2630 | nv_rs_core::fifo::preempt::PREEMPT) {
+            assert!(offset != 0x2630 || value == 0 || rmapi_node::sched_fault_held(1));
+            self.fault_writes.push((offset, value));
         }
         // Only the PMU moves the rail: a direct write to its PWM is lost.
         if !matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -227,6 +240,9 @@ impl Default for Reg {
             clocks: BTreeMap::new(),
             gpc_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
+            fault_writes: Vec::new(),
+            pgraph_busy_looks: 0,
+            ignore_sched_write: false,
         }
     }
 }
@@ -326,7 +342,7 @@ impl Reg {
 }
 
 fn nv_rs_pci_gpu_id(_: u32) -> u32 {
-    0
+    1
 }
 
 thread_local! {
@@ -603,6 +619,18 @@ mod rmapi_node {
     pub fn clear_gpu_vbios_power_limits(_: u32, _: [u32; 3], _: u32) {
         VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(None));
     }
+    thread_local! {
+        pub static FAULT_HELD: Cell<bool> = const { Cell::new(false) };
+        pub static SLOT_AVAILABLE: Cell<bool> = const { Cell::new(true) };
+    }
+    pub fn reserve_hbm_instability_slot(_: u32) -> bool { SLOT_AVAILABLE.get() }
+    pub fn hold_sched_for_fault(_: u32) -> bool { !FAULT_HELD.replace(true) }
+    pub fn clear_sched_fault_hold(_: u32) -> bool { FAULT_HELD.replace(false) }
+    pub fn with_retired_fault_runtime(_: u32, release: impl FnOnce() -> bool) -> bool { release() }
+    pub fn sched_fault_held(_: u32) -> bool { FAULT_HELD.get() }
+    pub fn hbm_sched_non_fault_held_mask(_: u32) -> u32 { 0b10 }
+    pub const FAULT_SWEEP_XID: u32 = 62;
+    pub fn recover_running_groups(_: u32, _: u32) -> Option<(u32, u32)> { Some((0, 0)) }
     pub fn update_live_telemetry(
         _: u32,
         _: u32,
@@ -3865,6 +3893,7 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
         live_volt_uv,
         applied_gpc_ndiv: step.applied,
         pending_volt_drop_uv: None,
+        fault_stop: FaultStopState::default(),
     };
     seed_power_cap_gov(io, ina3221_loc.is_some(), &mut tick_aux.power_cap_gov, step.applied);
     Runtime { p0_state, tick_aux, volt_raised, boot_volt_cap, ina3221_loc }
@@ -5963,5 +5992,46 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
         assert_eq!(sent, vec![[0x0d, 0, 1, 0], [0x0d, 0, 2, 0]]);
         assert!(!*io.state.clk_groups_loaded.borrow());
         assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
+    });
+}
+
+#[test]
+fn fault_tick_lowers_gpc_without_volt_pauses_preempts_and_clears_on_reopen() {
+    use crate::bar1_bringup::RuntimeHoldError::Startup;
+    let pre = nv_rs_core::fifo::preempt::PREEMPT;
+    runtime_case(750_000, |io| {
+        let mut run = started(io, 800_000);
+        let ptop = [0x8006_183eu32, 0x8000_0003, 0x0040_0205, 0x8848_243e, 0x8000_003b, 0x001c_805d];
+        io.registers.clocks.extend(ptop.into_iter().chain(std::iter::repeat(0)).take(64).enumerate().map(|(i, v)| (0x2_2700 + i as u32 * 4, v)));
+        io.registers.clocks.extend([(0x2630, 0), (pre, 0)]);
+        let xbar_request = NAFLL_XBAR + gv100_p0_boost::NAFLL_OFF_SW_FREQ_REQ;
+        io.registers.clocks.insert(xbar_request, 40 << 4);
+        let (posts_before, rail_before) = (io.posts.len(), io.registers.rail_uv());
+        run.tick_aux.fault_stop.fault_at_ns = 1;
+        rmapi_node::SLOT_AVAILABLE.set(false);
+        tick_once(io, &mut run);
+        assert!(io.registers.fault_writes.is_empty() && !rmapi_node::FAULT_HELD.get());
+        rmapi_node::SLOT_AVAILABLE.set(true);
+        tick_once(io, &mut run);
+        assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv(), io.posts.len()), (74, rail_before, posts_before));
+        assert_eq!(io.registers.fault_writes, [(0x2630, 0b101), (pre, 0b100), (pre, 0b001)]);
+        assert_eq!((io.registers.clocks[&xbar_request] >> 4) & 0x1ff, 40);
+        io.registers.clocks.insert(0x2630, 0b001);
+        io.registers.pgraph_busy_looks = 1;
+        io.registers.fault_writes.clear();
+        tick_once(io, &mut run);
+        assert_eq!((io.registers.fault_writes.as_slice(), io.registers.pgraph_busy_looks), (&[(0x2630, 0b101), (pre, 0b100)][..], 0));
+        for (held, ce, kind, expect) in [
+            (false, true, 0, true), (true, false, 0, false), (true, true, 3, false),
+            (true, true, 5, false), (true, true, 6, false), (true, true, 0, true), (true, true, 4, true),
+        ] {
+            (rmapi_node::FAULT_HELD.set(held), *io.state.kernel_state.borrow_mut() = if kind == 3 { 0 } else { irq::STATE_INIT_DONE });
+            io.registers.clocks.insert(0x2630, match kind { 4 => 0b10, 5 => 0xbadf_1100, _ => 0x1fff });
+            io.registers.ignore_sched_write = kind == 6;
+            let mut res = if ce { Ok(()) } else { Err(Startup(-12)) };
+            let want_res = if !ce { Err(Startup(-12)) } else if expect { Ok(()) } else { Err(Startup(-5)) };
+            assert_eq!((reopen_gate(io, ce, &mut res), res, rmapi_node::sched_fault_held(1)), (expect, want_res, held && !expect));
+            assert!(!(held && expect) || io.registers.clocks[&0x2630] == 0b10);
+        }
     });
 }

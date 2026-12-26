@@ -10090,8 +10090,7 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
-    /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
-    /// SD-3224); nothing sets or clears the hold at runtime yet.
+    /// Runlists held disabled after a GV100 fault (stock divergence SD-3224).
     sched_fault_mask: AtomicU32,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
@@ -10292,6 +10291,19 @@ pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, false)
         .is_some_and(|s| s.sched_fault_mask.load(Ordering::Acquire) != 0)
 }
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) const FAULT_SWEEP_XID: u32 = 62;
+
+/// Startup has the GPU register lock. Refuse release if a prior runtime is still live or retained.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn with_retired_fault_runtime(gpu_id: u32, release: impl FnOnce() -> bool) -> bool {
+    // SAFETY: trylock cannot wait on a node owner using these GPU registers.
+    let Some(_guard) = (unsafe { RmapiNodeLockGuard::try_acquire() }) else { return false };
+    // SAFETY: the guard protects the engine pool until release returns.
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    engines.by_gpu(gpu_id).is_none() && !engines.has_retained_recovery(gpu_id) && release()
+}
+
 /// Hands every running channel group on `gpu_id` to the PGRAPH RC worker as `xid`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)> {
@@ -10747,6 +10759,7 @@ unsafe fn rc_recover_fault_inner(
     stale_out: *mut bool,
     retry_out: *mut bool,
 ) -> u32 {
+    // SAFETY: the node lock protects the node and live engines, and the caller provides writable non-null outputs.
     unsafe {
         if !stale_out.is_null() {
             ptr::write(stale_out, false);
@@ -10756,6 +10769,15 @@ unsafe fn rc_recover_fault_inner(
         }
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() || inst_ptr == 0 {
+            return 0;
+        }
+        // An independent recovery can consume this request while the C worker is queued.
+        if deferred && xid_code == FAULT_SWEEP_XID
+            && (!sched_fault_held(gpu_id) || !(*ptr).classes.channels.has_fault_rc_queued(gpu_id, inst_ptr, xid_code))
+        {
+            if !stale_out.is_null() {
+                ptr::write(stale_out, true);
+            }
             return 0;
         }
         // The interrupt could only guess the group of a context-switch timeout. Under this one hold
