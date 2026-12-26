@@ -1767,6 +1767,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         result
     }
 
+    /// Whether `object` is compressed video memory, which only a GPU map with its tag lines shows as it is.
+    pub fn is_tagged(&self, object: &memory::Object) -> bool {
+        self.gpus
+            .facts(object.gpu)
+            .is_some_and(|facts| memory::is_tagged(&object.backing, facts.page_geometry()))
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
     /// `rm_create_mmap_context` `_nv054155rm`. The reply holds the address and the flags.
     fn map_memory_580(
@@ -1881,6 +1888,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 | Backing::QuarantinedVirtual { .. }
                 | Backing::UserPages { .. }
         ) {
+            return status::NOT_SUPPORTED;
+        }
+        // stock divergence SD-285
+        if self.is_tagged(&object) {
             return status::NOT_SUPPORTED;
         }
         let flags = match if is_kernel {

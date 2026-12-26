@@ -9,6 +9,7 @@ use super::pde0_split::{
     Write2m, Write4k,
 };
 use super::va_space::Protection;
+use crate::mmu::v2_map::{has_tag_line, pte_tag_line};
 use std::vec::Vec;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,6 +733,38 @@ fn a_4k_write_into_an_unmapped_page_maps_only_that_page() {
     assert_eq!(s.m.translate(7), Some(sys(0x9000)));
     assert_eq!(s.m.translate(511), None);
     assert_eq!(s.m.translate(1), Some(sys(0x20_1000)));
+}
+
+/// Compressed memory has a tag line per 64 KiB and so no 4 KiB pages: nothing splits its 2 MiB PTE, and an unmap that
+/// must take effect at once takes the whole window.
+#[test]
+fn a_2m_pte_with_a_tag_line_is_never_split() {
+    let compressed = |base| {
+        mmu_v2::make_pte_4k_kind(base, true, Protection::ReadWriteAtomic, true, 0xdb)
+            | pte_tag_line(0x21)
+    };
+    let pte_2m = compressed(0x4000_0000);
+    let mut m = Model::with_2m(pte_2m);
+    assert_eq!(write_4k(&mut m, 7, sys(0x9000)), Write4k::SplitUnavailable);
+    assert_eq!(split_2m(&mut m), Split2m::SplitUnavailable);
+    assert_eq!((m.low, m.pde), (pte_2m, None));
+    assert!(m.tables.is_empty());
+    m.check_done();
+
+    m.after = std::vec![None; 512];
+    assert_eq!(unmap_4k_now(&mut m, 7), Unmap4k::NoMemory);
+    m.caller_flush();
+    assert_eq!((m.low, m.pde), (0, None));
+    assert!(m.tables.is_empty());
+    m.check_done();
+
+    // The bits of the line are a part of the address in MMU format version 3.
+    let base = 0x10_0000_0000;
+    let v3 = mmu_v3::make_pte(Aperture::Video, base, Protection::ReadWrite, true, true);
+    assert!(has_tag_line(v3));
+    let mut m = Model::with_2m_in(true, v3);
+    m.expect(7, 0);
+    assert_eq!(write_4k(&mut m, 7, 0), Write4k::Split);
 }
 
 /// A new 2 MiB PTE maps the whole window again: the pages unmapped under the old one are no longer recorded.

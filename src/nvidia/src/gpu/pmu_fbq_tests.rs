@@ -366,6 +366,23 @@ fn traced_layout_and_request_bytes() {
     assert!(command_element(0, 0, 1, &[0; 0x7ec]).is_none());
 }
 
+/// The request in the mmiotrace of the closed driver.
+#[test]
+fn the_tag_store_request_of_a_gtx_1070() {
+    let mut request = tag_store_request(0x7_fbf8);
+    assert!(!is_bootstrap_command(&request));
+    request[4] = STATUS_PRESET;
+    assert_eq!(hex(&request), "000a01001b0000000000000000000000f8fb0700");
+    let (_, heap) = command_element(0, 0, 1, &request).unwrap();
+    assert_eq!(heap, 0x28);
+    assert!(is_bootstrap_command(&request));
+    for bad in [&request[..0x13], &[&request[..], &[0; 4]].concat()] {
+        assert!(!is_bootstrap_command(bad));
+    }
+    request[8] = 1;
+    assert!(!is_bootstrap_command(&request));
+}
+
 #[test]
 fn gp107_requests_use_the_pascal_command_heads() {
     for (queue, register) in [(Queue::High, 0x10_a4a0), (Queue::Low, 0x10_a4a4)] {

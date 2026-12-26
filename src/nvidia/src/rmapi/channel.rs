@@ -961,6 +961,13 @@ pub trait Engine {
         self.scrub_video_memory(gpu, offset, bytes, runlists)
     }
 
+    /// Gives newly allocated video memory the tag lines of a compressed surface, all of `extents` in a row, and clears
+    /// them (`gpu::cbc_compbit`). They go back with [`Self::async_scrub_video_memory`].
+    /// `INSUFFICIENT_RESOURCES`: there are none left.
+    fn tag_video_memory(&mut self, _gpu: u32, _extents: &[memory::Extent]) -> NvStatus {
+        status::INSUFFICIENT_RESOURCES
+    }
+
     /// Background scrub when a VRAM extent is freed (`pmaFreePages` -> `scrubSubmitPages`).
     ///
     /// The default is a no-op. A GSP-RM GPU with an active CE scrubber does not use this:

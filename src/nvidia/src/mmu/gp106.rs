@@ -316,7 +316,7 @@ fn prepare_table<const N: usize>(
         prefix = u64::from(extra.bytes) + u64::from(aligned);
     }
     let reserved = p::pre_init_reserved_from_offset(prefix, &levels);
-    let comptag = p::comptag_store_aligned(geometry, ltc_count, usable, 0x800, 0x1_0000)?;
+    let comptag = p::comptag_store_gp10x(geometry, ltc_count, usable)?;
     let mut usable_after = usable;
     let base = p::init_reserved(
         table,

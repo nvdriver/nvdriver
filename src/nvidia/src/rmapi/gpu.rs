@@ -56,6 +56,7 @@ use crate::gpu::{
     chip_arch::{ArchFamily, MmuFormat},
     cpu_rm_info,
 };
+use crate::mmu::pascal_kinds;
 use crate::mmu::ramin::Aperture;
 use crate::resources::ResourceDescriptor;
 use crate::rmapi::channel::{self, Engine, MemoryInfo, PageDir, Resolver, SpaceInfo};
@@ -3150,6 +3151,8 @@ pub struct GpuFacts {
     pub gv100_gr_static_info_loaded: bool,
     /// The Boost 3.0 governor of a GP10x runs and measures the board power ([`Self::follow_boost3_governor`]).
     pub gp10x_power_governor: bool,
+    /// The runtime of a GP10x gives compressed video memory tag lines (`gpu::cbc_compbit`).
+    pub tag_lines: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
@@ -3616,6 +3619,7 @@ impl GpuFacts {
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
             gp10x_power_governor: false,
+            tag_lines: false,
             fb_geo: None,
             l2_layout: None,
             ecc_enabled: false,
@@ -3948,10 +3952,13 @@ impl GpuFacts {
         if self.mmu_format() == MmuFormat::Ver1 {
             memory::PageGeometry {
                 big_page: u64::from(self.default_big_page()),
-                huge_page: false,
+                ..memory::PageGeometry::MAXWELL_64K
             }
         } else {
-            memory::PageGeometry::V2_DEFAULT
+            memory::PageGeometry {
+                tag_lines: self.tag_lines,
+                ..memory::PageGeometry::V2_DEFAULT
+            }
         }
     }
     /// The stock chip index (`_nv005860rm` and the other property initializers) of a Maxwell or
@@ -13294,6 +13301,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.classes.memory.free_scatter_id(granted.scatter_id);
             return scrub_status;
         }
+        let compressed = geom.tag_lines && pascal_kinds::is_compressed(pte_kind);
+        if compressed {
+            let engine = &mut *self.engine;
+            let memory = &mut self.classes.memory;
+            let settled = memory::settle_compression(&mut reply, granted.page, || {
+                match memory.stage_video_extents(granted.offset, granted.size, granted.scatter_id) {
+                    Ok(_) => engine.tag_video_memory(gpu_id, memory.staged_video_extents()),
+                    Err(status) => status,
+                }
+            });
+            match settled {
+                Ok(kind) => pte_kind = kind,
+                Err(status) => {
+                    memory.free_scatter_id(granted.scatter_id);
+                    return status;
+                }
+            }
+        }
         // On Turing+ (GSP-RM) GPUs, select exact uncompressed VRAM PTE kind matching
         // 580.196.07 `memmgrChooseKind_TU102` (0x23d030) / `memmgrChooseKindZ_TU102` (0x23cf50):
         // depth/stencil (`kind` 1 | 16) uses the Z-kind table; all non-depth VRAM uses `0x06`
@@ -13334,6 +13359,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .track_video(object.client, object.handle, params, turing_plus);
             copy_block(&mut params[..memory::PARAMS], &reply);
         } else {
+            if compressed {
+                let engine = &mut *self.engine;
+                let memory::Video {
+                    offset,
+                    size,
+                    scatter_id,
+                    ..
+                } = granted;
+                let memory = &self.classes.memory;
+                let _ = memory.visit_video_extents(offset, size, scatter_id, |ext| {
+                    engine.async_scrub_video_memory(gpu_id, ext.base, ext.last - ext.base + 1);
+                    Ok(())
+                });
+            }
             self.classes.memory.free_scatter_id(granted.scatter_id);
         }
         rc

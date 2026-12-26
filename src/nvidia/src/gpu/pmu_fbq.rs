@@ -157,6 +157,7 @@ pub const FALCON_FECS: u32 = 2;
 pub const FALCON_GPCCS: u32 = 3;
 pub const FALCON_SEC2: u32 = 7;
 pub const ACR_FUNCTION_REGION: u8 = 0;
+pub const ACR_FUNCTION_TAG_STORE: u8 = 1;
 pub const ACR_FUNCTION_BOOTSTRAP: u8 = 2;
 pub const ACR_REQUEST_BYTES: usize = 0x18;
 
@@ -557,6 +558,9 @@ pub fn is_bootstrap_command(request: &[u8]) -> bool {
 
     match request {
         [_, UNIT_ACR, ACR_FUNCTION_REGION, ..] => accepts(request, region_request(1, 0)),
+        // The address depends on the board.
+        [_, UNIT_ACR, ACR_FUNCTION_TAG_STORE, ..] => crate::le::get::u32(request, 0x10)
+            .is_some_and(|word| accepts(request, tag_store_request(word))),
         [_, UNIT_ACR, ACR_FUNCTION_BOOTSTRAP, ..] => [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS]
             .into_iter()
             .any(|id| accepts(request, bootstrap_request(id, true))),
@@ -572,6 +576,16 @@ pub fn region_request(region: u32, offset: u32) -> [u8; ACR_REQUEST_BYTES] {
     request[2] = ACR_FUNCTION_REGION;
     request[0x10..0x14].copy_from_slice(&region.to_le_bytes());
     request[0x14..0x18].copy_from_slice(&offset.to_le_bytes());
+    request
+}
+
+/// The request (function 1) of the ACR unit that tells the L2 cache where the tags of compressed memory are stored:
+/// `word` for `cbc_compbit::STORE_BASE`, which only this firmware can write.
+pub fn tag_store_request(word: u32) -> [u8; 0x14] {
+    let mut request = [0u8; 0x14];
+    request[1] = UNIT_ACR;
+    request[2] = ACR_FUNCTION_TAG_STORE;
+    crate::le::idx::put_u32(&mut request, 0x10, word);
     request
 }
 

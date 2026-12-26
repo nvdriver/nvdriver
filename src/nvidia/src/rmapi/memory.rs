@@ -29,6 +29,7 @@
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
 use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
+use crate::mmu::pascal_kinds;
 use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
@@ -111,6 +112,8 @@ pub struct PageGeometry {
     pub big_page: u64,
     /// Whether 2 MiB huge pages are supported (`false` on MMU v1 / Maxwell, `true` on MMU v2/v3).
     pub huge_page: bool,
+    /// Whether video memory can be compressed with tag lines (Pascal with `gpu::cbc_compbit`).
+    pub tag_lines: bool,
 }
 
 impl PageGeometry {
@@ -118,16 +121,19 @@ impl PageGeometry {
     pub const V2_DEFAULT: Self = Self {
         big_page: PAGE_64K,
         huge_page: true,
+        tag_lines: false,
     };
     /// GM10x (Maxwell 1) default: 128 KiB big pages, no 2 MiB huge pages.
     pub const MAXWELL_128K: Self = Self {
         big_page: PAGE_128K,
         huge_page: false,
+        tag_lines: false,
     };
     /// GM20x (Maxwell 2) default: 64 KiB big pages, no 2 MiB huge pages.
     pub const MAXWELL_64K: Self = Self {
         big_page: PAGE_64K,
         huge_page: false,
+        tag_lines: false,
     };
 
     pub fn big_page_bytes(self) -> u64 {
@@ -476,9 +482,13 @@ fn resources_for_arch(
         let cacheable = if space == Space::System { 2 } else { 1 };
         params.attr2 |= cacheable << 2;
     }
+    let compr_req = (params.attr >> 12) & 3;
+    if geom.tag_lines && !pascal_kinds::may_compress(params.kind, params.attr >> 16 & 3, compr_req)
+    {
+        return Err(status::INVALID_ARGUMENT);
+    }
     // System memory (including FLAG_PROTECTED sysmem normalized via Space::Framebuffer)
     // cannot be compressed: REQUIRED (1) is refused.
-    let compr_req = (params.attr >> 12) & 3;
     if (space == Space::System || backing_is_system) && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
@@ -504,6 +514,17 @@ fn resources_for_arch(
     } else {
         0
     };
+    // Pascal (`_nv043794rm`). COMPR stays as sent here: video memory gets its tag lines later
+    // ([`settle_compression`]), a virtual allocation gets none.
+    let tagged_kind =
+        if geom.tag_lines && compr_req != 0 && space != Space::System && !backing_is_system {
+            pascal_kinds::compressed_kind(params.kind, params.attr, params.attr2)
+        } else {
+            None
+        };
+    if tagged_kind.is_some() && page == PAGE_4K && compr_req == 1 {
+        return Err(status::NOT_SUPPORTED);
+    }
     // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
     // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
     // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
@@ -512,7 +533,9 @@ fn resources_for_arch(
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
-    params.format = if no_kind {
+    params.format = if let Some(kind) = tagged_kind {
+        kind.into()
+    } else if no_kind {
         0x07 // NV_MMU_PTE_KIND_INVALID
     } else if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
@@ -567,14 +590,15 @@ fn resources_for_arch(
     if effective_compr != 0 && space == Space::Framebuffer {
         // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
         params.attr = (params.attr & !(3 << 12)) | (1 << 12);
-    } else if effective_compr == 0 {
+    } else if effective_compr == 0 && tagged_kind.is_none() {
         params.attr &= !(3 << 12);
     }
     // ZBC (`memmgrAllocHal_GM107`): compressible framebuffer surfaces prefer ZBC (2),
     // all other surfaces prefer no ZBC (1), unless ZBC_SKIP_ZBCREFCOUNT (attr2 bit 17) is set.
     if params.attr2 & 0x2_0000 == 0 {
-        let zbc = if space == Space::Framebuffer && is_turing_compressible_kind(params.format as u8)
-        {
+        let has_zbc = is_turing_compressible_kind(params.format as u8)
+            || tagged_kind.is_some_and(pascal_kinds::has_fast_clear);
+        let zbc = if space == Space::Framebuffer && has_zbc {
             2 // NVOS32_ATTR2_ZBC_PREFER_ZBC
         } else {
             1 // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
@@ -589,6 +613,33 @@ fn resources_for_arch(
     };
     params.alignment = align;
     Ok((page, align))
+}
+
+/// Ends a request for video memory whose reply has a compressed Pascal kind (`_nv044224rm`): `tag` gives the memory its
+/// tag lines. Returns the kind of the memory object, which is the one without compression when it got none. The reply
+/// keeps the compressed kind then, as in the original.
+pub fn settle_compression(
+    reply: &mut [u8],
+    page: u64,
+    tag: impl FnOnce() -> NvStatus,
+) -> Result<u8, NvStatus> {
+    let mut params = Params::read(reply);
+    let kind = params.format as u8;
+    let plain = pascal_kinds::uncompressed(kind);
+    if page == PAGE_4K {
+        return Ok(plain);
+    }
+    let required = params.attr >> 12 & 3 == 1;
+    params.attr &= !(3 << 12);
+    // NVOS32_ATTR_COMPR_COVG_PROVIDED: lines for a part of the memory only (stock divergence SD-285).
+    let granted = params.attr & 8 == 0 && tag() == status::OK;
+    if granted {
+        params.attr |= 1 << 12;
+    } else if required {
+        return Err(status::INSUFFICIENT_RESOURCES);
+    }
+    params.write(reply);
+    Ok(if granted { kind } else { plain })
 }
 
 /// One allocated range of an address heap, inclusive.
@@ -6027,6 +6078,11 @@ impl<A: RmAlloc> Table<A> {
         Ok(self.scratch.len())
     }
 
+    /// All pieces that [`Self::stage_video_extents`] copied.
+    pub fn staged_video_extents(&self) -> &[Extent] {
+        self.scratch.as_slice()
+    }
+
     pub fn staged_video_extent(&self, index: usize) -> Extent {
         self.scratch
             .as_slice()
@@ -9662,6 +9718,12 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
         return Err(status::NOT_SUPPORTED);
     }
     Ok(flags & !(3 << 15) | 1 << 15)
+}
+
+/// Whether `backing` is video memory with tag lines (`gpu::cbc_compbit`).
+pub fn is_tagged(backing: &Backing, geom: PageGeometry) -> bool {
+    geom.tag_lines
+        && matches!(backing, Backing::Video { pte_kind, .. } if pascal_kinds::is_compressed(*pte_kind))
 }
 
 /// Tests whether the object belongs to the GPU. Video memory is local to its GPU.
@@ -15012,7 +15074,7 @@ mod tests {
         assert_eq!(
             PageGeometry {
                 big_page: 0,
-                huge_page: false,
+                ..PageGeometry::MAXWELL_128K
             }
             .big_page_bytes(),
             PAGE_64K

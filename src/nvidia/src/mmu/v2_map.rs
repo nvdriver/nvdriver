@@ -249,6 +249,18 @@ pub const fn encode_v2_pte(
     pte
 }
 
+/// The field `COMPTAGLINE` (bits 53:36) of a PTE in video memory: the tag line of a compressed page
+/// (`gpu::cbc_compbit`).
+pub const fn pte_tag_line(line: u32) -> u64 {
+    (line as u64 & 0x3_ffff) << 36
+}
+
+/// Whether the PTE `pte` maps compressed video memory. Its tag line belongs to 64 KiB, so there are no smaller pages of
+/// it.
+pub const fn has_tag_line(pte: u64) -> bool {
+    pte & 7 == APERTURE_VIDMEM << 1 | 1 && pte & pte_tag_line(u32::MAX) != 0
+}
+
 #[inline(never)]
 fn entry_phys(entry: u64) -> u64 {
     let aperture = (entry >> 1) & 3;
@@ -2925,6 +2937,26 @@ mod tests {
         assert_eq!((sys_pte >> 6) & 1, 0); // writable
         assert_eq!(((sys_pte >> 8) & 0x3fff_ffff_ffff) << 12, 0x2a_bcde_0000);
         assert_eq!((sys_pte >> 56) & 0xff, u64::from(KIND_GENERIC_MEMORY));
+    }
+
+    #[test]
+    fn only_a_video_memory_pte_has_a_tag_line() {
+        let video = encode_v2_pte(0x1_ffff_0000, APERTURE_VIDMEM, 0xdb, false, false);
+        assert!(!has_tag_line(video));
+        assert!(has_tag_line(video | pte_tag_line(1)));
+        assert!(has_tag_line(video | pte_tag_line(0x2_0000)));
+        // The address of system memory from 1 TiB on takes the same bits.
+        let system = encode_v2_pte(
+            0x123_4567_0000,
+            APERTURE_SYSMEM_COHERENT,
+            KIND_GENERIC_MEMORY,
+            false,
+            false,
+        );
+        assert_ne!(system & pte_tag_line(u32::MAX), 0);
+        assert!(!has_tag_line(system));
+        // Not valid.
+        assert!(!has_tag_line(pte_tag_line(1)));
     }
 
     #[test]

@@ -4246,3 +4246,30 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/gr_golden.rs` (`mme_scratch`, comment `stock divergence SD-284`),
   `src/nvidia/kernel/gp107_gr.rs` (`program`).
 - **Status:** open.
+
+### SD-285: compressed video memory of a GP10x is opt-in, and only whole GPU maps in large pages reach it
+
+- **Stock:** gives a render target that asks for compression tag lines, one per 64 KiB, and maps it with a compressed
+  kind. The CPU, other GPUs and the display can use such memory too, and a surface can have tag lines for a part of its
+  memory (`NVOS32_ATTR_COMPR_COVG_PROVIDED`). On a GTX 1070 the 16 MiB for the tags start at `0x1fefe0000`, with the
+  instance memory of the display above them.
+- **nvdriver:** compresses only with `gp10x_compression=1`. The memory that gets tag lines is the same, except for a
+  part of a surface, which gets none. Compressed memory is refused for a CPU map, a dma-buf export, the display, a map by
+  another GPU, and a GPU map with 4 KiB pages or of more than the memory with tag lines. UVM does not split its large
+  pages: unmapping a part of a 64 KiB page fails, and a part of a 2 MiB page takes the whole page. The tags start
+  1.5 MiB lower, below the display memory of this driver. When the L2 cache does not finish clearing the tags of new
+  memory, nothing gets tag lines from then on. `GET_SURFACE_INFO` (`0x410110`) answers 0 for the compression of a
+  surface.
+- **Why:** a reader without the tags would see compressed blocks as they are. OpenGL and Vulkan of 580.178.04 only used
+  whole GPU maps of compressed memory in every program that was recorded on the stock driver. The parameter is off
+  because only a GTX 1070 was tested.
+- **Stock's likely reason:** compression saves memory bandwidth, and stock has an uncompressed view for each of the other
+  readers.
+- **Suspect it when:** clears and full-screen passes are several times slower than on stock (compression is off), a map
+  or an export of a render target fails with `NV_ERR_NOT_SUPPORTED` (`0x56`), or a render target shows blocks of wrong
+  colours.
+- **Code:** `src/nvidia/src/rmapi/memory.rs` (`settle_compression`), `src/nvidia/src/rmapi/node.rs`
+  (`map_memory_580`), `src/nvidia/kernel/rmapi_node.rs` (`nv_rs_rmapi_resolve_dmabuf_object`),
+  `src/nvidia/kernel/gp107_firmware.rs` (`compression_store`), all with the comment `stock divergence SD-285`;
+  `src/nvidia/src/gpu/cbc_compbit.rs` (`TagLines::surface`).
+- **Status:** open.

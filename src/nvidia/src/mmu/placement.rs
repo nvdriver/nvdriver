@@ -505,10 +505,56 @@ pub fn comptag_store(
     comptag_store_aligned(geometry, ltc_count, usable, 0x1000, 0x2_0000)
 }
 
+/// [`comptag_store`] on GP102 to GP108, whose `_nv045238rm` supplies 2 KiB per LTC and 64 KiB.
+pub fn comptag_store_gp10x(
+    geometry: Geometry,
+    ltc_count: u32,
+    usable: u64,
+) -> Result<Option<Store>, Error> {
+    comptag_store_aligned(geometry, ltc_count, usable, GP10X_COMPTAG_UNIT, 0x1_0000)
+}
+const GP10X_COMPTAG_UNIT: u64 = 0x800;
+
+/// The compression tag store of a Pascal GPU where the closed driver puts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompressionStore {
+    pub base: u64,
+    pub bytes: u64,
+    /// Tag lines with room in it.
+    pub lines: u32,
+    /// `base` in units of 2 KiB per LTC, as the L2 cache and the PMU command take it.
+    pub word: u32,
+}
+
+/// The store for `fb_bytes` of video memory, from the L2 registers `cbc_compbit::STORE_GEOMETRY` and
+/// `cbc_compbit::STORE_LTCS`: as high as it fits below `top`. `None`: the registers describe no store.
+///
+/// Seen on a GTX 1070 (8 GiB): `0x221b0008`, 8 LTCs, base 0x1_fefe_0000, 16 MiB, word 0x7fbf8. The closed driver has
+/// the instance memory of the display in the 128 KiB above it.
+pub fn gp10x_compression_store(
+    geometry: u32,
+    ltcs: u32,
+    fb_bytes: u64,
+    top: u64,
+) -> Option<CompressionStore> {
+    let ltcs = ltcs & 0x1f;
+    let store = comptag_store_gp10x(comptag_geometry(geometry).ok()?, ltcs, fb_bytes).ok()??;
+    let Request {
+        size, alignment, ..
+    } = store.request;
+    let base = top.checked_sub(size)? / alignment * alignment;
+    Some(CompressionStore {
+        base,
+        bytes: size,
+        lines: store.lines,
+        word: u32::try_from(base / (GP10X_COMPTAG_UNIT * u64::from(ltcs))).ok()?,
+    })
+}
+
 /// Alignment fields MemorySystem+13a4/+13a8, selected by its geometry HAL.
 /// GP106's `_nv045238rm` supplies 0x800/0x10000; the GV100 wrapper
 /// `_nv045239rm` replaces them with 0x1000/0x20000.
-pub(super) fn comptag_store_aligned(
+fn comptag_store_aligned(
     geometry: Geometry,
     ltc_count: u32,
     usable: u64,

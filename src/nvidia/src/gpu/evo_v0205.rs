@@ -1111,6 +1111,11 @@ pub const REG_PDISP_USER_BASE: u32 = 0x640000;
 
 /// EVO v02_05 Display Instance Memory total size (32 KiB, 64 KiB aligned; `_nv037476rm`).
 pub const EVO_INSTMEM_BYTES: u64 = 0x8000;
+/// Where the display's part of `vram_bytes` of video memory begins, with its instance memory. The page tables for a
+/// picture in BAR1 follow, and nothing else is above.
+pub const fn evo_display_memory(vram_bytes: u64) -> u64 {
+    (vram_bytes & !0xf_ffff).saturating_sub(0x18_0000)
+}
 /// EVO v02_05 Hash Table entries (512 × 8 bytes = 4 KiB at instmem `+0x0000`).
 pub const EVO_HASH_ENTRIES: usize = 512;
 /// First 16-byte index in EVO instmem for ContextDMA descriptors (`0x1000 >> 4 = 0x100`).

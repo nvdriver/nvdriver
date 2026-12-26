@@ -213,7 +213,10 @@ fn defined(status: u32) -> bool {
     status < 0x80 || (0x1_0000..0x2_0000).contains(&status) || status == status::UNKNOWN_ESCAPE.0
 }
 
-fn fnv(hash: &mut u64, bytes: &[u8]) {
+pub(crate) const FNV_START: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// FNV-1a over `bytes`, from [`FNV_START`] on.
+pub(crate) fn fnv(hash: &mut u64, bytes: &[u8]) {
     for b in bytes {
         *hash = (*hash ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3);
     }
@@ -223,7 +226,7 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
 fn sweep(seed: u64, iterations: usize) -> (u64, Vec<String>) {
     let (mut node, objects) = setup();
     let mut rng = Rng(seed);
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut hash = FNV_START;
     let mut failures = Vec::new();
     let mut params_buf = Vec::new();
     let mut commands: Vec<(u32, u32)> = METHODS.iter().map(|m| (m.id, m.param_size)).collect();

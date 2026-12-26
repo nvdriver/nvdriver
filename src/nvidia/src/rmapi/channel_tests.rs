@@ -24,10 +24,12 @@ use super::node::{Call, ControlNode, Step};
 use super::providers::class_db::DisplayFuse;
 use super::providers::kernel_ce::{self, CeMapping};
 use super::server::Caller;
+use super::slab::HostAlloc;
 use super::status;
 use super::system::Gpu;
 use super::vaspace::{self, VaSpace};
 use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
+use crate::gpu::cbc_compbit::TagLines;
 use crate::gpu::sm_errors::SmError;
 use crate::mmu::{ramin::Aperture, vram};
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
@@ -43,6 +45,8 @@ use std::{
 
 #[path = "channel_model_tests.rs"]
 mod channel_model_tests;
+#[path = "compression_tests.rs"]
+mod compression_tests;
 #[path = "disp_sw_tests.rs"]
 mod disp_sw_tests;
 
@@ -117,6 +121,8 @@ pub(super) struct RecordingEngine {
     pub peer_ids: Option<(u8, u8)>,
     /// The P2P link: (local GPU, remote GPU, peer id) of each side.
     pub p2p_link: Option<[(u32, u32, u8); 2]>,
+    /// The tag lines for compressed video memory.
+    pub tags: Option<TagLines<HostAlloc>>,
 }
 
 impl Default for RecordingEngine {
@@ -169,6 +175,7 @@ impl Default for RecordingEngine {
             bar0: BTreeMap::new(),
             peer_ids: None,
             p2p_link: None,
+            tags: None,
         }
     }
 }
@@ -191,6 +198,20 @@ impl RecordingEngine {
 impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
+    }
+    fn tag_video_memory(&mut self, _: u32, extents: &[memory::Extent]) -> NvStatus {
+        match self.tags.as_mut().and_then(|tags| tags.allocate(extents)) {
+            Some(_) => status::OK,
+            None => status::INSUFFICIENT_RESOURCES,
+        }
+    }
+    fn async_scrub_video_memory(&mut self, _: u32, base: u64, bytes: u64) {
+        if let Some(tags) = &mut self.tags {
+            tags.release(memory::Extent {
+                base,
+                last: base + bytes - 1,
+            });
+        }
     }
     fn read_bar0(&mut self, _: u32, register: u32) -> Result<u32, NvStatus> {
         self.bar0

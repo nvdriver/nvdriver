@@ -633,6 +633,7 @@ pub mod gp106_bar2_tables;
 pub mod gp106_bootstrap;
 pub mod gp106_sec2;
 pub mod gp106_sec2_remove;
+pub mod pascal_kinds;
 pub mod placement;
 
 pub mod rm_tlb;

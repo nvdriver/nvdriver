@@ -1,159 +1,218 @@
-//! Framebuffer Compression Bit Cache (`CBC`) Backing Store Manager.
+//! Tags of compressed video memory on Pascal.
 //!
-//! Implements `RMCompbitBackingSize` (`0x5d71546`) and `RMEnableClearingCompBitBacking`
-//! (`0x5d717e8`): manages the physical CBC backing store aperture in VRAM, allocates and
-//! frees contiguous compbit tag ranges (`comptaglines`), and tracks CBC clear-on-alloc/free.
+//! The L2 cache compresses a surface whose PTEs have a compressed kind ([`crate::mmu::pascal_kinds`]) and keeps the
+//! state of each block in tags. The tags have a backing store in video memory and a cache in the L2 slices. A PTE names
+//! the tag line of its 64 KiB in bits 53:36.
+//!
+//! As in the closed 580.178.04 driver, an allocation gets one line per 64 KiB, all of them in a row, the lowest free
+//! ones from line 1 on, and its tags are cleared before it is handed out. Memory that is not mapped with its lines is
+//! mapped with the uncompressed kind.
 
-use crate::gpu::registers::RegisterIo;
+use super::pmu_level::{
+    LTC_BASE, LTC_BROADCAST, LTC_COMMAND, LTC_COUNT, LTC_OBJECTS, LTC_SLICES, LTC_SLICE_STATUS,
+    LTC_SLICE_STRIDE, LTC_STRIDE,
+};
+use super::registers::RegisterIo;
+use crate::mmu::pascal_kinds::{is_compressed, uncompressed};
+use crate::mmu::v2_map::{pte_tag_line, PAGE_64K};
+use crate::rmapi::memory::{first_fit, Extent};
+use crate::rmapi::slab::{DynVec, RmAlloc};
+use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
-/// GV100–Blackwell CBC backing store base & control registers (`NV_PLTCG_LTCS_LTSS_CBC_*`).
-pub const NV_PLTCG_LTCS_LTSS_CBC_BASE: u32 = 0x0017_e268;
-pub const NV_PLTCG_LTCS_LTSS_CBC_CTRL_1: u32 = 0x0017_e26c;
-pub const CBC_CTRL_1_CLEAR_BIT: u32 = 1 << 0;
-pub const CBC_CTRL_1_INVALIDATE_BIT: u32 = 1 << 1;
+/// The first and the last line that [`CLEAR`] works on.
+const CLEAR_FIRST: u32 = LTC_BROADCAST + 0x270;
+const CLEAR_LAST: u32 = LTC_BROADCAST + 0x274;
+/// The store's address ([`CompressionStore::word`]). Only the PMU firmware can write it.
+pub const STORE_BASE: u32 = LTC_BROADCAST + 0x278;
+/// Bits 4:0: the LTCs that share the store.
+pub const STORE_LTCS: u32 = LTC_BROADCAST + 0x27c;
+/// The sizes in the store (`placement::comptag_geometry`).
+pub const STORE_GEOMETRY: u32 = LTC_BROADCAST + 0x3f4;
 
-/// One allocated compbit tag range (`comptagline` slice).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CompbitAlloc {
-    pub tag_start: u32,
-    pub tag_count: u32,
-    pub owner_handle: u32,
+/// Commands of [`LTC_COMMAND`]. Each slice clears the bit in its own status word when it is done.
+/// Writes changed tags back to the store.
+pub const CLEAN: u32 = 1 << 0;
+/// Marks the memory of the lines [`CLEAR_FIRST`] to [`CLEAR_LAST`] as not compressed.
+const CLEAR: u32 = 1 << 2;
+
+/// Lines are 18 bits wide in a PTE and in the clear registers.
+const LINE_BITS: u64 = 0x3_ffff;
+
+/// Registers of the L2 cache.
+pub trait CacheIo: RegisterIo {
+    /// Waits until the bits of `mask` read zero in `register`.
+    fn wait_clear(&mut self, register: u32, mask: u32) -> Result<(), NvStatus>;
 }
 
-/// Per-GPU CBC backing store & compbit tag allocator (zero heap, 32 active allocations).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CbcBackingStore {
-    pub backing_phys_base: u64,
-    pub backing_size_bytes: u32,
-    pub clear_on_alloc: bool,
-    pub total_tags: u32,
-    pub next_tag: u32,
-    pub clear_count: u32,
-    pub allocs: [Option<CompbitAlloc>; 32],
+/// Writes `word` with the command bit `command` to all L2 slices and waits until each of them has done it.
+pub fn run(io: &mut impl CacheIo, word: u32, command: u32) -> Result<(), NvStatus> {
+    let count = io.read32(LTC_COUNT)? & 0x1f;
+    if count == 0 || count > LTC_OBJECTS {
+        return Err(status::INVALID_STATE);
+    }
+    io.write32(LTC_BROADCAST + LTC_COMMAND, word)?;
+    for ltc in 0..count {
+        let base = LTC_BASE + ltc * LTC_STRIDE;
+        let slices = io.read32(base + LTC_SLICES)? >> 28;
+        for slice in 0..slices {
+            io.wait_clear(base + LTC_SLICE_STATUS + slice * LTC_SLICE_STRIDE, command)?;
+        }
+    }
+    Ok(())
 }
 
-impl Default for CbcBackingStore {
-    fn default() -> Self {
-        Self::gv100()
+/// Clears the tags of `lines`.
+pub fn clear(io: &mut impl CacheIo, lines: Extent) -> Result<(), NvStatus> {
+    io.write32(CLEAR_FIRST, (lines.base & LINE_BITS) as u32)?;
+    io.write32(CLEAR_LAST, (lines.last & LINE_BITS) as u32)?;
+    let word = io.read32(LTC_BROADCAST + LTC_COMMAND)? | CLEAR;
+    run(io, word, CLEAR)
+}
+
+/// The kind of a mapping of video memory and, for a compressed one, the line of its first page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Surface {
+    pub kind: u8,
+    line: Option<u32>,
+}
+
+impl Surface {
+    /// `kind` as it is: for memory without tags and for GPUs without compression.
+    pub const fn plain(kind: u8) -> Self {
+        Self { kind, line: None }
+    }
+
+    pub const fn is_tagged(&self) -> bool {
+        self.line.is_some()
+    }
+
+    /// The tag bits of the PTE for the page `offset` bytes into the mapping.
+    pub const fn pte_bits(&self, offset: u64) -> u64 {
+        match self.line {
+            Some(line) => pte_tag_line(line + (offset / PAGE_64K) as u32),
+            None => 0,
+        }
     }
 }
 
-impl CbcBackingStore {
-    pub const fn gv100() -> Self {
+/// Physical memory with tags: one line per 64 KiB from `line` on.
+#[derive(Clone, Copy)]
+struct Run {
+    memory: Extent,
+    line: u32,
+}
+
+impl Run {
+    fn lines(&self) -> Extent {
+        let base = u64::from(self.line);
+        Extent {
+            base,
+            last: base + (self.memory.last - self.memory.base) / PAGE_64K,
+        }
+    }
+
+    fn overlaps(&self, memory: Extent) -> bool {
+        self.memory.base <= memory.last && memory.base <= self.memory.last
+    }
+}
+
+/// The tag lines of one GPU and the memory they belong to.
+pub struct TagLines<A: RmAlloc> {
+    /// Lines with room in the store, line 0 included, which no memory gets.
+    lines: u32,
+    runs: DynVec<Run, A>,
+}
+
+impl<A: RmAlloc> TagLines<A> {
+    /// `lines`: the lines of the store ([`crate::mmu::placement::CompressionStore`]).
+    pub fn new(lines: u32) -> Self {
         Self {
-            backing_phys_base: 0,
-            backing_size_bytes: 16 * 1024 * 1024, // 16 MiB default CBC backing store
-            clear_on_alloc: true,
-            total_tags: 65536,
-            next_tag: 1, // tag 0 is reserved (uncompressed)
-            clear_count: 0,
-            allocs: [None; 32],
+            lines,
+            runs: DynVec::new(),
         }
     }
 
-    /// Programs `NV_PLTCG_LTCS_LTSS_CBC_BASE` (in 2 KiB units) and clears CBC tags if enabled.
-    pub fn bind_backing_store(
-        &mut self,
-        io: &mut impl RegisterIo,
-        phys_base: u64,
-        size_bytes: u32,
-    ) -> Result<(), NvStatus> {
-        if phys_base == 0 || (phys_base & 0x7ff) != 0 || size_bytes == 0 {
-            return Err(NvStatus(0x1f)); // NV_ERR_INVALID_ARGUMENT
-        }
-        self.backing_phys_base = phys_base;
-        self.backing_size_bytes = size_bytes;
-        io.write32(NV_PLTCG_LTCS_LTSS_CBC_BASE, (phys_base >> 11) as u32)?;
-        if self.clear_on_alloc {
-            io.write32(NV_PLTCG_LTCS_LTSS_CBC_CTRL_1, CBC_CTRL_1_CLEAR_BIT)?;
-            self.clear_count = self.clear_count.saturating_add(1);
-        }
-        Ok(())
+    /// Hands out no more lines, for tags that can no longer be cleared. Memory that has lines keeps them.
+    pub fn close(&mut self) {
+        self.lines = 0;
     }
 
-    /// Allocates `tag_count` contiguous compbit taglines for `owner_handle`.
-    pub fn alloc_tags(&mut self, owner_handle: u32, tag_count: u32) -> Result<u32, NvStatus> {
-        if owner_handle == 0
-            || tag_count == 0
-            || self.next_tag.saturating_add(tag_count) > self.total_tags
-        {
-            return Err(NvStatus(0x1a)); // NV_ERR_INSUFFICIENT_RESOURCES
-        }
-        for slot in self.allocs.iter_mut() {
-            if slot.is_none() {
-                let start = self.next_tag;
-                self.next_tag = start.saturating_add(tag_count);
-                *slot = Some(CompbitAlloc {
-                    tag_start: start,
-                    tag_count,
-                    owner_handle,
-                });
-                return Ok(start);
+    /// Gives the memory in `extents`, whole 64 KiB pages, tag lines in a row and returns them. `None`: no room for
+    /// them. The lines that this memory had before are free either way.
+    pub fn allocate(&mut self, extents: &[Extent]) -> Option<Extent> {
+        let mut count = 0;
+        for &memory in extents {
+            self.release(memory);
+            let end = memory.last.checked_add(1)?;
+            if end <= memory.base
+                || !memory.base.is_multiple_of(PAGE_64K)
+                || !end.is_multiple_of(PAGE_64K)
+            {
+                return None;
             }
+            count += (end - memory.base) / PAGE_64K;
         }
-        Err(NvStatus(0x1a))
-    }
-
-    /// Releases all compbit tags owned by `owner_handle` and rewinds `next_tag` to the
-    /// highest still-active watermark (or `1` when idle) so freed tags are reclaimed.
-    pub fn free_tags(&mut self, owner_handle: u32) -> usize {
-        let mut freed = 0usize;
-        let mut watermark = 1u32;
-        for slot in self.allocs.iter_mut() {
-            if let Some(a) = *slot {
-                if a.owner_handle == owner_handle {
-                    *slot = None;
-                    freed += 1;
-                } else {
-                    let end = a.tag_start.saturating_add(a.tag_count);
-                    if end > watermark {
-                        watermark = end;
-                    }
+        let last = u64::from(self.lines.checked_sub(1)?);
+        let used = |index: usize| self.runs.as_slice().get(index).map(Run::lines);
+        let base = first_fit(1, last, count, 1, &used)?;
+        let before = self.runs.len();
+        let mut line = base as u32;
+        for &memory in extents {
+            let run = Run { memory, line };
+            line = run.lines().last as u32 + 1;
+            if !self.runs.try_push(run) {
+                while self.runs.len() > before {
+                    self.runs.pop();
                 }
+                return None;
             }
         }
-        self.next_tag = watermark;
-        freed
+        Some(Extent {
+            base,
+            last: base + count - 1,
+        })
+    }
+
+    /// Takes the lines of `memory` back.
+    pub fn release(&mut self, memory: Extent) {
+        let mut index = 0;
+        while let Some(run) = self.runs.as_slice().get(index) {
+            if run.overlaps(memory) {
+                let last = self.runs.len() - 1;
+                self.runs.as_mut_slice().swap(index, last);
+                self.runs.pop();
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// How to map `memory` with `kind` in pages of `page` bytes. A compressed kind needs the lines of all of it and
+    /// pages of 64 KiB or more; the kind without compression is only right for memory that has none. `NOT_SUPPORTED`
+    /// for what is neither: such a mapping would show compressed blocks as they are.
+    pub fn surface(&self, memory: Extent, kind: u8, page: u64) -> Result<Surface, NvStatus> {
+        if !is_compressed(kind) {
+            return Ok(Surface::plain(kind));
+        }
+        let mut runs = self.runs.iter().filter(|run| run.overlaps(memory));
+        let Some(run) = runs.next() else {
+            return Ok(Surface::plain(uncompressed(kind)));
+        };
+        if memory.base < run.memory.base
+            || memory.last > run.memory.last
+            || page < PAGE_64K
+            || !memory.base.is_multiple_of(PAGE_64K)
+        {
+            return Err(status::NOT_SUPPORTED);
+        }
+        Ok(Surface {
+            kind,
+            line: Some(run.line + ((memory.base - run.memory.base) / PAGE_64K) as u32),
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct MockCbcRegs {
-        base: u32,
-        ctrl1: u32,
-    }
-
-    impl RegisterIo for MockCbcRegs {
-        fn read32(&mut self, _offset: u32) -> Result<u32, NvStatus> {
-            Ok(0)
-        }
-        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            match offset {
-                NV_PLTCG_LTCS_LTSS_CBC_BASE => self.base = value,
-                NV_PLTCG_LTCS_LTSS_CBC_CTRL_1 => self.ctrl1 = value,
-                _ => {}
-            }
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn cbc_binds_backing_store_clears_and_allocates_comptags() {
-        let mut regs = MockCbcRegs { base: 0, ctrl1: 0 };
-        let mut cbc = CbcBackingStore::gv100();
-        cbc.bind_backing_store(&mut regs, 0x1_0000_0000, 16 * 1024 * 1024)
-            .unwrap();
-        assert_eq!(regs.base, (0x1_0000_0000u64 >> 11) as u32);
-        assert_eq!(regs.ctrl1, CBC_CTRL_1_CLEAR_BIT);
-
-        let t1 = cbc.alloc_tags(0xabc, 256).unwrap();
-        assert_eq!(t1, 1);
-        assert_eq!(cbc.free_tags(0xabc), 1);
-        // Watermark rewinds to 1 after all allocations are freed.
-        assert_eq!(cbc.alloc_tags(0xdef, 65_000).unwrap(), 1);
-    }
-}
+#[path = "cbc_compbit_tests.rs"]
+mod tests;

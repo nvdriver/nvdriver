@@ -28,6 +28,7 @@
 //! and TLB invalidates is decided here, where host tests check it.
 
 use super::{mmu_v2, mmu_v3};
+use crate::mmu::v2_map::has_tag_line;
 
 /// The PDE0 entry of one 2 MiB window of a GPU page tree, and the writes the functions of this module need.
 pub trait Pde0Entry {
@@ -154,8 +155,8 @@ pub fn unmap_4k<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
 ///   does. The new table gets 0 at `index` and at every page [`unmap_4k`] recorded, and the 2 MiB PTE's page at every
 ///   other one; then the entry points at the table. The split's own invalidates are the caller's invalidate of the
 ///   whole range, so the entry is marked ([`Pde0Entry::set_pending_invalidate`]): a later [`write_4k`] invalidates
-///   first. Without memory for the table, or without the record of unmapped pages, the whole window is cleared
-///   ([`unmap_2m`]): an over-unmap, never a page that stays mapped.
+///   first. Without memory for the table, without the record of unmapped pages, or for compressed memory ([`is_whole`]),
+///   the whole window is cleared ([`unmap_2m`]): an over-unmap, never a page that stays mapped.
 pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
     let result = unmap_4k(entry, index);
     if !matches!(result, Unmap4k::Recorded | Unmap4k::NoMemory) {
@@ -171,7 +172,12 @@ pub fn unmap_4k_now<E: Pde0Entry>(entry: &mut E, index: u16) -> Unmap4k {
         entry.end_split();
         return Unmap4k::Unreadable;
     };
-    let Some(table) = entry.alloc_table() else {
+    let table = if is_whole(entry, pte_2m) {
+        None
+    } else {
+        entry.alloc_table()
+    };
+    let Some(table) = table else {
         entry.end_split();
         unmap_2m(entry);
         return Unmap4k::NoMemory;
@@ -234,7 +240,7 @@ pub enum Write4k {
     /// No memory for a page table: nothing was written.
     NoMemory,
     /// The entry holds a valid 2 MiB PTE and the split's invalidates cannot run in the caller's context
-    /// ([`Pde0Entry::begin_split`]): nothing was written.
+    /// ([`Pde0Entry::begin_split`]), or the PTE maps compressed memory ([`is_whole`]): nothing was written.
     SplitUnavailable,
     /// The entry holds a valid 2 MiB PTE and an earlier [`unmap_4k`] could not record its page
     /// ([`Pde0Entry::unmapped_known`]): a split could not tell which pages to leave unmapped, so nothing was written.
@@ -368,10 +374,18 @@ pub fn split_2m<E: Pde0Entry>(entry: &mut E) -> Split2m {
     }
 }
 
+/// Whether the 2 MiB PTE `pte_2m` maps memory that has no 4 KiB pages ([`has_tag_line`]).
+fn is_whole<E: Pde0Entry>(entry: &E, pte_2m: u64) -> bool {
+    !entry.v3() && has_tag_line(pte_2m)
+}
+
 /// The split of [`write_4k`] for an entry holding the valid 2 MiB PTE `pte_2m`, up to and including the second TLB
 /// invalidate. On success the entry points at the returned table and the caller ends the split
 /// ([`Pde0Entry::end_split`]); on failure the split has ended and the error is [`write_4k`]'s result.
 fn split_valid_2m<E: Pde0Entry>(entry: &mut E, pte_2m: u64) -> Result<E::Table, Write4k> {
+    if is_whole(entry, pte_2m) {
+        return Err(Write4k::SplitUnavailable);
+    }
     if !entry.unmapped_known() {
         return Err(Write4k::UnmappedUnknown);
     }

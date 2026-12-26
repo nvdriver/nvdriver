@@ -86,7 +86,7 @@ mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
 #[cfg(test)]
-mod fuzz_tests;
+pub(crate) mod fuzz_tests;
 #[cfg(test)]
 mod gp100_clock_stock_tests;
 #[cfg(test)]
