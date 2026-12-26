@@ -4804,7 +4804,11 @@ impl Ga10xGpu {
             Ok(request) => request,
             Err(e) => {
                 ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
-                return if e == EBUSY { Err(e) } else { Ok(()) };
+                if e == EBUSY {
+                    return Err(e);
+                }
+                self.sleep_release_gsp();
+                return Ok(());
             }
         };
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
@@ -4814,6 +4818,7 @@ impl Ga10xGpu {
             ga10x_gsp::error(self.pci, b"sleep self-test: object not made, skipped (status or errno)\0", code, 0, 0, 0);
             // the reply may be what was lost
             let _ = self.rm_free(info.client, info.subdevice, KEPT);
+            self.sleep_release_gsp();
             return Ok(());
         }
         // SAFETY: as above
@@ -4832,7 +4837,12 @@ impl Ga10xGpu {
             0,
             0,
         );
-        if same && freed == Ok(0) { Ok(()) } else { Err(EIO) }
+        if same && freed == Ok(0) {
+            self.sleep_release_gsp(); // as stock at the end of a resume (`gpuPowerManagementResume`)
+            Ok(())
+        } else {
+            Err(EIO)
+        }
     }
 
     #[inline(never)]
