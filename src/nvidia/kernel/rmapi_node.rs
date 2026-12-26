@@ -26,6 +26,8 @@ use memory_os::KernelOs;
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
+#[cfg(not(nv_rs_edu_guest))]
+use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as PascalBar1;
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 #[cfg(not(nv_rs_edu_guest))]
@@ -1461,7 +1463,9 @@ fn bar1_dynamic_active_in(engines: &LiveEnginePool, gpu_id: u32) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn bar1_allows_static_modeset_prefix(gpu_id: u32) -> bool {
-    !bar1_dynamic_active(gpu_id) || crate::ga10x::has_static_bar1_client_prefix(gpu_id)
+    !bar1_dynamic_active(gpu_id)
+        || crate::ga10x::has_static_bar1_client_prefix(gpu_id)
+        || pascal_userd_bar1_active(gpu_id)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1778,6 +1782,13 @@ fn runtime_bar1_window(gpu_id: u32, boot0: u32) -> nv_rs_core::mmu::bar1_setup::
                     }
                 } else {
                     RuntimeBar1Window::Unmapped
+                }
+            }
+            // The rest of this root is the dynamic window.
+            crate::rmapi_engine::EngineArchMode::Pascal(_) if e.has_pascal_userd_bar1() => {
+                RuntimeBar1Window::Mapped {
+                    base: 0,
+                    bytes: PascalBar1::STATIC_END,
                 }
             }
             crate::rmapi_engine::EngineArchMode::Maxwell(_)
@@ -8598,9 +8609,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
-        let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
-            .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.has_pascal_userd_bar1());
+        let has_pascal_userd_bar1 = pascal_userd_bar1_active(gpu_id);
+        let has_dynamic_bar1 = bar1_dynamic_active(gpu_id);
         if retired_pages.is_ok()
             && let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id)
         {
@@ -8704,6 +8714,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
         crate::modeset_ffi::register_live_gpu(gpu_id);
         if has_pascal_userd_bar1 {
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+        }
+        if has_dynamic_bar1 {
+            mark_dyn_bar1_ready(gpu_id, PascalBar1::STATIC_END);
         }
     }
     Ok(())

@@ -38,9 +38,10 @@ use nv_rs_core::gpu::thermal_power::{
     ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
 };
 use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw};
-use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVED};
+use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVED, BAR1_SPARSE_ENTRY};
+use nv_rs_core::mmu::bar1_setup::{INVALIDATE_ENTRIES, INVALIDATE_ENTRIES_GP10X};
 #[cfg(test)]
-use nv_rs_core::mmu::bar1_dynamic::{leaf_pte, BAR1_PAGE_4K, BAR1_SPARSE_ENTRY};
+use nv_rs_core::mmu::bar1_dynamic::{leaf_pte, BAR1_PAGE_4K};
 use nv_rs_core::mmu::ramin::Aperture;
 use nv_rs_core::mmu::vram::RetiredPages;
 use nv_rs_core::rmapi::channel::{
@@ -1570,17 +1571,19 @@ pub struct Bar2MethodBuf {
     pub inv_pending: bool,
 }
 
-/// GV100 hardware I/O adapter for shared [`DynamicBar1Hw`].
-struct Gv100Bar1Io<'a> {
+/// Hardware I/O adapter of the GV100 and the Pascal GPUs for shared [`DynamicBar1Hw`].
+struct EngineBar1Io<'a> {
     pci: *mut c_void,
     live: bool,
+    /// The trigger word of a TLB invalidation.
+    invalidate: u32,
     vram_floor: u64,
     vram_cursor: &'a mut u64,
     retired_pages: &'a RetiredPages,
     last_alloc: Option<(u64, u64)>,
 }
 
-impl DynBar1Io for Gv100Bar1Io<'_> {
+impl DynBar1Io for EngineBar1Io<'_> {
     fn hw_live(&self) -> bool {
         self.live
     }
@@ -1620,7 +1623,7 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 
     fn invalidate_bar1(&self, pde3: u64) -> Result<(), NvStatus> {
-        invalidate_gv100_bar1_pci(self.pci, pde3)
+        invalidate_bar1_pci(self.pci, pde3, self.invalidate)
     }
 }
 
@@ -1704,7 +1707,7 @@ fn wait_gv100_mmu_pci(pci: *mut c_void, mask: u32) -> Result<(), NvStatus> {
 }
 
 #[inline(never)]
-fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus> {
+fn invalidate_bar1_pci(pci: *mut c_void, pdb: u64, word: u32) -> Result<(), NvStatus> {
     if pci.is_null() || pdb == 0 {
         return Err(status::INVALID_STATE);
     }
@@ -1712,7 +1715,7 @@ fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus>
     wait_gv100_mmu_pci(pci, 0x00ff_0000)?;
     pci_write32_checked(pci, MMU_INVALIDATE_PDB_REG, ((pdb >> 12) as u32) << 4)?;
     pci_write32_checked(pci, MMU_INVALIDATE_UPPER_REG, ((pdb >> 40) & 0xf_ffff) as u32)?;
-    pci_write32_checked(pci, MMU_INVALIDATE_REG, 0x8000_00c5)?;
+    pci_write32_checked(pci, MMU_INVALIDATE_REG, word)?;
     wait_gv100_mmu_pci(pci, 0x8000)?;
     uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
     uflush_checked_pci(pci, BUS_FLUSH_REG, 3)
@@ -6958,15 +6961,9 @@ impl LiveEngine {
             self.active = false;
             return Err(-5);
         }
-        if use_dynamic_bar1 {
-            let mut aperture = 0u64;
-            if self.pci.is_null()
-                || unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
-                || self.init_dynamic_bar1(aperture).is_err()
-            {
-                self.active = false;
-                return Err(-5);
-            }
+        if use_dynamic_bar1 && self.start_dynamic_bar1().is_err() {
+            self.active = false;
+            return Err(-5);
         }
         self.active = true;
         self.arm_pgraph_irq();
@@ -7005,7 +7002,7 @@ impl LiveEngine {
         }
     }
 
-    /// Walks the bound GV100 BAR1 instance block (`0x1704`) -> `PDE3` -> `PDE2` -> `PDE1`
+    /// Walks the bound BAR1 instance block (`0x1704`) -> `PDE3` -> `PDE2` -> `PDE1`
     /// in VID_MEM and returns `(pde3, pde1)`.
     #[inline(never)]
     fn read_bar1_root_dirs(&self) -> Option<(u64, u64)> {
@@ -7041,12 +7038,32 @@ impl LiveEngine {
         (pde1 != 0).then_some((pde3, pde1))
     }
 
+    /// [`Self::init_dynamic_bar1`] with the size of the PCI BAR.
+    fn start_dynamic_bar1(&mut self) -> Result<(), i32> {
+        let mut aperture = 0u64;
+        if self.pci.is_null()
+            // SAFETY: `self.pci` is the live lease of this activation, and `aperture` a live local.
+            || unsafe { nv_rs_pci_bar1_bytes(self.pci, &mut aperture) } != 0
+        {
+            return Err(-5);
+        }
+        self.init_dynamic_bar1(aperture)
+    }
+
     /// Initializes dynamic BAR1 VA management on GV100 boards whose PCI BAR1 aperture
-    /// is smaller than usable VRAM (e.g. Quadro GV100 256 MiB BAR1 / 32 GiB HBM2).
+    /// is smaller than usable VRAM (e.g. Quadro GV100 256 MiB BAR1 / 32 GiB HBM2), and on a
+    /// Pascal GPU above the 1:1 part of the root that [`Self::bind_pascal_userd_bar1`] made.
     #[inline(never)]
     fn init_dynamic_bar1(&mut self, aperture: u64) -> Result<(), i32> {
         self.dyn_bar1.clear_and_free();
-        if self.pci.is_null() || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+        let va_start = match self.arch_mode {
+            EngineArchMode::VoltaGv100 => BAR1_MAILBOX_RESERVED,
+            EngineArchMode::Pascal(_) if self.has_pascal_userd_bar1() => {
+                mmu_v2_pascal::Bar1VramSpan::STATIC_END
+            }
+            _ => return Err(-5),
+        };
+        if self.pci.is_null() {
             return Err(-5);
         }
         let Some((pde3, pde1)) = self.read_bar1_root_dirs() else {
@@ -7055,13 +7072,30 @@ impl LiveEngine {
         let force_64k = force_64k_for_aperture(aperture);
         if self
             .dyn_bar1
-            .init_range(pde3, pde1, BAR1_MAILBOX_RESERVED, aperture, force_64k)
+            .init_range(pde3, pde1, va_start, aperture, force_64k)
             .is_err()
         {
             return Err(-12);
         }
         unsafe { nv_rs_bringup_note(self.pci, NOTE_BAR1_DYNAMIC, (aperture >> 20) as u32) };
         Ok(())
+    }
+
+    /// The page table access of the dynamic BAR1 window, next to the window. `live` false keeps
+    /// it off the hardware.
+    fn dyn_bar1_parts(&mut self, live: bool) -> (EngineBar1Io<'_>, &mut DynamicBar1Hw) {
+        let gp10x = matches!(self.arch_mode, EngineArchMode::Pascal(_))
+            && !self.arch_mode.is_pascal_with_hshub();
+        let io = EngineBar1Io {
+            pci: self.pci,
+            live: live && !self.pci.is_null(),
+            invalidate: if gp10x { INVALIDATE_ENTRIES_GP10X } else { INVALIDATE_ENTRIES },
+            vram_floor: self.vram_floor,
+            vram_cursor: &mut self.vram_cursor,
+            retired_pages: &self.retired_pages,
+            last_alloc: None,
+        };
+        (io, &mut self.dyn_bar1)
     }
 
     #[inline]
@@ -7081,15 +7115,8 @@ impl LiveEngine {
     #[inline(never)]
     pub fn retry_bar1_pending_unmaps(&mut self) {
         if self.has_dynamic_bar1() && !self.dyn_bar1.pending_unmap_ops.is_empty() {
-            let io = Gv100Bar1Io {
-                pci: self.pci,
-                live: self.active && !self.pci.is_null(),
-                vram_floor: self.vram_floor,
-                vram_cursor: &mut self.vram_cursor,
-                retired_pages: &self.retired_pages,
-                last_alloc: None,
-            };
-            self.dyn_bar1.retry_pending_unmaps(&io);
+            let (io, window) = self.dyn_bar1_parts(true);
+            window.retry_pending_unmaps(&io);
         }
     }
 
@@ -7108,15 +7135,8 @@ impl LiveEngine {
 
     #[cfg(test)]
     fn ensure_dyn_bar1_dir(&mut self, dir_idx: u32) -> Result<u64, NvStatus> {
-        let mut io = Gv100Bar1Io {
-            pci: self.pci,
-            live: self.active && !self.pci.is_null(),
-            vram_floor: self.vram_floor,
-            vram_cursor: &mut self.vram_cursor,
-            retired_pages: &self.retired_pages,
-            last_alloc: None,
-        };
-        self.dyn_bar1.ensure_dir(&mut io, dir_idx)
+        let (mut io, window) = self.dyn_bar1_parts(self.active);
+        window.ensure_dir(&mut io, dir_idx)
     }
 
     /// Maps one or more contiguous VRAM `(phys, len)` extents into the GPU's dynamic BAR1 VA
@@ -7130,16 +7150,8 @@ impl LiveEngine {
         allow_discontig: bool,
         out_extents: &mut KernelVec<Extent>,
     ) -> Result<u64, NvStatus> {
-        let mut io = Gv100Bar1Io {
-            pci: self.pci,
-            live: self.active && !self.pci.is_null(),
-            vram_floor: self.vram_floor,
-            vram_cursor: &mut self.vram_cursor,
-            retired_pages: &self.retired_pages,
-            last_alloc: None,
-        };
-        self.dyn_bar1
-            .map(&mut io, extents, read_only, allow_discontig, out_extents)
+        let (mut io, window) = self.dyn_bar1_parts(self.active);
+        window.map(&mut io, extents, read_only, allow_discontig, out_extents)
     }
 
     /// Unmaps `cookie` from dynamic BAR1: decrements refcounts, re-sparsifies any spans whose
@@ -7147,30 +7159,16 @@ impl LiveEngine {
     /// both hardware re-sparsification and TLB invalidation succeed.
     #[inline(never)]
     pub fn bar1_unmap_dynamic(&mut self, cookie: u64) {
-        let io = Gv100Bar1Io {
-            pci: self.pci,
-            live: self.active && !self.pci.is_null(),
-            vram_floor: self.vram_floor,
-            vram_cursor: &mut self.vram_cursor,
-            retired_pages: &self.retired_pages,
-            last_alloc: None,
-        };
-        self.dyn_bar1.unmap(&io, cookie);
+        let (io, window) = self.dyn_bar1_parts(self.active);
+        window.unmap(&io, cookie);
     }
 
     /// Restores every `PDE0` slot / `PDE1` entry touched by dynamic BAR1 back to `SPARSE (8)`
     /// before `bar1_bringup` tears down `bar1_setup::Space`.
     #[inline(never)]
     fn restore_dynamic_bar1(&mut self) -> Result<(), NvStatus> {
-        let io = Gv100Bar1Io {
-            pci: self.pci,
-            live: !self.pci.is_null(),
-            vram_floor: self.vram_floor,
-            vram_cursor: &mut self.vram_cursor,
-            retired_pages: &self.retired_pages,
-            last_alloc: None,
-        };
-        self.dyn_bar1.restore(&io)
+        let (io, window) = self.dyn_bar1_parts(true);
+        window.restore(&io)
     }
 
     /// Extends GV100 BAR1's 1:1 2 MiB huge-page identity map beyond `bar1_bringup`'s initial
@@ -7287,7 +7285,7 @@ impl LiveEngine {
     /// `NV_PBUS_FB_FLUSH` (GV100 HSHUB bug 1975028).
     #[inline(never)]
     fn invalidate_gv100_bar1(&self, pdb: u64) -> Result<(), NvStatus> {
-        invalidate_gv100_bar1_pci(self.pci, pdb)
+        invalidate_bar1_pci(self.pci, pdb, INVALIDATE_ENTRIES)
     }
 
     #[inline(never)]
@@ -9543,11 +9541,93 @@ impl LiveEngine {
         Ok(())
     }
 
+    /// Writes the BAR1 root of a Pascal GPU: five table pages at `table`, the instance block behind
+    /// them, then the page tables of the 1:1 part. It maps the USERD pool at `Span::VA`, video memory
+    /// 1:1 in the rest of `[0, STATIC_END)`, and leaves the dynamic window (`init_dynamic_bar1`) above
+    /// it sparse. The hardware reads none of it before the instance block is bound.
+    #[inline(never)]
+    fn write_pascal_bar1_root(
+        &self,
+        layout: &mmu_v2_pascal::Bar1VramSpan,
+        table: u64,
+        bytes: u64,
+        limit: u64,
+    ) -> Result<nv_rs_core::mmu::ramin::PdbWords, i32> {
+        use mmu_v2_pascal::{
+            encode_pde_multi, encode_pte, Aperture, Bar1VramSpan as Span, PdeMultiParams, PteParams,
+        };
+        use nv_rs_core::mmu::ramin;
+
+        let instance = table + Span::TABLE_BYTES;
+        let pdb = ramin::encode_pdb(
+            Some(ramin::RootDescriptor {
+                dma_address: table,
+                aperture: ramin::Aperture::Video,
+                volatile: false,
+            }),
+            ramin::Target::Base,
+            false,
+            ramin::BaseFeatures {
+                version2: true,
+                big_page_64k: true,
+            },
+        )
+        .map_err(|_| -22)?;
+        self.pramin_zero_pascal_checked(table, Span::ROOT_BYTES)?;
+        for (offset, word) in layout.directories() {
+            self.pramin_write64(table + offset, word);
+        }
+        for page in 0..(bytes / Span::PAGE) as u16 {
+            let (offset, word) = layout.pte(page).ok_or(-22)?;
+            self.pramin_write64(table + offset, word);
+        }
+        // Identity-map the BAR1 VA regions around the USERD window so CPU writes
+        // to VRAM through BAR1 (e.g. the display framebuffer at offset 0) do not
+        // fault on an unmapped 2 MiB PDE0 slot. Slot 1 stays the USERD pool.
+        let entry = |slot: u64| table + 3 * Span::PAGE + slot * 16;
+        let mut pt = instance + Span::PAGE;
+        for slot in (0..Span::STATIC_END / Span::SLOT).filter(|&slot| slot != Span::VA / Span::SLOT) {
+            for page in 0..Span::SLOT / Span::PAGE {
+                let word = encode_pte(PteParams {
+                    valid: true,
+                    aperture: Aperture::VideoMemory,
+                    volatile: false,
+                    encrypted: false,
+                    privilege: false,
+                    read_only: false,
+                    atomic_disable: true,
+                    phys_addr: slot * Span::SLOT + page * Span::PAGE,
+                    peer_id: 0,
+                    comptagline: 0,
+                    kind: 0,
+                });
+                self.pramin_write64(pt + page * 8, word & !(3 << 1));
+            }
+            let dual = encode_pde_multi(PdeMultiParams {
+                aperture_big: Aperture::Invalid,
+                vol_big: false,
+                addr_big: 0,
+                aperture_small: Aperture::VideoMemory,
+                vol_small: false,
+                addr_small: pt,
+            });
+            self.pramin_write64(entry(slot) + 8, dual[1]);
+            pt += Span::PAGE;
+        }
+        for slot in Span::STATIC_END / Span::SLOT..256 {
+            self.pramin_write64(entry(slot), BAR1_SPARSE_ENTRY);
+        }
+        self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
+        self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
+        self.pramin_write64(instance + 0x208, limit);
+        Ok(pdb)
+    }
+
     /// Verify the reserved pool before making a BAR1 USERD base visible to PFIFO.
     #[inline(never)]
     fn bind_pascal_userd_bar1(&mut self, data: u64, bytes: u64) -> Result<(), i32> {
         use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as Span;
-        use nv_rs_core::mmu::{bar1_setup::BAR1_BLOCK, ramin};
+        use nv_rs_core::mmu::bar1_setup::BAR1_BLOCK;
 
         let reg = u64::from(BAR1_BLOCK);
         let previous = self.read_pri_register(BAR1_BLOCK).ok_or(-5)?;
@@ -9566,86 +9646,13 @@ impl LiveEngine {
         {
             return Err(-22);
         }
-        const IDENTITY_PT_PAGES: usize = 127;
         let table = self
-            .alloc_vram(
-                Span::TABLE_BYTES + Span::PAGE + (IDENTITY_PT_PAGES as u64) * Span::PAGE,
-                Span::PAGE,
-            )
+            .alloc_vram(Span::ROOT_BYTES, Span::PAGE)
             .ok_or(-12)?;
         let layout = Span::new(table, data, bytes).ok_or(-22)?;
         let instance = table + Span::TABLE_BYTES;
-        let pdb = ramin::encode_pdb(
-            Some(ramin::RootDescriptor {
-                dma_address: table,
-                aperture: ramin::Aperture::Video,
-                volatile: false,
-            }),
-            ramin::Target::Base,
-            false,
-            ramin::BaseFeatures {
-                version2: true,
-                big_page_64k: true,
-            },
-        )
-        .map_err(|_| -22)?;
-        self.pramin_zero_pascal_checked(
-            table,
-            Span::TABLE_BYTES + Span::PAGE + (IDENTITY_PT_PAGES as u64) * Span::PAGE,
-        )?;
-        for (offset, word) in layout.directories() {
-            self.pramin_write64(table + offset, word);
-        }
-        for page in 0..(bytes / Span::PAGE) as u16 {
-            let (offset, word) = layout.pte(page).ok_or(-22)?;
-            self.pramin_write64(table + offset, word);
-        }
-        // Identity-map the BAR1 VA regions around the USERD window so CPU writes
-        // to VRAM through BAR1 (e.g. the display framebuffer at offset 0) do not
-        // fault on an unmapped 2 MiB PDE0 slot: index 0 and 2..=127, i.e.
-        // VA 0..2 MiB and 4..256 MiB. Index 1 stays the USERD pool.
-        {
-            use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::{
-                encode_pde_multi, encode_pte, Aperture, PdeMultiParams, PteParams,
-            };
-            let mut pt = table + Span::TABLE_BYTES + Span::PAGE;
-            for idx in 0u32..128 {
-                if idx == 1 {
-                    continue; // index 1 is the USERD pool window
-                }
-                for page in 0..512u64 {
-                    let phys = u64::from(idx) * (Span::PAGE * 512) + page * Span::PAGE;
-                    let word = encode_pte(PteParams {
-                        valid: true,
-                        aperture: Aperture::VideoMemory,
-                        volatile: false,
-                        encrypted: false,
-                        privilege: false,
-                        read_only: false,
-                        atomic_disable: true,
-                        phys_addr: phys,
-                        peer_id: 0,
-                        comptagline: 0,
-                        kind: 0,
-                    });
-                    self.pramin_write64(pt + page * 8, word & !(3 << 1));
-                }
-                let dual = encode_pde_multi(PdeMultiParams {
-                    aperture_big: Aperture::Invalid,
-                    vol_big: false,
-                    addr_big: 0,
-                    aperture_small: Aperture::VideoMemory,
-                    vol_small: false,
-                    addr_small: pt,
-                });
-                self.pramin_write64(table + 3 * Span::PAGE + u64::from(idx) * 16 + 8, dual[1]);
-                pt += Span::PAGE;
-            }
-        }
-        self.pramin_write32(instance + u64::from(pdb.low.offset), pdb.low.value);
-        self.pramin_write32(instance + u64::from(pdb.high.offset), pdb.high.value);
-        let limit = (Span::VA + bytes).max(256 * 1024 * 1024) - 1;
-        self.pramin_write64(instance + 0x208, limit);
+        let limit = aperture - 1;
+        let pdb = self.write_pascal_bar1_root(&layout, table, bytes, limit)?;
         let samples = [(0x400, 0x73c1_0001), (bytes - 4, 0x73c1_0002)];
         for (off, value) in samples {
             self.pramin_write32(data + off, value);
@@ -10010,6 +10017,11 @@ impl LiveEngine {
         } else if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
+        }
+        if self.has_pascal_userd_bar1() && self.start_dynamic_bar1().is_err() {
+            // The GPU works without it, but refuses a program's CPU mapping of video memory.
+            // SAFETY: `pci` is the caller's live lease; the note only records two words.
+            unsafe { nv_rs_bringup_note(pci, NOTE_BAR1_DYNAMIC, 0) };
         }
         self.active = true;
         self.start_pex_util_counters();
@@ -29416,6 +29428,99 @@ mod tests {
         eng.clear_and_free();
     }
 
+    /// The video memory behind byte `va` of BAR1, by a walk of the bound root; None where nothing
+    /// is mapped.
+    fn bar1_walk(m: &MockPramin, va: u64) -> Option<u64> {
+        let table = |entry: u64| (entry & 7 == 2).then_some(((entry >> 8) & 0x1ff_ffff) << 12);
+        let leaf = |pt: u64, shift: u32, entries: u64| {
+            let pte = m.read64(pt + ((va >> shift) % entries) * 8);
+            (pte & 7 == 1).then_some((((pte >> 8) & 0x1ff_ffff) << 12) + va % (1 << shift))
+        };
+        let instance = u64::from(m.bar1_block & 0x0fff_ffff) << 12;
+        let pde2 = table(m.read64(m.read64(instance + 0x200) & 0xff_ffff_f000))?;
+        let pde1 = table(m.read64(pde2))?;
+        let pde0 = table(m.read64(pde1 + (va >> 29) * 8))? + ((va >> 21) & 0xff) * 16;
+        let (big, small) = (m.read64(pde0), m.read64(pde0 + 8));
+        (big & 7 == 2)
+            .then_some(((big >> 4) & 0x1fff_ffff) << 8)
+            .and_then(|pt| leaf(pt, 16, 32))
+            .or_else(|| leaf(table(small)?, 12, 512))
+    }
+
+    #[test]
+    fn a_pascal_gpu_maps_video_memory_for_programs_in_the_dynamic_part_of_bar1() {
+        use mmu_v2_pascal::Bar1VramSpan as Span;
+        use nv_rs_core::rmapi::memory::Extent;
+
+        const APERTURE: u64 = 0x1000_0000;
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.bar1_bytes = Some(APERTURE));
+        let mut eng = LiveEngine::new();
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp104, 8 << 30);
+        eng.gpu_id = 84;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.vram_cursor = cursor;
+        eng.vram_floor = floor;
+        assert_eq!(eng.start_dynamic_bar1(), Err(-5), "no root of our own is bound");
+
+        let pool = Span::SLOT;
+        let data = eng.alloc_vram(pool, Span::PAGE).unwrap();
+        let table = eng.alloc_vram(Span::ROOT_BYTES, Span::PAGE).unwrap();
+        let layout = Span::new(table, data, pool).unwrap();
+        eng.write_pascal_bar1_root(&layout, table, pool, APERTURE - 1).unwrap();
+        let instance = table + Span::TABLE_BYTES;
+        let block = 1 << 31 | (instance >> 12) as u32;
+        mock.with(|m| {
+            m.bar1_block = block;
+            assert_eq!(m.read64(instance + 0x208), APERTURE - 1);
+        });
+        eng.pascal_userd_bar1 = Some(PascalUserdBar1 {
+            data,
+            bytes: pool,
+            previous_block: 0,
+            previous_userd: 0,
+            programmed_block: block,
+            programmed_userd: 0,
+            ready: true,
+        });
+        assert_eq!(eng.start_dynamic_bar1(), Ok(()));
+        eng.active = true;
+
+        let at = |va| mock.with(|m| bar1_walk(m, va));
+        let fixed = || {
+            for va in [0, 0x1f_f123, 0x40_0000, Span::STATIC_END - 4] {
+                assert_eq!(at(va), Some(va));
+            }
+            for offset in [0, 0x5678, pool - 4] {
+                assert_eq!(at(Span::VA + offset), Some(data + offset));
+            }
+        };
+        fixed();
+        for va in [Span::STATIC_END, APERTURE / 2, APERTURE - 4] {
+            assert_eq!(at(va), None);
+        }
+
+        // One page, as OpenGL maps it, and big pages, both past the end of the aperture.
+        let mut out = KernelVec::<Extent>::new();
+        for (vram, len) in [(0x1_2345_6000, 0x1000), (0x1_5000_0000, 0x2_0000)] {
+            let cookie = eng.bar1_map_dynamic(&[(vram, len)], false, false, &mut out).unwrap();
+            let Extent { base, last } = out.as_slice()[0];
+            assert!(base >= Span::STATIC_END && last < APERTURE && last - base == len - 1);
+            assert_eq!((at(base), at(last)), (Some(vram), Some(vram + len - 1)));
+            let invalidated = mock.with(|m| *m.tlb_commands.last().unwrap());
+            assert_eq!(invalidated, ((table >> 8) as u32, 0, INVALIDATE_ENTRIES_GP10X));
+            fixed();
+            eng.bar1_unmap_dynamic(cookie);
+            assert_eq!((at(base), at(last)), (None, None));
+        }
+        fixed();
+        assert!(!eng.has_bar1_pinned_vram());
+        assert_eq!(eng.restore_dynamic_bar1(), Ok(()));
+        out.clear_and_free();
+        eng.clear_and_free();
+    }
+
     #[test]
     fn gv100_dynamic_bar1_failed_install_and_unmap_retain_vram_until_retired() {
         use nv_rs_core::rmapi::memory::{self, Extent, VideoRegion};
@@ -29925,9 +30030,7 @@ mod tests {
             e.vram_cursor = top;
             assert_eq!(e.alloc_vram_pt_for_root(0x1000, true), expected);
             e.vram_cursor = top;
-            let (pci, vram_cursor, retired_pages) = (e.pci, &mut e.vram_cursor, &e.retired_pages);
-            let mut io =
-                Gv100Bar1Io { pci, live: true, vram_floor: floor, vram_cursor, retired_pages, last_alloc: None };
+            let (mut io, _) = e.dyn_bar1_parts(true);
             assert_eq!(io.alloc_pt_page(), expected);
             io.free_pt_page(page - 0x1000);
             assert_eq!(e.vram_cursor, top);

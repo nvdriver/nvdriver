@@ -196,8 +196,8 @@ int main(void)
     CHECK(nv_rs_rmapi_os_map_video_scatter(0x100, 0, extents, 2, 3, &address, &owner) == 0);
     CHECK(owner == 7 && built == 2 && inserted == 2 && the_file.refs == 0);
 
-    /* a Pascal GPU in the legacy runtime: refused like the one-extent and dynamic paths, whether
-     * or not the Rust side still has a live engine for it */
+    /* a Pascal GPU in the legacy runtime: refused like the one-extent path, whether or not the Rust
+     * side still has a live engine for it. Its programs map video memory through the dynamic window. */
     runtime_engines = true;
     address = 0;
     owner = 0;

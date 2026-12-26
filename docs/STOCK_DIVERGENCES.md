@@ -4193,3 +4193,19 @@ a new entry starts at SD-26.
 - **Suspect it when:** an OpenGL or Vulkan program runs at idle clocks, or its first seconds are slower than on stock.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_PERF_BOOST`, comment `stock divergence SD-281`).
 - **Status:** open.
+
+### SD-282: the first 64 MiB of BAR1 are a fixed map on Pascal
+
+- **Stock:** maps every page of BAR1 on demand from one allocator over the whole aperture. In the mmiotrace of a GTX 1070
+  the root holds only sparse entries until something is mapped, and each change is one invalidate (`0x100cbc`, word
+  `0x80000085`).
+- **nvdriver:** with the USERD pool in video memory, BAR1 `[2 MiB, 4 MiB)` maps that pool and the rest of
+  `[0, 64 MiB)` maps the same offset of video memory for as long as the driver is active. Only `[64 MiB, aperture)` is
+  mapped on demand, with stock's entries and invalidate word.
+- **Why:** the boot console and the display buffers are written through their physical offset, as the kernel mapped them
+  before the driver loaded, and the doorbell page of every channel stays valid without a map per channel.
+- **Stock's likely reason:** 256 MiB of aperture is little for a desktop, so nothing is reserved.
+- **Suspect it when:** `RM_MAP_MEMORY` of video memory fails for lack of BAR1 space although programs have mapped less
+  than the aperture, or a stray write below 64 MiB of BAR1 changes video memory instead of faulting.
+- **Code:** `src/nvidia/src/gpu/legacy_hal.rs` (`Bar1VramSpan::STATIC_END`, comment `stock divergence SD-282`).
+- **Status:** open.

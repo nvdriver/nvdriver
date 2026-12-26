@@ -1063,6 +1063,15 @@ pub mod mmu_v2_pascal {
         pub const PAGE: u64 = 0x1000;
         pub const VA: u64 = 0x20_0000;
         pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
+        /// End of the part of BAR1 that maps video memory 1:1, except the USERD slot at [`Self::VA`]:
+        /// the boot console and display buffers below it keep their address. The rest of BAR1 is mapped
+        /// on demand (`mmu::bar1_dynamic`), stock divergence SD-282.
+        pub const STATIC_END: u64 = 0x400_0000;
+        /// Bytes that one 4 KiB page table maps.
+        pub const SLOT: u64 = 512 * Self::PAGE;
+        /// The table pages, the instance block and a page table for each 1:1 slot.
+        pub const ROOT_BYTES: u64 =
+            Self::TABLE_BYTES + Self::PAGE + (Self::STATIC_END / Self::SLOT - 1) * Self::PAGE;
 
         pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
             if table == 0

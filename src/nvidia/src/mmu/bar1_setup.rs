@@ -104,6 +104,8 @@ pub const BIND_LINE: u32 = 0x1b8a;
 pub const INVALIDATE_RESERVE: u32 = 0x8000_0005;
 /// The invalidate after entries changed (transcript line 167132).
 pub const INVALIDATE_ENTRIES: u32 = 0x8000_00c5;
+/// The same on a GP10x: without the sysmembar bit (580.178.04 on a GTX 1070, 3 of 3 in an mmiotrace).
+pub const INVALIDATE_ENTRIES_GP10X: u32 = 0x8000_0085;
 /// The peer mailbox reservation of _nv039280rm.
 pub const MAILBOX_BYTES: u64 = 0x8_0000;
 /// The reservation ends below this address whatever the aperture.

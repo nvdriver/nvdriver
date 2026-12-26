@@ -13795,10 +13795,6 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         fput(target);
         return NV_RS_STATUS_INVALID_ARGUMENT;
     }
-    if (nv_rs_rmapi_gpu_nodes[context->gpu].pascal_userd_gpu && nv_rs_runtime_engines()) {
-        fput(target);
-        return 0x56; /* NV_ERR_NOT_SUPPORTED */
-    }
     if (nv_rs_gpu_file_map_busy(context)) {
         fput(target);
         return NV_RS_STATUS_STATE_IN_USE;

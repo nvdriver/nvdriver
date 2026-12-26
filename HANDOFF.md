@@ -15,7 +15,13 @@ machine as in the next section.
 - **Load:** as below, plus `compat_chardev_major=1`, which gives the user libraries `/dev/nvidiactl` and `/dev/nvidia0`.
 - **Reference:** ioctl captures of stock 580.178.04 on this card for an EGL device, a GBM and two Vulkan programs,
   glmark2 and gnome-shell. Before this branch every one of them failed on `nvidia_rs` at context creation.
-- **Offline:** RM API tests 1332 pass, kernel unit tests 1071 pass, clippy clean. No hardware run yet.
+- **First hardware run (3071c29d):** load, unload and health fine, no Xid. EGL reports `OpenGL ES 3.2 NVIDIA 580.178.04`
+  on `NVIDIA GeForce GTX 1070/PCIe/SSE2`, but OpenGL allocated no 3D object and drew nothing, and `vkCreateDevice` returned
+  `VK_ERROR_INITIALIZATION_FAILED`. The only refused call that stock accepts was `RM_MAP_MEMORY` of a 4 KiB page of video
+  memory: Pascal had only a fixed BAR1 map.
+- **Next step, in the commit after it:** BAR1 above 64 MiB is mapped on demand on Pascal
+  (`docs/STOCK_DIVERGENCES.md`, SD-282), for user and kernel clients.
+- **Offline:** RM API tests 1332 pass, kernel unit tests 1072 pass, clippy clean.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
