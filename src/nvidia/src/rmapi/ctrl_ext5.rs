@@ -27,7 +27,8 @@ pub const CMD_DEV_GR_CAPS_V2: u32 = 0x0080_1109;
 /// `_nv022173rm` (304 B): GV100 REA-verified [T5_GV100_UNSUP] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FB_1303: u32 = 0x0080_1303;
 /// `_nv022185rm` -> `_nv022186rm` (12 B): pre-GSP graphics reports GRAPHICS_ZCULL (engine 8)
-/// context alignment 0x1000 and size 0x28200 (stock 580.196.11 P106-090); other engines 0/0.
+/// context alignment 0x1000 and the size that the firmware of the running graphics engine reports
+/// (`rmapi::gpu`), here the 0x28200 of a one-GPC P106-090 (stock 580.196.11); other engines 0/0.
 pub const CMD_DEV_FIFO17_1707: u32 = 0x0080_1707;
 /// `_nv022189rm` -> `_nv022190rm` (12 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_FIFO17_170E: u32 = 0x0080_170e;
@@ -685,7 +686,7 @@ fn gpu_016c(params: &mut [u8]) -> NvStatus {
 /// Other engines stay 0/0.
 /// `u32@0 == 0` -> `INVALID_ADDRESS`, `0xffffffff` -> `INVALID_ARGUMENT`.
 #[inline(never)]
-fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
+pub(crate) fn engine_context_properties(zcull_bytes: u32, params: &mut [u8]) -> NvStatus {
     if params.len() < 12 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -694,7 +695,7 @@ fn dev_fifo_1707(params: &mut [u8]) -> NvStatus {
         0xffff_ffff => status::INVALID_ARGUMENT,
         engine => {
             let (alignment, size) = if engine & 0x1f == 8 {
-                (0x1000, 0x28200)
+                (0x1000, zcull_bytes)
             } else {
                 (0, 0)
             };
@@ -783,7 +784,7 @@ fn internal_0a04(params: &mut [u8]) -> NvStatus {
 pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     let st = match cmd {
         CMD_DEV_GPU_0294 | CMD_GPU_0140 => zero_and_return(params, 4, status::OK),
-        CMD_DEV_FIFO17_1707 => dev_fifo_1707(params),
+        CMD_DEV_FIFO17_1707 => engine_context_properties(0x28200, params),
         CMD_DEV_FIFO17_1714 => dev_fifo_1714(params),
         CMD_DEV_INTERNAL_2007 => {
             if params.is_empty() {

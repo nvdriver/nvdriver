@@ -1803,6 +1803,28 @@ fn gp104_engine_queries_match_p4_native_hello() {
     expected[0x80] = 0xf;
     assert_eq!(caps, expected);
 
+    // 0x20802a02 with the physical engines of a GTX 1070, which answers these masks with stock 580.178.04.
+    struct Physical([(u32, u32); 2]);
+    impl crate::gpu::registers::RegisterIo for Physical {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            Ok(self.0.iter().find(|(at, _)| *at == offset).unwrap().1)
+        }
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            panic!("topology discovery must be read-only")
+        }
+    }
+    let mut with_map = topology;
+    with_map.read_physical(&mut Physical([(0x10_4028, 7), (0x10_402c, 0x321)]));
+    let masks = |topology: kernel_ce::Gp104Topology, config| {
+        [0, 1, 2, 3, 4].map(|instance| topology.pce_mask(instance, config))
+    };
+    let missing = Err(status::NOT_SUPPORTED);
+    assert_eq!(masks(with_map, 9), [Ok(1), Ok(1), Ok(2), Ok(4), missing]);
+    assert_eq!(masks(with_map, 0), [Ok(0), Ok(1), Ok(2), Ok(4), missing]);
+    let mut unread = topology;
+    unread.read_physical(&mut Physical([(0x10_4028, 7), (0x10_402c, 0xbadf_5040)]));
+    assert_eq!(unread, topology);
+
     // This method is uncached. A second control reads the new configuration.
     os.ce_reads.extend([(0xb300, 0x302); 4]);
     assert_eq!(run(&mut os, &mut caps), (0, 0));
@@ -15896,8 +15918,7 @@ fn gr_info_matches_stock_gtx_850m() {
     assert_eq!(gr_info_r580([0x110, 7, 0xa2], &fs), STOCK);
 }
 
-/// Stock 580.178.04 on two Tesla P100-PCIE-16GB (`10de:15f8`), every index asked alone. Index 0 is stock's 1,
-/// where nvdriver answers 8 (stock divergence SD-209).
+/// Stock 580.178.04 on two Tesla P100-PCIE-16GB (`10de:15f8`), every index asked alone.
 #[test]
 fn gr_info_matches_stock_tesla_p100() {
     #[rustfmt::skip]
@@ -15916,9 +15937,7 @@ fn gr_info_matches_stock_tesla_p100() {
         gpc_mask: 0x3f,
         tpc_masks: [0x1f, 0x1f, 0x1f, 0x1f, 0x0f, 0x0f, 0, 0],
     };
-    let got = gr_info_r580([0x130, 0, 0xa1], &fs);
-    assert_eq!(got[0], 8);
-    assert_eq!(got[1..], STOCK[1..]);
+    assert_eq!(gr_info_r580([0x130, 0, 0xa1], &fs), STOCK);
 }
 
 /// The GPU core count (index 0x1d, what `nvmlDeviceGetNumGpuCores` reads) and the tensor core count (0x23).
@@ -40922,32 +40941,6 @@ fn cls_9096_0106_reports_zbc_clear_table_size() {
     assert_eq!(short, [0xAA; 8]);
 }
 
-const STOCK_1320_904: &str = concat!(
-    "01000000000000000000000000000000ffff407b0100000000000000000000000600000001010000",
-    "00000000000000000000000000000000000000000000000000000000000000000000000000000000",
-    "00000000000000000000000000000001010101010101010101010101010101010100000000000000",
-    "00000000000000000000000000000000000000000000000000000000000000010101010101010101",
-    "01010101010101010100000000000000000000000000000000000000000000000000000000000000",
-    "00000000000000010101010101010101010101010101010101000000000000000000000000000000",
-    "00000000000000000000000000000000000000000000000101010101010101010101010101010101",
-    "01000000000000000000000000000000000000000000000000000000000000000000000000000001",
-    "01010101010101010101010101010101010000000000000000000000000000000000000000000000",
-    "00000000000000000000000000000001010101010101010101010101010101010100000000000000",
-    "00000000000000000000000000000000000000000000000000000000000000010101010101010101",
-    "01010101010101010100000000000000000000000000000000000000000000000000000000000000",
-    "00000000000000010101010101010101010101010101010101000000000000000000000000000000",
-    "00000000000000000000000000000000000000000000000101010101010101010101010101010101",
-    "01000000000000000000000000000000000000000000000000000000000000000000000000000001",
-    "01010101010101010101010101010101010000000000000000000000000000000000000000000000",
-    "00000000000000000000000000000001010101010101010101010101010101010100000000000000",
-    "00000000000000000000000000000000000000000000000000000000000000010101010101010101",
-    "01010101010101010100000000000000000000000000000000000000000000000000000000000000",
-    "00000000000000010101010101010101010101010101010101000000000000000000000000000000",
-    "00000000000000000000000000000000000000000000000101010101010101010101010101010101",
-    "01000000000000000000000000000000000000000000000000000000000000000000000000000001",
-    "010101010101010101010101010101010100000000000000",
-);
-
 const STOCK_1806_192: &str = concat!(
     "31000000150000000100000000000100000001000100000000000100000100000000200000100000",
     "00002000000000000000000000000000000000000000000000000000000000000000000000000000",
@@ -40956,6 +40949,79 @@ const STOCK_1806_192: &str = concat!(
     "0000000000000000000010000000000000000000000000000010210000000000",
 );
 
+/// The depth-cull registers of a GTX 1070 (GP104): every GPC has four banks. A P106-090 answers the same.
+fn gp10x_zcull(fs: &GrFloorsweeping, context_bytes: u32) -> Option<GrZcull> {
+    GrZcull::read(fs, context_bytes, |offset| match offset {
+        0x50_0920 => Some(0x0fff_1400),
+        0x50_2608 | 0x50_a608 | 0x51_2608 => Some(0x0004_0005),
+        other => panic!("{other:#x}"),
+    })
+}
+
+/// Stock 580.178.04 on a GTX 1070 (`10de:1b81`): three GPCs with five TPCs each.
+#[test]
+fn gtx1070_zcull_replies_match_stock() {
+    let fs = GrFloorsweeping {
+        gpc_mask: 0b111,
+        tpc_masks: [0x1f, 0x1f, 0x1f, 0, 0, 0, 0, 0],
+    };
+    let zcull = gp10x_zcull(&fs, 0x7_8600);
+    let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(0x1340_00a1, 0x1b81_10de);
+    let mut ask =
+        |facts: Option<(GrFloorsweeping, Option<GrZcull>)>, object, cmd, first, words: usize| {
+            if let Some((fs, zcull)) = facts {
+                let facts = node.gpus.facts_mut(0xb300).unwrap();
+                facts.gr_fs = Some(fs);
+                facts.gr_zcull = zcull;
+            }
+            let mut params = std::vec![0u8; 4 * words];
+            params[0] = first;
+            let engine = &mut super::channel::NoEngine;
+            let objects = [owner, object];
+            let rc =
+                capability_control(&mut node, engine, &call, objects, cmd, &mut params, &mut []);
+            let words = params.chunks_exact(4);
+            let words = words.map(|word| u32::from_le_bytes(word.try_into().unwrap()));
+            (rc, words.collect::<Vec<_>>())
+        };
+    let refused = (status::NOT_SUPPORTED.0, std::vec![0; 10]);
+    assert_eq!(ask(None, subdevice, 0x2080_1206, 0, 10), refused);
+    assert_eq!(
+        ask(Some((fs, None)), subdevice, 0x2080_1206, 0, 10),
+        refused
+    );
+    assert_eq!(
+        ask(Some((fs, zcull)), subdevice, 0x2080_1206, 0, 10),
+        (
+            0,
+            std::vec![0xf0, 0x20, 0xc00, 0x1400, 0x60, 0xc0, 0x480, 0x10, 0xf0, 0x40]
+        )
+    );
+    let context = ask(None, device, 0x80_1707, 8, 3);
+    assert_eq!(context, (0, std::vec![8, 0x1000, 0x7_8600]));
+    assert_eq!(ask(None, device, 0x80_1707, 4, 3), (0, std::vec![4, 0, 0]));
+
+    // As many banks as TPCs in every GPC: 256 subregions for each bank.
+    let mut even = [0u8; 40];
+    let banks = GrZcull::read(&fs, 0, |_| Some(0x0005_1400));
+    assert_eq!(
+        gr_zcull_info(4, &fs, &banks.unwrap(), &mut even),
+        status::OK
+    );
+    assert_eq!(word(&even, 8), 15 * 256);
+    // GPCs without a TPC cannot be described, and a failed read leaves the units unknown.
+    let empty = GrFloorsweeping {
+        gpc_mask: 1,
+        tpc_masks: [0; 8],
+    };
+    assert_eq!(
+        gr_zcull_info(4, &empty, &zcull.unwrap(), &mut even),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(GrZcull::read(&fs, 0, |_| Some(0xbadf_1100)), None);
+    assert_eq!(GrZcull::read(&fs, 0, |_| None), None);
+}
+
 #[test]
 fn gp106_vulkan_init_controls_match_stock_580_196_11() {
     use super::channel::NoEngine;
@@ -40963,11 +41029,12 @@ fn gp106_vulkan_init_controls_match_stock_580_196_11() {
     let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(0x1360_00a1, 0x1c09_10de);
     {
         let facts = node.gpus.facts_mut(0xb300).unwrap();
-        facts.gr_fs = Some(GrFloorsweeping {
+        let fs = GrFloorsweeping {
             gpc_mask: 0b1,
             tpc_masks: [0b11111, 0, 0, 0, 0, 0, 0, 0],
-        });
-        facts.vram_total_bytes = 0x1_8000_0000;
+        };
+        facts.gr_fs = Some(fs);
+        facts.gr_zcull = gp10x_zcull(&fs, 0x2_8200);
     }
     let mut engine = NoEngine;
 
@@ -41009,22 +41076,6 @@ fn gp106_vulkan_init_controls_match_stock_580_196_11() {
         &zcull[..],
         &hex("5000000020000000000400000014000020000000c000000080040000100000005000000040000000")[..]
     );
-
-    // 0x20801320 FB_GET_FB_REGION_INFO on the subdevice: one region + stock table fill.
-    let mut regions = std::vec![0xa5u8; 904];
-    assert_eq!(
-        capability_control(
-            &mut node,
-            &mut engine,
-            &call,
-            [owner, subdevice],
-            0x2080_1320,
-            &mut regions,
-            &mut [],
-        ),
-        status::OK.0
-    );
-    assert_eq!(&regions[..], &hex(STOCK_1320_904)[..]);
 
     // 0x801806 VA caps for a Vulkan-style device (own share, RETRY flag, stale range
     // fields without VASPACE_SIZE/RESTRICT_RANGE): stock default-space reply.

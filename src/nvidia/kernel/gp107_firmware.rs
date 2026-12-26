@@ -1,6 +1,7 @@
 //! Linux firmware ownership and image preparation for the GP107 ACR loader.
 use core::{cell::UnsafeCell, ffi::c_void, num::NonZeroUsize, ptr::NonNull};
 use nv_rs_core::dma::{Backend, Backing, DeviceMapping};
+use nv_rs_core::gpu::gp100_secure_boot::graphics::ContextSizes;
 use nv_rs_core::gpu::{
     acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT, FLUSH_BYTES},
     firmware_pack::Pack,
@@ -1272,7 +1273,7 @@ fn start_falcon(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
 }
 
 #[inline(never)]
-fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<ContextSizes, i32> {
     let pci = guard.pci_token();
     let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
     guard.write(SEC2 + 0x014, u32::MAX)?;
@@ -1301,7 +1302,7 @@ fn verify_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32>
 }
 
 #[inline(never)]
-fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+fn start_graphics_falcons(guard: &mut LockedGpuRegisters) -> Result<ContextSizes, i32> {
     let pci = guard.pci_token();
     let note = |step, value| unsafe { nv_rs_bringup_note(pci, step, value) };
     let mailbox = FECS + 0x800;
@@ -1344,7 +1345,7 @@ fn gr_fifo_readback_verdict(read: Result<u32, i32>) -> (u32, u32) {
 // After the ready message, query the firmware instead of assuming the
 // context sizes from a later GPU. Nouveau v6.8 nvkm/engine/gr/gf100.c.
 #[inline(never)]
-fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
+fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<ContextSizes, i32> {
     use nv_rs_core::gpu::gr_golden::{FECS_MAILBOX0, FECS_METHOD_DATA, FECS_METHOD_PUSH};
     // A P106-100 (GP106) FECS raises its host interrupt during boot (ucode code 0x18 in mailbox 6);
     // GR_STATUS stays busy until the host acknowledges it, as a GR interrupt handler would. A GTX 1070
@@ -1370,18 +1371,18 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
     guard.write(FECS_METHOD_DATA, 0x7fff_ffff)?;
     guard.write(FECS_METHOD_PUSH, 0x21)?;
     let pci = guard.pci_token();
-    let mut main_bytes = 0;
-    for (method, note) in [
+    let mut sizes = [0; 3];
+    for (size, (method, note)) in sizes.iter_mut().zip([
         (0x10, 0x4c47_004a),
         (0x16, 0x4c47_004b),
         (0x25, 0x4c47_004c),
-    ] {
+    ]) {
         guard.write(FECS_MAILBOX0, 0)?;
         guard.write(FECS_METHOD_DATA, 0)?;
         guard.write(FECS_METHOD_PUSH, method)?;
         let mut clock = crate::clock::LinuxClock;
         let start = clock.monotonic_ns();
-        let size = loop {
+        *size = loop {
             let reply = read_pri_status(guard, FECS_MAILBOX0)?;
             if reply != 0 {
                 break reply;
@@ -1391,12 +1392,10 @@ fn verify_context_sizes(guard: &mut LockedGpuRegisters) -> Result<usize, i32> {
             }
             unsafe { nv_rs_os_schedule_tick() };
         };
-        unsafe { nv_rs_bringup_note(pci, note, size) };
-        if method == 0x10 {
-            main_bytes = size as usize;
-        }
+        unsafe { nv_rs_bringup_note(pci, note, *size) };
     }
-    Ok(main_bytes)
+    let [main, zcull, pm] = sizes;
+    Ok(ContextSizes { main, zcull, pm })
 }
 
 // Submit a FECS method against an isolated instance and require a method-specific
@@ -3192,6 +3191,7 @@ impl ActiveAcrCycle {
             vram_limit: self.shadow,
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
+            zcull_bytes: self.state.zcull_bytes,
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
             encoder_ready: self.encoder_touched,
             global_bytes: self.state.global_bytes as u64,
@@ -3295,6 +3295,7 @@ struct AcrState {
     channel: Option<ScratchChannel>,
     golden_image: Option<ImageBuffer>,
     context_bytes: usize,
+    zcull_bytes: u32,
     global_bytes: usize,
     floorsweeping: Option<nv_rs_core::rmapi::gpu::GrFloorsweeping>,
     pes_masks: Option<nv_rs_core::gpu::pascal_sm_order::PesMasks>,
@@ -3307,6 +3308,8 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) vram_limit: u64,
     pub(crate) template: u64,
     pub(crate) template_bytes: u64,
+    /// The save area of a channel's depth-cull memory.
+    pub(crate) zcull_bytes: u32,
     globals: u64,
     pub(crate) encoder_ready: bool,
     global_bytes: u64,
@@ -3322,6 +3325,7 @@ impl Gp107RuntimeResources {
             vram_limit: 0,
             template: 0,
             template_bytes: 0,
+            zcull_bytes: 0,
             globals: 0,
             encoder_ready: false,
             global_bytes: 0,
@@ -3563,16 +3567,18 @@ fn start_graphics(
     state.floorsweeping = Some(floorsweeping);
     state.pes_masks = Some(pes_masks);
     state.global_bytes = global_bytes;
-    let main_bytes = if let Some(pmu) = pmu {
+    let sizes = if let Some(pmu) = pmu {
         pmu.start_graphics(aperture)?;
         start_graphics_falcons(aperture.guard)?
     } else {
         verify_graphics_falcons(aperture.guard)?
     };
+    let main_bytes = sizes.main as usize;
     state.golden_image = Some(verify_context_transfer(
         aperture, channel, main_bytes, graphics,
     )?);
     state.context_bytes = main_bytes;
+    state.zcull_bytes = sizes.zcull;
     Ok(())
 }
 

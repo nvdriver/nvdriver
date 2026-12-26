@@ -8268,7 +8268,7 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn read_p4_ce_topology(
+unsafe fn read_gp104_ce_topology(
     pci: *mut core::ffi::c_void,
 ) -> Option<nv_rs_core::rmapi::providers::kernel_ce::Gp104Topology> {
     use nv_rs_core::{mmu::engine_discovery::Topology, rmapi::providers::kernel_ce::Gp104Topology};
@@ -8276,7 +8276,13 @@ unsafe fn read_p4_ce_topology(
         .filter(|storage| storage.aligned_for::<Topology>())?;
     // All-zero is a valid empty Topology. The allocation is exclusive and outlives the read.
     let table = unsafe { scratch.pointer.cast::<Topology>().as_mut() };
-    unsafe { crate::gpu::with_pci_registers(pci, |io| Gp104Topology::read(io, table).ok()) }
+    unsafe {
+        crate::gpu::with_pci_registers(pci, |io| {
+            let mut topology = Gp104Topology::read(io, table).ok()?;
+            topology.read_physical(io);
+            Some(topology)
+        })
+    }
 }
 
 /// Why [`activate_legacy_runtime`] failed: `error` is what to return, and `retirement` says whether
@@ -8435,8 +8441,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             legacy_boot0 = facts.boot0;
             legacy_bar1_size = facts.bars.map_or(0, |b| b.bar1_size);
             legacy_opt_display = facts.display_fuse.map_or_else(|| rd(0x21c04), |d| d.fuse);
-            if facts.pci_device_id == 0x1bb3_10de && matches!(facts.arch(), [0x130, 4, _]) {
-                facts.gp104_topology = read_p4_ce_topology(pci);
+            // The boards where stock's replies were compared: Tesla P4 and GTX 1070.
+            if matches!(facts.pci_device_id, 0x1bb3_10de | 0x1b81_10de)
+                && matches!(facts.arch(), [0x130, 4, _])
+            {
+                facts.gp104_topology = read_gp104_ce_topology(pci);
             }
             facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
                 base: video_base,
@@ -8447,6 +8456,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if let Some(resources) = graphics {
                 facts.gr_fs = Some(resources.floorsweeping);
                 facts.gr_pes = Some(resources.pes_masks);
+                facts.gr_zcull = nv_rs_core::rmapi::gpu::GrZcull::read(
+                    &resources.floorsweeping,
+                    resources.zcull_bytes,
+                    try_rd,
+                );
             }
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
@@ -8856,6 +8870,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
+                facts.gr_zcull = None;
                 facts.gr_pes = None;
                 facts.maxwell_thermal_limits = None;
                 if gp107 {

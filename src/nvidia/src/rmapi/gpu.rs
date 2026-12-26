@@ -2438,6 +2438,38 @@ pub struct PciBars {
     pub bar2_size: u64,
 }
 
+/// What the depth-cull (ZCULL) replies need beside [`GrFloorsweeping`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrZcull {
+    /// Banks of each active GPC, in the order of [`GrFloorsweeping::tpc_masks`].
+    banks: [u8; 8],
+    /// Aliquots of one GPC (`_nv045163rm`).
+    aliquots: u32,
+    /// Bytes of a channel's save area, as the context switch firmware reports it (FECS method 0x16).
+    context_bytes: u32,
+}
+
+impl GrZcull {
+    /// From the graphics engine of a GP102 to GP108 while it runs. `None` when a read fails.
+    pub fn read(
+        fs: &GrFloorsweeping,
+        context_bytes: u32,
+        read32: impl Fn(u64) -> Option<u32>,
+    ) -> Option<Self> {
+        let good = |offset| read32(offset).filter(|&word| !kernel_ce::register_unreadable(word));
+        let gpcs = fs.gpc_mask.count_ones() as usize;
+        let mut banks = [0; 8];
+        for (gpc, banks) in banks.iter_mut().take(gpcs).enumerate() {
+            *banks = (good(0x50_2608 + 0x8000 * gpc as u64)? >> 16 & 0x1f) as u8;
+        }
+        Some(Self {
+            banks,
+            aliquots: good(0x50_0920)? & 0xffff,
+            context_bytes,
+        })
+    }
+}
+
 /// Active GPC and per-GPC TPC masks derived from GV100 PTOP (`0x22430`, `0x22434`) and
 /// FUSE (`0x21c1c`, `0x21c38 + 4*gpc`) registers read at device open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3083,7 +3115,7 @@ pub struct GpuFacts {
     pub swept: bool,
     /// The copy-engine topology (`providers::kernel_ce`).
     pub ce: CeState,
-    /// GP104 copy engines discovered from the live P4 FIFO table.
+    /// GP104 copy engines discovered from the live FIFO table of a Tesla P4 or GTX 1070.
     pub gp104_topology: Option<kernel_ce::Gp104Topology>,
     /// The framebuffer range the physical memory allocator manages, once the memory
     /// manager's heap exists (`rmapi::memory`); `None` leaves video memory unavailable.
@@ -3097,6 +3129,8 @@ pub struct GpuFacts {
     pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
+    /// GP102 to GP108 with a running graphics engine: its depth-cull units (`0x20801206`, `0x801707`).
+    pub gr_zcull: Option<GrZcull>,
     /// The active GPCs, from the last good read of `0x22430` and `0x21c1c`. Unlike `gr_fs` it does not need
     /// the TPC words: the clock tables of the Tesla P40 and P4 use only this mask.
     pub gpc_mask: Option<u32>,
@@ -3567,6 +3601,7 @@ impl GpuFacts {
             bars: None,
             fb_topology: None,
             gr_fs: None,
+            gr_zcull: None,
             gpc_mask: None,
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
@@ -4136,6 +4171,10 @@ impl GpuFacts {
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
+    }
+    /// GP102 to GP108.
+    fn is_gp10x(&self) -> bool {
+        self.is_pascal() && !self.is_gp100()
     }
     /// Shortest TSG timeslice in microseconds that 0xa06c0103 takes: 60 on GP102..GP108, no minimum
     /// elsewhere. KernelFifo slot 0x130 of 580.178.04, which `_nv040216rm` compares the request
@@ -6343,100 +6382,53 @@ fn gr_info_list<'a>(params: &[u8], nested: &'a mut [u8]) -> Option<&'a mut [[u8;
     nested.as_chunks_mut::<8>().0.get_mut(..count)
 }
 
-/// GR info entries where GP10x Pascal (`arch = [0x130, impl != 0]`) differs from the GV100
-/// values in `fill_gr_info`. Stock 580.196.11 on P106-090 (GP106, `10de:1c09`,
-/// `captures-user/vk-stock2.jsonl`, `0x801104` nested reply entry `id=0 value=1`) answers
-/// index 0 (`MAXCLIPS`) with 1.
-const fn gp10x_gr_info(idx: u32) -> Option<u32> {
-    match idx {
-        0x00 => Some(1),
-        _ => None,
-    }
-}
-
-fn gr_tpc_count(fs: &GrFloorsweeping) -> u32 {
-    let gpc_count = fs.gpc_mask.count_ones() as usize;
-    let mut tpc_count = 0u32;
-    for &mask in fs.tpc_masks.iter().take(gpc_count) {
-        tpc_count += mask.count_ones();
-    }
-    tpc_count
-}
-
-/// 0x20801206 `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` (`_nv058184rm`, 40 bytes) on a GP10x
-/// pre-GSP GPU: ten words of the chip's ZCULL geometry. Stock 580.196.11 on P106-090
-/// (GP106, 5 active TPCs, capture `captures-user/vk-stock2.jsonl`):
-/// `[80, 32, 1024, 5120, 32, 192, 1152, 16, 80, 64]`. The width/subregion-width alignment
-/// is 16 pixels per active TPC and the aliquot total is that alignment times 64; the
-/// remaining values are the GP10x ZCULL geometry constants observed in the same capture.
+/// 0x20801206 `NV2080_CTRL_CMD_GR_GET_ZCULL_INFO` (`_nv058184rm`, `_nv033156rm`, 40 bytes) on GP102 to
+/// GP108. Stock computes the words when it starts the graphics engine (`_nv046055rm`, `_nv045163rm`).
 #[inline(never)]
-pub fn gr_zcull_info(tpc_count: u32, params: &mut [u8]) -> NvStatus {
+pub(super) fn gr_zcull_info(
+    chip: u32,
+    fs: &GrFloorsweeping,
+    zcull: &GrZcull,
+    params: &mut [u8],
+) -> NvStatus {
     if params.len() < 40 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let Some(width) = tpc_count.checked_mul(16) else {
-        return status::INVALID_ARGUMENT;
+    // LITTER_NUM_GPCS
+    let Some(chip_gpcs) = pascal_gr_info(chip, 0x14) else {
+        return status::NOT_SUPPORTED;
     };
-    let Some(aliquot_total) = width.checked_mul(64) else {
-        return status::INVALID_ARGUMENT;
+    let gpcs = fs.gpc_mask.count_ones();
+    let (mut tpcs, mut most_tpcs, mut banks, mut matched) = (0, 0, 0, true);
+    for (mask, &gpc_banks) in fs.tpc_masks.iter().zip(&zcull.banks).take(gpcs as usize) {
+        let gpc_tpcs = mask.count_ones();
+        tpcs += gpc_tpcs;
+        most_tpcs = gpc_tpcs.max(most_tpcs);
+        banks += u32::from(gpc_banks);
+        matched &= u32::from(gpc_banks) == gpc_tpcs;
+    }
+    let subregions = if matched {
+        banks * 256
+    } else {
+        match (banks * tpcs * 256).checked_div(most_tpcs * gpcs) {
+            Some(subregions) => subregions,
+            None => return status::NOT_SUPPORTED,
+        }
     };
-    let words = [width, 32, 1024, aliquot_total, 32, 192, 1152, 16, width, 64];
+    let words = [
+        tpcs * 16,
+        32,
+        subregions,
+        zcull.aliquots,
+        gpcs * 32,
+        chip_gpcs * 32,
+        chip_gpcs * 192,
+        16,
+        tpcs * 16,
+        64,
+    ];
     for (index, &word) in words.iter().enumerate() {
         put(params, 4 * index, word);
-    }
-    status::OK
-}
-
-/// 0x20801320 `NV2080_CTRL_CMD_FB_GET_FB_REGION_INFO` (`_nv057663rm`, 904 bytes) on a
-/// GP10x pre-GSP GPU: the RM memory manager's framebuffer region table. Stock 580.196.11
-/// on P106-090 (GP106, 6 GiB, `captures-user/vk-stock2.jsonl`) answers one region:
-/// `numFBRegions = 1`, base 0, limit `0x1_7b40_ffff` (= 6 GiB - `0x04bf_0000` reserved - 1),
-/// reserved 0, performance 6, supportCompressed = supportISO = 1, protected 0, regionTag 0.
-/// Its fifteen unused descriptors carry the 0x01 fill in descriptor bytes 0x1f..=0x30;
-/// that fill is reproduced so the reply matches the captured 904 bytes.
-pub const FB_REGION_INFO_BYTES: usize = 904;
-const FB_REGION_ENTRY: usize = 0x38;
-const FB_REGION_MAX: usize = 16;
-const GP106_6G_VRAM_BYTES: u64 = 6 << 30;
-const GP106_6G_VRAM_RESERVED: u64 = 0x04bf_0000;
-
-#[inline(never)]
-pub fn fb_region_info(total_bytes: u64, params: &mut [u8]) -> NvStatus {
-    if params.len() < FB_REGION_INFO_BYTES {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    clear(&mut params[..FB_REGION_INFO_BYTES]);
-    if total_bytes == 0 {
-        return status::NOT_SUPPORTED;
-    }
-    let reserved = if total_bytes == GP106_6G_VRAM_BYTES {
-        GP106_6G_VRAM_RESERVED
-    } else if total_bytes / 8 < 512 * 1024 * 1024 {
-        (total_bytes / 8) & !0xfff
-    } else {
-        512 * 1024 * 1024
-    };
-    let Some(limit) = total_bytes
-        .checked_sub(reserved)
-        .and_then(|value| value.checked_sub(1))
-    else {
-        return status::NOT_SUPPORTED;
-    };
-    put(params, 0, 1);
-    let base = 8;
-    params[base + 8..base + 16].copy_from_slice(&limit.to_le_bytes());
-    put(params, base + 24, 6);
-    params[base + 28] = 1;
-    params[base + 29] = 1;
-    let mut index = 1usize;
-    while index < FB_REGION_MAX {
-        let start = base + index * FB_REGION_ENTRY + 0x1f;
-        let mut at = start;
-        while at < start + 18 {
-            params[at] = 1;
-            at += 1;
-        }
-        index += 1;
     }
     status::OK
 }
@@ -6459,10 +6451,11 @@ const fn gm107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
 /// Each row is `NV0080_CTRL_GR_INFO_INDEX_*` (`ctrl0080gr.h`) for [GP100; GP102, GP104, GP106; GP107, GP108].
 /// Stock 580.178.04: the unit tables of `_nv030621rm`, `_nv030622rm` and `_nv030623rm` (0 past index 0x2a),
 /// `_nv033076rm` for index 0x20 and `_nv040327rm` for 0x2c and 0x2e. Index 0x0d: a Tesla P100 (`10de:15f8`)
-/// answers 128, the other chips keep the 64 they had. Index 0 (MAXCLIPS) is not here: stock sets it for each
-/// board (stock divergence SD-209).
+/// answers 128, the other chips keep the 64 they had. Index 0: stock takes the value from a property of the
+/// board; this is what the boards that were asked answer (stock divergence SD-209).
 const fn pascal_gr_info(chip: u32, idx: u32) -> Option<u32> {
     let row = match idx {
+        0x00 => [1, 1, 8], // MAXCLIPS
         // MAX_WARPS_PER_SM
         0x0d => [128, 64, 64],
         0x14 => [6, 6, 2],   // LITTER_NUM_GPCS
@@ -6537,11 +6530,6 @@ fn fill_gr_info(arch: [u32; 3], fs: &GrFloorsweeping, entries: &mut [[u8; 8]]) -
             ([0x110, 7, _], Some(gm107)) => gm107,
             ([0x130, chip, _], _) => pascal_gr_info(chip, idx).unwrap_or(val),
             _ => val,
-        };
-        let val = if arch[0] == 0x130 && arch[1] != 0 {
-            gp10x_gr_info(idx).unwrap_or(val)
-        } else {
-            val
         };
         put(entry, 4, val);
     }
@@ -13957,6 +13945,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         )
     }
 
+    /// The selectors of the graphics copy engines (0x104034), which stock reads for each reply.
+    fn gp104_ce_config(os: &mut dyn OsMemory, gpu_id: u32) -> Result<u32, NvStatus> {
+        os.gp104_ce_config(gpu_id)
+            .filter(|&word| !kernel_ce::register_unreadable(word))
+            .ok_or(status::NOT_SUPPORTED)
+    }
+
     /// The present mask and the capability word of each copy engine, from the source this chip has.
     fn ce_caps(
         os: &mut dyn OsMemory,
@@ -13968,10 +13963,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let mut words = [0u16; 8];
             for (instance, word) in words.iter_mut().enumerate() {
                 if topology.present & (1 << instance) != 0 {
-                    let config = os
-                        .gp104_ce_config(gpu_id)
-                        .filter(|&word| !kernel_ce::register_unreadable(word))
-                        .ok_or(status::NOT_SUPPORTED)?;
+                    let config = Self::gp104_ce_config(os, gpu_id)?;
                     *word = topology.caps(instance as u32, config);
                 }
             }
@@ -17333,6 +17325,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            ctrl_ext3::CMD_CE_2A02 if let Some(topology) = gpu.gp104_topology => {
+                if params.len() < 8 {
+                    return status::INVALID_ARGUMENT;
+                }
+                let Some(instance) = get(params, 0).checked_sub(9).filter(|&lce| lce < 20) else {
+                    return status::INVALID_ARGUMENT;
+                };
+                let config = Self::gp104_ce_config(self.os, entry.gpu_id);
+                match config.and_then(|config| topology.pce_mask(instance, config)) {
+                    Ok(mask) => {
+                        put(params, 4, mask);
+                        status::OK
+                    }
+                    Err(result) => result,
+                }
+            }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
                 if params.len() < 8 {
@@ -17353,7 +17361,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_CE_ALL_CAPS | ctrl_ext6::CMD_CE_2A03 => {
                 Self::control_ce_caps(self.os, gpu, entry.gpu_id, method.id, params)
             }
-            ctrl_ext3::CMD_GPU_0147 if gpu.is_pascal() && gpu.arch()[1] != 0 => {
+            ctrl_ext3::CMD_GPU_0147 if gpu.is_gp10x() => {
                 let mapping = match gpu.gp104_topology {
                     Some(topology) => Ok(topology.mapping()),
                     None => gpu.ce_mapping(),
@@ -17541,25 +17549,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
-            ctrl_ext7::CMD_DEV_1104 if gpu.arch()[0] == 0x130 && gpu.arch()[1] != 0 => {
+            ctrl_ext3::CMD_GR12_1206 if gpu.is_gp10x() => match (&gpu.gr_fs, &gpu.gr_zcull) {
+                (Some(fs), Some(zcull)) => gr_zcull_info(gpu.arch()[1], fs, zcull, params),
+                _ => status::NOT_SUPPORTED,
+            },
+            ctrl_ext5::CMD_DEV_FIFO17_1707 if let Some(zcull) = &gpu.gr_zcull => {
+                ctrl_ext5::engine_context_properties(zcull.context_bytes, params)
+            }
+            // `_nv022239rm` answers the device's control as the subdevice's.
+            cmd if cmd == CMD_GR_INFO || cmd == ctrl_ext7::CMD_DEV_1104 && gpu.is_gp10x() => {
                 match &gpu.gr_fs {
                     Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
                     None => status::NOT_SUPPORTED,
                 }
             }
-            ctrl_ext3::CMD_GR12_1206 if gpu.arch()[0] == 0x130 && gpu.arch()[1] != 0 => {
-                match &gpu.gr_fs {
-                    Some(fs) => gr_zcull_info(gr_tpc_count(fs), params),
-                    None => status::NOT_SUPPORTED,
-                }
-            }
-            ctrl_ext3::CMD_FB_1320 if gpu.arch()[0] == 0x130 && gpu.arch()[1] != 0 => {
-                fb_region_info(gpu.usable_vram_bytes(), params)
-            }
-            CMD_GR_INFO => match &gpu.gr_fs {
-                Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
-                None => status::NOT_SUPPORTED,
-            },
             // On GV100 the live engine is published after GR load and a successful golden save.
             // Attach-time GPC/TPC masks alone do not provide the KernelGraphics static info.
             ctrl_ext3::CMD_DEV_GR_1102 if gpu.is_gv100() => gr_caps_v1(

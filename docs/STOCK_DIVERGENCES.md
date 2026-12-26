@@ -4142,12 +4142,13 @@ a new entry starts at SD-26.
 
 ## Pascal `GR_GET_INFO`
 
-### SD-209: Pascal `GR_GET_INFO` answers 8 clip rectangles on every board
+### SD-209: Pascal `GR_GET_INFO` answers the clip rectangle count of the chip, not of the board
 
 - **Stock:** index 0 (`MAXCLIPS`) is 8 or 1 by a board property that `_nv030821rm` takes from fuses and the VBIOS
-  (`_nv033663rm` sets the value). Stock 580.178.04 answers 1 on two Tesla P100 (`10de:15f8`), and, emulated with
-  the public trace and VBIOS, for a Tesla P40.
-- **nvdriver:** answers 8 on every Pascal GPU.
+  (`_nv033663rm` sets the value). Stock 580.178.04 answers 1 on two Tesla P100 (`10de:15f8`), on a GeForce GTX 1070
+  (`10de:1b81`), and, emulated with the public trace and VBIOS, for a Tesla P40; stock 580.196.11 answers 1 on a
+  P106-090 (`10de:1c09`). No board that answers 8 was seen.
+- **nvdriver:** answers 1 on GP100, GP102, GP104 and GP106 and 8 on GP107 and GP108, where no board was asked.
 - **Why:** nvdriver does not read that board property.
 - **Stock's likely reason:** Guess: the value separates product classes of one chip.
 - **Suspect it when:** a program on a Pascal GPU gets another clip rectangle limit than with stock.

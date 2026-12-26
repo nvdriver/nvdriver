@@ -62,11 +62,13 @@ pub(crate) fn register_unreadable(word: u32) -> bool {
 /// Size of 0x20800170 `NV2080_CTRL_GPU_GET_ENGINES_V2_PARAMS`: a count and 84 types.
 pub const ENGINES_BYTES: usize = 340;
 
-/// P4 class-bearing CEs and their graphics peers in the discovered FIFO table.
+/// GP104 class-bearing CEs and their graphics peers in the discovered FIFO table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gp104Topology {
     pub(crate) present: u8,
     graphics: u8,
+    /// The CE that each physical copy engine serves, four bits each; 0xf where there is none.
+    pce2lce: u32,
 }
 
 impl Gp104Topology {
@@ -81,6 +83,29 @@ impl Gp104Topology {
             graphics && instance < GRCE_COUNT as u32 && config & (8 << (instance * 8)) != 0;
         let selected = config & 7 == instance || (config >> 8) & 7 == instance;
         0x03e0 | u16::from(graphics) | (u16::from(shared || selected) << 1)
+    }
+
+    /// 0x20802a02 `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK`: the physical copy engines behind CE `instance`
+    /// (`_nv018886rm`), or behind the one that a graphics CE without own ones shares (`_nv018885rm`).
+    pub(crate) fn pce_mask(self, instance: u32, config: u32) -> Result<u32, NvStatus> {
+        if u32::from(self.present) >> instance & 1 == 0 {
+            return Err(status::NOT_SUPPORTED);
+        }
+        let serving = |lce: u32| {
+            (0..8)
+                .filter(|pce| self.pce2lce >> (4 * pce) & 0xf == lce)
+                .fold(0, |mask, pce| mask | 1 << pce)
+        };
+        let own = serving(instance);
+        if own != 0 || instance >= GRCE_COUNT as u32 {
+            return Ok(own);
+        }
+        let selector = config >> (8 * instance);
+        Ok(if selector & 8 != 0 {
+            serving(selector & 7)
+        } else {
+            0
+        })
     }
 
     /// The same copy engines as a map, with those on the graphics run list as the graphics ones.
@@ -117,6 +142,7 @@ impl Gp104Topology {
         let mut topology = Self {
             present: 0,
             graphics: 0,
+            pce2lce: u32::MAX,
         };
         for (i, runlist) in copy_runlists.into_iter().enumerate() {
             if let Some(runlist) = runlist {
@@ -130,6 +156,22 @@ impl Gp104Topology {
             }
         }
         Ok(topology)
+    }
+
+    /// Adds which physical copy engines exist (0x104028) and what they serve (0x10402c). Without an
+    /// answer they stay unknown.
+    pub fn read_physical(&mut self, io: &mut impl crate::gpu::registers::RegisterIo) {
+        let mut read = |offset| {
+            let word = io.read32(offset).ok();
+            word.filter(|&word| !register_unreadable(word))
+        };
+        let (Some(existing), Some(serves)) = (read(0x10_4028), read(0x10_402c)) else {
+            return;
+        };
+        let absent = (0..8)
+            .filter(|pce| existing >> pce & 1 == 0)
+            .fold(0, |mask, pce| mask | 0xf << (4 * pce));
+        self.pce2lce = serves | absent;
     }
 }
 
@@ -771,6 +813,7 @@ mod tests {
         let topology = Gp104Topology {
             present: 0x3f,
             graphics: 0x3f,
+            pce2lce: u32::MAX,
         };
         // Both selectors point at CE5. Set bit 3 in all four bytes.
         let config = 0x0808_0d0d;
