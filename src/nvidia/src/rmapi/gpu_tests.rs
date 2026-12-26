@@ -6786,6 +6786,22 @@ fn nvml_complete_parity_controls() {
         super::client::get_proc_accounting_info(&OneGpu, &request[..47]),
         status::INVALID_ARGUMENT
     );
+    // Its 615/620 V2 (0x00000b06, 64 bytes) answers the same way.
+    let mut proc_v2 = [0xa5u8; 64];
+    proc_v2[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2),
+        status::OBJECT_NOT_FOUND
+    );
+    proc_v2[0..4].copy_from_slice(&0x0000_0200u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2[..48]),
+        status::INVALID_ARGUMENT
+    );
 
     // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
     let mut pids = [0xa5u8; 16012];
@@ -11251,6 +11267,33 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
         0
     );
     assert_eq!(word(&p3d0f_sentinel, 0), 0);
+
+    // 1b. 0x0000_0b06 (NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2, 64 bytes, not in the 580 table): the
+    //     attached GPU's process has no accounting entry -> OBJECT_NOT_FOUND, nothing written; an unknown GPU id ->
+    //     INVALID_ARGUMENT.
+    let mut ids = std::vec![0u8; 128];
+    assert_eq!(run_ctrl(&mut node, client, 0x0000_0201, &mut ids), 0);
+    let mut acct = std::vec![0xa5u8; 64];
+    acct[0..4].copy_from_slice(&ids[0..4]);
+    acct[4..8].copy_from_slice(&1234u32.to_le_bytes());
+    let sent = acct.clone();
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct),
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(acct, sent);
+    acct[0..4].copy_from_slice(&0xdead_0000u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct),
+        status::INVALID_ARGUMENT.0
+    );
+    // At another size it is the unknown method it is to 580.178.04.
+    let mut acct48 = std::vec![0u8; 48];
+    acct48[0..4].copy_from_slice(&ids[0..4]);
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct48),
+        status::NOT_SUPPORTED.0
+    );
 
     // 2. 0x2080_0110 (NV2080_CTRL_CMD_GPU_GET_NAME_STRING): 68 B (R620) & 132 B (580).
     let mut name620 = std::vec![0u8; 68];
@@ -21885,6 +21928,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             therm_channel_mask: 1,
             indices: [0xff; 4],
             hotspot_offset_fxp: 0xff00,
+            no_thermal_pwr_policy: true,
             entries,
         }
     };
@@ -40874,4 +40918,76 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
     }
     // not run offline: GP100 keeps the refusal
     assert_eq!(ask(GP100, 9), refused);
+}
+
+#[test]
+fn perf_boost_validates_cmd_and_duration_like_stock_580() {
+    use super::channel_tests::RecordingEngine;
+
+    const GP104_P4: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(GP104_P4.0, GP104_P4.1);
+    let mut engine = RecordingEngine::default();
+    let mut run = |flags: u32, duration: u32| -> u32 {
+        let mut params = [0u8; 8];
+        params[0..4].copy_from_slice(&flags.to_le_bytes());
+        params[4..8].copy_from_slice(&duration.to_le_bytes());
+        let before = params;
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [client, subdevice],
+            CMD_PERF_BOOST,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params, before, "0x2080200a does not mutate params");
+        st
+    };
+
+    // CLEAR (cmd == 0): accepted even with out-of-range duration because _nv058095rm
+    // branches to _nv000124rm before checking duration.
+    for (flags, duration) in [(0, 0), (0x10, 0), (0x50, 3601), (0xffff_ff00, u32::MAX - 1)] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "CLEAR {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX (cmd == 2): duration in 0..=3600 or INFINITE (u32::MAX) is accepted.
+    for (flags, duration) in [
+        (2, 0),
+        (2, 3600),
+        (2, u32::MAX),
+        (0x12, 60),
+        (0xffff_ff02, 1),
+    ] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "BOOST {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX with duration in 3601..=u32::MAX-1 -> INVALID_ARGUMENT (0x1f).
+    for (flags, duration) in [(2, 3601), (2, u32::MAX - 1), (0x12, 3601)] {
+        assert_eq!(
+            run(flags, duration),
+            status::INVALID_ARGUMENT.0,
+            "bad duration {flags:#x} {duration}"
+        );
+    }
+
+    // Unsupported cmd values (1 = BOOST_1LEVEL_UP, 3) -> INVALID_ARGUMENT (0x1f).
+    for flags in [1, 3, 0x11, 0x13, 0xffff_ff01] {
+        assert_eq!(
+            run(flags, 10),
+            status::INVALID_ARGUMENT.0,
+            "bad cmd {flags:#x}"
+        );
+    }
+
+    // Direct helper short-buffer guard -> INVALID_PARAM_STRUCT (0x3a).
+    assert_eq!(perf_boost(&[0u8; 7]), status::INVALID_PARAM_STRUCT);
 }
