@@ -76,14 +76,17 @@
 //! traversal scope, not only per-object eligibility: the class index,
 //! `class_capability`, `class_owner`/`object_bit_index` mask view and the
 //! `device_log_predicate` result must be unchanged. When the predicate is false
-//! at teardown, a non-sentinel destroy starts at `device.object` and visits
-//! only that object, leaving handles recorded on the class owner or other class
-//! objects untouched even if all objects remain eligible; repeating destroy
-//! under that narrower view still does not release them. Allocation failures
-//! likewise do not roll back handles already written to the state: a caller
-//! must retain that state for teardown or reconcile the live handles itself
-//! (an error is not a rollback, and retrying allocation is not a recovery
-//! guarantee).
+//! at teardown, a non-sentinel `fifo_channel_destroy_mem_gk104` (and the other
+//! `setup_class_walk` users) starts at `device.object` and visits only that
+//! object, leaving handles recorded on the class owner or other class objects
+//! untouched even if all objects remain eligible; repeating destroy under that
+//! narrower view still does not release them. `fifo_release_channel_gk104` is
+//! the 470 exception: it does not use `setup_class_walk`, always starts at
+//! `class_owner` and advances through the mask, and the predicate only gates
+//! its trailing `trace_release(device, 1)`. Allocation failures likewise do not
+//! roll back handles already written to the state: a caller must retain that
+//! state for teardown or reconcile the live handles itself (an error is not a
+//! rollback, and retrying allocation is not a recovery guarantee).
 //!
 //! One 470 sibling divergence is preserved and documented at
 //! `fifo_release_channel_gk104`: `_nv020715rm` logs marker `(1, 1, 1)`,
@@ -263,7 +266,8 @@ pub struct KeplerDeviceControlState {
     pub reference: KeplerControlRef,
     /// `+0xfd4`: default identifier passed to `_nv029552rm`.
     pub field_fd4: u32,
-    /// `+0xfd8`: default handle passed to `_nv029552rm`.
+    /// `+0xfd8`: default binding handle passed to `_nv029551rm` (unless the
+    /// class-popcount/`+0xe3a` default token replaces it).
     pub field_fd8: u64,
     /// `+0xfe0`: byte selecting the `0x02000000` / `0x02000080` flags word.
     pub flag_fe0: u8,
@@ -362,7 +366,9 @@ pub struct KeplerChannelState {
     /// `+0x628`: 8 qword per-subdevice mapping slots (`+0x628..+0x668`) used
     /// when `+0x668` is clear.
     pub mem_628: [u64; KEPLER_MAX_SUBDEVICES],
-    /// `+0x668`: non-zero selects the `+0x5a8/+0x5e8` path and skips `+0x628`.
+    /// `+0x668`: zero enables the `+0x628` mapping path (alloc's second
+    /// `_nv029554rm` and destroy's `+0x628` release); non-zero skips `+0x628`.
+    /// Both values still service `+0x5a8` and `+0x5e8`.
     pub flag_668: bool,
     /// `+0x790 + devidx*4`: 8 u32 flags (`+0x790..+0x7b0`); bit 2 (`0x4`)
     /// drives release slot `0x988`.
@@ -450,10 +456,19 @@ pub trait KeplerChannelLifecycleBackend {
     /// `src/nvidia/src/mmu/kepler_bus_aperture.rs` (`gpu_bit_cf4`), not a
     /// capability mask.
     fn object_bit_index(&mut self, obj: KeplerObjRef) -> u32;
-    /// `_nv023551rm(device)` logging predicate; its result selects the
-    /// traversal scope (`loop_mode`). It must return the allocation-time value
-    /// at cleanup: for non-sentinel devices true walks `class_owner` then
+    /// `_nv023551rm(device)` logging predicate.
+    ///
+    /// For `setup_class_walk` callers (`fifo_channel_alloc_mem_gk104`,
+    /// `fifo_channel_destroy_mem_gk104`, `fifo_channel_hw_state_alloc_gk104`,
+    /// `fifo_set_channel_in_use_gk104`, `fifo_unpark_channel_from_engine_gk104`),
+    /// a non-sentinel device with true walks `class_owner` then
     /// `_nv023586rm(mask)` objects, while false visits only `device.object`.
+    /// `fifo_release_channel_gk104` is the 470 exception: it does not use
+    /// `setup_class_walk`, always starts at `class_owner` and advances through
+    /// the mask regardless of this predicate, which only gates its trailing
+    /// `trace_release(device, 1)`. Cleanup via
+    /// `fifo_channel_destroy_mem_gk104` still requires the allocation-time
+    /// predicate result (see its documentation).
     fn device_log_predicate(&mut self, device: &KeplerDeviceState) -> bool;
     /// `_nv023604rm(device)` popcount of `_nv023556rm(device+0xd04)`.
     fn device_class_popcount(&mut self, device: &KeplerDeviceState) -> u32;
@@ -461,15 +476,16 @@ pub trait KeplerChannelLifecycleBackend {
     fn object_for_class_bit(&mut self, bit: u32) -> Option<KeplerObjRef>;
     /// `_nv023605rm(obj)` -> `[obj+0xd08]`.
     ///
-    /// The returned index directly indexes the 8-entry state arrays in the
-    /// six bodies (470 has no bounds check); adapters must return a value
+    /// The returned index directly indexes the 8-entry per-subdevice state
+    /// arrays (470 has no bounds check); adapters must return a value
     /// `< KEPLER_MAX_SUBDEVICES` (8), not the 32-bit class-mask width.
     fn object_index(&mut self, obj: KeplerObjRef) -> u32;
     /// `[[obj+0xa0]+0x120]()` predicate: object eligibility for traversal.
     ///
-    /// Destroy cleanup consults this together with `object_flag_ab3` at call
-    /// time; see `fifo_channel_destroy_mem_gk104` for the resource-ownership
-    /// consequence.
+    /// Any walk with a non-zero class mask consults this together with
+    /// `object_flag_ab3` at call time. Destroy cleanup additionally requires
+    /// the allocation-time traversal scope; see `fifo_channel_destroy_mem_gk104`
+    /// for the resource-ownership consequence.
     fn object_dynamic_active(&mut self, obj: KeplerObjRef) -> bool;
     /// `[obj+0xab3]` byte flag: fallback eligibility when
     /// `object_dynamic_active` is false.
@@ -672,6 +688,9 @@ fn class_walk_mask<B: KeplerChannelLifecycleBackend + ?Sized>(
 /// marker `(0, marker_b, 1)` on `device.object`; otherwise predicate true
 /// logs `(1, marker_b, 1)`, starts at the class owner and releases trace
 /// `(0)`, while predicate false logs `(0, marker_b, 1)` on `device.object`.
+/// `fifo_release_channel_gk104` does not use this helper: its walk starts at
+/// `class_owner` and advances through the mask regardless of the predicate
+/// (see its 470 divergence note).
 struct ClassWalkSetup {
     mask: u32,
     loop_mode: u8,
@@ -1061,8 +1080,8 @@ pub fn fifo_channel_destroy_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>
 ///
 /// Probes the release HAL selectors, then walks the class-mask objects and
 /// calls slot `0x988` for channels whose `+0x790[devidx] & 4` flag is set.
-/// The return value is the initial class capability in the non-sentinel path
-/// unless a slot `0x988` call overwrote it; sentinel path starts at zero.
+/// The return value starts at the class capability in the non-sentinel path
+/// and at zero in the sentinel path; any slot `0x988` call overwrites it.
 ///
 /// 470 divergence from the five sibling bodies: `_nv020715rm` always logs
 /// marker `(1, 1, 1)` and starts the walk at `_nv023587rm(dev)` followed by
@@ -1152,9 +1171,10 @@ pub fn fifo_release_channel_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
 
 /// `fifoChannelHwStateAlloc_GK104` (`_nv020256rm`, slot `0x8c0`).
 ///
-/// Stores `hw_state` in `channel+0x7f0` (or asks HAL slot `0x330` to allocate
-/// it when absent), then increments the per-device `+0x10` counters in the
-/// caller-provided array. Returns the HAL `0x330` status or `0`.
+/// Stores `hw_state`'s handle in `channel+0x7f0` (or asks HAL slot `0x330` to
+/// allocate it when absent), then, when `KeplerHwStateRefs` is supplied,
+/// increments the per-subdevice `+0x10` counters in its array. Returns the
+/// HAL `0x330` status or 0.
 pub fn fifo_channel_hw_state_alloc_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     backend: &mut B,
     device: &KeplerDeviceState,
@@ -1209,8 +1229,9 @@ pub fn fifo_channel_hw_state_alloc_gk104<B: KeplerChannelLifecycleBackend + ?Siz
 ///
 /// Walks the class-mask objects and calls `_nv009627rm(obj, control, array,
 /// count, flag5, flag6)` for each active one. The initial status is `0xffff`;
-/// the core helper's status replaces it. The 470 second argument (`rsi`) is
-/// unused by the body.
+/// each core-helper result replaces it, so a walk that processes no object
+/// returns the initial `0xffff`. The 470 second argument (`rsi`) is unused by
+/// the body.
 pub fn fifo_set_channel_in_use_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     backend: &mut B,
     device: &KeplerDeviceState,
