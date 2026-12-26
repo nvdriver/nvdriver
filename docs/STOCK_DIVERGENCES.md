@@ -4500,8 +4500,13 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ### SD-218: a GV100 uses its VBIOS thermal policy table only if all required reads succeed
-- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C) when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
-- **nvdriver:** the table counts only if all reads needed to decode it succeeded, it has a policy, and the VBIOS names the board (the five Tesla V100 names bound the short-header fixups, not acceptance). Otherwise the other VBIOS copy or an earlier start's table counts; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset, and on other chips, thresholds stay raw; offset 0 is used; `bPowerPolicy` is 0 on GV100.
+- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C)
+  when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
+- **nvdriver:** the table counts only if all reads needed to decode the table succeeded, it has a policy, the VBIOS
+  BIT `'i'` token is usable (`size <= 0x40` yields unlisted per `_nv037435rm`), and the Power Policy Table is not
+  refused. Otherwise the other VBIOS copy counts, then an earlier start's table; without one `0x2080852a` answers like
+  a Tesla V100 PCIe. Without an offset, and on other chips, thresholds stay raw; offset 0 is used. On GV100,
+  `bPowerPolicy` follows 3.x header byte `0x20` (`_nv013040rm`, 4.x not parsed); other chips still use TGP limits.
 - **Why:** 255 C less is no temperature; conversion was seen on GV100 only. **Stock's likely reason:** Guess: every board with such thresholds has the table.
 - **Suspect it when:** `nvidia-smi` shows slowdown/shutdown 15 C high or 83 C max on a Quadro. **Code:** `nvml_ctrl.rs`; `rmapi_node.rs` (`decode_vbios_thermal_policy_for`). **Status:** open.
 
