@@ -1317,6 +1317,30 @@ fn fan_cooler_report_joins_the_rom_with_the_pmu_answer() {
         info,
     };
     assert_eq!(report.identity, identity);
+    // Stock INFO reports the logical GPIO function (+0xa4, 0x0a -> 11), while the SET row
+    // carries the resolved hardware PWM source (+0xb2 -> SET +0x30, SCI_FAN = 10).
+    let mut remapped_rom = rom.clone();
+    (
+        remapped_rom[FAN_COOLER_ROW + 10],
+        remapped_rom[FAN_GPIO + 12],
+    ) = (0x0a, 0x0a);
+    let remapped_vbios = Vbios::new(&remapped_rom, 0, 0x900, 0).unwrap();
+    let mut set_row = [0u8; GV100_FAN_COOLER_SET_ROW_BYTES];
+    let mut set_words = words;
+    assert_eq!(
+        remapped_vbios.write_gv100_fan_cooler_set_row(2, &mut set_words, &mut set_row),
+        Some(())
+    );
+    assert_eq!(le::idx::u32(&set_row, 0x30), 10);
+    assert_eq!(
+        remapped_vbios
+            .gv100_fan_cooler_report(2, words)
+            .unwrap()
+            .identity
+            .info
+            .pwm_source,
+        11
+    );
 
     // The unit follows the policy that names this cooler.
     let unit = |at, value| read(&[(at, value)], 2).unwrap().identity.info.control_unit;
