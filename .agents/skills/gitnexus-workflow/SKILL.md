@@ -36,7 +36,7 @@ Use GitNexus (MCP tools when available, or CLI) throughout the task:
 - **Blast radius before editing**: `gitnexus impact <symbol>`
 - **Search execution flows**: `gitnexus query "<concept>"`
 - **Trace call paths**: `gitnexus trace <from> <to>`
-- **Verify diff impact before PR**: `gitnexus detect_changes`
+- **Verify diff impact before PR**: `gitnexus detect_changes --scope compare --base-ref origin/master` (or MCP `detect_changes(scope: "compare", base_ref: "origin/master")`)
 
 ## 3. Fast Iteration Loop (Defer LTO / `make modules` to the End)
 
@@ -44,7 +44,7 @@ Keep the existing Remote Agents conversation warm across small edits so the tool
 
 1. Iterate with fast checks:
    - `cargo check --workspace` (or targeted `cargo test -p nv-rs-core <filter>`)
-   - Targeted `tests/offline` tests (`python3 -m unittest tests/offline/<test_file>.py`)
+   - Targeted `tests/offline` tests (`python3 tests/offline/<test_file>.py`)
    - `ruff check --select E9,F63,F7,F82 ...`
    - `SHELLCHECK_OPTS="-e SC2012" actionlint`
-2. Run fat LTO / `make modules` (and full `make check` / codegen gates) **once at the very end** before opening a PR.
+2. Run fat LTO / `make modules` (and full `make check` / codegen gates) **once at the very end** before opening a PR (exception: per `AGENTS.md` §1.5/§2, always run `tools/validate_all.sh` — which includes `make modules` — before every hardware run).

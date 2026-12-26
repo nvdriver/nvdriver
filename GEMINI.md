@@ -6,7 +6,7 @@ Remote-agent and development-loop rules for Antigravity working in `nvdriver`. A
 
 1. **Iterate with fast checks; defer LTO and `make modules` to the end.**
    - During development, iterate using fast checks: `ruff`, `actionlint`, targeted `tests/offline` (or specific unit test filters), and `cargo check` / targeted `cargo test -p <crate> <filter>`.
-   - Run full LTO and `make modules` (and heavy full-suite gates) **only once at the very end** before opening or updating a PR.
+   - Run full LTO and `make modules` (and heavy full-suite gates) **only once at the very end** before opening or updating a PR (exception: per `AGENTS.md` §1.5/§2, always run `tools/validate_all.sh` — which includes `make modules` — before every hardware run).
 
 2. **Reuse the active Remote Agents conversation across small changes.**
    - Do not spin up a new Remote Agents conversation per small change; keep working in the existing session so the installed toolchain, `target/` build cache, and `.gitnexus/` index stay warm.
@@ -16,5 +16,5 @@ Remote-agent and development-loop rules for Antigravity working in `nvdriver`. A
    - Tune build parallelism (`-j`, `CARGO_BUILD_JOBS`, `NV_RS_KBUILD_JOBS`, `NV_RS_VALIDATE_JOBS`) to fit available CPUs and RAM, and prefer thin or no LTO for intermediate dev builds so the linker does not thrash or OOM.
 
 4. **Always use `gitnexus`.**
-   - Use `gitnexus` (via MCP tools if connected, or the `gitnexus` CLI) for codebase exploration, symbol lookup, call-chain tracing, blast-radius analysis (`impact`), and diff verification (`detect_changes`) before making edits and before opening a PR.
+   - Use `gitnexus` (via MCP tools if connected, or the `gitnexus` CLI) for codebase exploration, symbol lookup, call-chain tracing, blast-radius analysis (`impact`), and diff verification (`detect_changes --scope compare --base-ref origin/master`) before making edits and before opening a PR.
    - Check index freshness with `gitnexus status`. If `.gitnexus/` is absent or stale in a fresh sandbox, build/refresh it with `gitnexus analyze --index-only` (which preserves `AGENTS.md`/`CLAUDE.md` and respects `.gitnexusignore`) and reuse the warm index across iterations.
