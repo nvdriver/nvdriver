@@ -80,20 +80,6 @@ impl<'a> CachedPromPage<'a> {
         (!self.take_read_failure()).then_some(value)
     }
 
-    /// [`Self::try_read32`] for parsers that stop at their first failed read, as [`PromReadStatus`] makes them: the
-    /// page is not kept as failed, so that the next parser fetches it again.
-    pub fn try_read32_afresh(
-        &mut self,
-        addr: u64,
-        fetch_page: impl FnMut(u32, &mut [u8]) -> bool,
-    ) -> Option<u32> {
-        let word = self.try_read32(addr, fetch_page);
-        if word.is_none() {
-            self.clear_failed_page();
-        }
-        word
-    }
-
     /// Reads a little-endian 32-bit word at `addr`, returning `None` when `fetch_page` failed.
     pub fn read32_checked(
         &mut self,
@@ -2994,26 +2980,6 @@ impl ThermalEventRegs {
     }
 }
 
-/// What `_nv058647rm` does with the answer of `_nv016237rm`: a threshold of the hottest spot (types 4
-/// and 6) becomes one of the average (5 and 7), or the other way round with `apply_offset`.
-/// Without a VBIOS thermal policy table (`offset` is `None`) the answer stays (stock divergence SD-218).
-fn convert_hotspot_temp(
-    temp_fxp: u32,
-    flags: u8,
-    apply_offset: bool,
-    offset: Option<i32>,
-) -> (u32, u8) {
-    let Some(offset) = offset else {
-        return (temp_fxp, flags);
-    };
-    let offset = offset as u32;
-    match (apply_offset, flags) {
-        (false, 4 | 6) => (temp_fxp.wrapping_sub(offset), flags + 1),
-        (true, 5 | 7) => (temp_fxp.wrapping_add(offset), flags - 1),
-        _ => (temp_fxp, flags),
-    }
-}
-
 /// 0x20808546 `_nv058647rm` -> `_nv016237rm` (`NV2080_CTRL_CMD_THERMAL_GENERIC_CTRL` /
 /// thermal event temperature thresholds, 24 bytes).
 #[inline(never)]
@@ -3046,15 +3012,17 @@ pub fn thermal_event_temp_for_gpu(
             .thermal_event_regs
             .and_then(|regs| regs.decode_event(event_id, apply_offset, pre_gp106))
         {
-            // Stock converts on every chip. Seen on GV100 only, so the others keep their answer.
-            let table = gpu.vbios_thermal_policy.as_ref().filter(|_| gpu.is_gv100());
-            let hotspot_offset = table
-                .and_then(|table| {
-                    table.with_table(|table| table.map(|table| table.hotspot_offset_fxp))
-                })
-                .filter(|&off| off != VbiosThermalPolicy::NO_HOTSPOT_OFFSET);
-            let (temp_fxp, flags) =
-                convert_hotspot_temp(temp_fxp, flags, apply_offset, hotspot_offset);
+            // `_nv058647rm` turns a threshold of the hottest spot (types 4 and 6) into one of the average (5 and 7),
+            // or back with `apply_offset`, on every chip. Seen on GV100 only, so the others keep their answer.
+            let table = gpu.vbios_thermal_policy.filter(|_| gpu.is_gv100());
+            let offset = table
+                .and_then(|table| table.with_table(|t| t.map(|t| t.hotspot_offset_fxp)))
+                .filter(|&offset| offset != VbiosThermalPolicy::NO_HOTSPOT_OFFSET);
+            let (temp_fxp, flags) = match (offset, apply_offset, flags) {
+                (Some(offset), false, 4 | 6) => (temp_fxp.wrapping_sub(offset), flags + 1),
+                (Some(offset), true, 5 | 7) => (temp_fxp.wrapping_add(offset), flags - 1),
+                _ => (temp_fxp, flags),
+            };
             put(params, 0x04, temp_fxp);
             put(params, 0x0c, factor_a);
             put(params, 0x10, factor_b);
@@ -3156,26 +3124,19 @@ pub struct VbiosThermalPolicy {
     pub therm_channel_mask: u32,
     pub indices: [u8; 4],
     /// How far the hottest spot (sensor types 4 and 6) counts above the average (5 and 7), `SFXP24.8`.
-    pub hotspot_offset_fxp: i32,
-    /// The Power Policy Table names no policy of thermal control (Pmgr+`0xffd` keeps its preset 0xff), or is not read.
-    pub no_thermal_pwr_policy: bool,
-    /// Which of the two parts that [`add_prom_thermal_policy_board`] adds to the table are not known: 2 for the
-    /// board's, without which the hot spot offset can be missing, plus 1 for the power policies'.
-    pub board_unread: u8,
+    pub hotspot_offset_fxp: u32,
     pub entries: [VbiosThermalPolicyEntry; MAX_VBIOS_THERMAL_POLICIES],
 }
 
 impl VbiosThermalPolicy {
-    /// What stock keeps when the table header has no such field.
-    pub const NO_HOTSPOT_OFFSET: i32 = 0xff00;
+    /// What stock keeps when the table header has no such field (stock divergence SD-218).
+    pub const NO_HOTSPOT_OFFSET: u32 = 0xff00;
 
     pub const EMPTY: Self = Self {
         policy_mask: 0,
         therm_channel_mask: 0,
         indices: [0xff; 4],
         hotspot_offset_fxp: Self::NO_HOTSPOT_OFFSET,
-        no_thermal_pwr_policy: false,
-        board_unread: 0,
         entries: [VbiosThermalPolicyEntry::ZERO; MAX_VBIOS_THERMAL_POLICIES],
     };
 }
@@ -3265,8 +3226,6 @@ pub fn reset_vbios_thermal_policy(out: &mut VbiosThermalPolicy) {
     out.therm_channel_mask = 0;
     out.indices = [core::hint::black_box(0xffu8); 4];
     out.hotspot_offset_fxp = VbiosThermalPolicy::NO_HOTSPOT_OFFSET;
-    out.no_thermal_pwr_policy = false;
-    out.board_unread = 0;
     for e in &mut out.entries {
         e.policy_type = 0;
         e.ch_idx = 0xff;
@@ -3287,8 +3246,6 @@ pub fn copy_vbios_thermal_policy(dst: &mut VbiosThermalPolicy, src: &VbiosTherma
     dst.policy_mask = src.policy_mask;
     dst.therm_channel_mask = src.therm_channel_mask;
     dst.hotspot_offset_fxp = src.hotspot_offset_fxp;
-    dst.no_thermal_pwr_policy = src.no_thermal_pwr_policy;
-    dst.board_unread = src.board_unread;
     for (d, s) in dst.indices.iter_mut().zip(src.indices.iter()) {
         *d = *s;
     }
@@ -3410,14 +3367,14 @@ pub fn read_prom_vbios_thermal_policy_into(
             }
             // `_nv013046rm`: from header size 9 on (`0x2a11ea`), and index 3 from 10 on (`0x2a11bd`).
             if hdr_sz >= 9 {
-                out.hotspot_offset_fxp = i32::from(prom_u16(&mut rd32, ptr + 7)) << 3;
+                out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 7)) << 3;
             }
             if hdr_sz >= 10 {
                 out.indices[3] = prom_u8(&mut rd32, ptr + 9);
             }
         }
         0x20 => {
-            out.hotspot_offset_fxp = i32::from(prom_u16(&mut rd32, ptr + 5)) << 3;
+            out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 5)) << 3;
             out.indices[1] = prom_u8(&mut rd32, ptr + 7);
             out.indices[0] = prom_u8(&mut rd32, ptr + 8);
             out.indices[2] = prom_u8(&mut rd32, ptr + 9);
@@ -3546,92 +3503,27 @@ pub fn read_prom_vbios_thermal_policy_into(
     for slot in &mut out.indices {
         *slot = sanitize_policy_index(*slot, out.policy_mask);
     }
-    out.board_unread = 3;
     true
 }
 
-/// Adds to a table from [`read_prom_vbios_thermal_policy_into`] what stock takes for it from other tables: what the
-/// short headers of some Tesla V100 boards leave out (`_nv059219rm`), and whether the Power Policy Table names a policy
-/// of thermal control. A failed read, or an image that does not name the board, costs only the one of the two that it
-/// belongs to, and counts in [`VbiosThermalPolicy::board_unread`].
+/// Adds what the short table headers of some Tesla V100 boards leave out (`_nv059219rm`): the hottest spot offset, or
+/// only the last policy index. False if the table has no policy, or the image does not say which board it is.
 #[inline(never)]
-pub fn add_prom_thermal_policy_board(
-    mut prom: impl FnMut(u64) -> Option<u32>,
+pub fn fill_short_thermal_policy_header(
+    mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalPolicy,
-) {
-    // Without a table stock's `_nv059152rm` does not get here.
-    if out.board_unread == 0 {
-        return;
-    }
-    let mut status = PromReadStatus::default();
-    let found = prom_short_thermal_policy_header(status.reader(&mut prom));
-    let short_header = status.finish(found);
-    let (no_offset, no_slowdown_index) = short_header.unwrap_or_default();
-    if no_offset {
+) -> bool {
+    #[rustfmt::skip]
+    const TESLA_V100: [&[u8]; 5] = [b"G5000200", b"G5000201", b"G5030200", b"G5030201", b"G5030202"];
+    let [no_offset, no_index] = [0x0157_3ccf, 0x015a_35da]
+        .map(|build| prom_board_listed(&mut rd32, &TESLA_V100.map(|name| (name, build))));
+    if no_offset == Some(true) {
         out.hotspot_offset_fxp = 0xf00;
     }
-    if no_slowdown_index && out.policy_mask & 1 != 0 {
+    if no_index == Some(true) && out.policy_mask & 1 != 0 {
         out.indices[3] = 0;
     }
-    let mut status = PromReadStatus::default();
-    let found = prom_no_thermal_pwr_policy(status.reader(&mut prom));
-    let no_thermal_pwr_policy = status.finish(Some(found));
-    out.no_thermal_pwr_policy = no_thermal_pwr_policy.unwrap_or(true);
-    out.board_unread =
-        2 * u8::from(short_header.is_none()) + u8::from(no_thermal_pwr_policy.is_none());
-}
-
-/// Whether the board is one whose table header leaves out the hottest spot offset, or the last policy index. `None`
-/// if the image does not say which board it is.
-fn prom_short_thermal_policy_header(mut rd32: impl FnMut(u64) -> u32) -> Option<(bool, bool)> {
-    const TESLA_V100: [&[u8; 8]; 5] = [
-        b"G5000200",
-        b"G5000201",
-        b"G5030200",
-        b"G5030201",
-        b"G5030202",
-    ];
-    let mut older_than = |build| {
-        let boards = TESLA_V100.iter().map(|name| (&name[..], build));
-        prom_board_listed(&mut rd32, boards)
-    };
-    Some((older_than(0x0157_3ccf)?, older_than(0x015a_35da)?))
-}
-
-/// Whether the Power Policy Table names no policy of thermal control.
-fn prom_no_thermal_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> bool {
-    let Some(Some(table)) = prom_pwr_policy_table(&mut rd32) else {
-        return true;
-    };
-    match prom_u8(&mut rd32, table) & 0xf0 {
-        // `_nv013040rm`: a header without the byte leaves the preset 0xff, which names none. Stock then looks for
-        // the policy in its group (`0xa83107`).
-        0x30 => {
-            let hdr_sz = u32::from(prom_u8(&mut rd32, table + 1));
-            hdr_sz <= 0x20
-                || hdr_sz > PROM_BYTES - table
-                || !prom_pwr_policy_built(&mut rd32, table, hdr_sz)
-        }
-        // `_nv000255rm` reads no such byte before 3.x; 4.x (`_nv013041rm`) is not parsed here
-        // (stock divergence SD-218).
-        _ => true,
-    }
-}
-
-/// Whether stock's `_nv013040rm` builds a policy from the entry that byte 0x20 of a 3.x Power Policy Table names. It
-/// skips the types 0 and 7 (`0x293989`) and refuses a table with a type that it does not know (`0x294bd3`) or with
-/// entries below 0x2e bytes (`0x2936eb`).
-fn prom_pwr_policy_built(rd32: &mut impl FnMut(u64) -> u32, table: u32, hdr_sz: u32) -> bool {
-    let mut byte = |at| u32::from(prom_u8(rd32, at));
-    let (ent_sz, count, index) = (byte(table + 2), byte(table + 3), byte(table + 0x20));
-    let entry = table + hdr_sz + index * ent_sz;
-    if index > 0x1f || index >= count || ent_sz < 0x2e || entry + ent_sz > PROM_BYTES {
-        return false;
-    }
-    // Entries with this byte hold the upper half of the type in it.
-    let upper = (ent_sz > 0x42).then(|| byte(entry + 0x42) & 0xf);
-    let kind = byte(entry) & 0xf | upper.unwrap_or(0) << 4;
-    matches!(kind, 1..=6 | 8..=0xa | 0x10..=0x13)
+    out.policy_mask != 0 && no_offset.is_some()
 }
 
 /// 0x2080852a `_nv058653rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO`, 1784 bytes), backed
@@ -3639,6 +3531,7 @@ fn prom_pwr_policy_built(rd32: &mut impl FnMut(u64) -> u32, table: u32, hdr_sz: 
 #[inline(never)]
 pub fn thermal_policy_info_with_vbios(
     policy: Option<&VbiosThermalPolicy>,
+    has_pwr_policy: bool,
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 1784 {
@@ -3685,9 +3578,9 @@ pub fn thermal_policy_info_with_vbios(
         if e.policy_type == 4 {
             let flags_word = u32::from(e.pwr_flags & 1) | (u32::from((e.pwr_flags >> 1) & 1) << 8);
             // `_nv016326rm` (`0xa830c2..0xa83141`): `base + 0x54` (`+0x8c`) is 1-byte
-            // `bPowerPolicy` (`1` iff the power policy header names a policy of thermal control
-            // and `pwr_policy_type != 2`), and `base + 0x55` (`+0x8d`) is `pwr_policy_type`.
-            let b_power_policy = u32::from(!tp.no_thermal_pwr_policy && e.pwr_policy_type != 2);
+            // `bPowerPolicy` (`1` iff a valid VBIOS TGP power policy exists and
+            // `pwr_policy_type != 2`), and `base + 0x55` (`+0x8d`) is `pwr_policy_type`.
+            let b_power_policy = u32::from(has_pwr_policy && e.pwr_policy_type != 2);
             put(params, base + 0x48, flags_word);
             put(params, base + 0x50, u32::from(e.pwr_threshold));
             put(
@@ -3704,7 +3597,7 @@ pub fn thermal_policy_info_with_vbios(
 /// GPU Max Operating Temp (83 C = 0x5300) and Memory Max Operating Temp (85 C = 0x5500).
 #[inline(never)]
 pub fn thermal_policy_info(params: &mut [u8]) -> NvStatus {
-    thermal_policy_info_with_vbios(None, params)
+    thermal_policy_info_with_vbios(None, false, params)
 }
 
 #[inline(never)]
@@ -3712,9 +3605,15 @@ pub fn thermal_policy_info_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    // Stock tests header byte 0x20 (Pmgr+0xffd), which is not read here: a total GPU power
+    // policy stands for it, and limits of another policy do not. A GV100 reports none (stock divergence SD-218).
+    let pwr_limits = gpu.vbios_pwr_limits.filter(|_| !gpu.is_gv100());
+    let has_pwr_policy = pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp;
     match gpu.vbios_thermal_policy {
-        Some(handle) => handle.with_table(|tp| thermal_policy_info_with_vbios(tp, params)),
-        None => thermal_policy_info_with_vbios(None, params),
+        Some(handle) => {
+            handle.with_table(|tp| thermal_policy_info_with_vbios(tp, has_pwr_policy, params))
+        }
+        None => thermal_policy_info_with_vbios(None, has_pwr_policy, params),
     }
 }
 
@@ -6875,33 +6774,22 @@ fn prom_max_clocks_gp10x(rd32: &mut impl FnMut(u64) -> u32, gp102: bool) -> Opti
 /// from 90 to 85 percent (`_nv019999rm`, list at `0xfb8980`): project, board SKU and chip SKU in BIT
 /// `'i'`, and a VBIOS build number below the one listed. Among them is the GTX 1080 Ti.
 fn prom_gp102_low_sys_board(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-    const BOARDS: [(&[u8; 11], u32); 5] = [
+    const BOARDS: [(&[u8], u32); 5] = [
         (b"G6110000400", 0x015d_87df),
         (b"G6110030450", 0x015d_87df),
         (b"G6110050350", 0x015d_87df),
         (b"G6110031450", 0x015d_adb3),
         (b"G6110032450", 0x015d_adb3),
     ];
-    prom_board_listed(
-        rd32,
-        BOARDS.iter().map(|&(name, too_new)| (&name[..], too_new)),
-    )
+    prom_board_listed(rd32, &BOARDS)
 }
 
 /// Whether the board is in one of stock's lists (`_nv060129rm`): project and board SKU and, where the
 /// name goes on, the chip SKU in BIT `'i'`, and a VBIOS build number below the one listed.
-fn prom_board_listed<'a>(
-    rd32: &mut impl FnMut(u64) -> u32,
-    mut boards: impl Iterator<Item = (&'a [u8], u32)>,
-) -> Option<bool> {
+fn prom_board_listed(rd32: &mut impl FnMut(u64) -> u32, boards: &[(&[u8], u32)]) -> Option<bool> {
     let (size, info) = prom_last_bit_info(rd32)?;
-    // All of the data must be inside the VBIOS. Below version 2 that is the build number and what is before it.
-    if info == 0 || info > PROM_BYTES - size.max(0xb) {
+    if size < 0x3c || info == 0 || info > PROM_BYTES - 0x3c {
         return None;
-    }
-    // Stock keeps no names from data this short (`_nv037435rm`).
-    if size <= 0x40 {
-        return Some(false);
     }
     let build = prom_u32(rd32, info + 7);
     let mut same = |name: &[u8], at: u32| {
@@ -6909,11 +6797,9 @@ fn prom_board_listed<'a>(
             .zip(at..)
             .all(|(&byte, at)| prom_u8(rd32, info + at) == byte)
     };
-    Some(
-        boards.any(|(name, too_new)| {
-            build < too_new && same(&name[..8], 0x34) && same(&name[8..], 0x30)
-        }),
-    )
+    Some(boards.iter().any(|&(name, too_new)| {
+        build < too_new && same(&name[..8], 0x34) && same(&name[8..], 0x30)
+    }))
 }
 
 /// The only one of `count` BOOST or CSTEP rows for the graphics clock (domain 0) in P0 (`0xf`).
@@ -7419,13 +7305,12 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
 /// Adapts fallible input to the shared PROM parsers and discards any parse that used a stand-in.
 /// Nothing is read after the first failure.
 #[derive(Default)]
-pub struct PromReadStatus {
+struct PromReadStatus {
     failed: bool,
 }
 
 impl PromReadStatus {
-    /// `read` for the parsers that take every word.
-    pub fn reader(&mut self, mut read: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
+    fn reader(&mut self, mut read: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
         move |addr| {
             let word = if self.failed { None } else { read(addr) };
             self.failed = word.is_none();
@@ -7433,8 +7318,7 @@ impl PromReadStatus {
         }
     }
 
-    /// `result`, unless a read failed.
-    pub fn finish<T>(self, result: Option<T>) -> Option<T> {
+    fn finish<T>(self, result: Option<T>) -> Option<T> {
         if self.failed {
             None
         } else {
@@ -7911,8 +7795,9 @@ fn last_perf_token_is_usable(rd32: &mut impl FnMut(u64) -> u32) -> bool {
     })
 }
 
-/// Where the Power Policy Table starts. `Some(None)`: the VBIOS has none. `None`: not usable.
-fn prom_pwr_policy_table(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<u32>> {
+/// Finds the policy index that NVML takes. `Some(None)`: the VBIOS names no policy. `None`: the
+/// image or the table is not usable.
+fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PromPwrPolicyIndex>> {
     const PWR_POLICY_SLOT: u32 = 0x2c;
     let Some((dptr, image0_end, expansion_delta)) = prom_bit_perf_group(rd32, PWR_POLICY_SLOT + 4)?
     else {
@@ -7924,15 +7809,9 @@ fn prom_pwr_policy_table(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<u32
     }
 
     let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
-    (ptr.checked_add(4)? <= PROM_BYTES).then_some(Some(ptr))
-}
-
-/// Finds the policy index that NVML takes. `Some(None)`: the VBIOS names no policy. `None`: the
-/// image or the table is not usable.
-fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<PromPwrPolicyIndex>> {
-    let Some(ptr) = prom_pwr_policy_table(rd32)? else {
-        return Some(None);
-    };
+    if ptr.checked_add(4)? > PROM_BYTES {
+        return None;
+    }
     let ver = prom_u8(rd32, ptr);
     // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
     // has its own parser (`_nv013041rm`), which is not modelled here.
@@ -10315,33 +10194,6 @@ mod tests {
             let prom = gp10x_prom((3822, 3417), 152_000, board);
             let clocks = gp10x_max_mhz([0x130, chip], &prom);
             assert_eq!(clocks, Some((3974, video)), "{chip} {board:?}");
-        }
-        // Stock keeps no board name from a BIT 'i' of 0x40 bytes or less, so such a board is not in its list.
-        for (size, video) in [(0x3b, 3569), (0x40, 3569), (0x41, 3366)] {
-            let mut prom = gp10x_prom((3822, 3417), 152_000, GP102_TI.1);
-            prom[0x1ce] = size;
-            let clocks = gp10x_max_mhz(GP102_TI.0, &prom);
-            assert_eq!(clocks, Some((3974, video)), "{size:#x}");
-        }
-        // A token whose data is not inside the VBIOS leaves open which board it is, whatever its size.
-        for (version, size, info, inside) in [
-            (2, 0x40, 0, false),
-            (2, 0x41, 0, false),
-            (2, 0x40, PROM_BYTES - 0x3f, false),
-            (2, 0x40, PROM_BYTES - 0x40, true),
-            (2, 0x41, PROM_BYTES - 0x40, false),
-            (1, 0x41, 0, false),
-            (1, 0x41, PROM_BYTES - 0xa, false),
-            (1, 0x41, PROM_BYTES - 0xb, true),
-        ] {
-            let mut prom = gp10x_prom((3822, 3417), 152_000, GP102_TI.1);
-            prom[0x1cd..0x1cf].copy_from_slice(&[version, size]);
-            prom[0x1d0..0x1d4].copy_from_slice(&info.to_le_bytes());
-            assert_eq!(
-                gp10x_max_mhz(GP102_TI.0, &prom),
-                inside.then_some((3974, 3569)),
-                "{version} {size:#x} {info:#x}"
-            );
         }
     }
 
@@ -13364,190 +13216,58 @@ mod tests {
         rom
     }
 
-    /// The board step of `_nv059219rm` and the header sizes. With the figures of a Tesla V100 PCIe and
-    /// of a Quadro GV100: on the Tesla the replies are stock's [O], and `nvidia-smi` shows a maximum of
-    /// 83 and 87 C for the GPU [O].
+    /// Table headers of GV100 boards and the boards of `_nv059219rm`. A Tesla V100 PCIe answers like stock [O].
     #[test]
-    fn gv100_thermal_policy_tables_answer_like_stock() {
+    fn gv100_thermal_policy_headers_give_what_stock_takes() {
         let row = |channel: u8, celsius: u16, period: u32, last: u32| {
-            let limit = celsius * 32;
             let mut row = std::vec![u8::from(celsius != 0), channel]; // class 0 holds no policy
-            row.extend([limit; 3].iter().flat_map(|limit| limit.to_le_bytes()));
-            let words = [0x4013_0000 | period, 0x7fff_ffff, 0x20, last, 0x1388];
-            row.extend(words.iter().flat_map(|word| word.to_le_bytes()));
+            row.extend([(celsius * 32).to_le_bytes(); 3].as_flattened());
+            for word in [0x4013_0000 | period, 0x7fff_ffff, 0x20, last, 0x1388] {
+                row.extend(word.to_le_bytes());
+            }
             row
         };
-        let decode =
-            |header: &[u8], gpu_max, memory_max, info: (u8, &[u8; 8], u32), power: [u8; 6]| {
-                let (size, board, build) = info;
-                let mut table = header.to_vec();
-                table.extend(row(0, gpu_max, 0xc8, 0xffa0_ffe0));
-                table.extend(row(28, memory_max, 0x64, 0xff61_ffe0));
-                let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &table);
-                rom[0x10a] = 2; // a second BIT entry, and the checksum with it
-                rom[0x10b] = rom[0x10b].wrapping_sub(1);
-                rom[0x112..0x118].copy_from_slice(&[b'i', 2, size, 0, 0, 5]);
-                rom[0x507..0x50b].copy_from_slice(&build.to_le_bytes());
-                rom[0x534..0x53c].copy_from_slice(board);
-                let [version, hdr_sz, ent_sz, count, index, kind] = power;
-                let table_at = if version == 0 { 0 } else { 0x600u32 };
-                rom[0x22c..0x230].copy_from_slice(&table_at.to_le_bytes());
-                rom[0x600..0x604].copy_from_slice(&[version, hdr_sz, ent_sz, count]);
-                let entry = 0x600 + usize::from(hdr_sz) + usize::from(index) * usize::from(ent_sz);
-                // Index 0xff names none, and the image has no entry there.
-                if let Some(entry) = rom.get_mut(entry..entry + 0x43) {
-                    entry[0] = 0x10 | kind & 0xf; // the upper half of the type is in byte 0x42
-                    entry[0x42] = 0xa0 | kind >> 4;
-                }
-                rom[0x620] = index;
-                let mut read = VbiosThermalPolicy::EMPTY;
-                assert!(read_prom_vbios_thermal_policy_into(
-                    prom_reader(&rom),
-                    &mut read
-                ));
-                let copied = |from: &VbiosThermalPolicy| {
-                    let mut table = VbiosThermalPolicy::EMPTY;
-                    copy_vbios_thermal_policy(&mut table, from); // as when the driver publishes it
-                    table
-                };
-                let without = |bad: u64| {
-                    let (mut table, mut failed) = (copied(&read), false);
-                    let reader = |at| {
-                        failed |= at == PROM_BASE + bad;
-                        (at != PROM_BASE + bad).then(|| prom_reader(&rom)(at))
-                    };
-                    add_prom_thermal_policy_board(reader, &mut table);
-                    (table, failed)
-                };
-                let (full, _) = without(1); // no word starts there
-                assert_eq!(full.board_unread, 0);
-                // A failed read of the build number costs what hangs on the board. One of the power policies' pointer,
-                // header or entry leaves no policy to report. Neither costs the other part.
-                let [row, row_end] = [entry, entry + 0x42].map(|at| at as u64 & !3);
-                for bad in [0x504, 0x22c, 0x600, 0x620, row, row_end] {
-                    let (got, failed) = without(bad);
-                    let mut want = copied(if bad == 0x504 { &read } else { &full });
-                    want.no_thermal_pwr_policy =
-                        full.no_thermal_pwr_policy || failed && bad != 0x504;
-                    want.board_unread = u8::from(failed) << u8::from(bad == 0x504);
-                    assert!(got == want, "{bad:#x}");
-                }
-                full
-            };
-        let info = |table: Option<&VbiosThermalPolicy>| {
-            let mut params = [0u8; 1784];
-            assert_eq!(
-                thermal_policy_info_with_vbios(table, &mut params),
-                status::OK
-            );
-            params
-        };
-        let tesla = [0x10u8, 9, 28, 2, 0xff, 0xff, 1, 0xe0, 1];
-        let quadro = [0x10u8, 10, 28, 2, 2, 0xff, 1, 0xe0, 1, 0];
-        let older = (0x60, b"G5000200", 0x0157_9fc4);
-        let table = decode(&tesla, 83, 85, older, [0x30, 0x27, 0x36, 20, 0xff, 0]);
-        assert_eq!(table.hotspot_offset_fxp, 0xf00);
-        assert!(info(Some(&table)) == info(None));
-        // A power policy header without the byte names no policy, whatever follows it, nor does a table
-        // before 3.x. An index names one only if stock builds a policy from that entry.
-        for (power, named) in [
-            ([0x30, 0x20, 0x36, 20, 0x0e, 0xa], 0),
-            ([0x30, 0x21, 0x36, 20, 0x0e, 0xa], 1),
-            ([0x30, 0x21, 0x36, 33, 0x20, 0xa], 0),
-            ([0x10, 0x21, 0x36, 20, 0x0e, 0xa], 0),
-            ([0x20, 0x21, 0x36, 20, 0x0e, 0xa], 0),
-            ([0x40, 0x39, 0x36, 20, 0x0e, 0xa], 0),
-            ([0, 0x21, 0x36, 20, 0x0e, 0xa], 0), // no table
-            ([0x30, 0x21, 0x36, 15, 0x0e, 0xa], 1),
-            ([0x30, 0x21, 0x36, 14, 0x0e, 0xa], 0),
-            ([0x30, 0x21, 0x36, 20, 0x0e, 0], 0),
-            ([0x30, 0x21, 0x36, 20, 0x0e, 7], 0),
-            ([0x30, 0x21, 0x36, 20, 0x0e, 0xb], 0),
-            ([0x30, 0x21, 0x2d, 20, 0x0e, 0xa], 0),
-            ([0x30, 0x21, 0x42, 20, 0x0e, 0x10], 0),
-            ([0x30, 0x21, 0x43, 20, 0x0e, 0x13], 1),
-            ([0x30, 0x21, 0x43, 20, 0x0e, 0x14], 0),
+        const NONE: u32 = VbiosThermalPolicy::NO_HOTSPOT_OFFSET;
+        const SHORT: [u8; 8] = [0x10, 8, 28, 2, 0xff, 0xff, 1, 0];
+        const TESLA: [u8; 9] = [0x10, 9, 28, 2, 0xff, 0xff, 1, 0xe0, 1];
+        const QUADRO: [u8; 10] = [0x10, 10, 28, 2, 2, 0xff, 1, 0xe0, 1, 1];
+        for (header, gpu_max, board, build, offset, index) in [
+            (&TESLA[..], 83, b"G5000200", 0x0157_9fc4_u32, 0xf00, 0),
+            (&QUADRO, 87, b"G5000500", 0x0162_ad26, 0xf00, 1),
+            (&SHORT, 83, b"G5030202", 0x0157_3cce, 0xf00, 0),
+            (&SHORT, 83, b"G5030202", 0x0157_3ccf, NONE, 0),
+            (&SHORT, 83, b"G5030202", 0x015a_35d9, NONE, 0),
+            (&SHORT, 83, b"G5030202", 0x015a_35da, NONE, 0xff),
+            (&SHORT, 83, b"G5000500", 0x0157_3cce, NONE, 0xff),
+            (&QUADRO, 0, b"G5030202", 0x0157_3ccf, 0xf00, 1), // no first policy: the index stays
         ] {
-            let table = decode(&quadro, 87, 95, (0x60, b"G5000500", 0x0162_ad26), power);
-            assert_eq!(table.no_thermal_pwr_policy, named == 0, "{power:x?}");
-            assert_eq!(get(&info(Some(&table)), 0x8c), named, "{power:x?}");
+            let mut table = header.to_vec();
+            table.extend(row(0, gpu_max, 0xc8, 0xffa0_ffe0));
+            table.extend(row(28, 85, 0x64, 0xff61_ffe0));
+            let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &table);
+            rom[0x10a] = 2; // a second BIT entry, and the checksum with it
+            rom[0x10b] = rom[0x10b].wrapping_sub(1);
+            rom[0x112..0x118].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 5]);
+            rom[0x507..0x50b].copy_from_slice(&build.to_le_bytes());
+            rom[0x534..0x53c].copy_from_slice(board);
+            let mut read = VbiosThermalPolicy::EMPTY;
+            let decoded = read_prom_vbios_thermal_policy_into(prom_reader(&rom), &mut read);
+            assert!(decoded && fill_short_thermal_policy_header(prom_reader(&rom), &mut read));
+            let mut table = VbiosThermalPolicy::EMPTY;
+            copy_vbios_thermal_policy(&mut table, &read); // as when the driver publishes it
+            let got = (table.hotspot_offset_fxp, table.indices[3]);
+            assert_eq!(got, (offset, index), "{board:?} {build:#x}");
+            if header == TESLA {
+                let mut gpu = crate::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
+                gpu.vbios_pwr_limits = Some(GV100_PCIE_PWR_LIMITS);
+                gpu.vbios_thermal_policy =
+                    Some(VbiosTableRef::Static(std::boxed::Box::leak(table.into())));
+                let [mut reply, mut stock] = [[0u8; 1784]; 2];
+                thermal_policy_info_for_gpu(&gpu, &mut reply);
+                thermal_policy_info(&mut stock);
+                assert!(reply == stock);
+            }
         }
-        // A 3.x power policy table at the end of PROM must not read past PROM_BYTES: first the header ends
-        // there, then the entry of the policy.
-        for (from_end, index, named) in [(0x1c, 0, false), (0x90, 2, false), (0x90, 1, true)] {
-            let mut edge = build_prom_with_thermal_policy(0x300, 0x300, &quadro[..10]);
-            let pwr_off = PROM_BYTES - from_end;
-            edge[0x22c..0x230].copy_from_slice(&pwr_off.to_le_bytes());
-            let mut edge_tp = VbiosThermalPolicy::EMPTY;
-            let edge_reader = |addr: u64| {
-                assert!(addr < PROM_BASE + u64::from(PROM_BYTES), "OOB {addr:#x}");
-                match addr.checked_sub(PROM_BASE + u64::from(pwr_off)) {
-                    Some(0) => 0x0336_2430,
-                    Some(0x20) => index,
-                    Some(_) => 0x0a0a_0a0a,
-                    None => prom_reader(&edge)(addr),
-                }
-            };
-            // Nothing is read for a VBIOS without the table.
-            add_prom_thermal_policy_board(|_| panic!("a read without a table"), &mut edge_tp);
-            assert!(read_prom_vbios_thermal_policy_into(
-                edge_reader,
-                &mut edge_tp
-            ));
-            add_prom_thermal_policy_board(|addr| Some(edge_reader(addr)), &mut edge_tp);
-            assert_eq!(
-                edge_tp.no_thermal_pwr_policy, !named,
-                "{from_end:#x} {index}"
-            );
-        }
-        // Version 2.0 header carries the hotspot offset at bytes 5..7 (`_nv013047rm`).
-        let mut v2 = [0u8; 11 + 40];
-        v2[..11].copy_from_slice(&[0x20, 11, 40, 1, 0, 0xe0, 0x01, 0xff, 0xff, 0xff, 0xff]);
-        v2[11] = 2;
-        let v2_rom = build_prom_with_thermal_policy(0x300, 0x300, &v2);
-        let mut v2_tp = VbiosThermalPolicy::EMPTY;
-        assert!(read_prom_vbios_thermal_policy_into(
-            prom_reader(&v2_rom),
-            &mut v2_tp
-        ));
-        assert_eq!(v2_tp.hotspot_offset_fxp, 0xf00);
-        let power = [0x30, 0x27, 0x36, 20, 0x0e, 0xa];
-        let table = decode(&quadro, 87, 95, (0x60, b"G5000500", 0x0162_ad26), power);
-        assert_eq!(table.hotspot_offset_fxp, 0xf00);
-        let reply = info(Some(&table));
-        assert_eq!(get(&reply, 0x10), 0x01_ffff);
-        assert_eq!((get(&reply, 0x40), get(&reply, 0xac)), (0x5700, 0x5f00));
-        assert_eq!((get(&reply, 0x8c), get(&reply, 0xf8)), (1, 1));
-        // The builds from which stock takes the table as it is, a name that stock does not keep, another board, and a
-        // header without offset.
-        const NONE: i32 = 0xff00;
-        let short = [0x10u8, 8, 28, 2, 0xff, 0xff, 1, 0];
-        for (size, board, build, offset, index) in [
-            (0x41, b"G5030202", 0x0157_3cce, 0xf00, 0),
-            (0x40, b"G5030202", 0x0157_3cce, NONE, 0xff),
-            (0x60, b"G5030202", 0x0157_3ccf, NONE, 0),
-            (0x60, b"G5030202", 0x015a_35d9, NONE, 0),
-            (0x60, b"G5030202", 0x015a_35da, NONE, 0xff),
-            (0x60, b"G5000500", 0x0157_3cce, NONE, 0xff),
-        ] {
-            let table = decode(
-                &short,
-                83,
-                85,
-                (size, board, build),
-                [0x30, 0x27, 0x36, 20, 0xff, 0],
-            );
-            assert_eq!(
-                (table.hotspot_offset_fxp, table.indices),
-                (offset, [0xff, 0xff, 1, index]),
-                "{size:#x} {build:#x}"
-            );
-        }
-        // Without a first policy the older board keeps the last index of its header.
-        let full = [0x10u8, 10, 28, 2, 0xff, 0xff, 1, 0xe0, 1, 1];
-        let older = (0x60, b"G5030202", 0x015a_35d9);
-        let table = decode(&full, 0, 85, older, [0x30, 0x27, 0x36, 20, 0xff, 0]);
-        assert_eq!((table.policy_mask, table.indices), (2, [0xff, 0xff, 1, 1]));
     }
 
     #[test]
@@ -13578,7 +13298,7 @@ mod tests {
 
         let mut info = [0u8; 1784];
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&tp), &mut info),
+            thermal_policy_info_with_vbios(Some(&tp), true, &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x00), 0xff);
@@ -13601,10 +13321,9 @@ mod tests {
         assert_eq!(get(&info, 0x8c), 0x1);
         assert_eq!(get(&info, 0xa4), 0);
 
-        // Without a power policy of thermal control, `bPowerPolicy` (`+0x8c`) is 0 while flags/threshold remain.
-        tp.no_thermal_pwr_policy = true;
+        // Without a TGP power policy table, `bPowerPolicy` (`+0x8c`) is 0 while flags/threshold remain.
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&tp), &mut info),
+            thermal_policy_info_with_vbios(Some(&tp), false, &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x80), 0x1);
@@ -13623,7 +13342,7 @@ mod tests {
         assert_eq!(p40_tp.entries[0].pwr_flags, 0b11);
         assert_eq!(p40_tp.entries[0].pwr_policy_type, 0);
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&p40_tp), &mut info),
+            thermal_policy_info_with_vbios(Some(&p40_tp), true, &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x80), 0x101);
@@ -13641,21 +13360,12 @@ mod tests {
         ));
         assert_eq!(bit31_tp.entries[0].pwr_policy_type, 1);
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&bit31_tp), &mut info),
+            thermal_policy_info_with_vbios(Some(&bit31_tp), true, &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x8c), 0x0101);
-        // Subtype 2 takes no power policy, whatever the power policy table names (`0xa8312b`).
-        bit31_tp.entries[0].pwr_policy_type = 2;
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&bit31_tp), &mut info),
-            status::OK
-        );
-        assert_eq!(get(&info, 0x8c), 0x0200);
-        bit31_tp.entries[0].pwr_policy_type = 1;
-        bit31_tp.no_thermal_pwr_policy = true;
-        assert_eq!(
-            thermal_policy_info_with_vbios(Some(&bit31_tp), &mut info),
+            thermal_policy_info_with_vbios(Some(&bit31_tp), false, &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x8c), 0x0100);
@@ -13734,7 +13444,7 @@ mod tests {
         v2_cls3[1] = 11;
         v2_cls3[2] = 40;
         v2_cls3[3] = 2;
-        v2_cls3[7..11].copy_from_slice(&[0xff; 4]);
+        v2_cls3[5..11].copy_from_slice(&[0xe0, 1, 0xff, 0xff, 0xff, 0xff]);
         v2_cls3[11] = 2;
         v2_cls3[11 + 40] = 3;
         let rom_v2_cls3 = build_prom_with_thermal_policy(0x300, 0x300, &v2_cls3);
@@ -13750,7 +13460,7 @@ mod tests {
             },
             &mut tp_v2
         ));
-        assert_eq!(tp_v2.policy_mask, 1);
+        assert_eq!((tp_v2.policy_mask, tp_v2.hotspot_offset_fxp), (1, 0xf00));
 
         let mut v2_cls6 = v2_cls3;
         v2_cls6[11 + 40] = 6;
@@ -13899,7 +13609,7 @@ mod tests {
         assert_eq!(gp107_tp.therm_channel_mask, 0x1);
         assert_eq!(gp107_tp.entries[1], VbiosThermalPolicyEntry::ZERO);
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&gp107_tp), &mut info),
+            thermal_policy_info_with_vbios(Some(&gp107_tp), true, &mut info),
             status::OK
         );
         assert_eq!(get(&info, 0x04), 0x5);
@@ -13980,7 +13690,7 @@ mod tests {
         assert_eq!(tp_v2_pos.entries[1].dtc_deltas_raw, [64, -32, -96, -160]);
         let mut v2_info = [0u8; 1784];
         assert_eq!(
-            thermal_policy_info_with_vbios(Some(&tp_v2_pos), &mut v2_info),
+            thermal_policy_info_with_vbios(Some(&tp_v2_pos), true, &mut v2_info),
             status::OK
         );
         assert_eq!(get(&v2_info, 0x04), 0x2);

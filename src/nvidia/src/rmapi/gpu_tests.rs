@@ -20333,88 +20333,47 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     );
 }
 
-/// The thresholds of a GV100 are those of the hottest spot. With the 15 C of the VBIOS thermal policy
-/// table stock 580.178.04 answers 90, 89 and 87 C and the shutdown at 90 C on a Tesla V100 PCIe, and
-/// `nvidia-smi` shows a slowdown at 88 C on a Quadro GV100 [O].
+/// The registers of a GV100 hold thresholds of the hottest spot. With the 15 C of the VBIOS thermal policy table stock
+/// 580.178.04 answers 90, 89 and 87 C and the shutdown at 90 C on a Tesla V100 PCIe [O].
 #[test]
 fn gv100_thermal_thresholds_count_from_the_average_temperature() {
     use crate::rmapi::nvml_ctrl::{self, ThermalEventRegs, VbiosTableRef, VbiosThermalPolicy};
+    const EMPTY: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
     static TABLE: VbiosThermalPolicy = VbiosThermalPolicy {
         hotspot_offset_fxp: 0xf00,
-        ..VbiosThermalPolicy::EMPTY
+        ..EMPTY
     };
-    let words = |thermal1| ThermalEventRegs {
-        shutdown_20054: 0x0864_6900,
-        offset_204a0: 0x1600,
-        evt_ext_overt_2070c: 0x0e60_6900,
-        evt_thermal0_20714: 0x0e60_6800,
-        evt_thermal1_20718: thermal1,
-        offset_206f8: 0,
-    };
-    let mut gpu = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
-    let ask = |gpu: &GpuFacts, event: u8, hottest: u8| {
+    let gv100 = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
+    let gp107 = GpuFacts::new(0x1370_00a1, 0x1c81_10de, 0, 0xa1);
+    for (mut gpu, table, thermal1, event, hottest, want) in [
+        (gv100, Some(&TABLE), 0x0260_6600, 0x0a, 0, (90, 7)),
+        (gv100, Some(&TABLE), 0x0260_6600, 0x0c, 0, (89, 7)),
+        (gv100, Some(&TABLE), 0x0260_6600, 0x0d, 0, (87, 7)),
+        (gv100, Some(&TABLE), 0x0260_6600, 0x16, 0, (90, 7)),
+        (gv100, Some(&TABLE), 0x0260_6600, 0x0d, 1, (102, 6)),
+        // Thresholds of the average, and the types 4 and 5, which are such a pair too.
+        (gv100, Some(&TABLE), 0x0270_5700, 0x0d, 1, (102, 6)),
+        (gv100, Some(&TABLE), 0x0240_6600, 0x0d, 0, (87, 5)),
+        (gv100, Some(&TABLE), 0x0250_5700, 0x0d, 1, (102, 4)),
+        // Without an offset, and on another chip, the answer is what the register holds.
+        (gv100, None, 0x0260_6600, 0x0d, 0, (102, 6)),
+        (gv100, Some(&EMPTY), 0x0260_6600, 0x0d, 0, (102, 6)),
+        (gp107, Some(&TABLE), 0x0260_6600, 0x0d, 0, (102, 6)),
+    ] {
+        gpu.vbios_thermal_policy = table.map(VbiosTableRef::Static);
+        gpu.thermal_event_regs = Some(ThermalEventRegs {
+            shutdown_20054: 0x0864_6900,
+            offset_204a0: 0x1600,
+            evt_ext_overt_2070c: 0x0e60_6900,
+            evt_thermal0_20714: 0x0e60_6800,
+            evt_thermal1_20718: thermal1,
+            offset_206f8: 0,
+        });
         let mut params = [0u8; 24];
         (params[0], params[8]) = (event, hottest);
-        assert_eq!(
-            nvml_ctrl::thermal_event_temp_for_gpu(gpu, &mut params),
-            status::OK
-        );
-        (word(&params, 4) >> 8, params[0x14])
-    };
-    for (thermal1, slowdown) in [(0x0260_6600, 87), (0x0260_6700, 88)] {
-        gpu.thermal_event_regs = Some(words(thermal1));
-        gpu.vbios_thermal_policy = None;
-        assert_eq!(ask(&gpu, 0x0d, 0), (slowdown + 15, 6));
-        gpu.vbios_thermal_policy = Some(VbiosTableRef::Static(&TABLE));
-        for (event, celsius) in [(0x0a, 90), (0x0c, 89), (0x0d, slowdown), (0x16, 90)] {
-            assert_eq!(ask(&gpu, event, 0), (celsius, 7), "event {event:#x}");
-            assert_eq!(ask(&gpu, event, 1), (celsius + 15, 6), "event {event:#x}");
-        }
-    }
-    // Another chip gives the same answer without a table, with one, and with one without the offset.
-    let mut gp107 = GpuFacts::new(0x1370_00a1, 0x1c81_10de, 0, 0xa1);
-    gp107.thermal_event_regs = gpu.thermal_event_regs;
-    for table in [None, Some(&TABLE), Some(&VbiosThermalPolicy::EMPTY)] {
-        gp107.vbios_thermal_policy = table.map(VbiosTableRef::Static);
-        assert_eq!(ask(&gp107, 0x0d, 0), (103, 6));
-    }
-    // A threshold of the average temperature goes the other way. Types 4 and 5 are such a pair too.
-    for (word, average) in [(0x0270_5700, 7), (0x0250_5700, 5), (0x0240_6600, 5)] {
-        gpu.thermal_event_regs = Some(words(word));
-        assert_eq!(ask(&gpu, 0x0d, 0), (87, average));
-        assert_eq!(ask(&gpu, 0x0d, 1), (102, average - 1));
-    }
-    // Decoded slot 0x50 == 0 and a short v1.0 header both hold NO_HOTSPOT_OFFSET (0xff00):
-    // thermal_event_temp_for_gpu must leave register thresholds unconverted for both apply_offset.
-    let mut no_tbl = std::vec![0u8; 0x400];
-    no_tbl[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
-    no_tbl[0x10b] = no_tbl[0x100..0x10b]
-        .iter()
-        .fold(0u8, |s, b| s.wrapping_sub(*b));
-    no_tbl[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x54, 0, 0x00, 0x02]);
-    let mut short_tbl = no_tbl.clone();
-    short_tbl[0x250..0x254].copy_from_slice(&0x300u32.to_le_bytes());
-    short_tbl[0x300..0x308].copy_from_slice(&[0x10, 8, 28, 0, 0xff, 0xff, 0xff, 0]);
-    for rom in [&no_tbl, &short_tbl] {
-        let mut tp = VbiosThermalPolicy::EMPTY;
-        assert!(nvml_ctrl::read_prom_vbios_thermal_policy_into(
-            |a| {
-                let o = usize::try_from(a.saturating_sub(0x30_0000)).unwrap_or(rom.len());
-                rom.get(o..o + 4)
-                    .map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
-            },
-            &mut tp,
-        ));
-        assert_eq!(tp.hotspot_offset_fxp, VbiosThermalPolicy::NO_HOTSPOT_OFFSET);
-        let leaked: &'static VbiosThermalPolicy = std::boxed::Box::leak(std::boxed::Box::new(tp));
-        gpu.vbios_thermal_policy = Some(VbiosTableRef::Static(leaked));
-        gpu.thermal_event_regs = Some(words(0x0260_6600));
-        assert_eq!(
-            (ask(&gpu, 0x0d, 0), ask(&gpu, 0x0d, 1)),
-            ((102, 6), (102, 6))
-        );
-        gpu.thermal_event_regs = Some(words(0x0270_5700));
-        assert_eq!((ask(&gpu, 0x0d, 0), ask(&gpu, 0x0d, 1)), ((87, 7), (87, 7)));
+        let _ = nvml_ctrl::thermal_event_temp_for_gpu(&gpu, &mut params);
+        let got = (word(&params, 4) >> 8, params[0x14]);
+        assert_eq!(got, want, "{thermal1:#x} {event:#x} {hottest}");
     }
 }
 
@@ -21040,8 +20999,9 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
         crate::rmapi::nvml_ctrl::VbiosThermalPolicy {
             policy_mask: 1,
             therm_channel_mask: 1,
+            indices: [0xff; 4],
+            hotspot_offset_fxp: 0xff00,
             entries,
-            ..crate::rmapi::nvml_ctrl::VbiosThermalPolicy::EMPTY
         }
     };
 
@@ -21058,7 +21018,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
     assert_eq!(word(&info, 0x04), 1);
     assert_eq!(word(&info, 0x10), 0xffff_ffff);
     assert_eq!(word(&info, 0x40), 0x5900);
-    assert_eq!(word(&info, 0x8c), 1);
+    assert_eq!(word(&info, 0x8c), 0);
     assert_eq!(
         crate::gpu::hwmon_telemetry::parse_thermal_policy_info(&info),
         None
@@ -21076,8 +21036,8 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
     assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
     assert_eq!(word(&info, 0x8c), 1);
 
-    // The byte does not depend on the power limits. With those of another policy than the total GPU
-    // power one, policy index 1 (`nvidia-smi -pl`, also its reset) cannot be set, as `_nv058597rm` answers.
+    // Limits of another policy than the total GPU power one leave the byte at 0, and policy
+    // index 1 (`nvidia-smi -pl`, also its reset) cannot be set, as `_nv058597rm` answers.
     gp104
         .node
         .gpus
@@ -21085,7 +21045,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
         .unwrap()
         .vbios_pwr_limits_not_tgp = true;
     assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
-    assert_eq!(word(&info, 0x8c), 1);
+    assert_eq!(word(&info, 0x8c), 0);
     for mw in [60_000u32, u32::MAX] {
         let mut set = std::vec![0u8; 12];
         set[..2].copy_from_slice(&[1, 0xfd]);

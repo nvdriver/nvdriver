@@ -3678,31 +3678,18 @@ a new entry starts at SD-26.
   (`is_unsupported_r620_control_on_580`).
 - **Status:** open.
 
-### SD-218: without a VBIOS thermal policy table a GV100 reports its thermal thresholds as they are
+### SD-218: a GV100 uses its VBIOS thermal policy table only if all of it was read
 - **Stock:** `_nv058647rm` subtracts the table's hottest spot offset from a threshold of the hottest spot. The offset
   is preset to `0xff00` (255 C, `_nv059152rm`), so stock subtracts that without a table. It refuses an offset of 0.
-  For a thermal policy of type 4, `0x2080852a` reports a power policy (`bPowerPolicy`) if the one that byte 0x20 of the
-  power policy table's header names was built and the power subtype of the thermal policy is not 2 (`_nv016326rm`
-  `0xa830c2..0xa83141`).
-- **nvdriver:** if the table in use gives no offset, the threshold is reported as the register has it, with its own type.
-  That is so without a table, when no start of the GPU could read one, and with a header too short for an offset unless
-  the board is known to be a listed one.
-  A table with offset 0 is used. Chips other than GV100 are never converted; stock converts on all. A power policy
-  table of version 4.x is not parsed, so no policy of thermal control is reported; stock reads it. With a 3.x table the
-  policy that the header names must be one that stock builds. The other entries of the table are not checked; stock
-  refuses the table if it does not know the type of one of them. A table that cannot be
-  read counts as absent in that copy of the VBIOS; the other copy or an earlier start can still supply the policy.
-  If one copy does not give the board and the other not the power policies, the copy with the known board is
-  used. Their parts are not mixed, because the two copies can be of different versions.
-  The power subtype that a 1.0 thermal policy table gives in bits 18 to 25 of the word at offset 24 of an entry
-  (`_nv013046rm` `0x2a146a`) is not read, and the types 1 and 3 of a 2.0 table are taken otherwise than in
-  `_nv013047rm` (`0x2a1e00`, `0x2a1e80`). None of the eight GV100 images looked at uses either.
+  `0x2080852a` has `bPowerPolicy` set if stock built the policy that the power policy table's header names.
+- **nvdriver:** the table counts only if every word was read, it has a policy, and the VBIOS names the board (for some
+  Tesla V100 boards stock fills in what the header leaves out). Otherwise the other copy of the VBIOS counts, then the
+  table of an earlier start. Without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset, and on other
+  chips, a threshold is reported as the register has it. An offset of 0 is used. `bPowerPolicy` is 0 on a GV100.
 - **Why:** 255 C less is no temperature. The conversion was seen on GV100 cards only.
 - **Stock's likely reason:** Guess: every board with such thresholds has the table.
-- **Suspect it when:** `nvidia-smi -q -d TEMPERATURE` shows a slowdown or shutdown temperature about 15 C above stock's,
-  or `0x2080852a` has another `bPowerPolicy` than stock.
-- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`convert_hotspot_temp`, `read_prom_vbios_thermal_policy_into`,
-  `add_prom_thermal_policy_board`, `prom_pwr_policy_built`, `thermal_policy_info_for_gpu`).
+- **Suspect it when:** `nvidia-smi` shows slowdown and shutdown 15 C above stock's, or a maximum of 83 C on a Quadro.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs`; `src/nvidia/kernel/rmapi_node.rs` (`decode_vbios_thermal_policy`).
 - **Status:** open.
 
 ### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
