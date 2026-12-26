@@ -81,8 +81,10 @@ struct CallbackValue<T> {
 }
 unsafe fn release_callback<T: FnOnce()>(callback: NonNull<Callback>, execute: bool) {
     // SAFETY: `callback` is the `#[repr(C)]` `header` field at offset 0 of a `CallbackValue<T>`
-    // allocated via `nv_rs_thread_storage_alloc` in `Entry::on_free` and already unlinked from
-    // the entry's callback list; `drop_in_place` and free run at most once.
+    // allocated via `nv_rs_thread_storage_alloc` in `Entry::on_free`. Callers guarantee exclusive
+    // ownership and single release: `cancel_callback` unlinks the node first, while `Entry::drop`
+    // holds `&mut Entry` on the owning thread and advances `callbacks` immediately after this call
+    // returns so the freed node is never dereferenced again.
     unsafe {
         let value = callback.cast::<CallbackValue<T>>();
         if execute {
@@ -514,10 +516,12 @@ impl Entry<'_> {
 impl Drop for Entry<'_> {
     fn drop(&mut self) {
         // SAFETY: `Entry` is `!Send` and `Registry::enter`'s `# Safety` contract guarantees active
-        // module and sleepable process context on the entering task through `Drop`. Each queued
-        // callback is unlinked and released once with no lock held; `self.pointer` is unlinked
-        // from `registry` under `self.registry.lock()` before being dropped and freed once, then
-        // `task` and optional module pin are released.
+        // module and sleepable process context on the entering task through `Drop`. Because `&mut self`
+        // gives exclusive ownership of the entry's callback list on this thread (no other handle can
+        // traverse `callbacks` during `Drop`), reading `next` before invoking `run` and advancing
+        // `callbacks` to `next` immediately afterward releases each callback at most once with no
+        // lock held; `self.pointer` is then unlinked from `registry` under `self.registry.lock()`
+        // before being dropped and freed once, and `task` plus any module pin are released.
         unsafe {
             // enter's process/task-context contract covers this Drop and all
             // callbacks. No lock is held while executing arbitrary callbacks.

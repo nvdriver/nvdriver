@@ -85,10 +85,12 @@ impl<R> FaultOwner<R> {
     /// physical PF monolithic, non-GSP-client route; boot identity does not prove
     /// that runtime selection. The fault producer is disabled, no live buffer
     /// is being replaced, and policy
-    /// derives from the actual original platform/GPU flags. Must run in sleepable
-    /// process context with no spinlock or RCU read-side section held and consistent
-    /// registry/operation/PCI lock order; the operation lock must not already be
-    /// held on this task because this method acquires it through GpuLease.
+    /// derives from the actual original platform/GPU flags. The register sequence
+    /// must be valid for the GPU's initialization, mapping, and IRQ state. Must
+    /// run in sleepable process context with no spinlock or RCU read-side section
+    /// held and consistent registry/operation/PCI lock order; the operation lock
+    /// must not already be held on this task because this method acquires it
+    /// through GpuLease.
     #[allow(clippy::result_large_err)] // retains register progress + DMA/GPU owner
     pub unsafe fn prepare_default(
         gpu: GpuLease,
@@ -97,8 +99,9 @@ impl<R> FaultOwner<R> {
         policy: SizePolicy,
     ) -> Result<Self, (Error, Self)> {
         // SAFETY: Caller upholds `prepare_default`'s `# Safety` contract (monolithic PF route,
-        // live owned `pci` lease, active module and sleepable process context with no spinlock/RCU
-        // read-side section or recursive operation lock, consistent lock order), forwarded to
+        // live owned `pci` lease, valid register sequence for the GPU's initialization/mapping/IRQ
+        // state, active module and sleepable process context with no spinlock/RCU read-side
+        // section or recursive operation lock, consistent lock order), forwarded to
         // `discover_and_prepare`.
         unsafe {
             let mut owner = Self {

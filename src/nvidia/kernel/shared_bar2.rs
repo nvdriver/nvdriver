@@ -946,10 +946,12 @@ impl<R> SharedBar2<R> {
                 if s.bind.ok_or(Error::State)?.mode == BindMode::Virtual {
                     set_phase(stored, Phase::Active);
                 } else {
-                    // SAFETY: A physical-mode BAR2 unbind plus the completed
-                    // TLB invalidation above quiesced GPU access to the virtual
-                    // BAR2 page tables and instance block, and `guard` holds
-                    // exclusive access to `Stored::state` under the GPU lock.
+                    // SAFETY: `issue_bind` (`BindMode::Physical`) required the
+                    // caller to establish GPU/consumer quiescence first, and
+                    // the physical-mode BAR2 unbind plus completed TLB
+                    // invalidation above complete hardware retirement of the
+                    // virtual BAR2 page tables and instance block; `guard`
+                    // holds exclusive access to `Stored::state` under the GPU lock.
                     unsafe {
                         let arena = s.arena.as_mut().ok_or(Error::State)?;
                         if arena.state() == Ok(arena_tables::State::Frozen) {
