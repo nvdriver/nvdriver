@@ -99,6 +99,7 @@ FUNCTIONS = [
     "active_safety_ndiv_cap",
     "volt_ceiling_uv",
     "volt_bounds_allow",
+    "volt_rollback_profile_allowed",
     "cap_ndiv_for_pmu_volt_ceiling",
     "runtime_vbios_volt_bounds",
     "compute_startup_gpc_and_volt",
