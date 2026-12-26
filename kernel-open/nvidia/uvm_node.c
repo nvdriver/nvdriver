@@ -73,7 +73,6 @@ extern size_t nv_rs_uvm_file_align(void);
 extern const void *nv_rs_uvm_file_template(void);
 extern int nv_rs_uvm_file_init(void *file, const char *caller_version, size_t len);
 extern bool nv_rs_uvm_file_open_module(const void *file);
-extern size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
