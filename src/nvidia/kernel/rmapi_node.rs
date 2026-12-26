@@ -16512,10 +16512,12 @@ unsafe fn execute(
                 }
                 let has_nice_cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
                 let can_unpriv_high = on_can_unpriv_high_interleave(&(&*node).gpu_nice);
+                // `gpu_nice` knows a channel group by its first handle, not by a copy of it.
+                let group = (&*node).classes.channels.group_key(client, object);
                 let eff_level = on_interleave_request(
                     &mut (&mut *node).gpu_nice,
                     client,
-                    object,
+                    group,
                     req_level,
                     has_nice_cap,
                 )
@@ -16593,6 +16595,8 @@ unsafe fn execute(
                 let object = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+                // As above: a copy of a channel group stands for its first handle.
+                let object = (&*node).classes.channels.group_key(client, object);
                 if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) {
                     let p = block(params, params_length);
                     let attempted_lvl = local_interleave_eff
