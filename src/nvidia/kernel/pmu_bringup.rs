@@ -5007,12 +5007,11 @@ fn run_runtime_engines(
                                     );
                                 }
                                 runtime_hbm_teardown(io.registers, &mut tick_aux.hbm_session);
+                                // SAFETY: the locked GPU registers provide the live PCI token.
                                 #[cfg(not(nv_rs_edu_guest))]
-                                crate::rmapi_node::set_live_clock_state(
-                                    unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) },
-                                    false,
-                                    0,
-                                );
+                                crate::rmapi_node::end_live_state(unsafe {
+                                    nv_rs_pci_gpu_id(io.registers.pci_token())
+                                });
                                 #[cfg(not(nv_rs_edu_guest))]
                                 teardown_idle_pcie_gen(
                                     io.registers,
@@ -5074,7 +5073,7 @@ fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) {
     let celsius = hbm::hottest_stack(regs, || unsafe { nv_rs_os_busy_us(hbm::READ_PAUSE_US) });
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
-    crate::rmapi_node::publish_hbm_celsius(gpu_id, celsius);
+    crate::rmapi_node::set_live_hbm_celsius(gpu_id, celsius);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
