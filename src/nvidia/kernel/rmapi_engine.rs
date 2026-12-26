@@ -634,6 +634,58 @@ fn log_gv100_service_outcome(
     }
 }
 
+/// Lock-free atomic snapshot of the last accepted GV100 non-replayable HUB MMU fault
+/// left latched when `PMC_BIT_HUB` was quarantined, shared between `LiveIrqContext` and
+/// `LiveEngine` so fallback polling rejects an unchanged quarantined latch without
+/// blocking genuinely distinct new faults.
+struct AtomicQuarantinedHubFault {
+    valid: AtomicBool,
+    inst_ptr: AtomicU64,
+    fault_va: AtomicU64,
+    fault_info: AtomicU32,
+    fault_status: AtomicU32,
+}
+
+impl AtomicQuarantinedHubFault {
+    const fn new() -> Self {
+        Self {
+            valid: AtomicBool::new(false),
+            inst_ptr: AtomicU64::new(0),
+            fault_va: AtomicU64::new(0),
+            fault_info: AtomicU32::new(0),
+            fault_status: AtomicU32::new(0),
+        }
+    }
+
+    fn store(&self, fault: Option<NonReplayableMmuFault>) {
+        self.valid.store(false, Ordering::Release);
+        if let Some(f) = fault {
+            self.inst_ptr.store(f.inst_ptr, Ordering::Relaxed);
+            self.fault_va.store(f.fault_va, Ordering::Relaxed);
+            self.fault_info.store(f.fault_info, Ordering::Relaxed);
+            self.fault_status.store(f.fault_status, Ordering::Relaxed);
+            self.valid.store(true, Ordering::Release);
+        }
+    }
+
+    fn load(&self) -> Option<NonReplayableMmuFault> {
+        if !self.valid.load(Ordering::Acquire) {
+            return None;
+        }
+        let fault = NonReplayableMmuFault {
+            inst_ptr: self.inst_ptr.load(Ordering::Relaxed),
+            fault_va: self.fault_va.load(Ordering::Relaxed),
+            fault_info: self.fault_info.load(Ordering::Relaxed),
+            fault_status: self.fault_status.load(Ordering::Relaxed),
+        };
+        if self.valid.load(Ordering::Acquire) {
+            Some(fault)
+        } else {
+            None
+        }
+    }
+}
+
 /// Atomic per-`LiveEngine` IRQ callback context kept completely separate from
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
@@ -649,6 +701,7 @@ struct LiveIrqContext {
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
     hub_paused_for_capacity: AtomicBool,
+    quarantined_hub_fault: AtomicQuarantinedHubFault,
 }
 
 impl LiveIrqContext {
@@ -663,6 +716,7 @@ impl LiveIrqContext {
             total_serviced: AtomicU32::new(0),
             sm_errors: SmErrors::new(),
             hub_paused_for_capacity: AtomicBool::new(false),
+            quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
         }
     }
 
@@ -675,6 +729,8 @@ impl LiveIrqContext {
     ) {
         self.gpu_id.store(gpu_id, Ordering::Release);
         self.runtime_gen.store(runtime_gen, Ordering::Release);
+        self.quarantined_hub_fault
+            .store(servicer.quarantined_hub_fault);
         self.active_mask.store(servicer.active_mask, Ordering::Release);
         self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
@@ -690,6 +746,7 @@ impl LiveIrqContext {
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
             hub_paused_for_capacity: self.hub_paused_for_capacity.load(Ordering::Acquire),
+            quarantined_hub_fault: self.quarantined_hub_fault.load(),
         }
     }
 
@@ -754,6 +811,10 @@ impl LiveIrqContext {
                         retry_servicer.active_mask &= !servicer.stuck_mask;
                         if (retry_servicer.stuck_mask & PMC_BIT_HUB) != 0 {
                             retry_servicer.hub_paused_for_capacity = false;
+                            if servicer.quarantined_hub_fault.is_some() {
+                                retry_servicer.quarantined_hub_fault =
+                                    servicer.quarantined_hub_fault;
+                            }
                         }
                     }
                     if servicer.hub_paused_for_capacity
@@ -783,6 +844,8 @@ impl LiveIrqContext {
             }
         }
         if succeeded {
+            self.quarantined_hub_fault
+                .store(final_servicer.quarantined_hub_fault);
             self.active_mask
                 .store(final_servicer.active_mask, Ordering::Release);
             self.stuck_mask
@@ -818,6 +881,10 @@ impl LiveIrqContext {
             return (gpu_id, runtime_gen);
         }
         let failed_mask = base_servicer.active_mask;
+        if retry_servicer.quarantined_hub_fault.is_some() {
+            self.quarantined_hub_fault
+                .store(retry_servicer.quarantined_hub_fault);
+        }
         self.stuck_mask.fetch_or(failed_mask, Ordering::AcqRel);
         self.active_mask.store(0, Ordering::Release);
         self.hub_paused_for_capacity.store(false, Ordering::Release);
@@ -1160,10 +1227,13 @@ impl RegisterIo for IrqTopIo {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        if !self.0.is_null() {
-            unsafe {
-                let _ = nv_rs_pci_write32_irq(self.0, u64::from(offset), value);
-            }
+        if self.0.is_null() {
+            return Err(NvStatus(0x0000_0059));
+        }
+        // SAFETY: `self.0` is non-null and `nv_rs_pci_write32_irq` is lockless and IRQ-safe.
+        let rc = unsafe { nv_rs_pci_write32_irq(self.0, u64::from(offset), value) };
+        if rc != 0 {
+            return Err(NvStatus(0x0000_0059));
         }
         Ok(())
     }
@@ -1197,8 +1267,9 @@ fn live_irq_unmask_with_io(
     if pci.is_null() || active == 0 {
         return -5;
     }
-    let _ = io.write32(XVE_EOI, 0);
-    let _ = io.write32(PMC_INTR_EN_SET_0, active);
+    if io.write32(XVE_EOI, 0).is_err() || io.write32(PMC_INTR_EN_SET_0, active).is_err() {
+        return -5;
+    }
     irq.armed.store(true, Ordering::SeqCst);
     0
 }
@@ -1964,6 +2035,7 @@ pub struct LiveEngine {
     pub tracked_channels: KernelVec<u32>,
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
+    quarantined_hub_fault: AtomicQuarantinedHubFault,
     pub irq_armed: bool,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
@@ -2237,6 +2309,7 @@ impl LiveEngine {
             tracked_tsgs: KernelVec::new(),
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(GV100_LIVE_IRQ_MASK),
+            quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
             irq_armed: false,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
@@ -2624,6 +2697,8 @@ impl LiveEngine {
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, follow_up);
         self.irq_servicer = servicer;
+        self.quarantined_hub_fault
+            .store(servicer.quarantined_hub_fault);
         if self.irq_servicer.hub_paused_for_capacity {
             follow_up.mark_hub_paused();
         }
@@ -2731,6 +2806,8 @@ impl LiveEngine {
         }
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
+            self.quarantined_hub_fault
+                .store(self.irq_servicer.quarantined_hub_fault);
             self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
             irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
         }
@@ -2767,6 +2844,7 @@ impl LiveEngine {
         }
         let prev_hub_quarantined = (self.irq_servicer.stuck_mask & PMC_BIT_HUB) != 0;
         let prev_hub_paused = self.irq_servicer.hub_paused_for_capacity;
+        let prev_quarantined_hub_fault = self.irq_servicer.quarantined_hub_fault;
         let mut init_mask = self.live_irq_mask();
         if prev_hub_quarantined || prev_hub_paused {
             // Preserve prior HUB quarantine (so a recovery refresh never recaptures a persistent
@@ -2777,6 +2855,7 @@ impl LiveEngine {
         let mut servicer = StormGuardedServicer::new(init_mask);
         if prev_hub_quarantined {
             servicer.stuck_mask |= PMC_BIT_HUB;
+            servicer.quarantined_hub_fault = prev_quarantined_hub_fault;
         } else if prev_hub_paused {
             servicer.hub_paused_for_capacity = true;
         }
@@ -2792,6 +2871,8 @@ impl LiveEngine {
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
         self.irq_servicer = servicer;
+        self.quarantined_hub_fault
+            .store(servicer.quarantined_hub_fault);
         if self.irq_servicer.hub_paused_for_capacity {
             batch.mark_hub_paused();
         }
@@ -10032,6 +10113,31 @@ impl LiveEngine {
             })
     }
 
+    #[inline]
+    fn hub_irq_quarantined(&self) -> bool {
+        (self.irq_servicer.stuck_mask & PMC_BIT_HUB) != 0
+            || self.live_irq_ctx().is_some_and(|ctx| {
+                (ctx.stuck_mask.load(Ordering::Acquire) & PMC_BIT_HUB) != 0
+            })
+    }
+
+    #[inline]
+    fn load_quarantined_hub_fault(&self) -> Option<NonReplayableMmuFault> {
+        if let Some(ctx) = self.live_irq_ctx() {
+            ctx.quarantined_hub_fault.load()
+        } else {
+            self.quarantined_hub_fault.load()
+        }
+    }
+
+    #[inline]
+    fn store_quarantined_hub_fault(&self, fault: Option<NonReplayableMmuFault>) {
+        self.quarantined_hub_fault.store(fault);
+        if let Some(ctx) = self.live_irq_ctx() {
+            ctx.quarantined_hub_fault.store(fault);
+        }
+    }
+
     /// Single-owner GV100 non-replayable HUB MMU fault capture-and-ack (`0x100e4c..0x100e60`).
     /// Caller must ensure `self.pci` is non-null and `live_irq_thread` is not concurrently
     /// servicing HUB faults (either `!self.hub_irq_live()` or `self.irq_handle` is quiesced).
@@ -10167,8 +10273,15 @@ impl LiveEngine {
             self.irq_servicer.hub_paused_for_capacity = false;
             self.irq_servicer.active_mask &= !PMC_BIT_HUB;
             self.irq_servicer.stuck_mask |= PMC_BIT_HUB;
+            if last_fault.is_some() {
+                self.irq_servicer.quarantined_hub_fault = last_fault;
+            }
+            self.quarantined_hub_fault
+                .store(self.irq_servicer.quarantined_hub_fault);
             let _ = self.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
             let _ = self.write32(PMC_INTR_EN_CLEAR_0, PMC_BIT_HUB);
+        } else {
+            self.quarantined_hub_fault.store(None);
         }
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -10186,13 +10299,44 @@ impl LiveEngine {
     ///
     /// Keeps a single owner for snapshot-through-acknowledgment: when live HUB IRQ servicing is
     /// armed (`hub_irq_live()`) or paused pending capacity (`resume_gv100_hub_irq_if_paused()`),
-    /// defers to that owner instead of racing on `VALID`.
+    /// defers to that owner instead of racing on `VALID`. When HUB is quarantined due to a stuck
+    /// latch, skips recapturing the unchanged quarantined fault while still allowing genuinely
+    /// distinct new faults to be captured.
     #[inline(never)]
     fn queue_gv100_non_replayable_mmu_fault(&self) {
         if self.pci.is_null() || self.hub_irq_live() || self.hub_irq_paused_for_capacity() {
             return;
         }
-        let _ = self.capture_and_ack_gv100_mmu_fault_exclusive(None);
+        let quarantined = self.hub_irq_quarantined();
+        let prev_stuck = if quarantined {
+            self.load_quarantined_hub_fault()
+        } else {
+            None
+        };
+        match self.capture_and_ack_gv100_mmu_fault_exclusive(prev_stuck) {
+            Gv100HubFaultCapture::Empty => {
+                if quarantined {
+                    self.store_quarantined_hub_fault(None);
+                }
+            }
+            Gv100HubFaultCapture::Queued(fault) => {
+                if quarantined {
+                    let mut io = IrqCheckedIo(self.pci, None);
+                    match peek_non_replayable_mmu_fault(&mut io) {
+                        Ok(Some(still)) if still == fault => {
+                            self.store_quarantined_hub_fault(Some(fault));
+                        }
+                        Err(_) => {
+                            self.store_quarantined_hub_fault(Some(fault));
+                        }
+                        Ok(_) => {
+                            self.store_quarantined_hub_fault(None);
+                        }
+                    }
+                }
+            }
+            Gv100HubFaultCapture::DeferredForCapacity | Gv100HubFaultCapture::StuckOrIoError => {}
+        }
     }
 
     /// Clears `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`) during synchronous RC recovery:
@@ -29748,6 +29892,20 @@ mod tests {
         assert_eq!(empty_rc, -5);
         assert!(!ctx.armed.load(Ordering::Acquire));
 
+        // 6b. `live_irq_unmask_with_io` checks XVE_EOI and PMC_INTR_EN_SET_0 write results and
+        //     leaves `armed == false` (returning -5) if the PMC enable write fails.
+        ctx.active_mask
+            .store(PMC_BIT_HUB | PMC_BIT_PGRAPH, Ordering::Release);
+        ctx.armed.store(false, Ordering::Release);
+        mock.with(|m| {
+            m.reg_writes.clear();
+            m.fail_ccsr_write = Some(u64::from(PMC_INTR_EN_SET_0));
+        });
+        let fail_unmask_rc = live_irq_unmask_with_io(&ctx, mock.pci(), &mut io);
+        mock.with(|m| m.fail_ccsr_write = None);
+        assert_eq!(fail_unmask_rc, -5);
+        assert!(!ctx.armed.load(Ordering::Acquire));
+
         // 7. CE recovery (`reset_ce_and_clear_faults` via `LiveScrubCeIo`) preserves a retained
         //    GV100 HUB MMU fault when the RC ring is full, and captures + clears it when space
         //    is available.
@@ -30078,7 +30236,79 @@ mod tests {
         eng.irq_ctx_slot = u8::MAX;
         eng.irq_armed = false;
 
-        // 11. Teardown drop helper clears 0x100e60 without queueing RC work.
+        // 11. When HUB is quarantined on a stuck latch by `thread_service`, fallback
+        //     `service_interrupts` polling skips recapturing that unchanged stuck latch
+        //     (0 duplicate Xid 31s), still captures a distinct new fault, and recaptures
+        //     fresh faults once the latch clears.
+        eng.irq_ctx_slot = 0;
+        eng.irq_armed = true;
+        eng.irq_servicer = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+        LIVE_IRQ_CONTEXTS[0].sync_from_engine(
+            eng.pci,
+            eng.gpu_id,
+            eng.runtime_gen,
+            eng.irq_servicer,
+        );
+        LIVE_IRQ_CONTEXTS[0].armed.store(true, Ordering::Release);
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(PMC_INTR_0), PMC_BIT_HUB);
+            m.plain_regs.insert(
+                u64::from(PFB_NISO_INTR),
+                nv_rs_core::gpu::gv100_irq_service::PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY,
+            );
+            m.plain_regs.insert(0x10_0e60, 0x8000_0002);
+            m.plain_regs.insert(0x10_0e4c, 0x1234_5001);
+            m.plain_regs.insert(0x10_0e50, 0x0000_007f);
+            m.plain_regs.insert(0x10_0e54, 0xabcd_0000);
+            m.plain_regs.insert(0x10_0e58, 0x0000_0003);
+            m.plain_regs.insert(0x10_0e5c, 0xdead_beef);
+            m.reg_writes.clear();
+        });
+        let mut stuck_batch = FatalFaultBatch::new(eng.gpu_id);
+        LIVE_IRQ_CONTEXTS[0].thread_service(&mut stuck_batch);
+        assert_eq!(
+            LIVE_IRQ_CONTEXTS[0].stuck_mask.load(Ordering::Acquire) & PMC_BIT_HUB,
+            PMC_BIT_HUB
+        );
+        assert_eq!(
+            LIVE_IRQ_CONTEXTS[0].active_mask.load(Ordering::Acquire) & PMC_BIT_HUB,
+            0
+        );
+        assert!(LIVE_IRQ_CONTEXTS[0].quarantined_hub_fault.load().is_some());
+        // Polling while the exact same quarantined fault remains latched must NOT recapture it.
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        eng.service_interrupts();
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        // A distinct new fault at a different VA IS captured while HUB stays quarantined,
+        // and if it clears cleanly, the quarantined snapshot resets.
+        mock.with(|m| {
+            m.plain_regs.insert(0x10_0e4c, 0x5678_9001);
+            m.read_seq.insert(
+                0x10_0e60,
+                std::collections::VecDeque::from([0x8000_0002, 0]),
+            );
+        });
+        eng.service_interrupts();
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(
+                0x0000_0003_abcd_0000,
+                XID_MMU_FAULT,
+                0x0000_007f,
+                0x5678_9000,
+                0xdead_beef,
+            )]
+        );
+        assert!(LIVE_IRQ_CONTEXTS[0].quarantined_hub_fault.load().is_none());
+        mock.with(|m| {
+            m.read_seq.remove(&0x10_0e60);
+            m.plain_regs.remove(&u64::from(PFB_NISO_INTR));
+        });
+        eng.irq_ctx_slot = u8::MAX;
+        eng.irq_armed = false;
+
+        // 12. Teardown drop helper clears 0x100e60 without queueing RC work.
         SCHEDULED_RC.with(|v| v.borrow_mut().clear());
         mock.with(|m| {
             m.plain_regs.insert(0x10_0e60, 0x8000_0002);

@@ -1218,6 +1218,10 @@ pub struct StormGuardedServicer {
     /// latched non-replayable MMU fault. Cleared when [`Self::resume_hub_after_capacity`]
     /// re-enables HUB after recovery capacity opens.
     pub hub_paused_for_capacity: bool,
+    /// Last latched non-replayable HUB MMU fault already accepted before `PMC_BIT_HUB`
+    /// was quarantined in `stuck_mask`. Retained so fallback polling does not repeatedly
+    /// recapture an unchanged stuck latch while still allowing distinct new faults.
+    pub quarantined_hub_fault: Option<NonReplayableMmuFault>,
 }
 
 impl StormGuardedServicer {
@@ -1227,6 +1231,7 @@ impl StormGuardedServicer {
             stuck_mask: 0,
             total_serviced: 0,
             hub_paused_for_capacity: false,
+            quarantined_hub_fault: None,
         }
     }
 
@@ -1244,6 +1249,7 @@ impl StormGuardedServicer {
         }
         io.write32(PFB_NISO_INTR_EN_SET, GV100_HUB_NON_REPLAYABLE_INTR_MASK)?;
         self.hub_paused_for_capacity = false;
+        self.quarantined_hub_fault = None;
         self.active_mask |= PMC_BIT_HUB;
         Ok(true)
     }
@@ -1750,6 +1756,9 @@ impl StormGuardedServicer {
             self.stuck_mask |= remaining;
             if (remaining & PMC_BIT_HUB) != 0 {
                 self.hub_paused_for_capacity = false;
+                if let Some(stuck_fault) = hub_last_fault {
+                    self.quarantined_hub_fault = Some(stuck_fault);
+                }
                 let _ = io.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
             }
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
