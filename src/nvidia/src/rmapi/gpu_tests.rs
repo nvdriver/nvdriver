@@ -6381,13 +6381,13 @@ fn nvml_complete_parity_controls() {
         u32::from_le_bytes(nested[28..32].try_into().unwrap()),
         0x0022_2000
     );
-    // Unknown index -> NOT_SUPPORTED (so Host Max reports N/A)
+    // The legacy converter propagates the V2 error for an unknown index.
     let mut bad_nested = [0u8; 8];
     bad_nested[0..4].copy_from_slice(&0x1cu32.to_le_bytes());
     bus_params[0..4].copy_from_slice(&1u32.to_le_bytes());
     assert_eq!(
         bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
-        status::NOT_SUPPORTED
+        status::INVALID_ARGUMENT
     );
 
     // 2. 0x20800802 BIOS_GET_INFO v1 converter (nested_plan + bios_info_v1)
@@ -35810,6 +35810,76 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     assert_eq!(word(&clk, 16), 1);
     assert_eq!(word(&clk, 20), 1);
     assert_eq!(word(&clk, 28), 1);
+}
+
+#[test]
+fn pre_gsp_bus_info_reports_live_irq_line() {
+    use super::channel_tests::RecordingEngine;
+    use crate::gpu::cpu_rm_info::{LinkCaps, BUS_INFO_INDEX_INTLINE};
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de);
+    let call = Call {
+        caller: sub.who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    // The answers of V2 and V1 while the kernel has the number `irq` for the GPU.
+    let ask = |sub: &mut Gp100Subdevice, irq: Option<u32>| {
+        let mut engine = RecordingEngine::default();
+        engine.irq = irq;
+        let mut v2 = [0u8; 420];
+        v2[0..4].copy_from_slice(&1u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&BUS_INFO_INDEX_INTLINE.to_le_bytes());
+        v2[8..12].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
+        let mut top = [0u8; 16];
+        top[..4].copy_from_slice(&1u32.to_le_bytes());
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut v1 = [0u8; 8];
+        v1[..4].copy_from_slice(&BUS_INFO_INDEX_INTLINE.to_le_bytes());
+        v1[4..8].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
+        let object = [sub.client, sub.subdevice];
+        let node = &mut sub.node;
+        let st2 = capability_control(
+            node,
+            &mut engine,
+            &call,
+            object,
+            CMD_BUS_INFO_V2,
+            &mut v2,
+            &mut [],
+        );
+        let st1 = capability_control(
+            node,
+            &mut engine,
+            &call,
+            object,
+            CMD_BUS_INFO,
+            &mut top,
+            &mut v1,
+        );
+        [(st2, word(&v2, 8)), (st1, word(&v1, 4))]
+    };
+    let refused = [(status::INVALID_ARGUMENT.0, 0xa5a5_a5a5); 2];
+    assert_eq!(
+        ask(&mut sub, Some(29)),
+        [(0, 29); 2],
+        "without PCIe link data"
+    );
+    sub.facts().pcie_link_caps = Some(LinkCaps {
+        gpu: 0x0045_4103,
+        gpu_ctrl_status: 0x1103_0040,
+        irq: 29,
+        ..LinkCaps::default()
+    });
+    // The number of now, not the stored one: the driver may have given that interrupt back.
+    for (irq, answer) in [
+        (Some(29), [(0, 29); 2]),
+        (Some(11), [(0, 11); 2]),
+        (Some(0), [(0, 0); 2]),
+        (None, refused),
+    ] {
+        assert_eq!(ask(&mut sub, irq), answer, "{irq:?}");
+    }
 }
 
 /// `PCIE_GEN_INFO` against stock 580.178.04. A GTX 750 Ti in a slot that runs at Gen2 x4 answered `0x211000` with

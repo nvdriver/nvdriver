@@ -13691,6 +13691,11 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
     }
 
+    fn irq_line(&mut self, gpu: u32) -> Option<u32> {
+        let pci = self.by_gpu_mut(gpu)?.pci;
+        Some(crate::ga10x::Ga10xGpu::irq_for_pci(pci))
+    }
+
     fn pex_lane_counters(&mut self, gpu: u32, params: &mut [u8]) -> NvStatus {
         let Some(pci) = self.by_gpu_mut(gpu).map(|e| e.pci) else {
             return status::NOT_SUPPORTED;

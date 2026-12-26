@@ -2598,6 +2598,15 @@ impl Ga10xGpu {
         }
     }
 
+    /// The number of the interrupt that the kernel has for this GPU now, 0 for a removed one.
+    pub(crate) fn irq_for_pci(pci: *mut c_void) -> u32 {
+        let (none, mut irq) = (core::ptr::null_mut(), 0);
+        // SAFETY: `pci` belongs to a GPU of this driver or is null, which the function takes. It writes `irq` and
+        // skips the registers whose pointer is null.
+        unsafe { nv_rs_ga10x_link_caps(pci, none, none, none, none, &mut irq) };
+        irq
+    }
+
     /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
     /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
     /// of bring-up. Teardown reads `running` itself.
