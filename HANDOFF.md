@@ -114,15 +114,29 @@ machine as in the next section.
   picture for OpenGL and Vulkan in windows from 200x200 to 1280x900, odd sizes included. A Vulkan window goes to full
   screen (direct scan-out) and back. `vkmark --fullscreen` ends with `ErrorOutOfDateKHR` when compression is on: the
   compositor asks for a new swapchain, which vkmark cannot make. Whether stock does the same has not been looked at.
-- **Page tables were lost with every program (seen in the tenth run):** note `0x49570002` (KiB of the 384 MiB table window
-  in use) was 6296 at the start, 10904 after 62 runs of a small OpenGL program and 42316 at the end of the session. Each
-  program has a page directory of its own (1428aaf6), and nothing freed it. After some thousand program starts none could
-  have started any more. The engine lists the pages of these directories now and frees them with the space, as stock
-  does (SD-289). It keeps them while a channel's stop or an invalidation of the MMU is not confirmed.
-- **Next run:** the commit with that change, same options. `soak.sh` with OpenGL and Vulkan programs, note `0x49570002` at the
-  unload, FECS's current context (`0x409b00`) after a program has ended, then `check-gl.sh`, `wincmp.sh` and CUDA.
-- **Offline (d3d5aa6d):** full offline gate, 84 steps pass. `test_bind_dev_nodes` and `test_dev_reload` fail since #2180.
-  Skipped: `parity_ledger_strict`, `test_native_compute`, `gsp_620_headers` and `live`.
+- **Page tables were lost with every program (seen in the tenth run, fixed in bb39158d):** note `0x49570002`, written at the
+  unload, is what is in use of the 384 MiB table window, in KiB. It was 6296 without any program, 10904 after 62 runs of
+  a small OpenGL program and 42316 after the whole session. Each program has a page directory of its own (1428aaf6), and
+  nothing freed it. After some thousand program starts none could have started any more. The engine lists the pages of
+  these directories now and frees them with the space, as stock does (SD-289). It keeps them while a channel's stop or
+  an invalidation of the MMU is not confirmed.
+- **Eleventh hardware run (bb39158d, same options and limit), no Xid, health fine:** the note is 7488 after 1, 20 and 95
+  runs of the small OpenGL program, so nothing is lost any more. It is 12732 after a desktop session with `check-gl.sh`,
+  and 12756 after one with 123 starts of a Vulkan program, two picture comparisons and three runs of CUDA `gpu_smoke`.
+  FECS keeps no context of a program that has ended (bit 31 of `0x409b00` is clear), so nothing walks the freed tables.
+  `check-gl.sh`: jellyfish 1270 FPS, vkmark vertex 7296 FPS, no pause above 10 ms, same picture with and without
+  compression.
+- **Not tried on this card:** suspend and resume, a monitor that is plugged or unplugged while the driver runs, the
+  handover from and to the kernel's own console (`nvidia_rs_drm` is loaded with `fbdev=0`), video decoding.
+- **Known gap:** video memory goes to its next owner with the old contents. On the card, a second program found 100 % of
+  the pattern that the first one had left in 512 MiB (CUDA). By its code, stock clears memory when it is freed
+  (`bScrubOnFreeEnabled`, set in `_nv005806rm`). `scrub_video_memory` does that on GV100 only: it needs a copy channel of
+  the driver's own, which Pascal does not have yet.
+- **Offline (bb39158d):** full offline gate, 84 steps pass, two fail, and neither failure is about the driver:
+  - `test_dev_reload` passes when its tests run alone. In parallel, `test_gp107_reload_fixture_supports_spaces_in_tmpdir`
+    (from #2180) sets `tempfile.tempdir` for all threads and deletes that directory at its end, with the files of others.
+  - `test_bind_dev_nodes` fails in the agent's shell only: its guard around `rm` and the test's own `rm` call each other.
+  - Skipped: `parity_ledger_strict`, `test_native_compute`, `gsp_620_headers` and `live`.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 

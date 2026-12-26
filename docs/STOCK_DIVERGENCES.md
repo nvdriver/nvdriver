@@ -4334,6 +4334,7 @@ a new entry starts at SD-26.
 - **Why:** they are small, 8 KiB for 512 MiB of addresses, and a program comes back to the same addresses.
 - **Stock's likely reason:** its walker counts the entries of each level, so it knows an empty one without a search.
 - **Suspect it when:** a program that runs for long and never uses an address twice runs out of page table memory: maps
-  fail with `NV_ERR_NO_MEMORY`, and bring-up note `0x49570002` at the unload is far above the one at the start.
+  fail with `NV_ERR_NO_MEMORY`, and bring-up note `0x49570002` (KiB in use at the unload) is far above the usual 12 MiB
+  of a desktop session.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`release_ended_spaces`, comment `stock divergence SD-289`).
 - **Status:** open.
