@@ -741,7 +741,11 @@ pub fn read_gv100_gpc_nafll_ndiv<R: RegisterIo>(regs: &mut R) -> Option<u16> {
     if is_bus_error(req) {
         return None;
     }
-    Some(((req >> 4) & 0x1ff) as u16)
+    Some(nafll_request_ndiv(req))
+}
+
+fn nafll_request_ndiv(request: u32) -> u16 {
+    ((request & NAFLL_NDIV_MASK) >> 4) as u16
 }
 
 /// Captures the GPU's untouched pre-boost VBIOS hardware state (`VID0_PWM_0/1`,
@@ -1121,20 +1125,27 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
-/// The requested NDIVs in [`NAFLLS`] order, or the base of the first NAFLL that is not locked or not readable.
+fn locked_nafll_request<R: RegisterIo>(regs: &mut R, base: u32) -> Option<(u32, u16)> {
+    let ctrl = rd(regs, base + NAFLL_OFF_CTRL);
+    if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
+        return None;
+    }
+    let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
+    let ndiv = nafll_request_ndiv(req);
+    // A request below the P8 floor cannot be the starting point of a software ramp.
+    if is_bus_error(req) || ndiv < MIN_IDLE_GPC_NDIV {
+        return None;
+    }
+    Some((req, ndiv))
+}
+
+/// The requested NDIVs in [`NAFLLS`] order, or the base of the first domain without a valid locked request.
 fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
     let mut ndivs = [0u16; 4];
     let mut i = 0usize;
     while i < 4 {
-        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
-        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
-            return Err(NAFLLS[i]);
-        }
-        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        if is_bus_error(req) {
-            return Err(NAFLLS[i]);
-        }
-        ndivs[i] = ((req >> 4) & 0x1ff) as u16;
+        let (_, ndiv) = locked_nafll_request(regs, NAFLLS[i]).ok_or(NAFLLS[i])?;
+        ndivs[i] = ndiv;
         i += 1;
     }
     Ok(ndivs)
@@ -3967,15 +3978,19 @@ mod tests {
         assert_eq!(gpu.1, 1);
     }
 
-    /// One clock that is not locked, or whose control or request word reads as a bus error: the boost names it and
-    /// writes nothing.
+    /// The boost names a clock that is unlocked or has an invalid reading, and writes nothing.
     #[test]
-    fn an_unlocked_or_unreadable_clock_stops_the_boost_before_any_write() {
+    fn an_unverified_clock_stops_the_boost_before_any_write() {
         for base in NAFLLS {
             for (offset, word) in [
                 (NAFLL_OFF_CTRL, Some(0)),
                 (NAFLL_OFF_CTRL, Some(0xbad0_0000 | NAFLL_LOCKED_MASK)),
-                (NAFLL_OFF_SW_FREQ_REQ, Some(0xbad0_0001)),
+                (NAFLL_OFF_SW_FREQ_REQ, Some(0xbad0_0000 | (74 << 4))),
+                (NAFLL_OFF_SW_FREQ_REQ, Some(0)),
+                (
+                    NAFLL_OFF_SW_FREQ_REQ,
+                    Some(0x3020_000c | (u32::from(MIN_IDLE_GPC_NDIV - 1) << 4)),
+                ),
                 (NAFLL_OFF_CTRL, None),
                 (NAFLL_OFF_SW_FREQ_REQ, None),
             ] {
@@ -3994,6 +4009,13 @@ mod tests {
                 assert_eq!(gpu.0.regs, before);
             }
         }
+
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        gpu.regs.insert(
+            NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
+            u32::from(MIN_IDLE_GPC_NDIV) << 4,
+        );
+        assert_eq!(locked_ndivs(&mut gpu), Ok([74, 74, 74, MIN_IDLE_GPC_NDIV]));
     }
 
     /// The writes so far, and a register that refuses them.
