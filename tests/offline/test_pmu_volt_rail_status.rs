@@ -133,6 +133,7 @@ struct Reg {
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
     fail_read: Option<u32>,
+    fail_read_once: Option<u32>,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
     fan_source: u32,
@@ -177,6 +178,7 @@ impl Default for Reg {
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
             fail_read: None,
+            fail_read_once: None,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
             fan_source: 0x0800_0000,
@@ -252,7 +254,7 @@ impl Reg {
         if matches!(off, VID0_PWM_0 | VID0_PWM_1) {
             self.pwm_reads.push(off);
         }
-        if self.fail_read == Some(off) {
+        if self.fail_read == Some(off) || self.fail_read_once.take_if(|r| *r == off).is_some() {
             return Err(pmu_fbq::INVALID_STATE);
         }
         Ok(match off {
@@ -3844,6 +3846,62 @@ fn a_tick_that_asks_nothing_empties_the_message_queue() {
         }
         assert_eq!(io.posts.len(), asked);
         assert!(!io.state.transport.borrow().has_failed());
+    });
+}
+
+fn halt_on_message_ack(io: &mut PmuIo<'_, '_>, run: &mut Runtime) {
+    enqueue_limit_messages(io);
+    io.next_ack_error = Some(pmu_fbq::INVALID_STATE);
+    io.registers.cpuctl.set(0x10);
+    tick_once(io, run);
+    assert!(io.state.transport.borrow().is_falcon_halted());
+    assert!(!run.p0_state.pmu_volt_loaded);
+    assert_eq!(run.tick_aux.live_volt_uv, None);
+    assert!(run.p0_state.pending_pmu_volt.is_some());
+}
+
+#[test]
+fn a_halt_at_tick_entry_cannot_authorize_a_retune_from_cached_voltage() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 100_000)];
+        ask(|asked| asked.gpc_ndiv = 192);
+        seconds(io, &mut run, 3);
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.live_volt_uv), (192, Some(843_750)));
+
+        ask(|asked| asked.gpc_ndiv = 186);
+        io.registers.gpc_writes.clear();
+        io.set_synced_uv(812_500);
+        // The fallback misses the PWM sample, but the boost itself can read the lower rail.
+        io.registers.fail_read_once = Some(VID0_PWM_0);
+        halt_on_message_ack(io, &mut run);
+        assert_eq!(io.registers.fail_read_once, None);
+        assert!(!io.registers.gpc_writes.is_empty());
+        for &(ndiv, uv) in &io.registers.gpc_writes {
+            assert!(pmu_volt::target_volt_uv_for_ndiv(ndiv) <= uv, "{ndiv} at {uv}");
+        }
+    });
+}
+
+#[test]
+fn a_missed_pwm_read_after_a_halt_cannot_raise_the_clock_on_the_idle_rail() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        ask(|asked| (asked.gpc_ndiv, asked.power_limit_mw) = (74, 0));
+        seconds(io, &mut run, 1);
+        assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (74, 74));
+        assert_eq!(run.tick_aux.wake_fallback_cap, u16::MAX);
+        assert!(run.volt_raised && run.p0_state.pmu_volt_loaded);
+
+        ask(|asked| asked.gpc_ndiv = 172);
+        io.registers.gpc_writes.clear();
+        io.set_synced_uv(650_000);
+        io.registers.fail_read_once = Some(VID0_PWM_0);
+        halt_on_message_ack(io, &mut run);
+        assert_eq!(io.registers.fail_read_once, None);
+        assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{:?}", io.registers.gpc_writes);
+        assert_eq!(run.tick_aux.wake_fallback_cap, 74);
+        assert_eq!(io.registers.gpc_ndiv(), 74);
     });
 }
 

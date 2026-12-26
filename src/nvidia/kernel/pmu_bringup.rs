@@ -3172,6 +3172,12 @@ fn run_runtime_engines(
                                             parts: unsafe { &mut *parts_ptr },
                                         };
                                         runtime_take_messages(&mut pio, this_gpu_id);
+                                        // SD-47: a failed ACK can reveal a halt before the first retune.
+                                        clear_pmu_volt_if_transport_failed(
+                                            parts_ptr,
+                                            &mut p0_state.pmu_volt_loaded,
+                                            tick_aux,
+                                        );
                                     }
                                     let (gpc_lock, cur_lock_epoch) =
                                         crate::rmapi_node::gpu_locked_gpc_clocks(this_gpu_id);
@@ -3371,42 +3377,40 @@ fn run_runtime_engines(
                                                     }
                                                     return None;
                                                 }
-                                                // Apply the live V/F voltage prerequisite before
-                                                // any clock increase on PMU-managed hardware.
+                                                // A halt removes PMU voltage authority even for a
+                                                // downstep. The boot clamp alone permits 795 MHz at P8.
                                                 #[cfg(not(nv_rs_edu_guest))]
-                                                if volt_raised
-                                                    && p0_state.pmu_volt_loaded
-                                                    && ndiv > tick_aux.applied_gpc_ndiv
                                                 {
-                                                    let ok = runtime_pmu_volt_ensure_for_ndiv(
-                                                        regs,
-                                                        parts_ptr,
-                                                        (u64::from(vbios_vmin) << 32)
-                                                            | u64::from(vbios_vmax),
-                                                        (u64::from(override_uv) << 32)
-                                                            | u64::from(ndiv),
-                                                        &mut p0_state.pending_pmu_volt,
-                                                        &mut tick_aux.live_volt_uv,
-                                                    );
+                                                    let needs_raise = volt_raised
+                                                        && p0_state.pmu_volt_loaded
+                                                        && ndiv > tick_aux.applied_gpc_ndiv;
+                                                    let ok = !needs_raise || runtime_pmu_volt_ensure_for_ndiv(
+                                                            regs,
+                                                            parts_ptr,
+                                                            (u64::from(vbios_vmin) << 32)
+                                                                | u64::from(vbios_vmax),
+                                                            (u64::from(override_uv) << 32)
+                                                                | u64::from(ndiv),
+                                                            &mut p0_state.pending_pmu_volt,
+                                                            &mut tick_aux.live_volt_uv,
+                                                        );
+                                                    let failed = transport_has_failed(parts_ptr);
                                                     let margin_uv = nv_rs_core::gpu::gv100_p0_boost::unconfirmed_rail_margin_uv(
                                                         ok,
-                                                        transport_has_failed(parts_ptr),
+                                                        failed,
                                                     );
                                                     if let Some(margin_uv) = margin_uv {
-                                                        match wake_pwm_fallback_cap(regs, boot_volt_cap, margin_uv) {
-                                                            Some(hw_cap) if ndiv <= hw_cap => {
-                                                                // Keeps P8 fabric clocks, here and
-                                                                // in later writes, until the PMU
-                                                                // confirms the voltage.
-                                                                if hw_cap <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV {
-                                                                    tick_aux.wake_fallback_cap =
-                                                                        tick_aux.wake_fallback_cap.min(hw_cap);
-                                                                }
-                                                            }
-                                                            _ => {
-                                                                retune_failed = true;
-                                                                return None;
-                                                            }
+                                                        let Some(hw_cap) = wake_pwm_fallback_cap(regs, boot_volt_cap, margin_uv) else {
+                                                            retune_failed = true;
+                                                            return None;
+                                                        };
+                                                        if failed || (ndiv <= hw_cap && hw_cap <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV) {
+                                                            tick_aux.wake_fallback_cap =
+                                                                tick_aux.wake_fallback_cap.min(hw_cap);
+                                                        }
+                                                        if ndiv > hw_cap {
+                                                            retune_failed = true;
+                                                            return None;
                                                         }
                                                     }
                                                 }
@@ -3933,9 +3937,7 @@ fn run_runtime_engines(
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
                                         &mut p0_state.pmu_volt_loaded,
-                                        &mut tick_aux.pending_idle_volt_uv,
-                                        &mut tick_aux.pending_idle_volt_ndiv,
-                                        &mut tick_aux.pending_volt_drop_uv,
+                                        tick_aux,
                                     );
                                     // Built-in headless idle P-state governor (#169/#397): step
                                     // GPC (and LOGIC rail when PMU VOLT is active) down to P8
@@ -4522,13 +4524,7 @@ fn run_runtime_engines(
                                             let mut eff_max =
                                                 saved_max.min(tick_aux.wake_fallback_cap);
                                             #[cfg(not(nv_rs_edu_guest))]
-                                            if tick_aux.wake_fallback_cap < u16::MAX
-                                                && unsafe {
-                                                    (*(*parts_ptr).persist.as_ptr())
-                                                        .transport
-                                                        .has_failed()
-                                                }
-                                            {
+                                            if transport_has_failed(parts_ptr) {
                                                 eff_max = match wake_pwm_fallback_cap(
                                                     regs,
                                                     boot_volt_cap,
@@ -4637,9 +4633,7 @@ fn run_runtime_engines(
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
                                         &mut p0_state.pmu_volt_loaded,
-                                        &mut tick_aux.pending_idle_volt_uv,
-                                        &mut tick_aux.pending_idle_volt_ndiv,
-                                        &mut tick_aux.pending_volt_drop_uv,
+                                        tick_aux,
                                     );
                                     // Live `nvidia-smi -pl` & default VBIOS TDP power-limit
                                     // enforcement (#136): closed-loop GPC NAFLL stepping with
@@ -5029,9 +5023,7 @@ fn run_runtime_engines(
                                         clear_pmu_volt_if_transport_failed(
                                             parts_ptr,
                                             &mut p0_state.pmu_volt_loaded,
-                                            &mut tick_aux.pending_idle_volt_uv,
-                                            &mut tick_aux.pending_idle_volt_ndiv,
-                                            &mut tick_aux.pending_volt_drop_uv,
+                                            tick_aux,
                                         );
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -7572,7 +7564,7 @@ fn pmu_handle_if_halted(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> bool {
     pmu_handle_halted_cpuctl(io, gpu_id, cpuctl)
 }
 
-/// Disables runtime PMU VOLT scaling and clears deferred voltage-drop retries once the PMU
+/// Disables runtime PMU VOLT scaling and clears cached voltage and drop retries once the PMU
 /// FBQ transport has failed (e.g. after a PMU Falcon halt) so the clock governor immediately
 /// falls back to the hardware PWM rail ceiling instead of retrying a dead PMU every second.
 #[cfg(not(nv_rs_edu_guest))]
@@ -7580,15 +7572,14 @@ fn pmu_handle_if_halted(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> bool {
 fn clear_pmu_volt_if_transport_failed(
     parts_ptr: *mut Parts<'_>,
     pmu_volt_loaded: &mut bool,
-    pending_idle_volt_uv: &mut u32,
-    pending_idle_volt_ndiv: &mut u16,
-    pending_volt_drop_uv: &mut Option<u32>,
+    tick_aux: &mut TickAux,
 ) {
     if transport_has_failed(parts_ptr) {
         *pmu_volt_loaded = false;
-        *pending_idle_volt_uv = 0;
-        *pending_idle_volt_ndiv = 0;
-        *pending_volt_drop_uv = None;
+        tick_aux.live_volt_uv = None;
+        tick_aux.pending_idle_volt_uv = 0;
+        tick_aux.pending_idle_volt_ndiv = 0;
+        tick_aux.pending_volt_drop_uv = None;
     }
 }
 
