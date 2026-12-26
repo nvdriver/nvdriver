@@ -1957,7 +1957,47 @@ mod rom_capture_tests {
     }
 }
 
-/// Run GP104 Devinit before Pascal runtime or framebuffer discovery.
+/// Whether a board on the Pascal Devinit-on-PMU cold POST list
+/// (`ChipId::takes_pascal_devinit_cold_post`) has completed Devinit with no
+/// cold-POST step outstanding. Until then its framebuffer registers say nothing
+/// about DRAM, and the board belongs to `gp104_runtime_vram`, which posts it or
+/// reports why it cannot.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gp104_devinit_settled(guard: &mut LockedGpuRegisters, device: u16) -> bool {
+    let posted = match vbios_devinit::gp104_posted(guard) {
+        Some(posted) => posted,
+        // As in gp104_runtime_vram (#1588): an unreadable completion marker on a fresh
+        // Quadro P400 is not evidence of a cold board, so its geometry is read as before.
+        None => device == nv_rs_core::gpu::legacy_hal::chip::QUADRO_P400_PCI_DEVICE,
+    };
+    if !posted {
+        return false;
+    }
+    match guard.devinit_progress().get() {
+        // A fresh PCI owner cannot tell from the POST marker whether the
+        // previous owner's GP104 bus-window and interrupt writes finished, so
+        // settle the bus state here before the signed path reads framebuffer
+        // geometry; a failure is not reported as settled.
+        DevinitProgress::Fresh => {
+            if bus_stage::gp104_devinit_bus_ready(guard).unwrap_or(false) {
+                true
+            } else if matches!(bus_stage::gp104_devinit_bus_ready(guard), Err(_)) {
+                false
+            } else if finish_gp104_bus(guard).is_ok() {
+                guard.devinit_progress().set(DevinitProgress::Idle);
+                true
+            } else {
+                false
+            }
+        }
+        DevinitProgress::Idle => true,
+        _ => false,
+    }
+}
+
+/// Run the Pascal Devinit-on-PMU cold POST (verified GP102/GP104/GP107 boards plus
+/// opt-in Pascal boards via `pascal_cold_post_unverified`) before runtime or framebuffer
+/// discovery.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn gp104_runtime_vram(
@@ -1990,18 +2030,20 @@ pub(crate) fn gp104_runtime_vram(
     }
     // Bind the chip-specific Devinit preparation to the device that admitted this path:
     // refuse before programming anything when PMC_BOOT_0 cannot be read or disagrees.
-    let chip = PascalDevinitChip::from_boot0(guard.read(0x0).ok()).ok_or(-5)?;
-    if verified_device && !chip.matches_verified_device(device) {
+    let devinit_chip = PascalDevinitChip::from_boot0(guard.read(0x0).ok()).ok_or(-5)?;
+    if verified_device && !devinit_chip.matches_verified_device(device) {
         return Err(-5);
     }
-    if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
+    if !vbios_devinit::cold_post_admitted(device, devinit_chip, allow_unverified) {
         // #545 reports cold GTX 1080 legacy-path failures; unverified boards require opt-in.
         return Ok(None);
     }
     if progress == DevinitProgress::DmaRetained {
         return Err(-5);
     }
-    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) && device == GTX_1070 {
+    if matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle)
+        && device == nv_rs_core::gpu::legacy_hal::chip::GTX_1070_PCI_DEVICE
+    {
         // A firmware-initialized 1070 can already report usable memory.
         let raw = guard.read(nv_rs_core::mmu::vram::LOCAL_MEMORY_RANGE)?;
         if raw == u32::MAX || raw >> 20 == 0xbad {
@@ -2020,7 +2062,7 @@ pub(crate) fn gp104_runtime_vram(
         // An unreadable completion marker is not evidence of a cold board: on a P400 that this
         // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
         // behaviour). Only a readable "not posted" marker starts the cold POST.
-        None if device == QUADRO_P400
+        None if device == nv_rs_core::gpu::legacy_hal::chip::QUADRO_P400_PCI_DEVICE
             && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
         {
             return Ok(None);
@@ -2033,7 +2075,7 @@ pub(crate) fn gp104_runtime_vram(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let prom = capture_gp104_prom(guard)?;
-        gp104_cold_post(guard, firmware, &prom, chip)?;
+        gp104_cold_post(guard, firmware, &prom, devinit_chip)?;
     } else {
         // The POST marker is already complete: refresh the baseline even when
         // the earlier cold POST failed in bus completion and this call only

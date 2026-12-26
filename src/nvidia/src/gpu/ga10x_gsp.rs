@@ -9952,11 +9952,18 @@ mod tests {
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 12] = [
+        const ALLOWED: [(&str, &str, usize); 13] = [
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
                 "pm_runtime_put_noidle(",
+                1,
+            ),
+            (
+                // `prepare_remove_store` holds a runtime-PM reference while the helper
+                // reads PCI configuration on a possibly D3cold GPU.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put(",
                 1,
             ),
             (

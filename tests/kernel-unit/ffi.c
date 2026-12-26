@@ -8,18 +8,8 @@
 
 #include <string.h>
 #include "linux/types.h"
-#include <string.h>
 
 /* Minimal no-op adapters for the first-open stage fixture. */
-u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
-bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
-{
-    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
-}
-u32 nv_rs_force_pcie_gen(void) { return 0; }
-size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
 bool nv_rs_nvlink_enabled(void) { return false; }
@@ -384,12 +374,55 @@ void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
 void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
+/* Fixed PCIe generation override fixture for apply_opt_in_pcie_gen_override. */
+u32 nv_rs_force_pcie_gen(void) { return 3; }
+size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap)
+{
+    (void)out;
+    (void)cap;
+    return 0;
+}
+bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
+{
+    (void)pci;
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return false;
+}
+u32 nv_rs_pci_upstream_max_gen(void *pci)
+{
+    (void)pci;
+    return 3;
+}
+u32 nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    (void)pci;
+    return 1;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 target_gen)
+{
+    (void)pci;
+    (void)target_gen;
+    return 0;
+}
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 static int nv_rs_test_tgid_sentinel;
 void *nv_rs_rmapi_current_tgid(bool retain)
 {
     (void)retain;
     return &nv_rs_test_tgid_sentinel;
+}
+/* gp10x_mclk_p0 module parameter (gpu_owner.c): off in the host fixture. */
+u32 nv_rs_gp10x_mclk_p0(void) { return 0; }
+/* GP102 power-limit rejection logging (gpu_owner.c): no-op in the host fixture. */
+void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
+{
+    (void)gpu_id;
+    (void)req_mw;
+    (void)min_mw;
+    (void)max_mw;
 }
 int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
@@ -978,6 +1011,7 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
@@ -1005,6 +1039,7 @@ void fixture_gsp_read_fails_once(u64 offset, int rc)
     gsp_read_fail_offset = offset;
     gsp_read_fail_rc = rc;
 }
+static bool irq_write_fail;
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -1012,7 +1047,7 @@ static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
 /* Every BAR0 read ('r') and write ('w') of the register fixture and every word written through the BAR1 window ('W',
  * at its window offset), in order, since the fixture was last switched on, and the token of each
  * nv_rs_rmapi_os_free_pages ('f'). Past the end only the count goes on. */
-#define NV_RS_TEST_ACCESS_LOG 64u
+#define NV_RS_TEST_ACCESS_LOG 1024u
 struct fixture_access {
     u32 kind;
     u64 offset;
@@ -1081,6 +1116,7 @@ static void bar1_get(u64 rel_off, void *dst, u64 bytes)
 void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
+    irq_write_fail = false;
     tlb_inv_stuck = false;
     gsp_reg_count = 0;
     access_count = 0;
@@ -1186,6 +1222,10 @@ struct nv_rs_pci;
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
 /* As nv_rs_pci_irq_access of the adapter, which reaches no register of a removed GPU. */
 static bool gsp_regs_removed(void *pci) { return pci && nv_rs_pci_is_removed(pci); }
+void fixture_irq_write_fail(bool fail)
+{
+    irq_write_fail = fail;
+}
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
     tlb_inv_stuck = stuck;
@@ -1262,6 +1302,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (gsp_regs_on) {
         log_access('w', offset, value);
         /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
+        if (irq_write_fail)
+            return -5;
         if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)
@@ -1359,6 +1401,7 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_user_map, u64, u64, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_runtime_request_clock, void *, u32, u32, u32, u32, bool)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
@@ -1541,3 +1584,53 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+/* GP10x module-parameter queries (gpu_owner.c): options off in the host fixture. */
+u32 nv_rs_gp10x_boost3_max_mv(void) { return 0; }
+size_t nv_rs_gp10x_boost3_max_mv_map_copy(uint8_t *out, size_t cap, u32 *gen_out) { (void)out; (void)cap; (void)gen_out; return 0; }
+u32 nv_rs_gp10x_boost3_sm_offset_mhz(void) { return 0; }
+size_t nv_rs_gp10x_boost3_sm_offset_mhz_map_copy(uint8_t *out, size_t cap, u32 *gen_out) { (void)out; (void)cap; (void)gen_out; return 0; }
+size_t nv_rs_gp10x_fan_curve_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+size_t nv_rs_gp10x_fan_curve_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+u32 nv_rs_gp10x_mclk_p0_gen(void) { return 1; }
+u32 nv_rs_gp10x_thermal_target_c(void) { return 0; }
+size_t nv_rs_gp10x_thermal_target_c_map_copy(uint8_t *out, size_t cap, u32 *gen_out) { (void)out; (void)cap; (void)gen_out; return 0; }
+void nv_rs_fan_curve_invalid_log(void *pci, bool from_map, u32 reason, const uint8_t *raw, size_t len) { (void)pci; (void)from_map; (void)reason; (void)raw; (void)len; }
+void nv_rs_fan_curve_map_warn_log(void *pci, const uint8_t *raw, size_t len) { (void)pci; (void)raw; (void)len; }
+void nv_rs_gp10x_boost3_power_invalid_log(void *pci, u32 bad_mw, u32 min_mw, u32 max_mw, u32 fallback_mw) { (void)pci; (void)bad_mw; (void)min_mw; (void)max_mw; (void)fallback_mw; }
+void nv_rs_gp10x_param_map_warn_log(void *pci, const char *param_name, const uint8_t *raw, size_t len, bool falls_back) { (void)pci; (void)param_name; (void)raw; (void)len; (void)falls_back; }
+bool nv_rs_gp107_pmu_runtime_clock_control(void) { return false; }
+bool nv_rs_runtime_is_current(void *pci) { (void)pci; return false; }
+void nv_rs_runtime_set_clock_available(void *pci, bool available) { (void)pci; (void)available; }
+bool nv_rs_runtime_clock_tick_due(void *pci) { (void)pci; return false; }
+bool nv_rs_runtime_get_clock_request(void *pci, u32 *args) { (void)pci; (void)args; return false; }
+void nv_rs_runtime_complete_clock_request(void *pci, u32 status) { (void)pci; (void)status; }
+void nv_rs_runtime_stop_from_worker(void *pci) { (void)pci; }
+int nv_rs_board_rom_source(void *pci, uint16_t *device, bool *acpi) { (void)pci; (void)device; (void)acpi; return -95; }
+int nv_rs_board_pci_rom(void *pci, uint8_t *dst, size_t capacity, size_t *copied) { (void)pci; (void)dst; (void)capacity; (void)copied; return -95; }
+void nv_rs_copy_owned(void *destination, const void *source, size_t bytes) { memcpy(destination, source, bytes); }
+u32 nv_rs_gp10x_boost3(void) { return 0; }
+u32 nv_rs_gp10x_boost3_assume_mw(void) { return 0; }
+u32 nv_rs_gp10x_boost3_inject_fault(void) { return 0; }
+u32 nv_rs_gp10x_fan_pmu(void) { return 0; }
+u32 nv_rs_gp10x_thermal_trip_c(void) { return 0; }
+bool nv_rs_idle_pcie_gen(void) { return false; }
+bool nv_rs_idle_pstate(void) { return false; }
+u32 nv_rs_idle_pstate_delay_s(void) { return 0; }
+void nv_rs_gp10x_mclk_latch_log(void *pci) { (void)pci; }
+void nv_rs_gp10x_boost3_max_mv_applied_log(void *pci, u32 cap_mv, u32 top_gpc_mhz, u32 top_volt_mv) { (void)pci; (void)cap_mv; (void)top_gpc_mhz; (void)top_volt_mv; }
+void nv_rs_gp10x_boost3_max_mv_invalid_log(void *pci, bool from_map, u32 bad_mv, u32 min_mv, u32 max_mv) { (void)pci; (void)from_map; (void)bad_mv; (void)min_mv; (void)max_mv; }
+void nv_rs_gp10x_boost3_power_unmet_log(void *pci, u32 limit_mw, u32 draw_mw, u32 gpc_mhz, u32 volt_mv) { (void)pci; (void)limit_mw; (void)draw_mw; (void)gpc_mhz; (void)volt_mv; }
+void nv_rs_gp10x_boost3_sm_offset_invalid_log(void *pci, bool from_map, u32 bad_mhz, u32 max_mhz) { (void)pci; (void)from_map; (void)bad_mhz; (void)max_mhz; }
+void nv_rs_gp10x_thermal_target_applied_log(void *pci, u32 eff_c, u32 vbios_c) { (void)pci; (void)eff_c; (void)vbios_c; }
+void nv_rs_gp10x_thermal_target_invalid_log(void *pci, bool from_map, u32 bad_c, u32 min_c, u32 vbios_c) { (void)pci; (void)from_map; (void)bad_c; (void)min_c; (void)vbios_c; }
+void nv_rs_runtime_set_fast_tick(void *pci, bool fast) { (void)pci; (void)fast; }
+void nv_rs_runtime_set_wake_tick(void *pci, bool wake) { (void)pci; (void)wake; }
+void nv_rs_fan_curve_effective_log(void *pci, bool dry_run, const void *info) { (void)pci; (void)dry_run; (void)info; }
+void nv_rs_fan_dry_run_log(void *pci, u32 pci_id, u32 pwm_cfg0, u32 therm_ref, uint8_t class_id, u32 surface_offset, const uint8_t *data, size_t len) { (void)pci; (void)pci_id; (void)pwm_cfg0; (void)therm_ref; (void)class_id; (void)surface_offset; (void)data; (void)len; }
+unsigned int nv_rs_gp102_events(void) { return 0; }
+bool nv_rs_gp10x_boost3_consume_inject_fault(u32 observed) { (void)observed; return false; }
+int nv_rs_irq_prepare(void *pci, unsigned int allowed, unsigned int max_vectors, const void *ops, void *context, void **out) { (void)pci; (void)allowed; (void)max_vectors; (void)ops; (void)context; (void)out; return -95; }
+int nv_rs_pci_quiesce_dma(void *p) { (void)p; return 0; }
+void *nv_rs_rom_buffer_alloc(size_t bytes) { (void)bytes; return NULL; }
+void nv_rs_rom_buffer_free(void *buffer) { (void)buffer; }
+bool nv_rs_runtime_clock_mmio_allowed(void *pci) { (void)pci; return false; }
