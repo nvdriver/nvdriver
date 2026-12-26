@@ -2653,6 +2653,67 @@ fn power_input_limits_use_the_rows_of_the_same_copy_out() {
 }
 
 #[test]
+fn power_sample_rejects_missing_total_channel_and_zero_total_with_positive_input() {
+    let limit = gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000, sampled: true };
+    // 1. Tick path: missing bit 0 in mask (0x40) or 0 mW total contradicted by a 190 W watched
+    //    input (0x41) must fail the sample (logging stage 8 with unread=1) and cap the clock
+    //    below `before` instead of treating 0 W as spare power; valid 250 W total lowers normally.
+    for (mask, total, input) in [(0x40, 0, 190_000), (0x41, 0, 190_000), (0x41, 250_000, 190_000)] {
+        runtime_case(693_750, |io| {
+            let mut run = started(io, 750_000);
+            watch_an_input(io);
+            *io.state.input_limits.borrow_mut() = [limit; 4];
+            *io.state.status_shape.borrow_mut() = Some((0x41, 1));
+            ask(|a| a.power_limit_mw = 250_000);
+            io.copy_out_power = vec![(0, 310_000), (6, 190_000)];
+            tick_once(io, &mut run);
+            let before = io.registers.gpc_ndiv();
+            assert!(before < 172 && before > 74, "{before}");
+            reset_logs();
+            *io.state.status_shape.borrow_mut() = Some((mask, 1));
+            io.copy_out_power = vec![(6, input)];
+            if mask & 1 != 0 {
+                io.copy_out_power.push((0, total));
+            }
+            tick_once(io, &mut run);
+            let after = io.registers.gpc_ndiv();
+            assert!(after < before, "mask={mask:#x} total={total} input={input} before={before} after={after}");
+            assert_eq!(io.state.power_pacing.borrow().has_failed(), total == 0);
+            assert_eq!(
+                POWER_LOGS.with(|l| l.borrow().contains(&(8, pmu_fbq::INVALID_STATE.0, 0, 1))),
+                total == 0
+            );
+        });
+    }
+    // 2. Startup poll accepts a genuine all-zero sample (channel 0 present, 0 total, 0 watched
+    //    input) and rejects missing bit 0 (even without input limits) or 0 total with a positive
+    //    watched input without overwriting input_power_mw.
+    for (mask, has_limit, total, input, want_ok) in [
+        (0x41, true, 0, 0, true),
+        (0x40, false, 0, 0, false),
+        (0x40, true, 0, 190_000, false),
+        (0x41, true, 0, 190_000, false),
+    ] {
+        runtime_case(693_750, |io| {
+            io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+            if has_limit {
+                io.state.input_limits.borrow_mut()[0] = limit;
+                *io.state.input_power_mw.borrow_mut() = [42_000, 0, 0, 0];
+            }
+            io.copy_out_power = vec![(6, input)];
+            if mask & 1 != 0 {
+                io.copy_out_power.push((0, total));
+            }
+            runtime_pmu_power_poll_status(io, mask, 1, 9);
+            assert_eq!(!io.state.power_pacing.borrow().has_failed(), want_ok, "{mask:#x} {has_limit} {total} {input}");
+            if has_limit {
+                assert_eq!(io.state.input_power_mw.borrow()[0], if want_ok { 0 } else { 42_000 });
+            }
+        });
+    }
+}
+
+#[test]
 fn answered_fw_errors_and_pre_publication_failures_do_not_hold_surface() {
     for mode in [
         Mode::Fw(4),

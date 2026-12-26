@@ -7082,18 +7082,28 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
 
 /// The (mW, mA) of the total from the last copy-out, and the power of each input with a limit in `input_power_mw`.
 /// All of them or none, as in stock's own policy pass, which one channel without a sample ends (`0x15f07`). A row of
-/// 0 mW is a sample: the PMU halts if it cannot read a sensor (`0x18fff`). An input that is not in `mask`, the
-/// channels that the PMU was asked for, is not watched. Stock divergence SD-186.
+/// 0 mW is a sample: the PMU halts if it cannot read a sensor (`0x18fff`). Channel 0 must be in `mask`, and a 0 mW
+/// total is refused when any watched input reports positive power. An input that is not in `mask`, the channels that
+/// the PMU was asked for, is not watched. Stock divergence SD-186.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_record(io: &mut PmuIo<'_, '_>, mask: u32) -> Result<(u32, u32), NvStatus> {
+    if !gv100_pmu_tables::e32_contains(mask, 0) {
+        return Err(pmu_fbq::INVALID_STATE);
+    }
+    let total = pmu_status_record(io, 0)?;
     let limits = *field!(io, input_limits);
+    let mut watched = [0u32; 4];
     for (i, input) in limits.iter().enumerate().filter(|(_, input)| input.is_set()) {
         let asked = gv100_pmu_tables::e32_contains(mask, input.channel);
         let mw = if asked { pmu_status_record(io, input.channel)?.0 } else { 0 };
-        field!(io, input_power_mw)[i] = mw;
+        if total.0 == 0 && mw != 0 {
+            return Err(pmu_fbq::INVALID_STATE);
+        }
+        watched[i] = mw;
     }
-    pmu_status_record(io, 0)
+    *field!(io, input_power_mw) = watched;
+    Ok(total)
 }
 
 /// Whether the voltage work of this tick left too little time for a power read. A read that then got no answer
