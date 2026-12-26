@@ -969,6 +969,11 @@ pub fn clear_pgraph_exceptions_capturing(
     out.unread = lost.reg;
     // False: what was not read stays, for the next attempt.
     let all = !retry || lost.reg == 0;
+    // Then a failed cleanup write must not hide that: the caller keeps the unread error.
+    let failed = |status| match all {
+        true => PgraphClearPhaseError::CleanupFailed(status),
+        false => PgraphClearPhaseError::CaptureFailed(lost.status),
+    };
     // Without the word only the GPCs are known, from the scan, until everything has to go.
     let eff = match ex {
         _ if force_all && all => u32::MAX,
@@ -996,7 +1001,7 @@ pub fn clear_pgraph_exceptions_capturing(
             // not known.
             let named = ex.unwrap_or(bit) & bit;
             reset_hww(io, out, HwwUnit::Exception(named), (reg, value), named != 0)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                .map_err(failed)?;
         }
     }
 
@@ -1004,7 +1009,7 @@ pub fn clear_pgraph_exceptions_capturing(
     // unread one is cleared too.
     if force_all || read_word(io, FECS_ECC_STATUS) != Ok(0) {
         io.write32(FECS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            .map_err(failed)?;
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
@@ -1031,7 +1036,7 @@ pub fn clear_pgraph_exceptions_capturing(
                     let place = HwwUnit::Gpc((gpc << 28) | 0x0f00_0000 | bit);
                     let restart = (raised & bit) != 0;
                     reset_hww(io, out, place, (base + unit, HWW_ENABLE), restart)
-                        .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                        .map_err(failed)?;
                 }
             }
             let has = ppcs.iter().fold(0, |has, tpcs| has | tpcs);
@@ -1041,8 +1046,7 @@ pub fn clear_pgraph_exceptions_capturing(
                 for (ppc, tpcs) in (0u32..).zip(ppcs) {
                     let place = HwwUnit::Gpc((gpc << 28) | 0x0f00_0000 | GPC_EX_PES);
                     let esr = (base + 0x3038 + ppc * 0x200, HWW_ENABLE);
-                    reset_hww(io, out, place, esr, tpcs != 0)
-                        .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                    reset_hww(io, out, place, esr, tpcs != 0).map_err(failed)?;
                 }
             }
             for tpc in (0..7).filter(|tpc| ((pe | mpc | unread_tpcs) >> tpc) & 1 != 0) {
@@ -1052,13 +1056,13 @@ pub fn clear_pgraph_exceptions_capturing(
                 if (pe | unread_tpcs) & bit != 0 {
                     let exists = (pe | has) & bit != 0;
                     reset_hww(io, out, place(), (base + 0x84, HWW_ENABLE), exists)
-                        .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                        .map_err(failed)?;
                 }
                 if let Some(start) = mpc_start
                     && (mpc | unread_tpcs) & bit != 0
                 {
                     reset_hww(io, out, place(), (base + 0x430, start), mpc & bit != 0)
-                        .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                        .map_err(failed)?;
                 }
             }
         }
@@ -1067,43 +1071,36 @@ pub fn clear_pgraph_exceptions_capturing(
         // Pascal have other SM registers at these offsets, so without the chip id no SM register is
         // written: its errors stay for the next interrupt (stock divergence SD-184).
         if chip_known && !gp10x {
-            clear_sm_regs(io, sm_regs, 0..SM_ECC_REGS, &lost, read, all)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            clear_sm_regs(io, sm_regs, 0..SM_ECC_REGS, &lost, read, all).map_err(failed)?;
         }
         // A GP100's ECC errors, before its global ESR: a status word left as it is could raise the
         // exception again until the storm breaker turns the PGRAPH interrupts off.
-        gp100_ecc
-            .clear(io, out)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+        gp100_ecc.clear(io, out).map_err(failed)?;
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
-            io.write32(reg, PGRAPH_HWW_RESET_BIT30)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            io.write32(reg, PGRAPH_HWW_RESET_BIT30).map_err(failed)?;
         }
         io.write32(BCAST_GPCCS_ECC_STATUS, PGRAPH_ECC_RESET_BIT31)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            .map_err(failed)?;
 
         // Broadcast TPC (`0x419800`): SM0/SM1 HWW warp & global ESRs + TPC SM global ESR
         // (`_nv032293rm`) and TPC MPC HWW ESR (`+0x430`), which gets the value of the start-up.
         // It is `_nv032403rm` on GV100, and before Volta the one of `gp100_gr_init` and `gp106_gr_init`.
         let hww = if gp10x { 0 } else { SM_ECC_REGS };
         if chip_known {
-            clear_sm_regs(io, sm_regs, hww..sm_regs.len(), &lost, read, all)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            clear_sm_regs(io, sm_regs, hww..sm_regs.len(), &lost, read, all).map_err(failed)?;
         }
         if let Some(start) = mpc_start
             && (all || lost.tpcs == 0)
         {
-            io.write32(0x0041_9c30, start)
-                .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            io.write32(0x0041_9c30, start).map_err(failed)?;
         }
 
         // Broadcast GPC HWW ESRs (`_nv032269rm` / `gr_load_sequence::unit_enables`), with the value
         // of the start-up. The words of the GPCs, or the loop above, named their errors.
         if all || lost.gpcs == 0 {
             for reg in [0x0041_8900u32, 0x0041_8824, 0x0041_9028, 0x0041_8420] {
-                io.write32(reg, HWW_ENABLE)
-                    .map_err(PgraphClearPhaseError::CleanupFailed)?;
+                io.write32(reg, HWW_ENABLE).map_err(failed)?;
             }
         }
     }
@@ -1111,9 +1108,9 @@ pub fn clear_pgraph_exceptions_capturing(
     if (eff & PGRAPH_EX_BE) != 0 {
         // Broadcast BE/ROP HWW ESRs (`gr_load_sequence::ltc_enables` / `_nv032247rm`).
         io.write32(0x0040_8944, PGRAPH_HWW_RESET_BIT30)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            .map_err(failed)?;
         io.write32(0x0040_8870, PGRAPH_HWW_RESET_BIT30)
-            .map_err(PgraphClearPhaseError::CleanupFailed)?;
+            .map_err(failed)?;
     }
 
     if all {

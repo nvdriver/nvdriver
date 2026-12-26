@@ -30416,6 +30416,32 @@ mod tests {
         }
     }
 
+    /// A GPC without its exception word keeps the capture refused, also when a cleanup write fails:
+    /// the recovery must not take that for a plain I/O error and reset the unread evidence away.
+    #[test]
+    fn a_failed_cleanup_write_does_not_hide_an_unread_gpc() {
+        let mock = MockPraminGuard::install();
+        let regs = [
+            (0, 0x1400_00a1),
+            (0x40_0100, 0x0020_0000),
+            (0x40_0108, 1 << 24),
+            (0x40_0118, 0xbadf_1300),
+            (0x40_9b00, 0x8000_0100),
+        ];
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.irq_handle = core::ptr::dangling_mut();
+        // The broadcast ECC status of the GPCCS.
+        mock.with(|m| m.fail_reg_writes.push(0x41_a678));
+        LIVE_PCI_IRQ.set(true);
+        let mut batch = FatalFaultBatch::new(eng.gpu_id);
+        let status = eng.rc_clear_pgraph_exceptions_into(false, 0, &|_| false, Some(&mut batch));
+        LIVE_PCI_IRQ.set(false);
+        assert_eq!(status, PgraphClearStatus::CaptureRefused);
+        eng.irq_handle = core::ptr::null_mut();
+        eng.clear_and_free();
+    }
+
     /// The deferred recovery of an Xid 8 record, as the C ring's worker calls it. The interrupt
     /// recorded the FECS context: channel 0x101 of group A, which is healthy unless the graphics
     /// engine stays in a switch that waits for A.
