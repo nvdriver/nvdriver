@@ -7210,10 +7210,12 @@ impl VbiosTeslaClocks {
 /// Reads the GV100 P2 and P0 clock rows into the existing per-GPU PROM cache.
 #[inline(never)]
 pub fn read_prom_gv100_pstates(read: impl FnMut(u64) -> Option<u32>, out: &mut VbiosTeslaClocks) {
+    let mut read = read;
+    let mut read = |addr| clock_prom_word(read(addr));
     out.gv100_pstate_flags = [0; 2];
     let mut status = PromReadStatus::default();
-    let mut rd = status.reader(read);
     let parsed = (|| {
+        let mut rd = status.reader(&mut read);
         let tables = prom_perf_tables(&mut rd, 4)?;
         let at = adjust_prom_ptr(
             tables.perf_table_raw,
@@ -7230,7 +7232,9 @@ pub fn read_prom_gv100_pstates(read: impl FnMut(u64) -> Option<u32>, out: &mut V
         {
             return None;
         }
+        drop(rd);
         for (index, level) in [0x0d, 0x0f].into_iter().enumerate() {
+            let mut rd = status.reader(&mut read);
             let row = at + HEADER + (index as u32 + 2) * STRIDE;
             match prom_u8(&mut rd, row) {
                 0xff if index == 0 => continue,
@@ -7242,13 +7246,15 @@ pub fn read_prom_gv100_pstates(read: impl FnMut(u64) -> Option<u32>, out: &mut V
                 return None;
             }
             out.gv100_pstate_flags[index] = if flags & 4 == 0 { 0x480 } else { 0x400 };
+            drop(rd);
+            // All ones is valid padding outside a selected clock tuple.
+            let mut rd = status.reader(|addr| read(addr).filter(|&word| word != u32::MAX));
             for (domain, result) in out.pstates[index].iter_mut().enumerate() {
                 *result = prom_pstate50_clock(&mut rd, row + 3 + domain as u32 * 6);
             }
         }
         (out.gv100_pstate_flags[1] != 0).then_some(())
     })();
-    drop(rd);
     out.read = status.finish(parsed).is_some();
 }
 
@@ -7266,9 +7272,9 @@ pub fn read_prom_vbios_tesla_clocks(
     out.read = false;
     // Some fields have no value that shows a failed read, so any failed read rejects the record.
     let mut failed = false;
-    let mut rd32 = |address: u64| match try_rd32(address) {
-        Some(word) if word >> 20 != 0xbad => word,
-        _ => {
+    let mut rd32 = |address: u64| match clock_prom_word(try_rd32(address)) {
+        Some(word) => word,
+        None => {
             failed = true;
             0
         }
@@ -7542,6 +7548,11 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
         return Some(false);
     };
     policies.policies_built(&mut rd32)
+}
+
+/// Filters PRI error words before extracting clock bytes. All ones is valid ROM data.
+fn clock_prom_word(word: Option<u32>) -> Option<u32> {
+    word.filter(|word| word >> 20 != 0xbad)
 }
 
 /// Adapts fallible input to the shared PROM parsers and discards any parse that used a stand-in.
@@ -13028,52 +13039,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn gv100_pstate_status_uses_the_requested_physical_slots() {
-        let mut prom = prom_with_tokens(6, &[(b'P', 2, 4, 0x300)]);
-        bit_header_at(&mut prom, 0x1b0, 12, 6, 1, true);
-        put(&mut prom, 0x300, 0x400);
-        prom[0x400..0x406].copy_from_slice(&[0x50, 10, 3, 4, 6, 10]);
-        for (slot, level, flags, domain, min, max) in
-            [(2, 0x0d, 8, 0, 135, 1447), (3, 0x0f, 12, 5, 555, 1717)]
-        {
-            let row = 0x40a + slot * 63;
-            prom[row..row + 3].copy_from_slice(&[level, flags, 0xff]);
-            let clock = row + 3 + domain * 6;
-            put_u16(&mut prom, clock, 555);
-            put(&mut prom, clock + 2, min | (max << 14));
-        }
-        let mut clocks = VbiosTeslaClocks::EMPTY;
-        read_prom_gv100_pstates(try_prom_reader(&prom), &mut clocks);
-        assert!(clocks.read);
-        assert_eq!(clocks.gv100_pstate_flags, [0x480, 0x400]);
-        clocks.pstates[0][8] = [3; 3];
-        let mut info = std::vec![0xa5; 14988];
-        assert_eq!(perf_pstates_gv100(&clocks, true, &mut info), status::OK);
-        assert_eq!((get(&info, 0x3b8), get(&info, 0x58c)), (4, 1));
-        assert_eq!(get(&info, 0x3c4), 0xffff_0000);
-
-        let mut output = std::vec![0; 19724];
-        put(&mut output, 4, 0xc);
-        assert_eq!(perf_pstates_gv100(&clocks, false, &mut output), status::OK);
-        assert_eq!(get(&output, 0x4f0), 1_447_000);
-        assert_eq!(get(&output, 0x7e4), 1_717_000);
-        let pcie = 0x4dc + 8 + 8 * 0x1c;
-        assert_eq!((get(&output, pcie + 4), get(&output, pcie + 8)), (3, 0));
-
-        let mut empty = std::vec![0xa5; 19724];
-        put(&mut empty, 4, 0);
-        assert_eq!(perf_pstates_gv100(&clocks, false, &mut empty), status::OK);
-        assert_eq!((empty[0], empty[8]), (4, 0x30));
-        assert!(empty[9..].iter().all(|&byte| byte == 0xa5));
-
-        clocks.gv100_pstate_flags[0] = 0;
-        assert_eq!(
-            perf_pstates_gv100(&clocks, false, &mut output),
-            status::INVALID_ARGUMENT
-        );
     }
 
     #[test]

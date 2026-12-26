@@ -37375,6 +37375,85 @@ fn tesla_slot() -> &'static mut super::nvml_ctrl::VbiosTeslaClocks {
     ))
 }
 
+#[test]
+fn gv100_pstate_status_uses_the_requested_physical_slots() {
+    use super::nvml_ctrl::{read_prom_gv100_pstates, VbiosTeslaClocks};
+    use crate::le::idx::{put_u16, put_u32};
+    let mut rom = P40_ROM.prom();
+    put_u32(&mut rom, TeslaRom::PERF_TOKEN, 0x400);
+    rom[0x400..0x406].copy_from_slice(&[0x50, 10, 3, 4, 6, 10]);
+    rom[0x488..0x48b].copy_from_slice(&[0x0d, 8, 0xff]);
+    rom[0x4c7..0x4ca].copy_from_slice(&[0x0f, 12, 0xff]);
+    for (at, min, max) in [(0x48b, 135, 1447), (0x4e8, 555, 1717)] {
+        put_u16(&mut rom, at, 555);
+        put_u32(&mut rom, at + 2, min | (max << 14));
+    }
+    let mut clocks = VbiosTeslaClocks::EMPTY;
+    read_prom_gv100_pstates(tesla_try_reader(&rom), &mut clocks);
+    clocks.pstates[0][8] = [3; 3];
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut query = |clocks, cmd, params: &mut Vec<u8>| {
+        sub.facts().vbios_tesla_clocks = Some(Box::leak(Box::new(clocks)));
+        sub.control(cmd, params)
+    };
+    let mut info = std::vec![0xa5; 14988];
+    assert_eq!(query(clocks, CMD_PERF_PSTATES_GET_INFO, &mut info), 0);
+    assert_eq!(
+        [4, 0x3b8, 0x3bc, 0x3c4, 0x58c, 0x590].map(|at| word(&info, at)),
+        [0xc, 4, 0x480, 0xffff_0000, 1, 0x400]
+    );
+    let mut output = std::vec![0; 19724];
+    put_u32(&mut output, 4, 0xc);
+    assert_eq!(query(clocks, CMD_PERF_PSTATES_GET_STATUS, &mut output), 0);
+    assert_eq!(
+        [0x4f0, 0x7e4, 0x5c8, 0x5cc].map(|at| word(&output, at)),
+        [1_447_000, 1_717_000, 3, 0]
+    );
+    output.fill(0xa5);
+    put_u32(&mut output, 4, 0);
+    assert_eq!(query(clocks, CMD_PERF_PSTATES_GET_STATUS, &mut output), 0);
+    assert_eq!((output[0], output[8]), (4, 0x30));
+    assert!(output[9..].iter().all(|&byte| byte == 0xa5));
+    let mut status = |clocks, mask| {
+        let mut params = std::vec![0; 19724];
+        put_u32(&mut params, 4, mask);
+        (
+            query(clocks, CMD_PERF_PSTATES_GET_STATUS, &mut params),
+            word(&params, 0x7e4),
+        )
+    };
+    for (offset, nth, fault) in [
+        (0x488, 1, 0xbadf_13ff),
+        (0x488, 2, 0xbadf_0c00),
+        (0x48c, 4, 0xbadf_1300),
+        (0x4cc, 4, 0xbadf_1300),
+        (0x4cc, 4, u32::MAX),
+    ] {
+        if offset == 0x4cc {
+            rom[0x488..0x48c].fill(0xff);
+            read_prom_gv100_pstates(tesla_try_reader(&rom), &mut clocks);
+            assert_eq!(clocks.gv100_pstate_flags, [0, 0x400]);
+            assert_eq!(status(clocks, 4).0, status::INVALID_ARGUMENT.0);
+        }
+        let mut read = tesla_try_reader(&rom);
+        let mut hits = 0;
+        read_prom_gv100_pstates(
+            |address| {
+                let selected = address == 0x30_0000 + offset;
+                hits += u32::from(selected);
+                (selected && hits == nth)
+                    .then_some(fault)
+                    .or_else(|| read(address))
+            },
+            &mut clocks,
+        );
+        assert_eq!((hits, clocks.read), (nth, false));
+        assert_eq!(status(clocks, 8), (0, 1_372_000));
+        read_prom_gv100_pstates(tesla_try_reader(&rom), &mut clocks);
+        assert_eq!(status(clocks, 8), (0, 1_717_000));
+    }
+}
+
 /// Every control of the coupled set, with the requests stock's tools and libcuda send.
 fn tesla_clock_replies(sub: &mut Gp100Subdevice) -> Vec<(u32, Vec<u8>)> {
     let request = |cmd: u32, len: usize, words: &[(usize, u32)]| {
