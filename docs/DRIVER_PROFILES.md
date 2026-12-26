@@ -223,7 +223,8 @@ releases, oldest first), `modinfo -F nv_rs_profile_chips` (the chip families eac
 reload refuse a staged `nvidia_rs.ko` that does not list the release, or not this GPU's family for it, or whose GB20x
 files are not installed, before they change anything. Build the bridge for the release first
 (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`); the release's GSP-RM firmware
-(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`) must be installed by its own driver.
+(`/lib/firmware/nvidia/<release>/gsp_ga10x.bin` and `ucodes_ga10x.bin`; for a Turing GPU `gsp_tu10x.bin` and
+`ucodes_tu10x.bin`) must be installed by its own driver.
 
 ## Checklist: a new release, through to evidence
 
