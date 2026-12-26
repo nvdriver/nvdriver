@@ -4530,7 +4530,7 @@ mod tests {
                         );
                         assert!(fixture_gp104_carve_writes_count() > 0);
                     }
-                    // When VRAM writes land intact, both readbacks match `blob[..4]` (`0x5a5a_5a5a`).
+                    // When VRAM writes land intact, both readbacks match `blob[..64]` (`0x5a5a_5a5a`).
                     fixture_gp104_set_pramin_drop_data(false, 0);
                     fixture_gp104_reset_counters();
                     assert_eq!(
@@ -4544,6 +4544,40 @@ mod tests {
                         Ok((0x5a5a_5a5a, 0x5a5a_5a5a))
                     );
                     assert!(fixture_gp104_carve_writes_count() > 0);
+
+                    // PMU-first WPR image (`falcon_id == 0` in `blob[..4]`, nonzero LSF
+                    // header fields in `blob[4..24]`): dropped VRAM writes returning zero
+                    // must still fail with `Err(-5)`, while intact uploads return `Ok((0, 0))`
+                    // preserving `0` as a valid first word.
+                    let mut pmu_first = [0u8; 256];
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 0, 0); // FALCON_PMU = 0
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 4, 0x0000_0100); // lsb_offset
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 8, 1); // bootstrap_owner
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 20, 1); // status = 1
+                    for &drop_win in &[0u32, (wpr_shadow >> 16) as u32] {
+                        fixture_gp104_set_pramin_drop_data(true, drop_win);
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &pmu_first,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                    }
+                    fixture_gp104_set_pramin_drop_data(false, 0);
+                    assert_eq!(
+                        crate::gp106_acr_boot::upload_wpr_pair(
+                            &mut guard,
+                            wpr_primary,
+                            wpr_shadow,
+                            &pmu_first,
+                            4096,
+                        ),
+                        Ok((0, 0))
+                    );
                 }
 
                 // End-to-end GP106 runtime wrapper pass with unlocked WPR1: register the

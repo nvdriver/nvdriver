@@ -189,7 +189,7 @@ static bool fixture_gp104_enabled,fixture_gp104_fail_uuid,fixture_gp104_fail_dev
 static bool fixture_gp104_fail_pramin_write,fixture_gp104_fail_fuse,fixture_gp104_drop_flush_write;
 static bool fixture_gp104_drop_pramin_data;
 static u32 fixture_gp104_drop_pramin_win,fixture_gp104_last_nonzero_flush;
-static struct { bool used; u32 win; u32 val; } fixture_gp104_pramin_head[8];
+static struct { bool used; u32 win; u32 words[16]; } fixture_gp104_pramin_head[8];
 static u32 fixture_gp104_boot0,fixture_gp104_devinit_word,fixture_gp104_fuse_seed,fixture_gp104_fuse_word;
 static u32 fixture_gp104_wpr_idx,fixture_gp104_wpr_words[4],fixture_gp104_sec2_irq,fixture_gp104_pramin_win,fixture_gp104_flush_word;
 static u32 fixture_gp104_pramin_fault_word;
@@ -315,10 +315,11 @@ static int fixture_gp104_read(u64 offset,u32 *value)
  }
  if(offset>=0x700000 && offset<0x800000){
   *value=0;
-  if(offset==0x700000){
+  if(offset<0x700040 && ((offset-0x700000)&3u)==0u){
+   unsigned idx=(unsigned)((offset-0x700000)>>2);
    for(unsigned i=0;i<8;i++){
     if(fixture_gp104_pramin_head[i].used && fixture_gp104_pramin_head[i].win==fixture_gp104_pramin_win){
-     *value=fixture_gp104_pramin_head[i].val;
+     *value=fixture_gp104_pramin_head[i].words[idx];
      break;
     }
    }
@@ -368,10 +369,11 @@ static int fixture_gp104_write(u64 offset,u32 value)
  }
  if((offset>=0x700000 && offset<0x800000) || offset==0x87100 || offset==0x87130){
   fixture_gp104_carve_writes++;
-  if(offset==0x700000
+  if(offset>=0x700000 && offset<0x700040 && ((offset-0x700000)&3u)==0u
      && !(fixture_gp104_drop_pramin_data
           && (fixture_gp104_drop_pramin_win==0
               || fixture_gp104_drop_pramin_win==fixture_gp104_pramin_win))){
+   unsigned idx=(unsigned)((offset-0x700000)>>2);
    unsigned slot=0;
    bool found=false;
    for(unsigned i=0;i<8;i++){
@@ -384,9 +386,12 @@ static int fixture_gp104_write(u64 offset,u32 value)
      if(!fixture_gp104_pramin_head[i].used){slot=i;break;}
     }
    }
+   if(!fixture_gp104_pramin_head[slot].used || fixture_gp104_pramin_head[slot].win!=fixture_gp104_pramin_win){
+    memset(fixture_gp104_pramin_head[slot].words,0,sizeof(fixture_gp104_pramin_head[slot].words));
+   }
    fixture_gp104_pramin_head[slot].used=true;
    fixture_gp104_pramin_head[slot].win=fixture_gp104_pramin_win;
-   fixture_gp104_pramin_head[slot].val=value;
+   fixture_gp104_pramin_head[slot].words[idx]=value;
   }
   return 0;
  }

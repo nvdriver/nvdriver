@@ -1071,6 +1071,7 @@ pub(crate) fn upload_wpr_pair(
     alloc_bytes: u32,
 ) -> Result<(u32, u32), i32> {
     let alloc = alloc_bytes as usize;
+    const WPR_READBACK_BYTES: usize = 64;
     if blob.len() < 4
         || blob.len() > alloc
         || wpr_primary <= wpr_shadow
@@ -1079,7 +1080,7 @@ pub(crate) fn upload_wpr_pair(
     {
         return Err(-22);
     }
-    let expected = idx::u32(blob, 0);
+    let check_len = blob.len().min(WPR_READBACK_BYTES);
     let zero_page = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
     let mut win = pramin::Window::new();
     crate::gp104_pmu_i2c::refresh_pramin_window(guard, &mut win).map_err(|_| -5)?;
@@ -1101,16 +1102,16 @@ pub(crate) fn upload_wpr_pair(
                 )
                 .map_err(|_| -5)?;
             }
-            let mut rb = [0u8; 4];
+            let mut rb = [0u8; WPR_READBACK_BYTES];
             {
                 let mut bus = Bus(guard);
-                win.read(&mut bus, addr, &mut rb).map_err(|_| -5)?;
+                win.read(&mut bus, addr, &mut rb[..check_len])
+                    .map_err(|_| -5)?;
             }
-            let word = idx::u32(&rb, 0);
-            if word != expected {
+            if !idx::eq(&rb[..check_len], &blob[..check_len]) {
                 return Err(-5);
             }
-            readbacks[slot] = word;
+            readbacks[slot] = idx::u32(&rb, 0);
         }
         Ok((readbacks[0], readbacks[1]))
     })();
@@ -1945,6 +1946,26 @@ pub(crate) fn prepare_gp106_acr_preconditions(
     restore_flush_address_register(guard, &notes, flush_word)
 }
 
+/// Validates any present standalone `ucode_unload.bin` before touching hardware
+/// even when a packed unload image is also available: retirement and recovery always
+/// prefer a present standalone image and propagate parse errors rather than falling
+/// back to packed unload. Only permits falling back to packed unload when standalone
+/// `ucode_unload.bin` is absent.
+fn validate_standalone_unload_if_present(
+    unload_blob: Option<&[u8]>,
+    has_pack_unload: bool,
+    debug_mode: bool,
+) -> Result<(), i32> {
+    if let Some(blob) = unload_blob {
+        let _ = prepare_hs_bin(blob, debug_mode)?;
+        Ok(())
+    } else if has_pack_unload {
+        Ok(())
+    } else {
+        Err(-2)
+    }
+}
+
 /// Execute Stage 1 GP106 pre-WPR1 prep, WPR1 composition/upload, and SEC2 HS ACR boot.
 ///
 /// Returns `Ok(None)` without mutating hardware when `vram_bytes` does not leave room
@@ -2074,15 +2095,12 @@ pub(crate) fn run_stage1_acr(
             .map_err(Stage1Error::stopped)?,
         )
     } else {
-        if !has_pack_unload {
-            // Validate stop-time `ucode_unload.bin` before touching hardware when it is the
-            // only available unload image, so Stage 1 never locks an un-retirable WPR1.
-            let _ = prepare_hs_bin(
-                fw.bytes(FW_ACR_UNLOAD).ok_or(Stage1Error::stopped(-2))?,
-                debug_mode,
-            )
-            .map_err(Stage1Error::stopped)?;
-        }
+        validate_standalone_unload_if_present(
+            fw.bytes(FW_ACR_UNLOAD),
+            has_pack_unload,
+            debug_mode,
+        )
+        .map_err(Stage1Error::stopped)?;
         None
     };
     let (sec2_hs_buf, sec2_hs_len, sec2_hs_layout) = prepare_sec2_hs_acr(
@@ -2766,6 +2784,25 @@ mod tests {
         assert!(is_valid_sctl_ls_ready(Ok(0x0000_0001)));
         // HS bit 1 still asserted (`0x3`) must NOT report LS ready.
         assert!(!is_valid_sctl_ls_ready(Ok(0x0000_0003)));
+    }
+
+    #[test]
+    fn validate_standalone_unload_rejects_corrupt_file_even_when_pack_unload_present() {
+        // Corrupt standalone `ucode_unload.bin` must fail pre-mutation validation even
+        // when packed unload is available, because retirement prefers standalone unload.
+        assert_eq!(
+            validate_standalone_unload_if_present(Some(&[0u8; 16]), true, false),
+            Err(-22)
+        );
+        // Absent standalone unload is allowed only when packed unload is available.
+        assert_eq!(
+            validate_standalone_unload_if_present(None, true, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_standalone_unload_if_present(None, false, false),
+            Err(-2)
+        );
     }
 
     #[test]
