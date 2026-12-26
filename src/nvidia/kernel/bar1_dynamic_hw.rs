@@ -983,7 +983,18 @@ impl DynamicBar1Hw {
     /// and reclaimed by a subsequent [`Self::teardown_and_free`].
     #[inline(never)]
     pub(crate) fn teardown_if_restored(&mut self, io: &mut impl DynBar1Io) -> bool {
-        if self.pde3 != 0 && self.restore_hw_tables(io).is_ok() {
+        if self.pde3 == 0 {
+            if self.dirs.is_empty()
+                && self.slots.is_empty()
+                && self.pt64k_slab_pages.is_empty()
+                && self.pending_unmap_ops.is_empty()
+            {
+                self.clear_and_free();
+                return true;
+            }
+            return false;
+        }
+        if self.restore_hw_tables(io).is_ok() {
             self.free_tracked_pt_pages_and_clear(io);
             true
         } else {
@@ -1573,5 +1584,13 @@ mod tests {
         assert_eq!(io.allocated_pages.len(), io.freed_pages.len());
         assert_eq!(io.rd(PDE1), mmu_v3::make_single_pde(Some((PDE0, true)), false));
         ext.clear_and_free();
+    }
+
+    #[test]
+    fn teardown_if_restored_returns_true_when_uninitialized_without_hw_state() {
+        let mut io = CellMockBar1Io::new(0x1000, 0x2000, 1);
+        let mut hw = DynamicBar1Hw::new();
+        assert!(hw.teardown_if_restored(&mut io));
+        assert!(io.invalidations.borrow().is_empty());
     }
 }

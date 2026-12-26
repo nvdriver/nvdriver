@@ -747,7 +747,9 @@ pub const BAR1_PT_WINDOW: u64 = 16 << 20;
 ///
 /// Returns `None` on:
 /// - MMU v3 GPUs (`v3 == true`, Hopper/Blackwell),
-/// - zero-FB integrated GPUs (`zero_fb == true`) whose page tables live in system memory,
+/// - static-only GPUs (`static_only == true`): zero-FB integrated GPUs whose page tables live in
+///   system memory, or `SysmembarFlush::GspControl` GPUs (GH100 / GB100 / GB102) whose `Ga10xMem`
+///   dynamic BAR1 adapter cannot issue GSP-control sysmembar flushes,
 /// - ReBAR GPUs whose PCI BAR1 already covers `[0, client_last]` 1:1 (AD102 32 GiB, GA100 64 GiB),
 /// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`,
 /// - hybrid layouts whose static prefix contains no probeable client 4 KiB page
@@ -762,7 +764,7 @@ pub const fn plan_gsp_dynamic_bar1(
     int_top: u64,
     client_base: u64,
     client_last: u64,
-    zero_fb: bool,
+    static_only: bool,
 ) -> Option<GspDynamicBar1Plan> {
     use crate::mmu::bar1_dynamic::{
         force_64k_for_aperture, BAR1_MAILBOX_RESERVED, BAR1_PAGE_2M, BAR1_TOP_GUARD,
@@ -773,7 +775,7 @@ pub const fn plan_gsp_dynamic_bar1(
     const MIN_DYNAMIC_WITH_PREFIX: u64 = 64 << 20;
     const MIN_DYNAMIC_BYTES: u64 = 16 << 20;
 
-    if zero_fb || client_last < client_base {
+    if static_only || client_last < client_base {
         return None;
     }
     let Some(client_end) = client_last.checked_add(1) else {
@@ -7185,7 +7187,7 @@ mod tests {
         assert_eq!(gb205.dynamic_va_end, 0x0fdf_0000);
         assert!(gb205.force_64k);
 
-        // 6. Zero-FB integrated GPU -> stays off dynamic BAR1.
+        // 6. Static-only GPU (zero-FB integrated or GH100/GB100/GB102 GspControl flush) -> stays static.
         assert_eq!(
             plan_gsp_dynamic_bar1(254 * MIB, 98 * MIB, 98 * MIB, 12 * GIB - 1, true),
             None

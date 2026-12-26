@@ -1961,12 +1961,16 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
         );
         return Err(EIO);
     }
+    // `Ga10xMem`'s `DynBar1Io::invalidate_bar1` relies on direct-MMIO `Ga10xMem::fb_flush()`,
+    // which returns `EOPNOTSUPP` on `SysmembarFlush::GspControl` chips (GH100 / GB100 / GB102);
+    // keep those chips on the static 1:1 BAR1 window while allowing direct-XAL MMU v3 GPUs (GB20x).
+    let static_only = g.mem.zero_fb || g.mem.flush_mode == fw::SysmembarFlush::GspControl;
     let dyn_plan = fw::plan_gsp_dynamic_bar1(
         vram,
         g.mem.int_top,
         g.mem.client_base,
         g.mem.client_last,
-        g.mem.zero_fb,
+        static_only,
     );
     let static_end = dyn_plan.map_or(vram, |p| p.static_end);
     // `bar1_check(static_end)` needs a client page inside the static prefix. A BAR1 that stops
