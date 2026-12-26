@@ -908,19 +908,35 @@ impl FbpaEccSnapshot {
     /// The subpartitions (bits as in `valid_subp_mask`) whose double-bit count is above `known`, which then takes this
     /// poll's counts, except for a subpartition that was not read. No address is known (stock divergence SD-112).
     pub fn take_risen_dbe(&self, known: &mut SubpDbe) -> u32 {
+        self.take_dbe_increases(known).0
+    }
+
+    /// Updates the readable DBE baselines and returns the locations and sum of positive deltas.
+    pub fn take_dbe_increases(&self, known: &mut SubpDbe) -> (u32, u64) {
+        self.take_ecc_increases(&self.per_subp_dbe, known)
+    }
+
+    /// Updates the readable SBE baselines and reports whether at least one counter rose.
+    pub fn take_sbe_increase(&self, known: &mut SubpDbe) -> bool {
+        self.take_ecc_increases(&self.per_subp_sbe, known).0 != 0
+    }
+
+    fn take_ecc_increases(&self, counts: &SubpDbe, known: &mut SubpDbe) -> (u32, u64) {
         let mut risen = 0;
-        for (i, (now, known)) in self.per_subp_dbe.iter().zip(known).enumerate() {
+        let mut delta = 0;
+        for (i, (now, known)) in counts.iter().zip(known).enumerate() {
             for (s, (now, known)) in now.iter().zip(known).enumerate() {
                 let bit = 1u32 << (2 * i + s);
                 if self.valid_subp_mask & bit != 0 {
                     if *now > *known {
                         risen |= bit;
+                        delta += *now - *known;
                     }
                     *known = *now;
                 }
             }
         }
-        risen
+        (risen, delta)
     }
 }
 

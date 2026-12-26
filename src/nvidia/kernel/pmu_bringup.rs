@@ -669,6 +669,8 @@ struct Persist {
     /// Heap-backed runtime tick state so `run_runtime_engines` stays strictly <= 1,024 bytes.
     #[cfg(not(nv_rs_edu_guest))]
     tick_aux: core::mem::MaybeUninit<TickAux>,
+    #[cfg(not(nv_rs_edu_guest))]
+    hbm_ecc: core::mem::MaybeUninit<HbmEccHistory>,
 }
 
 impl Persist {
@@ -727,6 +729,7 @@ impl Persist {
                 (&raw mut (*place).therm_loaded).write(false);
                 (&raw mut (*place).volt_groups_loaded).write(None);
                 (&raw mut (*place).fan).write(None);
+                (&raw mut (*place).hbm_ecc).write(core::mem::MaybeUninit::uninit());
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -3182,6 +3185,9 @@ fn run_runtime_engines(
                                 let hbm_unknown = crate::rmapi_node::hbm_clock_unknown(gpu_id);
                                 let hbm_verified = tick_aux.hbm_session.is_clock_verified(hbm_unknown)
                                     && io.registers.retained_gv100_hbm().is_none();
+                                let hbm_ecc =
+                                    // SAFETY: startup has seeded the separate history for this hold.
+                                    unsafe { (*io.parts.persist.as_ptr()).hbm_ecc.assume_init_mut() };
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
@@ -3583,39 +3589,12 @@ fn run_runtime_engines(
                                     let hbm_activity_seen =
                                         cur_activity_epoch != tick_aux.last_hbm_activity_epoch;
                                     tick_aux.last_hbm_activity_epoch = cur_activity_epoch;
-                                    // Poll live BAR0 GV100 FBPA DRAM ECC counters; any new DRAM
-                                    // SBE/DBE queues adaptive HBM2 stability backoff.
-                                    let (ecc_sbe, ecc_dbe, risen_subps) = poll_and_publish_ecc(
+                                    report_hbm_ecc_backoff(
                                         regs,
-                                        tick_aux.prev_ecc_dbe,
-                                        &mut tick_aux.known_subp_dbe,
+                                        hbm_ecc,
+                                        this_gpu_id,
+                                        tick_aux.hbm_session.backoff.active_ndiv,
                                     );
-                                    if ecc_dbe > tick_aux.prev_ecc_dbe {
-                                        let delta_dbe = ecc_dbe - tick_aux.prev_ecc_dbe;
-                                        tick_aux.prev_ecc_dbe = ecc_dbe;
-                                        tick_aux.prev_ecc_sbe = tick_aux.prev_ecc_sbe.max(ecc_sbe);
-                                        // SAFETY: it takes plain numbers and only writes a log line.
-                                        unsafe {
-                                            nv_rs_ecc_dbe_xid_log(
-                                                this_gpu_id,
-                                                delta_dbe,
-                                                ecc_dbe,
-                                                ecc_sbe,
-                                                u32::from(tick_aux.hbm_session.backoff.active_ndiv),
-                                                risen_subps,
-                                            );
-                                        }
-                                        crate::rmapi_node::signal_hbm_instability(
-                                            this_gpu_id,
-                                            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccDbe,
-                                        );
-                                    } else if ecc_sbe > tick_aux.prev_ecc_sbe {
-                                        tick_aux.prev_ecc_sbe = ecc_sbe;
-                                        crate::rmapi_node::signal_hbm_instability(
-                                            this_gpu_id,
-                                            nv_rs_core::gpu::hbm_clock::HbmBackoffReason::EccSbe,
-                                        );
-                                    }
                                     // Adaptive HBM2 auto-backoff on genuine memory-subsystem instability
                                     // (FBPA DRAM ECC SBE/DBE, ECC poison Xid, CE scrub timeout) plus
                                     // bidirectional live sysfs tuning — including explicit re-application
@@ -5209,9 +5188,6 @@ struct TickAux {
     last_activity_epoch: u32,
     last_hbm_activity_epoch: u32,
     last_clock_lock_epoch: u32,
-    prev_ecc_sbe: u64,
-    prev_ecc_dbe: u64,
-    known_subp_dbe: nv_rs_core::gpu::hbm_clock::SubpDbe,
     last_hw_util: Option<pmu_pmgr::HwUtil>,
     hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep,
     saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
@@ -5266,6 +5242,9 @@ fn runtime_init_tick_aux(
     goes_on: bool,
 ) {
     let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));
+    // A fault during the first clock raise must be visible to the first tick.
+    let history = init_hbm_ecc(field!(io, hbm_ecc));
+    poll_and_publish_ecc(io.registers, history);
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
@@ -5305,9 +5284,6 @@ fn runtime_init_tick_aux(
         last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
         last_hbm_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
         last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(init_gpu_id).1,
-        prev_ecc_sbe: 0,
-        prev_ecc_dbe: 0,
-        known_subp_dbe: [[core::hint::black_box(0); 2]; 16],
         last_hw_util: None,
         hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep::new(),
         saved_idle_pcie_gen,
@@ -5325,8 +5301,6 @@ fn runtime_init_tick_aux(
     });
     // Seed the floor after startup's first power read if no sensor watches input limits (SD-186).
     seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);
-    // In place: a local of this size would be moved with a `memcpy` call, which the module gate refuses.
-    (aux.prev_ecc_sbe, aux.prev_ecc_dbe, _) = poll_and_publish_ecc(io.registers, 0, &mut aux.known_subp_dbe);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6062,15 +6036,56 @@ fn retry_pending_idle_volt_drop(
     !live_volt_uv.is_some_and(|v| v <= idle_v) && !field!(pio, transport).has_failed()
 }
 
-/// The single-bit and double-bit totals. When the double-bit total is above `prev_dbe`, also the subpartitions whose
-/// count rose since `known`, which then takes this poll's counts (`FbpaEccSnapshot::take_risen_dbe`).
+#[cfg(not(nv_rs_edu_guest))]
+struct HbmEccHistory {
+    sbe: nv_rs_core::gpu::hbm_clock::SubpDbe,
+    dbe: nv_rs_core::gpu::hbm_clock::SubpDbe,
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn poll_and_publish_ecc(
+fn init_hbm_ecc(history: &mut core::mem::MaybeUninit<HbmEccHistory>) -> &mut HbmEccHistory {
+    // hygiene-allow: black_box (prevent memset lowering of the kernel history)
+    let zero = core::hint::black_box(0);
+    history.write(HbmEccHistory { sbe: [[zero; 2]; 16], dbe: [[zero; 2]; 16] })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct HbmEccPoll {
+    sbe: u64,
+    dbe: u64,
+    risen_subps: u32,
+    delta_dbe: u64,
+    new_sbe: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn report_hbm_ecc_backoff(
     regs: &mut LockedGpuRegisters,
-    prev_dbe: u64,
-    known: &mut nv_rs_core::gpu::hbm_clock::SubpDbe,
-) -> (u64, u64, u32) {
+    history: &mut HbmEccHistory,
+    gpu_id: u32,
+    active_ndiv: u8,
+) {
+    use nv_rs_core::gpu::hbm_clock::HbmBackoffReason;
+
+    let ecc = poll_and_publish_ecc(regs, history);
+    if ecc.delta_dbe != 0 {
+        // SAFETY: it takes plain numbers and only writes a log line.
+        unsafe {
+            nv_rs_ecc_dbe_xid_log(
+                gpu_id, ecc.delta_dbe, ecc.dbe, ecc.sbe, u32::from(active_ndiv), ecc.risen_subps,
+            );
+        }
+        crate::rmapi_node::signal_hbm_instability(gpu_id, HbmBackoffReason::EccDbe);
+    } else if ecc.new_sbe {
+        crate::rmapi_node::signal_hbm_instability(gpu_id, HbmBackoffReason::EccSbe);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHistory) -> HbmEccPoll {
     let pci = regs.pci_token();
     // SAFETY: `pci` is the live token held by `regs` (`LockedGpuRegisters`) for an open runtime GPU.
     if unsafe { crate::rmapi_node::live_ecc_needs_expected_mask(pci) } {
@@ -6094,8 +6109,9 @@ fn poll_and_publish_ecc(
     unsafe {
         crate::rmapi_node::update_live_ecc(pci, &ecc);
     }
-    let risen = if ecc.total_dbe > prev_dbe { ecc.take_risen_dbe(known) } else { 0 };
-    (ecc.total_sbe, ecc.total_dbe, risen)
+    let (risen_subps, delta_dbe) = ecc.take_dbe_increases(&mut history.dbe);
+    let new_sbe = ecc.take_sbe_increase(&mut history.sbe);
+    HbmEccPoll { sbe: ecc.total_sbe, dbe: ecc.total_dbe, risen_subps, delta_dbe, new_sbe }
 }
 
 /// Restores GV100 P0 clocks and PMU LOGIC rail voltage in V/F-safe 3-phase order on teardown:
