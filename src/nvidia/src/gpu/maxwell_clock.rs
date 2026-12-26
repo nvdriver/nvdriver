@@ -188,6 +188,12 @@ fn read_sppll_khz(
         .filter(|&khz| khz != 0)
 }
 
+fn decode_clock_mux_input(word: u32) -> Option<usize> {
+    CLOCK_MUX_TABLE
+        .iter()
+        .position(|&(mask, value)| word & mask == value)
+}
+
 /// Evaluates a OneSrc mux + LDIV pair matching `_nv021062rm` (`CLOCK_MUX_TABLE`)
 /// and `_nv021061rm` (`out = input * 2 / ((field & 0x3f) + 2)`).
 fn read_onesrc_khz(
@@ -199,9 +205,7 @@ fn read_onesrc_khz(
     ldiv_reg: u32,
 ) -> Option<u32> {
     let word = rd(src_reg)?;
-    let input = CLOCK_MUX_TABLE
-        .iter()
-        .position(|&(mask, value)| word & mask == value)?;
+    let input = decode_clock_mux_input(word)?;
     read_onesrc_from_word_khz(
         rd,
         crystal_khz,
@@ -325,9 +329,7 @@ fn read_2x_domain_khz(
     let use_vco = (sel_vco & dom.sel_vco_bit) != 0;
     let out_2x_khz = if !use_vco {
         let word = rd(dom.alt_src)?;
-        let input = CLOCK_MUX_TABLE
-            .iter()
-            .position(|&(mask, value)| word & mask == value)?;
+        let input = decode_clock_mux_input(word)?;
         if dom.has_alt_pll_submux
             && input == MUX_INPUT_SPPLL1
             && (word & SYS2CLK_ALT_SRC_PLL_BIT) != 0
@@ -584,5 +586,62 @@ mod tests {
         assert_eq!(clocks.xbar_khz, None);
         assert_eq!(clocks.sys_khz, Some(405_000));
         assert_eq!(clocks.nvd_khz, Some(648_000));
+    }
+
+    #[test]
+    fn sys2clk_input13_bit30_clear_stays_on_sppll1() {
+        let state = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, 0x0000_0000),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (SPPLL1_CFG, 0x0103_0005),
+            (SPPLL1_COEFF, 0x0506_3c01),
+            // Input 13 (0x103) with bit 30 CLEAR (0x2000_0103) must stay on SPPLL1 (810 MHz),
+            // NOT SYSPLL (940.645 MHz).
+            (SYS2CLK.alt_src, 0x2000_0103),
+            (SYS2CLK.alt_ldiv, 0x8120_0002),
+            (SYS2CLK.ref_src, 0x0000_0003),
+            (SYS2CLK.ref_ldiv, 0x8120_0202),
+            (SYS2CLK.pll_cfg, 0x0003_0005),
+            (SYS2CLK.pll_coeff, 0x0001_481f),
+            (0x13_70ec, 0x0000_0000),
+        ];
+        assert_eq!(
+            live_core_clocks_khz(|reg| lookup(&state, reg)).sys_khz,
+            Some(810_000)
+        );
+    }
+
+    #[test]
+    fn gpc2clk_and_xbar2clk_input13_bit30_set_stay_on_sppll1() {
+        let state = [
+            (CRYSTAL_STRAP, 0x8040_008a),
+            (SEL_VCO, 0x0000_0000),
+            (SPPLL0_CFG, 0x0103_0005),
+            (SPPLL0_COEFF, 0x0506_3c01),
+            (SPPLL1_CFG, 0x0103_0005),
+            (SPPLL1_COEFF, 0x0506_3c01),
+            // Input 13 (0x103) with bit 30 SET (0x6000_0103) must stay on SPPLL1 (810 MHz)
+            // for GPC2CLK and XBAR2CLK because only SYS2CLK has the bit-30 SYSPLL sub-mux.
+            (GPC2CLK.alt_src, 0x6000_0103),
+            (GPC2CLK.alt_ldiv, 0x8710_0002),
+            (GPC2CLK.ref_src, 0x0000_0003),
+            (GPC2CLK.ref_ldiv, 0x8710_0606),
+            (GPC2CLK.pll_cfg, 0x0003_0025),
+            (GPC2CLK.pll_coeff, 0x0001_2908),
+            (0x13_700c, 0x0200_f4f4),
+            (0x13_7014, 0xe600_1e00),
+            (XBAR2CLK.alt_src, 0x6000_0103),
+            (XBAR2CLK.alt_ldiv, 0x8120_0002),
+            (XBAR2CLK.ref_src, 0x0000_0003),
+            (XBAR2CLK.ref_ldiv, 0x8120_0202),
+            (XBAR2CLK.pll_cfg, 0x0003_0005),
+            (XBAR2CLK.pll_coeff, 0x0001_4a1d),
+            (0x13_704c, 0x0000_0000),
+        ];
+        let clocks = live_core_clocks_khz(|reg| lookup(&state, reg));
+        assert_eq!(clocks.gpc_khz, Some(810_000));
+        assert_eq!(clocks.xbar_khz, Some(810_000));
     }
 }
