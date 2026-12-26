@@ -1,7 +1,9 @@
 """Compiled-C end-to-end tests for DP 1.4a DSC link training, teardown, rollback, Core EVO3/EVO4 pushbuffer emission, and DRM 31-bit clock validation."""
 
 from pathlib import Path
+import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -1818,12 +1820,20 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
-struct drm_device { int dummy; };
+struct drm_device { int event_lock; };
 struct drm_format_info { u32 format; };
 struct drm_framebuffer { const struct drm_format_info *format; };
 struct drm_plane_state { struct drm_framebuffer *fb; };
 struct drm_plane { struct drm_plane_state *state; };
-struct drm_crtc { struct drm_device *dev; struct drm_plane *primary; };
+struct drm_crtc {
+    struct drm_device *dev; struct drm_plane *primary;
+    struct { struct drm_framebuffer *primary; bool off_pending; } timed_out;
+};
+#define to_nv_crtc(c) (c)
+struct drm_pending_vblank_event { struct { int *fence; } base; };
+struct work_struct { bool queued; };
+#define READ_ONCE(v) (v)
+#define WRITE_ONCE(v, x) ((v) = (x))
 struct drm_connector_state { struct drm_crtc *crtc; };
 struct drm_connector { struct drm_device *dev; struct drm_connector_state *state; };
 struct drm_display_mode {
@@ -1834,14 +1844,24 @@ struct drm_display_mode {
 };
 enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2 };
 #define NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST 1
+#define drm_connector_mask(c) 1U
+#define NV_RS_KMS_CONN_HDMI 2U
+#define BIT(n) (1U << (n))
 struct drm_crtc_state {
     bool enable;
     bool active;
     bool async_flip;
-    bool needs_modeset;
+    bool needs_modeset, mode_changed;
+    struct drm_pending_vblank_event *event;
+    u32 connector_mask;
     struct drm_display_mode adjusted_mode;
 };
-typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
+typedef struct {
+    struct drm_crtc_state *prev, *next;
+    bool allow_modeset;
+} nv_rs_drm_atomic_state_t;
+struct nv_rs_hdmi_output { u32 bpc, frl_rate, source_10bpc; };
+static struct nv_rs_hdmi_output mock_output;
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_mode_timings {
@@ -1860,6 +1880,9 @@ struct nv_rs_kms_connector_info {
 struct nv_rs_drm_connector {
     struct drm_connector base;
     struct nv_rs_kms_connector_info info;
+    int signal_lock;
+    bool hdmi_failed;
+    struct work_struct hdmi_status_work;
 };
 struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
@@ -1871,7 +1894,7 @@ struct nv_rs_kms_ops {
     int (*validate_mode)(struct nv_rs_kms_device *dev, u32 dpy_id,
                          u32 connector_type, u32 sor_index,
                          const struct nv_rs_kms_mode_timings *mode,
-                         u32 fb_format);
+                         u32 fb_format, bool confirmed_only, struct nv_rs_hdmi_output *hdmi);
 };
 
 static struct nv_rs_kms_ops nv_kms;
@@ -1882,14 +1905,21 @@ static u32 mock_validate_calls;
 static u32 mock_validate_last_dpy;
 static u32 mock_validate_last_fmt;
 static u32 mock_validate_last_clk;
+static bool mock_confirmed_only, mock_pending_deep_color;
 static int mock_validate_rc;
 
 static int mock_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
                               u32 connector_type, u32 sor_index,
                               const struct nv_rs_kms_mode_timings *mode,
-                              u32 fb_format) {
+                              u32 fb_format, bool confirmed_only, struct nv_rs_hdmi_output *hdmi) {
+    if (hdmi) {
+        *hdmi = mock_output;
+        if (mock_pending_deep_color && !confirmed_only)
+            hdmi->bpc = 10;
+    }
     (void)dev; (void)connector_type; (void)sor_index;
     mock_validate_calls++;
+    mock_confirmed_only = confirmed_only;
     mock_validate_last_dpy = dpy_id;
     mock_validate_last_fmt = fb_format;
     mock_validate_last_clk = mode ? mode->pixel_clock_khz : 0U;
@@ -1911,12 +1941,12 @@ static struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *c) {
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s,
                                                             struct drm_crtc *c) {
     (void)c;
-    return s;
+    return s->next;
 }
-static struct drm_connector_state *drm_atomic_get_new_connector_state(nv_rs_drm_atomic_state_t *s,
-                                                                      struct drm_connector *c) {
-    (void)s;
-    return c->state;
+static struct drm_crtc_state *drm_atomic_get_old_crtc_state(nv_rs_drm_atomic_state_t *s,
+                                                            struct drm_crtc *c) {
+    (void)c;
+    return s->prev;
 }
 static struct drm_plane_state *drm_atomic_get_new_plane_state(nv_rs_drm_atomic_state_t *s,
                                                               struct drm_plane *p) {
@@ -1934,7 +1964,28 @@ static struct drm_plane_state *drm_atomic_get_old_plane_state(nv_rs_drm_atomic_s
     return mock_old_ps;
 }
 static bool drm_atomic_crtc_needs_modeset(const struct drm_crtc_state *s) {
-    return s->needs_modeset;
+    return s->needs_modeset || s->mode_changed;
+}
+"""
+
+DRM_COMPLETION_MOCK = r"""
+enum { DRM_LINK_STATUS_GOOD, DRM_LINK_STATUS_BAD };
+static int sent, armed, hotplug, status, last_fence;
+static bool unplugged;
+#define drm_dev_enter(dev, idx) (*(idx) = 7, !unplugged)
+#define drm_dev_exit(idx) assert((idx) == 7)
+#define schedule_work(w) ((w)->queued = true)
+#define drm_connector_set_link_status_property(c, value) (status = (value))
+#define drm_sysfs_hotplug_event(dev) do { assert(!(dev)->event_lock); hotplug++; } while (0)
+#define spin_lock_irqsave(l, f) do { (f) = 0; spin_lock(l); } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(f); spin_unlock(l); } while (0)
+#define drm_crtc_vblank_get(c) (0)
+#define drm_crtc_arm_vblank_event(c, e) (armed++)
+#define dma_fence_set_error(f, err) do { assert((err) < 0 && !*(f)); *(f) = (err); } while (0)
+static void drm_crtc_send_vblank_event(struct drm_crtc *c, struct drm_pending_vblank_event *event) {
+    assert(c->dev->event_lock);
+    last_fence = event->base.fence ? *event->base.fence : 0;
+    sent++;
 }
 """
 
@@ -1942,7 +1993,11 @@ DRM_CLOCK_TEST_MAIN = r"""
 int main(void) {
     struct drm_device ddev = {0};
     struct drm_crtc crtc = { .dev = &ddev };
-    struct drm_crtc_state st = {
+    struct nv_rs_drm_crtc_state prev = {0}, next = {0};
+    struct nv_rs_drm_commit request = { .base = { &prev.base, &next.base, true } };
+#define st next.base
+    st = (struct drm_crtc_state){
+        .connector_mask = 1U,
         .enable = true,
         .active = true,
         .adjusted_mode = { .hdisplay = 3840, .vdisplay = 2160, .clock = 2331750 },
@@ -1951,36 +2006,36 @@ int main(void) {
     /* Ada (C77D < C97D): 2,331,750 kHz exceeds 31-bit single-head limit -> -EINVAL. */
     mock_nv_dev.caps.display_present = 1;
     mock_nv_dev.caps.core_channel_class = 0xc77dU;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
 
     /* Exact 31-bit boundary: 2,147,483 kHz passes, 2,147,484 kHz fails. */
     st.adjusted_mode.clock = 2147483;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == 0);
     st.adjusted_mode.clock = 2147484;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
 
     /* 4K@144Hz (1,269,000 kHz) passes on Ada C77D. */
     st.adjusted_mode.clock = 1269000;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == 0);
 
     /* Blackwell C97D & CA7D program high clock bits -> 2,331,750 kHz passes. */
     st.adjusted_mode.clock = 2331750;
     mock_nv_dev.caps.core_channel_class = 0xc97dU;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == 0);
     mock_nv_dev.caps.core_channel_class = 0xca7dU;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == 0);
 
     /* Headless (display_present == 0) does not reject high clock. */
     mock_nv_dev.caps.display_present = 0;
     mock_nv_dev.caps.core_channel_class = 0xc77dU;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == 0);
 
     /* Negative or zero clock rejected cleanly. */
     mock_nv_dev.caps.display_present = 1;
     st.adjusted_mode.clock = 0;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
     st.adjusted_mode.clock = -1;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
 
     /* Connector mode_valid mirrors pre-C97D 31-bit filter so 4K@240Hz is pruned
      * before atomic modeset, letting userspace auto-select 4K@120Hz DSC. */
@@ -2042,18 +2097,164 @@ int main(void) {
     mock_new_ps = &ps8;
     st.needs_modeset = true;
     st.adjusted_mode = m;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_dpy == 0x2000U && mock_validate_last_fmt == 0x34325258U);
 
     /* Steady-state page flip (needs_modeset=false, same format) skips validate_mode */
     mock_validate_calls = 0U;
     st.needs_modeset = false;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == 0);
     assert(mock_validate_calls == 0U);
+
+    /* An EDID change can invalidate even a same-format HDMI page flip.
+     * Reject before the atomic helper swaps state. */
+    mock_nv_dev.connectors[0].info.type = 2U;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x34325258U);
+    /* A timing that still fits but needs different wire settings cannot
+     * trigger a hidden modeset in a tearing flip or a late recheck. */
+    mock_validate_rc = 0;
+    /* A rejected SET allowed the previous 10 bpc surface at RGB8. The
+     * compositor's next page flip must keep that link, even when the
+     * monitor advertises 10 bpc and RM might accept a retry. */
+    mock_old_ps = mock_new_ps = &ps10;
+    prev.hdmi = mock_output = (struct nv_rs_hdmi_output){ .bpc = 8, .source_10bpc = 1 };
+    mock_pending_deep_color = true;
+    request.base.allow_modeset = false;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(next.hdmi.bpc == 8 && !st.mode_changed && !request.hdmi_modeset);
+    assert(!request.hdmi_retry && mock_confirmed_only);
+
+    /* Removing a primary plane leaves the CRTC and its output active.
+     * A later cursor change still uses that source depth. */
+    struct drm_plane_state empty = {0};
+    prev = next;
+    mock_new_ps = &empty;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(mock_validate_last_fmt == fmt10.format && !st.mode_changed);
+    prev = next;
+    mock_old_ps = &empty;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(mock_validate_last_fmt == fmt10.format && !st.mode_changed);
+    mock_new_ps = mock_old_ps = &ps10;
+
+    request.base.allow_modeset = true;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(next.hdmi.bpc == 10 && st.mode_changed && request.hdmi_modeset);
+    assert(request.hdmi_retry == 0x2000U && !mock_confirmed_only);
+    request.hdmi_retry = 0;
+    assert(mock_validate_last_fmt == fmt10.format);
+    mock_old_ps = mock_new_ps = &ps8;
+    mock_pending_deep_color = st.mode_changed = request.hdmi_modeset = false;
+    prev.hdmi = (struct nv_rs_hdmi_output){ .bpc = 10, .frl_rate = 3 };
+    mock_output = prev.hdmi;
+    st.async_flip = true;
+    crtc.timed_out.primary = &fb8;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    crtc.timed_out.primary = NULL;
+    crtc.timed_out.off_pending = true;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    crtc.timed_out.off_pending = false;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(next.hdmi.bpc == 10 && next.hdmi.frl_rate == 3 && !st.mode_changed);
+    assert(mock_confirmed_only && request.checked_signals == BIT(0) && request.signal[0].type == NV_RS_KMS_CONN_HDMI);
+    mock_output.frl_rate = 4;
+    prev.base.active = true;
+    prev.hdmi_fb_format = fmt8.format;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    mock_output = (struct nv_rs_hdmi_output){ .bpc = 8 };
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    st.async_flip = false;
+    request.captured = true;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    assert(mock_confirmed_only);
+    assert(!st.mode_changed && !request.hdmi_modeset);
+    request.captured = false;
+    /* The sink changed under a plain flip: retry, the request is not at fault. */
+    request.base.allow_modeset = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    assert(!st.mode_changed && !request.hdmi_modeset);
+    mock_validate_rc = -EINVAL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    /* A new surface format is the request's own doing. */
+    mock_new_ps = &ps10;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    mock_new_ps = &ps8;
+    /* So is a new mode, unless the check before the commit took it. */
+    request.base.allow_modeset = st.needs_modeset = true;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    request.captured = true;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    request.captured = st.needs_modeset = false;
+    mock_validate_rc = 0;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(st.mode_changed && request.hdmi_modeset && next.hdmi.bpc == 8);
+    request.captured = true;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    request.captured = st.mode_changed = request.hdmi_modeset = false;
+    /* An 8 bpc output can still change its source depth. */
+    prev.hdmi = mock_output;
+    mock_output.source_10bpc = 1;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(st.mode_changed && request.hdmi_modeset);
+    /* A failed asynchronous modeset never installed the submitted link. */
+    prev.hdmi = mock_output;
+    struct nv_rs_drm_connector *port = &mock_nv_dev.connectors[0];
+    int fence = 0;
+    struct drm_pending_vblank_event event = { .base.fence = &fence };
+    port->base.dev = &ddev;
+    st.event = &event;
+    nv_rs_crtc_finish_flip(&crtc, &st, port, -ESTALE, true);
+    assert(!st.event && sent == 1 && !armed && last_fence == -ESTALE);
+    assert(port->hdmi_failed && port->hdmi_status_work.queued && !hotplug);
+    nv_rs_hdmi_status_work(&port->hdmi_status_work);
+    assert(status == DRM_LINK_STATUS_BAD && hotplug == 1);
+    st.mode_changed = request.hdmi_modeset = false;
+    st.async_flip = true;
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EBUSY);
+    st.async_flip = false;
+    assert(!nv_rs_crtc_atomic_check(&crtc, &request.base));
+    assert(st.mode_changed && request.hdmi_modeset);
+    /* A flip checked before the failure cannot clear the fault just
+     * because the previous Window reservation left the timing intact. */
+    st.mode_changed = false;
+    port->hdmi_status_work.queued = false;
+    nv_rs_crtc_finish_flip(&crtc, &st, port, 0, true);
+    assert(port->hdmi_failed && !port->hdmi_status_work.queued);
+    st.mode_changed = true;
+    /* No fence, then a successful retry before the pending worker runs. */
+    port->hdmi_status_work.queued = false;
+    event.base.fence = NULL;
+    st.event = &event;
+    nv_rs_crtc_finish_flip(&crtc, &st, port, -EIO, true);
+    assert(!st.event && sent == 2 && !armed && port->hdmi_status_work.queued);
+    st.event = &event;
+    nv_rs_crtc_finish_flip(&crtc, &st, port, 0, true);
+    assert(!st.event && !port->hdmi_failed && armed == 1);
+    nv_rs_hdmi_status_work(&port->hdmi_status_work);
+    assert(status == DRM_LINK_STATUS_GOOD && hotplug == 1);
+    /* A commit without an event still needs recovery. Removal suppresses work. */
+    port->hdmi_status_work.queued = false;
+    nv_rs_crtc_finish_flip(&crtc, &st, port, -EIO, true);
+    assert(port->hdmi_failed && port->hdmi_status_work.queued);
+    unplugged = true;
+    nv_rs_hdmi_status_work(&port->hdmi_status_work);
+    assert(hotplug == 1 && status == DRM_LINK_STATUS_GOOD);
+    st.mode_changed = request.hdmi_modeset = false;
+    mock_validate_rc = -EINVAL;
+    mock_nv_dev.connectors[0].info.type = 3U;
+    mock_validate_calls = 0U;
+
+    /* A reclassified output needs its own validation even if the primary
+     * surface and timing have not changed. */
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
+    assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x34325258U);
+    prev.hdmi = (struct nv_rs_hdmi_output){ 0 };
+    mock_validate_calls = 0U;
 
     /* 8bpc -> 10bpc format switch triggers validate_mode even without needs_modeset! */
     mock_new_ps = &ps10;
-    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    assert(nv_rs_crtc_atomic_check(&crtc, &request.base) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
     return 0;
 }
@@ -2242,9 +2443,58 @@ def detach_window(source):
         extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n"),
         *(extract_function(source, signature) for signature in (
             "static bool nvdisp_poll_eq(", "static bool nvdisp_win_wait_off(",
+            "static void __iomem *kms_hw_window_ctrl(", "static bool kms_wait_window(",
             "static bool kms_hw_window_usable(", "static void kms_hw_push_window_off(",
             "static void kms_hw_kick_window_update(", "static void kms_hw_detach_window(")),
     ))
+
+
+def commit_abi(drm, *, submit_only=False):
+    start = drm.index("struct nv_rs_drm_signal {")
+    end = drm.index(
+        "static struct nv_rs_drm_signal nv_rs_drm_signal(" if submit_only
+        else "static nv_rs_drm_atomic_state_t *nv_rs_state_alloc(", start
+    )
+    return """
+#define NV_RS_KMS_MAX_CONNECTORS 2
+#define NV_RS_KMS_MAX_HEADS 4U
+#include <stddef.h>
+#define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+#define spin_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define spin_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
+""" + extract_block(drm, "struct nv_rs_drm_scanout {", "};") + "\n" + drm[start:end]
+
+
+def hdmi_abi():
+    header = MODESET_SOURCE.with_name("nv_rs_kms_abi.h").read_text()
+    return "typedef uint16_t u16;\n" + extract_block(
+        header, "struct nv_rs_hdmi_link {", "bool prefer_10, bool gsp);"
+    )
+
+
+def host_rustc():
+    builder = runpy.run_path(str(ROOT / "tools/ensure_host_rlibs.py"))
+    return builder["resolve_rustc"](None)
+
+
+def hdmi_lib(tmp):
+    # Exercise the actual Rust EDID parser and planner across the C ABI.
+    src = MODESET_FFI_SOURCE.read_text()
+    rustc = host_rustc()
+    libs = subprocess.check_output(
+        [sys.executable, "tools/ensure_host_rlibs.py", "--rustc", rustc], cwd=ROOT, text=True
+    ).strip()
+    lib = Path(tmp) / "libhdmi.a"
+    start = src.index("unsafe fn edid_bytes")
+    end = src.index("nv_rs_nvkms_mode_from_edid(", start)
+    functions = src[start:end].rsplit("#[unsafe", 1)[0]
+    subprocess.run(
+        [rustc, "--edition=2024", "-O", "--crate-type=staticlib",
+         "-L", f"dependency={libs}", "--extern", f"nv_rs_core={libs}/libnv_rs_core.rlib",
+         "-", "-o", lib],
+        input=functions, text=True, check=True,
+    )
+    return lib
 
 
 CLOSE_CHANNEL_FIELDS = r"""
@@ -2439,7 +2689,7 @@ fn main() {{
             )
             subprocess.run(
                 [
-                    "rustc",
+                    host_rustc(),
                     "--edition=2024",
                     tmp_path / "probe.rs",
                     "-C",
@@ -2469,6 +2719,10 @@ fn main() {{
         program = "\n\n".join(
             [
                 DRM_CLOCK_TEST_HEADER,
+                commit_abi(drm_source),
+                DRM_COMPLETION_MOCK,
+                extract_function(drm_source, "static void nv_rs_hdmi_status_work("),
+                extract_function(drm_source, "static void nv_rs_crtc_finish_flip("),
                 timings_helper,
                 pclk_helper,
                 atomic_check,
@@ -2486,6 +2740,172 @@ fn main() {{
                 check=True,
             )
             self._run_probe(probe, "drm_atomic_check_31bit_pclk_limit", cwd=tmp)
+
+    def test_hdmi_commit_retirement_waits_for_flip(self):
+        drm = DRM_SOURCE.read_text()
+        helpers = "\n".join(
+            extract_function(drm, name)
+            for name in ("static void nv_rs_put_scanout(", "static int nv_rs_crtc_submit(",
+                         "static void nv_rs_atomic_commit_tail(")
+        )
+        program = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+typedef unsigned int u32;
+struct drm_device { bool complete, released; };
+typedef struct { struct drm_device *dev; } nv_rs_drm_atomic_state_t;
+""" + commit_abi(drm, submit_only=True) + r"""
+struct nv_rs_drm_crtc { u32 head; struct nv_rs_drm_scanout scanout, timed_out; };
+struct drm_framebuffer { int refs; };
+struct nv_rs_kms_device { int rc; };
+#define NV_RS_KMS_CONN_HDMI 2U
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+struct nv_rs_drm_connector { bool hdmi_failed; };
+struct nv_rs_kms_head_commit { bool enable, primary_mem, primary_dma_addr, hdmi_modeset, tearing; u32 connector_type; };
+static struct drm_device dev;
+static int submit(struct nv_rs_kms_device *kms, const struct nv_rs_kms_head_commit *c)
+{
+    return kms->rc;
+}
+static struct { int (*commit_head)(struct nv_rs_kms_device *, const struct nv_rs_kms_head_commit *); }
+    nv_kms = { submit };
+#define usleep_range(a, b) ((void)0)
+#define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
+#define drm_framebuffer_get(fb) ((fb)->refs++)
+#define drm_framebuffer_put(fb) assert(dev.complete && (fb)->refs-- > 0)
+#define drm_atomic_helper_commit_modeset_disables(d, s) ((void)0)
+#define drm_atomic_helper_commit_modeset_enables(d, s) ((void)0)
+#define drm_atomic_helper_commit_planes(d, s, flags) ((void)0)
+#define drm_atomic_helper_fake_vblank(s) ((void)0)
+#define drm_atomic_helper_commit_hw_done(s) ((void)0)
+#define drm_atomic_helper_wait_for_flip_done(d, s) ((d)->complete = true)
+#define drm_atomic_helper_cleanup_planes(d, s) do { \
+    assert((d)->released); *(d) = (struct drm_device){0}; \
+} while (0)
+static void nv_rs_drm_release_hdmi(struct drm_device *d, nv_rs_drm_atomic_state_t *s)
+{
+    assert(d->complete);
+    d->released = true;
+}
+""" + helpers + r"""
+int main(void)
+{
+    struct nv_rs_drm_commit req = { .base.dev = &dev };
+    struct nv_rs_drm_crtc crtc = { .head = 1 };
+    struct nv_rs_kms_device kms = {0};
+    struct nv_rs_kms_head_commit flip = { .enable = true, .primary_dma_addr = true }, off = {0};
+    struct drm_framebuffer a = {0}, b = {0}, cursor = {0};
+    struct nv_rs_drm_connector port = {0};
+    flip.connector_type = NV_RS_KMS_CONN_HDMI;
+    assert(!nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &a, &cursor, &port));
+    nv_rs_atomic_commit_tail(&req.base);
+
+    /* DRM drops the old plane states. The rejected flip and the failed
+     * shutdown have not replaced either programmed surface. */
+    kms.rc = -ESTALE;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &b, NULL, &port) == -ESTALE);
+    nv_rs_atomic_commit_tail(&req.base);
+    kms.rc = -EBUSY;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &off, NULL, NULL, NULL) == -EBUSY);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(a.refs == 1 && cursor.refs == 1 && !b.refs);
+
+    /* Window UPDATE was submitted before the immediate flip timed out.
+     * Either surface may still be in use after plane cleanup. */
+    struct drm_framebuffer pending = {0}, pending_cursor = {0};
+    flip.tearing = true;
+    kms.rc = -ETIMEDOUT;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &pending,
+                             &pending_cursor, &port) == -ETIMEDOUT);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(a.refs && cursor.refs && pending.refs && pending_cursor.refs);
+    flip.tearing = false;
+
+    /* A queued blocking flip passed its final check before the failure.
+     * KMS would accept its unchanged timing, but it may not recover. */
+    kms.rc = 0;
+    port.hdmi_failed = true;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &b, NULL, &port) == -EINVAL);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(a.refs == 1 && cursor.refs == 1 && !b.refs);
+    assert(pending.refs && pending_cursor.refs);
+    kms.rc = -EBUSY;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &off, NULL, NULL, NULL) == -EBUSY);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(a.refs && cursor.refs && pending.refs && pending_cursor.refs);
+    kms.rc = 0;
+
+    /* Recovery disables and enables the same head in one atomic state. */
+    flip.hdmi_modeset = true;
+    assert(!nv_rs_crtc_submit(&crtc, &req.base, &kms, &off, NULL, NULL, NULL));
+    assert(!nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &b, NULL, &port));
+    assert(a.refs == 1 && cursor.refs == 1 && b.refs == 1);
+    assert(pending.refs && pending_cursor.refs);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(!pending.refs && !pending_cursor.refs);
+    assert(!a.refs && !cursor.refs && b.refs == 1);
+
+    /* A second tearing flip cannot overwrite the unconfirmed pair even
+     * on a head without HDMI link status. Only a Window update can
+     * restore the original primary and retire the timed-out one. */
+    flip.connector_type = 0;
+    flip.hdmi_modeset = false;
+    flip.tearing = true;
+    kms.rc = -ETIMEDOUT;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &a, &cursor, NULL) == -ETIMEDOUT);
+    nv_rs_atomic_commit_tail(&req.base);
+    kms.rc = 0;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &pending, NULL, NULL) == -EINVAL);
+    nv_rs_atomic_commit_tail(&req.base);
+    flip.tearing = flip.primary_dma_addr = false;
+    /* A timed-out Window removal can follow the timed-out flip, with
+     * a third cursor already submitted on Core. Later retries must
+     * confirm this clear before submitting a different cursor. */
+    struct drm_framebuffer off_cursor = {0};
+    kms.rc = -ETIMEDOUT;
+    assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, NULL, &off_cursor, NULL) == -ETIMEDOUT);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(off_cursor.refs && a.refs && cursor.refs && b.refs);
+    struct drm_framebuffer not_sent = {0};
+    for (int i = 0; i < 3; ++i) {
+        assert(nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, NULL, &not_sent, NULL) == -ETIMEDOUT);
+        nv_rs_atomic_commit_tail(&req.base);
+        assert(!not_sent.refs && off_cursor.refs == 1 && crtc.timed_out.off_cursor == &off_cursor);
+    }
+    kms.rc = 0;
+    assert(!nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, NULL, &pending_cursor, NULL));
+    assert(off_cursor.refs == 1 && a.refs && cursor.refs && b.refs);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(!off_cursor.refs && !a.refs && !cursor.refs && !b.refs);
+    assert(pending_cursor.refs == 1 && !pending.refs);
+    flip.primary_dma_addr = true;
+    assert(!nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, &b, &pending_cursor, NULL));
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(!a.refs && !cursor.refs && b.refs == 1 && pending_cursor.refs == 1);
+    assert(!off_cursor.refs);
+
+    /* A confirmed removal can retire the primary without a full CRTC
+     * disable. The cursor stays visible and owns its reference. */
+    flip.primary_dma_addr = false;
+    assert(!nv_rs_crtc_submit(&crtc, &req.base, &kms, &flip, NULL, &pending_cursor, NULL));
+    assert(b.refs);
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(!b.refs && pending_cursor.refs == 1);
+    assert(!nv_rs_crtc_submit(&crtc, &req.base, &kms, &off, NULL, NULL, NULL));
+    nv_rs_atomic_commit_tail(&req.base);
+    assert(!b.refs && !pending_cursor.refs);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "hdmi_retirement"
+            subprocess.run(
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                input=program, text=True, check=True,
+            )
+            subprocess.run([probe], cwd=tmp, check=True)
 
     def test_head_disable_preserves_detach_before_dsc_teardown_and_forces_reattach(self):
         source = MODESET_SOURCE.read_text()
@@ -3151,11 +3571,15 @@ int main(void) {{
 
     def test_disconnect_probe_generation_guards_new_dsc_cleanup(self):
         source = MODESET_SOURCE.read_text()
+        drm = DRM_SOURCE.read_text()
+        start = drm.index("static int nv_rs_drm_capture_signals(")
+        handoff = drm[start:drm.index("static void nv_rs_crtc_atomic_enable(", start)]
         nv0073_macros = "\n".join(
             line
             for line in source.splitlines()
             if line.startswith("#define NV0073_CMD_SYSTEM_GET_")
             or line.startswith("#define NV0073_CMD_SPECIFIC_GET_")
+            or line.startswith("#define NV0073_CMD_SPECIFIC_SET_HDMI_")
             or line.startswith("#define NV_KMS_H_DISP_COMMON ")
         )
         bump_fn = extract_function(
@@ -3170,11 +3594,16 @@ int main(void) {{
         pending_fn = extract_function(
             source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
         )
-        query_fn = extract_function(source, "static int kms_query_connectors(")
+        query_fn = "\n".join(
+            extract_function(source, "static int " + name + "(")
+            for name in ("kms_probe_connectors", "kms_query_connectors", "kms_drm_query_connectors")
+        )
         harness = f"""
 #include <assert.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -3195,6 +3624,18 @@ typedef uint64_t u64;
 {nv0073_macros}
 #define NV_RS_KMS_CONN_DP                   1U
 #define NV_RS_KMS_CONN_EDP                  3U
+#define NV_RS_KMS_CONN_HDMI 2U
+#define NV_RS_KMS_EDID_MAX_BYTES 2048U
+#define WRITE_ONCE(v, x) ((v) = (x))
+#define __ffs(n) __builtin_ctz(n)
+#define is_power_of_2(n) ((n) && !((n) & ((n) - 1U)))
+#define WARN_ON_ONCE(c) ((c) ? (abort(), 1) : 0)
+static bool fail_edid_alloc;
+#define kzalloc(n, flags) (fail_edid_alloc ? NULL : calloc(1, n))
+#define kfree free
+static const u8 nv_rs_virtual_edid[128];
+struct nv0073_specific_get_edid_v2_params {{ u32 display_id, buffer_size; u8 edid_buffer[2048]; }};
+{hdmi_abi()}
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
 struct nv0073_get_connect_state_params {{ u32 sub_device_instance, flags, display_mask, retry_time_ms; }};
@@ -3216,7 +3657,9 @@ struct nv_rs_kms_device {{
     bool has_physical_connectors;
     bool connector_probe_ok;
     u32 num_heads;
-    struct {{ u32 max_sors; }} caps;
+    struct {{ u32 max_sors, core_channel_class; bool is_gsp_rm; }} caps;
+    struct nv_rs_hdmi_sinks hdmi;
+    struct nv_rs_hdmi_link hdmi_link[32], hdmi_edid_link[32];
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
@@ -3224,16 +3667,20 @@ struct nv_rs_kms_device {{
     u32 dp_dpy_mask;
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
-    pthread_mutex_t conn_probe_lock;
-    pthread_mutex_t commit_lock;
-    struct {{
+    pthread_mutex_t conn_probe_lock, commit_lock;
+    pthread_mutex_t dp_aux_lock[32];
+    u32 hdmi_changed, gpu_id, hotplug_dpy_mask, hotplug_plug_mask, win_put[4];
+    struct work_struct {{ int unused; }} hotplug_work;
+    struct nv_rs_kms_head_state {{
+        u32 active, dpy_id, mode, flip_seq;
         bool hw_active;
         bool hw_detach_pending;
-        bool hw_disable_cleanup_pending;
+        bool hw_disable_cleanup_pending, hw_win_off, hw_win_off_unconfirmed;
     }} heads[4];
 }};
 
 static pthread_mutex_t nv_rs_kms_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t nv_rs_dp_sink_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t *tracked_probe_lock = NULL;
 static pthread_mutex_t bar_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t bar_cv = PTHREAD_COND_INITIALIZER;
@@ -3258,8 +3705,21 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 /* as the default virtual_display=1 */
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ return dev->has_physical_connectors ? 0U : 1U; }}
+static u32 mock_connector = NV_RS_KMS_CONN_DP;
+#define NV0073_CONN_TYPE_HDMI_A 0x61U
+static bool fail_classification;
+#define atomic_read(x) (*(x))
+#define atomic_or(v, x) (*(x) |= (v))
+#define atomic_xchg(x, v) __atomic_exchange_n((x), (v), __ATOMIC_SEQ_CST)
+#define nv_rs_modeset_broadcast_hotplug_event(gpu, id) ((void)(id))
+#define down_read(s) ((void)0)
+#define up_read(s) ((void)0)
+static bool nv_rs_drm_cbs_set;
+static struct {{ void (*hotplug)(u32,u32); }} nv_rs_drm_cbs;
+static u8 tmds_5mhz = 120;
+static u32 sink_calls, sink_caps, sink_error, edid_error, frl_calls, expected_rate;
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
-    (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
+    (void)dt; *internal = 0U; return t == NV0073_CONN_TYPE_HDMI_A ? NV_RS_KMS_CONN_HDMI : mock_connector;
 }}
 static void kms_query_connector_or_info(struct nv_rs_kms_device *dev,
                                         struct nv_rs_kms_connector_info *c) {{
@@ -3280,14 +3740,27 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)
     (void)dev;
     return true;
 }}
+static u32 refreshed;
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 					 bool connected, u32 gen)
 {{
     (void)dev;
-    (void)dpy_id;
-    (void)connected;
-    (void)gen;
+    assert(gen);
+    if (connected)
+        refreshed |= dpy_id;
 }}
+
+#define pr_info(...) ((void)0)
+{extract_function(source, "static int kms_dp_sink_index(")}
+{extract_function(source, "static u32 kms_dp_sink_begin_obs(")}
+{kms_fail_macro(source)}
+static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+#undef container_of
+#define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
+{extract_function(source, "static void kms_hotplug_work_fn(")}
+#define queue_work(wq, w) kms_hotplug_work_fn(w) /* no AUX sequence runs here, so the work runs at once */
+{extract_function(source, "static void kms_hotplug_irq_trampoline(")}
+{extract_function(source, "static struct mutex *kms_dp_aux_mutex(").replace("struct mutex", "pthread_mutex_t")}
 
 static struct nv_rs_kms_device *active_dev;
 static u32 mock_supported_mask = 0x2000U;
@@ -3342,16 +3815,136 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         }}
         return 0U;
     }}
+    if (cmd == NV0073_CMD_SPECIFIC_GET_CONNECTOR) {{
+        if (fail_classification)
+            return 0x55U;
+        struct nv0073_specific_get_connector_data_params *p = params;
+        p->count = 1;
+        p->data[0].type = mock_connector;
+        return 0U;
+    }}
+    if (cmd == NV0073_CMD_SPECIFIC_GET_EDID_V2) {{
+        struct nv0073_specific_get_edid_v2_params *reply = params;
+        u8 *e = reply->edid_buffer;
+        memset(e + 1, 0xff, 6);
+        e[126] = 1;
+        const u8 cta[] = {{2, 3, 12, 0, 0x67, 0xd8, 0x5d, 0xc4, 1, tmds_5mhz, 0x80, 0}};
+        memcpy(e + 128, cta, sizeof(cta));
+        for (u32 i = 0; i < 127; ++i) {{
+            e[127] -= e[i];
+            e[255] -= e[128 + i];
+        }}
+        return edid_error;
+    }}
+    if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG) {{
+        const u32 expected[] = {{ 0, 0x2000U, expected_rate, 0 }};
+        assert(cmd == 0x73029a && h_object == NV_KMS_H_DISP_COMMON && size == 16);
+        assert(!memcmp(expected, params, size));
+        frl_calls++;
+        return sink_error;
+    }}
+    if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS) {{
+        const u32 *args = params;
+        assert(cmd == 0x730293 && h_object == NV_KMS_H_DISP_COMMON && size == 12);
+        assert(args[0] == 0 && args[1] == 0x2000U);
+        sink_calls++;
+        sink_caps = args[2];
+        return sink_error;
+    }}
     assert(cmd != NV0073_CMD_SYSTEM_GET_SUPPORTED && cmd != NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
     return 0U;
 }}
 
+{extract_function(source, "static bool kms_train_hdmi_frl_gsp(")}
+{extract_function(source, "static void kms_flush_hdmi_sinks_locked(")}
+{extract_function(source, "static bool kms_hdmi_hpd_pending(")}
+{extract_function(source, "static void kms_expire_hdmi_locked(")}
+{extract_function(source, "static int kms_hold_hdmi(")}
+{extract_function(source, "static void kms_update_hdmi_sinks_locked(")}
 {query_fn}
+
+#define __iomem
+struct nv_rs_kms_head_commit {{ u32 head, dpy_id, mode, connector_type; bool enable; }};
+static u32 hw_calls;
+static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
+                    const struct nv_rs_kms_head_commit *c, void **w, u32 *put) {{
+    (void)dev; (void)c; (void)w; (void)put;
+    hw_calls++;
+    return 0;
+}}
+#define kms_dp_adopt_retained_cleanups_locked(dev) ((void)0)
+#define kms_virtual_set_period(hs) ((void)0)
+#define kms_finish_window_clear(d,c) 0
+#define kms_wait_window(d,c,p,o) true
+{extract_function(source, "static int kms_commit_head(")}
+{extract_function(source, "static bool kms_set_hdmi_edid(")}
+{extract_function(source, "static int kms_get_edid(")}
+{extract_function(source, "static int kms_drm_get_edid(")}
+
+static int sample_drm_edid(struct nv_rs_kms_device *dev, u32 id, u8 *edid, u32 size, u32 *len) {{
+    u64 generation;
+    int rc = kms_drm_get_edid(dev, id, edid, size, len, &generation);
+    assert(kms_set_hdmi_edid(dev, id, edid, rc ? 0 : *len, generation));
+    return rc;
+}}
+
+/* Simulate the atomic helper handoff. Its asynchronous commit tail runs
+ * after the submitter returns, possibly after another connector probe. */
+struct drm_connector {{ u32 mask; }};
+struct drm_crtc {{ u32 head; }};
+struct drm_crtc_state {{ bool active; u32 connector_mask; }};
+typedef struct {{ bool async_update; struct drm_crtc_state crtc[2]; }} nv_rs_drm_atomic_state_t;
+struct nv_rs_drm_connector {{
+    struct drm_connector base;
+    struct nv_rs_kms_connector_info info;
+    int signal_lock;
+}};
+struct nv_rs_drm_device {{
+    struct nv_rs_kms_device *kms_dev;
+    u32 num_heads, num_connectors;
+    struct {{ struct drm_crtc base; }} crtcs[2];
+    struct nv_rs_drm_connector connectors[2];
+}};
+struct drm_device {{ struct nv_rs_drm_device *priv; }};
+static struct {{
+    int (*hold_hdmi)(struct nv_rs_kms_device *, u32, bool, u32);
+}} nv_kms;
+#define to_nv_drm_dev(dev) ((dev)->priv)
+#define drm_connector_mask(c) ((c)->mask)
+#define drm_atomic_get_new_crtc_state(s, c) (&(s)->crtc[(c)->head])
+static int check_error, queue_error;
+static u32 check_calls, queue_calls;
+static int readers;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv, int *idx) {{
+    assert(!readers);
+    *idx = ++readers;
+    return nv->kms_dev;
+}}
+static void nv_rs_kms_exit(int idx) {{ assert(idx == 1 && readers == 1); readers--; }}
+static int guarded_hold(struct nv_rs_kms_device *kms, u32 mask, bool hold, u32 retry) {{
+    assert(readers == 1 && kms);
+    return kms_hold_hdmi(kms, mask, hold, retry);
+}}
+static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc, nv_rs_drm_atomic_state_t *state,
+                                       struct nv_rs_kms_device *kms) {{
+    (void)state;
+    assert(readers == 1 && kms && crtc->head == 1);
+    check_calls++;
+    return check_error;
+}}
+static int drm_atomic_helper_commit(struct drm_device *dev, nv_rs_drm_atomic_state_t *state, bool nb) {{
+    (void)dev; (void)state; (void)nb;
+    assert(!readers);
+    queue_calls++;
+    return queue_error;
+}}
+{commit_abi(drm)}
+{handoff}
 
 static void *probe_thread_fn(void *arg) {{
     struct nv_rs_kms_connector_info conns[4];
     u32 count = 0U;
-    assert(kms_query_connectors((struct nv_rs_kms_device *)arg, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_drm_query_connectors((struct nv_rs_kms_device *)arg, conns, 4U, &count) == 0 && count == 1U);
     return NULL;
 }}
 
@@ -3369,13 +3962,352 @@ int main(void) {{
     dev.num_heads = 4U;
     dev.caps.max_sors = 4U;
     active_dev = &dev;
+    dev.caps.is_gsp_rm = true;
+    dev.caps.core_channel_class = 0xc67dU;
+
+    u8 edid[256];
+    u32 len;
+    mock_connected_mask = mock_supported_mask;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!kms_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(sink_calls == 0); /* DP */
+    mock_connector = NV_RS_KMS_CONN_HDMI;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    /* Raw NVKMS queries are observational even before DRM has a sample. */
+    assert(!kms_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(len && !sink_calls && !dev.hdmi_link[13].max_tmds_mhz);
+    edid_error = 1;
+    assert(kms_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len) == -ENODATA);
+    assert(!sink_calls);
+    edid_error = 0;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(sink_calls == 1 && sink_caps == 5 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    struct nv_rs_hdmi_link link = dev.hdmi_link[13];
+    /* C671 SET_HDMI_FRL_CONFIG forwards both three-lane codes. */
+    link.max_tmds_mhz = 165;
+    link.max_frl_rate = 1;
+    struct nv_rs_hdmi_output out = nv_rs_nvkms_hdmi_mode_output(link, 297000, 3840, 4400, false, true);
+    assert(out.bpc == 8 && out.frl_rate == 1);
+    expected_rate = 1;
+    assert(kms_train_hdmi_frl_gsp(&dev, mock_connected_mask, out.frl_rate));
+    link.max_tmds_mhz = 340;
+    link.max_frl_rate = 2;
+    out = nv_rs_nvkms_hdmi_mode_output(link, 593410, 3840, 4400, true, true);
+    assert(out.bpc == 8 && out.frl_rate == 2 && out.source_10bpc);
+    expected_rate = 2;
+    assert(kms_train_hdmi_frl_gsp(&dev, mock_connected_mask, out.frl_rate));
+    link.max_tmds_mhz = 600;
+    link.max_frl_rate = 3;
+    expected_rate = 3;
+    out = nv_rs_nvkms_hdmi_mode_output(link, 742500, 3840, 4400, false, true);
+    assert(out.bpc == 8 && out.frl_rate == 3);
+    assert(kms_train_hdmi_frl_gsp(&dev, mock_connected_mask, out.frl_rate));
+    sink_error = 1;
+    assert(!kms_train_hdmi_frl_gsp(&dev, mock_connected_mask, out.frl_rate));
+    out = nv_rs_nvkms_hdmi_mode_output(link, 1000000, 3840, 4400, false, true);
+    assert(!out.bpc && !out.frl_rate);
+    assert(!kms_train_hdmi_frl_gsp(&dev, mock_connected_mask, out.frl_rate));
+    assert(frl_calls == 4);
+    /* A routine reprobe between flips must not depend on a second SET.
+     * Firmware would now refuse the call, but the live link still fits. */
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(sink_calls == 1 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    out = nv_rs_nvkms_hdmi_mode_output(dev.hdmi_link[13], 593410, 3840, 4400, false, true);
+    assert(out.bpc == 8 && !out.frl_rate);
+    /* A new character rate with the same SET flags still changes the link. */
+    tmds_5mhz = 80;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    tmds_5mhz = 120;
+    assert(sink_calls == 2 && !dev.hdmi_link[13].max_tmds_mhz);
+    sink_error = 0;
+    edid_error = 1;
+    assert(sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len) == -ENODATA);
+    assert(sink_calls == 3 && !sink_caps);
+    edid_error = 0;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    mock_connected_mask = 0;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == 5 && !sink_caps && !dev.hdmi_link[13].max_tmds_mhz);
+    /* A removed display ID disappears from GET_SUPPORTED entirely, so
+     * the connector classification loop never visits the old HDMI slot. */
+    mock_connected_mask = mock_supported_mask;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    fail_edid_alloc = true;
+    assert(sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len) == -ENOMEM);
+    assert(!len && !dev.hdmi_link[13].max_tmds_mhz && !sink_caps);
+    fail_edid_alloc = false;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(sink_calls == 8 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    sink_error = 0x56;
+    mock_supported_mask = 0;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == 9 && !sink_caps && !dev.hdmi.connected);
+    assert(!dev.hdmi_link[13].max_tmds_mhz);
+    /* A rejected RM clear survives loss of the display ID and is retried once. */
+    sink_error = 0;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == 10 && !sink_caps);
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == 10);
+    assert(!dev.hdmi_link[13].max_tmds_mhz);
+    mock_supported_mask = 0x2000U;
+    mock_connected_mask = mock_supported_mask;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    struct nv_rs_drm_device nv = {{.kms_dev = &dev, .num_heads = 2, .num_connectors = 2}};
+    struct drm_device drm = {{.priv = &nv}};
+    nv.crtcs[1].base.head = 1;
+    nv.connectors[0].base.mask = 1;
+    nv.connectors[0].info.type = NV_RS_KMS_CONN_DP;
+    nv.connectors[1].base.mask = 4;
+    nv.connectors[1].info = conns[0];
+    struct nv_rs_drm_commit state = {{.base.crtc = {{{{true, 1}}, {{true, 4}}}}}};
+    nv_kms.hold_hdmi = guarded_hold;
+    /* Reprobe between the CRTC check and commit. Switching to DP must
+     * not bypass both the HDMI hold and the held recheck. */
+    state.checked_signals = BIT(1);
+    state.signal[1] = nv_rs_drm_signal(&nv.connectors[1]);
+    nv.connectors[1].info.type = NV_RS_KMS_CONN_DP;
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EBUSY);
+    nv.connectors[1].info = conns[0];
+    nv.connectors[1].info.sor_index++;
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EBUSY);
+    assert(!readers && !queue_calls && !state.hdmi_pins && !state.captured);
+    nv.connectors[1].info = conns[0];
+    nv.kms_dev = NULL;
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -ENODEV);
+    assert(!readers && !queue_calls && !state.hdmi_pins && !state.captured);
+    nv.kms_dev = &dev;
+    check_error = -EINVAL;
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EINVAL);
+    assert(!queue_calls && !dev.hdmi.pins[13]);
+    check_error = 0;
+    queue_error = -ENOMEM;
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, false) == -ENOMEM);
+    assert(queue_calls == 1 && !dev.hdmi.pins[13]);
+    queue_error = 0;
+    struct nv_rs_drm_commit second = state, third = state;
+    assert(!nv_rs_drm_commit_checked(&drm, &state.base, true));
+    assert(!nv_rs_drm_commit_checked(&drm, &second.base, true));
+    assert(dev.hdmi.pins[13] == 2 && check_calls == 4);
+    /* A routine reprobe of the same EDID cannot stall the next flip. */
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, true, mock_connected_mask));
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, false, 0));
+    assert(sink_calls == 11 && dev.hdmi.pins[13] == 2);
+    edid_error = 1;
+    assert(sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len) == -ENODATA);
+    edid_error = 0;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    mock_connected_mask = 0;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == 11 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    assert(nv_rs_drm_commit_checked(&drm, &third.base, true) == -EBUSY);
+    assert(queue_calls == 3 && dev.hdmi.pins[13] == 2);
+    /* Forced detect may change signal type before either tail runs. */
+    nv.connectors[1].info.type = NV_RS_KMS_CONN_DP;
+    assert(state.signal[1].type == NV_RS_KMS_CONN_HDMI);
+    nv_rs_drm_release_hdmi(&drm, &state.base);
+    assert(sink_calls == 11 && dev.hdmi.pins[13] == 1);
+    /* The failed request was checked as HDMI. Retrying as DP needs a
+     * fresh check, while the other HDMI commit keeps its original pin. */
+    assert(nv_rs_drm_commit_checked(&drm, &third.base, true) == -EBUSY);
+    assert(queue_calls == 3 && dev.hdmi.pins[13] == 1);
+    third.signal[1] = nv_rs_drm_signal(&nv.connectors[1]);
+    assert(!nv_rs_drm_commit_checked(&drm, &third.base, true));
+    nv.connectors[1].info.type = NV_RS_KMS_CONN_HDMI;
+    nv_rs_drm_release_hdmi(&drm, &third.base);
+    assert(sink_calls == 11 && dev.hdmi.pins[13] == 1);
+    nv_rs_drm_release_hdmi(&drm, &second.base);
+    assert(sink_calls == 12 && !dev.hdmi.pins[13] && !sink_caps);
+    assert(!dev.hdmi_link[13].max_tmds_mhz);
+    /* The latest completed probe retired that HDMI display. A submitter
+     * that sampled the old DRM type may not pin it or swap state. */
+    assert(nv_rs_drm_commit_checked(&drm, &state.base, true) == -EBUSY);
+    assert(!dev.hdmi.pins[13] && !state.captured);
+    state.base.async_update = true;
+    assert(!nv_rs_drm_commit_checked(&drm, &state.base, true) && !dev.hdmi.pins[13]);
+    state.base.async_update = false;
+    state.base.crtc[1].active = false;
+    assert(!nv_rs_drm_commit_checked(&drm, &state.base, true) && !dev.hdmi.pins[13]);
+    assert(check_calls == 4); /* DP-only commits and asynchronous cursor updates do not pin. */
+    /* A late tail after device removal must not call KMS. */
+    nv.kms_dev = NULL;
+    state.hdmi_pins = 0x2000U;
+    nv_rs_drm_release_hdmi(&drm, &state.base);
+    assert(!readers && !state.hdmi_pins);
+    nv.kms_dev = &dev;
+    /* A raw read cannot override DRM or reinstate a failed sample. */
+    u64 generation;
+    mock_connected_mask = 0x2000U;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!kms_drm_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len, &generation));
+    assert(sink_calls == 12);
+    assert(kms_set_hdmi_edid(&dev, mock_connected_mask, edid, len, generation));
+    assert(sink_calls == 13 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    assert(!kms_drm_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len, &generation));
+    assert(kms_set_hdmi_edid(&dev, mock_connected_mask, NULL, 0, generation));
+    assert(sink_calls == 14 && !dev.hdmi_link[13].max_tmds_mhz);
+    assert(!kms_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(sink_calls == 14 && !dev.hdmi_link[13].max_tmds_mhz);
+
+    /* Discovery sees the new 600 MHz sink as soon as DRM accepts it.
+     * The queued flip still owns the conservative programming budget. */
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, true, 0));
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(!kms_set_hdmi_edid(&dev, mock_connected_mask, NULL, 0, generation));
+    assert(dev.hdmi_edid_link[13].max_tmds_mhz == 600);
+    assert(sink_calls == 14 && !dev.hdmi_link[13].max_tmds_mhz);
+    assert(kms_hold_hdmi(&dev, mock_connected_mask, true, 0) == -EBUSY);
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, false, 0));
+    assert(sink_calls == 15 && dev.hdmi_link[13].max_tmds_mhz == 600);
+
+    /* A new HDMI monitor can appear at the same ID while DRM selects
+     * the override. Neither that sample nor its error may reach RM. */
+    assert(!kms_drm_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len, &generation));
+    mock_connected_mask = 0;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!dev.hdmi_link[13].max_tmds_mhz && !sink_caps);
+    mock_connected_mask = 0x2000U;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    u32 calls_on_reconnect = sink_calls;
+    assert(!kms_set_hdmi_edid(&dev, mock_connected_mask, edid, len, generation));
+    assert(sink_calls == calls_on_reconnect && !dev.hdmi_link[13].max_tmds_mhz);
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(!kms_set_hdmi_edid(&dev, mock_connected_mask, NULL, 0, generation));
+    assert(sink_calls == calls_on_reconnect + 1 && dev.hdmi_link[13].max_tmds_mhz == 600);
+
+    /* A file-local NVKMS query cannot retire a scanout record. Nor
+     * does a transient GET_CONNECTOR failure prove a change of type. */
+    tmds_5mhz = 80;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(dev.hdmi_link[13].max_tmds_mhz == 400 && sink_caps == 5);
+    tmds_5mhz = 120;
+    u32 before_query = sink_calls;
+    mock_connected_mask = 0;
+    assert(!kms_query_connectors(&dev, conns, 4, &count));
+    assert(!conns[0].connected && dev.hdmi.connected == mock_supported_mask);
+    mock_connected_mask = mock_supported_mask;
+    mock_connector = NV_RS_KMS_CONN_DP;
+    fail_classification = true;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(conns[0].type == NV_RS_KMS_CONN_HDMI && sink_calls == before_query);
+    fail_classification = false;
+    mock_connector = NV_RS_KMS_CONN_HDMI;
+
+    /* A rejected SET leaves the display's 600 MHz timing available
+     * for a real commit to retry. Raw NVKMS queries are observational. */
+    sink_error = 0x55U;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(!dev.hdmi_link[13].max_tmds_mhz);
+    sink_error = 0;
+    assert(!kms_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == before_query + 1 && dev.hdmi_edid_link[13].max_tmds_mhz == 600);
+    /* A page flip on the conservative link cannot retry the SET. A
+     * success here could change the wire format during preflight. */
+    struct nv_rs_drm_commit flip = {{.base.crtc = {{{{true, 1}}, {{true, 4}}}}}};
+    assert(!nv_rs_drm_commit_checked(&drm, &flip.base, true));
+    assert(sink_calls == before_query + 1 && dev.hdmi.pins[13] == 1);
+    nv_rs_drm_release_hdmi(&drm, &flip.base);
+    assert(!dev.hdmi.pins[13] && !dev.hdmi_link[13].max_tmds_mhz);
+    struct nv_rs_drm_commit retry = {{.base = flip.base, .hdmi_retry = mock_connected_mask}};
+    assert(!nv_rs_drm_commit_checked(&drm, &retry.base, false));
+    assert(sink_calls == before_query + 2 && sink_caps == 5 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    nv_rs_drm_release_hdmi(&drm, &retry.base);
+
+    /* Do not replace the record of an in-flight commit on a second
+     * acquisition. Retry once when the next unpinned request arrives. */
+    tmds_5mhz = 100;
+    sink_error = 0x55U;
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, true, mock_connected_mask));
+    assert(sink_calls == before_query + 4 && !dev.hdmi_link[13].max_tmds_mhz);
+    sink_error = 0;
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, true, mock_connected_mask));
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, false, 0));
+    assert(!kms_hold_hdmi(&dev, mock_connected_mask, false, 0));
+    assert(sink_calls == before_query + 4);
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == before_query + 5 && sink_caps == 5 && dev.hdmi_link[13].max_tmds_mhz == 500);
+    tmds_5mhz = 120;
+
+    /* A coalesced HPD event can interrupt firmware EDID selection
+     * without a single disconnected GET_CONNECT_STATE sample. */
+    assert(!kms_drm_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len, &generation));
+    refreshed = 0;
+    kms_hotplug_irq_trampoline((unsigned long)&dev, mock_connected_mask, 0);
+    assert(!refreshed); /* A known HDMI-only connector must not trigger DP AUX. */
+    assert(!kms_set_hdmi_edid(&dev, mock_connected_mask, edid, len, generation));
+    assert(!sink_caps && !dev.hdmi_link[13].max_tmds_mhz);
+    assert(!sample_drm_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+
+    /* Never program the old sink's link on a reused ID. The queued tail
+     * must check before touching hardware, then release the old hold. */
+    struct nv_rs_kms_head_commit queued = {{
+        .head = 0, .dpy_id = mock_connected_mask, .enable = true,
+        .connector_type = NV_RS_KMS_CONN_HDMI
+    }};
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id));
+    /* The DP refresh sees only plugged DP IDs. HDMI sees both masks. */
+    dev.dp_dpy_mask = BIT(1) | BIT(2);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, BIT(1), BIT(2));
+    assert(refreshed == BIT(1));
+    assert(!kms_commit_head(&dev, &queued) && hw_calls == 1);
+    refreshed = 0;
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0, queued.dpy_id);
+    assert(!refreshed);
+    assert(kms_commit_head(&dev, &queued) == -ESTALE && hw_calls == 1);
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, false, 0));
+    assert(!sample_drm_edid(&dev, queued.dpy_id, edid, sizeof(edid), &len));
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id));
+    mock_connected_mask = 0;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    mock_connected_mask = mock_supported_mask;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!sample_drm_edid(&dev, queued.dpy_id, edid, sizeof(edid), &len));
+    assert(kms_commit_head(&dev, &queued) == -ESTALE && hw_calls == 1);
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, false, 0));
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id));
+    assert(!kms_commit_head(&dev, &queued) && hw_calls == 2);
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, false, 0));
+
+    /* A different DRM sample on the same connection must wait for
+     * the submitted flips. It cannot revoke either of their holds. */
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id));
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id));
+    assert(!kms_drm_get_edid(&dev, queued.dpy_id, edid, sizeof(edid), &len, &generation));
+    assert(kms_set_hdmi_edid(&dev, queued.dpy_id, NULL, 0, generation));
+    assert(kms_hold_hdmi(&dev, queued.dpy_id, true, queued.dpy_id) == -EBUSY);
+    assert(!kms_commit_head(&dev, &queued) && hw_calls == 3);
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, false, 0));
+    assert(sink_caps == 5 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    assert(!kms_commit_head(&dev, &queued) && hw_calls == 4);
+    assert(!kms_hold_hdmi(&dev, queued.dpy_id, false, 0));
+    assert(!sink_caps && !dev.hdmi_link[13].max_tmds_mhz);
+    assert(!sample_drm_edid(&dev, queued.dpy_id, edid, sizeof(edid), &len));
+
+    /* A rejected HDMI clear must never authorize the raw NVKMS EDID
+     * path on a slot that has since been reclassified as DisplayPort. */
+    assert(sink_caps == 5 && dev.hdmi_link[13].max_tmds_mhz == 600);
+    sink_error = 0x56;
+    mock_connector = NV_RS_KMS_CONN_DP;
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(!sink_caps && !dev.hdmi_link[13].max_tmds_mhz);
+    sink_error = 0;
+    u32 before_read = sink_calls;
+    assert(!kms_get_edid(&dev, mock_connected_mask, edid, sizeof(edid), &len));
+    assert(len && !sink_caps && !dev.hdmi_link[13].max_tmds_mhz);
+    assert(!kms_drm_query_connectors(&dev, conns, 4, &count));
+    assert(sink_calls == before_read + 1 && !sink_caps);
 
     /* 1. Minor C3Z5J + Arch Trivial: Disconnect retires absent-sink DPCD bits (sink + fec_ready)
      * while PRESERVING source-side dsc_teardown_fec_mask! */
     kms_dp_mark_dsc_cleanup(&dev, 0x2000U, 0x2000U, 0x2000U);
     mock_connected_mask = 0x0000U;
     mock_interleave_arm_cleanup = false;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_drm_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_ready_mask == 0U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U && kms_dp_pending_dsc_mask(&dev) == 0x2000U);
     assert(dev.dsc_disconnected_mask == 0x2000U);
@@ -3383,14 +4315,14 @@ int main(void) {{
     /* 2. Concurrent DSC cleanup armed AFTER probe_gen snapshot (during GET_CONNECT_STATE) must survive! */
     mock_connected_mask = 0x0000U;
     mock_interleave_arm_cleanup = true;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_drm_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0x2000U);
     assert(dev.dsc_teardown_fec_ready_mask == 0x2000U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U);
 
     /* 3. Next non-interleaved disconnect probe retires sink + fec_ready while keeping GPU FEC bit. */
     mock_interleave_arm_cleanup = false;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_drm_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_ready_mask == 0U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U && dev.dsc_disconnected_mask == 0x2000U);
 
@@ -3466,7 +4398,8 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "disconnect_gen_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-pthread", "-x", "c", "-", "-x", "none",
+                 hdmi_lib(tmp), "-ldl", "-lm", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -3630,6 +4563,7 @@ struct nv_rs_kms_device {{
     u32 dp_dpy_mask;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
+    int hdmi_changed;
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot, hotplug_work;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -3709,7 +4643,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
         d->win_ready[h] = true;
     }}
 }}
-static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a, bool *armed) {{ (void)t;(void)g;(void)z;(void)f;(void)a;
+static int nv_rs_modeset_register_irq_callback_v2(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a, bool *armed) {{ (void)t;(void)g;(void)z;(void)f;(void)a;
     if (probe_channels)
         ++irq_calls;
     if (armed)
@@ -4256,6 +5190,7 @@ typedef int32_t s32;
 
 #define __KERNEL__
 #define __iomem
+#define smp_load_acquire(p) (*(p))
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_CONN_DP   1U
 #define NV_RS_KMS_CONN_HDMI 2U
@@ -4321,7 +5256,6 @@ static u32 warnings;
 static int nv_rs_kms_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
-static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 /* One register, the armed surface of a window: it reads as non-zero until poll_sleeps reaches armed_until. */
 static const void *armed_reg;
 static u32 armed_until, poll_sleeps;
@@ -4340,7 +5274,9 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
+{hdmi_abi()}
 struct nv_rs_kms_head_state {{
+    struct nv_rs_hdmi_output hw_hdmi;
     u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
@@ -4357,7 +5293,9 @@ struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     int commit_lock; u32 h_client;
-    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
+    u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads, hdmi_changed;
+    int conn_probe_lock;
+    struct {{ u32 revoked; }} hdmi;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
     void __iomem *disp_bar0;
     bool notify_ready;
@@ -4372,7 +5310,7 @@ struct nv_rs_kms_head_commit {{
     u32 src_x, src_y, src_w, src_h;
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr;
-    u8 tearing;
+    u8 tearing, hdmi_modeset;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -4392,6 +5330,10 @@ static bool mock_link_train_dsc = false;
 static bool mock_teardown_ok = true;
 static int mock_validate_mode_rc = 0;
 static u32 core_idle_waits, hdmi_packet_calls, audio_enable_calls, audio_enable_idle_waits;
+#define atomic_read(v) (*(v))
+static bool frl_fault;
+static u32 hdmi_depth = 8, hdmi_enable_calls, trained_rate;
+static u32 enable_hpd, train_hpd;
 static u32 detach_kickoff_calls = 0, link_train_calls = 0, pwr_on_calls = 0, pwr_off_calls = 0, teardown_calls = 0;
 static struct nv_rs_modeset_dma_buf *win_pb_watch;
 static struct {{ u32 m, d, put; }} win_log[32]; /* put: the PUT that covers the method */
@@ -4426,9 +5368,13 @@ static int kms_validate_mode_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
                                     u32 connector_type, u32 sor_index,
                                         const struct nv_rs_kms_mode_timings *mode,
                                         const struct nv_rs_kms_dp_sink *sink,
-                                        bool is_10bpc) {{
-        u64 pclk_hz;
-        (void)dpy_id; (void)connector_type; (void)sor_index; (void)sink; (void)is_10bpc;
+                                        bool is_10bpc, bool confirmed_only, struct nv_rs_hdmi_output *hdmi) {{
+    u64 pclk_hz;
+    (void)dpy_id; (void)sor_index; (void)sink; (void)is_10bpc; (void)confirmed_only;
+    if (hdmi && connector_type == NV_RS_KMS_CONN_HDMI) {{
+        hdmi->bpc = hdmi_depth;
+        hdmi->frl_rate = hdmi_depth == 10 ? 3 : 0;
+    }}
     if (!dev || !mode || mode->pixel_clock_khz == 0U ||
         mode->hdisplay == 0U || mode->vdisplay == 0U)
         return -EINVAL;
@@ -4448,6 +5394,7 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
         win_room = n;
     return mock_make_room_ok && (pb == win_pb_watch ? mock_win_room_ok : mock_core_room_ok);
 }}
+static u32 window_ctx, window_offset;
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) {{
     if (pb == win_pb_watch) {{
         assert(win_room >= 8U);
@@ -4461,6 +5408,8 @@ static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u
         core_log[m / 4U].n++;
         core_log[m / 4U].d = d;
     }}
+    if (m == NVDISP_WIN_SET_CTX_DMA_ISO0) window_ctx = d;
+    if (m == NVDISP_WIN_SET_OFFSET_ISO0) window_offset = d;
     *put += 8U;
 }}
 static void nvdisp_pb_kickoff(void *c, u32 put) {{
@@ -4473,11 +5422,25 @@ static void nvdisp_pb_kickoff(void *c, u32 put) {{
 static u32 *newer_put; /* another commit sends to this window during the wait */
 static bool nvdisp_pb_wait_idle(void *c, u32 put) {{ (void)c; (void)put; if (newer_put) (*newer_put)++; return mock_idle_ok; }}
 static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (void)d; (void)dpy; return fb; }}
-static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
-    (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
+static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 frl_rate) {{
+    (void)d; (void)dpy;
+    if (ct == NV_RS_KMS_CONN_HDMI && frl_rate)
+        return NVDISP_SOR_PROTO_HDMI_FRL;
+    return NVDISP_SOR_PROTO_DP_A;
 }}
-static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{ (void)d; (void)dpy; (void)on; }}
-static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
+static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on) {{
+    (void)dpy;
+    if (on) {{
+        hdmi_enable_calls++;
+        d->hdmi_changed |= enable_hpd;
+    }}
+}}
+static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 rate) {{
+    (void)dpy;
+    trained_rate = rate;
+    d->hdmi_changed |= train_hpd;
+    return !frl_fault;
+}}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)hbase; (void)c; }}
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
@@ -4550,12 +5513,14 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static int ca_secondary_tile(")}
 {extract_block(source, "struct ca_boot_state {", "};")}
 {extract_function(source, "static void ca_restore_boot(")}
+{extract_function(source, "static bool kms_hdmi_hpd_pending(")}
 {extract_function(source, "static int nvdisp_win_resolve_src_rect(")}
 {extract_function(source, "static bool kms_rearm_head_vblank_irq(")}
 {commit_fn}
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *d) {{ (void)d; }}
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
 static void kms_vblank_sem_start(struct nv_rs_kms_head_state *hs) {{ (void)hs; }}
+{extract_function(source, "static int kms_finish_window_clear(")}
 {extract_function(source, "static int kms_commit_head(")}
 
 int main(void) {{
@@ -4804,10 +5769,17 @@ int main(void) {{
                  * for them again, and succeeds only once the surface is gone. */
                 if (step != 0U) {{
                     poll_sleeps = 0U;
+                    const u32 before_retry = dev.core_put;
+                    c.cursor_mem = fb;
+                    c.cursor_w = 64U;
                     assert(kms_commit_head(&dev, &c) == -ETIMEDOUT && win_log_n == 3U && poll_sleeps == 500U);
+                    assert(dev.core_put == before_retry && !dev.heads[0].hw_cursor_w);
                     poll_sleeps = 0U;
                     armed_until = 2U;
                     assert(kms_commit_head(&dev, &c) == 0 && win_log_n == 3U && poll_sleeps == 2U);
+                    assert(dev.heads[0].hw_cursor_w == 64U);
+                    c.cursor_mem = NULL;
+                    c.cursor_w = 0U;
                 }}
                 armed_until = 0xffffffffU;
                 poll_sleeps = 0U;
@@ -4970,6 +5942,7 @@ int main(void) {{
     assert(!hdmi_packet_calls);
     dev.caps.is_gsp_rm = true;
     c.connector_type = NV_RS_KMS_CONN_HDMI;
+    c.hdmi_modeset = 1U;
     c.audio_eld_len = 0U;
     memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
     c.enable = 1U;
@@ -5032,6 +6005,116 @@ int main(void) {{
     mock_rearm_vblank_rc = -ENODEV;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
     assert(!dev.heads[0].vblank_irq_armed);
+    dev.rm_open = false;
+    c.mode.pixel_clock_khz -= 1000U;
+
+    win_pb_watch = NULL;
+    dev.caps.is_gsp_rm = true;
+    c.connector_type = NV_RS_KMS_CONN_HDMI;
+    c.audio_eld_len = 0U;
+    hdmi_enable_calls = hdmi_packet_calls = core_idle_waits = 0U;
+    memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
+    /* Same XB30 surface, mode and display ID. The effective wire depth
+     * changes from TMDS to FRL, then a later probe loses the EDID. */
+    c.enable = 1U; c.hdmi_modeset = 1U;
+    c.fb_format = 10; c.mode.pixel_clock_khz = 497750;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(hdmi_enable_calls == 1 && !trained_rate && hdmi_packet_calls == 1U);
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(hdmi_enable_calls == 1 && hdmi_packet_calls == 1U && core_idle_waits == 1U);
+    hdmi_depth = 10;
+    frl_fault = true;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(!dev.heads[0].hw_active && hdmi_enable_calls == 2 && trained_rate == 3);
+    /* A flip queued before that failure cannot retrain the inactive head. */
+    frl_fault = false;
+    c.hdmi_modeset = 0;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EINVAL);
+    assert(hdmi_enable_calls == 2);
+    c.hdmi_modeset = 1;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(hdmi_enable_calls == 3 && trained_rate == 3);
+    c.hdmi_modeset = 0;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(hdmi_enable_calls == 3);
+    mock_validate_mode_rc = -EINVAL;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EINVAL);
+    assert(hdmi_enable_calls == 3);
+
+    /* A hotplug can arrive inside a sleeping RM call, even with the
+     * probe lock held. Do not send the Core update to the new sink. */
+    mock_validate_mode_rc = 0;
+    c.hdmi_modeset = 1;
+    hdmi_depth = 8;
+    enable_hpd = c.dpy_id;
+    pwr_on_before = pwr_on_calls;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(!dev.heads[0].hw_active && pwr_on_calls == pwr_on_before);
+    u32 put = dev.core_put;
+    dev.hdmi_changed = enable_hpd = trained_rate = 0;
+    hdmi_depth = 10;
+    train_hpd = c.dpy_id;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    assert(trained_rate == 3 && !dev.heads[0].hw_active && dev.core_put == put);
+    assert(pwr_on_calls == pwr_on_before);
+    dev.hdmi_changed = train_hpd = 0;
+    enable_hpd = train_hpd = c.dpy_id << 1;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(dev.heads[0].hw_active && dev.core_put != put);
+
+    /* An update without a programmable surface must leave the old
+     * image in place and report failure before submitting any work. */
+    struct nv_rs_kms_memory memory = {{0}};
+    dev.win_ready[0] = true;
+    dev.win_pb[0].cpu_va = &pb;
+    c.primary_mem = &memory;
+    c.fb_width = 2560; c.fb_height = 1440;
+    c.fb_pitch = 10240;
+    put = dev.core_put;
+    u32 submitted = detach_kickoff_calls, before_win = dev.win_put[0];
+    dev.caps.window_channel_class = 0xc67eU;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    c.primary_mem = NULL;
+    c.primary_dma_addr = 0x10000U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    dev.caps.window_channel_class = 0xc97eU;
+    c.primary_dma_addr = 0;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    c.primary_mem = &memory;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    c.fb_offset = 0x1000U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    c.primary_dma_addr = ~0ULL - 0x7ffU; /* adding fb_offset would wrap to 0x800 */
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    c.fb_offset = 0;
+    c.primary_dma_addr = 15U; /* aligns down to zero */
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    c.fb_offset = 0x1000U;
+    assert(detach_kickoff_calls == submitted && dev.core_put == put && dev.win_put[0] == before_win);
+    c.primary_dma_addr = 0x10000U;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(detach_kickoff_calls > submitted && dev.win_put[0] != before_win);
+    dev.caps.window_channel_class = 0xc67eU;
+    c.primary_dma_addr = 0;
+    memory.rm_ctxdma_handle = 0xabcU;
+    assert(!kms_hw_commit_head(&dev, &c, NULL, NULL));
+    assert(window_ctx == 0xabcU && window_offset == 0x10U);
+
+    /* Removing the primary intentionally clears the Window. Keep the
+     * active HDMI link while the head is still driving its cursor. */
+    c.hdmi_modeset = 0;
+    c.primary_mem = NULL;
+    c.fb_width = c.fb_height = c.fb_offset = 0;
+    win_pb_watch = &dev.win_pb[0];
+    win_log_n = 0U;
+    put = dev.core_put;
+    dev.caps.is_gsp_rm = true;
+    assert(!kms_commit_head(&dev, &c));
+    assert(win_log_n == 3 && !window_ctx && !window_offset);
+    assert(dev.core_put == put && dev.heads[0].hw_hdmi.bpc == 10);
+    assert(!kms_commit_head(&dev, &c) && win_log_n == 3);
+    dev.hdmi.revoked = c.dpy_id;
+    assert(kms_commit_head(&dev, &c) == -ESTALE && win_log_n == 3);
     return 0;
 }}
 """
@@ -5091,7 +6174,9 @@ int main(void) {{
             extract_function(source, "static u64 kms_dp14_uncomp_cap_mbps("),
             extract_function(source, "static u64 kms_dp14_uncomp_cap_bps_margin("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
+            extract_function(source, "static bool ca_use_rgb8("),
             extract_function(source, "static int kms_validate_mode_locked("),
+            extract_function(source, "static int kms_validate_output_bpc_locked("),
         ]
         funcs_code = "\n\n".join(funcs)
         harness = f"""
@@ -5135,10 +6220,17 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
+#define NV_RS_KMS_CONN_HDMI 2U
+{hdmi_abi()}
+#define READ_ONCE(v) (v)
+#define is_power_of_2(n) ((n) && !((n) & ((n) - 1U)))
+static bool ca_rgb8, ca_multi;
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
-    struct {{ u32 core_channel_class, max_sors; }} caps;
+    struct {{ u32 core_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    struct nv_rs_hdmi_link hdmi_link[32], hdmi_edid_link[32];
+    u32 ca_boot_dpy;
     struct nv_rs_kms_dp_sink dp_sink[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
@@ -5165,8 +6257,9 @@ static bool mock_dsc_plan_ok = true;
 static u32 mock_caps_calls = 0U;
 static u32 mock_aux_calls = 0U;
 
-static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
-    (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
+static bool nvdisp_fourcc_is_10bpc(u32 f) {{ return f == 10U; }}
+static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 frl_rate) {{
+    (void)d; (void)dpy; (void)ct; (void)frl_rate; return NVDISP_SOR_PROTO_DP_A;
 }}
 static int nv_rs_modeset_calc_dp_sst_watermark(const u8 *caps, u32 caps_len,
                                                u32 link_bw, u32 lane_count, u64 pclk_hz,
@@ -5279,7 +6372,7 @@ static int validate_cached(struct nv_rs_kms_device *dev, u32 dpy, u32 ct, u32 so
     int rc;
 
     kms_dp_sink_load(dev, dpy, &sink);
-    rc = kms_validate_mode_locked(dev, dpy, ct, sor, mode, &sink, bpc);
+    rc = kms_validate_mode_locked(dev, dpy, ct, sor, mode, &sink, bpc, true, NULL);
     assert(mock_aux_calls == before);
     return rc;
 }}
@@ -5316,6 +6409,54 @@ int main(void) {{
     dev.has_physical_connectors = true;
     dev.caps.core_channel_class = 0xc97dU;
     dev.caps.max_sors = 4U;
+    /* Validate effective HDMI character rate without changing DP policy. */
+    dev.caps.is_gsp_rm = true;
+    struct nv_rs_kms_mode_timings tmds = m_4k120;
+    struct nv_rs_hdmi_output out;
+    tmds.pixel_clock_khz = 594000U;
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EBUSY);
+    /* The selected EDID remains authoritative for discovery and
+     * TEST_ONLY. A failed SET must not authorize 594 MHz programming. */
+    dev.hdmi_edid_link[0].max_tmds_mhz = 600;
+    assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, false, NULL));
+    assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, false, &out));
+    assert(out.bpc == 8 && !out.frl_rate);
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EBUSY);
+    /* A known sink that cannot carry the mode is final. */
+    dev.hdmi_link[0].max_tmds_mhz = 340;
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EINVAL);
+    dev.hdmi_link[0].max_tmds_mhz = 600;
+    dev.hdmi_link[0].dc30 = 1;
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == 0);
+    assert(kms_validate_output_bpc_locked(&dev, 2U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out) == -EBUSY);
+    tmds.pixel_clock_khz = 497750U; /* GA104 XB30 surface, HDMI 2.0, #737 */
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 10, NULL, true, &out) == 0);
+    assert(out.bpc == 8 && !out.frl_rate);
+    dev.hdmi_link[0].max_frl_rate = 3;
+    assert(kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 10, NULL, true, &out) == 0);
+    assert(out.bpc == 10 && out.frl_rate == 2);
+
+    /* Mode enumeration has no framebuffer yet. A sink can accept FRL
+     * even if its TMDS ceiling is below 600 MHz. */
+    dev.hdmi_link[0].max_tmds_mhz = 340;
+    tmds.pixel_clock_khz = 500000U;
+    assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 10, NULL, true, &out));
+    assert(out.bpc == 10 && out.frl_rate == 2);
+    assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out));
+    assert(out.bpc == 8 && out.frl_rate == 2);
+
+    /* Non-GSP does not publish GSP sink limits. Preserve its trainer bands. */
+    dev.caps.is_gsp_rm = false;
+    tmds.pixel_clock_khz = 1188000U;
+    out = (struct nv_rs_hdmi_output){{0}};
+    assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 0, NULL, true, &out));
+    assert(out.bpc == 8 && out.frl_rate == 5);
+    tmds.pixel_clock_khz = 594000U;
+    assert(!kms_validate_output_bpc_locked(&dev, 1U, NV_RS_KMS_CONN_HDMI, 0, &tmds, 10, NULL, true, &out));
+    assert(out.bpc == 10 && out.frl_rate == 3);
+    dev.caps.is_gsp_rm = true;
+    assert(mock_caps_calls == 0U && mock_aux_calls == 0U);
+
     mock_dp_vers = 0x7U;
     mock_uhbr_mask = 0x1U;
     mock_dpcd_01[0] = 0x1eU;
@@ -5478,7 +6619,8 @@ int main(void) {{
             probe = Path(tmp) / "validate_mode_probe"
             subprocess.run(
                 [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c",
-                 f"-I{ROOT / 'kernel-open/nvidia-modeset'}", "-", "-o", probe],
+                 f"-I{ROOT / 'kernel-open/nvidia-modeset'}", "-", "-x", "none",
+                 hdmi_lib(tmp), "-ldl", "-lm", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -6736,6 +7878,8 @@ static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
 static int copy_to_user(void *dst, const void *src, size_t n);
 
+{hdmi_abi()}
+#define smp_load_acquire(p) (*(p))
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
@@ -6759,6 +7903,7 @@ struct nv_rs_kms_head_state {{
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
     struct nv_rs_dp_dsc_plan hw_dsc_plan, pending_dsc_plan;
+    struct nv_rs_hdmi_output hw_hdmi;
 }};
 struct nv_rs_kms_device {{
     int commit_lock;
@@ -6780,7 +7925,7 @@ struct nv_rs_kms_head_commit {{
     u32 src_x, src_y, src_w, src_h;
     u32 head, enable, dpy_id, connector_type, sor_index, fb_width, fb_height, fb_pitch, fb_format, fb_offset;
     u64 fb_modifier, primary_dma_addr;
-    u8 tearing;
+    u8 tearing, hdmi_modeset;
     struct nv_rs_kms_mode_timings mode;
     struct nv_rs_kms_memory *primary_mem, *cursor_mem;
     s32 cursor_x, cursor_y;
@@ -6873,12 +8018,14 @@ static int nv_rs_nvkms_validate_set_lut(u64 a, u32 sz, u32 d, u32 disp, u32 head
 static int nv_rs_nvkms_surface_exists(u64 f, u32 d, u32 s) {{ (void)f; (void)d; (void)s; return 1; }}
 static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
                                           const struct nv_rs_kms_mode_timings *m, u32 fmt,
-                                          bool *out_10bpc) {{
-    (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt;
+                                          bool *out_10bpc, bool confirmed_only,
+                                          struct nv_rs_hdmi_output *hdmi) {{
+    (void)confirmed_only; (void)hdmi; (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt;
     if (out_10bpc)
         *out_10bpc = false;
     return 0;
 }}
+static bool kms_hdmi_hpd_pending(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return false; }}
 static bool nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *c, u32 *xy, u32 *wh) {{
     (void)c; (void)xy; (void)wh; return false;
 }}
@@ -6953,6 +8100,7 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u3
 #define msleep(ms) ((void)(ms))
 static bool ca_multi, ca_rgb8;
 {extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")}
+{extract_function(source, "static void __iomem *kms_hw_window_ctrl(")}
 {extract_function(source, "static bool kms_hw_window_usable(")}
 {extract_function(source, "static void kms_hw_push_window_off(")}
 {extract_function(source, "static void kms_hw_kick_window_update(")}

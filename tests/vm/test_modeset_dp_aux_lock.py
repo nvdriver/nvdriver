@@ -26,7 +26,8 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 
 struct mutex { bool held; };
-static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void check_order(const struct mutex *m);
+static void mutex_lock(struct mutex *m) { check_order(m); assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define __ffs(x) ((u32)__builtin_ctz(x))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
@@ -63,12 +64,18 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 
 struct nv_rs_kms_mode_timings;
 struct nv_rs_dp_dsc_plan;
+struct nv_rs_kms_dp_sink { u32 bw; };
+static struct mutex nv_rs_dp_sink_lock;
 struct nv_rs_kms_device {
     u32 gpu_id, h_client, dp_dpy_mask;
     bool rm_disp_ready, has_physical_connectors;
     struct work_struct hotplug_work;
-    atomic_t hotplug_dpy_mask;
+    atomic_t hotplug_dpy_mask, hotplug_plug_mask, hdmi_changed;
+    struct { bool is_gsp_rm; } caps;
+    struct { u32 connected; } hdmi;
     struct mutex conn_probe_lock, dp_aux_lock[32];
+    struct nv_rs_kms_dp_sink dp_sink[32];
+    u32 dp_sink_gen[32];
 };
 struct nv0073_specific_get_edid_v2_params { u32 display_id, buffer_size; u8 edid_buffer[2048]; };
 static const u8 nv_rs_virtual_edid[128];
@@ -76,6 +83,12 @@ static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) { (vo
 
 /* The sequence of `dpy` holds that output's lock and no other. */
 static struct nv_rs_kms_device dev;
+/* EDID reads and HDMI commits take dp_aux_lock under conn_probe_lock, never the reverse. */
+static void check_order(const struct mutex *m) {
+    for (u32 bit = 0; m == &dev.conn_probe_lock && bit < 32U; bit++)
+        assert(!dev.dp_aux_lock[bit].held);
+}
+static int kms_dp_sink_index(u32 dpy) { return is_power_of_2(dpy) ? (int)__ffs(dpy) : -1; }
 static u32 sequences, seen_mask;
 static bool gpu_asleep;
 static void in_sequence(u32 dpy) {
@@ -157,31 +170,44 @@ int main(void) {
     /* An output is training: the callback returns without a sequence, and two plugs merge into one run. */
     sequences = seen_mask = 0U;
     mutex_lock(&dev.dp_aux_lock[13]);
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U);
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0801U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U, 0U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0801U, 0U);
     assert(sequences == 0U && broadcasts == 0U && drm_events == 0U);
     mutex_unlock(&dev.dp_aux_lock[13]);
     run_work();
     assert(sequences == 2U && seen_mask == 0x2800U); /* bit 0 is not DisplayPort */
     assert(broadcasts == 1U && drm_events == 1U && event_mask == 0x2801U);
 
-    /* An unplug has an empty plug mask: no refresh, but both listeners hear of it. */
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0U);
+    /* An unplug: no refresh, but both listeners hear of it. */
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0U, 0x2000U);
     run_work();
-    assert(sequences == 2U && broadcasts == 2U && drm_events == 2U && event_mask == 0U);
+    assert(sequences == 2U && broadcasts == 2U && drm_events == 2U && event_mask == 0x2000U);
 
     /* Plugs around a system suspend wait for the GPU, and run once after it has resumed. */
     sequences = seen_mask = 0U;
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U, 0U);
     gpu_asleep = true;
     run_work();
-    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0800U);
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x0800U, 0U);
     run_work();
     assert(dev.hotplug_work.pending && sequences == 0U && broadcasts == 2U && drm_events == 2U);
     gpu_asleep = false;
     run_work();
     assert(!dev.hotplug_work.pending && sequences == 2U && seen_mask == 0x2800U);
     assert(broadcasts == 3U && drm_events == 3U && event_mask == 0x2800U);
+
+    /* A refresh publishes with its AUX lock held, and a newer sample supersedes it. */
+    struct nv_rs_kms_dp_sink slot = { 30U };
+    u32 gen = kms_dp_sink_bump_obs_locked(&dev, 13U);
+    mutex_lock(&dev.dp_aux_lock[13]);
+    kms_dp_sink_store(&dev, 0x2000U, &slot, gen);
+    assert(dev.dp_sink[13].bw == 30U);
+    slot.bw = 20U;
+    dev.dp_sink_gen[13] = 0xffffffffU;
+    assert(kms_dp_sink_bump_obs_locked(&dev, 13U) == 1U); /* 0 means no observation */
+    kms_dp_sink_store(&dev, 0x2000U, &slot, 0xffffffffU);
+    assert(dev.dp_sink[13].bw == 30U);
+    mutex_unlock(&dev.dp_aux_lock[13]);
 
     for (u32 bit = 0; bit < 32U; bit++)
         assert(!dev.dp_aux_lock[bit].held);
@@ -197,6 +223,8 @@ class DpAuxLockTests(unittest.TestCase):
         funcs = [extract_function(source, signature) for signature in (
             "static struct mutex *kms_dp_aux_mutex(",
             "static int kms_get_edid(",
+            "static u32 kms_dp_sink_bump_obs_locked(",
+            "static void kms_dp_sink_store(",
             "static bool kms_dp_teardown_dsc_gsp(",
             "static bool kms_train_dp_link_gsp(",
             "static void kms_dp_refresh_sink_caps_gsp(",

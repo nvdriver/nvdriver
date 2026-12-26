@@ -220,7 +220,8 @@ struct nv_rs_kms_head_state {
     u32 dpy_id, flip_seq;
     atomic64_t hw_vblank_seq;
 };
-struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
+#define NV_RS_KMS_CONN_HDMI 2U
+struct nv_rs_kms_head_commit { u32 head, dpy_id, connector_type; u8 enable; int mode; };
 struct nv_rs_kms_device {
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     struct list_head vblank_sem_list;
@@ -229,8 +230,11 @@ struct nv_rs_kms_device {
     u32 num_heads, h_client, gpu_id;
     bool rm_open;
     bool has_physical_connectors;
-    struct mutex commit_lock;
+    struct { bool is_gsp_rm; } caps;
+    struct { u32 revoked; } hdmi;
+    struct mutex commit_lock, conn_probe_lock;
 };
+static bool kms_hdmi_hpd_pending(struct nv_rs_kms_device *dev, u32 dpy_id) { (void)dev; (void)dpy_id; return false; }
 struct nv_rs_kms_device_slot {
     bool in_use;
     u32 handle;
@@ -281,14 +285,14 @@ static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) { (void)hs; }
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) { (void)dev; }
 #define __iomem
+#define kms_finish_window_clear(d,c) 0
+#define kms_wait_window(d,c,p,o) true
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *commit,
                               void **ctrl, u32 *put)
 {
     (void)dev; (void)commit; (void)ctrl; (void)put;
     return 0;
 }
-static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) { (void)ctrl; (void)put; return true; }
-static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void *ctrl) { (void)dev; (void)ctrl; return true; }
 
 static u8 map_buf[256];
 static u8 map_is_vidmem;

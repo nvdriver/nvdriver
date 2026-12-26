@@ -44,6 +44,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/workqueue.h>
 
 #ifdef NV_RS_HAVE_LINUX_APERTURE_H
 #include <linux/aperture.h>
@@ -53,6 +54,7 @@
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_state_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
@@ -72,6 +74,7 @@
 #include <drm/drm_prime.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_syncobj.h>
+#include <drm/drm_sysfs.h>
 #include <drm/drm_vblank.h>
 
 #ifdef NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H
@@ -434,16 +437,30 @@ struct nv_rs_drm_file_priv {
 	u64 unique_id;
 };
 
+struct nv_rs_drm_scanout {
+	struct drm_framebuffer *primary;
+	struct drm_framebuffer *cursor;
+	/* A Window clear can follow an unacknowledged immediate flip.
+	 * Core may already have selected another cursor (SD-38, SD-53). */
+	struct drm_framebuffer *off_cursor;
+	bool off_pending;
+};
+
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
 	struct mutex cursor_lock;
+	struct nv_rs_drm_scanout scanout; /* last confirmed, under cursor_lock */
+	struct nv_rs_drm_scanout timed_out; /* Window submitted, completion unknown */
 	u32 hw_cursor_fb_id;
 };
 
 struct nv_rs_drm_connector {
 	struct drm_connector base;
 	struct drm_encoder encoder;
+	spinlock_t signal_lock; /* keeps the SOR and signal type from the same probe */
+	struct work_struct hdmi_status_work;
+	bool hdmi_failed; /* completion of the previous commit, not the submitted state */
 	struct nv_rs_kms_connector_info info;
 #ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 	bool edid_has_audio;
@@ -4185,6 +4202,95 @@ typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
 typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
 #endif
 
+/* A force-detect may reclassify a connector between swap_state and
+ * the nonblocking tail. Keep routing and pin ownership with the commit. */
+struct nv_rs_drm_signal {
+	u32 type;
+	u32 sor_index;
+};
+
+struct nv_rs_drm_commit {
+	nv_rs_drm_atomic_state_t base;
+	struct nv_rs_drm_signal signal[NV_RS_KMS_MAX_CONNECTORS];
+	struct nv_rs_drm_scanout retired[NV_RS_KMS_MAX_HEADS];
+	struct nv_rs_drm_scanout retired_timeout[NV_RS_KMS_MAX_HEADS];
+	u32 checked_signals;
+	u32 hdmi_retry; /* displays checked against the selected EDID */
+	u32 hdmi_pins;
+	bool captured;
+	bool hdmi_modeset;
+};
+
+static struct nv_rs_drm_commit *nv_rs_to_commit(nv_rs_drm_atomic_state_t *state)
+{
+	return container_of(state, struct nv_rs_drm_commit, base);
+}
+
+static struct nv_rs_drm_signal nv_rs_drm_signal(struct nv_rs_drm_connector *conn)
+{
+	struct nv_rs_drm_signal sig;
+
+	spin_lock(&conn->signal_lock);
+	sig.type = conn->info.type;
+	sig.sor_index = conn->info.sor_index;
+	spin_unlock(&conn->signal_lock);
+	return sig;
+}
+
+/* Compare against the previous submitted state. With nonblocking
+ * commits the hardware may still be scanning out an older frame. */
+struct nv_rs_drm_crtc_state {
+	struct drm_crtc_state base;
+	struct nv_rs_hdmi_output hdmi;
+	u32 hdmi_fb_format;
+};
+
+static inline struct nv_rs_drm_crtc_state *nv_rs_crtc_state(struct drm_crtc_state *state)
+{
+	return container_of(state, struct nv_rs_drm_crtc_state, base);
+}
+
+static nv_rs_drm_atomic_state_t *nv_rs_state_alloc(struct drm_device *dev)
+{
+	struct nv_rs_drm_commit *commit = kzalloc(sizeof(*commit), GFP_KERNEL);
+	int rc;
+
+	if (!commit)
+		return NULL;
+#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
+	rc = drm_atomic_commit_init(dev, &commit->base);
+#else
+	rc = drm_atomic_state_init(dev, &commit->base);
+#endif
+	if (rc) {
+		kfree(commit);
+		return NULL;
+	}
+	return &commit->base;
+}
+
+static void nv_rs_state_clear(nv_rs_drm_atomic_state_t *state)
+{
+	nv_rs_to_commit(state)->captured = false;
+	nv_rs_to_commit(state)->checked_signals = 0;
+	nv_rs_to_commit(state)->hdmi_retry = 0;
+#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
+	drm_atomic_commit_default_clear(state);
+#else
+	drm_atomic_state_default_clear(state);
+#endif
+}
+
+static void nv_rs_state_free(nv_rs_drm_atomic_state_t *state)
+{
+#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
+	drm_atomic_commit_default_release(state);
+#else
+	drm_atomic_state_default_release(state);
+#endif
+	kfree(nv_rs_to_commit(state));
+}
+
 static u64 nv_rs_drm_current_start_time(void)
 {
 	struct task_struct *leader;
@@ -4275,6 +4381,9 @@ static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *nv_dev,
 	return ret < 0 ? (int)ret : 0;
 }
 
+static int nv_rs_drm_commit_checked(struct drm_device *dev,
+				     nv_rs_drm_atomic_state_t *state, bool nonblock);
+
 static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 				   nv_rs_drm_atomic_state_t *state,
 				   bool nonblock)
@@ -4336,7 +4445,7 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 	 * update that just moves the cursor stays unsynchronised. */
 	if (!state->async_update)
 		state->legacy_cursor_update = false;
-	return drm_atomic_helper_commit(dev, state, nonblock);
+	return nv_rs_drm_commit_checked(dev, state, nonblock);
 }
 
 /* With the firmware DP connected every active secondary requires the
@@ -4354,8 +4463,18 @@ static int nv_rs_drm_atomic_check(struct drm_device *dev,
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	u32 i, boot, dpy, sides, active = 0, assigned = 0;
-	int ret = drm_atomic_helper_check(dev, state);
+	struct nv_rs_drm_commit *commit = nv_rs_to_commit(state);
+	int ret;
 
+	commit->checked_signals = 0;
+	commit->hdmi_retry = 0;
+	commit->hdmi_modeset = false;
+	ret = drm_atomic_helper_check(dev, state);
+	/* The plane check can discover a new link requirement after the
+	 * helper's modeset pass. Include the affected planes and connectors
+	 * before core enforces DRM_MODE_ATOMIC_ALLOW_MODESET. */
+	if (!ret && commit->hdmi_modeset)
+		ret = drm_atomic_helper_check_modeset(dev, state);
 	if (ret)
 		return ret;
 	for (i = 0; i < nv_dev->num_heads; i++) {
@@ -4408,6 +4527,9 @@ static const struct drm_mode_config_funcs nv_rs_mode_config_funcs = {
 	.fb_create     = nv_rs_fb_create,
 	.atomic_check  = nv_rs_drm_atomic_check,
 	.atomic_commit = nv_rs_drm_atomic_commit,
+	.atomic_state_alloc = nv_rs_state_alloc,
+	.atomic_state_clear = nv_rs_state_clear,
+	.atomic_state_free = nv_rs_state_free,
 };
 
 /* ---- Planes ---- */
@@ -4686,7 +4808,10 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 
 	if (!crtc_state)
 		return 0;
-	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
+	if (crtc_state->async_flip &&
+	    (drm_atomic_crtc_needs_modeset(crtc_state) ||
+	     READ_ONCE(to_nv_crtc(crtc)->timed_out.primary) ||
+	     READ_ONCE(to_nv_crtc(crtc)->timed_out.off_pending)))
 		return -EINVAL;
 	if (!crtc_state->enable)
 		return 0;
@@ -4715,8 +4840,17 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				return -EINVAL;
 		}
 		if (kms && nv_kms.validate_mode) {
+			struct nv_rs_drm_commit *commit = nv_rs_to_commit(state);
+			struct drm_crtc_state *old = drm_atomic_get_old_crtc_state(state, crtc);
+			struct nv_rs_hdmi_output hdmi = { 0 };
+			struct nv_rs_drm_signal signal = { 0 };
+			u32 dpy_id = 0U, ci;
 			u32 fb_format = 0U, old_fb_format = 0U;
-			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state);
+			bool hdmi_failed = false;
+			bool same_output;
+			int rc;
+			bool need_validate = drm_atomic_crtc_needs_modeset(crtc_state) ||
+					  (old && nv_rs_crtc_state(old)->hdmi.bpc);
 
 			if (crtc->primary) {
 				struct drm_plane_state *ps =
@@ -4735,31 +4869,73 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				if (fb_format != old_fb_format)
 					need_validate = true;
 			}
-			if (need_validate) {
-				struct nv_rs_kms_mode_timings tm;
-				u32 dpy_id = 0U, conn_type = 0U, sor_index = 0U, ci;
+			for (ci = 0; ci < nv_dev->num_connectors; ci++) {
+				struct nv_rs_drm_connector *conn = &nv_dev->connectors[ci];
 
-				for (ci = 0; ci < nv_dev->num_connectors; ci++) {
-					struct nv_rs_drm_connector *nv_conn =
-						&nv_dev->connectors[ci];
-					struct drm_connector_state *cs =
-						drm_atomic_get_new_connector_state(
-							state, &nv_conn->base);
-
-					if (!cs)
-						cs = nv_conn->base.state;
-					if (cs && cs->crtc == crtc) {
-						dpy_id = nv_conn->info.dpy_id;
-						conn_type = nv_conn->info.type;
-						sor_index = nv_conn->info.sor_index;
-						break;
-					}
+				if (!(crtc_state->connector_mask & drm_connector_mask(&conn->base)))
+					continue;
+				dpy_id = conn->info.dpy_id;
+				hdmi_failed = READ_ONCE(conn->hdmi_failed);
+				if (commit->captured) {
+					signal = commit->signal[ci];
+				} else {
+					signal = nv_rs_drm_signal(conn);
+					commit->signal[ci] = signal;
+					commit->checked_signals |= BIT(ci);
 				}
-				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
-				if (nv_kms.validate_mode(kms, dpy_id, conn_type,
-							 sor_index, &tm, fb_format) != 0)
-					return -EINVAL;
+				break;
 			}
+			/* A Window clear leaves the head active. Keep checking
+			 * the same source depth through cursor-only updates. */
+			if (signal.type == NV_RS_KMS_CONN_HDMI && !fb_format && old && old->active)
+				fb_format = nv_rs_crtc_state(old)->hdmi_fb_format;
+			nv_rs_crtc_state(crtc_state)->hdmi_fb_format =
+				signal.type == NV_RS_KMS_CONN_HDMI ? fb_format : 0;
+			/* Only the sink can have changed since this output was accepted.
+			 * -EBUSY asks the compositor to retry, -EINVAL faults the request. */
+			same_output = commit->captured ||
+				(signal.type == NV_RS_KMS_CONN_HDMI && old && old->active &&
+				 !drm_atomic_crtc_needs_modeset(crtc_state) &&
+				 fb_format == nv_rs_crtc_state(old)->hdmi_fb_format);
+			/* HDMI limits can change under a same-format page flip.
+			 * Its selector is local, with no RM or AUX round trip. */
+			if (need_validate || signal.type == NV_RS_KMS_CONN_HDMI) {
+				struct nv_rs_kms_mode_timings tm;
+
+				/* If RM refused deep colour, the active link may
+				 * still carry this surface at RGB8. Page flips
+				 * cannot upgrade the link or retry SET without
+				 * modeset permission (stock divergence SD-37).
+				 * Only the initial check consults allow_modeset. */
+				bool confirmed_only = commit->captured ||
+					crtc_state->async_flip || !state->allow_modeset;
+
+				nv_rs_drm_mode_to_kms_timings(&crtc_state->adjusted_mode, &tm);
+				rc = nv_kms.validate_mode(kms, dpy_id, signal.type,
+							  signal.sor_index, &tm, fb_format,
+							  confirmed_only, &hdmi);
+				if (rc)
+					return same_output ? -EBUSY : rc;
+				if (!confirmed_only && signal.type == NV_RS_KMS_CONN_HDMI)
+					commit->hdmi_retry |= dpy_id;
+			}
+			if (old && !drm_atomic_crtc_needs_modeset(crtc_state) &&
+			    (nv_rs_crtc_state(old)->hdmi.bpc != hdmi.bpc ||
+			     nv_rs_crtc_state(old)->hdmi.frl_rate != hdmi.frl_rate ||
+			     nv_rs_crtc_state(old)->hdmi.source_10bpc != hdmi.source_10bpc ||
+			     (signal.type == NV_RS_KMS_CONN_HDMI && hdmi_failed))) {
+				/* A tearing flip cannot retrain. If the held recheck
+				 * discovers the change, it is too late to expand this
+				 * transaction. Fail before swapping any state. */
+				if (same_output && (crtc_state->async_flip || commit->captured ||
+						    !state->allow_modeset))
+					return -EBUSY;
+				if (crtc_state->async_flip)
+					return -EINVAL;
+				crtc_state->mode_changed = true;
+				commit->hdmi_modeset = true;
+			}
+			nv_rs_crtc_state(crtc_state)->hdmi = hdmi;
 		}
 	}
 	return 0;
@@ -4777,11 +4953,200 @@ static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 	return ret;
 }
 
+/* New CRTC states and the connector IDs assigned at device setup stay
+ * stable across swap_state. A live connector->state may already point at
+ * the next commit by the time the worker finishes this one. */
+static int nv_rs_drm_capture_signals(struct nv_rs_drm_device *nv_dev,
+				     nv_rs_drm_atomic_state_t *state,
+				     u32 *mask, u32 *heads)
+{
+	struct nv_rs_drm_commit *commit = nv_rs_to_commit(state);
+	u32 i, ci;
+
+	*mask = 0;
+	*heads = 0;
+	if (!nv_dev || state->async_update)
+		return 0;
+	for (ci = 0; ci < nv_dev->num_connectors; ++ci) {
+		struct nv_rs_drm_signal sig = nv_rs_drm_signal(&nv_dev->connectors[ci]);
+		struct nv_rs_drm_signal checked = commit->signal[ci];
+
+		/* A forced detect can reclassify a dual-mode port after
+		 * validation. In particular, changing HDMI to DP here would
+		 * skip the hold and submit a route we never checked. */
+		if ((commit->checked_signals & BIT(ci)) &&
+		    (sig.type == NV_RS_KMS_CONN_HDMI || checked.type == NV_RS_KMS_CONN_HDMI) &&
+		    (sig.type != checked.type || sig.sor_index != checked.sor_index))
+			return -EBUSY;
+		commit->signal[ci] = sig;
+	}
+	commit->captured = true;
+	for (i = 0; i < nv_dev->num_heads; ++i) {
+		struct drm_crtc_state *cs = drm_atomic_get_new_crtc_state(
+			state, &nv_dev->crtcs[i].base);
+
+		if (!cs || !cs->active)
+			continue;
+		for (ci = 0; ci < nv_dev->num_connectors; ++ci) {
+			struct nv_rs_drm_connector *conn = &nv_dev->connectors[ci];
+
+			if (commit->signal[ci].type == NV_RS_KMS_CONN_HDMI &&
+			    (cs->connector_mask & drm_connector_mask(&conn->base))) {
+				*mask |= conn->info.dpy_id;
+				*heads |= BIT(i);
+			}
+		}
+	}
+	return 0;
+}
+
+static void nv_rs_drm_release_hdmi(struct drm_device *dev, nv_rs_drm_atomic_state_t *state)
+{
+	struct nv_rs_drm_commit *commit = nv_rs_to_commit(state);
+	struct nv_rs_kms_device *kms;
+	u32 mask = commit->hdmi_pins;
+	int idx;
+
+	if (!mask)
+		return;
+	commit->hdmi_pins = 0;
+	kms = nv_rs_kms_enter(to_nv_drm_dev(dev), &idx);
+	if (kms)
+		nv_kms.hold_hdmi(kms, mask, false, 0);
+	nv_rs_kms_exit(idx);
+}
+
+/* Check again before swapping state, while the submitter can still receive
+ * an error. Hold only the sink IDs across the commit. The helper may put
+ * GEM objects that wait for kms_detached, so leave SRCU before calling it
+ * and acquire a fresh section for release in the tail or error path. */
+static int nv_rs_drm_commit_checked(struct drm_device *dev,
+				     nv_rs_drm_atomic_state_t *state, bool nonblock)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct nv_rs_drm_commit *commit = nv_rs_to_commit(state);
+	u32 heads, mask;
+	int rc;
+
+	rc = nv_rs_drm_capture_signals(nv_dev, state, &mask, &heads);
+	if (rc)
+		return rc;
+	if (mask) {
+		struct nv_rs_kms_device *kms;
+		int idx;
+
+		kms = nv_rs_kms_enter(nv_dev, &idx);
+		rc = kms ? nv_kms.hold_hdmi(kms, mask, true, commit->hdmi_retry) : -ENODEV;
+		if (!rc)
+			commit->hdmi_pins = mask;
+		for (; !rc && heads; heads &= heads - 1) {
+			struct drm_crtc *crtc = &nv_dev->crtcs[__ffs(heads)].base;
+
+			rc = nv_rs_crtc_atomic_check_kms(crtc, state, kms);
+		}
+		nv_rs_kms_exit(idx);
+	}
+	if (!rc)
+		rc = drm_atomic_helper_commit(dev, state, nonblock);
+	if (rc) {
+		nv_rs_drm_release_hdmi(dev, state);
+		commit->captured = false;
+	}
+	return rc;
+}
+
 static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 				     nv_rs_drm_atomic_state_t *state)
 {
 	(void)state;
 	drm_crtc_vblank_on(crtc);
+}
+
+static void nv_rs_put_scanout(struct nv_rs_drm_scanout *fb)
+{
+	if (fb->primary)
+		drm_framebuffer_put(fb->primary);
+	if (fb->cursor)
+		drm_framebuffer_put(fb->cursor);
+	if (fb->off_cursor)
+		drm_framebuffer_put(fb->off_cursor);
+	*fb = (struct nv_rs_drm_scanout){ 0 };
+}
+
+/* Under cursor_lock. DRM can retire its old plane states after a rejected
+ * HDMI flip even though the Window and cursor still fetch the old surfaces.
+ * Like R580 nvUpdateSurfacesFlipRefCount, keep references for the actual
+ * scanout, independent of the requested state (stock divergence SD-38).
+ * Release them after the replacing commit's flip_done outside KMS SRCU. */
+static int nv_rs_crtc_submit(struct nv_rs_drm_crtc *crtc, nv_rs_drm_atomic_state_t *state,
+			     struct nv_rs_kms_device *kms, const struct nv_rs_kms_head_commit *commit,
+			     struct drm_framebuffer *primary, struct drm_framebuffer *cursor,
+			     const struct nv_rs_drm_connector *conn)
+{
+	struct nv_rs_drm_scanout *old = &crtc->scanout;
+	struct nv_rs_drm_scanout *pending = &crtc->timed_out;
+	int rc, tries;
+
+	/* The helper may have waited for an earlier flip after our last
+	 * check. Even if that flip left the hardware timing unchanged,
+	 * recovery requires a modeset (stock divergence SD-38). */
+	if (conn && commit->connector_type == NV_RS_KMS_CONN_HDMI &&
+	    !commit->hdmi_modeset && READ_ONCE(conn->hdmi_failed))
+		return -EINVAL;
+	/* One unresolved immediate update per head. Recheck under
+	 * cursor_lock in case the timeout followed atomic_check. */
+	if (commit->tearing && (pending->primary || pending->off_pending))
+		return -EINVAL;
+
+	for (tries = 0; tries < 3; tries++) {
+		rc = nv_kms.commit_head(kms, commit);
+		if (rc != -EBUSY)
+			break;
+		usleep_range(1000, 2000);
+	}
+	if (rc) {
+		/* kms_commit_head returns -ETIMEDOUT after Window kickoff.
+		 * GET not reaching PUT does not cancel the update. Keep both
+		 * possible scanouts through recovery (stock divergence SD-38). */
+		if (rc == -ETIMEDOUT && commit->tearing && primary) {
+			drm_framebuffer_get(primary);
+			if (cursor)
+				drm_framebuffer_get(cursor);
+			pending->cursor = cursor;
+			WRITE_ONCE(pending->primary, primary);
+		} else if (rc == -ETIMEDOUT && commit->enable && !primary && !pending->off_pending) {
+			/* KMS sends one clear until the next surface. On a
+			 * repeated timeout it has not submitted another cursor. */
+			if (cursor)
+				drm_framebuffer_get(cursor);
+			pending->off_cursor = cursor;
+			WRITE_ONCE(pending->off_pending, true);
+		}
+		return rc;
+	}
+
+	/* A later successful commit without a primary has now waited for
+	 * the earlier clear to take effect too (SD-53). */
+	if (pending->primary || pending->off_pending) {
+		nv_rs_to_commit(state)->retired_timeout[crtc->head] = *pending;
+		WRITE_ONCE(pending->primary, NULL);
+		WRITE_ONCE(pending->off_pending, false);
+		pending->cursor = NULL;
+		pending->off_cursor = NULL;
+	}
+	if (primary == old->primary && cursor == old->cursor)
+		return 0;
+	if (primary)
+		drm_framebuffer_get(primary);
+	if (cursor)
+		drm_framebuffer_get(cursor);
+	/* A modeset may disable and re-enable in the same commit. The
+	 * enable sees an empty scanout and must keep the disable's refs. */
+	if (old->primary || old->cursor)
+		nv_rs_to_commit(state)->retired[crtc->head] = *old;
+	old->primary = primary;
+	old->cursor = cursor;
+	return 0;
 }
 
 static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
@@ -4791,22 +5156,15 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct nv_rs_kms_head_commit commit;
 
-	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
 	if (kms) {
-		int rc = 0, tries;
+		int rc;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
-		commit.enable = 0;
-		for (tries = 0; tries < 3; tries++) {
-			rc = nv_kms.commit_head(kms, &commit);
-			if (rc != -EBUSY)
-				break;
-			usleep_range(1000, 2000);
-		}
+		rc = nv_rs_crtc_submit(nv_crtc, state, kms, &commit, NULL, NULL, NULL);
 		if (rc != 0)
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
@@ -4875,8 +5233,8 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
 	u32 ver, baseline_len, copy_len;
 
 	if (nv_conn->info.internal ||
-	    (nv_conn->info.type != NV_RS_KMS_CONN_HDMI &&
-	     nv_conn->info.type != NV_RS_KMS_CONN_DP))
+	    (commit->connector_type != NV_RS_KMS_CONN_HDMI &&
+	     commit->connector_type != NV_RS_KMS_CONN_DP))
 		return;
 #ifdef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
 	if (!conn->display_info.has_audio)
@@ -4906,7 +5264,7 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
 	/* Stock nvkms-hdmi.c:FillELDBuffer sets Conn_Type (bits [3:2]) and
 	 * Port_ID bytes 8..11 = displayId LE for HDA pin/device correlation. */
 	commit->audio_eld[5] = (commit->audio_eld[5] & ~0x0cU) |
-		((nv_conn->info.type == NV_RS_KMS_CONN_DP) ? (1U << 2) : 0U);
+		((commit->connector_type == NV_RS_KMS_CONN_DP) ? (1U << 2) : 0U);
 	commit->audio_eld[8]  = (u8)(commit->dpy_id & 0xffU);
 	commit->audio_eld[9]  = (u8)((commit->dpy_id >> 8) & 0xffU);
 	commit->audio_eld[10] = (u8)((commit->dpy_id >> 16) & 0xffU);
@@ -4920,6 +5278,59 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
 	commit->audio_max_freq = nv_rs_eld_max_freq_code(commit->audio_eld, copy_len);
 }
 
+/* The atomic caller can hold connection_mutex while waiting for flip_done.
+ * Publish link status outside the commit and use the latest result if a
+ * successful modeset overtook the failure. */
+static void nv_rs_hdmi_status_work(struct work_struct *work)
+{
+	struct nv_rs_drm_connector *conn =
+		container_of(work, struct nv_rs_drm_connector, hdmi_status_work);
+	struct drm_device *dev = conn->base.dev;
+	bool bad;
+	int idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return;
+	bad = READ_ONCE(conn->hdmi_failed);
+	drm_connector_set_link_status_property(&conn->base,
+					       bad ? DRM_LINK_STATUS_BAD : DRM_LINK_STATUS_GOOD);
+	if (bad && READ_ONCE(conn->hdmi_failed))
+		drm_sysfs_hotplug_event(dev);
+	drm_dev_exit(idx);
+}
+
+static void nv_rs_crtc_finish_flip(struct drm_crtc *crtc, struct drm_crtc_state *state,
+				    struct nv_rs_drm_connector *conn, int rc, bool hdmi)
+{
+	struct drm_pending_vblank_event *event = state->event;
+	bool failed = hdmi && rc;
+	unsigned long flags;
+
+	if (conn && (failed || (!rc && drm_atomic_crtc_needs_modeset(state) &&
+				READ_ONCE(conn->hdmi_failed)))) {
+		WRITE_ONCE(conn->hdmi_failed, failed);
+		schedule_work(&conn->hdmi_status_work);
+	}
+	if (!event)
+		return;
+
+	/* After swap_state the flip event must retire even on failure. It
+	 * has no errno field. Fail OUT_FENCE_PTR before DRM signals it and
+	 * notify event-only clients via link-status and a hotplug uevent
+	 * (stock divergence SD-38). */
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (failed && event->base.fence)
+		dma_fence_set_error(event->base.fence, rc);
+	if (failed || (state->async_flip && !rc))
+		drm_crtc_send_vblank_event(crtc, event);
+	else if (drm_crtc_vblank_get(crtc) == 0)
+		drm_crtc_arm_vblank_event(crtc, event);
+	else
+		drm_crtc_send_vblank_event(crtc, event);
+	state->event = NULL;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
 static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					nv_rs_drm_atomic_state_t *state,
 					struct nv_rs_kms_device *kms)
@@ -4927,9 +5338,8 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct nv_rs_drm_connector *active_conn = NULL;
 	struct nv_rs_kms_head_commit commit;
-	unsigned long flags;
-
 	int commit_rc = 0;
 
 	if (kms && crtc_state && crtc_state->active) {
@@ -4941,15 +5351,21 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
+		commit.hdmi_modeset = drm_atomic_crtc_needs_modeset(crtc_state);
 
 		/* Resolve active connector's dpy_id, signal type, and SOR index. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
 			struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[ci];
 
-			if (nv_conn->base.state && nv_conn->base.state->crtc == crtc) {
+			if (crtc_state->connector_mask & drm_connector_mask(&nv_conn->base)) {
+				const struct nv_rs_drm_commit *req = nv_rs_to_commit(state);
+				struct nv_rs_drm_signal sig = req->captured ?
+					req->signal[ci] : nv_rs_drm_signal(nv_conn);
+
+				active_conn = nv_conn;
 				commit.dpy_id = nv_conn->info.dpy_id;
-				commit.connector_type = nv_conn->info.type;
-				commit.sor_index = nv_conn->info.sor_index;
+				commit.connector_type = sig.type;
+				commit.sor_index = sig.sor_index;
 				nv_rs_fill_commit_audio_eld(nv_conn, &commit);
 				break;
 			}
@@ -4965,6 +5381,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.mode.vsync_end = crtc_state->adjusted_mode.vsync_end;
 		commit.mode.vtotal = crtc_state->adjusted_mode.vtotal;
 		commit.mode.flags = crtc_state->adjusted_mode.flags;
+		commit.fb_format = nv_rs_crtc_state(crtc_state)->hdmi_fb_format;
 		if (ps && ps->fb) {
 			struct nv_rs_drm_fb *nv_fb = to_nv_fb(ps->fb);
 
@@ -5016,45 +5433,30 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
-		{
-			int tries;
-
-			for (tries = 0; tries < 3; tries++) {
-				commit_rc = nv_kms.commit_head(kms, &commit);
-				if (commit_rc != -EBUSY)
-					break;
-				usleep_range(1000, 2000);
-			}
-			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
-			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
-					     commit.primary_mem ? commit.primary_mem->handle_id : 0,
-					     crtc_state ? crtc_state->async_flip : 0, commit_rc);
-			if (commit_rc == 0) {
-				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
-					   (commit.cursor_mem && cs && cs->fb) ?
-					   cs->fb->base.id : 0);
-			} else {
-				/* Force subsequent cursor moves through a full commit
-				 * until hardware programming succeeds again. */
-				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
-				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
-						    commit.head, commit_rc);
-			}
+		commit_rc = nv_rs_crtc_submit(nv_crtc, state, kms, &commit,
+					       ps ? ps->fb : NULL, commit.cursor_mem ? cs->fb : NULL,
+					       active_conn);
+		/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
+		nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
+				     commit.primary_mem ? commit.primary_mem->handle_id : 0,
+				     crtc_state ? crtc_state->async_flip : 0, commit_rc);
+		if (commit_rc == 0) {
+			WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
+				   (commit.cursor_mem && cs && cs->fb) ?
+				   cs->fb->base.id : 0);
+		} else {
+			/* Force subsequent cursor moves through a full commit
+			 * until hardware programming succeeds again. */
+			WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+			pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
+					    commit.head, commit_rc);
 		}
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	if (crtc_state && crtc_state->event) {
-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip && commit_rc == 0)
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		else if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
-		else
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		crtc_state->event = NULL;
-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	}
+	if (crtc_state)
+		nv_rs_crtc_finish_flip(crtc, crtc_state, active_conn, commit_rc,
+				       active_conn && commit.connector_type == NV_RS_KMS_CONN_HDMI);
 }
 
 /* nv_rs_crtc_atomic_flush_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for */
@@ -5074,16 +5476,50 @@ static const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs = {
 	.atomic_flush   = nv_rs_crtc_atomic_flush,
 };
 
+#ifdef NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE
+static struct drm_crtc_state *nv_rs_crtc_create_state(struct drm_crtc *crtc)
+{
+	struct nv_rs_drm_crtc_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
+
+	if (!state)
+		return ERR_PTR(-ENOMEM);
+	__drm_atomic_helper_crtc_state_init(&state->base, crtc);
+	return &state->base;
+}
+#else
+static void nv_rs_crtc_reset(struct drm_crtc *crtc)
+{
+	struct nv_rs_drm_crtc_state *state = kzalloc(sizeof(*state), GFP_KERNEL);
+
+	if (crtc->state)
+		drm_atomic_helper_crtc_destroy_state(crtc, crtc->state);
+	__drm_atomic_helper_crtc_reset(crtc, state ? &state->base : NULL);
+}
+#endif
+
+static struct drm_crtc_state *nv_rs_crtc_duplicate_state(struct drm_crtc *crtc)
+{
+	struct nv_rs_drm_crtc_state *state;
+
+	if (!crtc->state)
+		return NULL;
+	state = kmemdup(nv_rs_crtc_state(crtc->state), sizeof(*state), GFP_KERNEL);
+	if (!state)
+		return NULL;
+	__drm_atomic_helper_crtc_duplicate_state(crtc, &state->base);
+	return &state->base;
+}
+
 static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
 	.destroy                = drm_crtc_cleanup,
 #if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
-	.atomic_create_state    = drm_atomic_helper_crtc_create_state,
+	.atomic_create_state    = nv_rs_crtc_create_state,
 #else
-	.reset                  = drm_atomic_helper_crtc_reset,
+	.reset                  = nv_rs_crtc_reset,
 #endif
-	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+	.atomic_duplicate_state = nv_rs_crtc_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
 	.enable_vblank          = nv_rs_crtc_enable_vblank,
 	.disable_vblank         = nv_rs_crtc_disable_vblank,
@@ -5117,50 +5553,70 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 				    struct nv_rs_kms_device *kms)
 {
 	struct nv_rs_drm_connector *nv_conn = to_nv_conn(connector);
+	const struct drm_property_blob *blob = NULL;
+	u32 id = nv_conn->info.dpy_id, attempt;
 	u8 *edid_buf;
-	u32 edid_len = 0;
 	int count = 0;
 
 	edid_buf = kzalloc(NV_RS_KMS_EDID_MAX_BYTES, GFP_KERNEL);
-	if (edid_buf && kms &&
-	    nv_kms.get_edid(kms, nv_conn->info.dpy_id,
-			    edid_buf, NV_RS_KMS_EDID_MAX_BYTES, &edid_len) == 0 &&
-	    edid_len >= 128) {
+	for (attempt = 0; attempt < 2; attempt++) {
+		u64 generation = 0;
+		u32 len = 0;
+		bool valid;
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-		struct nv_rs_edid_ctx ctx = { .buf = edid_buf, .len = edid_len };
-		const struct drm_edid *drm_edid =
-			drm_edid_read_custom(connector, nv_rs_edid_read_block, &ctx);
+		struct nv_rs_edid_ctx ctx;
+		const struct drm_edid *edid;
+#endif
 
-		drm_edid_connector_update(connector, drm_edid);
-		if (drm_edid) {
-			count = drm_edid_connector_add_modes(connector);
-			drm_edid_free(drm_edid);
-		}
-#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
-		nv_conn->edid_has_audio = drm_edid &&
-			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
-			drm_detect_monitor_audio((const struct edid *)edid_buf);
-#endif
-#else
-		drm_connector_update_edid_property(connector, (const struct edid *)edid_buf);
-		count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
-#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
-		nv_conn->edid_has_audio =
-			edid_len >= (1U + (u32)edid_buf[0x7e]) * 128U &&
-			drm_detect_monitor_audio((const struct edid *)edid_buf);
-#endif
-#endif
-	} else {
-		/* A connected output may have lost its EDID since the previous probe. */
+		if (kms && nv_kms.get_edid(kms, id, edid_buf, NV_RS_KMS_EDID_MAX_BYTES,
+					    &len, &generation))
+			len = 0;
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-		drm_edid_connector_update(connector, NULL);
+		/* A firmware override can succeed even when the DDC read fails. */
+		ctx.buf = edid_buf;
+		ctx.len = len;
+		edid = drm_edid_read_custom(connector, nv_rs_edid_read_block, &ctx);
+		if (edid && !drm_edid_connector_update(connector, edid))
+			blob = connector->edid_blob_ptr;
+		else
+			drm_edid_connector_update(connector, NULL);
 #else
-		drm_connector_update_edid_property(connector, NULL);
+		/* These helpers trust the extension count. Keep the base block's checksum. */
+		if (len >= 128 && edid_buf[0x7e] > len / 128 - 1) {
+			edid_buf[0x7f] += edid_buf[0x7e] - (len / 128 - 1);
+			edid_buf[0x7e] = len / 128 - 1;
+		}
+		if (len >= 128 && !drm_connector_update_edid_property(connector,
+								(const struct edid *)edid_buf))
+			blob = connector->edid_blob_ptr;
+		else
+			drm_connector_update_edid_property(connector, NULL);
 #endif
-#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
-		nv_conn->edid_has_audio = false;
+		/* A reconnect during the firmware lookup may reuse id. Publish
+		 * and add modes only for a sample of the same sink. */
+		valid = !kms || nv_kms.set_hdmi_edid(kms, id, blob ? blob->data : NULL,
+						     blob ? blob->length : 0, generation);
+#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+		if (!valid)
+			drm_edid_connector_update(connector, NULL);
+		else if (blob)
+			count = drm_edid_connector_add_modes(connector);
+		drm_edid_free(edid);
+#else
+		if (!valid)
+			drm_connector_update_edid_property(connector, NULL);
+		else if (blob)
+			count = drm_add_edid_modes(connector, (struct edid *)edid_buf);
 #endif
+		if (valid)
+			break;
+		blob = NULL;
 	}
+#ifndef NV_RS_HAVE_DRM_DISPLAY_INFO_HAS_AUDIO
+	nv_conn->edid_has_audio = blob && blob->length >= 128 &&
+		blob->length >= (1U + ((const u8 *)blob->data)[0x7e]) * 128U &&
+		drm_detect_monitor_audio((const struct edid *)blob->data);
+#endif
 	kfree(edid_buf);
 
 	if (count == 0) {
@@ -5198,8 +5654,10 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 				for (i = 0; i < count; i++) {
 					if (conns[i].dpy_id == nv_conn->info.dpy_id) {
 						nv_conn->info.connected = conns[i].connected;
+						spin_lock(&nv_conn->signal_lock);
 						nv_conn->info.sor_index = conns[i].sor_index;
 						nv_conn->info.type = conns[i].type;
+						spin_unlock(&nv_conn->signal_lock);
 						break;
 					}
 				}
@@ -5252,11 +5710,12 @@ static enum drm_mode_status nv_rs_conn_mode_valid_kms(
 		return MODE_CLOCK_HIGH;
 	if (kms && nv_kms.validate_mode) {
 		struct nv_rs_kms_mode_timings tm;
+		struct nv_rs_drm_signal sig = nv_rs_drm_signal(nv_conn);
 
 		nv_rs_drm_mode_to_kms_timings(mode, &tm);
 		if (nv_kms.validate_mode(kms, nv_conn->info.dpy_id,
-					 nv_conn->info.type, nv_conn->info.sor_index,
-					 &tm, 0U) != 0)
+					 sig.type, sig.sor_index,
+					 &tm, 0U, false, NULL) != 0)
 			return MODE_CLOCK_HIGH;
 	}
 	return MODE_OK;
@@ -5280,10 +5739,16 @@ static const struct drm_connector_helper_funcs nv_rs_conn_helper_funcs = {
 	.mode_valid = nv_rs_conn_mode_valid,
 };
 
+static void nv_rs_conn_destroy(struct drm_connector *connector)
+{
+	cancel_work_sync(&to_nv_conn(connector)->hdmi_status_work);
+	drm_connector_cleanup(connector);
+}
+
 static const struct drm_connector_funcs nv_rs_conn_funcs = {
 	.detect                 = nv_rs_conn_detect,
 	.fill_modes             = drm_helper_probe_single_connector_modes,
-	.destroy                = drm_connector_cleanup,
+	.destroy                = nv_rs_conn_destroy,
 	.reset                  = drm_atomic_helper_connector_reset,
 	.atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
 	.atomic_destroy_state   = drm_atomic_helper_connector_destroy_state,
@@ -5314,6 +5779,8 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 {
 	struct drm_device *dev = old_state->dev;
+	struct nv_rs_drm_commit *commit = nv_rs_to_commit(old_state);
+	u32 head;
 
 	drm_atomic_helper_commit_modeset_disables(dev, old_state);
 	drm_atomic_helper_commit_modeset_enables(dev, old_state);
@@ -5322,6 +5789,11 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 	drm_atomic_helper_fake_vblank(old_state);
 	drm_atomic_helper_commit_hw_done(old_state);
 	drm_atomic_helper_wait_for_flip_done(dev, old_state);
+	nv_rs_drm_release_hdmi(dev, old_state);
+	for (head = 0; head < ARRAY_SIZE(commit->retired); head++) {
+		nv_rs_put_scanout(&commit->retired[head]);
+		nv_rs_put_scanout(&commit->retired_timeout[head]);
+	}
 	drm_atomic_helper_cleanup_planes(dev, old_state);
 }
 
@@ -5442,6 +5914,8 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 				       ? DRM_MODE_ENCODER_DAC
 				       : DRM_MODE_ENCODER_TMDS;
 
+		spin_lock_init(&nv_conn->signal_lock);
+		INIT_WORK(&nv_conn->hdmi_status_work, nv_rs_hdmi_status_work);
 		nv_conn->info = conns[i];
 		nv_conn->encoder.possible_crtcs = 0;
 		for (order = 0; order < nv_dev->num_heads; order++)
@@ -5702,6 +6176,7 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 {
 	struct nv_rs_kms_device *kms = nv_dev->kms_dev;
 	struct nv_rs_gem_object *nv_gem, *next;
+	u32 head;
 
 	if (!kms)
 		return;
@@ -5732,6 +6207,12 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 	/* a GEM object freed meanwhile waited for this before it looked at its KMS memory */
 	complete_all(&nv_dev->kms_detached);
 	nv_kms.close_device(kms);
+	/* Failed shutdown may have left a scanout. SRCU is drained and
+	 * the last GEM put can no longer wait for this detach. */
+	for (head = 0; head < nv_dev->num_heads; head++) {
+		nv_rs_put_scanout(&nv_dev->crtcs[head].scanout);
+		nv_rs_put_scanout(&nv_dev->crtcs[head].timed_out);
+	}
 }
 
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,

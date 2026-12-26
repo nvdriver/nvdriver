@@ -717,8 +717,9 @@ pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
 /// Registers a hotplug (`1`), vblank (`2`), or RG-line (`3`) display IRQ callback. A vblank registration succeeds
 /// also on a GPU that cannot raise the interrupt, so that a device open does not depend on it; `out_armed` (may be
 /// null) tells the caller whether the GPU raises it.
+/// The v2 symbol keeps old two-argument hotplug callbacks out.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback(
+pub unsafe extern "C" fn nv_rs_modeset_register_irq_callback_v2(
     kind: u32,
     gpu_id: u32,
     head_or_dpy_mask: u32,
@@ -880,6 +881,8 @@ unsafe fn dispatch_irq_locked(
     extra_unplug_mask: u32,
     vblank_edges: Option<u64>,
 ) -> u32 {
+    // SAFETY: the guard protects slot lookup and the in-flight references
+    // keep the registered callback and its data live after the guard drops.
     unsafe {
         let mut batch = [IrqDispatchItem::default(); 4];
         let mut vb_batch =
@@ -981,8 +984,15 @@ unsafe fn dispatch_irq_locked(
         let mut i = 0;
         while i < count {
             if batch[i].callback_fn != 0 {
-                let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
-                cb(batch[i].user_data, head_or_dpy);
+                if ev == DispIrqEventKind::Hotplug {
+                    // SAFETY: v2 hotplug slots register kms_hotplug_irq_trampoline
+                    // with this ABI. The in-flight count pins the slot through the call.
+                    let cb: extern "C" fn(usize, u32, u32) = core::mem::transmute(batch[i].callback_fn);
+                    cb(batch[i].user_data, head_or_dpy, extra_unplug_mask);
+                } else {
+                    let cb: extern "C" fn(usize, u32) = core::mem::transmute(batch[i].callback_fn);
+                    cb(batch[i].user_data, head_or_dpy);
+                }
             }
             IRQ_SLOT_INFLIGHT[batch[i].slot as usize].fetch_sub(1, Ordering::Release);
             i += 1;
@@ -3400,6 +3410,91 @@ static mut NVKMS_SWAP_GROUPS: nv_rs_core::nvkms::state::SwapGroupRegistry =
 static mut NVKMS_DISP_CTRL: nv_rs_core::nvkms::state::DisplayControlState =
     nv_rs_core::nvkms::state::DisplayControlState::new();
 
+// SAFETY: callers supply either NULL or a readable EDID for the duration
+// of their FFI call. Never borrow more than NV_RS_KMS_EDID_MAX_BYTES.
+unsafe fn edid_bytes<'a>(edid: *const u8, len: u32) -> &'a [u8] {
+    if edid.is_null() || len == 0 {
+        return &[];
+    }
+    // SAFETY: the caller guarantees len readable bytes, the cap only shortens the borrow.
+    unsafe { core::slice::from_raw_parts(edid, (len as usize).min(2048)) }
+}
+
+// The adapter holds conn_probe_lock across each mutable borrow and
+// the associated RM submission. The lockless mode check uses a separate
+// four-byte link published with WRITE_ONCE after the RM acknowledgement.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_hotplug(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    changed: u32,
+) {
+    sinks.hotplug(changed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_probe(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    present: u32,
+    classified: u32,
+    hdmi: u32,
+) {
+    sinks.probe(present, classified, hdmi);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_hdmi_sink(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    dpy_id: u32,
+    edid: *const u8,
+    edid_len: u32,
+    core_class: u32,
+    generation: u64,
+) -> bool {
+    // SAFETY: the adapter borrows a live DRM property blob for the
+    // duration of this call, or passes NULL to invalidate the sample.
+    let bytes = unsafe { edid_bytes(edid, edid_len) };
+    sinks.edid(dpy_id, bytes, core_class, generation)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_retry(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    mask: u32,
+) {
+    sinks.retry_pending(mask);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_hold(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    mask: u32,
+    acquire: bool,
+    probed: bool,
+) -> i32 {
+    sinks.hold(mask, acquire, probed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_finish(
+    sinks: &mut nv_rs_core::nvkms::hdmi::HdmiSinks,
+    dpy_id: u32,
+    accepted: bool,
+) -> nv_rs_core::nvkms::modes::HdmiLink {
+    sinks.finish(dpy_id, accepted)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_hdmi_mode_output(
+    link: nv_rs_core::nvkms::modes::HdmiLink,
+    pixel_khz: u32,
+    hdisplay: u32,
+    htotal: u32,
+    prefer_10: bool,
+    gsp: bool,
+) -> nv_rs_core::nvkms::modes::HdmiOutput {
+    link.output(pixel_khz, prefer_10, gsp.then_some((hdisplay, htotal)))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     edid: *const u8,
@@ -3410,12 +3505,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_mode_from_edid(
     if out_timing.is_null() {
         return nv_rs_core::nvkms::EINVAL;
     }
-    let slice = if edid.is_null() || edid_len == 0 {
-        &[][..]
-    } else {
-        let n = (edid_len as usize).min(2048);
-        unsafe { core::slice::from_raw_parts(edid, n) }
-    };
+    // SAFETY: the caller keeps the EDID buffer alive through mode selection.
+    let slice = unsafe { edid_bytes(edid, edid_len) };
+    // SAFETY: the checked output points at an exclusive C timing record.
     let out = unsafe { &mut *out_timing };
     nv_rs_core::nvkms::modes::validate_mode_index_from_edid(slice, mode_index, out)
 }
@@ -3447,7 +3539,9 @@ pub unsafe extern "C" fn nv_rs_nvkms_edid_name(
     if edid.is_null() || edid_len < 128 || out_name.is_null() || out_cap == 0 {
         return 0;
     }
-    let slice = unsafe { core::slice::from_raw_parts(edid, (edid_len as usize).min(2048)) };
+    // SAFETY: the caller keeps the EDID buffer alive through name extraction.
+    let slice = unsafe { edid_bytes(edid, edid_len) };
+    // SAFETY: the caller provides out_cap writable bytes disjoint from the EDID.
     let dst = unsafe { core::slice::from_raw_parts_mut(out_name, (out_cap as usize).min(128)) };
     nv_rs_core::nvkms::modes::extract_edid_monitor_name(slice, dst) as u32
 }
@@ -4437,7 +4531,7 @@ mod tests {
         let register = |gpu_id: u32, armed: *mut bool| {
             // SAFETY: `armed` is null or points to a live `bool`; `no_op` has the callback's signature.
             let slot = unsafe {
-                nv_rs_modeset_register_irq_callback(VBLANK, gpu_id, 0, 0, no_op as *const () as usize, 0, armed)
+                nv_rs_modeset_register_irq_callback_v2(VBLANK, gpu_id, 0, 0, no_op as *const () as usize, 0, armed)
             };
             // SAFETY: `slot` was just registered here and nothing dispatches to it.
             assert!(slot >= 0 && unsafe { nv_rs_modeset_unregister_irq_callback(slot as u32) });

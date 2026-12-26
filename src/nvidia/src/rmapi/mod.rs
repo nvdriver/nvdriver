@@ -39,7 +39,7 @@ pub mod escape;
 pub mod event;
 pub mod gpu;
 mod gv100_clock_steps;
-mod hdmi_frl;
+pub(crate) mod hdmi_frl;
 pub mod kepler470_abi;
 mod kepler470_tables;
 pub mod l2_layout;

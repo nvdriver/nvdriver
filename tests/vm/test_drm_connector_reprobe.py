@@ -22,7 +22,13 @@ enum drm_connector_status { connector_status_connected, connector_status_disconn
 struct nv_rs_kms_connector_info { u32 dpy_id, connected, sor_index, type; };
 struct nv_rs_drm_device { void *kms_dev; };
 struct drm_connector { struct nv_rs_drm_device *dev; };
-struct nv_rs_drm_connector { struct drm_connector base; struct nv_rs_kms_connector_info info; };
+struct nv_rs_drm_connector {
+    struct drm_connector base;
+    struct nv_rs_kms_connector_info info;
+    int signal_lock;
+};
+#define spin_lock(p) do { assert(!*(p)); *(p) = 1; } while (0)
+#define spin_unlock(p) do { assert(*(p)); *(p) = 0; } while (0)
 #define to_nv_conn(c) ((struct nv_rs_drm_connector *)(c))
 #define to_nv_drm_dev(d) (d)
 #define kcalloc(n, s, flags) calloc(n, s)

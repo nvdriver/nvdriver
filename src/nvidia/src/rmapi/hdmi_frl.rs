@@ -15,6 +15,41 @@ fn units(n: u32) -> Scalar {
     Scalar::from(n)
 }
 
+/// R580 _nv002453kms tries each link rate in order, requiring both the
+/// video and audio results from 0x7302a8. Use the same line arithmetic
+/// here without a round trip to RM. Standalone KMS has no negotiated
+/// audio format, so use the C671 uncompressed fallback (48 kHz stereo).
+#[inline(never)]
+pub(crate) fn rgb_rate(pixel_khz: u32, active: u32, total: u32, bpc: u32, max_rate: u8) -> u32 {
+    if active == 0 || total <= active || pixel_khz == 0 || !(1..=6).contains(&max_rate) {
+        return 0;
+    }
+    let mut input = [0u8; 40];
+    put_u32(&mut input, 8, pixel_khz.div_ceil(10));
+    put_u32(&mut input, 12, total);
+    put_u32(&mut input, 16, active);
+    put_u32(&mut input, 20, bpc);
+    // RGB and LPCM are both encoded as zero.
+    put_u32(&mut input, 32, 2);
+    put_u32(&mut input, 36, 48);
+    for rate in 1..=max_rate {
+        // _nv002546kms forwards both three-lane rates to 0x73029a.
+        let (lanes, gbps) = match rate {
+            1 => (3, 3),
+            2 => (3, 6),
+            _ => (4, u32::from(rate) * 2),
+        };
+        put_u32(&mut input, 0, lanes);
+        put_u32(&mut input, 4, gbps);
+        let mut result = [0u8; 36];
+        Line::new(&input, false).uncompressed(&input, &mut result);
+        if result[12] != 0 && result[9] != 0 {
+            return u32::from(rate);
+        }
+    }
+    0
+}
+
 /// _nv025539rm. Offsets in individual calculations are relative to the
 /// input and result, which are disjoint substructures of the packet.
 #[inline(never)]

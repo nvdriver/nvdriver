@@ -22,10 +22,13 @@ MOCK = r"""
 
 typedef uint8_t u8;
 typedef uint32_t u32;
+typedef uint64_t u64;
 #define NV_RS_KMS_EDID_MAX_BYTES 256
 #define GFP_KERNEL 0
 struct nv_rs_drm_device { void *kms_dev; };
+struct drm_property_blob { const void *data; size_t length; };
 struct drm_connector {
+    struct drm_property_blob blob, *edid_blob_ptr;
     struct nv_rs_drm_device *dev;
     u8 edid_bytes[NV_RS_KMS_EDID_MAX_BYTES];
     size_t edid_size;
@@ -51,8 +54,13 @@ static bool audio_edid = true;
 static u32 length = 2 * EDID_BLOCK_BYTES;
 #define kzalloc(n, flags) (alloc_fails ? NULL : calloc(1, (n)))
 #define kfree free
-static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
+static u64 sample;
+static int replacements;
+static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len, u64 *generation)
 {
+    *generation = ++sample;
+    if (!buf)
+        return -ENOMEM;
     memset(buf, 0, capacity);
     *len = length;
     buf[0] = marker;
@@ -63,7 +71,22 @@ static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
     }
     return read_error;
 }
-static struct { int (*get_edid)(void *, u32, u8 *, u32, u32 *); } nv_kms = { get_edid };
+static int published, update_fails;
+static bool set_hdmi_edid(void *dev, u32 id, const u8 *bytes, u32 len, u64 generation)
+{
+    assert(dev && id == 4 && generation == sample);
+    if (replacements) {
+        --replacements;
+        ++marker;
+        return false;
+    }
+    published = bytes && len >= 128 ? bytes[0] : 0;
+    return true;
+}
+static struct {
+    int (*get_edid)(void *, u32, u8 *, u32, u32 *, u64 *);
+    bool (*set_hdmi_edid)(void *, u32, const u8 *, u32, u64);
+} nv_kms = { get_edid, set_hdmi_edid };
 
 struct edid { u8 bytes[EDID_BLOCK_BYTES]; };
 static bool drm_detect_monitor_audio(const struct edid *edid)
@@ -75,18 +98,24 @@ static bool drm_detect_monitor_audio(const struct edid *edid)
 
 static int update_edid_blob(struct drm_connector *c, const u8 *bytes, size_t size)
 {
+    if (update_fails && bytes)
+        return -ENOMEM;
     assert(size <= sizeof(c->edid_bytes));
     if (c->edid_size != size || (size > 0 && memcmp(c->edid_bytes, bytes, size) != 0)) {
         memset(c->edid_bytes, 0, sizeof(c->edid_bytes));
         if (size > 0)
             memcpy(c->edid_bytes, bytes, size);
         c->edid_size = size;
+        c->blob.data = c->edid_bytes;
+        c->blob.length = size;
+        c->edid_blob_ptr = size ? &c->blob : NULL;
         c->blob_updates++;
     }
     return 0;
 }
 
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+static int override, bad_checksum;
 struct drm_edid {
     u8 bytes[NV_RS_KMS_EDID_MAX_BYTES];
     size_t size;
@@ -99,7 +128,12 @@ static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
 
     (void)c;
     memset(&edid, 0, sizeof(edid));
-    if (read_block(ctx, edid.bytes, 0, EDID_BLOCK_BYTES))
+    if (override) {
+        edid.bytes[0] = override;
+        edid.size = EDID_BLOCK_BYTES;
+        return &edid;
+    }
+    if (bad_checksum || read_block(ctx, edid.bytes, 0, EDID_BLOCK_BYTES))
         return NULL;
     edid.size = EDID_BLOCK_BYTES;
     ext_count = edid.bytes[EDID_EXTENSION_COUNT];
@@ -118,6 +152,7 @@ static int drm_edid_connector_update(struct drm_connector *c, const struct drm_e
 #define drm_edid_connector_add_modes(c) mode_count
 #define drm_edid_free(e) ((void)(e))
 #else
+static u8 block_sum(const u8 *b) { u8 s = 0; for (int i = 0; i < EDID_BLOCK_BYTES; i++) s += b[i]; return s; }
 static int drm_connector_update_edid_property(struct drm_connector *c, const struct edid *e)
 {
     const u8 *bytes = (const u8 *)e;
@@ -126,6 +161,7 @@ static int drm_connector_update_edid_property(struct drm_connector *c, const str
     if (!bytes)
         return update_edid_blob(c, NULL, 0);
     blocks = 1U + (size_t)bytes[EDID_EXTENSION_COUNT];
+    assert(blocks * EDID_BLOCK_BYTES <= length && block_sum(bytes) == (u8)(marker + 1));
     return update_edid_blob(c, bytes, blocks * EDID_BLOCK_BYTES);
 }
 #define drm_add_edid_modes(c, e) mode_count
@@ -142,11 +178,13 @@ static void check(struct drm_connector *c, int modes, int blob_marker, int updat
                   int fallback, bool has_audio)
 {
     preferred_fallback = 0;
+    published = -1;
     assert(nv_rs_conn_get_modes(c) == modes);
     assert((c->edid_size ? c->edid_bytes[0] : 0) == blob_marker);
     if (c->edid_size >= 2 * EDID_BLOCK_BYTES && length >= 2 * EDID_BLOCK_BYTES)
         assert((c->edid_bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) == (audio_edid ? CTA_BASIC_AUDIO : 0));
     assert(c->blob_updates == updates);
+    assert(published == (c->dev->kms_dev ? blob_marker : -1));
     assert(preferred_fallback == fallback);
     assert(to_nv_conn(c)->edid_has_audio == has_audio);
 }
@@ -154,7 +192,7 @@ static void check(struct drm_connector *c, int modes, int blob_marker, int updat
 int main(void)
 {
     struct nv_rs_drm_device dev = { .kms_dev = (void *)1 };
-    struct nv_rs_drm_connector out = { .base.dev = &dev };
+    struct nv_rs_drm_connector out = { .base.dev = &dev, .info.dpy_id = 4 };
     struct drm_connector *c = &out.base;
 
     check(c, 3, 42, 1, 0, true);
@@ -172,7 +210,7 @@ int main(void)
     check(c, 3, 43, 5, 0, true);
     /* Advertised CTA extension outside the reported length: drm_edid_read_custom fails
      * block 1 with -ENODATA and returns NULL (clearing the blob and falling back); the
-     * legacy path receives a zero-filled block 1 and clears edid_has_audio via edid_len. */
+     * legacy path publishes only complete blocks, with the original checksum sum. */
     length = EDID_BLOCK_BYTES;
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
     check(c, 2, 0, 6, 1, false);
@@ -180,6 +218,7 @@ int main(void)
 #else
     check(c, 3, 43, 6, 0, false);
     assert(c->edid_bytes[CTA_FLAGS] == 0);
+    assert(c->edid_size == EDID_BLOCK_BYTES && !c->edid_bytes[EDID_EXTENSION_COUNT]);
 #endif
     length = 2 * EDID_BLOCK_BYTES;
     check(c, 3, 43, 7, 0, true);
@@ -201,6 +240,32 @@ int main(void)
     check(c, 3, 43, 11, 0, true);
     dev.kms_dev = NULL;
     check(c, 2, 0, 12, 1, false);
+    dev.kms_dev = (void *)1;
+    update_fails = 1;
+    check(c, 2, 0, 12, 1, false);
+    update_fails = 0;
+#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+    override = 61;
+    check(c, 3, 61, 13, 0, false);
+    read_error = -ENODATA;
+    check(c, 3, 61, 13, 0, false);
+    read_error = 0;
+    override = 0;
+    bad_checksum = 1;
+    check(c, 2, 0, 14, 1, false);
+    bad_checksum = 0;
+#endif
+    /* Discard a sample raced by a replacement. Two consecutive swaps
+     * must leave neither an EDID property nor modes from a stale sink. */
+    replacements = 1;
+    check(c, 3, 44, c->blob_updates + 3, 0, true);
+    replacements = 2;
+    u64 before = sample;
+    published = -1;
+    preferred_fallback = 0;
+    assert(nv_rs_conn_get_modes(c) == 2);
+    assert(sample == before + 2 && !c->edid_blob_ptr && published == -1);
+    assert(preferred_fallback && !out.edid_has_audio);
     return 0;
 }
 """

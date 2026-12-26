@@ -3724,7 +3724,7 @@ const _: () = {
 mod tests {
     use super::*;
 
-    /// The C side passes these numbers (`nv_rs_modeset_register_irq_callback`,
+    /// The C side passes these numbers (`nv_rs_modeset_register_irq_callback_v2`,
     /// `nv_rs_modeset_dispatch_irq`), and the registry stores `kind as u32`.
     #[test]
     fn disp_irq_event_kind_values_are_pinned_and_decode_back() {
