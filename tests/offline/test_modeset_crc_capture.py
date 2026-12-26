@@ -188,8 +188,8 @@ class CrcCapture(unittest.TestCase):
         source = SOURCE.read_text()
         defines = "".join(re.findall(r"^#define NVDISP_\w+ .*\n", source, re.M))
         self.run_c(COMMON + defines + CAPTURE + "".join(cut(source, name) for name in (
-            "kms_notifier_wait", "kms_core_notifier_finished", "kms_crc_notifier_done", "kms_core_update_sync",
-            "kms_crc_stop", "kms_capture_crc32")) + CAPTURE_MAIN)
+            "kms_notifier_wait", "kms_core_notifier_finished", "kms_crc_notifier_done", "nvdisp_core_update",
+            "kms_core_update_sync", "kms_crc_stop", "kms_capture_crc32")) + CAPTURE_MAIN)
 
     def test_only_an_owner_may_query(self):
         source = SOURCE.read_text()

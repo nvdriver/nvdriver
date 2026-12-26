@@ -19,7 +19,7 @@ MOCK = r"""
 #include <stdbool.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
-struct nv_rs_kms_device { struct { u32 core_channel_class; } caps; u32 core_pb, core_put; };
+struct nv_rs_kms_device { struct { u32 core_channel_class, window_channel_class; } caps; u32 core_pb, core_put; void *lut_mem[1]; };
 struct memory { bool is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; };
 struct nv_rs_kms_head_commit { struct memory *cursor_mem; u32 cursor_w; };
 static u32 payload[0x3000 / 4];
@@ -51,8 +51,8 @@ class CoreBoundsTests(unittest.TestCase):
         self.assertEqual(len(selected), 4)
         selects = "\n".join(line for line in commit.splitlines() if "bool is_c57d_plus =" in line)
         wrapper = r"""
-u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method) {
-    struct nv_rs_kms_device device = {{core}, 0, 0}, *dev = &device;
+u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsigned int method, unsigned int lut) {
+    struct nv_rs_kms_device device = {{core, core + 1}, 0, 0, {lut ? &device : 0}}, *dev = &device;
     struct { u32 hdisplay; } mode = {width}, *m = &mode;
     struct memory mem = {true, 0x10000, 0x1234};
     struct nv_rs_kms_head_commit commit = {cursor_width ? &mem : 0, cursor_width};
@@ -69,26 +69,33 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
         disabled = "static u32 nvdisp_cursor_ctrl_disabled("
         program = "\n".join((MOCK, defines, function(source, "static inline bool nvdisp_core_is_c9_plus("),
                              function(source, "static u32 nvdisp_cursor_size_code("),
-                             function(source, disabled) if disabled in source else "", cursor, wrapper))
+                             function(source, disabled) if disabled in source else "",
+                             "enum kms_lut_family { KMS_LUT_C37, KMS_LUT_C57, KMS_LUT_C97 };",
+                             function(source, "static enum kms_lut_family kms_lut_family("),
+                             function(source, "static bool kms_windows_compose("), cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
             subprocess.run([*cc_cmd(), "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
                             "-", "-o", lib], input=program, text=True, check=True)
             run = ctypes.CDLL(str(lib)).run
-            run.argtypes = [ctypes.c_uint32] * 4
+            run.argtypes = [ctypes.c_uint32] * 5
             run.restype = ctypes.c_uint32
             for core in (0xc67d, 0xc77d):
                 for width in (640, 1920, 3840, 16384):
                     for method, expected in [(0x1004, 0x0e), (0x1010, 0x10110000 | (width + 22)),
                                              (0x2030, 0x1014), (0x209c, 0xcf), (0, 0xcf)]:
                         with self.subTest(core=hex(core), width=width, method=method):
-                            self.assertEqual(run(core, width, 0, method), expected)
+                            self.assertEqual(run(core, width, 0, method, 1), expected)
                 for size, index in [(32, 0), (64, 1), (128, 2), (256, 3)]:
                     with self.subTest(core=hex(core), size=size):
-                        self.assertEqual(run(core, 1920, size, 0), 0x800000cf | (index << 8))
+                        self.assertEqual(run(core, 1920, size, 0, 1), 0x800000cf | (index << 8))
+                        # no default LUT: the window is bypassed and the GPU would refuse the cursor
+                        self.assertEqual(run(core, 1920, size, 0, 0), 0xcf)
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
-                                     (0x2030, 4), (0x209c, 0), (0, 0)]:
-                self.assertEqual(run(0xc37d, 1920, 0, method), expected)
+                                     (0x2030, 0x24), (0x209c, 0), (0, 0)]:
+                self.assertEqual(run(0xc37d, 1920, 0, method, 0), expected)
+            # C37E composes without a default LUT and keeps its cursor
+            self.assertEqual(run(0xc37d, 1920, 64, 0, 0), 0x800001cf)
 
 
 if __name__ == "__main__":

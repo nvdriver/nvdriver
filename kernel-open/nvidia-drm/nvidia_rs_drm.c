@@ -55,6 +55,7 @@
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_edid.h>
@@ -70,6 +71,7 @@
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
+#include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_syncobj.h>
 #include <drm/drm_vblank.h>
@@ -92,6 +94,7 @@
 #endif
 
 #include "nv_rs_kms_abi.h"
+#include "nv_rs_kms_lut.h"
 #include "nv_rs_trace_emit.h"
 
 /*
@@ -439,6 +442,8 @@ struct nv_rs_drm_crtc {
 	u32 head;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
+	/* The head does not show the colour state of crtc->state yet; every flush resends it. */
+	bool color_pending;
 };
 
 struct nv_rs_drm_connector {
@@ -4654,8 +4659,9 @@ static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv
 	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
 }
 
-static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
-					     struct drm_plane_state *ps)
+/* Whether commit_head can program the framebuffer: from C97E on it refuses one without a DMA address (SD-68). */
+static bool nv_rs_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+				       struct drm_plane_state *ps)
 {
 	struct nv_rs_drm_fb *afb;
 	struct nv_rs_gem_object *agem;
@@ -4671,9 +4677,12 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 		    agem->import_sgt &&
 		    agem->import_sgt->nents == 1 &&
 		    agem->import_sgt->sgl)
-			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
-		return agem->kms_mem != NULL &&
-		       agem->kms_mem->is_vidmem != 0;
+			return sg_dma_address(agem->import_sgt->sgl) != 0;
+		if (agem->kms_mem == NULL)
+			return false;
+		return agem->kms_mem->is_vidmem != 0 ||
+		       (agem->fbdev_sgt && agem->fbdev_sgt->sgl &&
+			sg_dma_address(agem->fbdev_sgt->sgl) != 0);
 	}
 	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
 }
@@ -4688,6 +4697,26 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		return 0;
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
+	/* Smaller LUTs are resampled to the published size (kms_lut_sample, stock divergence SD-17). */
+	if (crtc_state->color_mgmt_changed &&
+	    ((crtc_state->degamma_lut &&
+	      drm_color_lut_size(crtc_state->degamma_lut) > NV_RS_KMS_LUT_SIZE) ||
+	     (crtc_state->gamma_lut &&
+	      drm_color_lut_size(crtc_state->gamma_lut) > NV_RS_KMS_LUT_SIZE))) {
+		drm_dbg_atomic(crtc->dev, "[CRTC:%d] LUT has more than %u entries\n", crtc->base.id,
+			       NV_RS_KMS_LUT_SIZE);
+		return -EINVAL;
+	}
+	if (crtc_state->color_mgmt_changed) {
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+
+		if (!nv_dev->caps.color_ready &&
+		    (crtc_state->degamma_lut || crtc_state->gamma_lut || crtc_state->ctm)) {
+			drm_dbg_atomic(crtc->dev, "[CRTC:%d] colour transforms unavailable\n",
+				       crtc->base.id);
+			return -EINVAL;
+		}
+	}
 	if (!crtc_state->enable)
 		return 0;
 	if (crtc_state->active &&
@@ -4701,17 +4730,20 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
-		if (crtc_state->async_flip) {
-			struct drm_plane_state *aps = crtc->primary ?
+		/* without `kms` the removal may be giving the backing's KMS memory back: nothing to look at
+		 * and nothing to flip to */
+		if (crtc_state->async_flip && !kms)
+			return -ENODEV;
+		if (kms) {
+			struct drm_plane_state *ps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
 
-			/* without `kms` the removal may be giving the backing's KMS memory back: nothing to look at
-			 * and nothing to flip to */
-			if (!kms)
-				return -ENODEV;
-			if (!aps && crtc->primary)
-				aps = crtc->primary->state;
-			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
+			if (!ps && crtc->primary)
+				ps = crtc->primary->state;
+			if ((crtc_state->async_flip ||
+			     (ps && ps->fb && nv_rs_has_window(nv_dev) &&
+			      nv_dev->caps.window_channel_class >= 0xc97eU)) &&
+			    !nv_rs_flip_fb_programmable(nv_dev, ps))
 				return -EINVAL;
 		}
 		if (kms && nv_kms.validate_mode) {
@@ -4941,6 +4973,16 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
+		/* A modeset resends the colour state: the modeset module may hold a previous client's.
+		 * So does a flush whose predecessor could not program it; the blobs stay in crtc->state. */
+		commit.color_changed = crtc_state->color_mgmt_changed ||
+				       drm_atomic_crtc_needs_modeset(crtc_state) ||
+				       READ_ONCE(nv_crtc->color_pending);
+		commit.degamma = crtc_state->degamma_lut ? crtc_state->degamma_lut->data : NULL;
+		commit.ctm = crtc_state->ctm ? crtc_state->ctm->data : NULL;
+		commit.gamma = crtc_state->gamma_lut ? crtc_state->gamma_lut->data : NULL;
+		commit.degamma_len = commit.degamma ? drm_color_lut_size(crtc_state->degamma_lut) : 0;
+		commit.gamma_len = commit.gamma ? drm_color_lut_size(crtc_state->gamma_lut) : 0;
 
 		/* Resolve active connector's dpy_id, signal type, and SOR index. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
@@ -5026,17 +5068,21 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				usleep_range(1000, 2000);
 			}
 			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
-			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
+			nv_rs_trace_kms_flip(commit_rc < 0 ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
 					     commit.primary_mem ? commit.primary_mem->handle_id : 0,
 					     crtc_state ? crtc_state->async_flip : 0, commit_rc);
-			if (commit_rc == 0) {
+			if (commit_rc >= 0) {
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
+				WRITE_ONCE(nv_crtc->color_pending,
+					   commit_rc == NV_RS_KMS_COMMIT_COLOR_DEFERRED);
 			} else {
 				/* Force subsequent cursor moves through a full commit
 				 * until hardware programming succeeds again. */
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+				if (commit.color_changed)
+					WRITE_ONCE(nv_crtc->color_pending, true);
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, commit_rc);
 			}
@@ -5046,7 +5092,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip && commit_rc == 0)
+		if (crtc_state->async_flip && commit_rc >= 0)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
 		else if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
@@ -5329,6 +5375,17 @@ static const struct drm_mode_config_helper_funcs nv_rs_mode_config_helper_funcs 
 	.atomic_commit_tail = nv_rs_atomic_commit_tail,
 };
 
+/* drm_mode_crtc_set_gamma_size fills the legacy ramp with `i << 8`, which is right for 256 entries and starts
+ * over at every 256th of our 1024.  A client that reads the ramp and later writes it back would show that;
+ * stock leaves it so (stock divergence SD-17). */
+static void nv_rs_crtc_linear_gamma_store(struct drm_crtc *crtc)
+{
+	u32 n = crtc->gamma_size, i;
+
+	for (i = 0; i < 3U * n; i++)
+		crtc->gamma_store[i] = nv_rs_lut_lerp(0, 0xffffU, i % n, n);
+}
+
 static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
@@ -5406,6 +5463,16 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
+		/* Stock nv_drm_crtc_create: DEGAMMA_LUT, CTM and GAMMA_LUT of NVKMS_LUT_ARRAY_SIZE.
+		 * Advertise them only when modeset allocated the LUT backing that applies them. */
+		if (nv_dev->caps.color_ready) {
+			drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE, true,
+						   NV_RS_KMS_LUT_SIZE);
+			ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, NV_RS_KMS_LUT_SIZE);
+			if (ret)
+				goto err_cleanup;
+			nv_rs_crtc_linear_gamma_store(&nv_dev->crtcs[i].base);
+		}
 	}
 
 	ret = drm_vblank_init(dev, nv_dev->num_heads);

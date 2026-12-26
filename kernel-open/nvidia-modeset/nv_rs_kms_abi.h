@@ -16,6 +16,8 @@ struct module;
 
 #define NV_RS_KMS_MAX_GPUS        32
 #define NV_RS_KMS_MAX_HEADS        4
+/* Stock NVKMS_LUT_ARRAY_SIZE: entries of DRM GAMMA_LUT / DEGAMMA_LUT (GAMMA_LUT_SIZE). */
+#define NV_RS_KMS_LUT_SIZE         1024
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
@@ -62,6 +64,8 @@ struct nv_rs_kms_gpu_caps {
 	u64 bar1_phys;
 	u64 bar1_size;
 	void *os_device_ptr;
+	/* Modeset overlay, not from RM: LUT backing can apply DRM colour state. */
+	u8  color_ready;
 };
 
 /* Must match nv_gpu_info_t / NvGpuInfo in src/nvidia/src/gpu/display.rs. */
@@ -214,6 +218,9 @@ struct nv_rs_kms_memory {
 	u32 refcount;
 };
 
+struct drm_color_lut;
+struct drm_color_ctm;
+
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -244,7 +251,20 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	/* CRTC colour management (DRM DEGAMMA_LUT / CTM / GAMMA_LUT); the pointers are valid for the
+	 * call only.  A NULL LUT or CTM means identity.  A LUT has 1 to NV_RS_KMS_LUT_SIZE entries. */
+	u8  color_changed;    /* apply those below; otherwise keep the head's current colour */
+	u8  pad2[7];
+	const struct drm_color_lut *degamma;
+	const struct drm_color_ctm *ctm;
+	const struct drm_color_lut *gamma;
+	u32 degamma_len, gamma_len;	/* entries */
 };
+
+/* commit_head: the picture went out with the head's previous colour state because the new one could not be
+ * programmed, or the commit had no picture to go with it.  The caller sends color_changed again with a later
+ * commit. */
+#define NV_RS_KMS_COMMIT_COLOR_DEFERRED 1
 
 struct nv_rs_kms_device;
 struct nv_rs_kms_semsurf;
@@ -309,6 +329,7 @@ struct nv_rs_kms_ops {
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
 
+	/* 0, a negative errno, or NV_RS_KMS_COMMIT_COLOR_DEFERRED. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
@@ -352,7 +373,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      8U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

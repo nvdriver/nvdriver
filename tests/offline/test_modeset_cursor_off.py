@@ -120,6 +120,9 @@ static struct nv_rs_kms_device g_dev;
 static int g_cursor_push_calls = 0;
 static u32 g_last_hbase = 0;
 static int g_core_kickoffs = 0;
+static int g_core_updates = 0;
+static u32 g_last_update = 0;
+static u32 g_last_win_mask = 0;
 static int g_cursor_moves = 0;
 
 static bool kms_dev_removing_locked(const struct nv_rs_kms_device *dev) {
@@ -168,9 +171,11 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
     g_last_hbase = hbase;
     g_cursor_push_calls++;
 }
-static void nvdisp_pb_push1(struct nv_rs_kms_pb *pb, u32 *put, u32 method, u32 val) {
-    (void)pb; (void)method; (void)val;
-    (*put)++;
+static void nvdisp_core_update(struct nv_rs_kms_device *dev, u32 update, u32 win_mask) {
+    (void)dev;
+    g_core_updates++;
+    g_last_update = update;
+    g_last_win_mask = win_mask;
 }
 static void nvdisp_pb_kickoff(void *ctrl, u32 put) {
     (void)ctrl; (void)put;
@@ -221,6 +226,7 @@ int main(void) {
     assert(payload[12] == 0U);
     assert(g_cursor_push_calls == 1);
     assert(g_core_kickoffs == 1);
+    assert(g_core_updates == 1 && g_last_update == 1U && g_last_win_mask == 0U);
     assert(nv_rs_modeset_owner_lock.held == 0);
     assert(f.lock.held == 0);
     assert(g_dev.commit_lock.held == 0);

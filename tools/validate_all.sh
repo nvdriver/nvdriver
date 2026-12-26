@@ -360,6 +360,7 @@ done
 needs=host_rlibs optional_step test_native_compute sh tools/test_native_compute.sh
 needs=host_rlibs cpus=2 gib=2 secs=60 step test_kernel_unit sh tools/test_kernel_unit.sh
 secs=5 step test_kernel_make_flags python3 tests/offline/test_kernel_make_flags.py
+step test_kms_lut python3 tests/modeset/test_kms_lut.py
 step test_kernel_module_gate python3 tests/kernel-module-gate/test_gate_cases.py
 step test_symbol_conformance python3 tests/kernel-module-gate/test_symbol_conformance.py
 step test_replay_uvm_status python3 tests/offline/test_replay_uvm_status.py
