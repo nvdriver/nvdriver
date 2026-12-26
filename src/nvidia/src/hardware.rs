@@ -183,13 +183,25 @@ pub const CMP_UNLOCK_PRODUCTS: &[Product] = &[
 /// NVIDIA 620.85.02 userspace / R620 driver release:
 /// - `10de:2f06` = GB205 GeForce RTX 5060 (live silicon: GALAX `1b4c:2294`,
 ///   VBIOS `98.05.5F.00.C7`, 8 GiB; GSP-RM boot verified with R620).
-pub const POST_580_PRODUCTS: &[Product] = &[Product {
-    device: 0x2f06,
-    subvendor: None,
-    subdevice: None,
-    name: "NVIDIA GeForce RTX 5060",
-    route: Route::OpenOnly,
-}];
+pub const POST_580_PRODUCTS: &[Product] = &[
+    Product {
+        device: 0x2f06,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA GeForce RTX 5060",
+        route: Route::OpenOnly,
+    },
+    // Tesla T4G (TU104GL, 10de:1eb4) is absent from the pinned 580.178.04
+    // product matrix, but stock 580.196.07 recognizes it and the card runs
+    // through BothGsp. Admit the device ID, like Tesla T10 above.
+    Product {
+        device: 0x1eb4,
+        subvendor: None,
+        subdevice: None,
+        name: "NVIDIA T4G",
+        route: Route::BothGsp,
+    },
+];
 
 /// Post-580.178.04 chip tuples kept outside the pinned 113-entry `CHIPS`
 /// factory gate. `CHIPS` and `chip_dispatch` stay byte-for-byte the original
@@ -1047,6 +1059,30 @@ mod tests {
             CMP_UNLOCK_PRODUCTS
                 .iter()
                 .filter(|p| p.device == 0x1e37)
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn tesla_t4g_pci_id_admitted() {
+        // Tesla T4G (TU104GL, 10de:1eb4) is absent from the pinned 580.178.04
+        // product matrix. Stock 580.196.07 recognizes the card through BothGsp.
+        let card = product(0x1eb4, 0x10de, 0x157d).expect("Tesla T4G product entry");
+        assert_eq!(card.device, 0x1eb4);
+        assert_eq!(card.subvendor, None);
+        assert_eq!(card.subdevice, None);
+        assert_eq!(card.name, "NVIDIA T4G");
+        assert_eq!(card.route, Route::BothGsp);
+        assert_eq!(device_name(0x1eb4, 0x10de, 0x157d), "NVIDIA T4G");
+        assert!(pci_admitted(3, 2, 0x10de, 0x1eb4, 0x10de, 0x157d));
+        assert!(!PRODUCTS.iter().any(|p| p.device == 0x1eb4));
+        let mut legacy = LEGACY.iter().filter(|r| r.device == 0x1eb4);
+        assert_eq!(legacy.next().expect("legacy row").branch, 0);
+        assert!(legacy.next().is_none());
+        assert_eq!(
+            POST_580_PRODUCTS
+                .iter()
+                .filter(|p| p.device == 0x1eb4)
                 .count(),
             1
         );
