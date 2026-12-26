@@ -1191,6 +1191,37 @@ fn drop_failed_pbdma_method(
     Ok(())
 }
 
+/// 1 Hz backoff (`4 -> 8 -> 16 -> 32 -> 60 s`) for quarantined sources (`stock divergence SD-291`).
+pub const fn storm_retry_backoff_step(raw: u32) -> (u32, bool) {
+    let (w, b) = (raw as u16, (raw >> 16) as u16);
+    let (nw, nb, due) = match (b, w) {
+        (0, _) => (4, 4, false),
+        (_, 2..) => (w - 1, b, false),
+        _ if b >= 30 => (60, 60, true),
+        _ => (b * 2, b * 2, true),
+    };
+    (((nb as u32) << 16) | (nw as u32), due)
+}
+
+/// Read-only BAR0 precheck before retrying a quarantined stall source (`stock divergence SD-291`).
+pub fn storm_retry_precheck<I: RegisterIo>(io: &mut I, stuck_mask: u32) -> bool {
+    let mut ok = |r| {
+        io.read32(r)
+            .ok()
+            .filter(|&v| !crate::gpu::bar0_poll::is_pri_fault_word(v))
+    };
+    let Some(pmc0) = (stuck_mask != 0 && ok(0).is_some_and(|b| b != 0))
+        .then(|| ok(PMC_INTR_0))
+        .flatten()
+    else {
+        return false;
+    };
+    [(PMC_BIT_PFIFO, PFIFO_INTR_0), (PMC_BIT_PGRAPH, PGRAPH_INTR)]
+        .into_iter()
+        .all(|(b, r)| (stuck_mask & b) == 0 || ok(r).is_some_and(|v| (pmc0 & b) == 0 || v != 0))
+        && (pmc0 & (stuck_mask & !(PMC_BIT_PFIFO | PMC_BIT_PGRAPH))) == 0
+}
+
 // stock divergence SD-80: retry once on a PRI fault word, then refuse persistent fault words.
 fn read_non_pri_fault(io: &mut impl RegisterIo, reg: u32) -> Result<Option<u32>, NvStatus> {
     let word = io.read32(reg)?;
@@ -1396,6 +1427,27 @@ impl StormGuardedServicer {
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.service_with_sink(io, outcome, sink, true)
+    }
+
+    /// Quiesced refresh pass (`stock divergence SD-291`): suppresses `PMC_INTR_EN_SET_0`
+    /// on partial recovery so a remaining quarantined source never transiently enables its sibling.
+    pub fn quiesced_refresh_into_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.service_with_sink(io, outcome, sink, false)
+    }
+
+    fn service_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+        rearm_on_partial: bool,
     ) -> Result<(), NvStatus> {
         let mut pfifo_deferred_for_batch = false;
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
@@ -1624,10 +1676,11 @@ impl StormGuardedServicer {
             self.stuck_mask |= remaining;
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
+        let rearm = self.active_mask != 0 && (rearm_on_partial || self.stuck_mask == 0);
         outcome.stuck_mask = self.stuck_mask;
-        outcome.rearmed_mask = self.active_mask;
+        outcome.rearmed_mask = if rearm { self.active_mask } else { 0 };
 
-        if self.active_mask != 0 {
+        if rearm {
             io.write32(XVE_EOI, 0)?;
             io.write32(PMC_INTR_EN_SET_0, self.active_mask)?;
             let _ = io.read32(PMC_INTR_EN_0)?;
@@ -4520,6 +4573,83 @@ mod tests {
             let (o, _) = run_pri(&mut g, PMC_BIT_PFIFO).unwrap();
             assert_eq!((o.pfifo_bind_error, o.pfifo_sched_error), (3, ws));
             assert_eq!((o.stuck_mask, o.rearmed_mask), (st, ra));
+        }
+    }
+
+    #[test]
+    fn storm_retry_backoff_and_precheck_cover_pri_faults_and_unclearable_bits() {
+        let mut r = 0u32;
+        let due: std::vec::Vec<u32> = (1..=125)
+            .filter(|_| {
+                let (n, fire) = storm_retry_backoff_step(r);
+                r = n;
+                fire
+            })
+            .collect();
+        assert_eq!(due, [5, 13, 29, 61, 121]);
+        struct Io<'a>(&'a [(u32, Result<u32, NvStatus>)], usize, usize);
+        impl RegisterIo for Io<'_> {
+            fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+                self.1 += 1;
+                let d = Ok(if o == 0 { 0x1400_00a1 } else { 0 });
+                self.0.iter().find(|x| x.0 == o).map_or(d, |x| x.1)
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                self.2 += 1;
+                Ok(())
+            }
+        }
+        let mut z = Io(&[], 0, 0);
+        assert!(!storm_retry_precheck(&mut z, 0) && z.1 == 0 && z.2 == 0);
+        let (f, g) = (PMC_BIT_PFIFO, PMC_BIT_PGRAPH);
+        let (e, bf) = (Err(NvStatus(0x65)), Ok(0xbadf_1300));
+        let ck = |rows: &[(u32, Result<u32, NvStatus>)], m, w| {
+            let mut io = Io(rows, 0, 0);
+            assert_eq!((storm_retry_precheck(&mut io, m), io.2), (w, 0));
+        };
+        for v in [Ok(0), Ok(u32::MAX), bf, e] {
+            ck(&[(0, v)], f, false);
+        }
+        for (r, v, m) in [
+            (PMC_INTR_0, bf, f),
+            (PFIFO_INTR_0, bf, f),
+            (PGRAPH_INTR, e, g),
+        ] {
+            ck(&[(r, v)], m, false);
+        }
+        for m in [f, g, PMC_BIT_HUB] {
+            ck(&[(PMC_INTR_0, Ok(m))], m, false);
+        }
+        ck(&[(PMC_INTR_0, Ok(0)), (PFIFO_INTR_0, Ok(0))], f, true);
+        ck(&[(PMC_INTR_0, Ok(f)), (PFIFO_INTR_0, Ok(1))], f, true);
+        ck(&[(PMC_INTR_0, Ok(g)), (PGRAPH_INTR, Ok(0x10))], g, true);
+        // Quiesced partial recovery must not write EOI or PMC_INTR_EN_SET_0; ordinary IRQ thread still rearms sibling.
+        for quiesced in [true, false] {
+            let mut gpu = FakeGpu::new();
+            gpu.stuck_pmc = f;
+            gpu.regs.insert(PMC_INTR_0, f);
+            gpu.regs.insert(PFIFO_INTR_0, 1);
+            let mut s = StormGuardedServicer::new(f | g);
+            let mut o = ServiceOutcome::default();
+            let mut noop = ();
+            let res = if quiesced {
+                s.quiesced_refresh_into_with_sink(&mut gpu, &mut o, &mut noop)
+            } else {
+                s.thread_service_into_with_sink(&mut gpu, &mut o, &mut noop)
+            };
+            assert!(res.is_ok() && o.stuck_mask == f);
+            assert_eq!(
+                (
+                    o.rearmed_mask,
+                    gpu.get(PMC_INTR_EN_0),
+                    gpu.regs.contains_key(&XVE_EOI)
+                ),
+                if quiesced {
+                    (0, 0, false)
+                } else {
+                    (g, g, true)
+                }
+            );
         }
     }
 }

@@ -5119,6 +5119,10 @@ fn run_runtime_engines(
                                         );
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
+                                    if is_1hz_tick {
+                                        crate::rmapi_engine::tick_stuck_irq_retry(this_gpu_id, regs.pci_token(), regs);
+                                    }
+                                    #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, None);
                                 };
                                 let mut on_hshub_update = |regs: &mut LockedGpuRegisters,

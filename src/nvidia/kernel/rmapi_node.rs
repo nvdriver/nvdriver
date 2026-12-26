@@ -11117,6 +11117,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let _ = gpu_id;
     }
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds `nv_rs_rmapi_lock` per the function contract.
     unsafe {
         if gpu_id == 0 {
             return;
@@ -11148,16 +11149,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
+            let deferred_refresh = crate::rmapi_engine::take_deferred_irq_refresh(gpu_id);
+            let mut skip_poll = false;
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                if deferred_rearm {
-                    eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                if let Some(only_if_stuck) = deferred_refresh {
+                    eng.refresh_pgraph_irq_servicer(only_if_stuck, &mut follow_up_faults);
+                    skip_poll = only_if_stuck && eng.irq_servicer.stuck_mask != 0;
                 }
             }
-            engines.service_interrupts_for_gpu(gpu_id);
+            if !skip_poll {
+                engines.service_interrupts_for_gpu(gpu_id);
+            }
             engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
