@@ -80,6 +80,20 @@ impl<'a> CachedPromPage<'a> {
         (!self.take_read_failure()).then_some(value)
     }
 
+    /// [`Self::try_read32`] for parsers that stop at their first failed read, as [`PromReadStatus`] makes them: the
+    /// page is not kept as failed, so that the next parser fetches it again.
+    pub fn try_read32_afresh(
+        &mut self,
+        addr: u64,
+        fetch_page: impl FnMut(u32, &mut [u8]) -> bool,
+    ) -> Option<u32> {
+        let word = self.try_read32(addr, fetch_page);
+        if word.is_none() {
+            self.clear_failed_page();
+        }
+        word
+    }
+
     /// Reads a little-endian 32-bit word at `addr`, returning `None` when `fetch_page` failed.
     pub fn read32_checked(
         &mut self,
@@ -7390,12 +7404,13 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
 /// Adapts fallible input to the shared PROM parsers and discards any parse that used a stand-in.
 /// Nothing is read after the first failure.
 #[derive(Default)]
-struct PromReadStatus {
+pub struct PromReadStatus {
     failed: bool,
 }
 
 impl PromReadStatus {
-    fn reader(&mut self, mut read: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
+    /// `read` for the parsers that take every word.
+    pub fn reader(&mut self, mut read: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
         move |addr| {
             let word = if self.failed { None } else { read(addr) };
             self.failed = word.is_none();
@@ -7403,7 +7418,8 @@ impl PromReadStatus {
         }
     }
 
-    fn finish<T>(self, result: Option<T>) -> Option<T> {
+    /// `result`, unless a read failed.
+    pub fn finish<T>(self, result: Option<T>) -> Option<T> {
         if self.failed {
             None
         } else {

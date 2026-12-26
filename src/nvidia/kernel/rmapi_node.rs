@@ -4310,27 +4310,16 @@ fn decode_vbios_thermal_policy(
 ) -> Option<crate::nvdec_bringup::Storage> {
     use nv_rs_core::rmapi::nvml_ctrl::{
         add_prom_thermal_policy_board, read_prom_vbios_thermal_policy_into,
-        reset_vbios_thermal_policy, VbiosThermalPolicy,
+        reset_vbios_thermal_policy, PromReadStatus, VbiosThermalPolicy,
     };
     let scratch = crate::nvdec_bringup::Storage::zeroed(core::mem::size_of::<VbiosThermalPolicy>())
         .filter(|storage| storage.aligned_for::<VbiosThermalPolicy>())?;
     // SAFETY: `scratch` is exclusively owned, sized, and aligned for `VbiosThermalPolicy`.
     let tmp = unsafe { scratch.pointer.cast::<VbiosThermalPolicy>().as_mut() };
     reset_vbios_thermal_policy(tmp);
-    let mut read_failed = false;
-    let decoded = read_prom_vbios_thermal_policy_into(
-        |off| match try_rd(off) {
-            Some(v) => v,
-            None => {
-                read_failed = true;
-                0
-            }
-        },
-        tmp,
-    );
-    if read_failed || !decoded {
-        return None;
-    }
+    let mut status = PromReadStatus::default();
+    let decoded = read_prom_vbios_thermal_policy_into(status.reader(&mut try_rd), tmp);
+    status.finish(decoded.then_some(()))?;
     add_prom_thermal_policy_board(try_rd, tmp);
     Some(scratch)
 }
@@ -6647,11 +6636,12 @@ unsafe fn read_vbios_facts(
                     if thermal_policy.is_some() {
                         // After the readers above on `acpi_cache`, before the last reads below: clear any
                         // earlier page failure before decoding, and clear any policy-page failure afterward
-                        // so subsequent cache users stay isolated.
+                        // so subsequent cache users stay isolated. Inside the policy, each part asks again for a
+                        // page that failed for the part before.
                         acpi_cache.clear_failed_page();
                         if let Some(slot) = thermal_policy.as_deref_mut() {
                             *slot = select_vbios_thermal_policy(
-                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                                |addr| acpi_cache.try_read32_afresh(addr, acpi_fetch),
                                 try_rd,
                             );
                         }
@@ -18752,7 +18742,7 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
 fn a_failed_read_takes_no_thermal_policy_away() {
     use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
     use nv_rs_core::le::idx::copy;
-    use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, VbiosThermalPolicy};
+    use nv_rs_core::rmapi::nvml_ctrl::{CachedPromPage, VbiosTableRef, VbiosThermalPolicy};
 
     // One policy, for `channel`, and a power policy table that names none of thermal control.
     let image = |channel: u8| {
@@ -18793,6 +18783,40 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         let got = policy.map(|policy| (policy.entries[0].ch_idx, policy.board_unread));
         assert_eq!(got, want, "{acpi:#x} {prom:#x}");
         assert!(policy.is_none_or(|policy| policy.no_thermal_pwr_policy != policy.board_unread));
+    }
+
+    // Through the page cache of the ACPI image: the table on the first page, the board's name and the power policies on
+    // the second. A page that failed for one of these parts is fetched again for the next, but only once for each.
+    let mut rom = [0u8; 0x2000];
+    copy(&mut rom[..0x700], &image(3));
+    rom[0x10a] += 1;
+    rom[0x10b] = rom[0x10b].wrapping_sub(1);
+    prom_token(&mut rom, 0x112, b'i', 2, 0x60, 0x1000);
+    put_u32(&mut rom, 0x22c, 0x1600);
+    rom[0x1600] = 0x20;
+    for (bad, failures, fetches, want) in [
+        (0x1000, 1, 2, Some(true)),
+        (0x1000, 9, 2, Some(false)),
+        (0, 9, 1, None),
+    ] {
+        let (mut page, mut asked) = ([0u8; 0x1000], 0);
+        let mut cache = CachedPromPage::new(&mut page);
+        let mut fetch = |at: u32, page: &mut [u8]| {
+            asked += u32::from(at == bad);
+            let fetched = at != bad || asked > failures;
+            if fetched {
+                copy(page, &rom[at as usize..][..0x1000]);
+            }
+            fetched
+        };
+        let read = select_vbios_thermal_policy(
+            |addr| cache.try_read32_afresh(addr, &mut fetch),
+            |_| None,
+        );
+        let policy = decoded_policy(&read);
+        let got = policy.map(|policy| policy.no_thermal_pwr_policy);
+        assert_eq!((got, asked), (want, fetches), "{bad:#x} {failures}");
+        assert!(policy.is_none_or(|policy| policy.board_unread));
     }
 
     static EARLIER: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
