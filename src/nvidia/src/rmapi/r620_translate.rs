@@ -274,8 +274,10 @@ pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
 ///   `+0x08`/`+0x0c`/`+0x18`/`+0x1c` (`0x105257..0x1052cc`); 620 NVML reads the mask at `+0x04` and the same
 ///   fields at `+0x0c`/`+0x10`/`+0x1c`/`+0x20` (`0x11aad4..0x11ab4d`, domain scan `0x10c468`). 620 GSP-RM's own
 ///   callers of the control read it the same way (RM task image VA `0x166901c`, `0x157b4d8`).
-/// - The word at `+0x08`: neither NVML nor those GSP-RM callers read it, and what 620 GSP-RM writes there is not
-///   known. The translation leaves it zero (stock divergence SD-326).
+/// - The byte at `+0x08` tells 620 NVML whether the GPC/memory VF offsets go through the client controls
+///   (`0x2080_9030`); 620 GSP-RM sets it per chip ([`crate::gpu::chip_arch::BootId::clk_client_vf_offsets`]).
+///   580 GSP-RM has no such byte, so the caller of the translation sets it with
+///   [`clk_client_domains_info_set_client_path`].
 pub const CMD_CLK_CLIENT_DOMAINS_GET_INFO: u32 = crate::rmapi::ctrl_ext4::CMD_CLK_9029;
 pub const SIZE_580_CLK_CLIENT_DOMAINS_INFO: usize = crate::gpu::gsp_clk_offset::GET_INFO_BYTES;
 pub const SIZE_620_CLK_CLIENT_DOMAINS_INFO: usize = 908;
@@ -284,8 +286,9 @@ pub const CLK_CLIENT_DOMAINS_RECORDS_580: usize = 0x08;
 pub const CLK_CLIENT_DOMAINS_RECORDS_620: usize = 0x0c;
 
 /// Moves a 580 `0x2080_9029` answer held in the first 904 bytes of a 908-byte block to the 620 layout: the 32
-/// domain records go from `+0x08` to `+0x0c` and the 620-only word at `+0x08` is zero (stock divergence SD-326).
-/// The 580 header (`+0x00..+0x08`) keeps its place. A block of another size is left alone.
+/// domain records go from `+0x08` to `+0x0c` and the 620-only word at `+0x08` is cleared, for
+/// [`clk_client_domains_info_set_client_path`] to fill. The 580 header (`+0x00..+0x08`) keeps its place. A block of
+/// another size is left alone.
 pub fn clk_client_domains_info_580_to_620(block: &mut [u8]) {
     if block.len() != SIZE_620_CLK_CLIENT_DOMAINS_INFO {
         return;
@@ -297,6 +300,15 @@ pub fn clk_client_domains_info_580_to_620(block: &mut [u8]) {
         CLK_CLIENT_DOMAINS_RECORDS_620,
     );
     zero(&mut block[CLK_CLIENT_DOMAINS_RECORDS_580..CLK_CLIENT_DOMAINS_RECORDS_620]);
+}
+
+/// Sets the 620 byte at `+0x08` of a 908-byte `0x2080_9029` answer: `1` when the VF offsets go through the client
+/// controls (620 GSP-RM's getter, RM task image VA `0x10b31a0`, stores `1` or `0` there with one `sb`). A block of
+/// another size is left alone.
+pub fn clk_client_domains_info_set_client_path(block: &mut [u8], client_path: bool) {
+    if block.len() == SIZE_620_CLK_CLIENT_DOMAINS_INFO {
+        block[CLK_CLIENT_DOMAINS_RECORDS_580] = u8::from(client_path);
+    }
 }
 
 /// `0x208090b0`, of which the open headers have no layout: 1,056 bytes in 595.112.07, recorded
@@ -3134,7 +3146,7 @@ mod tests {
 
         let mut r620 = vec![0xeeu8; SIZE_620_CLK_CLIENT_DOMAINS_INFO];
         decode_single_reply(CMD_CLK_CLIENT_DOMAINS_GET_INFO, &v580, &mut r620).unwrap();
-        // Header: class type and mask keep their places; the 620-only word is zero (SD-326).
+        // Header: class type and mask keep their places; the 620-only word is cleared for the caller to set.
         assert_eq!(rd32(&r620, 0x00), 0xff);
         assert_eq!(rd32(&r620, 0x04), 0x3);
         assert_eq!(rd32(&r620, 0x08), 0);
@@ -3165,6 +3177,17 @@ mod tests {
         // The in-place move leaves a block of another size alone.
         let mut other = v580.clone();
         clk_client_domains_info_580_to_620(&mut other);
+        assert_eq!(other, v580);
+
+        // The client-path byte: one byte at +0x08 (the stock RTX 3090 answer reads word +0x08 = 1), nothing else.
+        let before = r620.clone();
+        clk_client_domains_info_set_client_path(&mut r620, true);
+        assert_eq!(rd32(&r620, 0x08), 1);
+        assert_eq!(&r620[..0x08], &before[..0x08]);
+        assert_eq!(&r620[0x0c..], &before[0x0c..]);
+        clk_client_domains_info_set_client_path(&mut r620, false);
+        assert_eq!(r620, before);
+        clk_client_domains_info_set_client_path(&mut other, true);
         assert_eq!(other, v580);
     }
 

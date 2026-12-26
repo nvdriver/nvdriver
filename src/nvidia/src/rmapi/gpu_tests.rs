@@ -11349,6 +11349,7 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     let mut p_9029 = std::vec![0u8; 908];
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_9029, &mut p_9029), 0);
     assert_eq!(word(&p_9029, 4), 3);
+    assert_eq!(word(&p_9029, 8), 1);
     assert_eq!(word(&p_9029, 0x10), 0x01);
     assert_eq!(word(&p_9029, 0x2c), 0x10);
 
@@ -40633,12 +40634,12 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     }
     assert!(info[64..].iter().all(|&byte| byte == 0xa5));
     // A 620 caller's block (908 B): the same answer with the records 4 bytes further on and the
-    // 620-only word at +0x08 zero (stock divergence SD-326).
+    // client-path byte at +0x08 set (this handler answers 0x2080_9030).
     let mut info620 =
         std::vec![0xa5; crate::rmapi::r620_translate::SIZE_620_CLK_CLIENT_DOMAINS_INFO];
     assert_eq!(sub.control(CMD_CLK_9029, &mut info620), status::OK.0);
     assert_eq!(&info620[..8], &info[..8]);
-    assert_eq!(&info620[8..12], &[0; 4]);
+    assert_eq!(&info620[8..12], &[1, 0, 0, 0]);
     assert_eq!(&info620[12..], &info[8..]);
 
     for mask in [0, 1, 2, 3] {

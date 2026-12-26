@@ -5548,6 +5548,8 @@ fn forward_r620_resized_gsp(
     let mirror_therm_map = g.hwmon_therm_map();
     let mirror_volt_rail = g.primary_hwmon_volt_rail();
     let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
+    // 580 GSP-RM has no byte for it in its `0x2080_9029` answer; 620 GSP-RM sets it per chip.
+    let clk_client_path = g.boot_id().clk_client_vf_offsets();
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
         r620::encode_single_req(cmd, params, v580)?;
         Ok(())
@@ -5579,6 +5581,9 @@ fn forward_r620_resized_gsp(
                 Ok(()) => 0,
                 Err(st) => st,
             };
+            if st == 0 && cmd == r620::CMD_CLK_CLIENT_DOMAINS_GET_INFO {
+                r620::clk_client_domains_info_set_client_path(params, clk_client_path);
+            }
             if st == 0 {
                 if matches!(
                     cmd,
@@ -27109,7 +27114,9 @@ mod tests {
     }
 
     /// A 620 caller's `0x2080_9029` (908 B) goes to 580 GSP-RM at its 904 B size, and the 580 answer comes back
-    /// with the domain records moved from `+0x08` to `+0x0c` (`r620_translate::clk_client_domains_info_580_to_620`).
+    /// with the domain records moved from `+0x08` to `+0x0c` (`r620_translate::clk_client_domains_info_580_to_620`)
+    /// and the client-path byte at `+0x08` set as 620 GSP-RM sets it for the chip (`BootId::clk_client_vf_offsets`):
+    /// `1` on a GA102, `0` on the test GPU's default chip.
     #[test]
     fn r620_clock_domain_info_is_forwarded_at_the_580_size_and_widened() {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
@@ -27118,69 +27125,77 @@ mod tests {
             SIZE_580_CLK_CLIENT_DOMAINS_INFO as S580, SIZE_620_CLK_CLIENT_DOMAINS_INFO as S620,
         };
 
-        let gpu = 0x0007_0e21u32;
         let owner = 0x777bu64;
-        let client = 0xc1e0_0e21u32;
-        let subdev = 0x2080_0e21u32;
         let cmd = 0x2080_9029u32;
         let mut answer = std::vec![0u8; S580];
         for (i, b) in answer.iter_mut().enumerate() {
             *b = 0x3cu8 ^ (i % 29) as u8;
         }
         let reply = gsp_control_reply(cmd, &answer);
-        let mut params = std::vec![0u8; S620];
-        let mut top = [0u8; 32];
-        wr(&mut top, 0, client);
-        wr(&mut top, 4, subdev);
-        wr(&mut top, 8, cmd);
-        wr(&mut top, 24, S620 as u32);
-        wr(&mut top, 28, ST_BUSY_RETRY);
-        let mut nested = [0u8; 0];
-        let mut node = Node::new();
-        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
-            &[(fw::function::GSP_RM_CONTROL, &reply)],
-            |gsp| {
-                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
-                    assert!(add(Mirror {
-                        gpu,
-                        owner,
-                        client,
-                        object: client,
-                        ..EMPTY
-                    }));
-                    assert!(add(Mirror {
-                        gpu,
-                        owner,
-                        client,
-                        parent: client,
-                        object: subdev,
-                        class: 0x2080,
-                        ..EMPTY
-                    }));
-                    let r = pre(
-                        &mut node,
-                        &mut NoEngine,
-                        owner,
-                        true,
-                        0x2a,
-                        &mut top,
-                        &mut params,
-                        &mut nested,
-                    );
-                    drop_client(gpu, client);
-                    r
-                });
-                (res, gsp.test_cmdq_payload(0, H + S580))
-            },
-        );
-        assert_eq!(res, Some(0));
-        assert_eq!(rd(&top, 28), 0);
-        assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
-        assert_eq!(rd(&sent, 16), S580 as u32, "forwarded at the 580 size");
-        assert!(sent[H..].iter().all(|&b| b == 0), "output-only request");
-        assert_eq!(&params[..8], &answer[..8]);
-        assert_eq!(&params[8..12], &[0; 4]);
-        assert_eq!(&params[12..], &answer[8..]);
+        for (idx, ga102) in [false, true].into_iter().enumerate() {
+            let gpu = 0x0007_0e21u32 + idx as u32;
+            let client = 0xc1e0_0e21u32 + ((idx as u32) << 16);
+            let subdev = 0x2080_0e21u32 + ((idx as u32) << 16);
+            let mut params = std::vec![0u8; S620];
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, S620 as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut nested = [0u8; 0];
+            let mut node = Node::new();
+            let (res, sent, client_path) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let (res, client_path) = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        if ga102 {
+                            g.test_set_ga102();
+                        }
+                        let client_path = g.boot_id().clk_client_vf_offsets();
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            object: client,
+                            ..EMPTY
+                        }));
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent: client,
+                            object: subdev,
+                            class: 0x2080,
+                            ..EMPTY
+                        }));
+                        let r = pre(
+                            &mut node,
+                            &mut NoEngine,
+                            owner,
+                            true,
+                            0x2a,
+                            &mut top,
+                            &mut params,
+                            &mut nested,
+                        );
+                        drop_client(gpu, client);
+                        (r, client_path)
+                    });
+                    (res, gsp.test_cmdq_payload(0, H + S580), client_path)
+                },
+            );
+            assert_eq!(client_path, ga102, "GA102 sets the byte; the default test chip does not");
+            assert_eq!(res, Some(0));
+            assert_eq!(rd(&top, 28), 0);
+            assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, 8)], [client, subdev, cmd]);
+            assert_eq!(rd(&sent, 16), S580 as u32, "forwarded at the 580 size");
+            assert!(sent[H..].iter().all(|&b| b == 0), "output-only request");
+            assert_eq!(&params[..8], &answer[..8]);
+            assert_eq!(&params[8..12], &[u8::from(ga102), 0, 0, 0]);
+            assert_eq!(&params[12..], &answer[8..]);
+        }
     }
 
     /// Builds a `GSP_RM_CONTROL` reply payload with the 40-byte `rpc_gsp_rm_control_v03_00`

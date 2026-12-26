@@ -71,8 +71,12 @@ pub(crate) fn gv100_clk_domains_info(params: &mut [u8]) -> nv_rs_abi::NvStatus {
         // There are no linked client VF points (stock divergence SD-281).
         idx::put_u16(params, start + 24, u16::MAX);
     }
-    // A 620 caller's block (908 B) has its records 4 bytes further on.
+    // A 620 caller's block (908 B) has its records 4 bytes further on, and the byte at +0x08 says whether the
+    // offsets go through the client controls. 620 has GV100 disabled (`g_hal_archimpl.h:65` of 620.85.02), so there
+    // is no stock answer to follow: it is set because this driver answers `0x2080_9030` on GV100
+    // (`gv100_clk_domains_control`).
     crate::rmapi::r620_translate::clk_client_domains_info_580_to_620(params);
+    crate::rmapi::r620_translate::clk_client_domains_info_set_client_path(params, true);
     status::OK
 }
 
