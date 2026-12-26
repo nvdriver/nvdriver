@@ -4303,7 +4303,7 @@ fn with_live_vbios_thermal_policy(
 }
 
 /// Decodes a GPU's VBIOS Thermal Policy Table into heap scratch outside `nv_rs_rmapi_node_lock`.
-/// A failed read of what other tables add to it leaves the table, with `board_unread`.
+/// A failed read of what other tables add to it leaves the table, and counts in `board_unread`.
 #[cfg(not(nv_rs_edu_guest))]
 fn decode_vbios_thermal_policy(
     mut try_rd: impl FnMut(u64) -> Option<u32>,
@@ -4334,13 +4334,15 @@ fn decoded_policy(
     storage.as_ref().map(|storage| unsafe { storage.pointer.cast().as_ref() })
 }
 
-/// How much a read got: 0 nothing, 1 an image without policies (it also reads without an error), 2 policies without
-/// what other tables add to them, 3 everything.
+/// How much a read got: 0 nothing, 1 an image without policies (it also reads without an error), 2 policies without the
+/// two parts that other tables add to them, 3 policies with one of these parts, 4 everything.
 #[cfg(not(nv_rs_edu_guest))]
-fn thermal_policy_rank(storage: &Option<crate::nvdec_bringup::Storage>) -> u8 {
-    decoded_policy(storage).map_or(0, |policy| match policy.policy_mask {
+fn thermal_policy_rank(
+    policy: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy>,
+) -> u8 {
+    policy.map_or(0, |policy| match policy.policy_mask {
         0 => 1,
-        _ => 3 - u8::from(policy.board_unread),
+        _ => 4 - policy.board_unread,
     })
 }
 
@@ -4351,11 +4353,12 @@ fn select_vbios_thermal_policy(
     fallback: impl FnMut(u64) -> Option<u32>,
 ) -> Option<crate::nvdec_bringup::Storage> {
     let first = decode_vbios_thermal_policy(primary);
-    if thermal_policy_rank(&first) == 3 {
+    let first_rank = thermal_policy_rank(decoded_policy(&first));
+    if first_rank == 4 {
         return first;
     }
     let second = decode_vbios_thermal_policy(fallback);
-    if thermal_policy_rank(&second) > thermal_policy_rank(&first) {
+    if thermal_policy_rank(decoded_policy(&second)) > first_rank {
         second
     } else {
         first
@@ -6761,9 +6764,10 @@ unsafe fn read_vbios_facts(
     }
 }
 
-/// [`read_vbios_facts`] for the runtime path, with the thermal policy of a GV100. A read that failed, did not get
-/// everything or found no policies does not replace the policy that an earlier start of this card has published: `facts`
-/// keeps it and `policy` stays empty. As with [`runtime_power_limits`], its slot is released when the GPU is removed.
+/// [`read_vbios_facts`] for the runtime path, with the thermal policy of a GV100. A read that did not get everything
+/// replaces the policy that an earlier start of this card has published only if it got more ([`thermal_policy_rank`]).
+/// Otherwise `facts` keeps the earlier one and `policy` stays empty. As with [`runtime_power_limits`], its slot is
+/// released when the GPU is removed.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn read_runtime_vbios_facts(
     pci: *mut core::ffi::c_void,
@@ -6779,7 +6783,8 @@ unsafe fn read_runtime_vbios_facts(
     let slot = facts.is_gv100().then_some(&mut *policy);
     // SAFETY: the caller gives the PCI token of the GPU that it activates.
     let read = unsafe { read_vbios_facts(pci, facts, rd, try_rd, true, None, slot, None) };
-    if earlier.is_some() && thermal_policy_rank(policy) < 3 {
+    let rank = thermal_policy_rank(decoded_policy(policy));
+    if rank < 4 && rank <= earlier.map_or(0, |table| table.with_table(thermal_policy_rank)) {
         facts.vbios_thermal_policy = earlier;
         *policy = None;
     }
@@ -18748,12 +18753,13 @@ fn a_failed_read_takes_no_thermal_policy_away() {
     use nv_rs_core::le::idx::copy;
     use nv_rs_core::rmapi::nvml_ctrl::{CachedPromPage, VbiosTableRef, VbiosThermalPolicy};
 
-    // One policy, for `channel`, and a power policy table that names one of thermal control.
+    // One policy, for `channel`, a board without a name, and a power policy table that names one of thermal control.
     let image = |channel: u8| {
         let mut rom = [0u8; 0x700];
-        copy(&mut rom[0x100..], b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+        copy(&mut rom[0x100..], b"\xff\xb8BIT\0\0\0\x0c\x06\x02");
         rom[0x10b] = rom[0x100..0x10b].iter().fold(0, |sum: u8, b| sum.wrapping_sub(*b));
         prom_token(&mut rom, 0x10c, b'P', 2, 0x58, 0x200);
+        prom_token(&mut rom, 0x112, b'i', 2, 0x60, 0x400);
         put_u32(&mut rom, 0x22c, 0x600);
         put_u32(&mut rom, 0x250, 0x300);
         copy(&mut rom[0x300..], &[0x10, 10, 28, 1, 255, 255, 255, 0, 0, 0, 1, channel]);
@@ -18762,56 +18768,62 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         rom[0x621] = 1;
         rom
     };
-    // The reads of the word at `bad` fail: `TABLE` names the thermal policies, `POWER` the power policies. With
-    // `ABSENT` all reads work, and the image has no thermal policies.
-    const NONE: u64 = 1;
-    const ABSENT: u64 = 2;
-    const TABLE: u64 = 0x250;
-    const POWER: u64 = 0x22c;
-    let reader = |channel: u8, bad: u64| {
+    // The reads of the words in `bad` fail: `TABLE` names the thermal policies, `POWER` the power policies, `NAME` the
+    // board. With `ABSENT` all reads work (no word starts at 1), and the image has no thermal policies.
+    const NONE: &[u64] = &[];
+    const ABSENT: &[u64] = &[1];
+    const TABLE: &[u64] = &[0x250];
+    const POWER: &[u64] = &[0x22c];
+    const NAME: &[u64] = &[0x434];
+    const BOTH: &[u64] = &[0x22c, 0x434];
+    let reader = |channel: u8, bad: &'static [u64]| {
         let mut rom = image(channel);
         if bad == ABSENT {
-            put_u32(&mut rom, TABLE as usize, 0);
+            put_u32(&mut rom, 0x250, 0);
         }
         move |addr: u64| {
-            let at = addr.checked_sub(0x30_0000).filter(|&at| at != bad)?;
+            let at = addr.checked_sub(0x30_0000).filter(|at| !bad.contains(at))?;
             Some(nv_rs_core::le::idx::u32(&rom, at as usize))
         }
     };
-    // The channel 3 stands for the ACPI image, 5 for the PROM.
+    // The channel 3 stands for the ACPI image, 5 for the PROM. Next to it: how many parts are missing, and whether no
+    // policy of thermal control is known.
     for (acpi, prom, want) in [
-        (NONE, TABLE, Some((3, false))),
-        (POWER, NONE, Some((5, false))),
-        (TABLE, NONE, Some((5, false))),
-        (POWER, POWER, Some((3, true))),
-        (POWER, TABLE, Some((3, true))),
-        (TABLE, POWER, Some((5, true))),
+        (NONE, TABLE, Some((3, 0, false))),
+        (POWER, NONE, Some((5, 0, false))),
+        (TABLE, NONE, Some((5, 0, false))),
+        (POWER, POWER, Some((3, 1, true))),
+        (POWER, NAME, Some((3, 1, true))),
+        (NAME, POWER, Some((3, 1, false))),
+        (NAME, BOTH, Some((3, 1, false))),
+        (BOTH, NAME, Some((5, 1, false))),
+        (BOTH, BOTH, Some((3, 2, true))),
+        (POWER, TABLE, Some((3, 1, true))),
+        (TABLE, POWER, Some((5, 1, true))),
         (TABLE, TABLE, None),
-        (POWER, ABSENT, Some((3, true))),
-        (TABLE, ABSENT, Some((0xff, false))),
-        (ABSENT, NONE, Some((5, false))),
-        (ABSENT, POWER, Some((5, true))),
-        (ABSENT, TABLE, Some((0xff, false))),
+        (BOTH, ABSENT, Some((3, 2, true))),
+        (TABLE, ABSENT, Some((0xff, 0, false))),
+        (ABSENT, NONE, Some((5, 0, false))),
+        (ABSENT, BOTH, Some((5, 2, true))),
+        (ABSENT, TABLE, Some((0xff, 0, false))),
     ] {
         let read = select_vbios_thermal_policy(reader(3, acpi), reader(5, prom));
         let policy = decoded_policy(&read);
-        let got = policy.map(|policy| (policy.entries[0].ch_idx, policy.board_unread));
-        assert_eq!(got, want, "{acpi:#x} {prom:#x}");
-        assert!(policy.is_none_or(|policy| policy.no_thermal_pwr_policy == policy.board_unread));
+        let got = policy
+            .map(|policy| (policy.entries[0].ch_idx, policy.board_unread, policy.no_thermal_pwr_policy));
+        assert_eq!(got, want, "{acpi:x?} {prom:x?}");
     }
 
     // Through the page cache of the ACPI image: the table on the first page, the board's name and the power policies on
     // the second. A page that failed for one of these parts is fetched again for the next, but only once for each.
     let mut rom = [0u8; 0x2000];
     copy(&mut rom[..0x700], &image(3));
-    rom[0x10a] += 1;
-    rom[0x10b] = rom[0x10b].wrapping_sub(1);
     prom_token(&mut rom, 0x112, b'i', 2, 0x60, 0x1000);
     put_u32(&mut rom, 0x22c, 0x1600);
     rom.copy_within(0x600..0x657, 0x1600);
     for (bad, failures, fetches, want) in [
-        (0x1000, 1, 2, Some(false)),
-        (0x1000, 9, 2, Some(true)),
+        (0x1000, 1, 2, Some((1, false))),
+        (0x1000, 9, 2, Some((2, true))),
         (0, 9, 1, None),
     ] {
         let (mut page, mut asked) = ([0u8; 0x1000], 0);
@@ -18829,31 +18841,37 @@ fn a_failed_read_takes_no_thermal_policy_away() {
             |_| None,
         );
         let policy = decoded_policy(&read);
-        let got = policy.map(|policy| policy.no_thermal_pwr_policy);
+        let got = policy.map(|policy| (policy.board_unread, policy.no_thermal_pwr_policy));
         assert_eq!((got, asked), (want, fetches), "{bad:#x} {failures}");
-        assert!(policy.is_none_or(|policy| policy.board_unread));
     }
 
-    static EARLIER: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
+    // An earlier start of the card published no table, one without policies, or policies without both parts, without
+    // one of them or with everything. The later reads get more and more. The first `keeps` of them leave the earlier
+    // table.
+    static EMPTY: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
+    static ALL: VbiosThermalPolicy = VbiosThermalPolicy { policy_mask: 1, ..VbiosThermalPolicy::EMPTY };
+    static ONE: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 1, ..ALL };
+    static NEITHER: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 2, ..ALL };
     let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
-    for (earlier, bad, kept) in [
-        (true, TABLE, true),
-        (true, POWER, true),
-        (true, ABSENT, true),
-        (true, NONE, false),
-        (false, ABSENT, false),
-        (false, TABLE, true),
-        (false, POWER, false),
+    for (earlier, keeps) in [
+        (None, 1),
+        (Some(&EMPTY), 2),
+        (Some(&NEITHER), 3),
+        (Some(&ONE), 5),
+        (Some(&ALL), 5),
     ] {
-        let earlier = earlier.then_some(VbiosTableRef::Static(&EARLIER));
-        facts.vbios_thermal_policy = earlier;
-        let mut read = None;
-        // SAFETY: `pci` is null, for which there is no ACPI image; the closures read no hardware.
-        unsafe {
-            read_runtime_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, reader(5, bad), &mut read);
+        let earlier = earlier.map(VbiosTableRef::Static);
+        for (at, bad) in [TABLE, ABSENT, BOTH, NAME, POWER, NONE].into_iter().enumerate() {
+            let kept = at < keeps;
+            facts.vbios_thermal_policy = earlier;
+            let mut read = None;
+            // SAFETY: `pci` is null, for which there is no ACPI image; the closures read no hardware.
+            unsafe {
+                read_runtime_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, reader(5, bad), &mut read);
+            }
+            assert_eq!(read.is_none(), kept, "{earlier:?} {bad:x?}");
+            assert_eq!(facts.vbios_thermal_policy, earlier.filter(|_| kept));
         }
-        assert_eq!(read.is_none(), kept, "{earlier:?} {bad:#x}");
-        assert_eq!(facts.vbios_thermal_policy, earlier.filter(|_| kept));
     }
 }
 

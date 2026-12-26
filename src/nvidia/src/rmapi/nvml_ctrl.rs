@@ -3159,8 +3159,8 @@ pub struct VbiosThermalPolicy {
     pub hotspot_offset_fxp: i32,
     /// The Power Policy Table names no policy of thermal control (Pmgr+`0xffd` keeps its preset 0xff), or is not read.
     pub no_thermal_pwr_policy: bool,
-    /// The VBIOS has the table, but what [`add_prom_thermal_policy_board`] adds to it is not known.
-    pub board_unread: bool,
+    /// How many of the two parts that [`add_prom_thermal_policy_board`] adds to the table are not known.
+    pub board_unread: u8,
     pub entries: [VbiosThermalPolicyEntry; MAX_VBIOS_THERMAL_POLICIES],
 }
 
@@ -3174,7 +3174,7 @@ impl VbiosThermalPolicy {
         indices: [0xff; 4],
         hotspot_offset_fxp: Self::NO_HOTSPOT_OFFSET,
         no_thermal_pwr_policy: false,
-        board_unread: false,
+        board_unread: 0,
         entries: [VbiosThermalPolicyEntry::ZERO; MAX_VBIOS_THERMAL_POLICIES],
     };
 }
@@ -3265,7 +3265,7 @@ pub fn reset_vbios_thermal_policy(out: &mut VbiosThermalPolicy) {
     out.indices = [core::hint::black_box(0xffu8); 4];
     out.hotspot_offset_fxp = VbiosThermalPolicy::NO_HOTSPOT_OFFSET;
     out.no_thermal_pwr_policy = false;
-    out.board_unread = false;
+    out.board_unread = 0;
     for e in &mut out.entries {
         e.policy_type = 0;
         e.ch_idx = 0xff;
@@ -3545,13 +3545,13 @@ pub fn read_prom_vbios_thermal_policy_into(
     for slot in &mut out.indices {
         *slot = sanitize_policy_index(*slot, out.policy_mask);
     }
-    out.board_unread = true;
+    out.board_unread = 2;
     true
 }
 
 /// Adds to a table from [`read_prom_vbios_thermal_policy_into`] what stock takes for it from other tables: what the
 /// short headers of some Tesla V100 boards leave out (`_nv059219rm`), and whether the Power Policy Table names a policy
-/// of thermal control. A failed read costs only the one of the two that it belongs to, and leaves
+/// of thermal control. A failed read costs only the one of the two that it belongs to, and counts in
 /// [`VbiosThermalPolicy::board_unread`].
 #[inline(never)]
 pub fn add_prom_thermal_policy_board(
@@ -3559,7 +3559,7 @@ pub fn add_prom_thermal_policy_board(
     out: &mut VbiosThermalPolicy,
 ) {
     // Without a table stock's `_nv059152rm` does not get here.
-    if !out.board_unread {
+    if out.board_unread == 0 {
         return;
     }
     let mut status = PromReadStatus::default();
@@ -3576,7 +3576,7 @@ pub fn add_prom_thermal_policy_board(
     let found = prom_no_thermal_pwr_policy(status.reader(&mut prom));
     let no_thermal_pwr_policy = status.finish(Some(found));
     out.no_thermal_pwr_policy = no_thermal_pwr_policy.unwrap_or(true);
-    out.board_unread = short_header.is_none() || no_thermal_pwr_policy.is_none();
+    out.board_unread = u8::from(short_header.is_none()) + u8::from(no_thermal_pwr_policy.is_none());
 }
 
 /// Whether the board is one whose table header leaves out the hottest spot offset, or the last policy index.
@@ -10321,7 +10321,7 @@ mod tests {
             assert_eq!(clocks, Some((3974, video)), "{chip} {board:?}");
         }
         // Stock keeps no board name from a BIT 'i' of 0x40 bytes or less, so such a board is not in its list.
-        for (size, video) in [(0x40, 3569), (0x41, 3366)] {
+        for (size, video) in [(0x3b, 3569), (0x40, 3569), (0x41, 3366)] {
             let mut prom = gp10x_prom((3822, 3417), 152_000, GP102_TI.1);
             prom[0x1ce] = size;
             let clocks = gp10x_max_mhz(GP102_TI.0, &prom);
@@ -13404,7 +13404,7 @@ mod tests {
                     (table, failed)
                 };
                 let (full, _) = without(1); // no word starts there
-                assert!(!full.board_unread);
+                assert_eq!(full.board_unread, 0);
                 // A failed read of the build number costs what hangs on the board. One of the power policies' pointer,
                 // header or entry leaves no policy to report. Neither costs the other part.
                 let [row, row_end] = [entry, entry + 0x42].map(|at| at as u64 & !3);
@@ -13413,7 +13413,7 @@ mod tests {
                     let mut want = copied(if bad == 0x504 { &read } else { &full });
                     want.no_thermal_pwr_policy =
                         full.no_thermal_pwr_policy || failed && bad != 0x504;
-                    want.board_unread = failed;
+                    want.board_unread = u8::from(failed);
                     assert!(got == want, "{bad:#x}");
                 }
                 full
