@@ -5,7 +5,7 @@ use super::*;
 
 /// Zotac GTX 1070 (GP104) VBIOS display tables: the same DP++ layout as the GTX 1060,
 /// output 3 = DP on CCB I2C 8 / AUX 2 with TMDS sibling output 4.
-pub(super) fn zotac_1070_pascal_topology() -> PreGspDisplayTopology {
+pub(crate) fn zotac_1070_pascal_topology() -> PreGspDisplayTopology {
     extern crate std;
     const SLICE: &[u8] = include_bytes!("../../tests/fixtures/gp104-zotac-1070-dcb.bin");
     const SLICE_OFFSET: usize = 0x4c46;

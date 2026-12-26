@@ -150,6 +150,7 @@ pub mod gp10x_dp_script;
 pub mod gp10x_fan;
 pub mod gp10x_gpc_absent;
 pub mod gp10x_gr_buffers;
+pub mod gp10x_hotplug;
 pub mod gp10x_idle_park;
 pub mod gp10x_mclk_p0;
 pub mod gp10x_pad_link;

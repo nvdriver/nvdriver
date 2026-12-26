@@ -2199,6 +2199,24 @@ a new entry starts at SD-26.
   `kms_release_retained_mem_list`), `kernel-open/nvidia/modeset_iface_exports.c` (`nv_rs_modeset_sysmem_park`).
 - **Status:** open.
 
+### SD-287: a Pascal card looks at its recorded plug events every 10 seconds instead of taking their interrupts
+
+- **Stock:** enables the interrupts of the hot-plug lines and of the AUX channels (`0xdc08`, `0xdc88` and `0xdc68` in the
+  mmiotrace of a GTX 1070) and tells its clients of a new monitor at once. `GET_CONNECT_STATE` (`0x730108`) with
+  `METHOD_CACHED` returns what the last look found, whatever happened since.
+- **nvdriver:** leaves these interrupts disabled. DRM polls every 10 seconds, with `METHOD_CACHED`. The answer comes from
+  the last look, except for the connectors that recorded an event since then and those where something is plugged in but
+  no display was found: these are probed. A query without `METHOD_CACHED` probes every display it names. Maxwell is
+  probed at each poll.
+- **Why:** the interrupt has no service on Pascal, and a look at the eight outputs of a GTX 1070 holds the RM lock for
+  17 ms, which the desktop shows as a dropped frame.
+- **Stock's likely reason:** an interrupt shows a new monitor at once and costs nothing until then.
+- **Suspect it when:** a new monitor takes up to 10 seconds to appear, or appears only after a program asked for the
+  displays (`xrandr`, the display settings).
+- **Code:** `src/nvidia/src/gpu/gp10x_hotplug.rs` (`take_changed`), `src/nvidia/src/gpu/evo_v0205.rs` (`connect_state`,
+  comment `stock divergence SD-287`), `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_conn_detect_kms`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one

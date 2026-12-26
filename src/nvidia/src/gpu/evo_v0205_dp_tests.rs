@@ -8,14 +8,14 @@ use nv_rs_abi::NvStatus;
 
 const DP_IDX: usize = 3;
 /// The TMDS output on the same connector and pad.
-const SIBLING: u32 = 1 << 4;
+pub(super) const SIBLING: u32 = 1 << 4;
 const PAD_PWR: u32 = HYBRID_PAD_BASE + PAD * HYBRID_PAD_STRIDE + 0xc;
 
 /// An AUX sink on the DP output's port. Any register outside the AUX block and the pad fails
 /// the test when `strict`: the TMDS sibling's DDC must not be touched.
-struct Port {
-    sink: AuxSink,
-    strict: bool,
+pub(super) struct Port {
+    pub(super) sink: AuxSink,
+    pub(super) strict: bool,
 }
 
 impl RegisterIo for Port {
@@ -42,7 +42,7 @@ fn seal(block: &mut [u8]) {
 
 /// A DP 1.1 sink with two HBR lanes, as a DP to VGA converter reports, in front of an analog
 /// monitor (`input` = EDID byte 20) with `extensions` announced.
-fn port(input: u8, extensions: u8) -> Port {
+pub(super) fn port(input: u8, extensions: u8) -> Port {
     let mut sink = AuxSink::new();
     sink.dpcd[..16].fill(0);
     sink.dpcd[..8].copy_from_slice(&[0x11, 0x0a, 0x82, 0x41, 0x00, 0x03, 0x01, 0x81]);
@@ -56,7 +56,7 @@ fn port(input: u8, extensions: u8) -> Port {
     Port { sink, strict: true }
 }
 
-fn topology() -> PreGspDisplayTopology {
+pub(super) fn topology() -> PreGspDisplayTopology {
     let mut topo = zotac_1070_pascal_topology();
     topo.native_dp_mask = DP_DPY;
     assert!(topo.board.outputs.get(4).unwrap().is_tmds());

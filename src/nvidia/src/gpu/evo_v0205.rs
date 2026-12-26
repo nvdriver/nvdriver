@@ -16,6 +16,7 @@ use crate::gpu::display_outputs::{BoardDisplayInfo, DisplayOutput, MAX_BOARD_OUT
 use crate::gpu::dp_link_train::{initial_config, read_sink_caps, SinkCaps};
 use crate::gpu::gp10x_aux::{read_edid_block, sink_present, AuxPad};
 use crate::gpu::gp10x_dp_bringup::BPP;
+use crate::gpu::gp10x_hotplug;
 use crate::gpu::gp10x_sor_dp_link::{PortDpcd, GP10X_SOURCE};
 use crate::gpu::pmgr_i2c::{self, EDID_BLOCK_BYTES, PMGR_I2C_MAX_PORTS};
 use crate::gpu::registers::RegisterIo;
@@ -112,6 +113,9 @@ pub struct PreGspDisplayTopology {
     /// Pascal: native DP outputs (bit per output) whose link the kernel can light from dark with
     /// the board's VBIOS scripts. They are advertised and probed over their AUX port.
     pub native_dp_mask: u32,
+    /// Pascal: outputs (bit per output) whose state in `connected_mask` holds until their connector records a plug
+    /// event.
+    settled_mask: u32,
     /// The sink of each native DP output, as last probed.
     dp_sinks: [Option<SinkCaps>; MAX_BOARD_OUTPUTS],
     edids: [CachedEdidSlot; MAX_BOARD_OUTPUTS],
@@ -136,6 +140,7 @@ impl PreGspDisplayTopology {
             sor_assign: [0; 4],
             gop_dp_mask: 0,
             native_dp_mask: 0,
+            settled_mask: 0,
             dp_sinks: [None; MAX_BOARD_OUTPUTS],
             edids: [CachedEdidSlot::empty(); MAX_BOARD_OUTPUTS],
             probe_buf: [0; MAX_CACHED_EDID_BYTES],
@@ -163,6 +168,7 @@ impl PreGspDisplayTopology {
         self.hdmi_enabled_mask = 0;
         self.gop_dp_mask = 0;
         self.native_dp_mask = 0;
+        self.settled_mask = 0;
         let mut d = 0usize;
         while d < self.dp_sinks.len() {
             self.dp_sinks[d] = None;
@@ -195,6 +201,7 @@ impl PreGspDisplayTopology {
             h += 1;
         }
         self.connected_mask = 0;
+        self.settled_mask = 0;
         self.active_mask = 0;
         self.pending_detach_mask = 0;
         self.hdmi_enabled_mask = 0;
@@ -311,6 +318,7 @@ impl PreGspDisplayTopology {
         let retired = mask & self.gop_dp_mask;
         self.gop_dp_mask &= !retired;
         self.connected_mask &= !retired;
+        self.settled_mask &= !retired;
     }
 
     /// Returns the cached EDID bytes for output `idx`, if present.
@@ -604,6 +612,48 @@ impl PreGspDisplayTopology {
         connected_all & target_mask
     }
 
+    /// The outputs of `query_mask` with a display. All of them are probed, unless `cached` asks for the state known
+    /// from the last probe. On Pascal the known state is returned for the outputs whose connector recorded no plug
+    /// event since then, the others are probed (stock divergence SD-287). Other families are always probed.
+    pub fn connect_state<R: RegisterIo, D: FnMut(u32)>(
+        &mut self,
+        regs: &mut R,
+        delay_us: &mut D,
+        query_mask: u32,
+        cached: bool,
+    ) -> u32 {
+        if !matches!(self.family, ArchFamily::Pascal) {
+            return self.probe_connect_state(regs, delay_us, query_mask);
+        }
+        self.settled_mask &= !gp10x_hotplug::take_changed(regs, &self.board);
+        let queried = query_mask & self.supported_display_mask();
+        let target = if cached {
+            queried & !self.settled_mask
+        } else {
+            queried
+        };
+        self.settled_mask &= !target;
+        self.probe_connect_state(regs, delay_us, target);
+        self.settle(regs, target);
+        queried & self.connected_mask
+    }
+
+    /// Takes the state of the `probed` outputs as settled. One is left out while something is plugged into its connector
+    /// and no display was found there: a monitor may need some time until it answers, so the next query looks again.
+    fn settle<R: RegisterIo>(&mut self, regs: &mut R, probed: u32) {
+        let mut i = 0usize;
+        while i < self.board.outputs.output_count() && i < 32 {
+            let bit = 1u32 << i;
+            if probed & bit != 0
+                && (self.connected_mask & self.board.dpy_mask_on_connector(i) != 0
+                    || !gp10x_hotplug::plugged(regs, &self.board, i))
+            {
+                self.settled_mask |= bit;
+            }
+            i += 1;
+        }
+    }
+
     /// Dispatches `NV0073` (`DispCommon`) RM controls backed by live pre-GSP VBIOS DCB and PMGR I2C.
     #[inline(never)]
     pub fn handle_nv0073_ctrl<R: RegisterIo, D: FnMut(u32)>(
@@ -686,8 +736,10 @@ impl PreGspDisplayTopology {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 let queried = idx::u32(params, 8);
+                let cached = idx::u32(params, 4) & ctrl::GET_CONNECT_STATE_FLAGS_METHOD
+                    == ctrl::GET_CONNECT_STATE_METHOD_CACHED;
                 let connected = if let Some(io) = regs {
-                    self.probe_connect_state(io, delay_us, queried)
+                    self.connect_state(io, delay_us, queried, cached)
                 } else {
                     queried & self.connected_mask
                 };
@@ -2088,11 +2140,15 @@ pub const fn gp10x_sv3_dp_route(pad_macro: u32, sublink_b: bool) -> u32 {
 
 #[cfg(test)]
 #[path = "evo_v0205_gop_tests.rs"]
-mod gop_tests;
+pub(crate) mod gop_tests;
 
 #[cfg(test)]
 #[path = "evo_v0205_dp_tests.rs"]
 mod dp_tests;
+
+#[cfg(test)]
+#[path = "evo_v0205_poll_tests.rs"]
+mod poll_tests;
 
 #[cfg(test)]
 mod tests {

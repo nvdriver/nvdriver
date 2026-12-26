@@ -3150,6 +3150,7 @@ int main(void) {{
             for line in source.splitlines()
             if line.startswith("#define NV0073_CMD_SYSTEM_GET_")
             or line.startswith("#define NV0073_CMD_SPECIFIC_GET_")
+            or line.startswith("#define NV0073_CONNECT_STATE_METHOD_")
             or line.startswith("#define NV_KMS_H_DISP_COMMON ")
         )
         bump_fn = extract_function(
@@ -3288,6 +3289,7 @@ static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_i
 static struct nv_rs_kms_device *active_dev;
 static u32 mock_supported_mask = 0x2000U;
 static u32 mock_connected_mask = 0x0000U;
+static u32 mock_seen_flags = 0U;
 static bool mock_interleave_arm_cleanup = false;
 
 /* Pthread barriers for both reversed completion order and reversed sample order (C3Z5C). */
@@ -3329,6 +3331,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
         }} else {{
             sampled = mock_connected_mask;
         }}
+        mock_seen_flags = ((struct nv0073_get_connect_state_params *)params)->flags;
         pthread_mutex_unlock(&bar_mtx);
         ((struct nv0073_get_connect_state_params *)params)->display_mask = sampled;
         if (mock_interleave_arm_cleanup && active_dev) {{
@@ -3347,7 +3350,7 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
 static void *probe_thread_fn(void *arg) {{
     struct nv_rs_kms_connector_info conns[4];
     u32 count = 0U;
-    assert(kms_query_connectors((struct nv_rs_kms_device *)arg, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_query_connectors((struct nv_rs_kms_device *)arg, conns, 4U, false, &count) == 0 && count == 1U);
     return NULL;
 }}
 
@@ -3371,22 +3374,27 @@ int main(void) {{
     kms_dp_mark_dsc_cleanup(&dev, 0x2000U, 0x2000U, 0x2000U);
     mock_connected_mask = 0x0000U;
     mock_interleave_arm_cleanup = false;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_query_connectors(&dev, conns, 4U, false, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_ready_mask == 0U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U && kms_dp_pending_dsc_mask(&dev) == 0x2000U);
     assert(dev.dsc_disconnected_mask == 0x2000U);
 
+    /* 1b. A poll asks for the known state, METHOD_CACHED (ctrl0073system.h), everybody else for a look. */
+    assert(mock_seen_flags == 0U);
+    assert(kms_query_connectors(&dev, conns, 4U, true, &count) == 0 && count == 1U);
+    assert(mock_seen_flags == 1U);
+
     /* 2. Concurrent DSC cleanup armed AFTER probe_gen snapshot (during GET_CONNECT_STATE) must survive! */
     mock_connected_mask = 0x0000U;
     mock_interleave_arm_cleanup = true;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_query_connectors(&dev, conns, 4U, false, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0x2000U);
     assert(dev.dsc_teardown_fec_ready_mask == 0x2000U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U);
 
     /* 3. Next non-interleaved disconnect probe retires sink + fec_ready while keeping GPU FEC bit. */
     mock_interleave_arm_cleanup = false;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U);
+    assert(kms_query_connectors(&dev, conns, 4U, false, &count) == 0 && count == 1U);
     assert(dev.dsc_teardown_sink_mask == 0U && dev.dsc_teardown_fec_ready_mask == 0U);
     assert(dev.dsc_teardown_fec_mask == 0x2000U && dev.dsc_disconnected_mask == 0x2000U);
 
@@ -3395,10 +3403,10 @@ int main(void) {{
     dev.has_physical_connectors = dev.connector_probe_ok = false;
     mock_connected_mask = 0x2000U;
     count = 9U;
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 0U);
+    assert(kms_query_connectors(&dev, conns, 4U, false, &count) == 0 && count == 0U);
     assert(dev.has_physical_connectors && dev.connector_probe_ok);
     mock_supported_mask = 0U; /* a GPU without displays keeps its virtual connector */
-    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
+    assert(kms_query_connectors(&dev, conns, 4U, false, &count) == 0 && count == 1U && conns[0].connected);
     assert(!dev.has_physical_connectors);
     mock_supported_mask = 0x2000U;
     mock_connected_mask = 0U;
@@ -5728,8 +5736,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
 }}
 static bool mock_removing = false;
 static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{ (void)d; return mock_removing; }}
-static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *out_n) {{
-    (void)d; (void)c; (void)max; *out_n = 1U; return 0;
+static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, bool cached, u32 *out_n) {{
+    (void)d; (void)c; (void)max; (void)cached; *out_n = 1U; return 0;
 }}
 static int nv_rs_nvkms_validate_alloc_device(u64 a, u32 sz, u32 rm_id, u32 mig) {{
     (void)a; (void)sz; (void)rm_id; (void)mig; return 0;

@@ -381,6 +381,24 @@ impl BoardDisplayInfo {
         None
     }
 
+    /// Bitmask of the display IDs on the connector of output `idx`, its own included.
+    pub fn dpy_mask_on_connector(&self, idx: usize) -> u32 {
+        let Some(own) = self.outputs.get(idx) else {
+            return 0;
+        };
+        let mut mask = 0u32;
+        let mut i = 0usize;
+        while i < self.outputs.output_count() && i < 32 {
+            if let Some(out) = self.outputs.get(i) {
+                if out.entry.connector_index == own.entry.connector_index {
+                    mask |= 1u32 << i;
+                }
+            }
+            i += 1;
+        }
+        mask
+    }
+
     /// Bitmask of all physical DP AUX ports (`0..8`) used by outputs on this board.
     pub fn aux_port_mask(&self) -> u8 {
         let mut mask = 0u8;

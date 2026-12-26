@@ -48,8 +48,9 @@ static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_
     return h == 1 ? &f->slot : NULL;
 }
 static int kms_query_connectors(struct nv_rs_kms_device *dev, struct nv_rs_kms_connector_info *out,
-                                u32 n, u32 *count) {
+                                u32 n, bool cached, u32 *count) {
     (void)dev;
+    assert(!cached);
     assert(n >= 3);
     for (u32 i = 0; i < 3; i++)
         out[i] = (struct nv_rs_kms_connector_info){1U << i, !!(current_connections & (1U << i))};

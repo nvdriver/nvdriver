@@ -387,6 +387,9 @@ pub mod ctrl {
     /// `+0x08` displayMask in/out and `+0x0c` retryTimeMs out; the RM handler
     /// returns the connected subset in the same word.
     pub const NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE: u32 = 0x0073_0108;
+    /// `flags[1:0]`, how the state is found: 0 looks at the connectors, [`GET_CONNECT_STATE_METHOD_CACHED`] does not.
+    pub const GET_CONNECT_STATE_FLAGS_METHOD: u32 = 0x3;
+    pub const GET_CONNECT_STATE_METHOD_CACHED: u32 = 0x1;
     /// Historically listed as the V2 form; not issued by the R580 modeset caller.
     pub const NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE_V2: u32 = 0x0073_0109;
     /// `NV0073_CTRL_CMD_SYSTEM_GET_ACTIVE` (`0x0073010c`, 16 bytes): per-subdevice

@@ -45,9 +45,11 @@ static bool drm_dev_is_unplugged(struct nv_rs_drm_device *dev) { assert(dev); re
 static struct nv_rs_kms_connector_info listed[NV_RS_KMS_MAX_CONNECTORS];
 static u32 count, calls;
 static int query_error;
-static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, u32 *n) {
+static bool asked_cached;
+static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, bool cached, u32 *n) {
     assert(dev && count <= capacity);
     calls++;
+    asked_cached = cached;
     memcpy(out, listed, count * sizeof(*out));
     *n = count;
     return query_error;
@@ -80,6 +82,7 @@ int main(void) {
     count = 0;
     assert(nv_rs_conn_detect(&conn->base, true) == connector_status_disconnected);
 
+    assert(!asked_cached);
 
     /* EVO has no hotplug interrupt: DRM polls, one connector after the other. The first one asks for the round. */
     dev.caps.disp_class = 0x987d;
@@ -88,7 +91,7 @@ int main(void) {
     count = 2;
     calls = 0;
     now += 10 * NSEC_PER_SEC;
-    assert(nv_rs_conn_detect(&conn->base, false) == connector_status_connected && calls == 1);
+    assert(nv_rs_conn_detect(&conn->base, false) == connector_status_connected && calls == 1 && asked_cached);
     assert(conn->info.sor_index == 2);
     count = 0; /* a change within the round is found by the next one */
     assert(nv_rs_conn_detect(&other->base, false) == connector_status_connected && calls == 1);
@@ -97,10 +100,10 @@ int main(void) {
     assert(nv_rs_conn_detect(&conn->base, false) == connector_status_disconnected && calls == 2);
     assert(nv_rs_conn_detect(&other->base, false) == connector_status_disconnected && calls == 2);
 
-    /* A forced detect asks in any case. */
+    /* A forced detect asks in any case, and for a look. */
     listed[0] = (struct nv_rs_kms_connector_info){4, 1, 1, 2};
     count = 1;
-    assert(nv_rs_conn_detect(&other->base, true) == connector_status_connected && calls == 3);
+    assert(nv_rs_conn_detect(&other->base, true) == connector_status_connected && calls == 3 && !asked_cached);
 
     /* A failed query leaves the state, and the next detect asks again. */
     count = 0;

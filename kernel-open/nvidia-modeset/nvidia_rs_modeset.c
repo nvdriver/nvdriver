@@ -531,6 +531,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
 #define NV0073_CMD_SYSTEM_GET_CONNECT_STATE   0x00730108U
+#define NV0073_CONNECT_STATE_METHOD_CACHED    1U          /* flags[1:0] of GET_CONNECT_STATE */
 #define NV0073_CMD_SYSTEM_GET_ACTIVE          0x0073010cU
 #define NV0073_CMD_SYSTEM_GET_BOOT_DISPLAYS   0x0073011eU
 #define NV0073_CMD_SPECIFIC_GET_TYPE          0x00730240U
@@ -4425,7 +4426,7 @@ static int kms_check_gop_surface(struct nv_rs_kms_device *dev, u32 head, u32 fb_
 
 static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_connector_info *out_conns,
-				u32 max_conns, u32 *out_count)
+				u32 max_conns, bool cached, u32 *out_count)
 {
 	u32 supported_mask = 0;
 	u32 connected_mask = 0;
@@ -4510,6 +4511,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				probe_gen = dev->dsc_teardown_gen;
 				mutex_unlock(&nv_rs_kms_lock);
 				memset(&conn, 0, sizeof(conn));
+				conn.flags = cached ? NV0073_CONNECT_STATE_METHOD_CACHED : 0U;
 				conn.display_mask = supported_mask;
 				st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 						    NV0073_CMD_SYSTEM_GET_CONNECT_STATE,
@@ -11899,7 +11901,7 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	}
 	if (kms_dev) {
 		if (kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS,
-					 &num_conns) == 0)
+					 false, &num_conns) == 0)
 			conns_valid = true;
 		if (kms_dev->caps.display_present || num_conns > 0) {
 			num_heads = kms_dev->num_heads ? kms_dev->num_heads : 1u;
@@ -12494,7 +12496,7 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	}
 
 	if (kms_dev) {
-		int qrc = kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS, &num_conns);
+		int qrc = kms_query_connectors(kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS, false, &num_conns);
 
 		boot_dpys = kms_dev->boot_display_mask;
 		kms_close_device(kms_dev);

@@ -5577,7 +5577,7 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 		conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 		if (conns) {
 			if (nv_kms.query_connectors(kms, conns, NV_RS_KMS_MAX_CONNECTORS,
-						    &count) == 0)
+						    !force, &count) == 0)
 				nv_rs_conns_store(nv_dev, conns, count);
 			kfree(conns);
 		}
@@ -5740,8 +5740,8 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 
 		ret = -EIO;
 		for (attempt = 0; attempt < 3; attempt++) {
-			ret = nv_kms.query_connectors(nv_dev->kms_dev, conns,
-						      NV_RS_KMS_MAX_CONNECTORS, &conn_count);
+			ret = nv_kms.query_connectors(nv_dev->kms_dev, conns, NV_RS_KMS_MAX_CONNECTORS,
+						      false, &conn_count);
 			if (ret == 0)
 				break;
 			usleep_range(5000, 10000);
