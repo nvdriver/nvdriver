@@ -167,17 +167,17 @@ pub fn bind_channel_resources(
     let mut body = || {
         api.interface(Interface::GpuLockInternal)?;
         let mut params = [0u8; 560];
-        params[0..4].copy_from_slice(&engine_type.to_le_bytes());
-        params[4..8].copy_from_slice(&client.to_le_bytes());
-        params[12..16].copy_from_slice(&client.to_le_bytes());
-        params[16..20].copy_from_slice(&channel_handle.to_le_bytes());
-        params[40..44].copy_from_slice(&(resources.len() as u32).to_le_bytes());
+        crate::le::idx::put_u32(&mut params, 0, engine_type);
+        crate::le::idx::put_u32(&mut params, 4, client);
+        crate::le::idx::put_u32(&mut params, 12, client);
+        crate::le::idx::put_u32(&mut params, 16, channel_handle);
+        crate::le::idx::put_u32(&mut params, 40, resources.len() as u32);
         for (i, res) in resources.iter().enumerate() {
             let base = 48 + 32 * i;
             let desc = channel.resources.get(i).copied().unwrap_or(0);
-            params[base..base + 8].copy_from_slice(&desc.to_le_bytes());
-            params[base + 8..base + 16].copy_from_slice(&res.resource_va.to_le_bytes());
-            params[base + 28..base + 30].copy_from_slice(&(res.resource_id as u16).to_le_bytes());
+            crate::le::idx::put_u64(&mut params, base, desc);
+            crate::le::idx::put_u64(&mut params, base + 8, res.resource_va);
+            crate::le::idx::put_u16(&mut params, base + 28, res.resource_id as u16);
             params[base + 30] = u8::from(res.resource_id <= 2);
         }
         api.control(client, subdevice, 0x2080_012b, &mut params)
@@ -214,10 +214,10 @@ pub fn stop_channel(
         let stop_res = api.control(client, channel_handle, 0xa06f_0112, &mut stop_params)?;
         if stop_res == status::OK && engine_type == 1 {
             let mut evict_params = [0u8; 20];
-            evict_params[0..4].copy_from_slice(&engine_type.to_le_bytes());
-            evict_params[4..8].copy_from_slice(&client.to_le_bytes());
-            evict_params[12..16].copy_from_slice(&client.to_le_bytes());
-            evict_params[16..20].copy_from_slice(&channel_handle.to_le_bytes());
+            crate::le::idx::put_u32(&mut evict_params, 0, engine_type);
+            crate::le::idx::put_u32(&mut evict_params, 4, client);
+            crate::le::idx::put_u32(&mut evict_params, 12, client);
+            crate::le::idx::put_u32(&mut evict_params, 16, channel_handle);
             api.control(client, subdevice, 0x2080_012c, &mut evict_params)
         } else {
             Ok(stop_res)
