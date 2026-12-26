@@ -666,6 +666,9 @@ struct Persist {
     /// The PMU accepted all five startup CLK groups (classes 1..=5) in this session.
     #[cfg(not(nv_rs_edu_guest))]
     clk_groups_loaded: bool,
+    /// The PMU accepted `PERF LOAD` (`0x13/0x02`) and returned a valid class-5 V/F status curve.
+    #[cfg(not(nv_rs_edu_guest))]
+    perf_loaded: bool,
     /// Who owns the fan. `cleanup` clears it once the PMU is confirmed stopped.
     #[cfg(not(nv_rs_edu_guest))]
     fan: Option<FanSession>,
@@ -730,6 +733,7 @@ impl Persist {
                 (&raw mut (*place).therm_loaded).write(false);
                 (&raw mut (*place).volt_groups_loaded).write(None);
                 (&raw mut (*place).clk_groups_loaded).write(false);
+                (&raw mut (*place).perf_loaded).write(false);
                 (&raw mut (*place).fan).write(None);
             }
             Self::initialise_rpc_scratch(place);
@@ -5429,10 +5433,12 @@ fn runtime_startup_pmu_volt_and_pmgr(
     if fan_ok && runtime_result.is_ok() && (unsafe { nv_rs_v100_pmu_power() } || !has_ina3221) {
         power = runtime_pmu_power_upload_groups(io);
     }
+    let groups_clean = power.is_some() && *field!(io, replies_clean);
     log_card_rail(io, power.is_some());
     if power.is_some() {
         runtime_pmu_volt_load_for_power(io);
         runtime_pmu_clk_load_groups(io);
+        runtime_pmu_perf_load(io, groups_clean);
     }
     // stock divergence SD-135: the fan close stages its groups from the image again.
     if field!(io, fan).is_none() {
@@ -6624,6 +6630,7 @@ fn cleanup(
         (*persist).status_shape = None;
         (*persist).volt_groups_loaded = None;
         (*persist).clk_groups_loaded = false;
+        (*persist).perf_loaded = false;
         // stock divergence SD-135: a PMU that may still run keeps its fan session.
         if pmu_stopped {
             (*persist).fan = None;
@@ -7005,7 +7012,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
 // Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
 // Stage 27 (step, status, detail): GV100 power-balance groundwork (step 1 = startup VOLT
-// groups and VOLT_LOAD sent without a voltage raise; step 2 = CLK groups 1..5 SET).
+// groups and VOLT_LOAD sent without a voltage raise; step 2 = CLK groups 1..5 SET;
+// step 3 = PERF LOAD and class-5 V/F copy-out).
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -7239,7 +7247,8 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
     if !is_group && status == 0 && !clean {
         status = 0x8000_0000;
     }
-    // A group still counts as accepted, as in stock. Only the speed fuse needs more (SD-211).
+    // A group can count as accepted, as in stock. The speed fuse query (SD-211) and PERF LOAD
+    // (SD-219) require clean replies to the startup group SETs.
     let all_clean = field!(io, replies_clean);
     *all_clean = clean && (cmd == 0 || *all_clean);
     (status, cpuctl)
@@ -7765,6 +7774,7 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     *field!(io, status_shape) = None;
     *field!(io, volt_groups_loaded) = Some(false);
     *field!(io, clk_groups_loaded) = false;
+    *field!(io, perf_loaded) = false;
     field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false);
     true
 }
@@ -9407,6 +9417,75 @@ fn runtime_pmu_clk_load_groups(io: &mut PmuIo<'_, '_>) {
     *field!(io, budget) = saved_budget;
     // SAFETY: the logger consumes only scalar diagnostic values.
     unsafe { nv_rs_pmu_power_log(gpu_id, 27, 2, status, done) };
+}
+
+/// Copies out `CLK_VF_POINT` (class 5) status after `PERF LOAD` and validates the V/F curve.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_read_vf_status(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
+    use nv_rs_core::gpu::{pmu_clk_groups::ClkGroup, pmu_clk_vf_status as vf};
+    let Some(memory) = Storage::zeroed(vf::RM_WINDOW_BYTES) else {
+        return (0x201, 0);
+    };
+    // SAFETY: `memory` owns `RM_WINDOW_BYTES` zeroed bytes and nothing else refers to them.
+    let out = unsafe { &mut *memory.pointer.cast::<[u8; vf::RM_WINDOW_BYTES]>().as_ptr() };
+    // The PMU reads the object mask from the header in the status surface (`0x17797`).
+    if let Err(code) = pmu_encode_clk_group(io, ClkGroup::VfPoint, out) {
+        return (code, 0);
+    }
+    let stored = io
+        .surface_at(vf::CLK_VF_POINT_STATUS_OFFSET as u32, vf::HEADER_BYTES)
+        .and_then(|at| io.bar2_bytes(at, vf::HEADER_BYTES, |i| out[i]));
+    if stored.is_err() {
+        return (0x206, 0);
+    }
+    let read = {
+        let transport = field!(io, transport);
+        transport.read_gv100_vf_status(io, out)
+    };
+    if let Err(status) = read {
+        pmu_handle_if_halted(io, gpu_id);
+        return (0x1000 | status.0, 0);
+    }
+    match vf::ClkVfStatus::parse(out) {
+        Some(parsed) => (0, parsed.mclk_logic_vmin_uv()),
+        None => (0x209, 0),
+    }
+}
+
+/// Issues `PERF LOAD` (`0x13/0x02`) and verifies the class-5 V/F copy-out behind
+/// `v100_power_balance`. Runs only after earlier startup groups (`groups_clean`),
+/// VOLT groups (`volt_groups_loaded == Some(true)`), and CLK groups 1..=5 all got
+/// full clean acknowledgments; without `VOLT_RAIL`, `PERF LOAD` halts at `0x204b1`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
+    // stock divergence SD-219: `PERF LOAD` runs only when `v100_power_balance` is on.
+    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
+    if !unsafe { nv_rs_v100_power_balance() } {
+        return;
+    }
+    if !groups_clean
+        || *field!(io, volt_groups_loaded) != Some(true)
+        || !*field!(io, clk_groups_loaded)
+    {
+        return;
+    }
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let mut rpc = nv_rs_core::gpu::pmu_vfe::build_gv100_vfe_load_rpc(true);
+    let load_st = pmu_exec_clean_rpc(io, gpu_id, &mut rpc);
+    let (st, detail) = if load_st != 0 || field!(io, transport).has_failed() {
+        (if load_st != 0 { load_st } else { 0x207 }, 0)
+    } else {
+        pmu_read_vf_status(io, gpu_id)
+    };
+    *field!(io, perf_loaded) = st == 0 && !field!(io, transport).has_failed();
+    *field!(io, budget) = saved_budget;
+    // SAFETY: the logger consumes only scalar diagnostic values.
+    unsafe { nv_rs_pmu_power_log(gpu_id, 27, 3, st, detail) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]
