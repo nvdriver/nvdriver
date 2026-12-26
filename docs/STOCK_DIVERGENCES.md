@@ -1817,7 +1817,7 @@ Existing entries keep their original numbers.
 
 ## Graphics exceptions
 
-### SD-183: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
+### SD-2825: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
 
 - **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
   `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` (for each of two pipes, chosen with `TPC+0x2c4`) or
@@ -1829,10 +1829,10 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
   graphics interrupts are masked as stuck after such an exception.
-- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-183`).
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-2825`).
 - **Status:** open.
 
-### SD-184: a graphics error register that can't be read is no error, is read again and is not written back
+### SD-2825b: a graphics error register that can't be read is no error, is read again and is not written back
 
 - **Stock:** 580.178.04 reads a graphics error register once and takes the word as it is, without a test for a fault
   word: each set bit is an error, and the word goes back with bit 30 set (`_nv032471rm` and its handlers).
@@ -1882,9 +1882,9 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a graphics exception comes back at once and its error register could not be read before, or a
   program waits for ever after note `0x49520006`.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww` and
-  `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-184`).
+  `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-2825b`).
 
-### SD-212: a shader trap stops the channel with Xid 13, not Xid 43
+### SD-2825c: a shader trap stops the channel with Xid 13, not Xid 43
 
 - **Stock:** for the global ESR bit 5 (`BPT_PAUSE`) alone, the SM handler of 580.178.04 (`_nv032533rm`, `_nv032714rm`)
   logs nothing and stops nothing. It tells the debugger session of the program. libcuda has one and asks for a reset of
@@ -1897,10 +1897,10 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** guess: a debugger must be able to look at the SM and let it run on.
 - **Suspect it when:** a tool that reads the Xid or the error notifier expects 43, or a debugger waits for a trap event.
 - **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`SM_HWW_GLOBAL_ESR_FATAL_MASK`, comment
-  `stock divergence SD-212`).
+  `stock divergence SD-2825c`).
 - **Status:** open.
 
-### SD-216: a later error of a stopped channel does not replace Xid 48 in the error notifier
+### SD-2825d: a later error of a stopped channel does not replace Xid 48 in the error notifier
 
 - **Stock:** the last error wins. The error recovery of 580.178.04 (`_nv053789rm`, then `_nv053785rm`) does not ask if
   the channel already had an error. It writes the error notifier of each channel of the group again (`_nv042146rm`,
@@ -1916,7 +1916,7 @@ Existing entries keep their original numbers.
 - **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
 - **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
 - **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.
-- **Code:** `src/nvidia/src/rmapi/channel.rs` (`notify_xid`, comment `Stock divergence SD-216`).
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`notify_xid`, comment `Stock divergence SD-2825d`).
 - **Status:** open.
 
 ## Timer

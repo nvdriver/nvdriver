@@ -86,7 +86,7 @@ const TPC_SM_ECC_UNCORRECTED_BIT: u32 = 1 << 5;
 /// `base + 0x650`): bit 2 (`MULTIPLE_WARP_ERRORS`), bit 5 (`BPT_PAUSE`) and bit 8 (`ERROR_IN_TRAP`).
 /// A shader `trap` raises only bit 5, with a zero warp ESR, and the kernel never ends unless someone
 /// acts. With stock libcuda asks for a reset of the channel (Xid 43, CUDA 719); here the interrupt
-/// stops it with Xid 13, stock divergence SD-212. Excludes the debugger bits 4 (`BPT_INT`) and 6
+/// stops it with Xid 13, stock divergence SD-2825c. Excludes the debugger bits 4 (`BPT_INT`) and 6
 /// (`SINGLE_STEP_COMPLETE`).
 pub const SM_HWW_GLOBAL_ESR_FATAL_MASK: u32 = (1 << 2) | (1 << 5) | (1 << 8);
 /// Another warp of the SM had an error too. The warp ESR has only the first one.
@@ -192,7 +192,7 @@ const TPC_EX_SM: u32 = 1 << 1;
 const TPC_EX_PE: u32 = 1 << 2;
 const TPC_EX_MPC: u32 = 1 << 4;
 /// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
-/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-183.
+/// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-2825.
 const TPC_EX_UNITS: u32 = TPC_EX_PE | TPC_EX_MPC;
 const PMC_BOOT_0: u32 = 0;
 const PMC_BOOT_42: u32 = 0x0a00;
@@ -490,7 +490,7 @@ enum HwwUnit {
 /// before that, also if the word that names the unit could not be read: no error is cleared
 /// without a record. An error is each bit that the start-up value `start` does not have.
 ///
-/// Stock divergence SD-184: an unread register is not written back. It gets `start` if `restart`
+/// Stock divergence SD-2825b: an unread register is not written back. It gets `start` if `restart`
 /// says so: the unit exists, and its error is in `out` or can't be found.
 fn reset_hww(
     io: &mut impl RegisterIo,
@@ -774,7 +774,7 @@ pub fn clear_pgraph_exceptions_capturing(
             rem &= !(1u32 << gpc);
             let gpc_reg = 0x0050_0000 + gpc * 0x8000 + GPC_EXCEPTION;
             // Without this word the units of the GPC are not known, but the TPCs are read all the
-            // same. Stock divergence SD-184: stock takes each bit of the word for an error.
+            // same. Stock divergence SD-2825b: stock takes each bit of the word for an error.
             let gpc_word = read_word(io, gpc_reg);
             if let Err(status) = gpc_word {
                 lost.gpcs |= 1 << gpc;
@@ -1069,7 +1069,7 @@ pub fn clear_pgraph_exceptions_capturing(
 
         // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU). Maxwell and
         // Pascal have other SM registers at these offsets, so without the chip id no SM register is
-        // written: its errors stay for the next interrupt (stock divergence SD-184).
+        // written: its errors stay for the next interrupt (stock divergence SD-2825b).
         if chip_known && !gp10x {
             clear_sm_regs(io, sm_regs, 0..SM_ECC_REGS, &lost, read, all).map_err(failed)?;
         }

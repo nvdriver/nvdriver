@@ -2122,7 +2122,7 @@ pub struct Channel {
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
     /// A recovery wrote Xid 48 to the notifier, and the channel did not start again since. Each later
-    /// error of the stopped channel writes 48 again (stock divergence SD-216).
+    /// error of the stopped channel writes 48 again (stock divergence SD-2825d).
     ecc_error: bool,
     /// A recovery turned the channel off and confirmed that its whole group left the hardware, and
     /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
@@ -5790,7 +5790,7 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             }
             ch.stop_confirmed |= stop_confirmed;
-            // Stock divergence SD-216: a later error of a stopped channel does not hide its ECC error.
+            // Stock divergence SD-2825d: a later error of a stopped channel does not hide its ECC error.
             ch.ecc_error |= xid_code == xid::DOUBLE_BIT_ECC;
             xid.code = if ch.ecc_error {
                 xid::DOUBLE_BIT_ECC
