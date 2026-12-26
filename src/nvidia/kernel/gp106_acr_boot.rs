@@ -2158,10 +2158,11 @@ pub(crate) fn prepare_gp106_acr_preconditions(
     restore_flush_address_register(guard, &notes, flush_word)
 }
 
-/// Validates any present standalone `ucode_unload.bin` (and rejects non-`-ENOENT`
-/// standalone unload acquisition errors) before touching hardware even when a packed
-/// unload image is also available: retirement and recovery always prefer a present
-/// standalone image and propagate parse or acquisition errors rather than falling back
+/// Validates any present standalone `ucode_unload.bin` (including PMU `HWCFG`
+/// IMEM/DMEM capacity) and rejects non-`-ENOENT` standalone unload acquisition
+/// errors before touching hardware even when a packed unload image is also
+/// available: retirement and recovery always prefer a present standalone image
+/// and propagate parse, capacity, or acquisition errors rather than falling back
 /// to packed unload. Only permits falling back to packed unload when standalone
 /// `ucode_unload.bin` is genuinely absent (`-ENOENT`).
 fn validate_standalone_unload_if_present(
@@ -2169,9 +2170,11 @@ fn validate_standalone_unload_if_present(
     unload_err: i32,
     has_pack_unload: bool,
     debug_mode: bool,
+    pmu_hwcfg: u32,
 ) -> Result<(), i32> {
     if let Some(blob) = unload_blob {
-        let _ = prepare_hs_bin(blob, debug_mode)?;
+        let (buf, lay) = prepare_hs_bin(blob, debug_mode)?;
+        let _ = validate_hs_layout_for_hwcfg(lay, buf.as_slice().len(), pmu_hwcfg)?;
         Ok(())
     } else if unload_err != -2 {
         Err(unload_err)
@@ -2327,6 +2330,7 @@ pub(crate) fn run_stage1_acr(
             fw.unload_err,
             has_pack_unload,
             debug_mode,
+            pmu_hwcfg,
         )
         .map_err(Stage1Error::stopped)?;
         None
@@ -3081,25 +3085,65 @@ pub(crate) mod tests {
 
     #[test]
     fn validate_standalone_unload_rejects_corrupt_file_even_when_pack_unload_present() {
+        let hwcfg_4k = 0x10u32 | (0x10u32 << 9);
         // Corrupt standalone `ucode_unload.bin` must fail pre-mutation validation even
         // when packed unload is available, because retirement prefers standalone unload.
         assert_eq!(
-            validate_standalone_unload_if_present(Some(&[0u8; 16]), 0, true, false),
+            validate_standalone_unload_if_present(Some(&[0u8; 16]), 0, true, false, hwcfg_4k),
             Err(-22)
+        );
+        // Source-valid standalone unload image (`0x200` IMEM, `0x280` DMEM) passes when
+        // it fits PMU `HWCFG`, but fails with `-EINVAL` when PMU DMEM is too small or
+        // when DMEM exceeds the 64 KiB Falcon port cap even if packed unload is present.
+        let valid_blob = make_hs_blob(&[0xdu8; 16], &[0x5au8; 16], 0x40, 0x500);
+        assert_eq!(
+            validate_standalone_unload_if_present(Some(&valid_blob), 0, true, false, hwcfg_4k),
+            Ok(())
+        );
+        let hwcfg_tiny_dmem = 0x10u32 | (0x2u32 << 9);
+        assert_eq!(
+            validate_standalone_unload_if_present(
+                Some(&valid_blob),
+                0,
+                true,
+                false,
+                hwcfg_tiny_dmem
+            ),
+            Err(-22)
+        );
+        // Exceeding the 64 KiB Falcon port window (`0x10100` B DMEM) must be rejected even
+        // when `HWCFG` advertises larger raw block counts (`0x1ff` blocks) and WPR1 starts unlocked.
+        let mut oversized_dmem = make_hs_blob(&[0xdu8; 16], &[0x5au8; 16], 0x40, 0x1_0400);
+        oversized_dmem[0x80 + 12..0x80 + 16].copy_from_slice(&0x1_0100u32.to_le_bytes());
+        let hwcfg_max = 0x1ffu32 | (0x1ffu32 << 9);
+        assert_eq!(
+            validate_standalone_unload_if_present(
+                Some(&oversized_dmem),
+                0,
+                true,
+                false,
+                hwcfg_max
+            ),
+            Err(-22)
+        );
+        // PRI-fault PMU `HWCFG` must fail closed with `-EIO`.
+        assert_eq!(
+            validate_standalone_unload_if_present(Some(&valid_blob), 0, true, false, 0xbadf_0000),
+            Err(-5)
         );
         // Non-`-ENOENT` standalone acquisition error (e.g. `-EIO`) must fail pre-mutation
         // validation even when packed unload is available, matching retirement's policy.
         assert_eq!(
-            validate_standalone_unload_if_present(None, -5, true, false),
+            validate_standalone_unload_if_present(None, -5, true, false, hwcfg_4k),
             Err(-5)
         );
         // Genuine `-ENOENT` absence is allowed only when packed unload is available.
         assert_eq!(
-            validate_standalone_unload_if_present(None, -2, true, false),
+            validate_standalone_unload_if_present(None, -2, true, false, hwcfg_4k),
             Ok(())
         );
         assert_eq!(
-            validate_standalone_unload_if_present(None, -2, false, false),
+            validate_standalone_unload_if_present(None, -2, false, false, hwcfg_4k),
             Err(-2)
         );
     }
