@@ -433,6 +433,71 @@ impl SavedK2200Mclk {
         mode1_shadow: [0; 8],
         mode2_shadow: [0; 8],
     };
+
+    /// Stack-allocated blank snapshot using an opaque `u32` zero so LLVM emits
+    /// inline stores instead of a kernel-banned `memset` call.
+    #[inline(always)]
+    fn empty_on_stack() -> Self {
+        let z = core::hint::black_box(0u32);
+        Self {
+            captured: false,
+            fb_pause_acked: false,
+            disp_fb_lock: z,
+            arb_400: z,
+            arb_410: z,
+            arb_420: z,
+            arb_440: z,
+            arb_444: z,
+            arb_468: z,
+            dram_cfg: z,
+            dram_coeff: z,
+            ref_cfg: z,
+            ref_cfg2: z,
+            ref_mode: z,
+            ref_sync: z,
+            ref_coeff: z,
+            ref_ssd0: z,
+            ref_ssd1: z,
+            mclk_ref_src: z,
+            mclk_div: z,
+            mclk_mode_sel: z,
+            mclk_src_sel: z,
+            fbpa_cfg0: z,
+            fbpa_refctrl: z,
+            timings: [z; 11],
+            r10f250: z,
+            r10f60c: z,
+            r10f610: z,
+            r10f614: z,
+            r10f65c: z,
+            r10f698: z,
+            r10f69c: z,
+            r10f6b8: z,
+            r10f6bc: z,
+            r10f800: z,
+            r10f808: z,
+            r10f824: z,
+            r10f82c: z,
+            r10f830: z,
+            r10f870: z,
+            r100778: z,
+            r10f910: z,
+            r10f914: z,
+            r10f978: z,
+            mr0: z,
+            mr1: z,
+            mr3: z,
+            mr5: z,
+            mr6: z,
+            mr7: z,
+            mr8: z,
+            r10f584: z,
+            r10ecc0: z,
+            r10f160: z,
+            mode1_shadow: [z; 8],
+            mode2_shadow: [z; 8],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -871,7 +936,12 @@ fn init_k2200_fbpa_tables(
 }
 
 #[inline(never)]
-fn capture_state_into(io: &mut impl RegisterIo, out: &mut SavedK2200Mclk) -> Result<(), MclkError> {
+fn capture_state_into(
+    io: &mut impl RegisterIo,
+    out: &mut SavedK2200Mclk,
+    capture_tables: bool,
+) -> Result<(), MclkError> {
+    out.captured = false;
     out.fb_pause_acked = false;
     let mut i = 0;
     while i < P0_TIMINGS.len() {
@@ -925,40 +995,44 @@ fn capture_state_into(io: &mut impl RegisterIo, out: &mut SavedK2200Mclk) -> Res
     out.mr6 = rd(io, FBPA_MR6)?;
     out.mr7 = rd(io, FBPA_MR7)?;
     out.mr8 = rd(io, FBPA_MR8)?;
-    out.r10f584 = rd(io, 0x10_f584)?;
-    // `0x10_ecc0` legitimately holds `0xffff_ffff` after `init_k2200_fbpa_tables`,
-    // so read it without `is_bus_error(0xffff_ffff)` rejection.
-    out.r10ecc0 = io.read32(0x10_ecc0).map_err(|status| MclkError::Register {
-        offset: 0x10_ecc0,
-        status,
-    })?;
-    out.r10f160 = rd(io, 0x10_f160)?;
-    let old_65c = out.r10f65c & 0xf0;
-    let mut selector_changed = false;
-    let shadow_res = (|| -> Result<(), MclkError> {
-        let cur = out.r10f65c;
-        wr(io, FBIO_SHADOW_SEL, (cur & !0xf0) | (1 << 4))?;
-        selector_changed = true;
-        for i in 0..MODE1_SHADOW.len() {
-            out.mode1_shadow[i] = rd(io, MODE1_SHADOW[i].0)?;
+    if capture_tables {
+        out.r10f584 = rd(io, 0x10_f584)?;
+        // `0x10_ecc0` legitimately holds `0xffff_ffff` after `init_k2200_fbpa_tables`,
+        // so read it without `is_bus_error(0xffff_ffff)` rejection.
+        out.r10ecc0 = io.read32(0x10_ecc0).map_err(|status| MclkError::Register {
+            offset: 0x10_ecc0,
+            status,
+        })?;
+        out.r10f160 = rd(io, 0x10_f160)?;
+        let old_65c = out.r10f65c & 0xf0;
+        let mut selector_changed = false;
+        let shadow_res = (|| -> Result<(), MclkError> {
+            let cur = out.r10f65c;
+            wr(io, FBIO_SHADOW_SEL, (cur & !0xf0) | (1 << 4))?;
+            selector_changed = true;
+            for i in 0..MODE1_SHADOW.len() {
+                out.mode1_shadow[i] = rd(io, MODE1_SHADOW[i].0)?;
+            }
+            let cur = rd(io, FBIO_SHADOW_SEL)?;
+            wr(io, FBIO_SHADOW_SEL, (cur & !0xf0) | (2 << 4))?;
+            for i in 0..MODE2_SHADOW.len() {
+                out.mode2_shadow[i] = rd(io, MODE2_SHADOW[i].0)?;
+            }
+            Ok(())
+        })();
+        if selector_changed {
+            let restore_res = mask_wr(io, FBIO_SHADOW_SEL, 0xf0, old_65c);
+            match (shadow_res, restore_res) {
+                (Ok(()), Ok(_)) => {}
+                (Ok(()), Err(rec_err)) => return Err(rec_err),
+                (Err(cause), Ok(_)) => return Err(cause),
+                (Err(cause), Err(rec_err)) => {
+                    return Err(MclkError::recovery_failed(cause, rec_err))
+                }
+            }
+        } else {
+            shadow_res?;
         }
-        let cur = rd(io, FBIO_SHADOW_SEL)?;
-        wr(io, FBIO_SHADOW_SEL, (cur & !0xf0) | (2 << 4))?;
-        for i in 0..MODE2_SHADOW.len() {
-            out.mode2_shadow[i] = rd(io, MODE2_SHADOW[i].0)?;
-        }
-        Ok(())
-    })();
-    if selector_changed {
-        let restore_res = mask_wr(io, FBIO_SHADOW_SEL, 0xf0, old_65c);
-        match (shadow_res, restore_res) {
-            (Ok(()), Ok(_)) => {}
-            (Ok(()), Err(rec_err)) => return Err(rec_err),
-            (Err(cause), Ok(_)) => return Err(cause),
-            (Err(cause), Err(rec_err)) => return Err(MclkError::recovery_failed(cause, rec_err)),
-        }
-    } else {
-        shadow_res?;
     }
     out.captured = true;
     Ok(())
@@ -1378,7 +1452,7 @@ pub fn probe_gm107_k2200_mclk_stage(
     }
 
     let mut diag_saved = SavedK2200Mclk::EMPTY;
-    capture_state_into(io, &mut diag_saved)?;
+    capture_state_into(io, &mut diag_saved, true)?;
     init_k2200_fbpa_tables(io, &diag_saved)?;
     if stage == 1 {
         return Ok(MclkStageDiag {
@@ -1490,7 +1564,7 @@ pub fn boost_gm107_k2200_mclk(
     }
 
     let prior_lock = saved.disp_fb_lock;
-    capture_state_into(io, saved)?;
+    capture_state_into(io, saved, true)?;
     saved.disp_fb_lock = prior_lock;
     init_k2200_fbpa_tables(io, saved)?;
     if let Err(cause) = mask_wr(io, FBIO_CFG1, 0x4000_0000, 0x4000_0000) {
@@ -1754,8 +1828,8 @@ pub fn restore_gm107_k2200_mclk(
             value: cur_src,
         });
     }
-    let mut p0 = SavedK2200Mclk::EMPTY;
-    capture_state_into(io, &mut p0)?;
+    let mut p0 = SavedK2200Mclk::empty_on_stack();
+    capture_state_into(io, &mut p0, false)?;
     p0.disp_fb_lock = saved.disp_fb_lock;
 
     let mut progress = RestoreProgress::default();
@@ -2430,7 +2504,7 @@ mod tests {
     fn init_fbpa_tables_restores_shadow_selector_on_write_failure() {
         let mut io = MockK2200::new_p8();
         let mut saved = SavedK2200Mclk::EMPTY;
-        capture_state_into(&mut io, &mut saved).expect("capture");
+        capture_state_into(&mut io, &mut saved, true).expect("capture");
         io.fail_write = Some((MODE1_SHADOW[0].0, 1, status::GENERIC));
         let err = init_k2200_fbpa_tables(&mut io, &saved).unwrap_err();
         assert_eq!(
@@ -2448,7 +2522,7 @@ mod tests {
         // Failure on MODE2_SHADOW[0] restores bank 1 and selector.
         let mut io_m2 = MockK2200::new_p8();
         let mut saved_m2 = SavedK2200Mclk::EMPTY;
-        capture_state_into(&mut io_m2, &mut saved_m2).expect("capture");
+        capture_state_into(&mut io_m2, &mut saved_m2, true).expect("capture");
         io_m2.fail_write = Some((MODE2_SHADOW[0].0, 2, status::GENERIC));
         let err_m2 = init_k2200_fbpa_tables(&mut io_m2, &saved_m2).unwrap_err();
         assert_eq!(
@@ -2469,7 +2543,7 @@ mod tests {
         // Failure on 0x10_f160 rolls back 0x10_f584, 0x10_ecc0, 0x10_f160, and both shadow banks.
         let mut io_f160 = MockK2200::new_p8();
         let mut saved_f160 = SavedK2200Mclk::EMPTY;
-        capture_state_into(&mut io_f160, &mut saved_f160).expect("capture");
+        capture_state_into(&mut io_f160, &mut saved_f160, true).expect("capture");
         io_f160.fail_write = Some((0x10_f160, 1, status::GENERIC));
         assert!(matches!(
             init_k2200_fbpa_tables(&mut io_f160, &saved_f160),
@@ -2494,7 +2568,7 @@ mod tests {
         // Double fault surfaces RecoveryFailed.
         let mut io2 = MockK2200::new_p8();
         let mut saved2 = SavedK2200Mclk::EMPTY;
-        capture_state_into(&mut io2, &mut saved2).expect("capture");
+        capture_state_into(&mut io2, &mut saved2, true).expect("capture");
         io2.fail_write = Some((MODE1_SHADOW[0].0, 1, status::GENERIC));
         io2.fail_read = Some((FBIO_SHADOW_SEL, 2, status::TIMEOUT));
         let err2 = init_k2200_fbpa_tables(&mut io2, &saved2).unwrap_err();
@@ -2554,7 +2628,7 @@ mod tests {
         assert_eq!(io.regs, before);
 
         let mut saved = SavedK2200Mclk::EMPTY;
-        capture_state_into(&mut io, &mut saved).expect("capture");
+        capture_state_into(&mut io, &mut saved, true).expect("capture");
         io.writes = 0;
         assert!(matches!(
             restore_gm107_k2200_mclk(&mut io, &saved, |_| {}),
