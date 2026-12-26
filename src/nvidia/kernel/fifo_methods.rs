@@ -100,6 +100,10 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
     /// pce_mask is the actual selected CE EngineInfo+28 cached field. pci is the
     /// matching retained driver PCI lease; this owner belongs outside KernelGpu
     /// or its parent must explicitly close it before dropping its driver base.
+    /// Must run in an active module, sleepable process context with no spinlock
+    /// or RCU read-side section held, without recursively holding this GPU's
+    /// operation mutex on this task, and respecting the registry/operation/PCI
+    /// lock order.
     #[allow(clippy::result_large_err)] // retains actual partial mappings, DMA and module ownership
     pub unsafe fn prepare_system(
         gpu: GpuLease,
@@ -109,7 +113,8 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
         mapper: M,
     ) -> Result<Self, Failure<M>> {
         // SAFETY: Caller upholds `prepare_system`'s `# Safety` contract (retained driver PCI
-        // lease, module context, non-recursive operation mutex), forwarded to `owner.prepare`.
+        // lease, active module and sleepable process context with no spinlock/RCU read-side
+        // section or recursive operation mutex, consistent lock order), forwarded to `owner.prepare`.
         unsafe {
             let mut owner = Self {
                 pool: None,
@@ -134,9 +139,10 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
         }
     }
     unsafe fn prepare(&mut self, pci: *mut c_void, bits: u8) -> Result<(), Error> {
-        // SAFETY: Called only from `prepare_system` with verified PCI/GPU ownership and
-        // non-recursive sleepable context; `_operation` is dropped before returning on this
-        // task, and `pci` is checked against `gpu` before `LinuxDma::from_owned_pci`.
+        // SAFETY: Called only from `prepare_system` with verified PCI/GPU ownership, active
+        // module and sleepable process context without spinlock/RCU or recursive operation lock;
+        // `_operation` is dropped before returning on this task, and `pci` is checked against
+        // `gpu` before `LinuxDma::from_owned_pci`.
         unsafe {
             let gpu = self.gpu.as_ref().ok_or(Error::State)?;
             if !gpu.matches_pci(pci) || !self.mapper.as_ref().ok_or(Error::State)?.matches_gpu(gpu)
@@ -186,11 +192,17 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
     }
     /// Source580 maps lazily for the requested runqueue after allocating both
     /// buffers. Caller must not already hold the GPU operation lock.
-    pub fn map_queue(&mut self, queue: usize) -> Result<(), Error> {
+    ///
+    /// # Safety
+    /// Must run in an active module, sleepable process context with no spinlock
+    /// or RCU read-side section held, without recursively holding this GPU's
+    /// operation mutex on this task, and respecting the registry/operation/PCI
+    /// lock order (matching `GpuLease::lock_register_io`).
+    pub unsafe fn map_queue(&mut self, queue: usize) -> Result<(), Error> {
         let gpu = self.gpu.as_ref().ok_or(Error::State)?;
-        // SAFETY: This owner was admitted by `prepare_system` in module context; per this
-        // method's contract, caller runs in sleepable context without holding this GPU's
-        // operation mutex, and `operation` is dropped on this task before returning.
+        // SAFETY: Caller upholds `map_queue`'s `# Safety` contract (active module and sleepable
+        // process context with no spinlock/RCU read-side section or recursive GPU operation mutex,
+        // consistent lock order), and `operation` is dropped on this task before returning.
         let mut operation = unsafe { gpu.lock_register_io() }.map_err(Error::Gpu)?;
         self.map_queue_with_operation(queue, &mut operation)
     }
@@ -299,7 +311,13 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
     /// pin for retry. Provider close happens while module ownership is still held.
     /// Caller must not already hold the GPU operation mutex; use
     /// close_with_operation when closing inside a parent's owned operation.
-    pub fn close(&mut self) -> Result<(), Error> {
+    ///
+    /// # Safety
+    /// Must run in an active module, sleepable process context with no spinlock
+    /// or RCU read-side section held, without recursively holding this GPU's
+    /// operation mutex on this task, and respecting the registry/operation/PCI
+    /// lock order (matching `GpuLease::lock_register_io`).
+    pub unsafe fn close(&mut self) -> Result<(), Error> {
         if self.closed {
             return Ok(());
         }
@@ -307,9 +325,10 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
             return Err(Error::State);
         }
         let mut operation = match self.gpu.as_ref() {
-            // SAFETY: This owner was admitted by `prepare_system` in module context; per `close`'s
-            // contract, caller runs in sleepable context without holding this GPU's operation
-            // mutex, and `operation` is dropped on this task before returning.
+            // SAFETY: Caller upholds `close`'s `# Safety` contract (active module and sleepable
+            // process context with no spinlock/RCU read-side section or recursive GPU operation
+            // mutex, consistent lock order), and `operation` is dropped on this task before
+            // returning.
             Some(gpu) => match unsafe { gpu.lock_register_io() } {
                 Ok(operation) => Some(operation),
                 Err(-19) => None,

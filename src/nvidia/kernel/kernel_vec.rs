@@ -288,9 +288,17 @@ impl<T, H: Heap> KernelVec<T, H> {
 
     /// Appends a new element initialized in place on volatile-zeroed backing storage (no
     /// by-value stack copy, so large structs never lower to `memcpy`/`memset` in kernel objects).
+    ///
+    /// # Safety
+    /// `init` must leave a valid, initialized `T` in the passed `MaybeUninit<T>` slot before
+    /// returning (zero-initialization alone is only valid for types whose all-zero bit pattern is
+    /// a valid `T`).
     #[inline(never)]
     #[allow(dead_code)]
-    pub fn push_zeroed_with(&mut self, init: impl FnOnce(&mut MaybeUninit<T>)) -> Option<usize> {
+    pub unsafe fn push_zeroed_with(
+        &mut self,
+        init: impl FnOnce(&mut MaybeUninit<T>),
+    ) -> Option<usize> {
         if !self.reserve_one() {
             return None;
         }

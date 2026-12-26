@@ -429,12 +429,16 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// root is being replaced. `gpu` is this owner's real runtime identity. The
     /// complete board plan, selected format and coherent instance are actual.
     /// No BAR2 accesses may start before bind completion and subsequent required
-    /// TLB/sysmembar/CPU-visible scratch setup. Keep this owner on this task while
-    /// its operation guard is retained; do not recursively acquire that lock.
+    /// TLB/sysmembar/CPU-visible scratch setup. Must run in an active module,
+    /// sleepable process context with no spinlock or RCU read-side section held
+    /// and consistent registry/operation/PCI lock order; keep this owner on
+    /// this task while its operation guard is retained and do not recursively
+    /// acquire that lock.
     pub unsafe fn issue_bind(&mut self, mode: BindMode, gpu: GpuId) -> Result<(), Error> {
         // SAFETY: Caller upholds `issue_bind`'s `# Safety` contract (quiesced competing BAR2
-        // users, real runtime identity, complete board plan/instance, stays on acquiring task
-        // without recursive operation mutex acquisition).
+        // users, real runtime identity, complete board plan/instance, active module and sleepable
+        // process context with no spinlock or RCU read-side section held, consistent lock order,
+        // stays on acquiring task without recursive operation mutex acquisition).
         unsafe {
             if self.phase != Phase::Frozen
                 || self.board.is_none()
@@ -598,16 +602,20 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// Caller has admitted the actual selected physical monolithic GV100 path:
     /// no SLI/FW routing, no concurrent invalidates, and genuine initialized
     /// wrapper state. Runtime identity and timeout services are the same GPU.
-    /// This owner stays on the acquiring task; timeout services may not recurse
-    /// into its operation mutex. All table/target/instance pins stay retained.
+    /// Must run in an active module, sleepable process context with no spinlock
+    /// or RCU read-side section held and consistent registry/operation/PCI lock
+    /// order; this owner stays on the acquiring task, timeout services may not
+    /// recurse into its operation mutex, and all table/target/instance pins
+    /// stay retained.
     pub unsafe fn begin_tlb_completion<T: timeout::Io>(
         &mut self,
         timing: &mut T,
         session: &mut Session,
     ) -> Result<(), Error> {
         // SAFETY: Caller upholds `begin_tlb_completion`'s `# Safety` contract (monolithic GV100
-        // path, no concurrent invalidates, same-GPU identity, stays on acquiring task without
-        // recursive operation mutex acquisition, all pins retained).
+        // path, no concurrent invalidates, same-GPU identity, active module and sleepable process
+        // context with no spinlock or RCU read-side section held, consistent lock order, stays on
+        // acquiring task without recursive operation mutex acquisition, all pins retained).
         unsafe {
             let bind = self.bind.ok_or(Error::State)?;
             if self.phase != Phase::Frozen
