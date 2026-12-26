@@ -1657,11 +1657,14 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = (), acpit
             os.close(pfd)
     else:
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
-        if "," in os.path.realpath(base):
+        base_real = Path(os.path.realpath(base))
+        if "," in str(base_real):
             raise ValueError(f"run directory parent {base} contains a comma; QEMU options cannot carry it, pass --out-dir")
-        if acpitable and ":" in os.path.realpath(base):
+        if acpitable and ":" in str(base_real):
             raise ValueError(f"run directory parent {base} contains a colon; QEMU's -acpitable would split it, pass --out-dir")
-        hit = overlap(Path(os.path.realpath(base)) / "run")
+        # A freshly created mkdtemp child under base_real can only lie inside an export if base_real itself
+        # is equal to or inside that export; sibling directories under base_real (e.g. /var/tmp/run) do not overlap.
+        hit = next((x for x in exports if base_real == x or x in base_real.parents), None)
         if hit is not None:
             raise ValueError(f"run directory parent {base} is inside or around {hit}, which the guest can read; "
                              "pass --out-dir outside every shared directory")
