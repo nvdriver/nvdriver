@@ -720,74 +720,50 @@ class BuildQemuCmdTests(unittest.TestCase):
         buf[ver_off:ver_off + len(raw)] = raw
         return bytes(buf)
 
-    def test_resolve_guest_kernel_prefers_staged_then_boot_then_modules_tree(self) -> None:
+    def test_stage_guest_kernel_prefers_host_images_over_the_staged_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             kver = "6.12.0-test"
             staged = root / "target/vm/vmlinuz"
-            boot_dir = root / "boot"
-            usr_mod = root / "usr/lib/modules"
-            lib_mod = root / "lib/modules"
-
-            # Nothing present: falls back to /boot/vmlinuz-<kver> so copyfile reports it.
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                boot_dir / f"vmlinuz-{kver}",
-            )
-
-            # A staged image for an older release (or without a bzImage header) is rejected even when no host image exists.
             staged.parent.mkdir(parents=True)
-            staged.write_bytes(self._fake_bzimage("6.11.0-old"))
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                boot_dir / f"vmlinuz-{kver}",
-            )
-            staged.write_bytes(b"not-a-bzimage")
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                boot_dir / f"vmlinuz-{kver}",
-            )
+            boot_dir, usr_mod, lib_mod = root / "boot", root / "usr/lib/modules", root / "lib/modules"
+            dst = root / "out-vmlinuz"
 
-            # A matching staged image is selected even when /boot has no image.
-            staged.write_bytes(self._fake_bzimage(kver))
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                staged,
-            )
+            def stage() -> Path:
+                return vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=boot_dir,
+                                               usr_modules=usr_mod, lib_modules=lib_mod)
 
-            # With a mismatched staged image, version-specific host paths are searched in order.
-            staged.write_bytes(self._fake_bzimage("6.11.0-old"))
-            (lib_mod / kver).mkdir(parents=True)
-            (lib_mod / kver / "vmlinuz").write_bytes(b"libmod")
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                lib_mod / kver / "vmlinuz",
-            )
+            # No host image: a missing, stale, non-bzImage or FIFO staged file is rejected without blocking.
+            for content in (None, self._fake_bzimage("6.11.0-old"), b"not-a-bzimage"):
+                if content is not None:
+                    staged.write_bytes(content)
+                with self.assertRaises(FileNotFoundError):
+                    stage()
+            staged.unlink()
+            os.mkfifo(staged)
+            with self.assertRaises(FileNotFoundError):
+                stage()
+            staged.unlink()
 
-            # /usr/lib/modules/<kver>/vmlinuz beats /lib/modules/<kver>/vmlinuz.
-            (usr_mod / kver).mkdir(parents=True)
-            (usr_mod / kver / "vmlinuz").write_bytes(b"usrmod")
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                usr_mod / kver / "vmlinuz",
-            )
+            # No host image: the matching staged image is copied whole (including bytes past 64 KiB).
+            matching = self._fake_bzimage(kver) + (b"K" * 70000)
+            staged.write_bytes(matching)
+            self.assertEqual(stage(), staged)
+            self.assertEqual(dst.read_bytes(), matching)
 
-            # /boot/vmlinuz-<kver> beats modules-tree vmlinuz.
-            boot_dir.mkdir(parents=True)
-            (boot_dir / f"vmlinuz-{kver}").write_bytes(b"boot")
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                boot_dir / f"vmlinuz-{kver}",
-            )
+            # Each host path beats the matching staged image; /boot beats /usr/lib beats /lib.
+            for host, content in ((lib_mod / kver / "vmlinuz", b"libmod"), (usr_mod / kver / "vmlinuz", b"usrmod"),
+                                  (boot_dir / f"vmlinuz-{kver}", b"boot")):
+                host.parent.mkdir(parents=True, exist_ok=True)
+                host.write_bytes(content)
+                self.assertEqual(stage(), host)
+                self.assertEqual(dst.read_bytes(), content)
 
-            # Matching staged target/vm/vmlinuz wins over /boot/vmlinuz-<kver>.
-            staged.write_bytes(self._fake_bzimage(kver))
-            self.assertEqual(
-                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
-                staged,
-            )
-
-            # build_initramfs stages the matching kernel from ROOT/target/vm/vmlinuz (including bytes past 64 KiB).
+    def test_build_initramfs_stages_the_kernel_through_stage_guest_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
             expected_kernel = self._fake_bzimage(os.uname().release) + (b"K" * 70000)
             staged.write_bytes(expected_kernel)
             work = root / "work"
@@ -795,6 +771,7 @@ class BuildQemuCmdTests(unittest.TestCase):
             ko = root / "nvidia_rs.ko"
             ko.write_bytes(b"KO")
             with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
+                    mock.patch.object(vfio, "_host_guest_kernel", return_value=None), \
                     mock.patch.object(vfio, "stage_busybox"), \
                     mock.patch.object(vfio.shutil, "copy2"), \
                     mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
@@ -811,9 +788,6 @@ class BuildQemuCmdTests(unittest.TestCase):
             original = self._fake_bzimage(kver) + (b"A" * 70000)
             replacement = self._fake_bzimage("6.11.0-other") + (b"B" * 70000)
             staged.write_bytes(original)
-            boot_dir = root / "boot"
-            boot_dir.mkdir()
-            (boot_dir / f"vmlinuz-{kver}").write_bytes(b"boot-fallback")
             dst = root / "out-vmlinuz"
 
             real_parse = vfio._vmlinuz_release_from_header
@@ -826,17 +800,10 @@ class BuildQemuCmdTests(unittest.TestCase):
                 return res
 
             with mock.patch.object(vfio, "_vmlinuz_release_from_header", side_effect=replace_after_check):
-                picked = vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=boot_dir,
+                picked = vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=root / "boot",
                                                  usr_modules=root / "u", lib_modules=root / "l")
             self.assertEqual(picked, staged)
             self.assertEqual(dst.read_bytes(), original)
-
-            # A subsequent call sees the mismatched replacement and falls back to /boot/vmlinuz-<kver>.
-            dst2 = root / "out-vmlinuz-2"
-            picked2 = vfio.stage_guest_kernel(kver, dst2, staged=staged, boot_dir=boot_dir,
-                                              usr_modules=root / "u", lib_modules=root / "l")
-            self.assertEqual(picked2, boot_dir / f"vmlinuz-{kver}")
-            self.assertEqual(dst2.read_bytes(), b"boot-fallback")
 
     def test_explicit_cpu_wins(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
