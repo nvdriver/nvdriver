@@ -1447,7 +1447,7 @@ impl Ga10xMem {
     /// large-alignment GR global buffer (such as GB205's 50 MiB Attribute CB) to the next alignment
     /// boundary.
     #[inline(never)]
-    fn alloc_top(&mut self, size: u64, align: u64) -> Option<u64> {
+    pub fn alloc_top(&mut self, size: u64, align: u64) -> Option<u64> {
         self.alloc_inner(size, align, true, true, true)
     }
 
@@ -1815,7 +1815,7 @@ impl Ga10xMem {
 
     // ---- TLB ----
 
-    fn invalidate_wait(&self) -> Result<(), i32> {
+    pub fn invalidate_wait(&self) -> Result<(), i32> {
         if crate::ga10x_gsp::poll_busy(200_000, || {
             self.regs.rd(fw::VF_MMU_INVALIDATE) & (1 << 31) == 0
         }) {

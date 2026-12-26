@@ -1035,6 +1035,8 @@ pub(crate) struct Ga10xGpu {
     gsp: *mut Ga10xGsp,
     pub mem: Ga10xMem,
     pub dyn_bar1: crate::bar1_dynamic_hw::DynamicBar1Hw,
+    /// Tables of the BAR2 window (`ga10x_bar2`); 0 without one.
+    pub bar2_tables: u64,
     pub sys: SysPool,
     pub objs: Objects,
     pub scrub: crate::ga10x_scrub::CeScrubber,
@@ -2650,10 +2652,28 @@ impl Ga10xGpu {
     /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
     /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
     /// of bring-up. Teardown reads `running` itself.
-    fn transport_running(&self) -> bool {
+    pub(crate) fn transport_running(&self) -> bool {
         // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
         // null; two plain `bool` fields are read through it, no reference outlives the expression.
         !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
+    }
+
+    /// The transport runs and an RPC may be risked ([`Ga10xGsp::may_send_optional_rpc`]).
+    pub(crate) fn transport_answers(&self) -> bool {
+        // SAFETY: `transport_running` found `self.gsp` non-null, so it is this GPU's `Ga10xGsp`; the
+        // reference does not outlive the expression.
+        self.transport_running() && unsafe { (*self.gsp).may_send_optional_rpc() }
+    }
+
+    /// Marks the transport running again after an optional RPC sent under [`Self::transport_answers`]: a reply that can
+    /// be neither read nor skipped stops it, but the unload request needs no reply (`Ga10xGsp::unload` waits for the
+    /// mailbox).
+    pub(crate) fn keep_transport_for_unload(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
+            // null; one plain `bool` field is written, no reference to it is live.
+            unsafe { (*self.gsp).running = true };
+        }
     }
 
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -2991,6 +3011,18 @@ impl Ga10xGpu {
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
         Ok(res)
+    }
+
+    /// `UPDATE_BAR_PDE` (`rpcUpdateBarPde_v15_00`): entry 0 of GSP-RM's BAR2 root becomes `entry`. A refusal is the
+    /// positive RM status.
+    #[inline(never)]
+    pub fn update_bar2_root(&mut self, entry: u64) -> Result<(), i32> {
+        use nv_rs_core::mmu::gsp_bar2::{update_bar_pde, UPDATE_BAR_PDE_BYTES};
+        fw::copy(self.scratch(UPDATE_BAR_PDE_BYTES)?, &update_bar_pde(entry));
+        match self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::UPDATE_BAR_PDE, UPDATE_BAR_PDE_BYTES)? {
+            (0, _) => Ok(()),
+            (status, _) => Err(status as i32),
+        }
     }
 
     /// `FREE` (`rpc_free_v03_00`): the RM status.
@@ -4995,6 +5027,7 @@ impl Ga10xGpu {
             );
         } else {
             crate::ga10x_mem::bar1_identity(self)?;
+            crate::ga10x_bar2::open(self);
         }
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
@@ -6360,6 +6393,7 @@ impl Ga10xGpu {
             self.mem.free(self.disp_instmem_pa, 0x1_0000);
             self.disp_instmem_pa = 0;
         }
+        crate::ga10x_bar2::close(self);
         let hw_live = self.mem.bar1_hw_live();
         self.dyn_bar1.teardown_and_free(&mut self.mem, hw_live);
         self.mem.fini();
@@ -6446,6 +6480,7 @@ impl Ga10xGpu {
             crate::rmapi_node::ga10x_disarm_scrub(gpu_id);
         }
         self.dyn_bar1.clear_and_free();
+        self.bar2_tables = 0;
         self.mem.fini();
         let gsp_ptr = self.gsp;
         if !gsp_ptr.is_null() {
