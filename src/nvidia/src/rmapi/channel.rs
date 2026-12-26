@@ -5985,7 +5985,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let entry_count = word(params, 40) as usize;
         if entry_count == 0 || entry_count > PROMOTE_MAX_ENTRIES {
             return status::INVALID_ARGUMENT;
@@ -6076,7 +6076,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let ch_index = if let Some(idx) = self
             .channels
             .iter()

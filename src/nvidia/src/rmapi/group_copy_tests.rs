@@ -281,3 +281,29 @@ fn a_copy_in_front_does_not_hide_the_channels() {
         ["disable ch=1", "unbind ch=0", "enable ch=1"],
     );
 }
+
+/// PROMOTE_CTX and EVICT_CTX name the group in their parameters, and a copy stands for the group there too.
+#[test]
+fn the_context_controls_take_a_copy() {
+    let mut world = World::new();
+    world.group(0);
+    assert_eq!(world.share_in(TSG, SHARE, 0), 0);
+    assert_eq!(world.join_in(TSG, CH0, 0, SHARE), 0);
+    let bind = channel::CMD_CHANNEL_BIND;
+    assert_eq!(world.control(CH0, bind, &ENGINE.to_le_bytes()).0, 0);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.copy(TSG, COPY), 0);
+    let mut params = [0u8; 560];
+    put(&mut params, 16, COPY);
+    params[40] = 1;
+    for bound in [true, false] {
+        let channels = &mut world.node.classes.channels;
+        let result = if bound {
+            channels.promote_ctx(&mut world.engine, world.client, &params)
+        } else {
+            channels.evict_ctx(&mut world.engine, world.client, &params[..20])
+        };
+        assert_eq!(result, status::OK);
+        assert_eq!(record(&world, CH0).bound, bound);
+    }
+}
