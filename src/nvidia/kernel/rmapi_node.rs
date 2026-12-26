@@ -7096,6 +7096,7 @@ unsafe fn read_vbios_facts(
                     facts.maxwell_sci_fan_inverted = acpi_fan_inv.or_else(|| {
                         nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_pwm_inverted(try_rd)
                     });
+                    acpi_cache.clear_failed_page();
                     if facts.vbios_volt3x_built == Some(false) {
                         facts.volt_legacy_block =
                             nv_rs_core::rmapi::nvml_ctrl::read_prom_volt_legacy_block(
