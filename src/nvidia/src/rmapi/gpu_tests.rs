@@ -7597,17 +7597,30 @@ fn encoder_sessions_016e_reports_empty_only_without_live_sessions() {
     top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     top[24..28].copy_from_slice(&16u32.to_le_bytes());
     let query = |node: &mut Node, want: nv_rs_abi::NvStatus| {
-        for (count, ptr) in [
-            (512u32, 0x7fff_1234_0000u64),
-            (u32::MAX, 0x7fff_1234_0000),
-            (u32::MAX, 0),
+        const TABLE: u64 = 0x7fff_1234_0000;
+        // Stock refuses a user's list before the control runs: a count without a table, the reverse, and more
+        // than 1 MiB of 32-byte entries.
+        for (count, ptr, refused) in [
+            (0u32, 0u64, false),
+            (512, TABLE, false),
+            (0x8000, TABLE, false),
+            (0x8001, TABLE, true),
+            (u32::MAX, TABLE, true),
+            (u32::MAX, 0, true),
+            (512, 0, true),
+            (0, TABLE, true),
         ] {
+            let want = if refused {
+                status::INVALID_ARGUMENT
+            } else {
+                want
+            };
             let mut params = std::vec![0xa5; 16];
             params[0..4].copy_from_slice(&count.to_le_bytes());
             params[8..16].copy_from_slice(&ptr.to_le_bytes());
             let before = params.clone();
             let (rc, reply) = escape_call(node, &call, &top, &mut params);
-            assert_eq!((rc, word(&reply, 28)), (0, want.0));
+            assert_eq!((rc, word(&reply, 28)), (0, want.0), "{count:#x} {ptr:#x}");
             assert_eq!(&params[4..16], &before[4..16]);
             assert_eq!(word(&params, 0), if want == status::OK { 0 } else { count });
         }
@@ -7628,6 +7641,26 @@ fn encoder_sessions_016e_reports_empty_only_without_live_sessions() {
     let (rc, reply) = escape_call(&mut node, &call_free, &free, &mut Vec::new());
     assert_eq!((rc, word(&reply, 12)), (0, 0));
     query(&mut node, status::OK);
+
+    // Stock does not check the list of a kernel caller, and the control ignores the count.
+    let mut kernel = call;
+    kernel.caller.owner = super::server::KERNEL_MODESET_OWNER;
+    let who = kernel.caller;
+    let client = root(&mut node, &who);
+    let mut parent = client;
+    for (class, block) in [
+        (CLASS_DEVICE, &device_block(client)[..]),
+        (CLASS_SUBDEVICE, &[0; 4]),
+    ] {
+        let (res, object) = alloc_for_client(&mut node, &who, client, parent, class, block);
+        assert_eq!(res, 0);
+        parent = object;
+    }
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&parent.to_le_bytes());
+    let mut params = std::vec![0xff; 16];
+    let (rc, reply) = escape_call(&mut node, &kernel, &top, &mut params);
+    assert_eq!((rc, word(&reply, 28), word(&params, 0)), (0, 0, 0));
 }
 
 #[test]
