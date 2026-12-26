@@ -723,7 +723,9 @@ Existing entries keep their original numbers.
   Only the GPU VA space concerned is then held back:
   - A channel resource, global GR context buffer, SKED-reflected range or external mapping whose entries are not
     confirmed clear: the VA space takes no new mapping and no new channel until it is unregistered. Nothing retries the
-    clear.
+    clear. From then on, until the GPU is confirmed stopped, no unmap of external memory in that VA space counts as
+    confirmed, because the entries may be those of a piece cut off the same mapping: the page tree keeps the memory, and
+    `UVM_UNMAP_EXTERNAL` returns `NO_MEMORY`, or the status of its own TLB invalidate if that fails.
   - A 64 KiB split that fails and whose rollback is refused: what is missing (the 64 KiB entry, or the clear of the
     4 KiB entries under it) is recorded and tried again at the next map, bind or unmap. Until it lands and a TLB
     invalidate completes, the VA space takes no new mapping. Until it lands, no other 64 KiB entry of it is split
@@ -748,7 +750,8 @@ Existing entries keep their original numbers.
   pinned until the tree is destroyed, and the unregister of the GPU VA space can return before that.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`clear_channel_range`, `note_refused_clear`, `PendingBigRestore`, and
   `PendingOrphanClear`, comments `stock divergence SD-82`; `split_64k_if_valid`, `write_pte_4k_batch_converted`,
-  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`).
+  `retry_pending_big_restore`, `retry_pending_orphan_clear`, `ensure_ready`, `is_quarantined`,
+  `unmap_external_checked`).
 - **Status**: open.
 
 ### SD-24: the membar WAR is set on client TLB invalidates after most maps, not only on downgrades
