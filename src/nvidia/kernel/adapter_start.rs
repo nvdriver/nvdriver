@@ -3468,8 +3468,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // `PMC_BIT_HUB` masked while the cold owner is unbound/disarmed so no
             // unhandled shared-INTx interrupt can fire. `LiveEngine::activate_legacy`
             // seeds `pascal_fault_intr_restore_pending = true` whenever a Pascal cold
-            // IRQ owner is published so `arm_pgraph_irq` enables `PMC_BIT_HUB` strictly
-            // after `nv_rs_irq_bind` and `nv_rs_irq_arm` succeed. Declared before `_api`
+            // IRQ owner is published and immediately invokes `arm_pgraph_irq`
+            // (scheduling a bounded delayed retry on transient failure) so
+            // `PMC_BIT_HUB` is enabled strictly after `nv_rs_irq_bind` and
+            // `nv_rs_irq_arm` succeed. Declared before `_api`
             // so teardown runs `deactivate_runtime` -> drop `_api` -> clear
             // `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
             let _pascal_irq = if profile.id.is_pascal() {
