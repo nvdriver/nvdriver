@@ -2910,6 +2910,56 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual((qemu_ran, steps), (False, []))
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
 
+    def test_lock_all_failure_publishes_hardware_refused_report(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(vfio, "lock_all", side_effect=ValueError("GPU 0000:01:00.0 is locked by another run")), \
+                contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run()
+        self.assertEqual(rc, 2)
+        self.assertIsNotNone(report)
+        self.assertEqual((report["phase"], report["state"], report["passed"], report["live_children"]),
+                         ("hardware", "refused", False, []))
+        self.assertIn("locked by another run", report["error"])
+        self.assertEqual((qemu_ran, steps), (False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
+
+    def test_main_installs_signal_flag_before_running(self) -> None:
+        events: list[str] = []
+        real_install = vfio.SignalFlag.install
+        real_restore = vfio.SignalFlag.restore
+
+        def spy_install(flag_self):
+            events.append("install")
+            return real_install(flag_self)
+
+        def spy_restore(flag_self):
+            events.append("restore")
+            return real_restore(flag_self)
+
+        with mock.patch.object(vfio.SignalFlag, "install", spy_install), \
+                mock.patch.object(vfio.SignalFlag, "restore", spy_restore), \
+                mock.patch.object(vfio, "lock_all", side_effect=lambda *_a, **_kw: (events.append("lock_all"), [])[1]):
+            rc, report, *_ = self._run(through_main=True)
+        self.assertEqual((rc, report["passed"]), (0, True))
+        self.assertEqual(events[:3], ["install", "lock_all", "restore"])
+
+    def test_host_firmware_digests_hashes_present_dirs_and_marks_missing_absent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            fw = root / "fw_present"
+            fw.mkdir()
+            (fw / "gsp.bin").write_bytes(b"GSPFW")
+            present_rel = str(fw).lstrip("/")
+            missing_rel = str(root / "fw_absent").lstrip("/")
+            with mock.patch.object(vfio, "HOST_FIRMWARE_DIRS", (present_rel, missing_rel)):
+                got = vfio.host_firmware_digests()
+            self.assertEqual(got["/" + missing_rel], "absent")
+            self.assertRegex(str(got["/" + present_rel]), r"^[0-9a-f]{64}$")
+            (fw / "gsp.bin").write_bytes(b"CHANGED")
+            with mock.patch.object(vfio, "HOST_FIRMWARE_DIRS", (present_rel, missing_rel)):
+                got2 = vfio.host_firmware_digests()
+            self.assertNotEqual(got["/" + present_rel], got2["/" + present_rel])
+
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
         empty = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, empty, True)
