@@ -72,7 +72,7 @@ unsafe extern "C" {
     fn nv_rs_uvm_queue_backing_reclaim(retry: bool);
     #[cfg(not(test))]
     fn nv_rs_disable_ecc() -> bool;
-    fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_uvm_kvfree(ptr: *mut core::ffi::c_void);
 }
 
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
@@ -1377,7 +1377,7 @@ fn free_owned_sysmem(cpu_ptr: usize) {
         #[cfg(all(test, not(nv_rs_edu_guest)))]
         TEST_FREED_OWNED_SYSMEM.with_borrow_mut(|freed| freed.push(cpu_ptr));
         // SAFETY: `cpu_ptr` is a non-zero kernel sysmem allocation owned by this UVM entry and freed once.
-        unsafe { nv_rs_uvm_kvfree(cpu_ptr as *mut c_void) };
+        unsafe { nv_rs_uvm_kvfree(cpu_ptr as *mut core::ffi::c_void) };
     }
 }
 
