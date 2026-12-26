@@ -19187,6 +19187,46 @@ impl Gp100Subdevice {
     }
 }
 
+/// The indexes of FB_GET_INFO_V2 whose answer is the same on every board in NVIDIA's open source
+/// (`_kmemsysGetFbInfos`), and FORCED_BAR1_64KB_MAPPING_ENABLED, which is 1 up to a BAR1 of 256 MiB.
+#[test]
+fn fb_info_answers_the_indexes_that_need_no_register() {
+    for (boot0, pci) in [
+        (0x1170_00a2, 0x1391_10de),
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        for (bar1_size, forced) in [(256 << 20, 1), (512 << 20, 0), (16 << 30, 0)] {
+            sub.facts().bars = Some(PciBars {
+                bar0: 0xde00_0000,
+                bar0_size: 0x100_0000,
+                bar1: 0x38_0000_0000,
+                bar1_size,
+                bar2: 0x3c_0000_0000,
+                bar2_size: 0x200_0000,
+            });
+            let answers = [
+                (0x00, 0),
+                (0x03, 0),
+                (0x0e, 1),
+                (0x0f, 0),
+                (0x2f, forced),
+                (0x30, 0),
+                (0x31, 0),
+                (0x32, 0),
+            ];
+            for (index, value) in answers {
+                let mut params = std::vec![0xaa; 1028];
+                params[..4].copy_from_slice(&1u32.to_le_bytes());
+                params[4..8].copy_from_slice(&u32::to_le_bytes(index));
+                assert_eq!(sub.control(CMD_FB_INFO_V2, &mut params), 0, "{index:#x}");
+                assert_eq!(word(&params, 8), value, "{index:#x}");
+            }
+        }
+    }
+}
+
 /// Three public stock 580 captures of `0x20809040`: time, graphics clock in stock's doubled domain,
 /// memory clock. The two of Maxwell boards are from #1834. The Tesla P40 one is greg-a-atkinson's (#2751);
 /// its times count from the first record. Only the flags and the source of each clock are not compared (SD-168), and
@@ -21277,6 +21317,118 @@ fn gm107_throttle_reason_words_come_from_the_board() {
     assert_eq!(params[..4], [0x68, 0, 0, 0]);
 }
 
+/// `0x20800102` (GET_INFO_V2) and `0x20800182` (GET_CACHED_INFO) answer from one table, as `getGpuInfos` of NVIDIA's
+/// open source does. The cached one refuses NETLIST_REV1 (0x13) and NVSWITCH_PROXY_DETECTED (0x28), as stock 580.178.04
+/// does on a Tesla P100 PCIe 16 GB, and the indexes that the source does not name (0x11, the PDI at 0x23 and 0x24, 0x3e).
+/// Those four are inferred: no card was asked. The values of a P100 are stock's; the other chips without GSP-RM get
+/// only what the source gives every GPU.
+#[test]
+fn gpu_cached_info_answers_from_the_table_of_gpu_info() {
+    let refused = (status::INVALID_ARGUMENT.0, 0);
+    for (boot0, pci) in [
+        (0x1300_00a1, 0x15f8_10de),
+        (0x1340_00a1, 0x1bb3_10de),
+        (0x1400_00a1, 0x1db5_10de),
+    ] {
+        let gp100 = pci == 0x15f8_10de;
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
+        gpu.facts().gp100_pdi = Some(0x4567_89ab_cdef);
+        let mut ask = |cmd: u32, index: u32| {
+            let mut query = std::vec![0u8; 564];
+            query[..4].copy_from_slice(&1u32.to_le_bytes());
+            query[4..8].copy_from_slice(&index.to_le_bytes());
+            (gpu.control(cmd, &mut query), word(&query, 8))
+        };
+        for index in 0..0x46 {
+            let info = ask(CMD_GPU_INFO_V2, index);
+            let cached = ask(CMD_GPU_CACHED_INFO, index);
+            match index {
+                0x13 | 0x23 | 0x24 | 0x3e => {
+                    assert_eq!((info.0, cached), (status::OK.0, refused), "{index:#x}");
+                }
+                0x28 => assert_eq!(cached, refused),
+                0x11 | 0x2a if !gp100 => assert_eq!(cached, refused),
+                _ => assert_eq!(info, cached, "{index:#x}"),
+            }
+        }
+        for (index, value) in [(0x12, 0), (0x1f, 1), (0x36, 1)] {
+            assert_eq!(ask(CMD_GPU_CACHED_INFO, index), (0, value), "{index:#x}");
+        }
+        // What the chip or the board decides: only a P100 was asked.
+        for index in [
+            0x04, 0x25, 0x28, 0x29, 0x2b, 0x2f, 0x30, 0x33, 0x34, 0x35, 0x3f, 0x41, 0x42,
+        ] {
+            let expected = if gp100 {
+                (0, u32::from(index == 0x33))
+            } else {
+                refused
+            };
+            assert_eq!(ask(CMD_GPU_INFO_V2, index), expected, "{index:#x}");
+        }
+        // The three ECID words name one card: neither answers them.
+        for index in [1, 2, 0x1b] {
+            assert_eq!(ask(CMD_GPU_CACHED_INFO, index), refused, "{index:#x}");
+        }
+        // The entries of a list are 8 bytes apart, and nothing behind the list is written.
+        let mut list = std::vec![0xa5u8; 564];
+        list[..4].copy_from_slice(&3u32.to_le_bytes());
+        let indices = [0x1fu32, 0x12, 0x36];
+        for (entry, index) in list[4..].as_chunks_mut::<8>().0.iter_mut().zip(indices) {
+            entry[..4].copy_from_slice(&index.to_le_bytes());
+        }
+        assert_eq!(gpu.control(CMD_GPU_CACHED_INFO, &mut list), 0);
+        let reply = [0, 1, 2].map(|i| (word(&list, 4 + 8 * i), word(&list, 8 + 8 * i)));
+        assert_eq!(reply, [(0x1f, 1), (0x12, 0), (0x36, 1)]);
+        assert!(list[4 + 8 * 3..].iter().all(|&byte| byte == 0xa5));
+    }
+}
+
+/// GPU_SM_VERSION (0x2c) is INVALID_STATE until graphics is loaded, and again after the runtime ended; a chip whose
+/// runtime does not publish that is refused. GPU_PROFILING_CAPABILITY (0x36) of a virtual GPU comes from its profile,
+/// which nvdriver does not read: refused. Both in `getGpuInfos` [S].
+#[test]
+fn gpu_info_waits_for_graphics_and_knows_no_virtual_profile() {
+    use crate::gpu::pascal_sm_order::PesMasks;
+
+    fn both(gpu: &mut Gp100Subdevice, index: u32) -> (u32, u32) {
+        let [info, cached] = [CMD_GPU_INFO_V2, CMD_GPU_CACHED_INFO].map(|cmd| {
+            let mut query = std::vec![0u8; 564];
+            query[..4].copy_from_slice(&1u32.to_le_bytes());
+            query[4..8].copy_from_slice(&index.to_le_bytes());
+            (gpu.control(cmd, &mut query), word(&query, 8))
+        });
+        assert_eq!(info, cached, "{index:#x}");
+        info
+    }
+    let refused = (status::INVALID_ARGUMENT.0, 0);
+    let not_ready = (status::INVALID_STATE.0, 0);
+    let mut p100 = Gp100Subdevice::new();
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let pes = PesMasks {
+        gpcs: 1,
+        ppc_nr: 1,
+        masks: Default::default(),
+    };
+    for ready in [false, true, false] {
+        p100.facts().gr_pes = ready.then_some(pes);
+        v100.facts().gv100_gr_static_info_loaded = ready;
+        let [gp100, gv100] = if ready {
+            [(0, 0x600), (0, 0x700)]
+        } else {
+            [not_ready; 2]
+        };
+        assert_eq!(both(&mut p100, 0x2c), gp100);
+        assert_eq!(both(&mut v100, 0x2c), gv100);
+        assert_eq!(both(&mut p4, 0x2c), refused);
+    }
+    for gpu in [&mut p100, &mut v100, &mut p4] {
+        assert_eq!(both(gpu, 0x36), (0, 1));
+        gpu.facts().props.is_virtual = true;
+        assert_eq!(both(gpu, 0x36), refused);
+    }
+}
+
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
 /// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
@@ -21297,10 +21449,10 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
         query[4..8].copy_from_slice(&0x11u32.to_le_bytes());
         assert_eq!(
             super::gpu::gpu_info_v2_for_gpu(
+                CMD_GPU_INFO_V2,
+                Some(&facts),
                 Some(0),
                 false,
-                Some(&facts.props),
-                facts.is_tesla_brand(),
                 &mut query,
             ),
             status::OK
@@ -31042,8 +31194,7 @@ mod pr10_tests {
             bar2_size: 0x200_0000,
         };
         for bad_idx in [
-            0x0u32, 0x1, 0x2, 0x3, 0xc, 0xe, 0xf, 0x15, 0x1c, 0x1e, 0x21, 0x24, 0x29, 0x2a, 0x2c,
-            0x2f, 0x31, 0x35, 0x39,
+            0x1u32, 0x2, 0xc, 0x15, 0x1c, 0x1e, 0x21, 0x24, 0x29, 0x2a, 0x2c, 0x35, 0x39,
         ] {
             let mut fb_params = [0u8; 12];
             fb_params[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -36257,6 +36408,36 @@ fn pre_gsp_bus_info_reports_live_irq_line() {
             "{irq:?}"
         );
     }
+}
+
+/// The entries that `getBusInfos` (580.178.04 `kern_bus_ctrl.c` [S]) answers for every PCIe GPU without asking the
+/// card, in both forms of the control. One index that RM does not know still refuses the whole list.
+#[test]
+fn bus_info_answers_the_entries_that_need_no_card() {
+    const ENTRIES: [(u32, u32); 4] = [(0x00, 3), (0x0e, 2), (0x13, 3), (0x2e, 3)];
+    let mut sub = Gp100Subdevice::new();
+    let mut inline = std::vec![0u8; 420];
+    inline[0..4].copy_from_slice(&(ENTRIES.len() as u32).to_le_bytes());
+    let mut top = [0u8; 16];
+    top[0..4].copy_from_slice(&(ENTRIES.len() as u32).to_le_bytes());
+    top[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0xffu8; 8 * ENTRIES.len()];
+    for (i, &(index, _)) in ENTRIES.iter().enumerate() {
+        inline[4 + 8 * i..8 + 8 * i].copy_from_slice(&index.to_le_bytes());
+        inline[8 + 8 * i..12 + 8 * i].copy_from_slice(&u32::MAX.to_le_bytes());
+        nested[8 * i..4 + 8 * i].copy_from_slice(&index.to_le_bytes());
+    }
+    assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut inline), 0);
+    assert_eq!(bus_info_v1(sub.gpu_id, &top, &mut nested), status::OK);
+    for (i, &(index, want)) in ENTRIES.iter().enumerate() {
+        assert_eq!(word(&inline, 8 + 8 * i), want, "inline {index:#x}");
+        assert_eq!(word(&nested, 4 + 8 * i), want, "nested {index:#x}");
+    }
+    inline[4 + 8 * 3..8 + 8 * 3].copy_from_slice(&0x34u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_BUS_INFO_V2, &mut inline),
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 /// `PCIE_GEN_INFO` against stock 580.178.04. A GTX 750 Ti in a slot that runs at Gen2 x4 answered `0x211000` with
