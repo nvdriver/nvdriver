@@ -400,6 +400,9 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_signal_around_out_dir_never_leaves_directory_without_parity_json(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:
+            live = mock.patch.object(vdiff, "ROOT", self._fake_repo_with_rust_ko(td))  # live mode needs nvidia_rs.ko
+            live.start()
+            self.addCleanup(live.stop)
             # Signal before make_out_dir: exits 128+15 without creating the directory.
             out_early = Path(td) / "early"
             flag_early = rvg.SignalFlag()
