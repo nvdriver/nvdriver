@@ -2444,6 +2444,8 @@ impl LiveEngine {
         } else {
             servicer.thread_service(self).is_ok()
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gp102_events::reassert_nonstall(self.pci);
         self.irq_servicer = servicer;
         if servicer.active_mask != 0 && (servicer.stuck_mask == 0 || masked && drained) {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
@@ -2576,6 +2578,8 @@ impl LiveEngine {
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gp102_events::reassert_nonstall(self.pci);
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -14925,14 +14929,41 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
+        static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, _inst_ptr: u64) {}
 
+    /// #2037: recovery runs the PGRAPH servicer again, which masks both PMC banks; the GP102 non-stall
+    /// events must be enabled afterwards or each fence wait of GL, Vulkan and CUDA runs into its timeout.
+    #[test]
+    fn pgraph_servicer_leaves_gp102_nonstall_events_enabled() {
+        use crate::gp102_events::tests::{nonstall_enables, with_started_events};
+        with_started_events(|pci, mask| {
+            let _mmio = MockPraminGuard::install_for(pci);
+            let mut eng = LiveEngine::new();
+            eng.pci = pci;
+            eng.active = true;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+            LIVE_PCI_IRQ.set(true);
+            for refresh in [false, true] {
+                // the events own a fake BAR0 without a set/clear pair: model the clear of `mask_all`
+                nonstall_enables(pci, Some(0));
+                if refresh {
+                    eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(0));
+                } else {
+                    eng.arm_pgraph_irq();
+                }
+                assert_eq!(nonstall_enables(pci, None), mask, "refresh={refresh}");
+            }
+            LIVE_PCI_IRQ.set(false);
+        });
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        false
+        LIVE_PCI_IRQ.get()
     }
 
     #[unsafe(no_mangle)]
