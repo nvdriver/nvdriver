@@ -1818,9 +1818,21 @@ int nv_rs_pci_keep_state_for_reset(struct nv_rs_pci *p)
     return error;
 }
 
+/* Whether the GPU decodes memory and has its registers where the kernel mapped them. Memory decoding alone does not say
+ * that: a platform can turn it on again while BAR0 is still empty. */
+static bool nv_rs_pci_decodes_bar0(struct pci_dev *pdev)
+{
+    u16 command;
+    u32 bar0;
+
+    return !pci_read_config_word(pdev, PCI_COMMAND, &command) && command != U16_MAX &&
+           (command & PCI_COMMAND_MEMORY) && !pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0, &bar0) &&
+           (bar0 & (u32)PCI_BASE_ADDRESS_MEM_MASK) == (u32)pci_bus_address(pdev, 0);
+}
+
 /* Puts the PCI configuration back when a reset cleared it, with Bus Master off. The lease keeps memory decoding on, and
- * a reset turns it off; when it is still on, nothing is written. Returns 0 when the GPU decodes memory again. After an
- * error no register may be read: the GPU does not answer, or nothing could be restored. The caller makes sure that the
+ * a reset turns it off and clears the BARs; when decoding is on and BAR0 is right, nothing is written. Returns 0 when
+ * the GPU decodes BAR0 again. After an error no register may be read: the GPU does not answer, or nothing could be restored. The caller makes sure that the
  * GPU does not sleep: this replaces the state that a suspend saved in `pdev`. */
 int nv_rs_pci_restore_after_reset(struct nv_rs_pci *p)
 {
@@ -1833,13 +1845,13 @@ int nv_rs_pci_restore_after_reset(struct nv_rs_pci *p)
     if (nv_rs_pci_is_removed(p) || pci_read_config_word(p->pdev, PCI_COMMAND, &command) || command == U16_MAX)
         goto out;
     error = 0;
-    if (command & PCI_COMMAND_MEMORY)
+    if (nv_rs_pci_decodes_bar0(p->pdev))
         goto out;
     error = p->reset_state ? pci_load_saved_state(p->pdev, p->reset_state) : -ENOENT;
     if (error)
         goto out;
     pci_restore_state(p->pdev);
-    if (pci_read_config_word(p->pdev, PCI_COMMAND, &command) || command == U16_MAX || !(command & PCI_COMMAND_MEMORY))
+    if (!nv_rs_pci_decodes_bar0(p->pdev))
         error = -EIO;
 out:
     mutex_unlock(&p->access);

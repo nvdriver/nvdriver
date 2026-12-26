@@ -23,6 +23,8 @@ typedef uint64_t resource_size_t;
 #define PCI_PM_CTRL_STATE_MASK 0x0003
 #define PCI_PM_CTRL_NO_SOFT_RESET 0x0008
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_BASE_ADDRESS_0 0x10
+#define PCI_BASE_ADDRESS_MEM_MASK (~0x0fUL)
 #define PCI_EXP_DEVCTL 0x08
 #define PCI_EXP_DEVCTL_RELAX_EN 0x0010
 #define PCI_EXP_DEVSTA 0x0a
@@ -106,6 +108,7 @@ unsigned int bus;
 unsigned int slot,function;struct device dev;int references,enables,region,mappings;bool disconnected,master;resource_size_t start,length;unsigned long flags;
 bool pcie, pending_timeout, state_saved, save_corrupts_command;
 bool config_cleared; /* by a reset */
+bool bar0_cleared; /* a platform turned memory decoding on again, without the BARs */
 u32 saved_config_space[16];
 unsigned int saves;
 int command_read_error, device_status_read_error;
@@ -165,7 +168,10 @@ static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,un
 #endif
  lookup_gets++;return pci_dev_get(lookup_device);
 }
+/* The bus has the addresses of the CPU here. */
+static resource_size_t pci_bus_address(struct pci_dev*p,int bar){assert(bar==0);return p->start;}
 static int pci_read_config_dword(struct pci_dev*p,unsigned int offset,u32*value){
+ if(offset==PCI_BASE_ADDRESS_0){*value=p->config_cleared||p->bar0_cleared?0:(u32)p->start;return p->command_read_error;}
  assert(p==lookup_device&&offset<=0xffc&&!(offset&3));config_reads++;
  *value=config_read_error?UINT32_MAX:config_space[offset/4];return config_read_error;
 }
@@ -366,7 +372,7 @@ static void pci_restore_state(struct pci_dev *p)
     assert(p->state_saved);
     p->master = p->saved_config_space[PCI_COMMAND / 4] & PCI_COMMAND_MASTER;
     p->state_saved = false;
-    p->config_cleared = false;
+    p->config_cleared = p->bar0_cleared = false;
 }
 static int pci_wait_for_pending_transaction(struct pci_dev *p)
 {

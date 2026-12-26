@@ -201,6 +201,7 @@ int main(void){
   p.config_cleared=true;
   CHECK(!nv_rs_pci_restore_after_reset(lease)&&!p.config_cleared&&!p.master&&!p.state_saved);
  }
+ p.bar0_cleared=true;CHECK(!nv_rs_pci_restore_after_reset(lease)&&!p.bar0_cleared&&!p.master&&!p.state_saved);
  p.config_cleared=true;nv_rs_pci_mark_removed(lease);CHECK(nv_rs_pci_restore_after_reset(lease)==-ENODEV&&p.config_cleared);
  nv_rs_pci_put(lease);clean(&p);
  /* Exercise the real remove and deferred-drain paths. */
