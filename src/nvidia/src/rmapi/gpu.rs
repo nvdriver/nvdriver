@@ -17040,6 +17040,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     _ => status::NOT_SUPPORTED,
                 }
             }
+            ctrl_ext3::CMD_GPU_016E => {
+                if params.len() < 16 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                // Stock divergence SD-280: active sessions cannot be enumerated.
+                // The list is per GPU, across all clients. Use the same object table
+                // that owns A0BC allocations so freeing one immediately updates this test.
+                if self.classes.entries.iter().flatten().any(|object| {
+                    object.gpu_id == entry.gpu_id
+                        && object.kind == Kind::BinaryApi
+                        && object.instance == CLASS_NVENC_SW_SESSION
+                }) {
+                    return status::NOT_SUPPORTED;
+                }
+                // Stock _nv057827rm writes just sessionCount for an empty list.
+                put(params, 0, 0);
+                status::OK
+            }
             // 0x2080016d `_nv057828rm` [A]: NV2080_CTRL_CMD_GPU_GET_ENCODER_STATS (12 bytes).
             // 0x2080017b `_nv057830rm` [A]: NV2080_CTRL_CMD_GPU_GET_FBC_STATS (12 bytes).
             CMD_GPU_GET_ENCODER_STATS | CMD_GPU_GET_FBC_STATS => {

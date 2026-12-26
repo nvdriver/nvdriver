@@ -7575,47 +7575,59 @@ fn pcie_power_control_mask_is_the_no_key_reply() {
 }
 
 #[test]
-fn encoder_sessions_016e_returns_zero_with_non_null_buffer() {
-    use crate::rmapi::ctrl_ext3;
+fn encoder_sessions_016e_reports_empty_only_without_live_sessions() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (res, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(res, 0);
+    let (res, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(res, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut top = [0u8; 0x20];
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    top[8..12].copy_from_slice(&super::ctrl_ext3::CMD_GPU_016E.to_le_bytes());
+    top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    top[24..28].copy_from_slice(&16u32.to_le_bytes());
+    let query = |node: &mut Node, want: nv_rs_abi::NvStatus| {
+        for (count, ptr) in [
+            (512u32, 0x7fff_1234_0000u64),
+            (u32::MAX, 0x7fff_1234_0000),
+            (u32::MAX, 0),
+        ] {
+            let mut params = std::vec![0xa5; 16];
+            params[0..4].copy_from_slice(&count.to_le_bytes());
+            params[8..16].copy_from_slice(&ptr.to_le_bytes());
+            let before = params.clone();
+            let (rc, reply) = escape_call(node, &call, &top, &mut params);
+            assert_eq!((rc, word(&reply, 28)), (0, want.0));
+            assert_eq!(&params[4..16], &before[4..16]);
+            assert_eq!(word(&params, 0), if want == status::OK { 0 } else { count });
+        }
+    };
+    query(&mut node, status::OK);
+    let (res, session) = alloc(&mut node, &who, subdevice, CLASS_NVENC_SW_SESSION, &[0; 20]);
+    assert_eq!(res, 0);
+    query(&mut node, status::NOT_SUPPORTED);
 
-    // NVML nvmlDeviceGetEncoderSessions passes sessionCount=512 and a non-null userspace buffer.
-    // Stock _nv057827rm writes sessionCount=0 and returns OK whenever 0 sessions exist.
-    let mut params = [0u8; 16];
-    params[0..4].copy_from_slice(&512u32.to_le_bytes());
-    params[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
-    params[8..16].copy_from_slice(&0x0000_7fff_1234_0000u64.to_le_bytes());
-    assert_eq!(
-        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut params),
-        Some(status::OK)
-    );
-    assert_eq!(word(&params, 0), 0);
-    assert_eq!(word(&params, 4), 0x1122_3344);
-    assert_eq!(
-        u64::from_le_bytes(params[8..16].try_into().unwrap()),
-        0x0000_7fff_1234_0000
-    );
-
-    // 0xffffffff count with non-null pointer also returns 0 / OK when 0 sessions exist.
-    let mut max_cnt = [0xffu8; 16];
-    assert_eq!(
-        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut max_cnt),
-        Some(status::OK)
-    );
-    assert_eq!(word(&max_cnt, 0), 0);
-
-    // Null buffer and short struct still behave as stock expects.
-    let mut null_buf = [0u8; 16];
-    null_buf[0..4].copy_from_slice(&7u32.to_le_bytes());
-    assert_eq!(
-        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut null_buf),
-        Some(status::OK)
-    );
-    assert_eq!(word(&null_buf, 0), 0);
-    let mut short = [0u8; 15];
-    assert_eq!(
-        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut short),
-        Some(status::INVALID_PARAM_STRUCT)
-    );
+    let mut free = [0u8; 0x10];
+    free[0..4].copy_from_slice(&client.to_le_bytes());
+    free[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    free[8..12].copy_from_slice(&session.to_le_bytes());
+    let call_free = Call {
+        escape: escape::RM_FREE,
+        ..call
+    };
+    let (rc, reply) = escape_call(&mut node, &call_free, &free, &mut Vec::new());
+    assert_eq!((rc, word(&reply, 12)), (0, 0));
+    query(&mut node, status::OK);
 }
 
 #[test]
