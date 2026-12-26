@@ -88,6 +88,8 @@ struct nv_rs_gpu_owner {
     int runtime_hshub_rc;
     bool runtime_fast_tick;
     bool runtime_wake_tick;
+    bool runtime_ticked; /* the worker serves event 2 of nv_rs_runtime_park_wait() */
+    unsigned long runtime_tick_done; /* jiffies when it had served the last one */
     int runtime_error;
 };
 static DEFINE_SPINLOCK(registry_lock);
@@ -1860,6 +1862,7 @@ bool nv_rs_runtime_is_current(struct nv_rs_pci *pci)
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    unsigned long period, waited;
     bool stopping;
     /* Only the dedicated nvidia_rs_rtN kthread may park here. A direct VFS
      * open (/dev/nvidia-rs-<bdf>) holds misc_mtx and nv_rs_rm_api_lock and
@@ -1893,13 +1896,21 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
      * live power-cap enforcement (#853) converges within <= 2 s while idle
      * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
      * A GP102 Boost 3.0 idle park raises the wake poll to 20 ms so new work wakes
-     * the P8 baseline before a request has run long at the low clock. */
+     * the P8 baseline before a request has run long at the low clock.
+     * The time counts from the last tick, not from the last request: every program
+     * that ends sends one, and a few per second would stop the live readings. */
+    if (owner->runtime_ticked) {
+        owner->runtime_ticked = false;
+        owner->runtime_tick_done = jiffies;
+    }
+    period = msecs_to_jiffies(READ_ONCE(owner->runtime_wake_tick) ? 20 : 200);
+    waited = jiffies - owner->runtime_tick_done;
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                 READ_ONCE(owner->runtime_hshub_req) ||
                                 READ_ONCE(owner->runtime_clock_pending),
-                            msecs_to_jiffies(READ_ONCE(owner->runtime_wake_tick) ? 20 : 200));
+                            waited < period ? period - waited : 0);
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1918,8 +1929,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     mutex_unlock(&owner->runtime_clock_lock);
     /* Observe a later stop in the next iteration, where it can cancel
      * any request submitted before stop_runtime closed admission. */
-    if (!stopping)
+    if (!stopping) {
+        owner->runtime_ticked = true;
         return 2;
+    }
     if (owner->runtime_pm_parked) {
         nv_rs_pci_power_get_noresume(pci);
         smp_store_release(&owner->runtime_pm_parked, false);
