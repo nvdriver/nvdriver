@@ -35,10 +35,20 @@
 //!
 //! Not established, and answered NOT_SUPPORTED instead of guessed: a size together with
 //! the flags SHARED_MANAGEMENT (0x4, the limit is rounded to the root page size) or
-//! VA_INTERNAL_LIMIT (0x80, a limit below the internal range is refused); the default
-//! address space of a device made with VA flags or a VA size. On a version 1 chip the
-//! constructor accepts a MIRRORED space (its check is "the format is version 1"); it is
-//! still refused here on every chip.
+//! VA_INTERNAL_LIMIT (0x80, a limit below the internal range is refused). On a version 1
+//! chip the constructor accepts a MIRRORED space (its check is "the format is version 1");
+//! it is still refused here on every chip.
+//!
+//! The default space of a device made with `NV_DEVICE_ALLOCATION_FLAGS_VASPACE_SIZE` and
+//! placement-only flags (RETRY_PTE_ALLOC_IN_SYS, VASPACE_PTABLE_PMA_MANAGED) is accepted:
+//! stock `deviceInitClientShare` passes `vaSize - 1` as the limit and `gvaspaceConstruct_`
+//! starts the space at `VA_START_MIN`, so 0x801806 with `hVASpace == 0` answers the chip's
+//! format geometry (49-bit, PDE 21, 64K big page on Pascal/GV100) instead of NOT_SUPPORTED.
+//! This is the shape libEGL_nvidia's 3D context asks for (NV01_DEVICE_0 flags 0x100c,
+//! `vaSpaceSize` 1 TiB, then 0x801806). [`device_space`] validates the requested bound and
+//! the limit is kept on the device entry (`default_va_limit`) for the default space's
+//! geometry and dynamic VA allocations. Device flags that change the big page size
+//! (0x200/0x400) or share management (0x100) remain NOT_SUPPORTED.
 //!
 //! The big page size of a space that names none ([`default_big_page`]) is 128 KiB on
 //! GM10x: stock's 0x801806 replies on four Tesla M10 dies and a Quadro K1200 (all GM107,
@@ -175,6 +185,40 @@ impl VaSpace {
     pub const fn size(&self) -> u64 {
         self.limit.saturating_sub(self.start).saturating_add(1)
     }
+}
+
+/// Default address space of an `NV01_DEVICE_0` allocated with `hClientShare` = own client.
+/// Mirrors stock 580/620 `deviceInitClientShare` + `gvaspaceConstruct_` for a device whose
+/// allocation flags carry `VASPACE_SIZE` (and only placement flags alongside it):
+/// the limit is `va_size - 1` (a zero size asks for the whole format), the start is
+/// `VA_START_MIN` (a device alloc has no base and no `ALLOW_ZERO_ADDRESS`), and the big
+/// page is the chip default. Returns INVALID_ARGUMENT for a size past the root level of
+/// `format`, the same status stock's `gvaspaceConstruct_` gives.
+pub fn device_space(
+    format: MmuFormat,
+    default_big: u32,
+    va_size: u64,
+) -> Result<VaSpace, NvStatus> {
+    let limit_max = va_limit_max(format);
+    let limit = if va_size == 0 {
+        limit_max
+    } else {
+        let limit = va_size - 1;
+        if limit > limit_max {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        limit
+    };
+    if VA_START_MIN > limit {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    Ok(VaSpace {
+        start: VA_START_MIN,
+        limit,
+        big_page: default_big,
+        externally_owned: false,
+        fault_capable: false,
+    })
 }
 
 /// What a successful 0x90f1 allocation is bound to.
@@ -662,6 +706,45 @@ mod tests {
             );
         }
         assert_eq!(VaSpace::DEVICE_DEFAULT.limit, 0x1_ffff_ffff_ffff);
+    }
+    /// The GL device: `flags=0x100c` (VASPACE_SIZE|RETRY_PTE|PTABLE_PMA_MANAGED) with a
+    /// 1 TiB request. Stock `deviceInitClientShare` sets the limit to `vaSize - 1`, and
+    /// 0x801806 reports the format's 49-bit geometry (vaRangeLo is the space start).
+    #[test]
+    fn device_space_with_va_size_keeps_the_64k_geometry() {
+        let space = device_space(MmuFormat::Ver2, BIG_PAGE_64K, 1u64 << 40).unwrap();
+        assert_eq!(
+            space,
+            VaSpace {
+                start: 0x10_0000,
+                limit: 0xff_ffff_ffff,
+                ..VaSpace::DEVICE_DEFAULT
+            }
+        );
+        // 0x801806 does not report the limit, so the reply matches the chip default.
+        let mut caps = [0u8; VA_CAPS_BYTES];
+        assert_eq!(va_caps(&space, MmuFormat::Ver2, &mut caps), status::OK);
+        assert_eq!(
+            caps_words(&VaSpace::DEVICE_DEFAULT, MmuFormat::Ver2),
+            caps_words(&space, MmuFormat::Ver2)
+        );
+        // A size that asks for the whole format and a limit past it.
+        let whole = device_space(MmuFormat::Ver2, BIG_PAGE_64K, 1u64 << 49).unwrap();
+        assert_eq!(whole.limit, (1u64 << 49) - 1);
+        assert_eq!(
+            device_space(MmuFormat::Ver2, BIG_PAGE_64K, (1u64 << 49) + 1),
+            Err(status::INVALID_ARGUMENT)
+        );
+        // Version 1 chips stay 40 bits wide.
+        assert_eq!(
+            device_space(MmuFormat::Ver1, BIG_PAGE_64K, (1u64 << 40) + 1),
+            Err(status::INVALID_ARGUMENT)
+        );
+        // A zero size (no VASPACE_SIZE) is the whole format.
+        assert_eq!(
+            device_space(MmuFormat::Ver2, BIG_PAGE_64K, 0),
+            Ok(VaSpace::device_default(MmuFormat::Ver2, BIG_PAGE_64K))
+        );
     }
     #[test]
     fn tokens_follow_the_handle_keyed_search() {

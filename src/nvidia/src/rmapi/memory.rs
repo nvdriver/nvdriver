@@ -1484,6 +1484,32 @@ fn aligned_free_span(low: u64, high: u64, frame_page: u64) -> Option<(u64, u64)>
     Some((start, avail))
 }
 
+/// Start of the region GSP-RM keeps for its split-VAS server (`[0x1_0000_0000, 0x1_2000_0000)`).
+pub(crate) const GSP_RESERVED_VA_BASE: u64 = 0x1_0000_0000;
+/// Last byte of the region GSP-RM keeps for its split-VAS server.
+pub(crate) const GSP_RESERVED_VA_LAST: u64 = 0x1_1fff_ffff;
+
+/// Dynamic VA allocation window within an inclusive VA-space limit (`vaSize - 1`).
+/// A space smaller than the 4.5 GiB architecture base (for example a 4 GiB
+/// `VASPACE_SIZE` device) starts at `VA_START_MIN` instead of the base. On a GSP-RM
+/// target the server-managed `[0x1_0000_0000, 0x1_2000_0000)` region is excluded: a
+/// low window is cut at its start, and a window reaching the 4.5 GiB base starts above
+/// it. A non-GSP target keeps the whole low window.
+pub(crate) fn dynamic_va_window(limit: u64, gsp_reserved: bool) -> (u64, u64) {
+    const DYN_VA_BASE: u64 = 0x1_2000_0000;
+    const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+    let mut last = limit.min(DYN_VA_LIMIT);
+    let first = if last >= DYN_VA_BASE {
+        DYN_VA_BASE
+    } else {
+        if gsp_reserved && last >= GSP_RESERVED_VA_BASE {
+            last = GSP_RESERVED_VA_BASE - 1;
+        }
+        crate::rmapi::vaspace::VA_START_MIN
+    };
+    (first, last)
+}
+
 /// O(N) free-block walk over a pre-sorted (by `base`, non-overlapping) slice of `Extent`s.
 fn free_blocks_sorted<R>(
     first: u64,
@@ -7326,6 +7352,14 @@ impl<A: RmAlloc> Table<A> {
         true
     }
 
+    /// Whether `dma_mappings` has room for one more mapping, growing the slab now when
+    /// needed, so the next [`Self::insert_dma_mapping`] cannot fail on growth. Returns
+    /// `false` when growth is refused; no mapping is inserted and the VA table is unchanged.
+    #[inline(never)]
+    pub fn reserve_dma_va_slot(&mut self) -> bool {
+        self.dma_mappings.reserve_extra(1)
+    }
+
     fn insert_dma_mapping(&mut self, m: DmaMapping) -> Option<usize> {
         let slot = self.dma_mappings.insert(m)?;
         self.dma_index.insert(m.client, dma_base_key(m.base), slot);
@@ -7822,6 +7856,8 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         shared_gpu: Option<(u32, u64)>,
+        limit: u64,
+        gsp_reserved: bool,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
         self.alloc_dma_va_in_space_with_extra(
@@ -7832,6 +7868,8 @@ impl<A: RmAlloc> Table<A> {
             size,
             mapped_size,
             shared_gpu,
+            limit,
+            gsp_reserved,
             None,
             |c, _h, _g, s| same_space(c, s),
             |_| true,
@@ -7842,23 +7880,24 @@ impl<A: RmAlloc> Table<A> {
     /// by `push_extra` (such as live cross-client mappings sharing the same `(gpu, space_pdb)`
     /// root and pending-cleanup DMA ranges whose hardware unmaps have not yet completed) as well
     /// as quarantined orphan virtual ranges matching `hw_space`.
+    /// Read-only search shared by [`Self::alloc_dma_va_in_space_with_extra`] and
+    /// [`Self::dma_va_available_in_space_with_extra`]: the first free block of the dynamic
+    /// window, as `(base, span)`.
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    pub fn alloc_dma_va_in_space_with_extra(
+    fn find_dma_va_with_extra(
         &mut self,
-        client: u32,
-        space: u32,
-        dma: u32,
-        memory: u32,
         size: u64,
-        mapped_size: u64,
         shared_gpu: Option<(u32, u64)>,
+        limit: u64,
+        gsp_reserved: bool,
         hw_space: Option<(u32, u64, u64)>,
         mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
-    ) -> Option<(u64, usize)> {
-        const DYN_VA_BASE: u64 = 0x1_2000_0000;
-        const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+    ) -> Option<(u64, u64)> {
+        let (dyn_base, dyn_limit) = dynamic_va_window(limit, gsp_reserved);
+        if dyn_limit < dyn_base {
+            return None;
+        }
         let align: u64 = if size >= 0x20_0000 {
             0x20_0000
         } else {
@@ -7922,8 +7961,8 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
-            DYN_VA_BASE,
-            DYN_VA_LIMIT,
+            dyn_base,
+            dyn_limit,
             &self.scratch.as_slice()[..merged_len],
             false,
             |gap_lo, gap_hi| {
@@ -7935,6 +7974,60 @@ impl<A: RmAlloc> Table<A> {
                     None
                 }
             },
+        )?;
+        Some((base, span))
+    }
+
+    /// Whether [`Self::alloc_dma_va_in_space_with_extra`] would find a VA. Read-only: the VA
+    /// table is not changed, so the answer holds for the allocation that follows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dma_va_available_in_space_with_extra(
+        &mut self,
+        size: u64,
+        shared_gpu: Option<(u32, u64)>,
+        limit: u64,
+        gsp_reserved: bool,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl FnMut(u32, u32, u32, u32) -> bool,
+        push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> bool {
+        self.find_dma_va_with_extra(
+            size,
+            shared_gpu,
+            limit,
+            gsp_reserved,
+            hw_space,
+            same_space,
+            push_extra,
+        )
+        .is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn alloc_dma_va_in_space_with_extra(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
+        shared_gpu: Option<(u32, u64)>,
+        limit: u64,
+        gsp_reserved: bool,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl FnMut(u32, u32, u32, u32) -> bool,
+        push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Option<(u64, usize)> {
+        let (base, span) = self.find_dma_va_with_extra(
+            size,
+            shared_gpu,
+            limit,
+            gsp_reserved,
+            hw_space,
+            same_space,
+            push_extra,
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
@@ -7957,27 +8050,25 @@ impl<A: RmAlloc> Table<A> {
         Some((base, slot))
     }
 
-    /// Indexed O(|own space|) fast path for [`Self::alloc_dma_va_in_space_with_extra`]:
-    /// caller must have called [`Self::drain_unstamped_virtual_roots`] and verified
-    /// [`Self::can_use_virt_root_index`]. Stamps the newly inserted [`DmaMapping`] directly.
+    /// Read-only search shared by [`Self::alloc_dma_va_indexed`] and
+    /// [`Self::dma_va_available_indexed`]: the first free block of the dynamic window, as
+    /// `(base, span)`.
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
-    pub fn alloc_dma_va_indexed(
+    fn find_dma_va_indexed(
         &mut self,
-        client: u32,
-        space: u32,
-        dma: u32,
-        memory: u32,
         size: u64,
-        mapped_size: u64,
+        limit: u64,
+        gsp_reserved: bool,
         gpu: u32,
         explicit_new: bool,
         space_pdb: u64,
         space_id: u64,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
-    ) -> Option<(u64, usize)> {
-        const DYN_VA_BASE: u64 = 0x1_2000_0000;
-        const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+    ) -> Option<(u64, u64)> {
+        let (dyn_base, dyn_limit) = dynamic_va_window(limit, gsp_reserved);
+        if dyn_limit < dyn_base {
+            return None;
+        }
         let align: u64 = if size >= 0x20_0000 {
             0x20_0000
         } else {
@@ -8004,8 +8095,8 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
-            DYN_VA_BASE,
-            DYN_VA_LIMIT,
+            dyn_base,
+            dyn_limit,
             &self.scratch.as_slice()[..merged_len],
             false,
             |gap_lo, gap_hi| {
@@ -8017,6 +8108,67 @@ impl<A: RmAlloc> Table<A> {
                     None
                 }
             },
+        )?;
+        Some((base, span))
+    }
+
+    /// Whether [`Self::alloc_dma_va_indexed`] would find a VA. Read-only: the VA table is
+    /// not changed, so the answer holds for the allocation that follows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dma_va_available_indexed(
+        &mut self,
+        size: u64,
+        limit: u64,
+        gsp_reserved: bool,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> bool {
+        self.find_dma_va_indexed(
+            size,
+            limit,
+            gsp_reserved,
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            push_extra,
+        )
+        .is_some()
+    }
+
+    /// Indexed O(|own space|) fast path for [`Self::alloc_dma_va_in_space_with_extra`]:
+    /// caller must have called [`Self::drain_unstamped_virtual_roots`] and verified
+    /// [`Self::can_use_virt_root_index`]. Stamps the newly inserted [`DmaMapping`] directly.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn alloc_dma_va_indexed(
+        &mut self,
+        client: u32,
+        space: u32,
+        dma: u32,
+        memory: u32,
+        size: u64,
+        mapped_size: u64,
+        limit: u64,
+        gsp_reserved: bool,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Option<(u64, usize)> {
+        let (base, span) = self.find_dma_va_indexed(
+            size,
+            limit,
+            gsp_reserved,
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            push_extra,
         )?;
         let last = base + span - 1;
         let slot = self.insert_dma_mapping(DmaMapping {
@@ -8046,6 +8198,7 @@ impl<A: RmAlloc> Table<A> {
         dma: u32,
         memory: u32,
         size: u64,
+        limit: u64,
     ) -> Option<u64> {
         self.alloc_dma_va_in_space(
             client,
@@ -8055,6 +8208,8 @@ impl<A: RmAlloc> Table<A> {
             size,
             size.max(0x1000),
             None,
+            limit,
+            false,
             |c, s| c == client && s == space,
         )
         .map(|(base, _)| base)
@@ -8075,11 +8230,7 @@ impl<A: RmAlloc> Table<A> {
         reserves_va: bool,
         shared_gpu: Option<(u32, u64)>,
     ) -> Option<(usize, Option<DmaMapping>)> {
-        let span = size.max(0x1000);
-        let last = base.checked_add(span - 1)?;
-        if self.shared_dma_va_taken(client, shared_gpu, base, last) {
-            return None;
-        }
+        let last = self.recordable_dma_va_span(client, shared_gpu, base, size)?;
         let key = dma_base_key(base);
         let mut prev = None;
         loop {
@@ -8129,6 +8280,35 @@ impl<A: RmAlloc> Table<A> {
                 None
             }
         }
+    }
+    /// Whether an explicit fixed-VA mapping of `size` bytes at `base` can be recorded
+    /// without changing the VA table: the span must be representable and no other client
+    /// may hold an overlapping mapping in the shared default directory. Mirrors the
+    /// checks of [`Self::record_dma_va_transactional`] for the pre-promotion preflight.
+    #[inline(never)]
+    pub fn dma_va_reservable(
+        &self,
+        client: u32,
+        shared_gpu: Option<(u32, u64)>,
+        base: u64,
+        size: u64,
+    ) -> bool {
+        self.recordable_dma_va_span(client, shared_gpu, base, size)
+            .is_some()
+    }
+    /// The last byte of the recorded span `[base, base + max(size, 4 KiB) - 1]`, or `None`
+    /// when it overflows or another client holds part of it in the shared default directory.
+    #[inline(never)]
+    fn recordable_dma_va_span(
+        &self,
+        client: u32,
+        shared_gpu: Option<(u32, u64)>,
+        base: u64,
+        size: u64,
+    ) -> Option<u64> {
+        let span = size.max(0x1000);
+        let last = base.checked_add(span - 1)?;
+        (!self.shared_dma_va_taken(client, shared_gpu, base, last)).then_some(last)
     }
     /// True when another client maps part of `[base, last]` in the same GPU-wide default directory.
     // ponytail: O(n) scan of all DMA mappings (dma_index is keyed by client); index by GPU if maps grow large.
@@ -10059,6 +10239,117 @@ mod tests {
                 assert_eq!(v, extents, "{runs} runs: put back");
             }
         }
+    }
+
+    #[test]
+    fn dynamic_va_allocation_stays_within_small_space_geometry() {
+        let limit = 0xffff_ffffu64;
+        assert_eq!(
+            dynamic_va_window(limit, false),
+            (crate::rmapi::vaspace::VA_START_MIN, limit)
+        );
+        let too_small = dynamic_va_window(crate::rmapi::vaspace::VA_START_MIN - 1, false);
+        assert!(too_small.1 < too_small.0);
+        // A GSP-RM target excludes its server-managed [0x1_0000_0000, 0x1_2000_0000)
+        // region: a low window is cut at 0xffff_ffff, and a window reaching the
+        // 4.5 GiB base starts above the region.
+        assert_eq!(
+            dynamic_va_window(0x1_1000_0000 - 1, true),
+            (crate::rmapi::vaspace::VA_START_MIN, 0xffff_ffff)
+        );
+        assert_eq!(
+            dynamic_va_window(0x1_1000_0000 - 1, false),
+            (crate::rmapi::vaspace::VA_START_MIN, 0x1_1000_0000 - 1)
+        );
+        assert_eq!(
+            dynamic_va_window(crate::mmu::v2_map::VA_LIMIT, true),
+            (0x1_2000_0000, 0x0000_7fff_ffff_ffff)
+        );
+        assert_eq!(
+            dynamic_va_window(0x1_1fff_ffff, true),
+            (crate::rmapi::vaspace::VA_START_MIN, 0xffff_ffff)
+        );
+        assert_eq!(
+            dynamic_va_window(0x1_2000_0000, true),
+            (0x1_2000_0000, 0x1_2000_0000)
+        );
+        let mut table = Table::<DefaultAlloc>::new();
+        let first = table
+            .alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000, limit)
+            .expect("4 GiB space dynamic VA");
+        assert_eq!(first, crate::rmapi::vaspace::VA_START_MIN);
+        let second = table
+            .alloc_dma_va(1, 0x10, 0x71, 0x9a, 0x1_0000, limit)
+            .expect("next dynamic VA");
+        assert_eq!(second, first + 0x1_0000);
+        assert!(table
+            .alloc_dma_va(1, 0x11, 0x72, 0x9b, 0x1_0000, 0x10_0000)
+            .is_none());
+        // A GSP-RM target refuses a 4 GiB mapping in a 4.25 GiB space: the only
+        // candidate range would overlap [0x1_0000_0000, 0x1_2000_0000).
+        let gsp_limit = 0x1_1000_0000 - 1;
+        assert!(table
+            .alloc_dma_va_in_space(
+                2,
+                0x20,
+                0x70,
+                0x99,
+                0x1_0000_0000,
+                0x1_0000_0000,
+                None,
+                gsp_limit,
+                true,
+                |c, s| c == 2 && s == 0x20,
+            )
+            .is_none());
+        // Smaller GSP mappings still fit below the reserved region.
+        let (low, _) = table
+            .alloc_dma_va_in_space(
+                2,
+                0x20,
+                0x71,
+                0x9a,
+                0x1_0000,
+                0x1_0000,
+                None,
+                gsp_limit,
+                true,
+                |c, s| c == 2 && s == 0x20,
+            )
+            .expect("GSP low window dynamic VA");
+        assert_eq!(low, crate::rmapi::vaspace::VA_START_MIN);
+        // A GSP target with a full space allocates above the reserved region.
+        let (high, _) = table
+            .alloc_dma_va_in_space(
+                2,
+                0x21,
+                0x72,
+                0x9b,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
+                true,
+                |c, s| c == 2 && s == 0x21,
+            )
+            .expect("GSP full-space dynamic VA");
+        assert_eq!(high, 0x1_2000_0000);
+        // Non-GSP targets keep the low window untouched.
+        let (non_gsp, _) = table
+            .alloc_dma_va_in_space(
+                3,
+                0x30,
+                0x70,
+                0x99,
+                0x1_0000,
+                0x1_0000,
+                None,
+                gsp_limit,
+                false,
+                |c, s| c == 3 && s == 0x30,
+            )
+            .expect("non-GSP low window dynamic VA");
+        assert_eq!(non_gsp, crate::rmapi::vaspace::VA_START_MIN);
     }
 
     #[test]
@@ -12699,7 +12990,9 @@ mod tests {
         assert!(!table.virt_caches[ci].aliased);
         check(&mut table, 1, 0x10);
 
-        let va = table.alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000).unwrap();
+        let va = table
+            .alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000, crate::mmu::v2_map::VA_LIMIT)
+            .unwrap();
         assert_eq!(va, 0x1_2002_0000);
         assert_eq!(table.virt_caches[ci].len, 1);
         check(&mut table, 1, 0x10);
@@ -14307,6 +14600,8 @@ mod tests {
                 0x80,
                 0x20_0000,
                 0x20_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
                 1,
                 false,
                 0x1_0000_0000,
@@ -14328,6 +14623,8 @@ mod tests {
                 0x81,
                 0x20_0000,
                 0x20_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
                 1,
                 false,
                 0x1_0000_0000,
@@ -14345,6 +14642,8 @@ mod tests {
                 0x82,
                 0x20_0000,
                 0x20_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
                 1,
                 false,
                 0x2_0000_0000,
