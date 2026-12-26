@@ -17311,6 +17311,7 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
 #[test]
 fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
     let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    sub.facts().gv100_nvlink_caps = Some(Default::default());
     let mut caps = std::vec![0xa5; crate::gpu::nvlink::CAPS_PARAMS_BYTES];
     assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
     assert_eq!(&caps[..8], &[0xa5; 8]);
@@ -17325,12 +17326,13 @@ fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
     assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
     assert_eq!((word(&caps, 8), word(&caps, 12)), (0xf, 0));
     assert_eq!([0x10, 0x20].map(|at| word(&caps, at)), [1, 1]);
-    assert_eq!(
-        [0x18, 0x28].map(|at| crate::le::idx::u64(&caps, at)),
-        [0xf, 0]
-    );
+    assert_eq!(crate::le::idx::u64(&caps, 0x18), 0xf);
+    assert_eq!(crate::le::idx::u64(&caps, 0x28), 0);
     assert_eq!(&caps[2..4], &[0xa5, 0xa5]);
     assert_eq!(caps[0] & 0xc0, 0xc0);
+    sub.facts().gv100_nvlink_caps = None;
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert!(caps.iter().all(|&byte| byte == 0));
 }
 
 /// `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (620.85.02 `kernel_nvlinkapi.c:475-523`): the GPU's PCI

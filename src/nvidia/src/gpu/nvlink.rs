@@ -164,12 +164,17 @@ fn bridge_caps(caps: Gv100NvlinkCaps, bits: u8) -> u16 {
 }
 
 pub(crate) fn encode_caps_gv100(caps: Option<Gv100NvlinkCaps>, out: &mut [u8]) -> NvStatus {
-    let Some(caps) = caps.filter(|caps| caps.discovered != 0) else {
-        return encode_caps_without_kernel_nvlink(out);
-    };
     let Some(out) = out.get_mut(..CAPS_PARAMS_BYTES) else {
         return NvStatus(0x3a);
     };
+    let Some(caps) = caps else {
+        // Stock divergence SD-235: unreadable discovery must leave no stale capability fields.
+        zero(out);
+        return NvStatus::OK;
+    };
+    if caps.discovered == 0 {
+        return encode_caps_without_kernel_nvlink(out);
+    }
     let padding = idx::u16(out, 2);
     let mut profile = NvlinkProfile::for_family(ArchFamily::Volta);
     profile.caps_tbl |= u32::from(bridge_caps(caps, u8::MAX));

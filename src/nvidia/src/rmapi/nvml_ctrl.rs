@@ -7865,11 +7865,11 @@ pub fn read_gv100_nvlink_caps(
     };
 
     let checked = |addr| read(addr).filter(|&word| !is_pri_fault_word(word));
-    // An aligned PROM word can be erased padding even when the read succeeded.
-    let prom = |addr| read(addr).filter(|&word| word == u32::MAX || !is_pri_fault_word(word));
+    // An all-ones word can be valid PROM padding or a successful GPIO sample.
+    let data = |addr| read(addr).filter(|&word| word == u32::MAX || !is_pri_fault_word(word));
     // The stock registry strip mask is absent here (stock divergence SD-235).
     let discovered = gv100_ioctrl_link_mask(|addr| checked(u64::from(addr)))?
-        & !read_prom_gv100_nvlink_disable_mask(&prom)?;
+        & !read_prom_gv100_nvlink_disable_mask(&data)?;
     let mut caps = Gv100NvlinkCaps {
         discovered,
         enabled: discovered,
@@ -7877,10 +7877,8 @@ pub fn read_gv100_nvlink_caps(
     };
     let mut sensed = discovered;
     let len = PROM_BYTES as usize;
-    let mut byte = |at: usize| {
-        let w = prom(PROM_BASE + (at as u64 & !3))?;
-        Some((w >> (8 * (at & 3))) as u8)
-    };
+    let mut byte =
+        |at: usize| data(PROM_BASE + (at as u64 & !3)).map(|word| (word >> (8 * (at & 3))) as u8);
     if let Some(Some(table)) = find_dcb41_gpio_table_with(len, &mut byte) {
         for (function, pair) in [(0xcd, 0x30), (0xc3, 0x03), (0xc4, 0x0c)] {
             if let Some(pin) = find_dcb41_gpio_by_func_with(table, len, function, &mut byte) {
@@ -7889,7 +7887,7 @@ pub fn read_gv100_nvlink_caps(
                 if pin.input_mux != 0 {
                     return Some(caps);
                 }
-                let Some(word) = read(0xd610 + 4 * u64::from(pin.pin)) else {
+                let Some(word) = data(0xd610 + 4 * u64::from(pin.pin)) else {
                     return Some(caps);
                 };
                 if (word & (1 << 14) != 0) != pin.active_low {
@@ -8654,9 +8652,8 @@ mod tests {
         let caps = |prom: &[u8], failed| {
             read_gv100_nvlink_caps(|addr| match addr {
                 addr if addr == failed && addr == u64::from(PTOP) => Some(u32::MAX),
-                addr if addr == failed => {
-                    (PROM_BASE..IOCTRL).contains(&addr).then_some(0xbad0_ffff)
-                }
+                0xd610 if failed == 0xd610 => None,
+                addr if addr == failed => Some(0xbad0_ffff),
                 0xd610 | 0xd614 => Some(0),
                 0xd618 => Some(u32::MAX), // successful raw GPIO read is high
                 addr if addr == u64::from(PTOP) + 0xa0 => Some(words[0]),
@@ -8669,13 +8666,13 @@ mod tests {
             })
         };
         for (failed, expected) in [
-            (0, (0x1f, 0x0c, 0x3f, 0x0c)),
-            (0xd618, (0x1f, 0x0f, 0x3f, 0)),
-            (0xd610, (0x1f, 0x1f, 0x30, 0)),
+            (0, [0x1f, 0x0c, 0x3f, 0x0c]),
+            (0xd618, [0x1f, 0x0f, 0x3f, 0]),
+            (0xd610, [0x1f, 0x1f, 0x30, 0]),
         ] {
             let c = caps(&prom, failed).unwrap();
             assert_eq!(
-                (c.discovered, c.enabled, c.bridge_sensable, c.bridged),
+                [c.discovered, c.enabled, c.bridge_sensable, c.bridged],
                 expected
             );
         }

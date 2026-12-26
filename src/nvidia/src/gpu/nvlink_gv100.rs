@@ -187,23 +187,20 @@ pub struct Gv100NvlinkCaps {
     pub bridged: u8,
 }
 
-/// The first IOCTRL address from PTOP's device records (`_nv047218rm`, `0x7ddb69`).
-/// IOCTRL requires the type word before the address. The FIFO iterator accepts either order.
+/// First PTOP IOCTRL address, with type before address (`_nv047218rm`, `0x7ddb69`).
 fn first_ioctrl_base(read: &mut impl FnMut(u32) -> Option<u32>) -> Option<u32> {
     let mut base = None;
     for index in 0..64 {
         let word = read(super::legacy_hal::mmu_v1::NV_PTOP_DEVICE_INFO_BASE + 4 * index)?;
         let chain = word >> 31 != 0;
-        match word & 3 {
-            3 => base = (chain && ((word >> 2) & 0x1fff_ffff) == 0x12).then_some(0),
-            tag @ (1 | 2) => {
-                if let Some(base) = base.as_mut() {
-                    if tag == 1 {
-                        *base = word & 0x00ff_f000;
-                    }
-                    if !chain {
-                        return (*base != 0).then_some(*base);
-                    }
+        match (word & 3, &mut base) {
+            (3, slot) => *slot = (chain && ((word >> 2) & 0x1fff_ffff) == 0x12).then_some(0),
+            (tag @ (1 | 2), Some(base)) => {
+                if tag == 1 {
+                    *base = word & 0x00ff_f000;
+                }
+                if !chain {
+                    return (*base != 0).then_some(*base);
                 }
             }
             _ => {}
@@ -226,10 +223,8 @@ pub fn gv100_ioctrl_link_mask(mut read: impl FnMut(u32) -> Option<u32>) -> Optio
         let word = read(base + 4 * index)?;
         let chain = word >> 31 != 0;
         match word & 3 {
+            1 if !chain => return None,
             1 => {
-                if !chain {
-                    return None;
-                }
                 let instance = ((word >> 8) & 0xff) as usize;
                 // GP100 counts type 3. The GV100 HAL counts type 11.
                 link =
