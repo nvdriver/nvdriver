@@ -1175,8 +1175,8 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 
 /// Ramps the GPC with XBAR, NVD and SYS. Returns the GPC NDIV and whether the ramp arrived. `pending` says
 /// whether one of the four was left behind.
-/// Up needs all four locked and readable. Down never waits for the three, so that a hot card always steps down:
-/// they go first, but if one cannot be read or moved, the GPC goes down all the same.
+/// Up needs all four locked and readable. Down can still move a verified GPC when a fabric clock
+/// cannot be read or moved.
 fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
@@ -1188,9 +1188,19 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     let ndivs = locked_ndivs(regs);
     *pending = true;
     if to < from {
+        let Some(live) = (match ndivs {
+            Ok(ndivs) => Some(ndivs[3]),
+            Err(NAFLL_GPC) => None,
+            Err(_) => locked_nafll_request(regs, NAFLL_GPC).map(|(_, ndiv)| ndiv),
+        }) else {
+            return (from, false);
+        };
+        if live < to {
+            return (live, false);
+        }
         let followed =
             ndivs.is_ok_and(|ndivs| ramp_naflls(regs, ndivs, [xbar, nvd, sys, ndivs[3]], delay_us));
-        let (cur, moved) = ramp_single_gpc(regs, from, to, delay_us);
+        let (cur, moved) = ramp_single_gpc(regs, live, to, delay_us);
         *pending = !(followed && moved);
         return (cur, moved);
     }
@@ -4094,6 +4104,53 @@ mod tests {
                 assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
                 assert_eq!(requested(&mut gpu.0), before, "{offset:#x} {word:x}");
             }
+        }
+    }
+
+    #[test]
+    fn a_thermal_descent_requires_a_live_gpc_but_can_leave_the_fabric_pending() {
+        for bad_base in NAFLLS {
+            let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+            let P0BoostStatus::Boosted { mut saved, .. } =
+                boost_gv100_p0(&mut gpu, BOOT_VOLT_MAX_GPC_NDIV, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            gpu.0.regs.insert(THERM_TEMP_C, 82);
+            gpu.0.regs.insert(bad_base + NAFLL_OFF_CTRL, 0);
+            gpu.1.clear();
+            let result = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            if bad_base == NAFLL_GPC {
+                assert_eq!(result, None);
+                assert!(gpu.1.is_empty());
+            } else {
+                assert_eq!(result, Some((82, ndiv_to_khz(HOT_GPC_NDIV))));
+                assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
+                assert!(saved.fabric_pending);
+            }
+        }
+    }
+
+    #[test]
+    fn thermal_descent_starts_at_the_readback_and_cannot_raise_an_already_lower_clock() {
+        for (live, expected, expected_writes) in [(163, HOT_GPC_NDIV, 1), (74, 74, 0)] {
+            let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+            let P0BoostStatus::Boosted { mut saved, .. } =
+                boost_gv100_p0(&mut gpu, DEFAULT_P0_GPC_NDIV, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            let request = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
+            gpu.0.regs.insert(request, 0x3020_000c | (live << 4));
+            gpu.0.regs.insert(NAFLL_SYS + NAFLL_OFF_CTRL, 0);
+            gpu.0.regs.insert(THERM_TEMP_C, 82);
+            gpu.1.clear();
+            thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(saved.cur_gpc_ndiv, expected);
+            assert_eq!(
+                gpu.1.iter().filter(|&&reg| reg == request).count(),
+                expected_writes
+            );
         }
     }
 
