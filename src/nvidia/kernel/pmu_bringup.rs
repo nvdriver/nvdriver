@@ -3211,6 +3211,11 @@ fn run_runtime_engines(
                                 // through `tick_aux` for the remainder of `run_runtime_engines`.
                                 let tick_aux: &mut TickAux =
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
+                                // SAFETY: the locked registers hold a live PCI lease.
+                                let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                                let hbm_unknown = crate::rmapi_node::hbm_clock_unknown(gpu_id);
+                                let hbm_verified = tick_aux.hbm_session.is_clock_verified(hbm_unknown)
+                                    && io.registers.retained_gv100_hbm().is_none();
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
@@ -3253,6 +3258,7 @@ fn run_runtime_engines(
                                         // without one the power limit would only write the running clock again.
                                         p0_state.boost_dirty = true;
                                     }
+                                    let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
@@ -3862,7 +3868,7 @@ fn run_runtime_engines(
                                                     unsafe { nv_rs_os_busy_us(100) };
                                                 }
                                                 if ok {
-                                                    pmu_pmgr::reset_hw_idle_counters(regs);
+                                                    work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
                                                     unsafe { nv_rs_os_busy_us(100) };
                                                 }
                                                 ok
@@ -3966,9 +3972,6 @@ fn run_runtime_engines(
                                     } else if deferred_out.is_some() || !active_quiesce {
                                         tick_aux.hbm_deferred.clear_quiesce_abort();
                                     }
-                                    if hw_idle_sample.is_some() {
-                                        pmu_pmgr::reset_hw_idle_counters(regs);
-                                    }
                                     tick_aux.live_mclk_khz = tick_aux.hbm_session.current_khz;
                                     // A live step that did not end in a verified new clock, and a
                                     // sysfs write dropped by a write-inhibited session, are logged
@@ -4023,6 +4026,9 @@ fn run_runtime_engines(
                                         &mut tick_aux.pending_idle_volt_ndiv,
                                         &mut tick_aux.pending_volt_drop_uv,
                                     );
+                                    if hw_idle_sample.is_some() {
+                                        work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
+                                    }
                                     // Built-in headless idle P-state governor (#169/#397): step
                                     // GPC (and LOGIC rail when PMU VOLT is active) down to P8
                                     // low-power idle (`300 MHz / 650 mV` w/ V/F, or `555 MHz`
@@ -4779,15 +4785,20 @@ fn run_runtime_engines(
                                     // retry can block this thread for seconds (SD-186).
                                     let unwatched_cap = inputs_unwatched
                                         .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc));
+                                    let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() };
+                                    let gov = &mut tick_aux.power_cap_gov;
                                     let power_cap = if !power_capping {
+                                        if effective_pl_mw != 0 && unwatched_cap.is_none() && read_err {
+                                            gov.skip_read_with_work(effective_pl_mw, new_gpc, true, 0);
+                                        }
                                         u16::MAX
                                     } else if let Some(cap) = unwatched_cap {
                                         cap
                                     } else if power_not_asked {
                                         // Not read: the cap stays, unless the last read failed.
-                                        tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed)
+                                        gov.skip_read_with_work(effective_pl_mw, new_gpc, read_failed, work_us)
                                     } else {
-                                        tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
+                                        gov.tick_with_work(tick_limit_mw, new_gpc, hw_power_mw, work_us)
                                     };
                                     // An idle GPU has no reason, also if the cap lowers its
                                     // clock (SD-186).
@@ -5210,6 +5221,7 @@ fn run_runtime_engines(
                                     io,
                                     nvlink_ready,
                                     skip_nvdec,
+                                    hbm_verified,
                                     runtime_result,
                                 );
                                 if ce_ready {
@@ -5277,6 +5289,7 @@ fn run_runtime_engines(
 #[cfg(not(nv_rs_edu_guest))]
 struct TickAux {
     tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
+    busy_watch: pmu_pmgr::BusyWatch,
     wake_pending: bool,
     wake_fallback_cap: u16,
     pending_idle_volt_ndiv: u16,
@@ -5344,7 +5357,7 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
-    let precharged = !goes_on || runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
@@ -5371,6 +5384,7 @@ fn runtime_init_tick_aux(
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
+        busy_watch: pmu_pmgr::BusyWatch::default(),
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
@@ -5590,9 +5604,15 @@ fn runtime_prepare_ce_and_video(
     io: &mut PmuIo<'_, '_>,
     nvlink_ready: bool,
     skip_nvdec: bool,
+    hbm_verified: bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> bool {
-    // A failed fan start: only the teardown is left.
+    // No client can use the GPU before this check. The video and NVLink processors run by then, as after a
+    // failed fan start: they load from the memory that the PMU and the graphics engine already use.
+    if runtime_result.is_ok() && !hbm_verified {
+        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+    }
+    // A failed start leaves the existing teardown to restore the saved clocks.
     if runtime_result.is_err() {
         return false;
     }
@@ -5870,20 +5890,40 @@ fn runtime_hbm_startup(
     nv_rs_core::gpu::hbm_clock::HbmSession,
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
 ) {
+    use nv_rs_core::gpu::hbm_clock::{HbmSession, HbmUnlockStatus};
+
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
-    let (mut hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
-        registers,
-        if goes_on && precharged {
-            init_hbm_snap.ndiv
-        } else {
-            0
-        },
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
+    let retained = registers.retained_gv100_hbm();
+    let target = if goes_on && precharged { init_hbm_snap.ndiv } else { 0 };
+    // SAFETY: this callback runs in the runtime worker and only busy-waits.
+    let delay = |us| unsafe { nv_rs_os_busy_us(us) };
+    let first_target = if retained.is_some() { 0 } else { target };
+    let (mut hbm_session, mut init_hbm_st) = HbmSession::begin(registers, first_target, delay);
+    if let (true, Some(base)) = (precharged, retained) {
+        hbm_session.baseline = Some(base);
+        // Precharge is only confirmed on starts that go on; restore the original
+        // coefficient before applying any new request.
+        if goes_on {
+            if hbm_session.restore(registers, delay) {
+                registers.set_retained_gv100_hbm(None);
+                // The restore read the original clock back. If the next survey fails, it changed nothing.
+                crate::rmapi_node::set_hbm_clock_unknown(gpu_id, false);
+                let partitions = hbm_session.enabled_fbpa_mask;
+                (hbm_session, init_hbm_st) = HbmSession::begin(registers, target, delay);
+                hbm_session.baseline = Some(base);
+                // The teardown restores the clock on these partitions if it cannot read the fuses.
+                hbm_session.enabled_fbpa_mask = hbm_session.enabled_fbpa_mask.or(partitions);
+            } else {
+                init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
+            }
+        }
+    }
     if !precharged {
         hbm_session.refuse_unconfirmed_precharge();
     }
-    if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+    if let HbmUnlockStatus::Unlocked {
         from,
         to,
         lock_us,
@@ -5906,9 +5946,7 @@ fn runtime_hbm_startup(
             init_hbm_snap.ndiv,
         );
     }
-    // SAFETY: the locked GPU registers provide the live PCI token.
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
-    if !goes_on && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
+    if !goes_on && retained.is_none() && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
         // This open wrote no memory clock, so its teardown must not write one either. If an
         // earlier runtime left the clock unknown, the teardown still restores and checks it.
         hbm_session.baseline = None;
@@ -5927,6 +5965,7 @@ fn runtime_hbm_teardown(
     let inherited_clock_unknown = crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
     let hbm_verified = if let Some(base) = hbm_session.baseline {
         let restored = hbm_session.restore(registers, |us| unsafe { nv_rs_os_busy_us(us) });
+        registers.set_retained_gv100_hbm((!restored).then_some(base));
         if !restored {
             log_hbm_outcome(
                 hbm_session,
@@ -5936,7 +5975,8 @@ fn runtime_hbm_teardown(
         }
         restored
     } else {
-        hbm_session.is_clock_verified(inherited_clock_unknown)
+        registers.retained_gv100_hbm().is_none()
+            && hbm_session.is_clock_verified(inherited_clock_unknown)
     };
     crate::rmapi_node::set_hbm_clock_unknown(teardown_gpu_id, !hbm_verified);
     if hbm_verified
