@@ -4609,6 +4609,21 @@ fn run_runtime_engines(
                                             #[cfg(nv_rs_edu_guest)]
                                             None
                                         });
+                                    // Before the check below, which acts on a PMU found halted here.
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    if is_1hz_tick {
+                                        let mut pio = PmuIo {
+                                            registers: &mut *regs,
+                                            // SAFETY: only this worker uses `Parts`, which outlives
+                                            // the runtime, and no other borrow is live here.
+                                            parts: unsafe { &mut *parts_ptr },
+                                        };
+                                        // A query without its full time could end as an open request, which
+                                        // stops the power reads (SD-186).
+                                        if !pmu_power_read_has_no_time(&mut pio) {
+                                            runtime_pmu_fan_status(&mut pio);
+                                        }
+                                    }
                                     #[cfg(not(nv_rs_edu_guest))]
                                     clear_pmu_volt_if_transport_failed(
                                         parts_ptr,
@@ -6775,6 +6790,9 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
 // coolers accepted; also the PMU's 0x35), 0x63 (area held), 0x84 (not staged), 0xc0 (transport failed, pass refused).
+// Stage 13 (status, rpm, requested duty in UFXP16.16): the first fan status query, then only
+// when its status changes. Not sent: 0x40 (no confirmed fan control), 0x63 or 0x84 as above.
+// 0x85: no row of our cooler in the answer.
 // ---------------------------------------------------------------------------------------
 
 /// Size of `Persist::power_req_buf`: the largest built request
@@ -7801,8 +7819,10 @@ struct FanSession {
     words: gv100_pmu_tables::Gv100FanCoolerWords,
     /// A fan group or FAN_LOAD(1) was sent to the PMU in this session.
     posted: bool,
-    /// The PMU accepted a cooler group in this session.
-    coolers: bool,
+    /// The slots of the cooler group that the PMU accepted in this session, 0 without one.
+    coolers: u32,
+    /// The last answer to the status query, or why there is none. `None` before the first.
+    status: Option<Result<gv100_pmu_tables::Gv100FanCoolerStatus, u32>>,
 }
 
 /// Why a GV100 gets no fan session, and so no fan command.
@@ -7846,7 +7866,7 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
     let transport = field!(io, transport);
     let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io).ok_or(Missing)?;
     cooling.set_vbios(transport, io, summary).map_err(|_| Missing)?;
-    *field!(io, fan) = Some(FanSession { cooling, words, posted: false, coolers: false });
+    *field!(io, fan) = Some(FanSession { cooling, words, posted: false, coolers: 0, status: None });
     Ok(())
 }
 
@@ -7939,7 +7959,7 @@ fn pmu_fan_group_set(
     mode: Option<gv100_pmu_tables::Gv100FanPolicyGroupMode>,
 ) -> pmu_fbq::PmuFanLoadReply {
     // stock divergence SD-135: no policies for coolers that the PMU does not have.
-    if mode.is_some() && !fan.coolers {
+    if mode.is_some() && fan.coolers == 0 {
         return pmu_fbq::PmuFanLoadReply::Rejected(pmu_fbq::INVALID_STATE.0);
     }
     // stock divergence SD-142: not while the PMU may still read the area.
@@ -7971,8 +7991,79 @@ fn pmu_fan_group_set(
         staged.row_bytes(),
     );
     fan.posted |= field!(io, transport).last_execute_published();
-    fan.coolers |= mode.is_none() && reply == pmu_fbq::PmuFanLoadReply::AckOk;
+    if mode.is_none() && reply == pmu_fbq::PmuFanLoadReply::AckOk {
+        fan.coolers = staged.mask();
+    }
     reply
+}
+
+/// Asks the PMU for the state of the cooler and keeps the answer in the fan session.
+/// Without a session there is nothing to ask. Runs once a second, where stock asks when a
+/// client does; its timer poller is off on a GV100 (stock divergence SD-187).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
+    let Some(mut fan) = field!(io, fan).take() else {
+        return;
+    };
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let status = pmu_fan_cooler_status(io, gpu_id, &fan);
+    if fan.status.map(Result::err) != Some(status.err()) {
+        let (rpm, pwm) = status.map_or((0, 0), |cooler| (cooler.rpm, cooler.pwm_requested));
+        // SAFETY: the logger consumes only scalar values.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 13, status.err().unwrap_or(0), rpm, pwm) };
+    }
+    fan.status = Some(status);
+    *field!(io, fan) = Some(fan);
+}
+
+/// One status query for the coolers that the PMU accepted (`_nv017936rm` `0x941ef0`,
+/// `_nv012207rm` `0x941d5d`). Returns the row of the first one: no known board has two.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_fan_cooler_status(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    fan: &FanSession,
+) -> Result<gv100_pmu_tables::Gv100FanCoolerStatus, u32> {
+    use gv100_pmu_tables::{
+        GV100_FAN_COOLER_STATUS_GROUP as GROUP, GV100_FAN_COOLER_STATUS_ROW_BYTES as ROW, GV100_FAN_HEADER_BYTES,
+    };
+    // Nothing is sent to a halted PMU, or without a confirmed FAN_LOAD(1).
+    let ready = !pmu_handle_if_halted(io, gpu_id)
+        && fan.coolers != 0
+        && fan.cooling.cooling_confirmed(field!(io, transport), io);
+    if !ready {
+        return Err(pmu_fbq::INVALID_STATE.0);
+    }
+    let claim = field!(io, space).claim_surface().ok_or(0x84u32)?;
+    // Not while an earlier request has no answer: the PMU may still write an old query's row, and any
+    // open request keeps its queue element, so that queries would fill the queue (SD-187).
+    let settled = field!(io, transport).try_settle_timeouts(io);
+    let settle_st = pmu_finish_rpc_status(io, gpu_id, settled);
+    if settle_st != 0 {
+        return Err(settle_st);
+    }
+    let surface = pmu_fbq::FixedSurface::FanCoolerStatus;
+    if field!(io, transport).is_fixed_surface_held(surface) {
+        return Err(pmu_fbq::STATE_IN_USE.0);
+    }
+    // Clears the rows too, so that an old one cannot pass for an answer.
+    let header = gv100_pmu_tables::gv100_fan_group_header(GROUP.class, fan.coolers);
+    if !pmu_stage_volt_group(io, GROUP.surface, GROUP.region, &header, &[]) {
+        return Err(0x84);
+    }
+    let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(pmu_fbq::PMU_UNIT_FAN, GROUP.class, true);
+    let (_, reply) = pmu_exec_boardobjgrp_rpc(io, gpu_id, &mut rpc, ROW, Some(surface));
+    // stock divergence SD-28: no speed from a reply that is not complete and clean.
+    if reply != pmu_fbq::PmuFanLoadReply::AckOk {
+        return Err(reply.status());
+    }
+    let at = GV100_FAN_HEADER_BYTES + fan.coolers.trailing_zeros() as usize * ROW;
+    let mut row = [0u8; ROW];
+    pmu_read_claimed_surface(io, claim, GROUP.surface + at as u32, &mut row).map_err(|_| 0x85u32)?;
+    gv100_pmu_tables::Gv100FanCoolerStatus::from_row(&row).ok_or(0x85)
 }
 
 /// Ends the fan session before the PMU is detached (`_nv027074rm`): FAN_LOAD(0),

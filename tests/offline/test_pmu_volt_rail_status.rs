@@ -696,6 +696,8 @@ struct PmuIo<'a, 'b> {
     deadline_ns: u64,
     /// The PMU answers no command after this many.
     silent_after: Option<usize>,
+    /// What the PMU writes for each cooler that a fan status query asks for.
+    fan_row: [u8; 0x30],
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -806,6 +808,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             power_reply_ns: None,
             deadline_ns: 0,
             silent_after: None,
+            fan_row: fan_row(2, 0x469),
         };
         io.map_surface();
         let init = init_message(command_bytes);
@@ -1156,6 +1159,13 @@ impl Io for PmuIo<'_, '_> {
             self.surface[entry + 12..entry + 16].copy_from_slice(&self.live_uv.to_le_bytes());
             self.surface[entry + 32..entry + 36]
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
+        }
+        if self.surface[at + 1..at + 3] == FAN_STATUS[..2] && self.surface[at + 0x10..at + 0x12] == FAN_STATUS[2..] {
+            // PMU 0x178b1: the rows of the asked slots, each at its own place. The header stays.
+            let mask = self.surface[0x1_2288];
+            for slot in (0..8).filter(|slot| mask >> slot & 1 != 0) {
+                self.surface[0x1_2290 + slot * 0x30..][..0x30].copy_from_slice(&self.fan_row);
+            }
         }
         if let Mode::ReplyWithClass(reply_class) = self.mode {
             assert_ne!(reply_class, self.surface[at + 0x10]);
@@ -1600,6 +1610,121 @@ const FAN_OFF: [u8; 4] = [0x12, 1, 0, 0];
 const COOLERS: [u8; 4] = [0x12, 0, 0x16, 0];
 const POLICIES: [u8; 4] = [0x12, 0, 0x17, 0];
 const DETACH: [u8; 4] = [0x0f, 1, 0, 0];
+const FAN_STATUS: [u8; 4] = [0x12, 0, 0x16, 1];
+const NO_FAN_CONTROL: u32 = pmu_fbq::INVALID_STATE.0;
+
+fn fan_row(kind: u8, rpm: u32) -> [u8; 0x30] {
+    let mut row = [0xeeu8; 0x30];
+    row[0] = kind;
+    row[0x18] = 0;
+    for (at, value) in [(0x0c, rpm), (0x10, 0x4c8b), (0x14, 0x5c8c), (0x1c, 0x6c8d), (0x20, 0x46a), (0x24, 0x46b)] {
+        row[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    row
+}
+
+fn with_running_fan(test: impl FnOnce(&mut PmuIo<'_, '_>)) {
+    with_fan_image(Some(PmuVbios::with_fan()), |io| {
+        fan_on(io);
+        reset_logs();
+        test(io);
+    });
+}
+
+/// One tick. The speed that the session holds after it, or why it has none.
+fn fan_rpm(io: &mut PmuIo<'_, '_>) -> Option<Result<u32, u32>> {
+    runtime_pmu_fan_status(io);
+    let fan = io.state.fan.borrow();
+    fan.as_ref().and_then(|fan| fan.status).map(|status| status.map(|cooler| cooler.rpm))
+}
+
+fn fan_status_logs() -> Vec<(u32, u32, u32, u32)> {
+    POWER_LOGS.with(|v| v.borrow().clone())
+}
+
+#[test]
+fn fan_status_query_asks_for_the_accepted_coolers_and_keeps_the_answer() {
+    const AREA: std::ops::Range<usize> = 0x1_2280..0x1_2890;
+    with_running_fan(|io| {
+        for (tick, rpm) in [0x469, 0x500].into_iter().enumerate() {
+            io.surface[AREA.start - 1..=AREA.end].fill(0xa5);
+            io.fan_row = fan_row(2, rpm);
+            let posts = io.posts.len();
+            assert_eq!(fan_rpm(io), Some(Ok(rpm)));
+            assert_eq!(io.posts[posts..].iter().map(|post| post.command).collect::<Vec<_>>(), [FAN_STATUS]);
+            let element = LPQ_OFFSET + (io.regs[&LPQ_HEAD] - 1) * COMMAND_ELEMENT;
+            assert_eq!(usize::from(io.surface[element as usize + 4]), (0x14 + 0x30 + 0x17) & !3, "tick {tick}");
+            let area = &io.surface[AREA];
+            assert_eq!(area[..0x10], [1, 0xff, 0x16, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+            assert!(area[0x10..0x40] == io.fan_row && area[0x40..].iter().all(|byte| *byte == 0));
+            assert_eq!((io.surface[AREA.start - 1], io.surface[AREA.end]), (0xa5, 0xa5));
+        }
+        // Logged once, not every second.
+        assert_eq!(fan_status_logs(), [(13, 0, 0x469, 0x5c8c)]);
+    });
+}
+
+#[test]
+fn a_bad_active_fan_reply_releases_only_the_command() {
+    with_running_fan(|io| {
+        io.mode = Mode::Unclean(0, 1, 0);
+        assert_eq!(fan_rpm(io), Some(Err(0x8000_0000)));
+        assert_eq!(field!(io, transport).try_settle_timeouts(io), Ok(NvStatus::OK));
+        assert!(io.surface_held(FixedSurface::FanCoolerStatus));
+        assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x63)), 0);
+    });
+}
+
+#[test]
+fn no_fan_status_query_without_confirmed_fan_control() {
+    // A passive board, an unknown one and one with the switch off have no session.
+    with_fan_image(None, |io| assert_without_bar2_or_posts(io, fan_rpm, None, 0));
+    let no_query = |change: fn(&mut PmuIo<'_, '_>)| {
+        with_running_fan(|io| {
+            change(io);
+            assert_without_bar2_or_posts(io, fan_rpm, Some(Err(NO_FAN_CONTROL)), 0);
+        });
+    };
+    no_query(|io| io.registers.cpuctl.set(0x10));
+    no_query(|io| io.state.transport.borrow_mut().mark_falcon_halted());
+    no_query(|io| io.state.transport.borrow_mut().shut_down());
+    no_query(|io| io.state.fan.borrow_mut().as_mut().unwrap().coolers = 0);
+    // After the fan close, whether the PMU accepted it or not.
+    no_query(teardown_gv100_pmu_fan);
+    no_query(|io| {
+        let auto = std::mem::replace(&mut io.mode, Mode::Silent);
+        teardown_gv100_pmu_fan(io);
+        io.mode = auto;
+    });
+}
+
+#[test]
+fn the_tick_asks_for_the_fan_state_once_a_second_if_it_has_the_time() {
+    with_running_fan(|io| {
+        clock::NS.set(0);
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        // The raise of the start does not land, so each tick has one deadline for all its PMU waits.
+        io.set_lands = Some((693_750, 160));
+        let mut run = started(io, 750_000);
+        let queries = |io: &PmuIo<'_, '_>| io.posts.iter().filter(|post| post.command == FAN_STATUS).count();
+        let before = queries(io);
+        seconds(io, &mut run, 3);
+        assert_eq!(queries(io), before + 3);
+        // The power read of each tick is answered, but leaves too little time for the query.
+        run.p0_state.start_volt_tries = 0;
+        io.reply_ns = Some(5 * S / 2);
+        seconds(io, &mut run, 1);
+        assert_eq!(queries(io), before + 3);
+        io.reply_ns = None;
+        seconds(io, &mut run, 1);
+        assert_eq!(queries(io), before + 4);
+        // The query itself notices a PMU that has halted.
+        io.registers.cpuctl.set(0x10);
+        runtime_pmu_fan_status(io);
+        assert!(io.state.transport.borrow().has_failed());
+    });
+}
 
 fn with_fan_image(image: Option<PmuVbios>, test: impl FnOnce(&mut PmuIo<'_, '_>)) {
     let state = State::default();
