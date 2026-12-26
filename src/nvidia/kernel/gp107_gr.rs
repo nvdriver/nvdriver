@@ -6,13 +6,9 @@ use nv_rs_core::{gp10x_firmware_file, gpu::legacy_hal::chip::ChipId};
 use gp10x_gr_buffers::{chip_gr, ChipGr, GP102_GR, GP104_GR, GP107_GR};
 
 use crate::{
-    clock::LinuxClock, firmware_pack::FirmwareBytes, gpu::LockedGpuRegisters,
-    nvdec_bringup::Storage,
+    clock::LinuxClock, firmware_pack::FirmwareBytes, gp10x_zbc, gpu::LockedGpuRegisters,
 };
-use nv_rs_abi::NvStatus;
-use nv_rs_core::gpu::{
-    gp10x_mclk_p0::PCI_CONFIG_MIRROR, gr_golden, gr_load_sequence as load, memsys_zbc,
-};
+use nv_rs_core::gpu::{gp10x_mclk_p0::PCI_CONFIG_MIRROR, gr_golden};
 use nv_rs_core::gpu::pascal_sm_order::{
     PesMasks, MAX_DIST_WORDS, MAX_GPCS, MAX_GPC_ID_WORDS, MAX_PES_PER_GPC, MAX_TPCS,
     MAX_TPCS_PER_GPC,
@@ -142,7 +138,7 @@ impl NonContextInit {
         guard.write(FIFO_ACCESS, FIFO_ACCESS_ENABLE)?;
         topology.initialize_exceptions(guard)?;
         // As in the original's StateLoad, a failure here does not stop the graphics start.
-        let zbc = load_zbc_defaults(guard);
+        let zbc = gp10x_zbc::load_defaults(guard);
         // SAFETY: `guard` holds the live GPU lease token across this call and the
         // note argument is an integer.
         unsafe {
@@ -159,111 +155,6 @@ impl NonContextInit {
 
 /// 0 when the fast clear tables hold the defaults, else the status or the negative error.
 const NOTE_ZBC: u32 = 0x4c47_004e;
-
-/// The state of the shared fast clear service on a freshly reset GP10x without a loaded context.
-const ZBC_CONFIG: memsys_zbc::Config = memsys_zbc::Config {
-    disable_default_load: false,
-    supported: true,
-    rc_164: 0,
-    rc_168: 0,
-    three_d: true,
-    gr_1593: true,
-    idle: load::Idle {
-        gr_50: false,
-        gpu_915: true,
-        gpu_917: false,
-        gpu_918: false,
-        gpu_919: false,
-        gpu_926: false,
-    },
-    lpwr: load::Lpwr {
-        mc_present: true,
-        lpwr_present: false,
-        lpwr_272: false,
-        lpwr_11c0_present: false,
-    },
-    refused: memsys_zbc::Refused {
-        restore: false,
-        memsys_1339: false,
-        memsys_8cd0: false,
-        gr_1591: false,
-        mig_in_use: false,
-    },
-};
-
-/// Registers for the shared fast clear service while no channel can address GR.
-struct ZbcIo<'a> {
-    guard: &'a mut LockedGpuRegisters,
-    start_ns: u64,
-}
-
-impl load::Io for ZbcIo<'_> {
-    type Unavailable = i32;
-    fn read(&mut self, offset: u32) -> Result<u32, i32> {
-        super::gp107_firmware::read_pri_status(self.guard, offset)
-    }
-    fn write(&mut self, offset: u32, value: u32) -> Result<(), i32> {
-        self.guard.write(offset, value)
-    }
-    fn timeout_start(&mut self) -> Result<(), i32> {
-        self.start_ns = LinuxClock.monotonic_ns();
-        Ok(())
-    }
-    fn timeout_check(&mut self, _line: u32) -> Result<NvStatus, i32> {
-        let waited = LinuxClock.monotonic_ns().wrapping_sub(self.start_ns);
-        Ok(if waited < IDLE_TIMEOUT_NS {
-            NvStatus::OK
-        } else {
-            load::TIMEOUT
-        })
-    }
-    fn yield_now(&mut self) -> Result<(), i32> {
-        // SAFETY: yields the CPU from sleepable controller context.
-        unsafe { nv_rs_os_schedule_tick() };
-        Ok(())
-    }
-    /// The run lists are empty until the engine is published.
-    fn engine_busy(&mut self) -> Result<Result<bool, NvStatus>, i32> {
-        Ok(Ok(false))
-    }
-    fn idle_wait_trace(&mut self) -> Result<(), i32> {
-        Ok(())
-    }
-    fn idle_timeout_dump(&mut self) -> Result<(), i32> {
-        Ok(())
-    }
-    fn vbios_overrides(&mut self) -> Result<Result<load::Overrides, NvStatus>, i32> {
-        Err(-22)
-    }
-    fn zbc_tables(&mut self, _argument: u32) -> Result<(), i32> {
-        Err(-22)
-    }
-    fn lpwr_feature_supported(&mut self) -> Result<bool, i32> {
-        Ok(false)
-    }
-}
-
-/// Loads the default fast clear tables that `memsys_zbc::default_table_entry` reports. A surface
-/// that a program cleared with one of these entries reads wrong values without them.
-#[inline(never)]
-fn load_zbc_defaults(guard: &mut LockedGpuRegisters) -> u32 {
-    const NO_MEMORY: u32 = -12i32 as u32;
-    let Some(storage) = Storage::zeroed(core::mem::size_of::<memsys_zbc::Tables>())
-        .filter(|storage| storage.aligned_for::<memsys_zbc::Tables>())
-    else {
-        return NO_MEMORY;
-    };
-    // SAFETY: the allocation is exclusive, large enough and aligned, and `Tables` holds only
-    // integers, so all-zero is a valid value.
-    let tables = unsafe { storage.pointer.cast::<memsys_zbc::Tables>().as_mut() };
-    tables.reset();
-    let mut io = ZbcIo { guard, start_ns: 0 };
-    match memsys_zbc::run(&mut io, &ZBC_CONFIG, tables, 0) {
-        Ok(status) => status.0,
-        Err(load::Error::Unavailable(error)) => error as u32,
-        Err(load::Error::Unsupported(_)) => NvStatus::NOT_SUPPORTED.0,
-    }
-}
 
 const MAX_PPCS: usize = MAX_PES_PER_GPC;
 // Reserve before GR initialization using the largest topology the reader accepts.

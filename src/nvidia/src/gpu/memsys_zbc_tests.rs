@@ -308,16 +308,198 @@ fn without_an_mc_object_the_first_entry_ends_the_service() {
 }
 
 #[test]
-fn reset_in_place_gives_the_allocated_state() {
+fn the_constant_tables_are_those_of_a_new_and_of_a_started_object() {
     let mut tables = Tables::allocated();
+    let mut io = Counting::default();
+    assert_eq!(run(&mut io, &config(), &mut tables, 0), Ok(NvStatus::OK));
+    assert_eq!(tables, LOADED);
+    assert!(!tables.has_client_entries());
+    for table in [&mut tables.depths, &mut tables.stencils] {
+        table[15].value = 7;
+    }
     tables.colours[3].references = 9;
-    tables.depths[15].value = 7;
-    tables.stencils[1].format = 1;
-    tables.colour_mask = 0;
-    tables.global_mask = 0;
-    tables.depth_last = 4;
-    tables.reset();
+    tables.assign(&ALLOCATED);
     assert_eq!(tables, Tables::allocated());
+    tables.assign(&LOADED);
+    assert_eq!(tables, LOADED);
+}
+
+/// The tables after a row of the client vectors.
+fn change(tables: &mut Tables, text: &str) {
+    let (mut fields, mut entries) = (Vec::new(), Vec::new());
+    for field in text.split(' ') {
+        match field.split_once('=') {
+            Some((name, words)) => entries.push((name, words)),
+            None => fields.push(hex(field)),
+        }
+    }
+    let [colour_mask, colour_last, global_mask, scalars @ ..] = &fields[..] else {
+        panic!("{text}")
+    };
+    (tables.colour_mask, tables.global_mask) = (*colour_mask, *global_mask);
+    tables.colour_last = *colour_last as u32;
+    let scalars: Vec<u32> = scalars.iter().map(|&scalar| scalar as u32).collect();
+    let [default_colours, default_depths, depth_last, default_stencils, stencil_last] = scalars[..]
+    else {
+        panic!("{text}")
+    };
+    tables.default_colours = default_colours;
+    (tables.default_depths, tables.depth_last) = (default_depths, depth_last);
+    (tables.default_stencils, tables.stencil_last) = (default_stencils, stencil_last);
+    for (name, words) in entries {
+        let words: Vec<u32> = words.split(':').map(|word| hex(word) as u32).collect();
+        let index = hex(&name[1..]) as usize;
+        match (&name[..1], &words[..]) {
+            ("c", &[a, b, c, d, e, f, g, h, format, references]) => {
+                tables.colours[index] = Colour {
+                    ltc: [a, b, c, d],
+                    graphics: [e, f, g, h],
+                    format,
+                    references,
+                };
+            }
+            (table @ ("d" | "s"), &[value, format, references]) => {
+                let entry = Scalar {
+                    value,
+                    format,
+                    references,
+                };
+                if table == "d" {
+                    tables.depths[index] = entry;
+                } else {
+                    tables.stencils[index] = entry;
+                }
+            }
+            _ => panic!("{name}"),
+        }
+    }
+}
+
+/// Parameters of a control from their dwords.
+fn params(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// A client's entries: added, refused, read, kept while used and dropped, as by the original instructions.
+#[test]
+fn client_entries_match_stock() {
+    let mut config = config();
+    config.gr_1593 = false;
+    config.lpwr.lpwr_present = false;
+    let (mut tables, mut expected) = (Tables::allocated(), Tables::allocated());
+    let mut rows = [0usize; 4];
+    let mut statuses = std::collections::BTreeSet::new();
+    let vectors = include_str!("memsys_zbc_client_vectors.txt");
+    for (number, line) in vectors.lines().enumerate() {
+        let line_number = number + 1;
+        let fields: Vec<&str> = line.split(';').collect();
+        let numbers = |field: usize| -> Vec<u32> {
+            let parts = fields[field].split([':', ' ']);
+            parts.map(|word| hex(word) as u32).collect()
+        };
+        let (state, events) = match fields[0] {
+            "I" => (fields[1], ""),
+            "S" => (fields[3], fields[4]),
+            "D" => (fields[2], fields[3]),
+            "E" => {
+                let [table, index] = numbers(1)[..] else {
+                    panic!("{line}")
+                };
+                let mut words = [0; 14];
+                (words[11], words[13]) = (index, table);
+                let mut reply = params(&words);
+                let status = table_entry(&tables, &mut reply);
+                words[..10].copy_from_slice(&numbers(3));
+                (words[10], words[12]) = (numbers(4)[0], numbers(5)[0]);
+                assert_eq!(status.0, numbers(2)[0], "line {line_number}");
+                assert_eq!(reply, params(&words), "line {line_number}");
+                rows[3] += 1;
+                continue;
+            }
+            _ => continue,
+        };
+        let mut io = Replay {
+            tokens: events.split_whitespace().collect(),
+            at: 0,
+            line: line_number,
+        };
+        match fields[0] {
+            "I" => {
+                tables.assign(&LOADED);
+                expected = Tables::allocated();
+                rows[0] += 1;
+            }
+            "S" => {
+                let words = numbers(1);
+                let request = match words[..] {
+                    [1, ref words @ ..] => Request::colour(&params(words)),
+                    [2, ref words @ ..] => Request::depth(&params(words)),
+                    [3, ref words @ ..] => Request::stencil(&params(words)),
+                    _ => panic!("{line}"),
+                };
+                let status = set(&mut io, &config, &mut tables, &request.unwrap()).unwrap();
+                assert_eq!(status.0, numbers(2)[0], "line {line_number}");
+                statuses.insert(status.0);
+                rows[1] += 1;
+            }
+            _ => {
+                let in_use = numbers(1) != [0, 0];
+                let status = release(&mut io, &config, &mut tables, in_use).unwrap();
+                // The caller in the original drops the status, so the vectors do not have it.
+                let last = events.split(' ').next_back().unwrap();
+                let expected = match last.split_once(':') {
+                    Some(("stop" | "start", status)) => hex(status) as u32,
+                    _ if last == "dump" => TIMEOUT.0,
+                    _ => 0,
+                };
+                assert_eq!(status.0, expected, "line {line_number}");
+                rows[2] += 1;
+            }
+        }
+        assert_eq!(io.at, io.tokens.len(), "line {line_number}: events left");
+        change(&mut expected, state);
+        assert_eq!(tables, expected, "line {line_number}");
+    }
+    assert!(
+        rows[0] >= 3 && rows[1] >= 50 && rows[2] >= 12 && rows[3] >= 18,
+        "{rows:?}"
+    );
+    assert_eq!(
+        statuses.into_iter().collect::<Vec<_>>(),
+        [0, 0x40, 0x65, 0x80]
+    );
+}
+
+#[test]
+fn short_parameters_and_an_unsupported_state_are_refused() {
+    let words = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0xffff_ffff];
+    let colour = Colour {
+        ltc: [1, 2, 3, 4],
+        graphics: [5, 6, 7, 8],
+        format: 9,
+        references: 0,
+    };
+    let request = Request::Colour(colour);
+    assert_eq!(Request::colour(&params(&words)), Some(request));
+    assert_eq!(Request::colour(&params(&words[..8])), None);
+    let (value, format) = (1, 2);
+    let depth = Request::Depth { value, format };
+    assert_eq!(Request::depth(&params(&words[..3])), Some(depth));
+    let stencil = Request::Stencil { value, format };
+    assert_eq!(Request::stencil(&params(&words[..3])), Some(stencil));
+    assert_eq!(Request::depth(&params(&words[..1])), None);
+    assert_eq!(Request::stencil(&params(&words[..1])), None);
+
+    let mut io = Counting::default();
+    let mut tables = LOADED;
+    let mut other = config();
+    other.refused.restore = true;
+    assert!(set(&mut io, &other, &mut tables, &request).is_err());
+    assert!(release(&mut io, &other, &mut tables, false).is_err());
+    // A provider without a scheduler: nothing is written.
+    let status = set(&mut io, &config(), &mut tables, &stencil);
+    assert_eq!((status, io.accesses), (Ok(NvStatus(0x56)), 0));
+    assert_eq!(tables, LOADED);
 }
 
 /// The registers of a chip whose fast clear tables are empty. Reads and writes are recorded.
@@ -406,7 +588,7 @@ fn default_table_entries_match_stock() {
         let mut params = [0u8; 56];
         params[0x2c..0x30].copy_from_slice(&index.to_le_bytes());
         params[0x34..].copy_from_slice(&table.to_le_bytes());
-        let status = default_table_entry(&mut params);
+        let status = table_entry(&LOADED, &mut params);
         let words = params.as_chunks::<4>().0;
         let words: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
         assert_eq!([words[11], words[13]], [index, table]);
@@ -443,8 +625,6 @@ fn default_table_entries_match_stock() {
     }
     assert_eq!(entry(0, 1).0, status::INVALID_ARGUMENT);
     assert_eq!(entry(4, 1).0, status::INVALID_ARGUMENT);
-    assert_eq!(
-        default_table_entry(&mut [0; 52]),
-        status::INVALID_PARAM_STRUCT
-    );
+    let short = table_entry(&LOADED, &mut [0; 52]);
+    assert_eq!(short, status::INVALID_PARAM_STRUCT);
 }

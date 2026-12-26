@@ -11,11 +11,17 @@
 //! Stock makes the same accesses on a GeForce GTX 1070
 //! (`memsys_zbc_gp104_vectors.txt`), so the GP10x graphics start uses it too.
 //!
+//! On a loaded Graphics, programs add entries through their 0x9096 object
+//! ([`set`]). They stay until no such object and no surface with a fast clear
+//! kind is left ([`release`]). Both are compared with the original
+//! instructions by `tools/check_gpu_graphics_zbc_clients_binary.py`.
+//!
 //! Scope: the path outside PM resume. The restore mode of the original
 //! (OBJMC+1ba, GPU+90c, a vGPU guest record or MemorySystem+8cf8), the
 //! read-back verification selected by MemorySystem+1339, the tables without
 //! PGRAPH words selected by MemorySystem+8cd0, MIG, a table index other than 0
-//! and a Graphics that is already loaded are refused before any access.
+//! and [`run`] on a Graphics that is already loaded are refused before any
+//! access.
 use super::gr_load_sequence::{self as load, Error, Io, TIMEOUT};
 use super::gr_zbc;
 use crate::{le, rmapi::status};
@@ -130,40 +136,79 @@ impl Tables {
         }
     }
 
-    /// [`Tables::allocated`] written in place, for storage that cannot be
-    /// passed by value.
-    pub fn reset(&mut self) {
-        for colour in self.colours.iter_mut() {
-            *colour = core::hint::black_box(Colour {
-                ltc: [0; 4],
-                graphics: [0; 4],
-                format: 0,
-                references: 0,
-            });
+    /// The state [`run`] leaves on [`Tables::allocated`]: the default entries, each with one reference.
+    pub const fn loaded() -> Self {
+        const fn load(table: &mut [Scalar; 16], defaults: &[(u32, u32)]) {
+            let mut position = 0;
+            while position < defaults.len() {
+                let (value, format) = defaults[position];
+                position += 1;
+                table[position] = Scalar {
+                    value,
+                    format,
+                    references: 1,
+                };
+            }
         }
-        for scalar in self.depths.iter_mut().chain(self.stencils.iter_mut()) {
-            *scalar = core::hint::black_box(Scalar {
-                value: 0,
-                format: 0,
-                references: 0,
-            });
+        let mut tables = Self::allocated();
+        let mut position = 0;
+        while position < DEFAULT_COLOURS.len() {
+            let entry = DEFAULT_COLOURS[position];
+            position += 1;
+            tables.colours[position] = Colour {
+                references: 1,
+                ..entry
+            };
         }
-        self.colour_mask = 0xfffe;
-        self.colour_last = 0;
-        self.global_mask = 0xfffe;
-        self.default_colours = 0;
-        self.default_depths = 0;
-        self.depth_last = 0;
-        self.default_stencils = 0;
-        self.stencil_last = 0;
+        load(&mut tables.depths, &DEFAULT_DEPTHS);
+        load(&mut tables.stencils, &DEFAULT_STENCILS);
+        tables.default_colours = DEFAULT_COLOURS.len() as u32;
+        tables.colour_last = tables.default_colours;
+        tables.colour_mask &= u64::MAX << (tables.default_colours + 1);
+        tables.global_mask = tables.colour_mask;
+        tables.default_depths = DEFAULT_DEPTHS.len() as u32;
+        tables.depth_last = tables.default_depths;
+        tables.default_stencils = DEFAULT_STENCILS.len() as u32;
+        tables.stencil_last = tables.default_stencils;
+        tables
+    }
+
+    /// Copies `other` entry by entry, for storage that cannot be passed by value.
+    pub fn assign(&mut self, other: &Tables) {
+        for (to, from) in self.colours.iter_mut().zip(&other.colours) {
+            *to = core::hint::black_box(*from);
+        }
+        for (to, from) in (self.depths.iter_mut().zip(&other.depths))
+            .chain(self.stencils.iter_mut().zip(&other.stencils))
+        {
+            *to = core::hint::black_box(*from);
+        }
+        self.colour_mask = other.colour_mask;
+        self.colour_last = other.colour_last;
+        self.global_mask = other.global_mask;
+        self.default_colours = other.default_colours;
+        self.default_depths = other.default_depths;
+        self.depth_last = other.depth_last;
+        self.default_stencils = other.default_stencils;
+        self.stencil_last = other.stencil_last;
+    }
+
+    /// The test in `_nv044707rm`: a client added an entry since the last [`release`].
+    pub fn has_client_entries(&self) -> bool {
+        free(self.colour_mask, self.colour_last)
+            || self.depth_last > self.default_depths
+            || self.stencil_last > self.default_stencils
     }
 }
 
+/// [`Tables::allocated`] and [`Tables::loaded`] to [`Tables::assign`] from: too large for the stack.
+pub static ALLOCATED: Tables = Tables::allocated();
+pub static LOADED: Tables = Tables::loaded();
+
 /// `_nv045160rm(gpu, memory system, 0, params)`: the 56-byte reply to
-/// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY` (`0x90960107`, `_nv061402rm`) from the tables [`run`]
-/// leaves while no client has added an entry. Only the values of the requested table are written; an
-/// entry nobody set gives zeros and is not valid.
-pub fn default_table_entry(params: &mut [u8]) -> NvStatus {
+/// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY` (`0x90960107`, `_nv061402rm`). Only the values of the
+/// requested table are written; an entry nobody set gives zeros and is not valid.
+pub fn table_entry(tables: &Tables, params: &mut [u8]) -> NvStatus {
     let (Some(index), Some(table)) = (le::get::u32(params, 0x2c), le::get::u32(params, 0x34))
     else {
         return status::INVALID_PARAM_STRUCT;
@@ -171,34 +216,67 @@ pub fn default_table_entry(params: &mut [u8]) -> NvStatus {
     if !(1..ENTRIES).contains(&index) {
         return status::INVALID_ARGUMENT;
     }
-    let position = index as usize - 1;
-    let (format, valid) = match table {
+    let (format, references) = match table {
         1 => {
-            let entry = DEFAULT_COLOURS.get(position);
-            for word in 0..4 {
-                let [ltc, graphics] =
-                    entry.map_or([0; 2], |entry| [entry.ltc[word], entry.graphics[word]]);
-                le::set::u32(params, 4 * word, ltc);
-                le::set::u32(params, 0x10 + 4 * word, graphics);
+            if index > tables.default_colours && !free(tables.colour_mask, index) {
+                return status::INVALID_ARGUMENT;
             }
-            (entry.map_or(0, |entry| entry.format), entry.is_some())
+            let entry = &tables.colours[index as usize];
+            for word in 0..4 {
+                le::set::u32(params, 4 * word, entry.ltc[word]);
+                le::set::u32(params, 0x10 + 4 * word, entry.graphics[word]);
+            }
+            (entry.format, entry.references)
         }
         2 | 3 => {
-            let (entries, offset): (&[(u32, u32)], usize) = if table == 2 {
-                (&DEFAULT_DEPTHS, 0x20)
+            let (entries, offset) = if table == 2 {
+                (&tables.depths, 0x20)
             } else {
-                (&DEFAULT_STENCILS, 0x24)
+                (&tables.stencils, 0x24)
             };
-            let entry = entries.get(position);
-            let (value, format) = entry.copied().unwrap_or((0, 0));
-            le::set::u32(params, offset, value);
-            (format, entry.is_some())
+            let entry = &entries[index as usize];
+            le::set::u32(params, offset, entry.value);
+            (entry.format, entry.references)
         }
         _ => return status::INVALID_ARGUMENT,
     };
     le::set::u32(params, 0x28, format);
-    params[0x30] = u8::from(valid);
+    params[0x30] = u8::from(references != 0);
     NvStatus::OK
+}
+
+/// An entry that a client asks for: what the controls below hand to `_nv044211rm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// `NV9096_CTRL_CMD_SET_ZBC_COLOR_CLEAR` (`0x90960101`, `_nv061409rm`), type 1.
+    Colour(Colour),
+    /// `NV9096_CTRL_CMD_SET_ZBC_DEPTH_CLEAR` (`0x90960102`, `_nv061410rm`), type 2.
+    Depth { value: u32, format: u32 },
+    /// `NV9096_CTRL_CMD_SET_ZBC_STENCIL_CLEAR` (`0x90960105`, `_nv061411rm`), type 3.
+    Stencil { value: u32, format: u32 },
+}
+
+impl Request {
+    /// The colour in the 40-byte parameters: `colorFB`, `colorDS`, format, and a flag the original does not read.
+    pub fn colour(params: &[u8]) -> Option<Self> {
+        let mut colour = Colour::default();
+        for word in 0..4 {
+            colour.ltc[word] = le::get::u32(params, 4 * word)?;
+            colour.graphics[word] = le::get::u32(params, 0x10 + 4 * word)?;
+        }
+        colour.format = le::get::u32(params, 0x20)?;
+        Some(Self::Colour(colour))
+    }
+    /// The value and the format in the 12-byte parameters of the depth and stencil controls.
+    fn scalar(params: &[u8]) -> Option<(u32, u32)> {
+        Some((le::get::u32(params, 0)?, le::get::u32(params, 4)?))
+    }
+    pub fn depth(params: &[u8]) -> Option<Self> {
+        Self::scalar(params).map(|(value, format)| Self::Depth { value, format })
+    }
+    pub fn stencil(params: &[u8]) -> Option<Self> {
+        Self::scalar(params).map(|(value, format)| Self::Stencil { value, format })
+    }
 }
 
 /// Selectors of original branches this module refuses.
@@ -212,7 +290,7 @@ pub struct Refused {
     pub memsys_1339: bool,
     /// MemorySystem+8cd0: colour entries without PGRAPH words.
     pub memsys_8cd0: bool,
-    /// Graphics+1591 (loaded): the FIFO engine is disabled around the updates.
+    /// Graphics+1591 (loaded): [`run`] would stop the graphics run list. [`set`] and [`release`] do.
     pub gr_1591: bool,
     /// `_nv041838rm` and `_nv041839rm` true: the default colour count is reset.
     pub mig_in_use: bool,
@@ -241,13 +319,20 @@ pub struct Config {
 
 /// The reason [`run`] would refuse, without touching anything.
 pub fn refusal(config: &Config, tables: &Tables, argument: u32) -> Option<&'static str> {
+    if config.refused.gr_1591 {
+        return Some("ZBC load with Graphics loaded");
+    }
+    refusal_loaded(config, tables, argument)
+}
+
+/// The reason [`set`] and [`release`] would refuse.
+fn refusal_loaded(config: &Config, tables: &Tables, argument: u32) -> Option<&'static str> {
     let refused = &config.refused;
     let checks = [
         (argument != 0, "ZBC table index other than 0"),
         (refused.restore, "ZBC restore mode"),
         (refused.memsys_1339, "MemorySystem+1339"),
         (refused.memsys_8cd0, "MemorySystem+8cd0"),
-        (refused.gr_1591, "ZBC update with Graphics loaded"),
         (refused.mig_in_use, "MIG in use"),
         (
             tables.colour_mask >> ENTRIES != 0,
@@ -298,6 +383,8 @@ struct Service<'a, I: Io> {
     io: &'a mut I,
     config: &'a Config,
     tables: &'a mut Tables,
+    /// Graphics+1591: channels may be using the tables.
+    loaded: bool,
 }
 
 impl<I: Io> Service<'_, I> {
@@ -312,6 +399,13 @@ impl<I: Io> Service<'_, I> {
     }
     fn wait_idle(&mut self) -> Step<NvStatus, I> {
         load::wait_idle(self.io, &self.config.idle)
+    }
+    /// Lets the graphics run list run, or stops it. Only once Graphics is loaded.
+    fn schedule(&mut self, run: bool) -> Step<NvStatus, I> {
+        if !self.loaded {
+            return Ok(NvStatus::OK);
+        }
+        self.io.schedule_graphics(run).map_err(Error::Unavailable)
     }
     /// `_nv033722rm(gpu, graphics, argument)` at the end of each new entry.
     fn lpwr(&mut self) -> Step<NvStatus, I> {
@@ -539,6 +633,10 @@ impl<I: Io> Service<'_, I> {
         if index >= ENTRIES {
             return Ok(INSUFFICIENT_RESOURCES);
         }
+        let stopped = self.schedule(false)?;
+        if stopped != NvStatus::OK {
+            return Ok(stopped);
+        }
         self.ltc_stencil(index, value)?;
         let entry = &mut self.tables.stencils[index as usize];
         entry.value = value;
@@ -547,6 +645,10 @@ impl<I: Io> Service<'_, I> {
         self.write(GPC_BROADCAST + 4 * index + 0x158, value & 0xff)?;
         gr_zbc::stencil_format(self.io, self.config.three_d, index, false, format)?;
         self.tables.stencils[index as usize].references += 1;
+        let started = self.schedule(true)?;
+        if started != NvStatus::OK {
+            return Ok(started);
+        }
         self.tables.stencil_last += 1;
         self.lpwr()
     }
@@ -572,14 +674,19 @@ impl<I: Io> Service<'_, I> {
         Ok(NvStatus::OK)
     }
 
-    /// MemorySystem+fd8 `_nv044702rm(.., 0, 1)`: every free colour index.
-    fn clear_colours(&mut self) -> Step<NvStatus, I> {
+    /// MemorySystem+fd8 `_nv044702rm(.., 0, all)`: the colour indexes that clients took, or every free one.
+    fn clear_colours(&mut self, all: bool) -> Step<NvStatus, I> {
         if lowest(self.tables.colour_mask) >= ENTRIES || highest(self.tables.colour_mask) >= ENTRIES
         {
             return Ok(INVALID_STATE);
         }
+        let last = if all {
+            highest(self.tables.colour_mask)
+        } else {
+            self.tables.colour_last
+        };
         let mut index = lowest(self.tables.colour_mask);
-        while index <= highest(self.tables.colour_mask) {
+        while index <= last {
             let entry = &mut self.tables.colours[index as usize];
             entry.references = 0;
             entry.format = 0;
@@ -594,34 +701,44 @@ impl<I: Io> Service<'_, I> {
         Ok(NvStatus::OK)
     }
 
-    /// MemorySystem+fd0 `_nv044709rm(.., 0, 1)`: client entries are dropped.
-    fn clear_clients(&mut self) -> Step<NvStatus, I> {
+    /// MemorySystem+fd0 `_nv044709rm(.., 0, all)`: client entries are dropped, with `all` also the indexes that
+    /// nobody took. A timeout leaves the run list stopped.
+    fn clear_clients(&mut self, all: bool) -> Step<NvStatus, I> {
         if !self.config.supported {
             return Ok(NvStatus::OK);
+        }
+        let stopped = self.schedule(false)?;
+        if stopped != NvStatus::OK {
+            return Ok(stopped);
         }
         self.timeout_start()?;
         if self.wait_idle()? == TIMEOUT {
             return Ok(TIMEOUT);
         }
-        let status = self.clear_colours()?;
+        let status = self.clear_colours(all)?;
         if status != NvStatus::OK {
             return Ok(status);
         }
-        // MemorySystem+fe0 _nv044704rm(.., 1).
-        for index in self.tables.default_depths + 1..ENTRIES {
+        let end = |last: u32| if all { ENTRIES } else { last + 1 };
+        // MemorySystem+fe0 _nv044704rm(.., all).
+        for index in self.tables.default_depths + 1..end(self.tables.depth_last) {
             self.tables.depths[index as usize] = Scalar::default();
             self.ltc_depth(index, 0)?;
             gr_zbc::depth_format(self.io, self.config.three_d, index, true, 0)?;
         }
         self.tables.depth_last = self.tables.default_depths;
-        // MemorySystem+1028 _nv044706rm(.., 1).
-        for index in self.tables.default_stencils + 1..ENTRIES {
+        // MemorySystem+1028 _nv044706rm(.., all).
+        for index in self.tables.default_stencils + 1..end(self.tables.stencil_last) {
             self.tables.stencils[index as usize] = Scalar::default();
             self.ltc_stencil(index, 0)?;
             gr_zbc::stencil_format(self.io, self.config.three_d, index, true, 0)?;
         }
         self.tables.stencil_last = self.tables.default_stencils;
-        Ok(NvStatus::OK)
+        let started = self.schedule(true)?;
+        if started != NvStatus::OK || all {
+            return Ok(started);
+        }
+        self.lpwr()
     }
 
     /// `_nv045612rm`, `_nv045613rm` and MemorySystem+1010 `_nv045615rm`:
@@ -659,7 +776,7 @@ impl<I: Io> Service<'_, I> {
         if status != NvStatus::OK {
             return Ok(status);
         }
-        let status = self.clear_clients()?;
+        let status = self.clear_clients(true)?;
         if status != NvStatus::OK {
             return Ok(status);
         }
@@ -681,7 +798,62 @@ pub fn run<I: Io>(
     if let Some(text) = refusal(config, tables, argument) {
         return Err(Error::Unsupported(text));
     }
-    Service { io, config, tables }.run()
+    Service {
+        io,
+        config,
+        tables,
+        loaded: false,
+    }
+    .run()
+}
+
+/// `_nv044211rm(gpu, memory system, 0, request)` on a loaded Graphics: adds the entry that a client asks for, or
+/// takes a reference on an equal one. It is lost to the caller with a status other than OK: `INSUFFICIENT_RESOURCES`
+/// for a full table; `TIMEOUT` when Graphics did not become idle, which leaves the tables as they were.
+pub fn set<I: Io>(
+    io: &mut I,
+    config: &Config,
+    tables: &mut Tables,
+    request: &Request,
+) -> Result<NvStatus, Error<I::Unavailable>> {
+    if let Some(text) = refusal_loaded(config, tables, 0) {
+        return Err(Error::Unsupported(text));
+    }
+    let mut service = Service {
+        io,
+        config,
+        tables,
+        loaded: true,
+    };
+    match request {
+        Request::Colour(colour) => service.set_colour(colour),
+        Request::Depth { value, format } => service.set_depth(*value, *format),
+        Request::Stencil { value, format } => service.set_stencil(*value, *format),
+    }
+}
+
+/// `_nv044707rm(gpu, memory system, 0)` on a loaded Graphics: the entries of clients go away unless they are `in_use`
+/// (`_nv045407rm`): a 0x9096 object that added one, or a surface with a fast clear kind, is still there. The original
+/// only logs the status, and after `TIMEOUT` it leaves the run list stopped.
+pub fn release<I: Io>(
+    io: &mut I,
+    config: &Config,
+    tables: &mut Tables,
+    in_use: bool,
+) -> Result<NvStatus, Error<I::Unavailable>> {
+    if let Some(text) = refusal_loaded(config, tables, 0) {
+        return Err(Error::Unsupported(text));
+    }
+    if in_use || !tables.has_client_entries() {
+        return Ok(NvStatus::OK);
+    }
+    Service {
+        io,
+        config,
+        tables,
+        loaded: true,
+    }
+    .clear_clients(false)
 }
 
 #[cfg(test)]

@@ -235,6 +235,7 @@ check-maintainer:
 	cd $(ROOT) && NV_RS_GRAPHICS_LEVEL_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-level.txt NV_RS_GRAPHICS_INIT_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-init.txt NV_RS_GRAPHICS_LOAD_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-load.txt NV_RS_GV100_FIRMWARE=$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib gr_init -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_graphics_zbc_binary.py
 	cd $(ROOT) && NV_RS_GRAPHICS_ZBC_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-zbc.txt NV_RS_GRAPHICS_LOAD_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-load.txt NV_RS_GV100_FIRMWARE=$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib zbc -- --include-ignored
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_graphics_zbc_clients_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_graphics_unload_binary.py
 	cd $(ROOT) && NV_RS_GRAPHICS_UNLOAD_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-unload.txt $(CARGO) test -p nv-rs-core --lib gr_unload -- --include-ignored
 	cd $(ROOT) && NV_RS_GRAPHICS_LEVEL_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-level.txt NV_RS_PHYSICAL_PROM=$(ROOT)/target/physical/prom-b3.bin $(CARGO) test -p nv-rs-core --lib gr_level -- --include-ignored

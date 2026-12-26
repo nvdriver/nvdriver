@@ -78,6 +78,7 @@ mod gpu_registry;
 mod gp102_events;
 mod gp107_firmware;
 mod gp107_gr;
+mod gp10x_zbc;
 mod gr_bringup;
 mod gsp_bringup;
 #[cfg(not(nv_rs_edu_guest))]

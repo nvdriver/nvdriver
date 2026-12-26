@@ -4,6 +4,7 @@
 //! to real GV100 hardware registers (BAR0 FIFO/CCSR/runlist/preempt/timer/bus flush)
 //! and VRAM (instance blocks, USERD clear, runlist buffers, context buffers via the
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
+use crate::gp10x_zbc;
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
@@ -17,6 +18,7 @@ use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gp100_cold_post;
 pub use nv_rs_core::gpu::chip_arch::EngineArchMode;
 use nv_rs_core::gpu::gr_global_buffers;
+use nv_rs_core::gpu::memsys_zbc;
 use nv_rs_core::gpu::cilp_preempt::ComputePreemptMode;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{
@@ -1128,6 +1130,8 @@ const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 /// The tags of new video memory were not cleared: nothing is compressed from now on.
 const NOTE_TAG_CLEAR_FAILED: u32 = 0x4c47_03a2;
+/// The fast clear entries of programs that are gone are still there, with the status why.
+const NOTE_FAST_CLEAR_KEPT: u32 = 0x4c47_03a3;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
 const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
@@ -1971,6 +1975,8 @@ pub struct LiveEngine {
     gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
     /// The tags of compressed video memory; `None`: nothing is compressed.
     compression: Option<TagLines<crate::rmapi_node::kernel_alloc::KernelAlloc>>,
+    /// The fast clear tables once a program has added an entry; `None`: those of the graphics start.
+    fast_clear: Option<gp10x_zbc::Entries>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -2273,6 +2279,7 @@ impl LiveEngine {
             golden_shadow: GoldenShadow::empty(),
             gp107_graphics: None,
             compression: None,
+            fast_clear: None,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
@@ -6723,14 +6730,36 @@ impl LiveEngine {
             return status::INVALID_STATE;
         };
         self.clear_pfifo_pbdma_intrs();
-        let restored = self.restore_runlist_after_rc(rl, orig_disabled)
-            || self.restore_runlist_after_rc(rl, orig_disabled)
-            || self.sched_enable_handed_off(rl);
-        if !restored {
+        if !self.resume_runlist(rl, orig_disabled) {
             return status::INVALID_STATE;
         }
         self.flush_bus_checked()
             .map_or(status::INVALID_STATE, |_| status::OK)
+    }
+
+    /// Frees the fast clear entries of programs once these and all compressed memory are gone, as the original does. After
+    /// a failure the next freed object or surface tries again.
+    fn release_fast_clear_entries(&mut self) {
+        if self.compression.as_ref().is_some_and(|tags| !tags.is_empty()) {
+            return;
+        }
+        let Some(mut entries) = self.fast_clear.take_if(|entries| entries.unused()) else {
+            return;
+        };
+        let st = entries.release(self);
+        self.fast_clear = Some(entries);
+        if st != status::OK {
+            // SAFETY: `pci` is the live lease of this engine; the note only records two words.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_FAST_CLEAR_KEPT, st.0) };
+        }
+    }
+
+    /// [`Self::restore_runlist_after_rc`] with one more try. True as well when another owner re-enables `runlist`; false
+    /// when only the reclaim worker can.
+    fn resume_runlist(&mut self, runlist: u32, orig_disabled: bool) -> bool {
+        self.restore_runlist_after_rc(runlist, orig_disabled)
+            || self.restore_runlist_after_rc(runlist, orig_disabled)
+            || self.sched_enable_handed_off(runlist)
     }
 
     /// Whether re-enabling `runlist` belongs to another owner right now: HBM's pause holds it,
@@ -8521,6 +8550,7 @@ impl LiveEngine {
         self.uvm_lifetime = 0;
         self.gp107_graphics = None;
         self.compression = None;
+        self.fast_clear = None;
         self.drain_pending = false;
     }
 
@@ -10262,6 +10292,7 @@ impl LiveEngine {
         self.attrib_cb_phys = 0;
         self.gp107_graphics = graphics.copied();
         self.compression = graphics.filter(|saved| saved.tag_lines != 0).map(|saved| TagLines::new(saved.tag_lines));
+        self.fast_clear = None;
         if let Some(saved) = graphics {
             self.gr_ctx_vram = saved.template;
             if let Some(bytes) = golden_image {
@@ -11149,6 +11180,55 @@ impl RegisterIo for LiveEngine {
     }
 }
 
+/// The graphics engine of GP102 to GP108, in run list 0.
+impl gp10x_zbc::Graphics for LiveEngine {
+    fn read(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.read_pri_register(offset).ok_or(status::INVALID_STATE)
+    }
+    fn write(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.pci_write32_checked(u64::from(offset), value)
+    }
+    /// The engine can be waiting for a software method of its channel, which the interrupt thread cannot run now.
+    fn pause(&mut self, waited_us: u64) {
+        let taken = self.take_sw_methods();
+        self.run_taken_sw_methods_later(taken);
+        wait_a_moment(waited_us);
+    }
+    /// `_nv027871rm`: the status word of the PBDMA, which it does not use, then that of the engine.
+    fn switching(&mut self) -> Result<bool, NvStatus> {
+        gp10x_zbc::Graphics::read(self, nv_rs_core::gpu::gr_level::PBDMA_STATUS)?;
+        let engine = gp10x_zbc::Graphics::read(self, nv_rs_core::gpu::gr_level::ENGINE_STATUS)?;
+        Ok(engine >> 15 & 1 != 0)
+    }
+    /// `_nv027771rm`: scheduling off (0x2630), then a preempt of the run list (0x2638).
+    fn stop(&mut self) -> Result<bool, NvStatus> {
+        let Some(orig_disabled) = self.pause_runlist_for_rc(0) else {
+            return Err(status::INVALID_STATE);
+        };
+        let mut st = self.pci_write32_checked(RUNLIST_PREEMPT_REG, 1).map_or_else(|st| st, |()| status::OK);
+        if st == status::OK {
+            let mut taken = false;
+            st = wait_while(gp10x_zbc::STOPPED_LIMIT_US as u32, || {
+                taken |= self.take_sw_methods();
+                self.read_pri_register(RUNLIST_PREEMPT_REG as u32).map(|pending| pending & 1 != 0)
+            });
+            self.run_taken_sw_methods_later(taken);
+        }
+        if st == status::OK {
+            return Ok(orig_disabled);
+        }
+        self.resume_runlist(0, orig_disabled);
+        Err(st)
+    }
+    fn start(&mut self, orig_disabled: bool) -> NvStatus {
+        if self.resume_runlist(0, orig_disabled) {
+            status::OK
+        } else {
+            status::INVALID_STATE
+        }
+    }
+}
+
 impl CacheIo for LiveEngine {
     fn wait_clear(&mut self, register: u32, mask: u32) -> Result<(), NvStatus> {
         self.poll_checked(register, |value| value & mask == 0)
@@ -11188,18 +11268,23 @@ fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatu
         if waited >= u64::from(budget_us) {
             return status::TIMEOUT;
         }
-        // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
-        // under the RM node lock, a mutex, never in atomic context.
-        unsafe {
-            if waited < 1_000 {
-                nv_rs_os_busy_us(1);
-            } else {
-                // Not the tick: it is interruptible, so with a signal pending it would not sleep.
-                #[cfg(not(nv_rs_edu_guest))]
-                nv_rs_os_sleep_us(1_000);
-                #[cfg(nv_rs_edu_guest)]
-                nv_rs_os_schedule_tick();
-            }
+        wait_a_moment(waited);
+    }
+}
+
+/// One round of a wait that has taken `waited_us` so far.
+fn wait_a_moment(waited_us: u64) {
+    // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
+    // under the RM node lock, a mutex, never in atomic context.
+    unsafe {
+        if waited_us < 1_000 {
+            nv_rs_os_busy_us(1);
+        } else {
+            // Not the tick: it is interruptible, so with a signal pending it would not sleep.
+            #[cfg(not(nv_rs_edu_guest))]
+            nv_rs_os_sleep_us(1_000);
+            #[cfg(nv_rs_edu_guest)]
+            nv_rs_os_schedule_tick();
         }
     }
 }
@@ -13309,10 +13394,35 @@ impl Engine for LiveEngine {
         status::INSUFFICIENT_RESOURCES
     }
 
+    fn add_fast_clear_entry(&mut self, _gpu: u32, request: &memsys_zbc::Request, first: bool) -> NvStatus {
+        // stock divergence SD-286: only compressed memory can hold a fast clear.
+        if self.compression.is_none() {
+            return status::NOT_SUPPORTED;
+        }
+        let Some(mut entries) = self.fast_clear.take().or_else(gp10x_zbc::Entries::started) else {
+            return status::NO_MEMORY;
+        };
+        let st = entries.add(self, request, first);
+        self.fast_clear = Some(entries);
+        st
+    }
+
+    fn fast_clear_tables(&self, _gpu: u32) -> &memsys_zbc::Tables {
+        self.fast_clear.as_ref().map_or(&memsys_zbc::LOADED, gp10x_zbc::Entries::tables)
+    }
+
+    fn fast_clear_object_freed(&mut self, _gpu: u32, user: bool) {
+        if let Some(entries) = self.fast_clear.as_mut().filter(|_| user) {
+            entries.remove_user();
+        }
+        self.release_fast_clear_entries();
+    }
+
     /// Nothing is cleared here; compressed memory gives its tag lines back.
     fn async_scrub_video_memory(&mut self, _gpu: u32, offset: u64, bytes: u64) {
         if let (Some(tags), Some(last)) = (self.compression.as_mut(), bytes.checked_sub(1)) {
             tags.release(Extent { base: offset, last: offset + last });
+            self.release_fast_clear_entries();
         }
     }
 
@@ -16071,6 +16181,21 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).map_or(status::INSUFFICIENT_RESOURCES, |engine| {
             engine.tag_video_memory(gpu, extents)
         })
+    }
+
+    fn add_fast_clear_entry(&mut self, gpu: u32, request: &memsys_zbc::Request, first: bool) -> NvStatus {
+        self.by_gpu_mut(gpu)
+            .map_or(status::NOT_SUPPORTED, |engine| engine.add_fast_clear_entry(gpu, request, first))
+    }
+
+    fn fast_clear_tables(&self, gpu: u32) -> &memsys_zbc::Tables {
+        self.by_gpu(gpu).map_or(&memsys_zbc::LOADED, |engine| engine.fast_clear_tables(gpu))
+    }
+
+    fn fast_clear_object_freed(&mut self, gpu: u32, user: bool) {
+        if let Some(engine) = self.by_gpu_mut(gpu) {
+            engine.fast_clear_object_freed(gpu, user);
+        }
     }
 
     fn video_scrub_active(&mut self, gpu: u32) -> bool {
@@ -29620,6 +29745,138 @@ mod tests {
         assert!(tag_writes(&mock).is_empty());
         assert_eq!(eng.tag_video_memory(TSG_GPU, &[extent(0x200_0000, 0x1_0000)]), status::OK);
         assert_eq!(tag_writes(&mock)[..2], [(0x17_e270, 4), (0x17_e274, 4)]);
+        eng.clear_and_free();
+    }
+
+    /// [`compressing_engine`] with a graphics engine that is in the context of a channel for good, and draws for
+    /// `busy_us` more.
+    fn drawing_engine(mock: &MockPraminGuard, busy_us: u64) -> LiveEngine {
+        let (eng, _) = compressing_engine(mock, 0x100);
+        let idle_at = crate::clock::LinuxClock.monotonic_ns() + busy_us * 1_000;
+        mock.with(|m| {
+            m.plain_regs.extend([(0x200, 0x1000), (0x40_9b00, 0x8000_0123)]);
+            m.busy_until.insert(0x40_060c, (idle_at, 1));
+            m.reg_writes.clear();
+        });
+        eng
+    }
+
+    /// The writes of the scheduler registers, and the number of all others, since the last call.
+    fn fast_clear_writes(mock: &MockPraminGuard) -> (Vec<(u64, u32)>, usize) {
+        let writes = mock.with(|m| core::mem::take(&mut m.reg_writes));
+        let (scheduler, others): (Vec<_>, Vec<_>) =
+            writes.into_iter().partition(|(reg, _)| [SCHED_DISABLE_REG, RUNLIST_PREEMPT_REG].contains(reg));
+        (scheduler, others.len())
+    }
+
+    const RUN_LIST_STOPS: [(u64, u32); 3] = [(SCHED_DISABLE_REG, 1), (RUNLIST_PREEMPT_REG, 1), (SCHED_DISABLE_REG, 0)];
+
+    fn colour_request(first_word: u32) -> memsys_zbc::Request {
+        memsys_zbc::Request::Colour(memsys_zbc::Colour {
+            ltc: [first_word, 2, 3, 4],
+            graphics: [5, 6, 7, 8],
+            format: 1,
+            references: 0,
+        })
+    }
+
+    #[test]
+    fn a_fast_clear_entry_waits_for_graphics_and_then_stops_its_run_list() {
+        let _clock = HostTimeStopped::new();
+        let (value, format) = (9, 1);
+        let depth = memsys_zbc::Request::Depth { value, format };
+        // How long graphics goes on drawing, and whether the run list has to stop for that.
+        for (busy_us, stops) in [(0, false), (500, false), (20_000, true)] {
+            let mock = MockPraminGuard::install();
+            let mut eng = drawing_engine(&mock, busy_us);
+            assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &colour_request(1), true), status::OK);
+            let expected = if stops { &RUN_LIST_STOPS[..] } else { &[] };
+            // The index, four words in the L2, four in graphics and the format.
+            assert_eq!(fast_clear_writes(&mock), (expected.to_vec(), 10), "{busy_us}");
+            assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &depth, false), status::OK);
+            assert_eq!(fast_clear_writes(&mock), (Vec::new(), 4), "{busy_us}");
+            let tables = eng.fast_clear_tables(TSG_GPU);
+            assert_eq!(tables.colours[4].ltc, [1, 2, 3, 4]);
+            assert_eq!((tables.colour_last, tables.depths[3].value), (4, 9));
+        }
+        // Without compressed memory there is nothing to clear fast.
+        let mock = MockPraminGuard::install();
+        let mut eng = drawing_engine(&mock, 0);
+        eng.compression = None;
+        assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &depth, true), status::NOT_SUPPORTED);
+        assert_eq!(fast_clear_writes(&mock), (Vec::new(), 0));
+        assert_eq!(*eng.fast_clear_tables(TSG_GPU), memsys_zbc::LOADED);
+    }
+
+    #[test]
+    fn the_run_list_goes_on_when_graphics_does_not_stop() {
+        let _clock = HostTimeStopped::new();
+        let (value, format) = (9, 1);
+        let stencil = memsys_zbc::Request::Stencil { value, format };
+        for preempts in [true, false] {
+            let mock = MockPraminGuard::install();
+            let mut eng = drawing_engine(&mock, 1_000_000);
+            mock.with(|m| m.runlist_preempt_val = u32::from(!preempts));
+            let start = crate::clock::LinuxClock.monotonic_ns();
+            assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &colour_request(1), true), status::TIMEOUT);
+            let waited = crate::clock::LinuxClock.monotonic_ns() - start;
+            // 1 ms with the run list, 50 ms without it.
+            assert!((51_000_000..=53_000_000).contains(&waited), "{waited}");
+            assert_eq!(fast_clear_writes(&mock), (RUN_LIST_STOPS.to_vec(), 0));
+            assert_eq!(*eng.fast_clear_tables(TSG_GPU), memsys_zbc::LOADED);
+            // A stencil entry only needs the preempt.
+            let (st, others) = if preempts { (status::OK, 4) } else { (status::TIMEOUT, 0) };
+            assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &stencil, true), st);
+            assert_eq!(fast_clear_writes(&mock), (RUN_LIST_STOPS.to_vec(), others));
+        }
+        // A run list that something else had stopped stays so.
+        let mock = MockPraminGuard::install();
+        let mut eng = drawing_engine(&mock, 0);
+        mock.with(|m| m.sched_disabled = 5);
+        assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &stencil, true), status::OK);
+        assert_eq!(mock.with(|m| m.sched_disabled), 5);
+        // No preempt when it cannot be stopped.
+        let mock = MockPraminGuard::install();
+        let mut eng = drawing_engine(&mock, 0);
+        mock.with(|m| m.fail_reg_writes.push(SCHED_DISABLE_REG));
+        assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &stencil, true), status::INVALID_STATE);
+        assert_eq!(fast_clear_writes(&mock), (vec![(SCHED_DISABLE_REG, 1)], 0));
+    }
+
+    #[test]
+    fn fast_clear_entries_go_with_the_last_program_and_the_last_compressed_memory() {
+        let mock = MockPraminGuard::install();
+        let mut eng = drawing_engine(&mock, 0);
+        let memory = extent(0x80_0000, 0x4_0000);
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[memory]), status::OK);
+        for (value, first) in [(1, true), (2, false), (3, true)] {
+            assert_eq!(eng.add_fast_clear_entry(TSG_GPU, &colour_request(value), first), status::OK);
+        }
+        let kept = |eng: &LiveEngine| eng.fast_clear_tables(TSG_GPU).colour_last - 3;
+        eng.fast_clear_object_freed(TSG_GPU, true);
+        eng.async_scrub_video_memory(TSG_GPU, memory.base, 0x4_0000);
+        fast_clear_writes(&mock);
+        // One program is left, then it goes, but another has compressed memory.
+        eng.fast_clear_object_freed(TSG_GPU, false);
+        assert_eq!(kept(&eng), 3);
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[memory]), status::OK);
+        fast_clear_writes(&mock);
+        eng.fast_clear_object_freed(TSG_GPU, true);
+        assert_eq!((kept(&eng), fast_clear_writes(&mock)), (3, (Vec::new(), 0)));
+
+        // With that memory the entries go. The first attempt fails, the next freed object tries again.
+        NOTES.take();
+        mock.with(|m| m.runlist_preempt_val = 1);
+        eng.async_scrub_video_memory(TSG_GPU, memory.base, 0x4_0000);
+        assert_eq!((kept(&eng), fast_clear_writes(&mock)), (3, (RUN_LIST_STOPS.to_vec(), 0)));
+        assert_eq!(NOTES.take(), [(NOTE_FAST_CLEAR_KEPT, status::TIMEOUT.0)]);
+        mock.with(|m| m.runlist_preempt_val = 0);
+        eng.fast_clear_object_freed(TSG_GPU, false);
+        // The index, four zeros and the format of each colour.
+        assert_eq!(fast_clear_writes(&mock), (RUN_LIST_STOPS.to_vec(), 3 * 6));
+        assert_eq!(*eng.fast_clear_tables(TSG_GPU), memsys_zbc::LOADED);
+        eng.fast_clear_object_freed(TSG_GPU, false);
+        assert_eq!(fast_clear_writes(&mock), (Vec::new(), 0));
         eng.clear_and_free();
     }
 

@@ -245,6 +245,12 @@ pub trait Io {
     fn zbc_tables(&mut self, argument: u32) -> Result<(), Self::Unavailable>;
     /// `_nv042917rm(gpu, Lpwr+11c0, 0, 2)`.
     fn lpwr_feature_supported(&mut self) -> Result<bool, Self::Unavailable>;
+    /// `_nv027771rm(gpu, OBJFIFO, 0xd334df00 | instance, 1)` stops the graphics run list and waits until its channel is
+    /// off the engine; `_nv027804rm(gpu, OBJFIFO, 0xd334df00 | instance)` lets it `run` again. For
+    /// [`super::memsys_zbc::set`] and [`super::memsys_zbc::release`] only.
+    fn schedule_graphics(&mut self, _run: bool) -> Result<NvStatus, Self::Unavailable> {
+        Ok(NOT_SUPPORTED)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

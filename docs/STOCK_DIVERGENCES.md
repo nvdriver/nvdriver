@@ -4273,3 +4273,22 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gp107_firmware.rs` (`compression_store`), all with the comment `stock divergence SD-285`;
   `src/nvidia/src/gpu/cbc_compbit.rs` (`TagLines::surface`).
 - **Status:** open.
+
+### SD-286: a program's fast clear entry on a GP10x waits 1 ms for graphics, then its run list stops
+
+- **Stock:** `SET_ZBC_COLOR_CLEAR` and `SET_ZBC_DEPTH_CLEAR` (`0x90960101`, `0x90960102`) wait up to 4 s for an idle
+  graphics engine and let its channels go on meanwhile (`_nv033729rm`). `SET_ZBC_STENCIL_CLEAR` (`0x90960105`) and the
+  removal of the entries stop the run list first. When a removal times out, the run list stays stopped (`_nv044709rm`).
+  Entries are taken with and without compressed memory.
+- **nvdriver:** waits 1 ms, then stops the run list, waits up to 50 ms for the preempt and up to 50 ms for the engine, and
+  answers `NV_ERR_TIMEOUT` (`0x65`) if that is not enough. The run list goes on in every case. Without
+  `gp10x_compression=1` the answer is `NV_ERR_NOT_SUPPORTED` (`0x56`).
+- **Why:** the wait holds the RM node lock, which the interrupt thread needs, and other programs can keep the engine busy
+  for as long as they draw. Only compressed memory can hold a fast clear.
+- **Stock's likely reason:** stock services interrupts while it waits, and a stop costs the other programs a context
+  switch.
+- **Suspect it when:** a frame takes some ms longer the first time that a program clears to a new colour or depth, or
+  clears to one value are slower than to others (its entry was refused).
+- **Code:** `src/nvidia/kernel/gp10x_zbc.rs` (`Entries::add`, `Entries::release`) and `src/nvidia/kernel/rmapi_engine.rs`
+  (`add_fast_clear_entry`), all with the comment `stock divergence SD-286`.
+- **Status:** open.

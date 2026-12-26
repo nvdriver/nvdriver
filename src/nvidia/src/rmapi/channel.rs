@@ -29,6 +29,7 @@
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
 use crate::gpu::cilp_preempt::ComputePreemptMode;
+use crate::gpu::memsys_zbc;
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -967,6 +968,26 @@ pub trait Engine {
     fn tag_video_memory(&mut self, _gpu: u32, _extents: &[memory::Extent]) -> NvStatus {
         status::INSUFFICIENT_RESOURCES
     }
+
+    /// Adds the fast clear entry that a 0x9096 object asks for ([`memsys_zbc::set`]). `first`: it has not added one
+    /// before, so that with `OK` it counts as a user of the entries until [`Self::fast_clear_object_freed`].
+    fn add_fast_clear_entry(
+        &mut self,
+        _gpu: u32,
+        _request: &memsys_zbc::Request,
+        _first: bool,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// The fast clear tables of `gpu`; those of the graphics start where programs cannot add entries.
+    fn fast_clear_tables(&self, _gpu: u32) -> &memsys_zbc::Tables {
+        &memsys_zbc::LOADED
+    }
+
+    /// A 0x9096 object goes away; `user`: it had added an entry. Without users and without compressed memory the
+    /// entries go as well ([`memsys_zbc::release`]).
+    fn fast_clear_object_freed(&mut self, _gpu: u32, _user: bool) {}
 
     /// Background scrub when a VRAM extent is freed (`pmaFreePages` -> `scrubSubmitPages`).
     ///

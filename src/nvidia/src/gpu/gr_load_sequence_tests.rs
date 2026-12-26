@@ -269,6 +269,10 @@ impl Io for Replay<'_> {
     fn lpwr_feature_supported(&mut self) -> Result<bool, ()> {
         Ok(self.next("lp")[0] != 0)
     }
+    fn schedule_graphics(&mut self, run: bool) -> Result<NvStatus, ()> {
+        let kind = if run { "start" } else { "stop" };
+        Ok(NvStatus(self.next(kind)[0] as u32))
+    }
 }
 
 impl LoadIo for Replay<'_> {

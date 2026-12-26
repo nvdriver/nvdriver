@@ -858,7 +858,7 @@ impl GrReloadState<'_> {
             dry: false,
             observed: Observed::default(),
         };
-        self.tables.reset();
+        self.tables.assign(&memsys_zbc::ALLOCATED);
         let inputs = self.prepared.inputs(&gr_init::GV100, self.environment);
         matches!(
             run_load(&mut gr_io, &inputs, self.zbc, self.tables),
@@ -1231,7 +1231,7 @@ fn sequence(
             mig_in_use: providers::mig_in_use(providers::GV100_MIG),
         },
     };
-    tables.reset();
+    tables.assign(&memsys_zbc::ALLOCATED);
     let idle = load::Idle {
         gr_50: false,
         gpu_915: software.gpu_915,

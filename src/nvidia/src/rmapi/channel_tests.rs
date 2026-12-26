@@ -213,6 +213,18 @@ impl Engine for RecordingEngine {
             });
         }
     }
+    fn add_fast_clear_entry(
+        &mut self,
+        _: u32,
+        request: &crate::gpu::memsys_zbc::Request,
+        first: bool,
+    ) -> NvStatus {
+        self.log.push(format!("fast clear {request:x?} {first}"));
+        self.result("fast_clear")
+    }
+    fn fast_clear_object_freed(&mut self, _: u32, user: bool) {
+        self.log.push(format!("fast clear object freed {user}"));
+    }
     fn read_bar0(&mut self, _: u32, register: u32) -> Result<u32, NvStatus> {
         self.bar0
             .get(&register)

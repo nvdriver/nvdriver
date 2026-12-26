@@ -138,6 +138,11 @@ impl<A: RmAlloc> TagLines<A> {
         self.lines = 0;
     }
 
+    /// Whether no memory has lines.
+    pub fn is_empty(&self) -> bool {
+        self.runs.len() == 0
+    }
+
     /// Gives the memory in `extents`, whole 64 KiB pages, tag lines in a row and returns them. `None`: no room for
     /// them. The lines that this memory had before are free either way.
     pub fn allocate(&mut self, extents: &[Extent]) -> Option<Extent> {

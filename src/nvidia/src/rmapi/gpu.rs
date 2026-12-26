@@ -54,7 +54,7 @@ use super::mem_mapper::{MemMapperNode, ObjectIdentities, MM_OBJ_ID_MISSING};
 use crate::gpu::gv100_ce_scrub::{CopyPath, ScrubCeOutcome};
 use crate::gpu::{
     chip_arch::{ArchFamily, MmuFormat},
-    cpu_rm_info,
+    cpu_rm_info, memsys_zbc,
 };
 use crate::mmu::pascal_kinds;
 use crate::mmu::ramin::Aperture;
@@ -7448,7 +7448,8 @@ pub struct Entry {
     /// requested `VASPACE_SIZE` (0: the chip's architecture default).
     pub default_va_limit: u64,
     /// `0x2` (`NV01_CONTEXT_DMA`) byte offset and limit within the backing memory object. A debugger
-    /// session (0x83de) keeps the `channel::Object::serial` of its target in `dma_offset`, 0 for none.
+    /// session (0x83de) keeps the `channel::Object::serial` of its target in `dma_offset`, 0 for none, and
+    /// `GF100_ZBC_CLEAR` (0x9096) a 1 once it has added a fast clear entry (+0x150 of the original's object).
     pub dma_offset: u64,
     pub dma_limit: u64,
     /// Device default VA space root page directory (for split-VAS GSP-RM `hVASpace == 0`).
@@ -7470,6 +7471,22 @@ pub struct Entry {
     /// Core/Window/WindowImm/CursorImm channels `0xc*7d`/`0xc*7e`/`0xc*7b`/`0xc*7a`), allowing
     /// `NV01_EVENT_KERNEL_CALLBACK_EX` (`0x7e`) flip/awaken callbacks to bind to them.
     pub is_notifier: bool,
+}
+
+impl Entry {
+    /// The entry of `object`, a duplicate of this one. What this object itself holds stays with it: its resource
+    /// locks, and the use of the fast clear entries (in `dma_offset`, which a context DMA needs in both).
+    pub(crate) fn duplicate(&self, object: &ObjectRef) -> Self {
+        let mut entry = *self;
+        entry.client = object.client;
+        entry.handle = object.handle;
+        entry.parent = object.parent;
+        entry.resource_locks = [0; 3];
+        if self.kind == Kind::BinaryApi {
+            entry.dma_offset = 0;
+        }
+        entry
+    }
 }
 
 /// Address spaces and ThirdPartyP2P objects a node can hold; a full table answers
@@ -14391,6 +14408,39 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    /// Adds the fast clear entry that `method`, one of the SET controls of 0x9096, describes in `params`. Kept out of
+    /// `control` for its frame, as the destructor below out of `destruct`.
+    #[inline(never)]
+    fn add_fast_clear_entry(&mut self, entry: &Entry, method: u32, params: &[u8]) -> NvStatus {
+        let request = match method {
+            ctrl_ext10::CMD_CLS_9096_0101 => memsys_zbc::Request::colour(params),
+            ctrl_ext10::CMD_CLS_9096_0102 => memsys_zbc::Request::depth(params),
+            _ => memsys_zbc::Request::stencil(params),
+        };
+        let Some(request) = request else {
+            return status::INVALID_PARAM_STRUCT;
+        };
+        let first = entry.dma_offset == 0;
+        let st = self
+            .engine
+            .add_fast_clear_entry(entry.gpu_id, &request, first);
+        if st == status::OK
+            && let Some(entry) = self.classes.find_mut(entry.client, entry.handle)
+        {
+            entry.dma_offset = 1;
+        }
+        st
+    }
+
+    /// Destructor of a 0x9096 object (`_nv061412rm`).
+    #[inline(never)]
+    fn free_fast_clear_object(&mut self, object: &ObjectRef) {
+        if let Some(entry) = self.classes.find(object.client, object.handle) {
+            self.engine
+                .fast_clear_object_freed(entry.gpu_id, entry.dma_offset != 0);
+        }
+    }
+
     /// Removes `object`'s memory record. On a GP107-RAMFC runtime a video extent that is still a
     /// live channel's USERD stays as an unnamed record. Kept out of `destruct` so that frame stays within the
     /// kernel's 1,024-byte limit.
@@ -15959,6 +16009,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
             }
             Some(Kind::Channel) => self.destruct_channel(object),
+            Some(Kind::BinaryApi) if object.class == CLASS_GF100_ZBC_CLEAR => {
+                self.free_fast_clear_object(object);
+            }
             Some(Kind::BinaryApi) => self.classes.disp_sw.free(object.client, object.handle),
             Some(Kind::ContextShare) => self
                 .classes
@@ -18051,9 +18104,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext5::CMD_DEV_FIFO17_1707 if let Some(zcull) = &gpu.gr_zcull => {
                 ctrl_ext5::engine_context_properties(zcull.context_bytes, params)
             }
-            // The GP10x graphics start loads the default tables, and no control changes them.
+            ctrl_ext10::CMD_CLS_9096_0101
+            | ctrl_ext10::CMD_CLS_9096_0102
+            | ctrl_ext10::CMD_CLS_9096_0105
+                if gpu.is_gp10x() =>
+            {
+                self.add_fast_clear_entry(&entry, method.id, params)
+            }
             ctrl_ext10::CMD_CLS_9096_0107 if gpu.is_gp10x() => {
-                crate::gpu::memsys_zbc::default_table_entry(params)
+                memsys_zbc::table_entry(self.engine.fast_clear_tables(entry.gpu_id), params)
             }
             // `_nv022239rm` answers the device's control as the subdevice's.
             cmd if cmd == CMD_GR_INFO || cmd == ctrl_ext7::CMD_DEV_1104 && gpu.is_gp10x() => {

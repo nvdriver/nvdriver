@@ -36713,6 +36713,86 @@ fn only_a_gp10x_answers_the_fast_clear_entries() {
     }
 }
 
+/// The entries that a program asks for go to the engine of a GP10x. Its 0x9096 object counts as a user of the tables from
+/// the first entry on, a duplicate of the object only by an entry of its own.
+#[test]
+fn fast_clear_entries_reach_a_gp10x_with_their_object() {
+    use super::channel_tests::RecordingEngine;
+    use super::ctrl_ext10::{CMD_CLS_9096_0101, CMD_CLS_9096_0102, CMD_CLS_9096_0105};
+
+    let set = |boot0, pci_id| {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let who = call.caller;
+        let mut engine = RecordingEngine::default();
+        let class = CLASS_GF100_ZBC_CLEAR;
+        let (rc, object) = alloc(&mut node, &who, subdevice, class, &[]);
+        assert_eq!(rc, 0);
+        engine.take();
+        let mut control = |engine: &mut RecordingEngine, object, command, words: &[u32]| {
+            let mut params: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let handles = [owner, object];
+            capability_control(
+                &mut node,
+                engine,
+                &call,
+                handles,
+                command,
+                &mut params,
+                &mut [],
+            )
+        };
+        let mut status = Vec::new();
+        engine.fail = Some(("fast_clear", status::TIMEOUT));
+        status.push(control(&mut engine, object, CMD_CLS_9096_0102, &[7, 1, 0]));
+        engine.fail = None;
+        let colour = [1, 2, 3, 4, 5, 6, 7, 8, 0x18, 1];
+        status.push(control(&mut engine, object, CMD_CLS_9096_0101, &colour));
+        status.push(control(&mut engine, object, CMD_CLS_9096_0105, &[9, 1, 1]));
+
+        // A duplicate has added nothing so far.
+        let copy = 0x4711;
+        let words = [owner, subdevice, copy, owner, object, 0, 0];
+        let mut top: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let writes = &mut UserWrites::default();
+        let dup = Call {
+            escape: escape::RM_DUP_OBJECT,
+            ..call
+        };
+        let os = &mut super::memory::NoOs;
+        node.execute_full(os, &mut engine, &dup, &mut top, &mut [], &mut [], writes);
+        assert_eq!(word(&top, 24), 0);
+        for object in [copy, object] {
+            let words = [owner, subdevice, object, 0];
+            let mut top: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let free = Call {
+                escape: escape::RM_FREE,
+                ..call
+            };
+            node.execute_full(os, &mut engine, &free, &mut top, &mut [], &mut [], writes);
+            assert_eq!(word(&top, 12), 0);
+        }
+        (status, engine.take())
+    };
+    let freed = [
+        "fast clear object freed false",
+        "fast clear object freed true",
+    ];
+    let asked = [
+        "fast clear Depth { value: 7, format: 1 } true",
+        "fast clear Colour(Colour { ltc: [1, 2, 3, 4], graphics: [5, 6, 7, 8], format: 18, references: 0 }) true",
+        "fast clear Stencil { value: 9, format: 1 } false",
+    ];
+    let (status, log) = set(0x1340_00a1, 0x1b81_10de);
+    assert_eq!(status, [status::TIMEOUT.0, 0, 0]);
+    assert_eq!(log, [&asked[..], &freed[..]].concat());
+
+    for (boot0, pci_id) in [(0x1300_00a1, 0x15f8_10de), (0x1400_00a1, 0x1db5_10de)] {
+        let (status, log) = set(boot0, pci_id);
+        assert_eq!(status, [status::NOT_SUPPORTED.0; 3], "{boot0:#x}");
+        assert_eq!(log, [freed[0]; 2], "{boot0:#x}");
+    }
+}
+
 /// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
 /// come from 580.178.04 run offline through the control entry with these register values; the GP104 and GP106 ones
 /// from the disassembly of `_nv018405rm`.

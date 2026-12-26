@@ -1664,11 +1664,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             };
             let _ = node.server.free(caller, obj.client, obj.handle, &mut bound);
         };
-        let mut dup_entry = src_entry;
-        dup_entry.client = obj.client;
-        dup_entry.handle = obj.handle;
-        dup_entry.parent = obj.parent;
-        dup_entry.resource_locks = [0; 3];
+        let dup_entry = src_entry.duplicate(&obj);
         if self.classes.insert_entry(dup_entry).is_err() {
             rollback(self);
             return status::INSUFFICIENT_RESOURCES;
@@ -6841,11 +6837,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             exp.internal_class,
             exp.high_priority,
         )?;
-        let mut dup_entry = exp.entry;
-        dup_entry.client = obj.client;
-        dup_entry.handle = obj.handle;
-        dup_entry.parent = obj.parent;
-        dup_entry.resource_locks = [0; 3];
+        let dup_entry = exp.entry.duplicate(&obj);
         if self.classes.insert_entry(dup_entry).is_err() {
             let mut no_os = NoOs;
             let mut no_eng = NoEngine;
