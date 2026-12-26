@@ -14,9 +14,15 @@ if ! command -v sudo >/dev/null 2>&1; then
   echo "ERROR: install.sh needs sudo, also when run as root. Install the sudo package first." >&2
   exit 2
 fi
+if ! command -v readelf >/dev/null 2>&1; then
+  echo "ERROR: install.sh needs readelf to verify the loaded module. Install binutils first." >&2
+  exit 2
+fi
 
 # shellcheck source=tools/install_host_helpers.sh
 source tools/install_host_helpers.sh
+# shellcheck source=tools/desktop_release.sh
+source tools/desktop_release.sh
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -246,6 +252,10 @@ install_volta_forever() {
 
 echo "== build =="
 make modules
+nv_rs_module_file_build_id kernel-open/nvidia_rs.ko >/dev/null || {
+  echo "ERROR: freshly built nvidia_rs.ko has no readable build ID; nothing was unloaded." >&2
+  exit 1
+}
 KO_FILES=(kernel-open/nvidia_rs.ko)
 HAS_MODESET_KO=0
 HAS_DRM_KO=0
@@ -828,6 +838,10 @@ echo "module file: $loaded"
 echo "built srcversion: $built_src, loaded: $loaded_src"
 [ -n "$loaded_src" ] && [ "$built_src" = "$loaded_src" ] || {
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
+  exit 1
+}
+nv_rs_module_runs_file nvidia_rs kernel-open/nvidia_rs.ko || {
+  echo "ABORT: cannot verify loaded nvidia_rs matches the freshly built module (build ID missing or different); check the loaded module or reboot" >&2
   exit 1
 }
 # Only report successful binding when the explicit single-device target

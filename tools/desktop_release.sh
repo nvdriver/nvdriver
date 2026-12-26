@@ -232,6 +232,15 @@ nv_rs_check_module_pair() { # nv_rs_check_module_pair CONSUMER PROVIDER WHAT [PR
     fi
 }
 
+# The module's GNU build ID, or failure if it cannot be read.
+nv_rs_module_file_build_id() { # nv_rs_module_file_build_id KO
+    local notes id
+    notes="$(readelf -n -- "$1" 2>/dev/null)" || return 1
+    id="$(printf '%s\n' "${notes}" | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -n 1)"
+    [ -n "${id}" ] || return 1
+    printf '%s\n' "${id}"
+}
+
 # Whether the loaded MODULE is the build in KO: the GNU build ID the kernel shows for it (the note section as loaded,
 # /sys/module/MODULE/notes/.note.gnu.build-id) equals KO's (readelf -n). Kbuild links every module with one; a module
 # or kernel that shows none counts as not confirmed. Tests pass a fixture directory explicitly.
@@ -240,7 +249,7 @@ nv_rs_module_runs_file() { # nv_rs_module_runs_file MODULE KO [SYS_MODULE]
     [ -r "${note}" ] || return 1
     # an ELF note: namesz, descsz and type (4 bytes each) and the name "GNU\0", then the ID
     running="$(od -An -v -tx1 -j 16 -- "${note}" | tr -d ' \n')" || return 1
-    file="$(readelf -n -- "$2" 2>/dev/null | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -n 1)" || return 1
+    file="$(nv_rs_module_file_build_id "$2")" || return 1
     [ -n "${running}" ] && [ "${running}" = "${file}" ]
 }
 
