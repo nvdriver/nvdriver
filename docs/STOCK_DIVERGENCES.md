@@ -3003,7 +3003,9 @@ a new entry starts at SD-26.
   to 1.9 s. A warm card started higher. The PMU is read about five times a second, so a shorter peak would not be seen.
 - **Without a reading:** a reading counts only if it has the total and every input with a limit; if one of them is
   missing, the whole reading has failed. Stock's PMU does the same: one channel without a sample ends its policy pass,
-  it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). An input at 0 mW is
+  it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). The driver must have
+  asked for the total (channel 0), and a total of 0 mW counts only if every watched input reads 0 too; the second check
+  is nvdriver's own. An input at 0 mW is
   a sample and lowers nothing, as in stock: if a sensor cannot be read for a status reply, the PMU halts (`0x18fff`) and
   sends no 0. Only a channel that the PMU is told not to poll always reads 0 (`0x19055`). A limit on a channel that the
   VBIOS does not list for the PMU is not applied, and no reading waits for it. Log stage 22 names such an input, and one
@@ -3065,7 +3067,8 @@ a new entry starts at SD-26.
   the PMU reads the power. If the CPU reads the total from an INA3221, a failed read logs nothing, and the PMU is asked,
   and can log these stages, only with `v100_pmu_power=1`. 0x63 means that it was not sent, because an earlier request
   has no answer, and 0x80000000 that the reply was short, or that an irregular or rejected frame came during the call.
-  If the driver could not read a row of a good reply, stage 8 has the status of that and a 1 at the end.
+  If the driver could not read a row of a good reply, had not asked for channel 0, or got a total of 0 mW next to an
+  input with power, stage 8 has the status of that and a 1 at the end.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
   `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
   (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`,
