@@ -491,16 +491,16 @@ impl PowerPolicyState {
             return Err(pmgr_status::NV_ERR_NOT_SUPPORTED);
         }
         *out = [0u8; 0x38];
-        out[0..4].copy_from_slice(&self.policy_mask.to_le_bytes());
+        crate::le::idx::put_u32(out, 0, self.policy_mask);
         let mut i = 0usize;
         while i < 10 {
             let off = 4 + i * 4;
-            out[off..off + 4].copy_from_slice(&self.limit_words[i].to_le_bytes());
+            crate::le::idx::put_u32(out, off, self.limit_words[i]);
             i += 1;
         }
         out[0x2c] = self.policy_type;
         out[0x31] = self.target_flag;
-        out[0x34..0x38].copy_from_slice(&self.limit_mw.to_le_bytes());
+        crate::le::idx::put_u32(out, 0x34, self.limit_mw);
         Ok(())
     }
 
@@ -511,15 +511,14 @@ impl PowerPolicyState {
         }
         let policy_type = inp[0x2c];
         let target_flag = inp[0x31];
-        let limit_mw = u32::from_le_bytes([inp[0x34], inp[0x35], inp[0x36], inp[0x37]]);
+        let limit_mw = crate::le::idx::u32(inp, 0x34);
         let rpc = PmuRpcPacket::encode_pwr_policy(policy_type, target_flag, limit_mw)?;
 
-        self.policy_mask = u32::from_le_bytes([inp[0], inp[1], inp[2], inp[3]]);
+        self.policy_mask = crate::le::idx::u32(inp, 0);
         let mut i = 0usize;
         while i < 10 {
             let off = 4 + i * 4;
-            self.limit_words[i] =
-                u32::from_le_bytes([inp[off], inp[off + 1], inp[off + 2], inp[off + 3]]);
+            self.limit_words[i] = crate::le::idx::u32(inp, off);
             i += 1;
         }
         self.policy_type = policy_type;
@@ -552,7 +551,8 @@ impl PowerPolicyState {
 /// Enforces `nvidia-smi -pl <watts>` (`gpu.power_limit_mw`) live inside the 5 Hz (`200 ms`)
 /// power-cap loop:
 /// - When live board power (`hw_power_mw: Some(mw)`) is available, steps GPC NAFLL down
-///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per 200 ms tick)
+///   proportionally to overshoot (`((mw - limit_mw) / 4_000).clamp(2, 24)` NDIV per tick, and a
+///   tick each 50 ms until the power is at the limit: [`Self::wants_fast_tick`])
 ///   so a 95 W overshoot (`280 W -> 185 W`) converges within `<= 2 s`, and steps back up smoothly
 ///   (`((limit_mw - mw) / 15_000).clamp(2, 6)` NDIV) once power sits >= 10 W below the limit.
 /// - A tick without a reading (`hw_power_mw: None`) keeps the last cap once a tick has had one, or goes lower if the
@@ -583,6 +583,12 @@ pub struct PowerCapGovernor {
     /// The time of the last tick at which the power cap alone held the clock below the rated
     /// clock, and the cap of that tick ([`Self::count_capped_ns`]).
     capped: Option<(u64, u16)>,
+    /// The power of this tick is above the limit, and the cap can go lower.
+    stepping_down: bool,
+    /// Load-lowered cap state: waits for 200 ms of work (`work_us`) to rise; `idle` hides bit 0.
+    found_by_load: bool,
+    work_us: u32,
+    idle: bool,
 }
 
 /// Bit of the active clock event reasons (`0x2080a081` `+0x4c`) that NVML shows as SW Power Cap.
@@ -606,6 +612,10 @@ impl PowerCapGovernor {
             measured: false,
             limit_cap: u16::MAX,
             capped: None,
+            stepping_down: false,
+            found_by_load: false,
+            work_us: 0,
+            idle: false,
         }
     }
 
@@ -655,8 +665,19 @@ impl PowerCapGovernor {
         total_at_limit.clamp(1, u64::from(limit_mw)) as u32
     }
 
-    /// Computes the effective GPC NAFLL NDIV cap for this tick (200 ms at 5 Hz).
+    /// Computes the effective GPC NAFLL NDIV cap for a full-work tick ([`TickPace`]).
     pub fn tick(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+        self.tick_with_work(limit_mw, target_ndiv, hw_power_mw, TickPace::NORMAL_TICK_US)
+    }
+
+    /// Computes the effective GPC NAFLL NDIV cap for this tick with `work_us` of GPU work (SD-186).
+    pub fn tick_with_work(
+        &mut self,
+        limit_mw: u32,
+        target_ndiv: u16,
+        hw_power_mw: Option<u32>,
+        work_us: u32,
+    ) -> u16 {
         // A missing answer must not raise the clock of a board that had a reading (SD-186).
         if hw_power_mw.is_none() && self.measured {
             self.limit_cap = self
@@ -670,8 +691,12 @@ impl PowerCapGovernor {
                 self.late_raise = false;
             }
             self.limiting &= cap < target_ndiv;
-            // Without a reading the cap does not rise.
+            // Without a reading the cap does not rise, fast ticks end, and bit 0 returns in Active.
             self.holding = cap < target_ndiv;
+            self.stepping_down = false;
+            self.found_by_load &= cap < target_ndiv;
+            self.work_us = 0;
+            self.idle = false;
             return cap;
         }
         if hw_power_mw.is_some() {
@@ -680,13 +705,23 @@ impl PowerCapGovernor {
             self.closed_loop_cap = self.closed_loop_cap.min(self.limit_cap);
             self.limit_cap = u16::MAX;
         }
-        let cap = self.next_cap(limit_mw, target_ndiv, hw_power_mw);
+        let cap = self.next_cap(limit_mw, target_ndiv, hw_power_mw, work_us);
         // A thermal clamp also lowers the cap, but only power above the limit starts this state.
         let over_limit = hw_power_mw.is_none_or(|mw| mw > limit_mw);
         self.limiting = (self.limiting || over_limit) && cap < target_ndiv;
         self.holding = cap < target_ndiv
             && hw_power_mw.is_some_and(|mw| mw.saturating_add(Self::HOLD_BAND_MW) >= limit_mw);
+        let above = limit_mw != 0 && hw_power_mw.is_some_and(|mw| mw > limit_mw);
+        self.stepping_down = above && cap > self.floor_ndiv;
+        self.found_by_load = (self.found_by_load || above) && cap < target_ndiv;
+        self.idle = work_us == 0 && !above && hw_power_mw.is_some();
         cap
+    }
+
+    /// Whether the next tick should come after 50 ms (stock divergence SD-186): the last reading
+    /// was above the limit. Not at the floor, where a tick changes nothing.
+    pub const fn wants_fast_tick(&self) -> bool {
+        self.stepping_down && self.closed_loop_cap > self.floor_ndiv
     }
 
     /// The cap for a tick without a power reading on a board that has limits on its power inputs
@@ -700,6 +735,10 @@ impl PowerCapGovernor {
         self.closed_loop_cap = self.floor_ndiv;
         self.limiting = self.floor_ndiv < target_ndiv;
         self.holding = false;
+        self.stepping_down = false;
+        self.found_by_load = false;
+        self.work_us = 0;
+        self.idle = false;
         self.floor_ndiv.min(target_ndiv)
     }
 
@@ -710,7 +749,8 @@ impl PowerCapGovernor {
         let mut reasons = 0;
         // While the thermal tier applies, the governor holds the cap of the tier: only a cap below it
         // is held by the power.
-        if power_cap < target_ndiv
+        if !self.idle
+            && power_cap < target_ndiv
             && ((self.limiting && power_cap <= thermal_cap)
                 || (self.holding && power_cap < thermal_cap))
         {
@@ -722,7 +762,13 @@ impl PowerCapGovernor {
         reasons
     }
 
-    fn next_cap(&mut self, limit_mw: u32, target_ndiv: u16, hw_power_mw: Option<u32>) -> u16 {
+    fn next_cap(
+        &mut self,
+        limit_mw: u32,
+        target_ndiv: u16,
+        hw_power_mw: Option<u32>,
+        work_us: u32,
+    ) -> u16 {
         let late_raise = core::mem::take(&mut self.late_raise);
         if target_ndiv <= self.floor_ndiv || limit_mw == 0 {
             self.closed_loop_cap = target_ndiv;
@@ -732,6 +778,12 @@ impl PowerCapGovernor {
             if self.closed_loop_cap == 0 || self.closed_loop_cap > target_ndiv {
                 self.closed_loop_cap = target_ndiv;
             }
+            let below_band = mw.saturating_add(Self::HOLD_BAND_MW) < limit_mw;
+            self.work_us = if self.found_by_load && below_band {
+                self.work_us.saturating_add(work_us)
+            } else {
+                0
+            };
             if mw > limit_mw {
                 self.lowered = true;
                 let overshoot_mw = mw - limit_mw;
@@ -740,7 +792,11 @@ impl PowerCapGovernor {
                     .closed_loop_cap
                     .saturating_sub(step)
                     .max(self.floor_ndiv);
-            } else if mw.saturating_add(Self::HOLD_BAND_MW) < limit_mw {
+            } else if below_band
+                && (!self.found_by_load || self.work_us >= TickPace::NORMAL_TICK_US)
+            {
+                // One step, also after a tick that came late.
+                self.work_us %= TickPace::NORMAL_TICK_US;
                 let headroom_mw = limit_mw - mw;
                 let step = if late_raise {
                     target_ndiv
@@ -792,11 +848,20 @@ impl PowerCapGovernor {
     /// The cap of a tick that skips its power read. After a failed read it is one more [`Self::tick`] without a
     /// reading (SD-186), else the cap stays.
     pub fn skip_read(&mut self, limit_mw: u32, target_ndiv: u16, read_failed: bool) -> u16 {
-        if read_failed && self.measured {
-            self.tick(limit_mw, target_ndiv, None)
-        } else {
-            self.ceiling(limit_mw).min(target_ndiv)
+        self.skip_read_with_work(limit_mw, target_ndiv, read_failed, TickPace::NORMAL_TICK_US)
+    }
+
+    pub fn skip_read_with_work(&mut self, lim: u32, tgt: u16, failed: bool, work_us: u32) -> u16 {
+        if failed && self.measured {
+            return self.tick_with_work(lim, tgt, None, 0);
         }
+        if self.measured {
+            self.idle = work_us == 0;
+            if self.found_by_load && !self.stepping_down && !self.holding {
+                self.work_us = self.work_us.saturating_add(work_us);
+            }
+        }
+        self.ceiling(lim).min(tgt)
     }
 
     /// The start had set the cap to `boot_ndiv`, the clock of the boot rail, and the voltage for more came later. If
@@ -818,6 +883,7 @@ impl PowerCapGovernor {
         if self.closed_loop_cap > max_ndiv {
             self.lowered = true;
             self.closed_loop_cap = max_ndiv;
+            self.stepping_down &= max_ndiv > self.floor_ndiv;
         }
     }
 }
@@ -889,6 +955,51 @@ impl ThermalPowerLimit {
             }
         }
         limit_mw.min(self.request_mw)
+    }
+}
+
+/// The pace of the runtime worker's ticks: one each 200 ms, or each 50 ms while the power governor
+/// steps the clock down (stock divergence SD-186). The work that belongs to one tick a second keeps
+/// its rate through such a phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TickPace {
+    /// Time since the last tick with the slow work, in fast ticks.
+    elapsed: u8,
+    fast: bool,
+}
+
+impl Default for TickPace {
+    /// The first tick has the slow work.
+    fn default() -> Self {
+        Self {
+            elapsed: Self::SLOW_WORK - Self::FAST_TICKS,
+            fast: false,
+        }
+    }
+}
+
+impl TickPace {
+    /// The time between two normal ticks.
+    pub const NORMAL_TICK_US: u32 = 200_000;
+    /// Fast ticks in the time of a normal one.
+    const FAST_TICKS: u8 = 4;
+    const SLOW_WORK: u8 = 5 * Self::FAST_TICKS;
+
+    /// Starts a tick. Returns whether it is the one of this second that does the slow work.
+    pub const fn start(&mut self) -> bool {
+        self.elapsed += if self.fast { 1 } else { Self::FAST_TICKS };
+        let slow_work = self.elapsed >= Self::SLOW_WORK;
+        if slow_work {
+            self.elapsed -= Self::SLOW_WORK;
+        }
+        slow_work
+    }
+
+    /// Sets the wait before the next tick. Returns whether that is a change.
+    pub const fn set_fast(&mut self, fast: bool) -> bool {
+        let changed = self.fast != fast;
+        self.fast = fast;
+        changed
     }
 }
 
@@ -1651,6 +1762,140 @@ mod tests {
     }
 
     #[test]
+    fn the_fast_ticks_end_at_the_limit_at_the_floor_and_without_a_reading() {
+        let mut gov = PowerCapGovernor::new(250_000, 74, 172);
+        let mut fast = |limit, mw| {
+            let cap = gov.tick(limit, 172, mw);
+            (cap, gov.wants_fast_tick())
+        };
+        assert_eq!(fast(200_000, Some(200_000)), (172, false));
+        assert_eq!(fast(200_000, Some(200_001)), (170, true));
+        assert_eq!(fast(200_000, Some(260_000)), (155, true));
+        assert_eq!(fast(200_000, Some(200_000)), (155, false));
+        // No limit.
+        assert_eq!(fast(0, Some(260_000)), (172, false));
+        // The floor is reached: more ticks would not lower the clock.
+        let to_floor = [(); 6].map(|()| fast(100_000, Some(200_000)));
+        assert_eq!(
+            to_floor,
+            [
+                (148, true),
+                (124, true),
+                (100, true),
+                (76, true),
+                (74, false),
+                (74, false)
+            ]
+        );
+        assert_eq!(fast(300_000, None), (74, false));
+        // A failed reading ends the phase, both without input limits and with them.
+        assert_eq!(fast(0, Some(260_000)), (172, false));
+        assert_eq!(fast(200_000, Some(260_000)), (157, true));
+        assert_eq!(fast(250_000, None), (157, false));
+        assert_eq!(fast(200_000, Some(260_000)), (142, true));
+        gov.tick_without_reading(172);
+        assert!(!gov.wants_fast_tick());
+        // An external clamp to the floor ends fast ticks across skipped reads; above it keeps them.
+        assert_eq!(gov.tick(0, 172, Some(260_000)), 172);
+        assert_eq!(gov.tick(200_000, 172, Some(260_000)), 157);
+        gov.clamp_closed_loop_cap(100);
+        assert_eq!(
+            (gov.skip_read(200_000, 172, false), gov.wants_fast_tick()),
+            (100, true)
+        );
+        gov.clamp_closed_loop_cap(74);
+        assert!(!gov.wants_fast_tick());
+        assert_eq!(
+            (gov.skip_read(200_000, 172, false), gov.wants_fast_tick()),
+            (74, false)
+        );
+    }
+
+    #[test]
+    fn a_cap_that_a_load_has_found_waits_for_the_next_load() {
+        const P: u32 = CLOCK_REASON_SW_POWER_CAP;
+        const FULL: u32 = TickPace::NORMAL_TICK_US;
+        let (mut gov, mut live) = (PowerCapGovernor::new(250_000, 74, 172), 172);
+        // Over-limit, idle pause, skipped busy/idle (SD-136), hold-band idle, locked target, limit=0.
+        for (ms, lim, tgt, step, work, want) in [
+            (0, 200_000, 172, Some(240_000), FULL, (162, P, 0)),
+            (50, 200_000, 172, Some(204_000), 0, (160, P, 50)),
+            (100, 200_000, 172, None, 0, (160, 0, 50)),
+            (250, 200_000, 172, Some(45_000), 0, (160, 0, 0)),
+            (450, 200_000, 172, None, 100_000, (160, P, 0)),
+            (650, 200_000, 172, Some(100_000), 100_000, (166, P, 0)),
+            (850, 200_000, 172, None, 0, (166, 0, 200)),
+            (1050, 200_000, 172, Some(195_000), 0, (166, 0, 0)),
+            (1250, 200_000, 172, Some(100_000), FULL, (172, 0, 0)),
+            (1450, 200_000, 172, Some(264_000), FULL, (156, P, 0)),
+            (1650, 200_000, 150, Some(45_000), 0, (150, 0, 200)),
+            (1850, 200_000, 172, Some(45_000), 0, (156, 0, 0)),
+            (2050, 200_000, 172, Some(264_000), FULL, (140, P, 0)),
+            (2250, 0, 172, Some(45_000), 0, (172, 0, 200)),
+        ] {
+            let cap = match step {
+                Some(mw) => gov.tick_with_work(lim, tgt, Some(mw), work),
+                None => gov.skip_read_with_work(lim, tgt, false, work),
+            };
+            let r = gov.clock_reasons(tgt, cap, u16::MAX);
+            let dt = gov.count_capped_ns(ms * 1_000_000, live, cap, r, step.is_some(), 1290);
+            live = cap;
+            assert_eq!((cap, r, dt / 1_000_000), want, "t={ms}");
+        }
+        let tw = |g: &mut PowerCapGovernor, p, u| g.tick_with_work(200_000, 172, p, u);
+        assert_eq!(tw(&mut gov, Some(264_000), FULL), 156);
+        assert_eq!(tw(&mut gov, Some(45_000), 0), 156);
+        assert_eq!(gov.skip_read_with_work(200_000, 172, false, 150_000), 156);
+        assert_eq!(gov.skip_read_with_work(200_000, 172, true, 0), 139);
+        assert_eq!(tw(&mut gov, Some(100_000), 50_000), 139);
+        assert_eq!(gov.tick_without_reading(172), 74);
+        assert_eq!(gov.clock_reasons(172, 74, u16::MAX), P);
+        assert_eq!([0; 2].map(|_| tw(&mut gov, Some(45_000), 0)), [80, 86]);
+        let mut g = PowerCapGovernor::new(250_000, 74, 172);
+        g.clamp_closed_loop_cap(150);
+        assert_eq!([0; 2].map(|_| tw(&mut g, Some(45_000), 0)), [156, 162]);
+        assert_eq!(tw(&mut g, None, 0), 139);
+        assert_eq!(g.clock_reasons(172, 139, u16::MAX), P);
+        let mut g = PowerCapGovernor::new(300_000, 74, 124);
+        g.tick_with_work(250_000, 124, Some(258_000), FULL);
+        g.follow_late_raise(120);
+        assert_eq!(g.tick_with_work(250_000, 172, Some(40_000), 0), 122);
+        let mut g = PowerCapGovernor::new(250_000, 74, 172);
+        let mut t = |m: u32, u| g.tick_with_work(224_000, 172, Some(m * 1_000), u);
+        let m = [312, 220, 68, 54, 54, 211, 245, 60, 60, 272];
+        let u = [
+            200_000, 199_999, 175_600, 1500, 35_600, 114_600, 207_800, 200_001, 199_999, 200_000,
+        ];
+        let got: [u16; 10] = core::array::from_fn(|i| t(m[i], u[i]));
+        assert_eq!(got, [150, 150, 150, 150, 156, 156, 151, 157, 163, 151]);
+        let c = [0; 20].map(|_| t(60, 20_000));
+        assert_eq!([c[8], c[9], c[18], c[19]], [151, 157, 157, 163]);
+        let hi = [t(60, u32::MAX), t(312, 200_000), t(60, 4_100_000)];
+        assert_eq!(hi, [169, 147, 153]);
+        assert_eq!([0; 3].map(|_| t(60, 0)), [153; 3]);
+    }
+
+    #[test]
+    fn the_slow_work_keeps_its_rate_through_fast_ticks() {
+        let mut pace = TickPace::default();
+        // In ms. 7 of the first 50 ticks are followed by a fast one, then all of 40, then none.
+        let (mut now, mut fast, mut next_second) = (0, false, 0);
+        for tick in 0..130 {
+            // Once a second, at the first tick of it.
+            let slow_work = pace.start();
+            assert_eq!(slow_work, now >= next_second, "tick {tick}, {now} ms");
+            if slow_work {
+                next_second += 1_000;
+            }
+            let next = (tick < 50 && tick % 7 == 3) || (50..90).contains(&tick);
+            assert_eq!(pace.set_fast(next), next != fast);
+            fast = next;
+            now += if fast { 50 } else { 200 };
+        }
+        assert!(next_second > 15_000);
+    }
+
+    #[test]
     fn an_input_without_a_limit_or_reading_leaves_the_limit_as_it_is() {
         for (limit, total, input_limit, input) in [
             (250_000, 240_000, 0, 190_000),
@@ -1710,6 +1955,12 @@ mod tests {
         let mut gov = PowerCapGovernor::new(250_000, 74, 172);
         // 50 W over the limit: 12 steps down.
         assert_eq!(gov.tick(250_000, 172, Some(300_000)), 160);
+        let mut w = |p, u| gov.tick_with_work(250_000, 172, p, u);
+        assert_eq!([w(Some(45_000), 199_999), w(Some(45_000), 0)], [160; 2]);
+        assert_eq!(gov.clock_reasons(172, 160, u16::MAX), 0);
+        assert_eq!(gov.tick_with_work(250_000, 172, None, 0), 160);
+        assert_eq!(gov.clock_reasons(172, 160, u16::MAX), 1);
+        assert_eq!(gov.tick_with_work(250_000, 172, Some(45_000), 1), 160);
         for (limit_mw, target, cap) in [(250_000, 172, 160), (250_000, 90, 90), (250_000, 204, 160)]
         {
             assert_eq!(gov.tick(limit_mw, target, None), cap, "{limit_mw} {target}");

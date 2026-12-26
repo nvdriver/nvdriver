@@ -12,7 +12,7 @@ use std::{cell::RefCell, collections::HashMap, ffi::c_void, ptr::NonNull};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Sec2Access {
-    ReadCpuCtl(u32),
+    ReadCpuCtl(Option<u32>),
     WritePmcEnable(u32),
 }
 
@@ -25,6 +25,8 @@ struct Host {
     sec2_accesses: Vec<Sec2Access>,
     force_power: bool,
     fail_read: u32,
+    fail_read_skip: u8,
+    fail_read_count: Option<u8>,
     /// MAILBOX0 and scratch 6 as the PreOS image leaves them, once the ACR unload is done.
     preos: Option<(u32, u32)>,
     rom_error: i32,
@@ -48,17 +50,38 @@ impl LockedGpuRegisters {
 impl RegisterIo for LockedGpuRegisters {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         let value = host(|host| host.registers.get(&offset).copied().unwrap_or(0));
-        match offset {
-            _ if offset == host(|host| host.fail_read) => Err(NvStatus(0xffff)),
-            // DMEMC is read back after each word. With DMEMD to fail: after the image address.
-            0x10_a1c0 if host(|h| (h.fail_read, h.registers[&0x10_a1c4]) == (0x10_a1c4, IMAGE_BUS)) => Err(NvStatus(0xffff)),
-            SEC2_CPUCTL => Ok(host(|host| {
-                host.sec2_accesses.push(Sec2Access::ReadCpuCtl(value));
+        let failed = host(|host| {
+            if offset != host.fail_read {
+                return false;
+            }
+            if host.fail_read_skip > 0 {
+                host.fail_read_skip -= 1;
+                return false;
+            }
+            match host.fail_read_count {
+                Some(0) => false,
+                Some(n) => {
+                    host.fail_read_count = Some(n - 1);
+                    true
+                }
+                None => true,
+            }
+        });
+        if offset == SEC2_CPUCTL {
+            host(|host| {
+                host.sec2_accesses
+                    .push(Sec2Access::ReadCpuCtl((!failed).then_some(value)));
                 if let Some(next) = host.sec2_after_read.take() {
                     host.registers.insert(offset, next);
                 }
-                value
-            })),
+            });
+        }
+        if failed {
+            return Err(NvStatus(0xffff));
+        }
+        match offset {
+            // DMEMC is read back after each word. With DMEMD to fail: after the image address.
+            0x10_a1c0 if host(|h| (h.fail_read, h.registers[&0x10_a1c4]) == (0x10_a1c4, IMAGE_BUS)) => Err(NvStatus(0xffff)),
             PCI_COMMAND => Ok(u32::from(host(|host| host.mastering)) << 2),
             // Region 1 reads as set.
             acr_wpr_region::INDEXED_REGISTER => {
@@ -395,22 +418,35 @@ fn sec2_checks_fault_words_before_and_after_disable() {
     let records = [EngineRecord::from_bytes(&record).unwrap()];
 
     for (before, after, fail_pmc, disabled, unconfirmed, note) in [
-        (0x10, u32::MAX, false, false, false, None),
-        (0x20, 0x10, false, true, false, Some(7)),
-        (0x20, 0xbad0_0000, false, true, false, Some(7)),
-        (0xbad0_0010, 0xbad0_0000, false, true, false, Some(7)),
-        (u32::MAX, 0xbad0_0000, false, true, false, Some(7)),
-        (0x20, u32::MAX, false, true, true, Some(3)),
-        (0x20, u32::MAX, true, false, true, Some(0)),
+        (Some(0x10), Some(u32::MAX), false, false, false, None),
+        (Some(0x20), Some(0x10), false, true, false, Some(7)),
+        (Some(0x20), Some(0xbad0_0000), false, true, false, Some(7)),
+        (Some(0xbad0_0010), Some(0xbad0_0000), false, true, false, Some(7)),
+        (Some(u32::MAX), Some(0xbad0_0000), false, true, false, Some(7)),
+        (Some(0x20), Some(u32::MAX), false, true, true, Some(3)),
+        (Some(0x20), Some(u32::MAX), true, false, true, Some(0)),
+        // Unreadable initial CPUCTL still disables SEC2; the final read decides confirmation.
+        (None, Some(0x20), false, true, true, Some(3)),
+        (None, Some(0x10), false, true, false, Some(7)),
+        // Unreadable final CPUCTL leaves the stop unconfirmed.
+        (Some(0x20), None, false, true, true, Some(3)),
+        (None, None, false, true, true, Some(3)),
     ] {
         let h = Host { after_start: 0x10, fail_read: NONE, ..Host::default() };
         unloaded(h, false, true, &records, |io, prepared, _, _, _, _| {
             host(|h| {
-                h.registers.extend([(SEC2_CPUCTL, before), (PMC_ENABLE, OTHER_ENABLE | SEC2_ENABLE)]);
-                h.sec2_after_read = Some(after);
+                h.registers.extend([
+                    (SEC2_CPUCTL, before.unwrap_or(0)),
+                    (PMC_ENABLE, OTHER_ENABLE | SEC2_ENABLE),
+                ]);
+                h.sec2_after_read = after;
                 h.sec2_accesses.clear();
                 if fail_pmc {
                     h.fail_read = PMC_ENABLE;
+                } else if before.is_none() || after.is_none() {
+                    h.fail_read = SEC2_CPUCTL;
+                    h.fail_read_skip = u8::from(before.is_some());
+                    h.fail_read_count = Some(u8::from(before.is_none()) + u8::from(after.is_none()));
                 }
             });
             let stopped = stop_running_sec2(io, prepared);
@@ -422,11 +458,11 @@ fn sec2_checks_fault_words_before_and_after_disable() {
                 accesses.push(Sec2Access::ReadCpuCtl(after));
             }
             host(|h| {
-                assert_eq!(h.sec2_accesses, accesses, "SEC2 access order: {before:#x} {after:#x}");
+                assert_eq!(h.sec2_accesses, accesses, "SEC2 access order: {before:?} {after:?}");
                 assert_eq!(h.registers[&PMC_ENABLE], OTHER_ENABLE | if disabled { 0 } else { SEC2_ENABLE });
-                assert_eq!(h.notes.get(&NOTE_SEC2_STOP).copied(), note, "{before:#x}");
+                assert_eq!(h.notes.get(&NOTE_SEC2_STOP).copied(), note, "{before:?}");
             });
-            assert_eq!(stopped, unconfirmed, "{before:#x} {after:#x}");
+            assert_eq!(stopped, unconfirmed, "{before:?} {after:?}");
         });
     }
 }

@@ -1281,6 +1281,109 @@ fn fan_cooler_status_row_needs_the_type_that_was_set() {
 }
 
 #[test]
+fn fan_cooler_report_joins_the_rom_with_the_pmu_answer() {
+    use crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu;
+    let (rom, [_, _, policy]) = fan_cooler_set_row_rom();
+    let words = Gv100FanCoolerWords {
+        source: SCI_FAN_ON,
+        events: 0x60,
+    };
+    let read = |edits: &[(usize, u8)], slot| {
+        let mut rom = rom.clone();
+        for &(at, value) in edits {
+            rom[at] = value;
+        }
+        let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+        vbios.gv100_fan_cooler_report(slot, words)
+    };
+    let report = read(&[], 2).unwrap();
+    let info = LiveFanCoolerInfo {
+        cooler_idx: [0xff; 4],
+        flags: 0x47,
+        tach_rate: 3,
+        tach_supported: true,
+        control_unit: 2,
+        tach_pin: 21,
+        pwm_scale_slope: 0x1000,
+        pwm_scale_offset: 0,
+        pwm_source: 10,
+        pwm_freq_hz: 25_000,
+        max_fan_events: 0x60,
+        max_fan_min_time_ms: 3000,
+    };
+    let identity = LiveFanCoolerIdentity {
+        cooler_slot: 2,
+        cooler_type: 2,
+        info,
+    };
+    assert_eq!(report.identity, identity);
+    // Stock INFO reports the logical GPIO function (+0xa4, 0x0a -> 11), while the SET row
+    // carries the resolved hardware PWM source (+0xb2 -> SET +0x30, SCI_FAN = 10).
+    let mut remapped_rom = rom.clone();
+    (
+        remapped_rom[FAN_COOLER_ROW + 10],
+        remapped_rom[FAN_GPIO + 12],
+    ) = (0x0a, 0x0a);
+    let remapped_vbios = Vbios::new(&remapped_rom, 0, 0x900, 0).unwrap();
+    let mut set_row = [0u8; GV100_FAN_COOLER_SET_ROW_BYTES];
+    let mut set_words = words;
+    assert_eq!(
+        remapped_vbios.write_gv100_fan_cooler_set_row(2, &mut set_words, &mut set_row),
+        Some(())
+    );
+    assert_eq!(le::idx::u32(&set_row, 0x30), 10);
+    assert_eq!(
+        remapped_vbios
+            .gv100_fan_cooler_report(2, words)
+            .unwrap()
+            .identity
+            .info
+            .pwm_source,
+        11
+    );
+
+    // The unit follows the policy that names this cooler.
+    let unit = |at, value| read(&[(at, value)], 2).unwrap().identity.info.control_unit;
+    assert_eq!(unit(policy + 1, 0b110), 1);
+    assert_eq!(unit(policy + 2, 1), 0, "policy on another cooler");
+    assert_eq!(unit(policy, 0), 0, "no policy");
+    for (edits, slot, what) in [
+        (&[][..], 1, "empty slot"),
+        (&[][..], 32, "slot 32"),
+        (&[(FAN_COOLER_ROW + 5, 0)][..], 2, "row that is not sent"),
+    ] {
+        assert_eq!(read(edits, slot), None, "{what}");
+    }
+
+    let row = Gv100FanCoolerStatus {
+        rpm: 1000,
+        pwm_current: 0x4000,
+        pwm_requested: 0x5000,
+        max_fan: true,
+        pwm_actual: 0x6000,
+        rpm_target: 3000,
+        rpm_last: 990,
+    };
+    let status = report.status(&row);
+    // The duty bounds count only for control unit 1, so the answer below does not show them.
+    let bounds = (status.pwm_min_fxp16, status.pwm_max_fxp16);
+    assert_eq!(bounds, (0x199a, 0xe666));
+    let mut reply = [0u8; 776];
+    le::idx::put_u32(&mut reply, 4, 1 << 2);
+    let pwm = Some(row.pwm_current);
+    let done = fan_cooler_get_status_with_pmu(pwm, Some(identity), Some(status), &mut reply);
+    assert_eq!(done, NvStatus::OK);
+    let words: Vec<u32> = (0..12)
+        .map(|at| le::idx::u32(&reply, 8 + 2 * 48 + 4 * at))
+        .collect();
+    // Types, speed; minimum 2976, maximum, current and target level over 4000 rpm; the rest raw.
+    let expected = [
+        0x0202, 1000, 0xbe77, 0x10000, 0x4000, 0xc000, 0x4000, 0x5000, 1, 0x6000, 3000, 990,
+    ];
+    assert_eq!(words, expected);
+}
+
+#[test]
 fn fan_table_summary_is_passive_only_for_tables_it_can_read() {
     use crate::gpu::fan_cooler::{
         verified_summary,
@@ -2408,15 +2511,16 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
 
 #[test]
 fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
-    // (byte 0, channel, min, rated, max) in W. The first rows are no limit on an input.
-    let parse = |rows: &[(u8, u8, u32, u32, u32)]| {
+    // (bytes 16 and 0, channel, min, rated, max) in W. The first rows are no limit on an input.
+    let parse = |rows: &[(u16, u8, u32, u32, u32)]| {
         let mut rom = rom_with_p(0x80);
         rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
         rom[0x100..0x104].copy_from_slice(&[0x30, 39, 54, rows.len() as u8]);
         for (&(ty, channel, min, rated, max), row) in
             rows.iter().zip(rom[0x127..].as_chunks_mut::<54>().0)
         {
-            row[..2].copy_from_slice(&[ty, channel]);
+            row[..2].copy_from_slice(&[ty as u8, channel]);
+            row[16] = (ty >> 8) as u8;
             for (watts, field) in [min, rated, max]
                 .into_iter()
                 .zip(row[2..14].as_chunks_mut::<4>().0)
@@ -2449,17 +2553,19 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         (4, 6, 1, 240, 240),
     ]);
     assert_eq!(tesla, [(3, 66_000), (6, 240_000)]);
-    // Another order and channel, with a flag in byte 0 that does not matter here.
-    assert_eq!(parse(&[(0x24, 5, 1, 150, 150), total]), [(5, 150_000)]);
+    // Another order and channel, with flags in bytes 0 and 16 that do not matter here.
+    assert_eq!(parse(&[(0xfe24, 5, 1, 150, 150), total]), [(5, 150_000)]);
     assert_eq!(parse(&[]), []);
     assert_eq!(parse(&[none, total]), []);
     assert_eq!(parse(&[input0; 5]).len(), 4);
-    // Broken rows do not take a good one with them: 0, out of order, too low, limits in mA.
+    // Rows that do not count do not take a good one with them: 0, out of order, too low, limits in
+    // mA, no limit requested.
     for bad in [
         (4, 6, 0, 0, 0),
         (4, 6, 1, 175, 100),
         (4, 6, 1, 24, 175),
         (0x14, 6, 1, 175, 175),
+        (0x104, 6, 1, 175, 175),
     ] {
         assert_eq!(parse(&[bad, input0]), [(3, 66_000)], "{bad:?}");
     }
@@ -2471,17 +2577,17 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
     rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x3c0u32.to_le_bytes());
     rom[0x3c0..0x3c4].copy_from_slice(&[0x30, 39, 14, 20]);
     rom[0x3e7..0x3f5].copy_from_slice(&[4, 3, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
-    assert_eq!(
-        limits(&rom)[..2],
-        [
-            PwrInputLimit {
-                channel: 3,
-                limit_mw: 66_000,
-                sampled: false,
-            },
-            Default::default()
-        ]
-    );
+    // Byte 16 of a row of 17 bytes is its last. After a shorter row it belongs to the next one.
+    rom[0x3f7] = 1;
+    for (es, channel, limit_mw) in [(14, 3, 66_000), (16, 3, 66_000), (17, 0, 0)] {
+        rom[0x3c2] = es;
+        let first = PwrInputLimit {
+            channel,
+            limit_mw,
+            sampled: false,
+        };
+        assert_eq!(limits(&rom)[..2], [first, Default::default()], "{es}");
+    }
 }
 
 /// The poll mask of these eleven channels is 0xff: channel 10 always reads 0, and there is no channel 12.

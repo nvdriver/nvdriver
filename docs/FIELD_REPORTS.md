@@ -69,6 +69,8 @@ GSP-RM booted on December 10. A later clean-state run completed NVML queries
 and a 1 MiB CUDA allocation and free.
 The [December 25 benchmark](FIELD-REPORT-gb203-5070ti.md#benchmark)
 includes the stock NVIDIA 590.48.01 baseline on the same card.
+The [paired runs of December 26](FIELD-REPORT-gb203-5070ti.md#paired-cuda-runs-2026-12-26)
+compare nvdriver with NVIDIA 580.178.04 in CUDA.
 
 ## NVIDIA P106-090 (GP106, `10de:1c09`, 6 GiB), CachyOS kernel 7.3.9, `#1483` stack (`2e7cbd78`) — [full report](FIELD-REPORT-p106-090-strata.md)
 

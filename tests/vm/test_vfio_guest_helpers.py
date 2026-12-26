@@ -710,6 +710,101 @@ class BuildQemuCmdTests(unittest.TestCase):
             r = subprocess.run(["sh", "-n", str(p / "init")], capture_output=True, text=True, timeout=30)
             self.assertEqual((r.returncode, r.stderr), (0, ""), driver)
 
+    @staticmethod
+    def _fake_bzimage(release: str) -> bytes:
+        buf = bytearray(0x300)
+        buf[0x202:0x206] = b"HdrS"
+        ver_off = 0x240  # >= 0x210, encoded as offset from 0x200
+        buf[0x20E:0x210] = (ver_off - 0x200).to_bytes(2, "little")
+        raw = f"{release} (test@host) #1 SMP".encode("ascii") + b"\x00"
+        buf[ver_off:ver_off + len(raw)] = raw
+        return bytes(buf)
+
+    def test_stage_guest_kernel_prefers_host_images_over_the_staged_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            boot_dir, usr_mod, lib_mod = root / "boot", root / "usr/lib/modules", root / "lib/modules"
+            dst = root / "out-vmlinuz"
+
+            def stage() -> Path:
+                return vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=boot_dir,
+                                               usr_modules=usr_mod, lib_modules=lib_mod)
+
+            # No host image: a missing, stale, non-bzImage or FIFO staged file is rejected without blocking.
+            for content in (None, self._fake_bzimage("6.11.0-old"), b"not-a-bzimage"):
+                if content is not None:
+                    staged.write_bytes(content)
+                with self.assertRaises(FileNotFoundError):
+                    stage()
+            staged.unlink()
+            os.mkfifo(staged)
+            with self.assertRaises(FileNotFoundError):
+                stage()
+            staged.unlink()
+
+            # No host image: the matching staged image is copied whole (including bytes past 64 KiB).
+            matching = self._fake_bzimage(kver) + (b"K" * 70000)
+            staged.write_bytes(matching)
+            self.assertEqual(stage(), staged)
+            self.assertEqual(dst.read_bytes(), matching)
+
+            # Each host path beats the matching staged image; /boot beats /usr/lib beats /lib.
+            for host, content in ((lib_mod / kver / "vmlinuz", b"libmod"), (usr_mod / kver / "vmlinuz", b"usrmod"),
+                                  (boot_dir / f"vmlinuz-{kver}", b"boot")):
+                host.parent.mkdir(parents=True, exist_ok=True)
+                host.write_bytes(content)
+                self.assertEqual(stage(), host)
+                self.assertEqual(dst.read_bytes(), content)
+
+    def test_build_initramfs_stages_the_kernel_through_stage_guest_kernel(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            expected_kernel = self._fake_bzimage(os.uname().release) + (b"K" * 70000)
+            staged.write_bytes(expected_kernel)
+            work = root / "work"
+            work.mkdir()
+            ko = root / "nvidia_rs.ko"
+            ko.write_bytes(b"KO")
+            with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
+                    mock.patch.object(vfio, "_host_guest_kernel", return_value=None), \
+                    mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+                vfio.build_initramfs("true", "", "rust", work, work / "i.gz", work / "vmlinuz", rust_ko=ko)
+            self.assertEqual((work / "vmlinuz").read_bytes(), expected_kernel)
+
+    def test_stage_guest_kernel_copies_same_descriptor_across_atomic_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            original = self._fake_bzimage(kver) + (b"A" * 70000)
+            replacement = self._fake_bzimage("6.11.0-other") + (b"B" * 70000)
+            staged.write_bytes(original)
+            dst = root / "out-vmlinuz"
+
+            real_parse = vfio._vmlinuz_release_from_header
+
+            def replace_after_check(hdr: bytes):
+                res = real_parse(hdr)
+                tmp = staged.with_suffix(".new")
+                tmp.write_bytes(replacement)
+                os.replace(tmp, staged)
+                return res
+
+            with mock.patch.object(vfio, "_vmlinuz_release_from_header", side_effect=replace_after_check):
+                picked = vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=root / "boot",
+                                                 usr_modules=root / "u", lib_modules=root / "l")
+            self.assertEqual(picked, staged)
+            self.assertEqual(dst.read_bytes(), original)
+
     def test_explicit_cpu_wins(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")
@@ -1061,6 +1156,18 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertIn("--extra-blk", run(extra_blk=[str(p / "gone.img") + ":/mnt"]))
             self.assertIn("--stock-kmods-dir", run(stock_kmods_dir=str(p)))
             self.assertIn("no such PCI device", run(bdf=["0000:09:00.0"]))
+            fake_root = p / "default-repo"
+            fake_root.mkdir()
+            with mock.patch.object(vfio, "ROOT", fake_root):
+                self.assertIn("cuda-parity-suite", run(cmd=vfio.DEFAULT_GUEST_CMD))
+                (fake_root / "target/hardware-hello").mkdir(parents=True)
+                (fake_root / "target/hardware-hello/cuda-parity-suite").write_bytes(b"ELF")
+                self.assertIn("native_hello.sm70.cubin", run(cmd=vfio.DEFAULT_GUEST_CMD))
+                (fake_root / "target/hardware-hello/native_hello.sm70.cubin").write_bytes(b"CUBIN")
+                self.assertIsNone(run(cmd=vfio.DEFAULT_GUEST_CMD))
+                # A custom --cmd does not require the default suite or cubin.
+                (fake_root / "target/hardware-hello/native_hello.sm70.cubin").unlink()
+                self.assertIsNone(run(cmd="true"))
     def test_stock_module_version_comes_from_the_staged_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -2736,7 +2843,7 @@ class MainEndToEndTests(unittest.TestCase):
              ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
              taint_on_bind: str = "", with_audio: bool = False, audio_in_group: bool = False, taint_after_qemu: str = "",
-             through_main: bool = False, real_devices: bool = False):
+             through_main: bool = False, real_devices: bool = False, with_default_suite: bool = True):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -2761,6 +2868,11 @@ class MainEndToEndTests(unittest.TestCase):
                 (a / "class").write_text("0x040300\n")
         (repo / "kernel-open").mkdir(parents=True)
         (repo / "kernel-open/nvidia_rs.ko").write_bytes(b"KO")
+        if with_default_suite:
+            for rel in vfio.DEFAULT_GUEST_ARTIFACTS:
+                p_art = repo / rel
+                p_art.parent.mkdir(parents=True, exist_ok=True)
+                p_art.write_bytes(b"ART")
         (td / "taint").write_text(taint + "\n")
         flag = vfio.SignalFlag()
         steps: list = []
@@ -2949,6 +3061,17 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertIn("also as a companion", err.getvalue())
         self.assertEqual((qemu_ran, steps), (False, []))
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
+
+    def test_missing_default_suite_or_cubin_is_refused_before_any_lock_or_unbind(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run(
+                with_default_suite=False, extra_argv=("--cmd", vfio.DEFAULT_GUEST_CMD),
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("cuda-parity-suite", err.getvalue())
+        self.assertEqual((report, qemu_ran, steps), (None, False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
 
     def test_lock_all_failure_publishes_hardware_refused_report(self) -> None:
         err = io.StringIO()

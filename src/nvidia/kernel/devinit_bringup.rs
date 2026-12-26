@@ -135,9 +135,7 @@ impl HeapBuf {
         let p = unsafe { nv_rs_clock_store_alloc(len) } as *mut u8;
         let ptr = NonNull::new(p)?;
         let mut buf = Self { ptr, len };
-        for b in buf.as_mut_slice().iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        nv_rs_core::le::idx::zero(buf.as_mut_slice());
         Some(buf)
     }
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {

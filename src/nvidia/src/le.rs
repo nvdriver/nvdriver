@@ -33,28 +33,28 @@ pub(crate) fn u64(bytes: &[u8], offset: usize) -> u64 {
 
 /// Bounds-checked little-endian reads for decoders that reject a short buffer:
 /// `None` when the value does not lie wholly inside `bytes`.
-pub(crate) mod get {
+pub mod get {
     /// The `N` bytes at `off`.
     #[inline]
-    pub(crate) fn array<const N: usize>(bytes: &[u8], off: usize) -> Option<[u8; N]> {
+    pub fn array<const N: usize>(bytes: &[u8], off: usize) -> Option<[u8; N]> {
         bytes.get(off..)?.first_chunk().copied()
     }
 
     /// Read a `u16` at `off`.
     #[inline]
-    pub(crate) fn u16(bytes: &[u8], off: usize) -> Option<u16> {
+    pub fn u16(bytes: &[u8], off: usize) -> Option<u16> {
         array(bytes, off).map(u16::from_le_bytes)
     }
 
     /// Read a `u32` at `off`.
     #[inline]
-    pub(crate) fn u32(bytes: &[u8], off: usize) -> Option<u32> {
+    pub fn u32(bytes: &[u8], off: usize) -> Option<u32> {
         array(bytes, off).map(u32::from_le_bytes)
     }
 
     /// Read a `u64` at `off`.
     #[inline]
-    pub(crate) fn u64(bytes: &[u8], off: usize) -> Option<u64> {
+    pub fn u64(bytes: &[u8], off: usize) -> Option<u64> {
         array(bytes, off).map(u64::from_le_bytes)
     }
 }
