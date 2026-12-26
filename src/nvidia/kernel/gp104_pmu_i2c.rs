@@ -2905,7 +2905,7 @@ mod tests {
                 assert!(rec.wpr_owned());
                 assert!(rec.wpr_unresolved());
                 {
-                    let mut guard = lease.lock_register_io().unwrap();
+                    let guard = lease.lock_register_io().unwrap();
                     guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
                 }
                 lease.release_gp104_recovery_if_clean();
