@@ -18,6 +18,7 @@ MOCK = r'''
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
@@ -38,11 +39,13 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { u32 pitches[4]; struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { u32 pitches[4]; struct drm_gem_object *obj[4]; struct { u32 id; } base; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { int prepared; };
+struct nv_rs_kms_memory { int prepared; u8 no_scanout; u32 rm_ctxdma_handle; };
+#define READ_ONCE(x) (x)
+#define smp_load_acquire(p) (*(p))
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
@@ -51,9 +54,10 @@ struct nv_rs_drm_device {
 };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
-struct drm_plane { int type; struct drm_device *dev; };
+struct drm_plane { int type; struct drm_device *dev; struct { u32 id; } base; };
 struct drm_crtc_state { int unused; };
 struct drm_plane_state { void *crtc; struct drm_framebuffer *fb; unsigned int crtc_w, crtc_h; u32 src_x, src_y, src_w, src_h; };
+#define pr_warn_ratelimited(...) ((void)0)
 typedef struct { struct drm_plane_state plane; struct drm_crtc_state crtc; } nv_rs_drm_atomic_state_t;
 static int mock_prepare_scanout_rc = 0;
 static int mock_prepare_scanout_calls = 0;

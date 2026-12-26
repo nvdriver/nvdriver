@@ -19,6 +19,8 @@ struct module;
 #define NV_RS_KMS_MAX_CONNECTORS  16
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
+/* Video memory in the static BAR1 window or nothing: its CPU mapping survives a suspend. */
+#define NV_RS_KMS_ALLOC_STATIC_BAR1  (1U << 30)
 #define NV_RS_KMS_ELD_MAX_BYTES    96U
 
 /* Exact 580.178.04 /dev/nvidia-modeset ioctl wrapper (nvkms-ioctl.h). */
@@ -308,6 +310,9 @@ struct nv_rs_kms_ops {
 	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
+	/* Gives vidmem a BAR1 address (`bar1_phys`, maybe an arena `bar1_cookie`) before a
+	 * CPU mapping; 0 when it has one. */
+	int (*map_bar1)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
@@ -352,7 +357,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      9U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

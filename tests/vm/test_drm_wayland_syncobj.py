@@ -2267,6 +2267,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
             [
                 extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
+                extract_function(source, "static bool kms_alloc_bind_ctxdma("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static void kms_zap_mem_bar1_revokers("),
@@ -2278,6 +2279,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),
+                extract_function(source, "static int kms_scanout_refuse_locked("),
                 extract_function(source, "static int kms_prepare_scanout("),
             ]
         )
@@ -2312,6 +2314,13 @@ typedef uint64_t u64;
 #define NV_KMS_H_CORE_CH 0x80020U
 #define NV_KMS_H_WIN_CH_BASE 0x80030U
 #define NV_KMS_H_FB_MEM_BASE 0x90000U
+#define pr_warn_ratelimited(...) ((void)0)
+static inline int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
+{
+    (void)fmt;
+    return rc;
+}
+#define kms_fail(rc, fmt, ...) nv_rs_test_kms_fail((rc), (fmt), ##__VA_ARGS__)
 #define NV_KMS_H_FB_CTX_BASE 0xa0000U
 
 #define container_of(ptr, type, member) \
@@ -2472,10 +2481,6 @@ static int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
     out->pte_kind = 6;
     return 0;
 }
-static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, u64 *out_cookie) {
-    (void)gpu_id; (void)off; (void)size; (void)out_phys; (void)out_cookie;
-    return -1;
-}
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
 static int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
@@ -2605,13 +2610,31 @@ int run_tests(void) {
         kms_free_memory(&dev, bad_vram);
     }
 
-    /* !is_vidmem no-ops with 0 */
+    /* sysmem now gets a ContextDma attempt; a successful bind is scannable */
     query_rm_mem_rc = -1;
     {
         struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 998, 65536ULL, 0);
         query_rm_mem_rc = 0;
         if (!sysm) return 14;
-        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle != 0U) return 15;
+        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->rm_ctxdma_handle == 0U ||
+            sysm->no_scanout != 0)
+            return 15;
+        kms_free_memory(&dev, sysm);
+    }
+
+    /* sysmem missing an RM handle: ADDFB2 succeeds and the plane check refuses it */
+    query_rm_mem_rc = -1;
+    {
+        struct nv_rs_kms_memory *sysm = kms_import_memory_fd(&dev, 996, 65536ULL, 0);
+        u32 saved_rm;
+        query_rm_mem_rc = 0;
+        if (!sysm) return 48;
+        saved_rm = sysm->rm_mem_handle;
+        sysm->rm_mem_handle = 0;
+        if (kms_prepare_scanout(&dev, sysm) != 0 || sysm->no_scanout != 1 ||
+            sysm->rm_ctxdma_handle != 0U)
+            return 49;
+        sysm->rm_mem_handle = saved_rm;
         kms_free_memory(&dev, sysm);
     }
 
@@ -2773,9 +2796,12 @@ int run_tests(void) {
                 extract_function(source, "static void nv_rs_gem_vunmap("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext("),
+                extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms("),
+                extract_function(source, "static int nv_rs_kms_mem_bar1("),
                 extract_function(source, "static bool nv_rs_has_window("),
                 extract_function(source, "static bool nv_rs_is_fbdev_ttm_client("),
                 extract_function(source, "static bool nv_rs_fbdev_mem_needs_sysmem("),
+                extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_user_dumb("),
                 extract_function(source, "static int nv_rs_dumb_create("),
             ]
         )
@@ -2803,6 +2829,7 @@ typedef unsigned int pgprot_t;
 #define VM_MAP 0x4U
 #define PAGE_KERNEL 0U
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
+#define NV_RS_KMS_ALLOC_STATIC_BAR1 (1U << 30)
 #define DRM_FBDEV_TTM_DRIVER_OPS 1
 #define NV_RS_HAVE_DRM_IOSYS_MAP 1
 #define READ_ONCE(x) (x)
@@ -3067,13 +3094,13 @@ static struct nv_rs_kms_memory *mock_kms_alloc_memory(
     if (create_calls < 4)
         last_create_flags[create_calls] = flags;
     create_calls++;
-    if (mock_first_alloc_enomem && flags == 0U)
+    if (mock_first_alloc_enomem && !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM))
         return NULL;
     m = calloc(1, sizeof(*m));
     mutex_init(&m->bar1_lock);
     m->size = size;
     m->page_count = (u32)(size >> 12);
-    if (mock_bar1_exhausted_first_try && flags == 0U) {
+    if (mock_bar1_exhausted_first_try && !(flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM)) {
         /* Simulate BAR1-exhausted fallback to non-contiguous sysmem. */
         m->is_vidmem = 0;
         m->pages = mock_pages_arr;
@@ -3102,10 +3129,18 @@ static void mock_kms_free_memory(struct nv_rs_kms_device *kms,
     live_kms_mems--;
 }
 
+static int mock_kms_map_bar1(struct nv_rs_kms_device *kms, struct nv_rs_kms_memory *m) {
+    (void)kms;
+    m->bar1_phys = 0xe0000000ULL;
+    return 0;
+}
+
 static struct {
+    int (*map_bar1)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
     struct nv_rs_kms_memory *(*alloc_memory)(struct nv_rs_kms_device *, u64, u8, u8, u32);
     void (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
 } nv_kms = {
+    .map_bar1 = mock_kms_map_bar1,
     .alloc_memory = mock_kms_alloc_memory,
     .free_memory = mock_kms_free_memory,
 };
@@ -3209,7 +3244,7 @@ int run_fbdev_ttm_tests(void) {
     nv_dev.dev = &dev;
 
     /* 1. 3840x1080x32 (16.58 MiB > MAX_PAGE_ORDER) in-kernel fbdev client allocates
-     *    BAR1 VIDMEM (flags=0, is_fbdev_client=true) without FORCE_SYSMEM. */
+     *    BAR1 VIDMEM (static window, is_fbdev_client=true) without FORCE_SYSMEM. */
     memset(&args, 0, sizeof(args));
     args.width = 3840;
     args.height = 1080;
@@ -3218,7 +3253,7 @@ int run_fbdev_ttm_tests(void) {
     if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 1;
     fb_gem = last_created_gem;
     if (!fb_gem || create_calls != 1) return 2;
-    if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 3;
+    if (last_create_flags[0] != NV_RS_KMS_ALLOC_STATIC_BAR1 || !last_create_fbdev[0]) return 3;
     if (args.pitch != 15360U || args.size != 16588800ULL) return 4;
     if (!fb_gem->is_fbdev_client || !fb_gem->kms_mem->is_vidmem) return 5;
 
@@ -3303,7 +3338,7 @@ int run_fbdev_ttm_tests(void) {
     mock_bar1_exhausted_first_try = false;
     fb_gem = last_created_gem;
     if (!fb_gem || create_calls != 2) return 25;
-    if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 26;
+    if (last_create_flags[0] != NV_RS_KMS_ALLOC_STATIC_BAR1 || !last_create_fbdev[0]) return 26;
     if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
         return 27;
     if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 27;
@@ -3341,7 +3376,8 @@ int run_fbdev_ttm_tests(void) {
     drm_gem_object_put(&last_created_gem->base);
 
     /* 8. An initial -ENOMEM (e.g. VRAM-specific setup returning NULL) retries with
-     *    NV_RS_KMS_ALLOC_FORCE_SYSMEM for kernel clients, while userspace returns -ENOMEM. */
+     *    NV_RS_KMS_ALLOC_FORCE_SYSMEM for kernel clients; userspace tries any video memory
+     *    before the system memory. */
     reset_create_tracking();
     mock_first_alloc_enomem = true;
     memset(&args, 0, sizeof(args));
@@ -3351,7 +3387,7 @@ int run_fbdev_ttm_tests(void) {
     if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 34;
     fb_gem = last_created_gem;
     if (!fb_gem || create_calls != 2 || revoker_calls != 1) return 35;
-    if (last_create_flags[0] != 0U) return 36;
+    if (last_create_flags[0] != NV_RS_KMS_ALLOC_STATIC_BAR1) return 36;
     if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1] ||
         !fb_gem->is_fbdev_client)
         return 37;
@@ -3364,8 +3400,11 @@ int run_fbdev_ttm_tests(void) {
     args.width = 1024;
     args.height = 768;
     args.bpp = 32;
-    if (nv_rs_dumb_create(&user_fp, &dev, &args) != -ENOMEM || create_calls != 1)
+    if (nv_rs_dumb_create(&user_fp, &dev, &args) != 0 || create_calls != 3 ||
+        last_create_flags[0] != NV_RS_KMS_ALLOC_STATIC_BAR1 || last_create_flags[1] != 0U ||
+        last_create_flags[2] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || last_created_gem->is_fbdev_client)
         return 40;
+    drm_gem_object_put(&last_created_gem->base);
     mock_first_alloc_enomem = false;
 
     /* 9. Non-fbdev_ttm in-kernel DRM clients (e.g. drm_log: filp == NULL, but
@@ -3405,7 +3444,7 @@ int run_fbdev_ttm_tests(void) {
     mock_bar1_exhausted_with_ctxdma = false;
     fb_gem = last_created_gem;
     if (!fb_gem || create_calls != 2) return 47;
-    if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 48;
+    if (last_create_flags[0] != NV_RS_KMS_ALLOC_STATIC_BAR1 || !last_create_fbdev[0]) return 48;
     if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
         return 49;
     if (fb_gem->kms_mem->is_vidmem || !fb_gem->fbdev_sgt || dma_mapped_count != 1)
