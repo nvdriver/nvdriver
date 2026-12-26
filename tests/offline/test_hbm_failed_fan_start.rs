@@ -205,7 +205,7 @@ fn retained_clock_recovers_waits_and_keeps_baseline() {
     runtime_hbm_teardown(&mut r, &mut s); assert!(!UNKNOWN.get() && r.gpu.coeff[0] == STOCK);
     // Unconfirmed precharge and failed fan starts make zero writes and keep retained + unknown
     // until a later confirmed start restores STOCK first.
-    let mut r = failed_restore(); r.gpu.boot0 = BOOT0_GV100;
+    let mut r = failed_restore(); (r.gpu.boot0, _) = (BOOT0_GV100, REQUESTED.set(0));
     for goes_on in [true, false] {
         let (mut s, _) = runtime_hbm_startup(&mut r, goes_on, false);
         assert!(!hbm_work_allowed(&s, &r, &mut Ok(())));

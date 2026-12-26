@@ -52,7 +52,7 @@ class HbmFailedFanStartTests(unittest.TestCase):
         self.assertIn("hbm_verified,", runtime[check:start])
         self.assertLess(runtime.index("let hbm_verified = tick_aux.hbm_session.is_clock_verified("), check)
         self.assertIn("&& io.registers.retained_gv100_hbm().is_none();", runtime)
-        self.assertIn("let precharged = goes_on && runtime_hbm_precharge(io, (xve_id >> 16) as u16);", BRINGUP_RS.read_text(encoding="utf-8"))
+        self.assertIn("let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));", BRINGUP_RS.read_text(encoding="utf-8"))
         self.assertLess(start, runtime.index("crate::bar1_bringup::run_runtime_hold("))
 
 

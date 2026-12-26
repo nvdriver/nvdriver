@@ -5171,7 +5171,7 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
-    let precharged = goes_on && runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
