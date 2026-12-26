@@ -2233,7 +2233,7 @@ a new entry starts at SD-26.
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`).
 - **Status:** open.
 
-### SD-241: BAR1 kernel `vmap` is restricted to `drm_fbdev_ttm`, refuses PRIME export, and retries forced system memory on `-ENOMEM`, dynamic BAR1, or other kernel clients
+### SD-241: BAR1 kernel `vmap` is restricted to `drm_fbdev_ttm`, refuses PRIME export, and retries forced system memory on `-ENOMEM`, dynamic BAR1 (except window classes before `C97E`), or other kernel clients
 - **Stock:** in 580.178.04 `nvidia-drm-drv.c:2074-2078` and `nvidia-drm-gem-nvkms-memory.c:194-209, 325-387` (and
   620.85.02), `nv_drm_dumb_create` allocates every dumb buffer with `useVideoMemory = nv_dev->hasVideoMemory`, maps a
   persistent write-combined BAR1 pointer (`pWriteCombinedIORemapAddress`) up front (failing `nv_drm_dumb_create`
@@ -2244,20 +2244,29 @@ a new entry starts at SD-26.
   whose damage worker copies from a `vzalloc` shadow buffer via transient `vmap_local`/`vunmap_local` pairs) is tagged
   `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
   in-flight blits to drain before `iounmap`, and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation
-  returns `-ENOMEM`, lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or returns unscannable system memory.
+  returns `-ENOMEM` or unscannable system memory. Video memory behind a dynamic BAR1 window (`bar1_cookie != 0`) is
+  kept with a window channel class before `C97E`, as in stock, and exchanged for system memory from `C97E` on and
+  without window channels. A suspend or runtime teardown revokes a dynamic window for good: every later draw of a
+  console behind one fails, the first with a kernel warning (`drm_WARN_ONCE`, which taints the kernel), and what the
+  video memory holds after a resume is not known. The window (about 33 MiB at 3840x2160) stays taken as long as the
+  buffer exists, also under a compositor; stock keeps its mapping as long. When no video memory with a window can be
+  had, and for other in-kernel clients, system memory is still the fallback before `C97E`.
   Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
   with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
   system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
   single-segment DMA mapping (`fbdev_sgt`) cannot be built.
 - **Why:** prevents untrusted or persistent kernel BAR1 mappings from outliving BAR1 revocation or GPU hot-unplug (#1525)
-  and keeps the fbdev console working across suspend/resume on small-BAR1 GPUs and above `MAX_PAGE_ORDER` on static-BAR1
-  GPUs.
+  and keeps the fbdev console working across suspend/resume where display can read system memory, and above
+  `MAX_PAGE_ORDER` in video memory. On an RTX 2080 (TU104, `C57E`) with 256 MiB BAR1 the display refused every
+  window update of a system memory console (Xid 56, `CMDre 1 0x200 1 5 0x1d`) and the screen stayed black. `C37E` and
+  `C67E` follow stock here; neither was tested.
 - **Stock's likely reason:** Guess: stock assumes a GPU is not hot-unplugged or BAR1-revoked while a PRIME or kernel
   `vmap` consumer holds `pWriteCombinedIORemapAddress`.
 - **Suspect it when:** a non-`fbdev_ttm` kernel DRM client (e.g. `drm_log`) or a `C97E+` forced-sysmem fallback fails
   `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
-  buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
-  (`bar1_cookie != 0`).
+  buffer receives `-EOPNOTSUPP` on kernel `vmap`, `drm_fbdev_ttm` falls back to system memory on a `C97E+` small-BAR1
+  GPU (`bar1_cookie != 0`), or the console of an older small-BAR1 GPU no longer changes after a resume
+  (`Damage blitter failed: ret=-19`).
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
   `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
   `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).

@@ -3313,22 +3313,51 @@ int run_fbdev_ttm_tests(void) {
     nv_rs_gem_vunmap(&fb_gem->base, &map1);
     drm_gem_object_put(&fb_gem->base);
 
-    /* 7. A dynamic BAR1 window goes at suspend and is not mapped again: the
-     *    in-kernel client's buffer is re-made in system memory and remains non-exportable. */
-    reset_create_tracking();
+    /* 7. A dynamic BAR1 window goes at suspend and is not mapped again. Display with a window class
+     *    before C97E cannot scan out system memory, so there the in-kernel client's buffer stays in
+     *    video memory behind that window and can be drawn to until the window is revoked. */
     mock_dynamic_bar1 = true;
-    memset(&args, 0, sizeof(args));
-    args.width = 1024;
-    args.height = 768;
-    args.bpp = 32;
-    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 28;
-    fb_gem = last_created_gem;
-    if (!fb_gem || create_calls != 2) return 29;
-    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
-        return 30;
-    if (fb_gem->kms_mem->is_vidmem) return 31;
-    if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 31;
-    drm_gem_object_put(&fb_gem->base);
+    for (u32 i = 0; i < 2U; i++) {
+        nv_dev.caps.window_channel_class = i == 0U ? 0xc57eU : 0xc67eU;
+        reset_create_tracking();
+        memset(&args, 0, sizeof(args));
+        args.width = 1024;
+        args.height = 768;
+        args.bpp = 32;
+        if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 72;
+        fb_gem = last_created_gem;
+        if (!fb_gem || create_calls != 1 || !last_create_fbdev[0]) return 73;
+        if (!fb_gem->kms_mem->is_vidmem || fb_gem->kms_mem->bar1_cookie == 0U) return 74;
+        if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 75;
+        memset(&map1, 0, sizeof(map1));
+        if (nv_rs_gem_vmap_locked(fb_gem, &map1) != 0 || !map1.is_iomem) return 76;
+        nv_rs_gem_vunmap(&fb_gem->base, &map1);
+        int unmaps = iounmap_calls;
+        fb_gem->bar1_revoker.revoke(&fb_gem->bar1_revoker);
+        if (iounmap_calls != unmaps + 1) return 78;
+        if (fb_gem->fbdev_bar1_io != NULL || nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENODEV)
+            return 77;
+        drm_gem_object_put(&fb_gem->base);
+    }
+    /*    From C97E on, and without window channels, the buffer is re-made in system memory and
+     *    remains non-exportable. */
+    for (u32 i = 0; i < 2U; i++) {
+        nv_dev.caps.window_channel_class = i == 0U ? 0xc97eU : 0U;
+        reset_create_tracking();
+        memset(&args, 0, sizeof(args));
+        args.width = 1024;
+        args.height = 768;
+        args.bpp = 32;
+        if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 28;
+        fb_gem = last_created_gem;
+        if (!fb_gem || create_calls != 2) return 29;
+        if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
+            return 30;
+        if (fb_gem->kms_mem->is_vidmem) return 31;
+        if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 31;
+        drm_gem_object_put(&fb_gem->base);
+    }
+    nv_dev.caps.window_channel_class = 0xc67eU;
     /*    A userspace dumb buffer keeps its video memory. */
     reset_create_tracking();
     memset(&args, 0, sizeof(args));
