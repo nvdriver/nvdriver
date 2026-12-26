@@ -16124,7 +16124,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_memory_report(gpu_id: u32, pid: u32, out: *
                 base: v.base,
                 last: v.last,
             });
-            let stats = video.and_then(|region| node.classes.memory.video_heap_stats(gpu_id, region).ok());
+            let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+            let stats = video.and_then(|region| {
+                node.classes
+                    .memory
+                    .video_heap_stats_with_base_and_engine(engine, gpu_id, region)
+                    .ok()
+                    .map(|(used, largest_free, _)| (used, largest_free))
+            });
             let Some(report) = legacy_memory_report(facts.vram_total_bytes, video, stats) else {
                 return false;
             };
