@@ -20,6 +20,7 @@ FUNCTIONS = [
     "pmu_write_group",
     "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
+    "pmu_tick_is_short",
     "pmu_power_read_blocked",
     "pmu_power_read",
     "pmu_check_input_limits",

@@ -2851,12 +2851,12 @@ a new entry starts at SD-26.
   does the key start it at init (`0x5e5922`, `0x5e5987`). No other sender was found in the RM's own init.
 - **nvdriver:** `runtime_pmu_fan_status` sends the same query once a second from the runtime worker while the PMU's fan
   control is confirmed, and keeps the last answer. A failed query replaces it. It is the last thing that a tick does,
-  after the clock is set and the readings are published: a query without an answer holds the worker once for the
-  default RM timeout. While any PMU request that timed out has no answer, also one for the voltage
-  or the power, queries are refused with 0x63: they would fill the queue in about 14 s, and then each one would hold
-  the worker. No query goes to a halted PMU, after the fan close, or to a board without a fan session. On a board whose
-  PMU took the power tables, a tick with too little time left for a power read (SD-47) skips the query too and keeps
-  the last answer.
+  after the clock is set and the readings are published: a query without an answer holds the worker once, for the
+  default RM timeout or until 4 s after the start of the tick, whichever ends first. A GR reset or an HSHUB update waits
+  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. While
+  any PMU request that timed out has no answer, also one for the voltage or the power, queries are refused with 0x63:
+  they would fill the queue in about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after
+  the fan close, or to a board without a fan session.
 - **Stricter than stock:** a reply that is not complete and clean gives no speed (SD-28); stock takes the row if the
   status is 0. A row whose type is not the one that was set gives none either; stock copies the type byte unchecked
   (`0x464a0a`). A reply with a bad checksum or unexpected message number gives back the queue slot but keeps the fan
@@ -2866,7 +2866,7 @@ a new entry starts at SD-26.
   while ticks skip the query, and the query cannot interrupt a voltage or power step.
 - **Stock's likely reason:** its control calls take the GPU lock and send PMU commands themselves.
 - **Suspect it when:** a trace of the PMU queue has a class 0x16 copy-out command every second, or a fan speed is a
-  second old, or older after a start that missed its voltage raise (SD-47). Stage 13 of the PMU power log has the
+  second old, or older if the PMU takes more than 2 s for the other answers of a tick. Stage 13 of the power log has the
   status of the first query and of each change. Or a board with input limits stays at 555 MHz under load: no power is
   read while a fan query has no answer (SD-186).
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_fan_status`, `pmu_fan_cooler_status`), comment `stock

@@ -1641,6 +1641,10 @@ const DETACH: [u8; 4] = [0x0f, 1, 0, 0];
 const FAN_STATUS: [u8; 4] = [0x12, 0, 0x16, 1];
 const NO_FAN_CONTROL: u32 = pmu_fbq::INVALID_STATE.0;
 
+fn fan_queries(io: &PmuIo<'_, '_>) -> usize {
+    io.posts.iter().filter(|post| post.command == FAN_STATUS).count()
+}
+
 fn fan_row(kind: u8, rpm: u32) -> [u8; 0x30] {
     let mut row = [0xeeu8; 0x30];
     row[0] = kind;
@@ -1742,22 +1746,48 @@ fn the_tick_asks_for_the_fan_state_once_a_second_if_it_has_the_time() {
         // The raise of the start does not land, so each tick has one deadline for all its PMU waits.
         io.set_lands = Some((693_750, 160));
         let mut run = started(io, 750_000);
-        let queries = |io: &PmuIo<'_, '_>| io.posts.iter().filter(|post| post.command == FAN_STATUS).count();
-        let before = queries(io);
+        let before = fan_queries(io);
         seconds(io, &mut run, 3);
-        assert_eq!(queries(io), before + 3);
+        assert_eq!(fan_queries(io), before + 3);
         // The power read of each tick is answered, but leaves too little time for the query.
         run.p0_state.start_volt_tries = 0;
         io.reply_ns = Some(5 * S / 2);
         seconds(io, &mut run, 1);
-        assert_eq!(queries(io), before + 3);
+        assert_eq!(fan_queries(io), before + 3);
         io.reply_ns = None;
         seconds(io, &mut run, 1);
-        assert_eq!(queries(io), before + 4);
+        assert_eq!(fan_queries(io), before + 4);
         // The query itself notices a PMU that has halted.
         io.registers.cpuctl.set(0x10);
         runtime_pmu_fan_status(io);
         assert!(io.state.transport.borrow().has_failed());
+    });
+}
+
+/// A GR reset waits 5 s for the thread of the tick, so two slow answers in one tick must not take longer. The start of
+/// this test is clean and gives the rest of the tick no deadline.
+#[test]
+fn the_fan_query_ends_four_seconds_after_the_start_of_its_tick() {
+    with_running_fan(|io| {
+        clock::NS.set(0);
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        let mut run = started(io, 750_000);
+        seconds(io, &mut run, 1);
+        assert!(run.volt_raised && run.p0_state.tick_budget().is_none());
+        // (power read, fan query, longest tick, queries): no query with 2 s or less left, or one that is cut short.
+        for (power, fan, longest, sent) in [(21, 1, 21, 0), (15, 20, 35, 1), (15, 39, 40, 1)] {
+            (io.power_reply_ns, io.reply_ns) = (Some(power * S / 10), Some(fan * S / 10));
+            let before = fan_queries(io);
+            let took = (0..5).map(|_| tick_once(io, &mut run)).max().unwrap();
+            assert_eq!((took, fan_queries(io) - before), (longest * S / 10, sent), "{power} {fan}");
+        }
+        // The same without power tables, where only the voltage steps can take the time.
+        *io.state.status_shape.borrow_mut() = None;
+        for (left_us, short) in [(POWER_READ_US, true), (POWER_READ_US + 1, false)] {
+            io.state.budget.replace(Some(level_guard::Budget::lasting(clock::NS.get(), left_us)));
+            assert_eq!((pmu_tick_is_short(io), pmu_power_read_has_no_time(io)), (short, false), "{left_us}");
+        }
     });
 }
 
