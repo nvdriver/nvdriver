@@ -4677,13 +4677,15 @@ impl Ga10xGpu {
     /// Allocates what GSP-RM saves itself into, and what [`Self::sleep_register`] needs.
     #[inline(never)]
     fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<ga10x_gsp::HeapRequest, i32> {
+        use nv_rs_core::gpu::gsp_sleep;
         let [client, device, _] = ids;
-        // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported
-        let mut store = [0u8; 80];
-        if gcoff && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
+        // stock saves the store when RTD3 GCOFF is supported
+        let mut store = [0u8; gsp_sleep::COMPBIT_STORE_MAX_BYTES];
+        let store = gsp_sleep::compbit_store_bytes(self.gmc()).and_then(|bytes| store.get_mut(..bytes)).ok_or(EINVAL)?;
+        if gcoff && self.rm_control_with_copyback(client, device, gsp_sleep::CMD_COMPBIT_STORE_INFO, store)? != (0, true) {
             return Err(EIO);
         }
-        let comptag_bytes = fw::rd64(&store, 0).unwrap_or(0);
+        let comptag_bytes = gsp_sleep::compbit_store_size(store);
         if comptag_bytes >= 1 << 30 {
             return Err(EINVAL);
         }
@@ -4729,6 +4731,10 @@ impl Ga10xGpu {
 
     /// [`Self::sleep_allocate_gsp`] before the freeze.
     pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<ga10x_gsp::HeapRequest, i32> {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        if self.gsp.is_null() || !unsafe { (*self.gsp).sleep_supported() } {
+            return Err(EOPNOTSUPP);
+        }
         let i = &self.mem.info;
         self.sleep_allocate_gsp([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
     }
@@ -4800,19 +4806,28 @@ impl Ga10xGpu {
             Ok(request) => request,
             Err(e) => {
                 ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
-                return if e == EBUSY { Err(e) } else { Ok(()) };
+                if e == EBUSY {
+                    return Err(e);
+                }
+                self.sleep_release_gsp();
+                return Ok(());
             }
         };
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
-        if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request) != Ok(0) {
+        let kept = unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request);
+        if kept != Ok(0) {
+            let code = kept.map_or_else(|e| e as u64, u64::from);
+            ga10x_gsp::error(self.pci, b"sleep self-test: object not made, skipped (status or errno)\0", code, 0, 0, 0);
             // the reply may be what was lost
             let _ = self.rm_free(info.client, info.subdevice, KEPT);
+            self.sleep_release_gsp();
             return Ok(());
         }
         // SAFETY: as above
         let gsp = unsafe { &mut *self.gsp };
         gsp.sleep_unload()?;
         gsp.sleep_resume()?;
+        // with GMCAPI this is the driver's copy from the boot: there only KEPT shows that GSP-RM came back
         let after = self.static_info()?;
         let same = (after.client, after.device, after.subdevice, after.heap_base, after.heap_limit)
             == (info.client, info.device, info.subdevice, info.heap_base, info.heap_limit);
@@ -4825,7 +4840,12 @@ impl Ga10xGpu {
             0,
             0,
         );
-        if same && freed == Ok(0) { Ok(()) } else { Err(EIO) }
+        if same && freed == Ok(0) {
+            self.sleep_release_gsp(); // as stock at the end of a resume (`gpuPowerManagementResume`)
+            Ok(())
+        } else {
+            Err(EIO)
+        }
     }
 
     #[inline(never)]

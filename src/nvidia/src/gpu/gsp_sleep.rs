@@ -15,6 +15,29 @@ const SR_META_FLAGS: usize = 0xa0;
 pub const CMD_FBSR_INIT: u32 = 0x2080_0ac2;
 pub const FBSR_INIT_BYTES: usize = 24;
 
+/// `NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO`.
+pub const CMD_COMPBIT_STORE_INFO: u32 = 0x0080_1306;
+/// Room for its parameters in every release.
+pub const COMPBIT_STORE_MAX_BYTES: usize = 128;
+/// `cbcRegionSize`, which the GMCAPI releases added at the end.
+const COMPBIT_STORE_REGION_SIZE: usize = 80;
+
+/// The parameter size of [`CMD_COMPBIT_STORE_INFO`] in the release in effect: GSP-RM refuses any other.
+pub fn compbit_store_bytes(gmc: bool) -> Option<usize> {
+    use crate::rmapi::{abi::Abi, server};
+    let abi = if gmc { Abi::Gmc } else { Abi::R580 };
+    server::control_info_in(abi, CMD_COMPBIT_STORE_INFO).map(|m| m.param_size as usize)
+}
+
+/// The bytes that stock saves for the store (`memmgrStateLoad`): `cbcRegionSize`, before GMCAPI `Size`.
+pub fn compbit_store_size(params: &[u8]) -> u64 {
+    if params.len() > COMPBIT_STORE_REGION_SIZE {
+        le::u64(params, COMPBIT_STORE_REGION_SIZE)
+    } else {
+        le::u64(params, 0)
+    }
+}
+
 /// `NV2080_CTRL_GPU_SET_POWER_STATE_GPU_LEVEL_3` for a suspend, `_7` for a hibernation.
 const fn level(hibernate: bool) -> u32 {
     if hibernate {
@@ -112,6 +135,27 @@ pub fn set_resume_args(rm_args: &mut [u8], hibernate: bool) {
     le::set::array(rm_args, RM_ARGS_SR + 8, [1u8]);
 }
 
+/// The bytes of the arguments that the two functions below may change, from the start of the page.
+pub const RM_ARGS_BYTES: usize = 0x60;
+
+/// [`set_resume_args`] for `GSP_ARGUMENTS_CACHED` of the GMCAPI releases (620.85.02 `kgspPopulateGspRmInitArgs_IMPL`
+/// with `pGspInitArgs`): the PM transition is the only flag, so the stack is not in DMEM as on a normal boot.
+pub fn set_resume_args_gmc(rm_args: &mut [u8], hibernate: bool) {
+    use crate::gpu::gsp_gmc::rm_args as at;
+    le::set::u64(rm_args, at::flags(), at::flag_in_pm_transition());
+    le::set::u32(rm_args, at::sr_init(), level(hibernate));
+    le::set::u32(rm_args, at::sr_init() + 4, resume_flags(hibernate));
+}
+
+/// `GmcApiGspSuspendParams.flags` for a sleep: `PM_TRANSITION`, and `HIBERNATE` for a hibernation.
+pub const fn gmc_suspend_flags(hibernate: bool) -> u64 {
+    if hibernate {
+        1 | 1 << 2
+    } else {
+        1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +249,52 @@ mod tests {
         assert_eq!((le::u32(&p, 0), le::u32(&p, 4), p[8]), (0xc1, 0xcaf, 1));
         assert!(p[9..16].iter().all(|&b| b == 0));
         assert_eq!(le::u64(&p, 16), 0xab_cdef_0000);
+    }
+
+    #[test]
+    fn requests_have_the_size_each_release_wants() {
+        use crate::profile::{set_thread_override, PROFILES};
+        assert_eq!(compbit_store_bytes(false), Some(80), "580");
+        for p in PROFILES {
+            set_thread_override(Some(Some(p)));
+            // another size: check where `cbcRegionSize` is
+            assert_eq!(compbit_store_bytes(true), Some(88), "{}", p.version);
+            let init = p.tables.methods.iter().find(|m| m.id == CMD_FBSR_INIT);
+            assert_eq!(
+                init.map(|m| m.param_size as usize),
+                Some(FBSR_INIT_BYTES),
+                "{}",
+                p.version
+            );
+        }
+        set_thread_override(None);
+        let mut params = [0; 88];
+        le::set::u64(&mut params, 0, 5);
+        le::set::u64(&mut params, 80, 7);
+        assert_eq!(
+            (
+                compbit_store_size(&params[..80]),
+                compbit_store_size(&params)
+            ),
+            (5, 7)
+        );
+    }
+
+    #[test]
+    fn gmc_resume_args_set_only_the_flags_and_the_level() {
+        use crate::gpu::gsp_gmc::rm_args as at;
+        let mut args = [0x77; RM_ARGS_BYTES];
+        set_resume_args_gmc(&mut args, false);
+        assert_eq!(le::u64(&args, at::flags()), 1, "no stack in DMEM");
+        assert_eq!(
+            (
+                le::u32(&args, at::sr_init()),
+                le::u32(&args, at::sr_init() + 4)
+            ),
+            (3, 8)
+        );
+        assert_eq!(args.iter().filter(|&&b| b != 0x77).count(), 16);
+        assert_eq!((gmc_suspend_flags(false), gmc_suspend_flags(true)), (1, 5));
     }
 
     #[test]
