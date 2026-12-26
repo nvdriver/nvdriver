@@ -141,6 +141,7 @@ unsafe extern "C" {
         cfg1: u32,
         cfg2: u32,
     );
+    fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
 }
 
 static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
@@ -472,7 +473,7 @@ fn serviced_fault_ring(on: bool) {
         // SAFETY: only queues the fault worker.
         unsafe { nv_rs_uvm_fault_poll_start() };
     } else if SERVICED_FAULT_RINGS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         == Ok(1)
     {
         // SAFETY: clears the worker's legacy reason; the worker never takes the RM API node lock blocking.
@@ -1146,6 +1147,10 @@ const GOLDEN_PAGEPOOL_SIZE: u64 = global_buffer_size(gr_global_buffers::pagepool
 )) as u64;
 const GOLDEN_CTX_VA: u64 = 0x1_0040_0000;
 const GOLDEN_ATTRIB_CB_VA: u64 = 0x1_0100_0000;
+const _: () = assert!(
+    GOLDEN_ATTRIB_CB_VA - GOLDEN_CTX_VA
+        == nv_rs_core::gpu::gp100_secure_boot::graphics::MAX_IMAGE_BYTES as u64
+);
 const GOLDEN_ATTRIB_CB_SIZE: u32 = global_buffer_size(gr_global_buffers::attribute_cb(
     &gr_global_buffers::GV100_FAMILY,
     GV100_TPCS_BEFORE_INIT,
@@ -13611,13 +13616,14 @@ impl Engine for LiveEnginePool {
         &mut self,
         gpu: u32,
     ) -> Option<&mut dyn nv_rs_core::rmapi::gpu::EvictionEngine> {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
-        }
         // Also while no copy can start (`copy_ready`): an earlier one may still hold memory that can go.
         let copies = crate::ga10x::get(gpu).is_some()
             || self.by_gpu(gpu).is_some_and(|e| e.arch_mode == EngineArchMode::VoltaGv100);
-        if copies && unsafe { nv_rs_rmapi_gtt_evict_enabled() } {
+        if !copies {
+            return None;
+        }
+        // SAFETY: `nv_rs_rmapi_gtt_evict_enabled` reads a read-mostly module parameter boolean from the C shim.
+        if unsafe { nv_rs_rmapi_gtt_evict_enabled() } {
             Some(self)
         } else {
             None
@@ -13685,6 +13691,11 @@ impl Engine for LiveEnginePool {
 
     fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
+    }
+
+    fn irq_line(&mut self, gpu: u32) -> Option<u32> {
+        let pci = self.by_gpu_mut(gpu)?.pci;
+        Some(crate::ga10x::Ga10xGpu::irq_for_pci(pci))
     }
 
     fn pex_lane_counters(&mut self, gpu: u32, params: &mut [u8]) -> NvStatus {
@@ -17740,7 +17751,7 @@ mod tests {
             0xa525ae3e, 0x8000004f, 0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
         ];
         let mock = MockPraminGuard::install();
-        let mut runlists = |chip: ChipId, pci_id: u32| {
+        let runlists = |chip: ChipId, pci_id: u32| {
             let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
             eng.arch_mode = EngineArchMode::Pascal(chip);
             for (index, word) in PTOP.into_iter().enumerate() {

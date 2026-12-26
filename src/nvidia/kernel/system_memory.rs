@@ -59,6 +59,8 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
         mut policy: Policy,
         constraints: Constraints,
     ) -> Result<Self, PrepareFailure<G>> {
+        // SAFETY: Caller upholds the `# Safety` contract above (`pci` is a live owned PCI token
+        // retained across `LinuxDma::from_owned_pci`), and null/zero arguments are rejected below.
         unsafe {
             // Never accept a caller's assertion that hardware is ready.
             policy.ready = false;
@@ -145,11 +147,14 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
             // memcpy lowering, which Linux modules cannot relocate safely.
             let mut params = Params([0; 128]);
             for (i, byte) in params.0.iter_mut().enumerate() {
+                // SAFETY: `bytes.len() == 128` was checked above and `i < 128`, so
+                // `bytes.as_ptr().add(i)` is valid and readable for one `u8`.
                 *byte = unsafe { core::ptr::read_volatile(bytes.as_ptr().add(i)) };
             }
             let pool = self.pool.as_mut().ok_or(NvStatus(0x40))?;
             let result = pool.allocate(self.root, self.parent, self.object, &mut params, policy);
             for (destination, source) in bytes.iter_mut().zip(params.0.iter()) {
+                // SAFETY: `destination` is a valid exclusive `&mut u8` inside `bytes`.
                 unsafe {
                     core::ptr::write_volatile(destination, *source);
                 }
@@ -233,7 +238,8 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
         }
         self.gpu.close()?;
         self.closed = true;
-        // All resources are gone; never access gpu again once closed is true.
+        // SAFETY: All DMA resources and `self.gpu.close()` succeeded above, and `self.closed` is
+        // set to `true` so `self.gpu` will never be accessed or dropped again.
         unsafe {
             ManuallyDrop::drop(&mut self.gpu);
         }

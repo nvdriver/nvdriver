@@ -32,6 +32,12 @@ pub const CLIENT_BUCKET_COUNT: u32 = 0x400;
 /// Generated resource handles: RsClient+0xa0 (start) and +0xa4 (count).
 pub const RESOURCE_HANDLE_BASE: u32 = 0xcaf0_0000;
 pub const RESOURCE_HANDLE_COUNT: u32 = 0x0008_0000;
+
+/// The handle for one value of a client's generator.
+const fn picked_handle(generator: u32) -> u32 {
+    RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT
+}
+
 /// Range a caller may not choose handles from: RsClient+0xa8..=+0xb0, set by the RmClient
 /// constructor `_nv054356rm` through `_nv019566rm(client, 0xc9f00000, 0x80000)`.
 pub const RESTRICTED_FIRST: u32 = 0xc9f0_0000;
@@ -266,9 +272,14 @@ pub enum ControlPlan {
 /// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
 /// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
 /// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
+/// `ThirdPartyP2P` (`0x503c`) inherits `resCanCopy_IMPL` as well (580.178.04 `g_third_party_p2p_nvoc.c:483`).
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
-        || super::channel::is_gr_class(class)
+    use super::gpu::CLASS_DEBUGGER;
+    use super::vaspace::CLASS_THIRD_PARTY_P2P;
+    matches!(
+        class,
+        0xc639 | 0xc640 | 0x9010 | CLASS_DEBUGGER | CLASS_THIRD_PARTY_P2P
+    ) || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
@@ -2247,7 +2258,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             gpus_overflow: false,
         });
         if params.len() >= 4 {
-            params[..4].copy_from_slice(&handle.to_le_bytes());
+            crate::le::idx::put_u32(params, 0, handle);
         }
         status::OK
     }
@@ -2258,7 +2269,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let mut generator = client.generator;
         let mut first = None;
         let result = loop {
-            let handle = RESOURCE_HANDLE_BASE + generator % RESOURCE_HANDLE_COUNT;
+            let handle = picked_handle(generator);
             generator = generator.wrapping_add(1);
             if !self.object_exists(client.handle, handle) {
                 break Ok(handle);
@@ -2273,6 +2284,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             entry.generator = generator;
         }
         result
+    }
+
+    /// Gives `handle`, which [`Self::alloc`] picked for a failed request of `client`, to the client's next request.
+    /// Not when a number was used since then: that one may name a live object.
+    pub fn take_back_handle(&mut self, client: u32, handle: u32) {
+        if let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        {
+            let last = entry.generator.wrapping_sub(1);
+            if picked_handle(last) == handle {
+                entry.generator = last;
+            }
+        }
     }
 
     /// `NV_ESC_RM_ALLOC` after the dispatcher. `pointer_nonnull` says whether the caller
@@ -2294,9 +2319,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if params.len() != expected {
-            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
-            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
-            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends the 376-byte
+            // `NV_CHANNEL_ALLOC_PARAMS` (it added `hHandleVASpace`), which the GSP route translates
+            // into this table's 368-byte struct after the handle is placed here; the extra 8 bytes
+            // are never read as R580 fields.
             let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
                 && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
             if !r620_channel {
@@ -2452,7 +2478,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             let mut tries = 0;
             let found = loop {
-                let candidate = RESOURCE_HANDLE_BASE + generator.get() % RESOURCE_HANDLE_COUNT;
+                let candidate = picked_handle(generator.get());
                 generator.set(generator.get().wrapping_add(1));
                 let used = candidate == handle
                     || list[..used_count].iter().any(|&(ph, _, _)| ph == candidate)
@@ -3478,20 +3504,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // It checks the lists of these two at the same place, for the same callers.
-        let count = match request.cmd {
-            ctrl_ext3::CMD_GPU_0123 => Some(0),
-            ctrl_ext3::CMD_GPU_0124 => Some(4),
+        // It checks the lists of these three at the same place, for the same callers. Each row has the place of the
+        // count and the bytes of an entry.
+        let list = match request.cmd {
+            ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
+            ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
+            ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
             _ => None,
         };
-        if let (Some(count), 16) = (count, params.len()) {
+        if let (Some((count, entry_bytes)), 16) = (list, params.len()) {
             let count = crate::le::idx::u32(params, count);
             let list = crate::le::idx::u64(params, 8);
             let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-                // stock divergence SD-124: `Node::nested_plan` does not map a longer list.
-                list != 0 && count > abi::EMBEDDED_WORDS_MAX
+                // stock divergence SD-124: `Node::nested_plan` does not map a longer list of words. The list of
+                // encoder sessions is never mapped.
+                entry_bytes == 4 && list != 0 && count > abi::EMBEDDED_WORDS_MAX
             } else {
-                abi::embedded_words_refused(count, list)
+                abi::embedded_entries_refused(count, list, entry_bytes)
             };
             if refused {
                 return status::INVALID_ARGUMENT;
@@ -3540,6 +3569,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
             client::CMD_RM_INSTANCE_ID => client::rm_instance_id(system, params),
             client::CMD_GPU_GET_VIDEO_LINKS => client::video_links(system, params),
+            client::CMD_GPU_GET_SVM_SIZE => client::svm_size(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
@@ -3581,7 +3611,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 if params.len() < 4 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                crate::le::idx::put_u32(params, 0, 0);
                 status::OK
             }
             client::CMD_PRIVILEGED_STATUS => self.privileged_status(caller, request.client, params),
