@@ -12102,7 +12102,16 @@ impl LiveEnginePool {
                 }
             }
         }
-        all_clean && !self.has_retained_recovery(gpu_id)
+        all_clean && !self.has_retained_recovery(gpu_id) && !self.has_inbound_direct_bar1_to(gpu_id)
+    }
+
+    fn has_inbound_direct_bar1_to(&self, gpu_id: u32) -> bool {
+        self.engines.iter().any(|eng| {
+            eng.gpu_id != gpu_id
+                && eng.p2p_peers.iter().any(|slot| {
+                    slot.remote_gpu_id == gpu_id && slot.is_direct_bar1 && slot.peer_bar1_dma != 0
+                })
+        })
     }
 
     #[allow(dead_code)]

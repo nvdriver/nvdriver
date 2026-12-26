@@ -7416,6 +7416,7 @@ struct P2pLinkEntry {
     handle: u32,
     gpu_a: u32,
     gpu_b: u32,
+    hw_armed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12488,6 +12489,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             handle: object.handle,
             gpu_a,
             gpu_b,
+            hw_armed: false,
         });
         self.classes.p2p_links_live += 1;
         let result = self.child(object, Kind::P2p);
@@ -12506,6 +12508,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     .engine
                     .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
                 {
+                    if let Some(entry) = self
+                        .classes
+                        .p2p_links
+                        .iter_mut()
+                        .flatten()
+                        .find(|l| l.client == object.client && l.handle == object.handle)
+                    {
+                        entry.hw_armed = true;
+                    }
                     put(params, 8, 1u32 << peer_a);
                     put(params, 12, 1u32 << peer_b);
                 }
@@ -15216,7 +15227,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .find(|l| l.client == object.client && l.handle == object.handle)
                     .copied()
                 {
-                    if link.gpu_a != link.gpu_b {
+                    if link.gpu_a != link.gpu_b && link.hw_armed {
                         self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
                     }
                 }

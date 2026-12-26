@@ -2269,24 +2269,27 @@ pub(crate) unsafe fn has_translating_iommu(gpu_id: u32) -> bool {
     }
 }
 
-/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
-/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, returning `(bus, newly_acquired)`.
-/// Never increments a peer refcount on an out-of-window range, and releases any newly acquired
-/// pair if the final lookup fails.
+/// Read-only lookup of an existing reciprocal direct-BAR1 peer mapping; never modifies refcounts.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn acquire_direct_peer_bar1_bus(
+pub(crate) unsafe fn lookup_direct_peer_bar1_bus(
     local_gpu: u32,
     owner_gpu: u32,
     vram_off: u64,
     len: u64,
-) -> Option<(u64, bool)> {
+) -> Option<u64> {
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) }
+}
+
+/// Validates and retains one direct-BAR1 peer reference (creating the mapping or incrementing
+/// an existing slot's refcount). Never leaves an extra reference if range validation fails.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retain_direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<u64> {
     unsafe {
-        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        if engines.has_direct_bar1_slot(local_gpu, owner_gpu) {
-            return engines
-                .direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len)
-                .map(|bus| (bus, false));
-        }
         if !(pcie_direct_bar1_allowed(local_gpu, owner_gpu)
             || pcie_p2p_allowed(local_gpu, owner_gpu))
         {
@@ -2305,13 +2308,34 @@ pub(crate) unsafe fn acquire_direct_peer_bar1_bus(
         let bar1_a = gpus.bar1_phys(local_gpu)?;
         let bar0_b = gpus.bar0_phys(owner_gpu)?;
         let bar1_b = gpus.bar1_phys(owner_gpu)?;
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         engines.setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true)?;
         if let Some(bus) = engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) {
-            Some((bus, true))
+            Some(bus)
         } else {
             engines.teardown_p2p_mailbox(local_gpu, owner_gpu);
             None
         }
+    }
+}
+
+/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
+/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, returning `(bus, newly_acquired)`.
+/// Never increments a peer refcount on an out-of-window range, and releases any newly acquired
+/// pair if the final lookup fails.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn acquire_direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<(u64, bool)> {
+    unsafe {
+        if (*ptr::addr_of!(LIVE_ENGINES)).has_direct_bar1_slot(local_gpu, owner_gpu) {
+            return lookup_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len)
+                .map(|bus| (bus, false));
+        }
+        retain_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len).map(|bus| (bus, true))
     }
 }
 
