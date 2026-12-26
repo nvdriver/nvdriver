@@ -257,6 +257,14 @@ class DesktopProfileReleaseTests(unittest.TestCase):
             "MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);",
             (ROOT / "kernel-open/nvidia/diagnostic.c").read_text(),
         )
+        self.assertIn(
+            "MODULE_INFO(nv_rs_profile_chips, NV_RS_PROFILE_CHIPS);",
+            (ROOT / "kernel-open/nvidia/diagnostic.c").read_text(),
+        )
+        self.assertIn(
+            "MODULE_INFO(nv_rs_profile_gb20x_fw, NV_RS_PROFILE_GB20X_FW);",
+            (ROOT / "kernel-open/nvidia/diagnostic.c").read_text(),
+        )
 
     def test_the_core_must_have_the_release_compiled_in(self):
         with tempfile.TemporaryDirectory() as td:

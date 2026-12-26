@@ -12,8 +12,10 @@
 #   nvidia_rs boots that release's GSP-RM through its profile (ga10x_gsp_rm=<release>, as
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
 #   (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`, MODULE_VERSION = the release); the stock modules are
-#   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's. Its form (NV_RS_FORM, the FORM= of the
-#   boot hook) is the release's major; every form other than 580 is a driver profile's.
+#   where modinfo finds them. Its form (NV_RS_FORM, the FORM= of the boot hook) is the release's major; every form
+#   other than 580 is a driver profile's. Stage 1 for every profile form. Stage 2 (own nvidia_rs_modeset.ko) for
+#   580 and for form 620, whose nvidia_rs_modeset.ko serves 620 userspace (NVKMS ABI per client, picked at
+#   ALLOC_DEVICE).
 
 # The driver profiles compiled into this tree's nvidia_rs.ko: a profile file (src/nvidia/src/profile/
 # v<major>_<minor>_<patch>.rs, the file names the Makefile's modeset-bridge target and tools/stock_abi.py glob) that
@@ -182,6 +184,15 @@ nv_rs_desktop_release() { # nv_rs_desktop_release KVER
     esac
 }
 
+# 0 when FORM has desktop Stage N: Stage 1 for 580 and every profile form; Stage 2 for 580 and 620.
+nv_rs_form_has_stage() { # nv_rs_form_has_stage FORM N
+    case "$2" in
+        1) [[ "$1" =~ ^[0-9]+$ ]] ;;
+        2) [ "$1" = 580 ] || [ "$1" = 620 ] ;;
+        *) return 1 ;;
+    esac
+}
+
 # 0 when the nvidia_rs.ko KO has RELEASE's driver profile compiled in: its `nv_rs_profiles` (MODULE_INFO from
 # kernel-open/nvidia/nv-rs-profiles.h, which tools/driver_profile.py generate writes with the registry) lists it.
 # nv_rs_desktop_release checks the checkout, i.e. what a build of this tree has; this checks the module that is
@@ -203,7 +214,7 @@ nv_rs_check_core_profile() { # nv_rs_check_core_profile KO RELEASE
 
 # The nvidia_rs parameters that select the release, on top of compat_chardev_major, pci_target and
 # runtime_engines. A driver profile's form: as the trial of a profile (tools/ada_single_gpu_trial.sh INSMOD_ARGS,
-# GSP_RM=<release>), which keeps gsp_abi=580.
+# GSP_RM=<release>), which keeps gsp_abi=580. Form 620 uses the same arguments: the release's own GSP-RM.
 nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
     case "$1" in
         580) printf '%s\n' "gsp_abi=580 driver_version=$2" ;;
@@ -406,16 +417,76 @@ fw_file_exists() { # fw_file_exists KVER RELATIVE_PATH
     return 1
 }
 
-# Prints the firmware files of the release that are missing (empty for 580: its files are checked per chip by
-# the callers). A driver profile's release: GSP-RM and its ucodes, both required on AD10x (src/nvidia/kernel/
-# ga10x_gsp.rs, RmFetchGspRmImages; the same names in 615.71.09, 620.85.02 and 621.73.03 nv-firmware.h), installed
-# by that driver itself.
-nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE
-    local fw
-    [ "$2" != 580 ] || return 0
-    for fw in gsp_ga10x.bin ucodes_ga10x.bin; do
-        nv_rs_fw_problem "$1" "nvidia/$3/${fw}" "nvidia/$3/${fw}"
+# The GSP firmware container of PCI_BDF's chip by PCI device ID (nv-firmware.h): tu10x for TU10x/TU11x and GA100
+# (0x1e00-0x21ff), ga10x from GA10x on (0x2200 and up); nothing when the device is unreadable or older.
+nv_rs_fw_container() { # nv_rs_fw_container PCI_BDF
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$1/device" dev
+    [ -r "${dev_file}" ] || return 0
+    dev=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
+    if [ "${dev}" -ge $((0x1e00)) ] && [ "${dev}" -le $((0x21ff)) ]; then
+        echo tu10x
+    elif [ "${dev}" -ge $((0x2200)) ]; then
+        echo ga10x
+    fi
+}
+
+# The GSP firmware family of a PCI device ID (decimal or 0x hex; nv-firmware.h): tu10x (TU10x/TU11x), ga100, ad10x,
+# gb20x, or "other" for any other chip.
+nv_rs_chip_family() { # nv_rs_chip_family DEVICE_ID
+    local dev=$(($1))
+    if [ "${dev}" -ge $((0x2080)) ] && [ "${dev}" -le $((0x20ff)) ]; then
+        echo ga100
+    elif [ "${dev}" -ge $((0x1e00)) ] && [ "${dev}" -le $((0x21ff)) ]; then
+        echo tu10x
+    elif [ "${dev}" -ge $((0x2680)) ] && [ "${dev}" -le $((0x28ff)) ]; then
+        echo ad10x
+    elif { [ "${dev}" -ge $((0x2b80)) ] && [ "${dev}" -le $((0x2dff)) ]; } ||
+         { [ "${dev}" -ge $((0x2f00)) ] && [ "${dev}" -le $((0x2fff)) ]; }; then
+        echo gb20x
+    else
+        echo other
+    fi
+}
+
+# 0 when the nvidia_rs.ko KO boots a chip of FAMILY (nv_rs_chip_family) under GMCAPI RELEASE: its `nv_rs_profile_chips`
+# (MODULE_INFO, kernel-open/nvidia/nv-rs-profiles.h: "RELEASE:FAMILY,... ..."). Asked of the module that is installed
+# or loaded, not of the checkout: an older build may have the release and refuse the chip at first open.
+nv_rs_check_core_chip() { # nv_rs_check_core_chip KO RELEASE FAMILY
+    local entry chips
+    chips="$(modinfo -F nv_rs_profile_chips "$1" 2>/dev/null)" || chips=""
+    for entry in ${chips}; do
+        [ "${entry%%:*}" = "$2" ] || continue
+        case ",${entry#*:}," in
+            *",$3,"*) return 0 ;;
+        esac
+        echo "error: $1 cannot boot a GPU of family $3 under driver release $2, only ${entry#*:}" >&2
+        return 1
     done
+    echo "error: $1 does not state which GPUs it boots under driver release $2 (built before nv_rs_profile_chips);" \
+        "rebuild it: make modules" >&2
+    return 1
+}
+
+# Prints the firmware files of the release that are missing (empty for 580: its files are checked per chip by
+# the callers). A driver profile's release: GSP-RM and its ucodes of PCI_BDF's container (ga10x when the device is
+# not known), both required (src/nvidia/kernel/ga10x_gsp.rs, RmFetchGspRmImages; the same names in 615.71.09,
+# 620.85.02 and 621.73.03 nv-firmware.h), installed by that driver itself. The GSP image may live under
+# nvdriver/<release>/ when nvidia/<release>/ has none: kernel-open/nvidia/firmware_store.h falls back there on
+# -ENOENT only, so a compressed stock image with unknown decompression is not treated as missing. Ucodes have no
+# such fallback.
+nv_rs_release_fw_missing() { # nv_rs_release_fw_missing KVER FORM RELEASE [PCI_BDF]
+    local container gsp ucodes rc=0
+    [ "$2" != 580 ] || return 0
+    container="$(nv_rs_fw_container "${4:-}")"
+    gsp="gsp_${container:-ga10x}.bin"
+    ucodes="ucodes_${container:-ga10x}.bin"
+    fw_file_exists "$1" "nvidia/$3/${gsp}" || rc=$?
+    if [ "${rc}" -eq 1 ]; then
+        nv_rs_fw_problem "$1" "nvdriver/$3/${gsp}" "nvidia/$3/${gsp}"
+    elif [ "${rc}" -eq 2 ]; then
+        nv_rs_fw_problem "$1" "nvidia/$3/${gsp}" "nvidia/$3/${gsp}"
+    fi
+    nv_rs_fw_problem "$1" "nvidia/$3/${ucodes}" "nvidia/$3/${ucodes}"
 }
 
 # Prints LABEL (with a leading space) when firmware RELATIVE is not usable on kernel KVER: missing, or present only
@@ -439,27 +510,58 @@ nv_rs_fw_problem() { # nv_rs_fw_problem KVER RELATIVE... LABEL
     fi
 }
 
-# Checks the 580 boot ucodes a cold boot of PCI_BDF's chip needs, whatever the release (the AD10x SEC2 scrubber with
-# the GSP bootloader and booters, the Blackwell GSP-FMC; src/nvidia/kernel/ga10x_gsp.rs). Prints what is missing and
-# how to extract it and fails, unless NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next.
-# NV_RS_PCI_SYSFS overrides the PCI device directory (the offline tests).
-nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT
-    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex dev chip kind what missing="" fw hint
+# The GB20x FSP/FMC firmware paths (bootloader, then FMC) the nvidia_rs.ko KO requests under a GMCAPI RELEASE: its
+# `nv_rs_profile_gb20x_fw` (MODULE_INFO, "RELEASE:[BOOTLOADER,FMC] ..."). Asked of the module, as
+# nv_rs_check_core_chip does. Prints nothing when it boots with 580's; fails when the module does not say.
+nv_rs_gb20x_fw_names() { # nv_rs_gb20x_fw_names KO RELEASE
+    local entry stated
+    stated="$(modinfo -F nv_rs_profile_gb20x_fw "$1" 2>/dev/null)" || stated=""
+    for entry in ${stated}; do
+        [ "${entry%%:*}" = "$2" ] || continue
+        entry="${entry#*:}"
+        echo "${entry//,/ }"
+        return 0
+    done
+    echo "error: $1 does not state which GB20x firmware it loads under driver release $2" \
+        "(built before nv_rs_profile_gb20x_fw); rebuild it: make modules" >&2
+    return 1
+}
+
+# Checks that PCI_BDF's chip can cold-boot: on a GMCAPI release, that the nvidia_rs.ko KO boots the chip under it at
+# all (nv_rs_check_core_chip; the kernel refuses it at first open otherwise, after the desktop is gone), and for a
+# GB20x that it states its boot files (nv_rs_gb20x_fw_names): both always fail; then the boot ucodes it needs: the 580
+# ones on 580 (the AD10x SEC2 scrubber with the GSP bootloader and booters, the Blackwell GSP-FMC;
+# src/nvidia/kernel/ga10x_gsp.rs), and on a GMCAPI release that names its own GB20x FSP/FMC pair that one, which the
+# kernel loads there instead of 580's. Prints what is missing and how to get it and fails, unless
+# NV_RS_ALLOW_MISSING_FW=1. WHAT says what the caller would do next. NV_RS_PCI_SYSFS overrides the PCI device directory
+# (the offline tests).
+nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT WHAT KO
+    local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/$2/device" dev_hex family chip kind what missing="" fw names="" hint
+    local gmcapi=0
     [ -r "${dev_file}" ] || return 0
     dev_hex="$(cat "${dev_file}" 2>/dev/null || echo 0)"
-    dev=$((dev_hex))
-    if [ "${dev}" -ge $((0x2680)) ] && [ "${dev}" -le $((0x28ff)) ]; then
+    family="$(nv_rs_chip_family "${dev_hex}")"
+    if [ "${3#580.}" = "$3" ]; then
+        gmcapi=1
+        if ! nv_rs_check_core_chip "$6" "$3" "${family}"; then
+            echo "       GPU $2 is dev=${dev_hex}; stopped before $5." >&2
+            return 1
+        fi
+    fi
+    if [ "${family}" = ad10x ]; then
         chip=ad102 kind="Ada Lovelace" what="GSP boot/scrubber"
         for fw in bootloader-580.bin booter_load-580.bin booter_unload-580.bin; do
             missing+="$(nv_rs_fw_problem "$1" "nvidia/ad102/gsp/${fw}" "${fw}")"
         done
         missing+="$(nv_rs_fw_problem "$1" nvidia/ad102/gsp/scrubber-580.bin nvidia/ad102/sec2/scrubber-580.bin \
             scrubber-580.bin)"
-    elif { [ "${dev}" -ge $((0x2b80)) ] && [ "${dev}" -le $((0x2dff)) ]; } ||
-         { [ "${dev}" -ge $((0x2f00)) ] && [ "${dev}" -le $((0x2fff)) ]; }; then
+    elif [ "${family}" = gb20x ]; then
         chip=gb202 kind="Blackwell" what="GSP-FMC"
-        for fw in bootloader-580.bin fmc-580.bin; do
-            missing+="$(nv_rs_fw_problem "$1" "nvidia/gb202/gsp/${fw}" "${fw}")"
+        if [ "${gmcapi}" = 1 ]; then
+            names="$(nv_rs_gb20x_fw_names "$6" "$3")" || return 1
+        fi
+        for fw in ${names:-nvidia/gb202/gsp/bootloader-580.bin nvidia/gb202/gsp/fmc-580.bin}; do
+            missing+="$(nv_rs_fw_problem "$1" "${fw}" "${fw##*/}")"
         done
     fi
     [ -n "${missing}" ] || return 0
@@ -469,8 +571,12 @@ nv_rs_boot_ucode_ok() { # nv_rs_boot_ucode_ok KVER PCI_BDF DRIVER_VER REPO_ROOT 
         [ -n "${hint}" ] || hint="/usr/src/nvidia-580.178.04/nvidia/nv-kernel.o_binary"
     fi
     echo "error: ${kind} GPU ($2, dev=${dev_hex}) cannot use its cold-boot ucode in /lib/firmware/nvidia/${chip}/:${missing}" >&2
-    echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
-    echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
+    if [ -n "${names}" ]; then
+        echo "       The $3 driver package installs them; install its firmware before $5." >&2
+    else
+        echo "       Extract the 580 ${kind} ${what} ucode before $5:" >&2
+        echo "         sudo python3 $4/tools/extract_gsp_boot_ucode.py --rm-object \"${hint}\" --chip ${chip} --out-dir /lib/firmware/nvidia" >&2
+    fi
     if [ "${NV_RS_ALLOW_MISSING_FW:-0}" = 1 ]; then
         echo "       NV_RS_ALLOW_MISSING_FW=1: going on without it" >&2
         return 0
@@ -677,10 +783,10 @@ NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
 # fails and the installed bridge is not the one running (written by reload_stage1.sh and by install_desktop_boot.sh).
 # Assigned here, never inherited: reload_stage1.sh removes its .new copy on exit.
 NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
-# Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
-# "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
-# with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never executed. A hook without FORM= was
-# written by the 580-only scripts.
+# Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 ",
+# "615 615.71.09" or "620 620.73.04"); nothing without a hook. Read from the hook's own assignments, which
+# install_desktop_boot.sh writes with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never
+# executed. A hook without FORM= was written by the 580-only scripts.
 nv_rs_hook_release() {
     local form ver=""
     [ -f "${NV_RS_BOOT_HOOK}" ] || return 0
@@ -705,7 +811,8 @@ nv_rs_hook_target() {
 }
 
 # 0 when an installed boot hook loads another form than FORM, or for a driver profile's form another release than
-# RELEASE: it would refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
+# RELEASE: it would refuse a bridge of FORM/RELEASE, or a Stage 2 boot would keep the hook's pinned ga10x_gsp_rm.
+# Sets HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
     [ -n "${HOOK_FORM}" ] || return 1
@@ -728,7 +835,7 @@ nv_rs_hook_missing_580_dir() { # nv_rs_hook_missing_580_dir STOCK_DIR
 # (`580.196.07` for 580.196.07 except GA100 whose bundled Booters are 580.178.04-only, and
 # `580.178.04` for all other 580.x releases; see ga10x_gsp.rs and gsp_ucode.rs).
 nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
-    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0
+    local kver="$1" ver="$2" bdf="$3" fw_ver="$2" dev_id=0 name rc unknown=0 container
     local dev_file="${NV_RS_PCI_SYSFS:-/sys/bus/pci/devices}/${bdf}/device"
     local names=(gsp_ga10x.bin gsp_tu10x.bin)
     case "${ver}" in
@@ -737,15 +844,12 @@ nv_rs_gsp_image_present() { # nv_rs_gsp_image_present KVER VER PCI_BDF
     esac
     if [ -r "${dev_file}" ]; then
         dev_id=$(( $(cat "${dev_file}" 2>/dev/null || echo 0) ))
-        if [ "${dev_id}" -ge $((0x2080)) ] && [ "${dev_id}" -le $((0x20ff)) ]; then
-            names=(gsp_tu10x.bin)
-            [ "${fw_ver}" = "580.196.07" ] && fw_ver="580.178.04"
-        elif [ "${dev_id}" -ge $((0x1e00)) ] && [ "${dev_id}" -le $((0x21ff)) ]; then
-            names=(gsp_tu10x.bin)
-        elif [ "${dev_id}" -ge $((0x2200)) ]; then
-            names=(gsp_ga10x.bin)
+        if [ "$(nv_rs_chip_family "${dev_id}")" = ga100 ] && [ "${fw_ver}" = "580.196.07" ]; then
+            fw_ver="580.178.04"
         fi
     fi
+    container="$(nv_rs_fw_container "${bdf}")"
+    [ -n "${container}" ] && names=("gsp_${container}.bin")
     for name in "${names[@]}"; do
         rc=0
         fw_file_exists "${kver}" "nvidia/${fw_ver}/${name}" || rc=$?
@@ -827,11 +931,25 @@ nv_rs_init_system() { # prints systemd or runit
     fi
 }
 
-# The display manager service: gdm3 under systemd; under runit the first enabled one in /var/service.
+# The display manager service: under systemd the unit display-manager.service links to (the running one when that is
+# masked, gdm3 when none); under runit
+# the first enabled one in /var/service.
 nv_rs_dm_service() { # nv_rs_dm_service INIT
     local dm
     case "$1" in
-        systemd) echo gdm3 ;;
+        systemd)
+            # the unit display-manager.service links to (sddm on Kubuntu), else Ubuntu's gdm3
+            dm="$(basename -- "$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null)" .service)"
+            case "${dm}" in
+                "" | display-manager) dm=gdm3 ;;
+                null) # the link is masked: the one that runs, which holds the GPU open
+                    for dm in gdm3 gdm sddm lightdm lxdm greetd ly gdm3; do
+                        if nv_rs_dm systemd is-active "${dm}"; then break; fi
+                    done
+                    ;;
+            esac
+            echo "${dm}"
+            ;;
         runit)
             for dm in sddm gdm lightdm lxdm greetd ly; do
                 if [ -e "/var/service/${dm}" ]; then
@@ -1258,6 +1376,47 @@ nv_rs_unsigned_allowed() {
             return 1
         fi
     done
+}
+
+# Prints the GRUB menu entry that boots desktop Stage N: KERNEL_CMDLINE (GRUB_CMDLINE_LINUX_DEFAULT and _LINUX) plus the
+# stock-module blacklist and nv_rs_desktop=stageN, which the boot hook reads. Reads only its arguments, so the entries
+# install_desktop_boot.sh writes into /etc/grub.d/42_nvidia_rs can be printed and checked without installing anything.
+# STYLE debian is the Ubuntu 10_linux form (recordfail, part_gpt/ext2, the "Ubuntu" title grub-reboot names); generic
+# the plain grub-mkconfig form under DIST (GRUB_DISTRIBUTOR), with INSMODS the partition map and file system modules of
+# /boot (one "<tab>insmod x" line each).
+nv_rs_grub_entry() { # nv_rs_grub_entry N STYLE DIST KVER BOOT_PREFIX BOOT_UUID ROOT_UUID INITRD KERNEL_CMDLINE [INSMODS]
+    local n="$1" style="$2" dist="$3" kver="$4" prefix="$5" boot_uuid="$6" root_uuid="$7" initrd="$8" cmdline="$9"
+    local insmods="${10:-}" linux
+    linux="${prefix}/vmlinuz-${kver} root=UUID=${root_uuid} ro ${cmdline}"
+    linux+=" modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm nv_rs_desktop=stage${n}"
+    if [ "${style}" = generic ]; then
+        cat <<EOF
+menuentry '${dist} — nvidia_rs Desktop (Stage ${n})' --class gnu-linux --class gnu --class os {
+	load_video
+	set gfxpayload=keep
+	insmod gzio
+${insmods}
+	search --no-floppy --fs-uuid --set=root ${boot_uuid}
+	linux	${linux}
+	initrd	${prefix}/${initrd}
+}
+EOF
+        return
+    fi
+    cat <<EOF
+menuentry 'Ubuntu — nvidia_rs Desktop (Stage ${n})' --class ubuntu --class gnu-linux --class gnu --class os {
+	recordfail
+	load_video
+	set gfxpayload=\$linux_gfx_mode
+	insmod gzio
+	if [ x\$grub_platform = xxen ]; then insmod xzio; insmod lzopio; fi
+	insmod part_gpt
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root ${boot_uuid}
+	linux	${linux}
+	initrd	${prefix}/${initrd}
+}
+EOF
 }
 
 # Selects how the GRUB menu is regenerated, before anything is changed: update-grub where the distribution has it

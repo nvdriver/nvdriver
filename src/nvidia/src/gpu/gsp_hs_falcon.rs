@@ -99,6 +99,8 @@ impl FalconRegs {
 pub mod flcn_off {
     pub const MAILBOX0: u32 = 0x040;
     pub const MAILBOX1: u32 = 0x044;
+    /// `NV_PFALCON_FALCON_DEBUGINFO` (`dev_falcon_v4.h`); CrashCat's report register on the GSP.
+    pub const DEBUGINFO: u32 = 0x094;
     pub const FALCON_OS: u32 = 0x080;
     pub const FALCON_RM: u32 = 0x084;
     pub const HWCFG2: u32 = 0x0f4;
@@ -130,6 +132,8 @@ pub mod flcn_off {
     // `fbif_base` offsets:
     pub const FBIF_TRANSCFG0: u32 = 0x000;
     pub const FBIF_CTL: u32 = 0x024;
+    /// `NV_PFALCON_FBIF_TRANSCFG__SIZE_1` (`dev_fbif_v4.h`): the number of `ctxDma` apertures.
+    pub const FBIF_TRANSCFG_SIZE_1: u32 = 8;
 
     // Bits:
     pub const CPUCTL_STARTCPU: u32 = 1 << 1;
@@ -138,6 +142,8 @@ pub mod flcn_off {
     pub const HWCFG2_RISCV: u32 = 1 << 10;
     pub const HWCFG2_MEM_SCRUBBING: u32 = 1 << 12;
     pub const HWCFG2_RESET_READY: u32 = 1 << 31;
+    /// `NV_PFALCON_FALCON_IMEMC_AINCW` / `_DMEMC_AINCW` (`dev_falcon_v4.h`, bit 24): auto-increment on write.
+    pub const MEMC_AINCW: u32 = 1 << 24;
     pub const DMATRFCMD_FULL: u32 = 1 << 0;
     pub const DMATRFCMD_IDLE: u32 = 1 << 1;
     pub const DMATRFCMD_IMEM_SEC_256B: u32 = 0x0000_0614;
@@ -149,6 +155,19 @@ pub mod flcn_off {
     pub const RISCV_BCR_CTRL_CORE_SELECT_RISCV: u32 = 1 << 4;
     pub const RISCV_BCR_CTRL_BRFETCH: u32 = 1 << 8;
     pub const FLCN_ERR_BINARY_NOT_STARTED: u32 = 0x5555_5555;
+}
+
+/// `s_setupLoaderAperture` (`kernel_gsp_falcon_tu102.c`): the `NV_PFALCON_FBIF_TRANSCFG_TARGET` for an address
+/// space and CPU cache attribute. Framebuffer is LOCAL_FB (0), cached system memory COHERENT_SYSMEM (1), uncached
+/// system memory NONCOHERENT_SYSMEM (2); any other pair is `None` (`NV_ERR_INVALID_ARGUMENT`).
+pub const fn loader_aperture_target(addr_space: u32, cpu_cache_attrib: u32) -> Option<u32> {
+    use crate::gpu::kchan::{ADDR_FBMEM, ADDR_SYSMEM, MEMORY_CACHED, MEMORY_UNCACHED};
+    match (addr_space, cpu_cache_attrib) {
+        (ADDR_FBMEM, _) => Some(0),
+        (ADDR_SYSMEM, MEMORY_CACHED) => Some(1),
+        (ADDR_SYSMEM, MEMORY_UNCACHED) => Some(2),
+        _ => None,
+    }
 }
 
 /// Zero-allocation parser for an `NVRSGB01` GSP boot firmware pack.
@@ -1454,14 +1473,11 @@ pub fn handle_exec_generic_bootloader_ga102(
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), HsFalconExecError> {
     let gsp = FalconRegs::GA102_GSP;
-    if params.ctx_dma >= 8 {
+    if params.ctx_dma >= flcn_off::FBIF_TRANSCFG_SIZE_1 {
         return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT));
     }
-    let target = match (params.addr_space, params.cpu_cache_attrib) {
-        (2, _) => 0u32, // ADDR_FBMEM -> LOCAL_FB
-        (1, 0) => 1u32, // ADDR_SYSMEM, CACHED -> COHERENT_SYSMEM
-        (1, 1) => 2u32, // ADDR_SYSMEM, UNCACHED -> NONCOHERENT_SYSMEM
-        _ => return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT)),
+    let Some(target) = loader_aperture_target(params.addr_space, params.cpu_cache_attrib) else {
+        return Err(HsFalconExecError::InvalidInput(NvStatus::INVALID_ARGUMENT));
     };
     let bl_size = bl_desc
         .bl_code_size
@@ -1547,7 +1563,7 @@ pub fn handle_exec_generic_bootloader_ga102(
     let mut cpu_started = false;
     let bl_res: Result<(), NvStatus> = (|| {
         // Copy 84-byte RM_FLCN_BL_DMEM_DESC to DMEM offset 0 via DMEMC/DMEMD(0)
-        io.write32(gsp.reg_base + flcn_off::DMEMC_0, 1 << 24)?; // AINCW=1, addr=0
+        io.write32(gsp.reg_base + flcn_off::DMEMC_0, flcn_off::MEMC_AINCW)?; // addr=0
         for w in 0..21usize {
             io.write32(
                 gsp.reg_base + flcn_off::DMEMD_0,
@@ -1566,7 +1582,7 @@ pub fn handle_exec_generic_bootloader_ga102(
         let imem_dst = imem_dst_blk << 8;
         io.write32(
             gsp.reg_base + flcn_off::IMEMC_0,
-            (imem_dst & 0xffec) | (1 << 24),
+            (imem_dst & 0xffec) | flcn_off::MEMC_AINCW,
         )?;
         let num_words = (bl_size as usize) >> 2;
         let mut tag = bl_desc.bl_start_tag;

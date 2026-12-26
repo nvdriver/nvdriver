@@ -247,19 +247,27 @@ class DesktopStockModulesTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(loaded, ["/lib/modules/test-kernel/kernel/nvidia-580-open/" + file.name for file in files])
 
-    def test_stage2_discovers_server_version_without_stock_drm(self) -> None:
+    @staticmethod
+    def _stage2_driver_version(firmware: dict, device: str | None = None) -> tuple[str, str]:
+        """Run the rendered 580 hook's Stage 2 with a 580.196.07 server-layout nvidia-modeset.ko, firmware
+        {release: [file names]} and the target's PCI device ID; return (its insmod lines, its stderr)."""
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            loader = _render_boot_loader_580()
-            (work / "loader").write_text(loader)
+            (work / "loader").write_text(_render_boot_loader_580())
             (work / "cmdline").write_text("nv_rs_desktop=stage2\n")
             stock = work / "modules/test-kernel/kernel/nvidia-580srv-open"
             stock.mkdir(parents=True)
             (stock / "nvidia-modeset.ko.zst").touch()
-            fw = work / "firmware/nvidia/580.196.07"
-            fw.mkdir(parents=True)
-            (fw / "gsp_ga10x.bin").touch()
+            for release, names in firmware.items():
+                fw = work / "firmware/nvidia" / release
+                fw.mkdir(parents=True)
+                for name in names:
+                    (fw / name).touch()
             (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            if device is not None:
+                pci = work / "sys/bus/pci/devices/0000:01:00.0"
+                pci.mkdir(parents=True)
+                (pci / "device").write_text(device + "\n")
             (work / "hooks").write_text(
                 "uname() { echo test-kernel; }\n"
                 "modprobe() { :; }\n"
@@ -282,8 +290,24 @@ class DesktopStockModulesTests(unittest.TestCase):
                  "/bin/bash", "/work/loader"],
                 capture_output=True, text=True, timeout=5,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertIn("driver_version=580.196.07", (work / "insmods").read_text())
+            if proc.returncode != 0:
+                raise AssertionError(proc.stderr)
+            return (work / "insmods").read_text(), proc.stderr
+
+    def test_stage2_discovers_server_version_without_stock_drm(self) -> None:
+        insmods, _ = self._stage2_driver_version({"580.196.07": ["gsp_ga10x.bin"]})
+        self.assertIn("driver_version=580.196.07", insmods)
+
+    def test_stage2_hook_checks_the_target_gpus_container(self) -> None:
+        # The generated hook carries nv_rs_fw_container: only the other container's image at the preferred
+        # 580.196.07 does not count, so the hook falls back to the 580.178.04 image of the GPU's own container.
+        for device, own, other in (("0x2684", "gsp_ga10x.bin", "gsp_tu10x.bin"),   # AD102
+                                   ("0x1e87", "gsp_tu10x.bin", "gsp_ga10x.bin")):  # TU104
+            with self.subTest(device=device):
+                insmods, stderr = self._stage2_driver_version(
+                    {"580.196.07": [other], "580.178.04": [own]}, device)
+                self.assertNotIn("command not found", stderr)
+                self.assertIn("driver_version=580.178.04", insmods)
 
     def test_gsp_image_present_maps_non_196_580_releases_to_580_178_04(self) -> None:
         release_sh = Path(__file__).resolve().parents[2] / "tools/desktop_release.sh"

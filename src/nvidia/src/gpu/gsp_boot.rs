@@ -1858,6 +1858,15 @@ pub enum GspBootMode {
     Fmc,
 }
 
+/// Which GMCAPI falcon command a chip family implements (`kgspLoadAndExecute*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GmcFalconCommand {
+    /// `EXEC_GENERIC_BOOTLOADER` — TU10x/TU11x/GA100.
+    GenericBl,
+    /// `EXEC_HS_BINARY` — GA10x/AD10x and later.
+    HsBinary,
+}
+
 impl GspFirmwareChipFamily {
     /// Returns the hardware boot mechanism for this GSP-RM family, or `None` for `Null`.
     pub const fn boot_mode(self) -> Option<GspBootMode> {
@@ -1899,6 +1908,24 @@ impl GspFirmwareChipFamily {
             _ if self.scrubber_ucode() => None,
             Self::Tu10x | Self::Tu11x | Self::Ga10x | Self::Ad10x => Some(PRESCRUBBED_TOP_FB),
             _ => None,
+        }
+    }
+
+    /// LibOS major for GMCAPI log region tables: 2 on Turing/GA100, 3 elsewhere.
+    pub const fn libos_version(self) -> u8 {
+        if self.libos2() {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// GMCAPI falcon command this family runs: GenericBl on LibOS2 falcons, HsBinary otherwise.
+    pub const fn gmc_falcon_command(self) -> GmcFalconCommand {
+        if self.libos2() {
+            GmcFalconCommand::GenericBl
+        } else {
+            GmcFalconCommand::HsBinary
         }
     }
 

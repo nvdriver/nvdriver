@@ -2750,9 +2750,9 @@ fn pass_through_gmc(
     Some(st)
 }
 
-/// `deviceCtrlCmdGpuGetClasslistV2_IMPL` of the 615 CPU-RM on an AD10x: `numClasses` (+0) and `classList[200]` (+4) from
-/// the chip's class database, the engines being those GSP-RM reported (FIFO device info, static-info engine caps).
-/// `None`: not an AD10x (the caller forwards as before).
+/// `deviceCtrlCmdGpuGetClasslistV2_IMPL` of the 615 CPU-RM: `numClasses` (+0) and `classList[200]` (+4) from the
+/// chip's class database, the engines being those GSP-RM reported (FIFO device info, static-info engine caps).
+/// `None`: a chip without an admitted database (the caller forwards as before).
 #[inline(never)]
 fn class_list_gmc(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     use nv_rs_core::gpu::class_list_gmc::{class_list_into, local_class_db, CLASSLIST_MAX};

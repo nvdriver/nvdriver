@@ -36,10 +36,19 @@ SENT = ("rpc_ecc_notifier_write_ack", "rpc_set_guest_system_info", "rpc_idle_cha
         "rpc_switch_to_vga", "rpc_log", "rpc_init_gsp_trace_crash_buffer", "rpc_gpu_exec_reg_ops",
         "rpc_dump_protobuf_component",
         # the element of rpc_idle_channels' channel_list
-        "idle_channel_list")
+        "idle_channel_list",
+        # the resource messages (crate::gpu::gsp_rpc encodes them), and the parameters three of them wrap
+        "rpc_alloc_root", "rpc_alloc_memory", "rpc_map_memory_dma", "rpc_free", "rpc_dup_object",
+        "rpc_unloading_guest_driver", "rpc_gsp_rm_control", "rpc_gsp_rm_alloc",
+        "NVOS00_PARAMETERS", "NVOS46_PARAMETERS", "NVOS55_PARAMETERS")
 
 SCALARS = {"NvU8": 1, "NvS8": 1, "NvBool": 1, "char": 1, "NvU16": 2, "NvS16": 2, "NvU32": 4, "NvS32": 4,
            "NvV32": 4, "NvHandle": 4, "NV_STATUS": 4, "NvU64": 8, "NvS64": 8, "NvP64": 8, "RmPhysAddr": 8}
+
+# `struct pte_desc` ends rpc_alloc_memory. Its bit-fields and anonymous union are not parsed: this is the one definition
+# AllocMemoryHeader::encode writes, and a release with another one is refused.
+PTE_DESC = ("struct pte_desc { NvU32 idr:2; NvU32 reserved1:14; NvU32 length:16; "
+            "union { NvU64 pte; NvU64 pde; } pte_pde[] NV_ALIGN_BYTES(8); };")
 
 
 def die(msg):
@@ -167,6 +176,16 @@ class Layouts:
     def layout(self, name: str) -> dict:
         if name in self.cache:
             return self.cache[name]
+        if name == "pte_desc":
+            text = (self.tree / "src/nvidia/inc/kernel/vgpu/sdk-structures.h").read_text(errors="replace")
+            text = strip_comments(re.sub(r"\\\r?\n", "", text))  # C joins continued lines before it reads comments
+            # the only mention: the extractor does not evaluate #if, so it cannot tell which definition is compiled
+            found = {" ".join(d.split()) for d in re.findall(r"struct pte_desc\s*\{.*?\n\};", text, re.S)}
+            # and no packing in this file, which could change its size and alignment
+            if (found != {PTE_DESC} or len(re.findall(r"\bstruct\s+pte_desc\b", text)) != 1
+                    or re.search(r"#\s*pragma\s+pack\b|\b_Pragma\b", text)):
+                raise KeyError("struct pte_desc: not (only) the definition AllocMemoryHeader::encode writes")
+            return {"bytes": 8, "align": 8, "fields": []}
         m = re.search(r"typedef (struct|union) " + re.escape(name) + r"\s*\{(.*?)\}\s*" + re.escape(name)
                       + r"\s*;", self.text, re.S)
         if not m:
