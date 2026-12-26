@@ -3566,6 +3566,8 @@ pub struct VbiosVoltConfig {
     pub default_pwm_dev_idx: u8,
     /// 12-bit hardware PWM period (`108_000_000 / freq_hz`, `1..=0x0fff`) from `param0[23:0]`.
     pub raw_period: u32,
+    /// Raw hardware duty stride. Zero is treated as one when enumerating entries.
+    pub duty_stride: u8,
     /// Signed 22-bit-extended PWM base voltage in µV from `param3[23:0]` (`_nv000275rm`).
     pub volt_base_uv: i32,
     /// Signed 22-bit-extended PWM offset scale in µV from `param4[23:0]` (`_nv000275rm`).
@@ -3752,18 +3754,31 @@ pub fn volt_rail_equations(vb: &Vbios<'_>) -> Option<VoltRailEquations> {
 
 /// Intersect the board's default LOGIC device limits with the driver limits.
 pub fn vbios_volt_bounds(vb: &Vbios<'_>) -> Option<(u32, u32)> {
-    use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV};
+    vbios_volt_authority(vb).map(|(bounds, _)| bounds)
+}
+
+/// Board-intersected limits and eligibility for the standard GV100 rollback PWM grid.
+pub fn vbios_volt_authority(vb: &Vbios<'_>) -> Option<((u32, u32), bool)> {
+    use crate::gpu::gv100_p0_boost::P0_VID_PERIOD;
+    use crate::gpu::pmu_volt::{PwmVoltScale, MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV};
     // Stock divergence SD-215: a usable BIT 'P' with a null device pointer keeps driver limits.
     let p = vb.perf_token(VOLT_BIT_P_MIN_BYTES)?;
     if vb.u32(p + 0x6c)? == 0 {
-        return Some((MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV));
+        // A confirmed absent PWM device uses the standard grid as local SD-215 policy.
+        return Some(((MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV), true));
     }
     let cfg = parse_volt_config(vb)?;
     let (low, high) = (
         cfg.volt_min_uv.max(MIN_SAFE_VOLT_UV),
         cfg.volt_max_uv.min(MAX_SAFE_VOLT_UV),
     );
-    (low <= high).then_some((low, high))
+    let scale = PwmVoltScale::STANDARD;
+    let standard = cfg.raw_period == P0_VID_PERIOD
+        && cfg.volt_base_uv == scale.base_uv
+        && cfg.volt_offset_scale_uv == scale.offset_scale_uv
+        && cfg.duty_stride <= 1
+        && cfg.volt_step_uv == scale.quantum_uv;
+    (low <= high).then_some(((low, high), standard))
 }
 
 /// Parses read-only GV100 VBIOS VOLT 3.x (`BIT 'P'` v2 `VOLT_RAIL` `+0x68` and
@@ -3849,6 +3864,7 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
             logic_rail_idx,
             default_pwm_dev_idx: idx as u8,
             raw_period,
+            duty_stride: rec[19],
             volt_base_uv,
             volt_offset_scale_uv,
             volt_min_uv,

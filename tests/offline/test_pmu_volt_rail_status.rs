@@ -56,10 +56,12 @@ struct State {
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
     vbios_volt_bounds: RefCell<Option<(u32, u32)>>,
+    vbios_standard_pwm: RefCell<bool>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
     fan: RefCell<Option<FanSession>>,
     therm_loaded: RefCell<bool>,
     volt_groups_loaded: RefCell<Option<bool>>,
+    volt_standard_loaded: RefCell<bool>,
     clk_groups_loaded: RefCell<bool>,
     kernel_state: RefCell<u32>,
     events: RefCell<pmu_events::Tally>,
@@ -857,6 +859,8 @@ impl<'a, 'b> PmuIo<'a, 'b> {
         command_bytes: u16,
     ) -> Self {
         state.vbios_volt_bounds.replace(Some((pmu_volt::MIN_SAFE_VOLT_UV, pmu_volt::MAX_SAFE_VOLT_UV)));
+        state.vbios_standard_pwm.replace(true);
+        state.volt_standard_loaded.replace(true);
         let mut io = Self {
             state,
             parts: Parts { notes: Notes },
@@ -5415,6 +5419,110 @@ fn restore_succeeds_only_if_the_rail_is_measured_at_its_target() {
         runtime_case(850_000, |io| {
             (io.max_limit_uv, io.live_uv) = (limit, pmu_uv);
             assert_eq!(runtime_pmu_volt_restore_to(io, 850_000, 800_000, true), Err(kept));
+            assert!(io.set_rpcs.is_empty());
+        });
+    }
+}
+
+#[test]
+fn rollback_authority_requires_the_settled_standard_period_before_any_set() {
+    for (boot, period, duty) in [(700_000, 80, 32), (800_000, 80, 40), (750_000, 160, 72 | (1 << 31))] {
+        for loaded in [false, true] {
+            runtime_case(boot, |io| {
+                io.registers.pwm0.set(period);
+                io.registers.pwm1.set(duty);
+                assert_eq!(runtime_pmu_volt_restore_to(io, boot, 750_000, loaded), Err(boot));
+                assert_eq!(io.voltage_gets, usize::from(loaded));
+                assert!(io.rail_set_posts.is_empty() && io.set_rpcs.is_empty());
+            });
+        }
+        for (ordinal, _) in RAIL_SET_TIMEOUTS {
+            with_rail_set_mode(ordinal, Mode::Silent, |io| {
+                io.set_synced_uv(boot);
+                assert_ne!(runtime_pmu_volt_load(io, None).0, 0);
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+                io.rail_set_mode = None;
+                io.pwm_on_message = Some((period, duty));
+                assert_without_bar2_or_posts(
+                    io,
+                    |io| runtime_pmu_volt_restore_to(io, boot, 750_000, false),
+                    Err(boot),
+                    1,
+                );
+                assert!(io.set_rpcs.is_empty());
+            });
+        }
+    }
+}
+
+#[test]
+fn startup_and_runtime_set_require_an_authorized_rollback_profile() {
+    for (standard, load_period, live_period) in [
+        (true, 160, 160), (false, 160, 160), (true, 80, 160), (true, 160, 80),
+    ] {
+        let may_set = standard && load_period == 160 && live_period == 160;
+        runtime_case(700_000, |io| {
+            io.state.vbios_standard_pwm.replace(standard);
+            io.registers.pwm0.set(load_period);
+            io.set_synced_uv(700_000);
+            let started = runtime_pmu_volt_init_and_scale(io, 750_000, None);
+            assert!(started.loaded);
+            assert_eq!(started.raised, standard && load_period == 160);
+            assert_eq!(io.set_rpcs.is_empty(), !started.raised);
+        });
+        runtime_case(700_000, |io| {
+            io.state.vbios_standard_pwm.replace(standard);
+            io.registers.pwm0.set(load_period);
+            io.set_synced_uv(700_000);
+            assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
+            io.registers.pwm0.set(live_period);
+            io.set_synced_uv(700_000);
+            runtime_pmu_volt_ask(io, 0, None, 750_000, true);
+            assert_eq!(io.set_rpcs.is_empty(), !may_set, "{standard} {load_period} {live_period}");
+        });
+    }
+}
+
+#[test]
+fn a_successful_volt_load_authorizes_rollback_after_an_unclean_therm_reply() {
+    for command in THERM {
+        runtime_case(700_000, |io| {
+            io.therm_set_mode = Some((command[2], Mode::Unclean(0, 1, 0)));
+            let started = runtime_pmu_volt_init_and_scale(io, 750_000, None);
+            assert!(started.loaded && started.raised);
+            assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(false));
+            assert_eq!(io.set_rpcs, [725_000, 750_000]);
+            assert_eq!(runtime_pmu_volt_restore_to(io, 750_000, 700_000, true), Ok(()));
+            assert_eq!(io.set_rpcs, [725_000, 750_000, 725_000, 700_000]);
+        });
+    }
+}
+
+#[test]
+fn rollback_authority_checks_the_loaded_profile_and_both_final_endpoints() {
+    runtime_case(750_000, |io| {
+        io.registers.pwm0.set(80);
+        io.set_synced_uv(750_000);
+        assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
+        io.registers.pwm0.set(160);
+        io.set_synced_uv(750_000);
+        assert_without_bar2_or_posts(
+            io, |io| runtime_pmu_volt_restore_to(io, 750_000, 750_000, true), Err(750_000), 0,
+        );
+    });
+    for (pmu, duty, min, max, target, result) in [
+        (750_000, 72, 650_000, 750_000, 750_000, Ok(())),
+        (750_000, 72, 750_000, 1_050_000, 750_000, Ok(())),
+        (750_001, 72, 650_000, 750_000, 750_000, Err(750_001)),
+        (749_999, 72, 750_000, 1_050_000, 750_000, Err(750_000)),
+        (753_000, 73, 650_000, 753_000, 753_000, Err(756_250)),
+        (747_000, 71, 747_000, 1_050_000, 747_000, Err(747_000)),
+        (750_000, 72, 650_000, 750_000, 750_001, Err(750_000)),
+    ] {
+        runtime_case(pmu, |io| {
+            io.registers.pwm1.set(duty);
+            io.state.vbios_volt_bounds.replace(Some((min, max)));
+            assert_eq!(runtime_pmu_volt_restore_to(io, pmu, target, true), result);
             assert!(io.set_rpcs.is_empty());
         });
     }
