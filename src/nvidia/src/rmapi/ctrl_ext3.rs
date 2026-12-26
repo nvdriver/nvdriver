@@ -378,10 +378,11 @@ fn gpu_0162(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x2080016e`, `0x2080019b`, `0x208001af`: writes `u32@0 = 0`, returns `OK`.
+/// `0x2080016e` (`_nv057827rm` when 0 NVENC sessions exist), `0x2080019b`, `0x208001af`:
+/// writes `u32@0 = 0`, returns `OK`.
 #[inline(never)]
-fn zero_u32_0_ok(params: &mut [u8]) -> NvStatus {
-    if params.len() < 4 {
+fn zero_u32_0_ok(params: &mut [u8], min_len: usize) -> NvStatus {
+    if params.len() < min_len {
         return status::INVALID_PARAM_STRUCT;
     }
     put_u32(params, 0, 0);
@@ -641,23 +642,6 @@ fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x2080016e` (`_nv057827rm`): `u64@8 == 0` -> `u32@0 = 0; OK`; `u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`;
-/// else `INVALID_POINTER`.
-#[inline(never)]
-fn gpu_016e_ms(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u64(params, 8) == 0 {
-        put_u32(params, 0, 0);
-        status::OK
-    } else if get_u32(params, 0) == 0xffff_ffff {
-        status::INVALID_ARGUMENT
-    } else {
-        status::INVALID_POINTER
-    }
-}
-
 /// `0x20800182` (`_nv057787rm`): `count = u32@0`: `1..=32` -> zeroes `u32@(8 + i*16)`, `OK`;
 /// else `INVALID_ARGUMENT`.
 #[inline(never)]
@@ -866,7 +850,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_GPU_0147 => gpu_0147(params),
         CMD_GPU_014D => gpu_014d(params),
         CMD_GPU_0162 => gpu_0162(params),
-        CMD_GPU_016E => gpu_016e_ms(params),
+        CMD_GPU_016E => zero_u32_0_ok(params, 16),
         CMD_GPU_0182 => gpu_0182_ms(params),
         CMD_GPU_018C => gpu_018c(params),
         CMD_GPU_018E => gpu_018e_ms(params),
@@ -894,7 +878,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_NVLINK_3039 => nvlink_3039(params),
         CMD_NVLINK_303E => nvlink_set_303e(params),
         CMD_GPU_015B => zero_byte0_ok(params),
-        CMD_GPU_019B | CMD_GPU_01AF => zero_u32_0_ok(params),
+        CMD_GPU_019B | CMD_GPU_01AF => zero_u32_0_ok(params, 4),
         CMD_FB_1320 => zero_u32_0_unsup(params),
         CMD_INTERNAL_0AAF => zero_and_return(params, 3, status::OK),
         CMD_FB_1357 => zero_and_return(params, 4, status::NOT_SUPPORTED),

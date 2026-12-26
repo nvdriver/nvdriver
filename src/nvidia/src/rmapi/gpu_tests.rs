@@ -7575,6 +7575,50 @@ fn pcie_power_control_mask_is_the_no_key_reply() {
 }
 
 #[test]
+fn encoder_sessions_016e_returns_zero_with_non_null_buffer() {
+    use crate::rmapi::ctrl_ext3;
+
+    // NVML nvmlDeviceGetEncoderSessions passes sessionCount=512 and a non-null userspace buffer.
+    // Stock _nv057827rm writes sessionCount=0 and returns OK whenever 0 sessions exist.
+    let mut params = [0u8; 16];
+    params[0..4].copy_from_slice(&512u32.to_le_bytes());
+    params[4..8].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    params[8..16].copy_from_slice(&0x0000_7fff_1234_0000u64.to_le_bytes());
+    assert_eq!(
+        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut params),
+        Some(status::OK)
+    );
+    assert_eq!(word(&params, 0), 0);
+    assert_eq!(word(&params, 4), 0x1122_3344);
+    assert_eq!(
+        u64::from_le_bytes(params[8..16].try_into().unwrap()),
+        0x0000_7fff_1234_0000
+    );
+
+    // 0xffffffff count with non-null pointer also returns 0 / OK when 0 sessions exist.
+    let mut max_cnt = [0xffu8; 16];
+    assert_eq!(
+        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut max_cnt),
+        Some(status::OK)
+    );
+    assert_eq!(word(&max_cnt, 0), 0);
+
+    // Null buffer and short struct still behave as stock expects.
+    let mut null_buf = [0u8; 16];
+    null_buf[0..4].copy_from_slice(&7u32.to_le_bytes());
+    assert_eq!(
+        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut null_buf),
+        Some(status::OK)
+    );
+    assert_eq!(word(&null_buf, 0), 0);
+    let mut short = [0u8; 15];
+    assert_eq!(
+        ctrl_ext3::dispatch(ctrl_ext3::CMD_GPU_016E, &mut short),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+}
+
+#[test]
 fn ctrl_ext3_and_ctrl_ext4_rea_verified_handlers() {
     use crate::rmapi::{ctrl_ext3, ctrl_ext4};
 
