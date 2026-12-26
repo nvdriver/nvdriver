@@ -160,7 +160,7 @@ fn unload_requires_a_clean_detached_event_after_wait_reply() {
         let msg = message_element(0x0f, 0x18, 0x14, 0x0f, 4, 1, 0, 1, 0);
         let mut event = message_element(
             0x0f,
-            0x18,
+            0x14,
             length,
             0x0f,
             1,
