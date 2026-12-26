@@ -1413,7 +1413,7 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
 /// One thermal step. [`thermal_tick_gv100_p0`] checks the rail only in the VID registers, and only as far as
 /// 1290 MHz needs it. With PMU voltage control in use (`volt_raised`) this step therefore does not raise the
 /// clock when `rail_uv`, the rail that the PMU reported, is too low for a ceiling (`state.max_gpc_ndiv`) above
-/// that, or for `card_uv`, the need of a clock that somebody asked for (SD-198). Returns true when the clock stays
+/// that, or for `card_uv`, the need of a clock that somebody asked for (SD-2872). Returns true when the clock stays
 /// below what the thermal tier allows: the caller then has to retune, which raises the rail first.
 pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,

@@ -140,7 +140,7 @@ pub const fn override_volt_uv(uv: u32) -> u32 {
 /// - `NDIV  = 204 (1530.0 MHz)` -> `900_000 uV` (0.9000 V, `duty = 0x60`)
 ///
 /// Stock takes the voltage from the card's own curve. It was lower on the cards that were looked at; a
-/// slow die needs more than these constants (SD-198): stock divergence SD-200.
+/// slow die needs more than these constants (SD-2872): stock divergence SD-200.
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
     if ndiv <= 172 {

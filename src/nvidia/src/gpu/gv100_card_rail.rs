@@ -3,7 +3,7 @@
 //! Stock gets a clock's voltage from the VBIOS V/F curve: a chain of VFE equations (PERF table `0x20`) that
 //! the GPC program of the Clock Programming table names. The curve depends on the voltage, the temperature
 //! and a speed fuse of the die. The PMU evaluates it in stock; here the CPU does, with integers, for a clock
-//! that somebody asked for (stock divergence SD-198).
+//! that somebody asked for (stock divergence SD-2872).
 //!
 //! [O] An equation is clamped to its own range, then its `next` equation is added. These rules
 //! reproduce 14 curve points that stock reported on two Tesla V100 PCIe (#534), with one fitted fuse value for each

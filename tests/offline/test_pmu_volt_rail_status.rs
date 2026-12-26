@@ -2545,7 +2545,7 @@ fn a_pmu_halt_after_fan_start_fails_active_open_and_keeps_passive_fallback() {
     }
 }
 
-/// The PMU stops in the second voltage step of the start, which comes after the fan start and the power groups (SD-198).
+/// The PMU stops in the second voltage step of the start, which comes after the fan start and the power groups (SD-2872).
 /// A board with an active fan then fails before the clock is written, and keeps the record of the voltage (SD-185).
 #[test]
 fn a_pmu_halt_in_the_second_voltage_step_fails_active_open_and_keeps_passive_fallback() {
@@ -5199,7 +5199,7 @@ fn a_failed_power_reading_keeps_the_ceiling_of_a_board_without_input_limits() {
 
 /// A request changes the clock and its rail on a card with its own curve, and in the same moment the power readings end:
 /// each one fails, the PMU is not asked any more, or it stops to answer after some commands, also in the middle of a
-/// voltage raise. The kept ceiling holds the clock and the rail (SD-186, SD-198). When the readings are back, late replies
+/// voltage raise. The kept ceiling holds the clock and the rail (SD-186, SD-2872). When the readings are back, late replies
 /// included, the request gets both.
 #[test]
 fn a_request_without_a_power_reading_raises_neither_the_clock_nor_the_rail_of_the_card() {
@@ -5249,7 +5249,7 @@ fn a_request_without_a_power_reading_raises_neither_the_clock_nor_the_rail_of_th
             seconds(io, &mut run, 70);
             let got = (io.registers.gpc_ndiv(), io.registers.rail_uv());
             assert_eq!(got, (to, card_volt_uv(io.state, to)), "{name}");
-            // While the rail is not known, the cap of the boot rail holds, as on every card (SD-198).
+            // While the rail is not known, the cap of the boot rail holds, as on every card (SD-2872).
             for (ndiv, uv) in &io.registers.gpc_writes {
                 let safe = *ndiv <= run.boot_volt_cap || *uv >= card_volt_uv(io.state, *ndiv);
                 assert!(safe, "{name}: {ndiv} at {uv}");

@@ -5490,7 +5490,7 @@ fn runtime_startup_volt(
 }
 
 /// Limits the clock that somebody asked for to what this card can run, and raises the rail to what the card needs for it
-/// (stock divergence SD-198). Returns the clock of the start. `today` is the clock and the voltage that every card
+/// (stock divergence SD-2872). Returns the clock of the start. `today` is the clock and the voltage that every card
 /// gets, 0 for the boot rail; that voltage was already asked for, and `raised` and `live_uv` are what it gave.
 ///
 /// The PMU reads the speed fuse only when it gets the power groups, after that first voltage. So this is a second step,
@@ -5994,7 +5994,7 @@ fn runtime_hbm_teardown(
 /// Reads the V/F curve of this card's own VBIOS, and logs the speed fuse of the die and what the curve asks for at
 /// 1290 and 1530 MHz (stage 24). With `ask` the PMU, which has the VFE variables, is asked for the fuse, but only if
 /// its reply to each group was complete and regular (stock divergence SD-28). Otherwise the logged curve is that of the
-/// VBIOS default, and no clock uses it (stock divergence SD-198).
+/// VBIOS default, and no clock uses it (stock divergence SD-2872).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
@@ -6022,7 +6022,7 @@ fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
     }
 }
 
-/// Runs `f` on the card's own curve and the present request (stock divergence SD-198).
+/// Runs `f` on the card's own curve and the present request (stock divergence SD-2872).
 #[cfg(not(nv_rs_edu_guest))]
 fn with_card_rail<T>(parts_ptr: *mut Parts<'_>, f: impl FnOnce(&mut CardRequest) -> T) -> T {
     // SAFETY: `parts_ptr` is the live `Parts` of the runtime, which calls this on its one thread, and `f` can't
@@ -9152,7 +9152,7 @@ fn runtime_rail_uv_for_ndiv(
 }
 
 /// [`runtime_rail_uv_for_ndiv`], raised to what this card's own curve needs for a clock that somebody asked for (stock
-/// divergence SD-198). `None` also if that is above the VBIOS ceiling.
+/// divergence SD-2872). `None` also if that is above the VBIOS ceiling.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn card_rail_uv_for_ndiv(

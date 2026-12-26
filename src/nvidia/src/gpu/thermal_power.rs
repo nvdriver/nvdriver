@@ -648,7 +648,7 @@ impl PowerCapGovernor {
     }
 
     /// The interval that [`Self::count_capped_ns`] started with this tick does not count: the power allowed a higher
-    /// clock, and the rail for it is not there (stock divergence SD-198).
+    /// clock, and the rail for it is not there (stock divergence SD-2872).
     pub fn rail_holds_the_clock(&mut self) {
         self.capped = None;
     }
