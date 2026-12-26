@@ -74,10 +74,35 @@ machine as in the next section.
 - **Fast clear entries (36e3228c, SD-286):** what is left to stock in light scenes is the clear. Every OpenGL program
   asks for entries of its own clear colours and depths (`0x90960101`, `0x90960102`), which were refused with 0x56. They are
   taken now, with the closed driver's sequences (108 recorded calls of its instructions in
-  `memsys_zbc_client_vectors.txt`), and only with `gp10x_compression=1`. Not run on hardware yet.
-- **Next run:** same options and limit. `small` (clears), `kinds` and `comp` for wrong values, glmark2, the desktop.
-- **Offline:** core tests 5555 pass, kernel unit tests 1088 of 1088, clippy clean. The full offline gate has not run on
-  this branch yet.
+  `memsys_zbc_client_vectors.txt`), and only with `gp10x_compression=1`.
+- **Sixth hardware run (0b7e3a39, same options and limit), no Xid, health fine:** the entries are taken, and the clears that
+  use them cost what they cost on stock (1920x1080 in 32-bit depth 1.5 us, before 4.5). A full table answers 0x80 as stock
+  does, and a request on a busy GPU takes 18 ms. No wrong value in `kinds`; `comp` as in the fifth run. glmark2 did not
+  get faster (14236): in its fastest scenes the CPU is the limit, and one run differs from the next by up to 20 %.
+- **The stall under load (064d0621):** every program stood still for 50 to 63 ms once a second for as long as the GPU was
+  loaded. The worker read the whole status surface of the clock curve (2,048 points of 160 bytes) through the BAR0 window
+  with the RM lock held, although this board has 92 points and 20 bytes of each are used. It reads those now, and the
+  waits for a reply of the PMU look every 20 us at first instead of once a tick.
+- **Seventh hardware run (064d0621), no Xid, health fine:** six pauses of 3 to 7 ms in 9 s of full load are left, and a
+  program shows its first frame after 53 to 74 ms (before 170). The tools are `gaps` (pauses of a drawing loop), `rtprof.sh`
+  (profile of the worker) and `locks.sh` (waits for the RM lock).
+- **The stall at the monitor polls (baabab8a, 90a5f34d, SD-287):** DRM asks for the connectors every 10 seconds. Each of its
+  eight detects probed all of them, 17 ms with the RM lock held, so the desktop stood still for about 140 ms. A round is
+  one query now, and on Pascal that probes a connector only after the card recorded a plug event for it. Before the
+  change, the recorded bits stayed clear on the card through two rounds of full probes, so the probes make no events.
+- **snap (4f5782ea):** `/sys/module/nvidia/version` shows the driver version that is served.
+- **Eighth hardware run (90a5f34d, same options and limit), no Xid, health fine:** a poll round costs 0.03 to 0.05 ms
+  (before 137 ms), a forced detect still probes (17 ms), and DP-5 stays connected with its EDID. A plug or unplug while
+  the driver runs has not been tried. Firefox from its snap loads the NVIDIA libraries and draws a WebGL page at 60 frames
+  per second (before: llvmpipe, 42). `gaps` over 10 s of load: no pause above 10 ms.
+- **The power limit after a load (a8a2c5a5, b623a79c):** `nvidia-smi -pl` was refused until the worker's first telemetry
+  tick, with exit code 0, so scripts did not notice. The request looks at the governor itself now. The ticks also stopped
+  while programs that close a client came more often than every 200 ms: `nvidia-smi` every 0.1 s left 3 refreshes of
+  the live readings in 4 s instead of 20.
+- **Next run:** b623a79c, same options. The limit as the first request after a load, the refreshes (`refreshes.sh`),
+  `start-gl.sh desktop`, a login and `check-gl.sh`.
+- **Offline:** core tests of the changed parts, kernel unit tests 1088 of 1088, clippy clean. The full offline gate has not
+  run on this branch yet.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
