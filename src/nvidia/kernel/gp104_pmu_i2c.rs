@@ -959,7 +959,10 @@ fn acr_unload_sig_patch<'a>(
 }
 
 fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
-    let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -2)?;
+    let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|err| match err {
+        nv_rs_core::gpu::acr_load::Error::Layout => -2,
+        _ => -22,
+    })?;
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
     // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
     let workspace = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
@@ -979,8 +982,12 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
     }
 }
 
-pub(crate) fn can_unload_with_pack(pack: &Pack<'_>) -> bool {
-    preflight_acr_unload(pack).is_ok()
+pub(crate) fn can_unload_with_pack(pack: &Pack<'_>) -> Result<bool, i32> {
+    match preflight_acr_unload(pack) {
+        Ok(()) => Ok(true),
+        Err(-2) => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 fn run_acr_unload_confirmed(

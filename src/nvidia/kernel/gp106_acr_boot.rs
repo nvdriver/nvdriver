@@ -2289,6 +2289,22 @@ fn validate_standalone_unload_if_present(
     }
 }
 
+/// Converts an optional `LoadedPack` acquisition result into `Ok(Some(Pack))` or
+/// `Ok(None)` ONLY when the pack was omitted or genuinely absent (`-ENOENT`), while
+/// propagating operational loader errors (`-EIO`, `-ENOMEM`, etc.) and corrupt pack
+/// format errors (`-EINVAL`) instead of silently falling back to loose firmware.
+fn resolve_optional_pack<'a>(
+    loaded_res: Option<&'a Result<LoadedPack, crate::firmware_pack::Error>>,
+) -> Result<Option<Pack<'a>>, i32> {
+    match loaded_res {
+        None => Ok(None),
+        Some(Ok(loaded)) => loaded.pack().map(Some).map_err(|_| -22),
+        Some(Err(crate::firmware_pack::Error::Request(-2))) => Ok(None),
+        Some(Err(crate::firmware_pack::Error::Request(code))) => Err(*code),
+        Some(Err(crate::firmware_pack::Error::Format(_))) => Err(-22),
+    }
+}
+
 /// Execute Stage 1 GP106 pre-WPR1 prep, WPR1 composition/upload, and SEC2 HS ACR boot.
 ///
 /// Returns `Ok(None)` without mutating hardware when `vram_bytes` does not leave room
@@ -2323,13 +2339,8 @@ pub(crate) fn run_stage1_acr(
     if !fw.has_boot_gr_fw() {
         return Ok(None);
     }
-    let legacy_pack = legacy_fw
-        .as_ref()
-        .ok()
-        .and_then(|loaded| loaded.pack().ok());
-    let runtime_pack = gp104_runtime_fw
-        .and_then(|res| res.as_ref().ok())
-        .and_then(|loaded| loaded.pack().ok());
+    let legacy_pack = resolve_optional_pack(Some(legacy_fw)).map_err(Stage1Error::stopped)?;
+    let runtime_pack = resolve_optional_pack(gp104_runtime_fw).map_err(Stage1Error::stopped)?;
     let acr_pack = select_gp106_acr_pack(legacy_pack.as_ref(), runtime_pack.as_ref());
 
     let sec2_fallback = match (
@@ -2343,9 +2354,14 @@ pub(crate) fn run_stage1_acr(
     let has_ucode_load = fw.bytes(FW_ACR_LOAD).is_some();
     let has_scrubber = fw.bytes(FW_NVDEC_SCRUBBER).is_some();
     let has_unload = fw.bytes(FW_ACR_UNLOAD).is_some();
-    let has_pack_unload = runtime_pack
+    let has_pack_unload = match runtime_pack
         .as_ref()
-        .is_some_and(crate::gp104_pmu_i2c::can_unload_with_pack);
+        .map(crate::gp104_pmu_i2c::can_unload_with_pack)
+    {
+        Some(Ok(ok)) => ok,
+        Some(Err(err)) => return Err(Stage1Error::stopped(err)),
+        None => false,
+    };
 
     let ws_store = Storage::zeroed(mem::size_of::<Workspace>())
         .filter(|s| s.aligned_for::<Workspace>())
@@ -4621,5 +4637,45 @@ pub(crate) mod tests {
         assert_eq!(reconcile_stage1_nvdec_io(&mut open3_io, || {}), Ok(()));
         rec.set_stage1_nvdec_unresolved(false);
         assert!(!rec.stage1_nvdec_unresolved());
+    }
+
+    #[test]
+    fn optional_pack_and_packed_unloader_propagate_non_enoent_errors() {
+        // `resolve_optional_pack` preserves fallback only for `None` or genuine `-ENOENT`,
+        // propagating operational request errors (`-EIO`, `-ENOMEM`) and format errors (`-22`).
+        assert!(resolve_optional_pack(None).unwrap().is_none());
+        let enoent: Result<LoadedPack, crate::firmware_pack::Error> =
+            Err(crate::firmware_pack::Error::Request(-2));
+        assert!(resolve_optional_pack(Some(&enoent)).unwrap().is_none());
+        let eio: Result<LoadedPack, crate::firmware_pack::Error> =
+            Err(crate::firmware_pack::Error::Request(-5));
+        assert_eq!(resolve_optional_pack(Some(&eio)).err(), Some(-5));
+        let enomem: Result<LoadedPack, crate::firmware_pack::Error> =
+            Err(crate::firmware_pack::Error::Request(-12));
+        assert_eq!(resolve_optional_pack(Some(&enomem)).err(), Some(-12));
+        let bad_fmt: Result<LoadedPack, crate::firmware_pack::Error> = Err(
+            crate::firmware_pack::Error::Format(nv_rs_core::gpu::firmware_pack::Error::Magic),
+        );
+        assert_eq!(resolve_optional_pack(Some(&bad_fmt)).err(), Some(-22));
+
+        // `can_unload_with_pack` returns `Ok(false)` when no unload loader entry exists
+        // in the pack, and propagates `Err(-22)` when an unload loader entry is present
+        // but malformed instead of treating it as absence.
+        let no_unload_bytes = make_test_pack(&[(0x2001, gp106_acr::BUNDLE, 0x23)]);
+        let no_unload_pack = Pack::parse(&no_unload_bytes).unwrap();
+        assert_eq!(
+            crate::gp104_pmu_i2c::can_unload_with_pack(&no_unload_pack),
+            Ok(false)
+        );
+        let corrupt_unload_bytes = make_test_pack(&[
+            (nv_rs_core::gpu::acr_unload::LOADER_CODE, 0, 0),
+            (0x3001, 0x0114_13c0, 0x23),
+            (0x3002, 0x0114_13c0, 0x18),
+        ]);
+        let corrupt_unload_pack = Pack::parse(&corrupt_unload_bytes).unwrap();
+        assert_eq!(
+            crate::gp104_pmu_i2c::can_unload_with_pack(&corrupt_unload_pack),
+            Err(-22)
+        );
     }
 }
