@@ -88,6 +88,7 @@ pub mod fsp;
 pub mod ga10x_gsp;
 pub mod gddr5x_timings;
 pub mod gm107_clock;
+pub mod gm107_fan;
 pub mod gm107_p0_boost;
 pub mod gmmu_fault_buffer_size;
 pub mod gp100_acr;
