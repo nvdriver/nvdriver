@@ -180,6 +180,15 @@ pub trait Objects {
         method: &ControlMethod,
         params: &mut [u8],
     ) -> NvStatus;
+    /// Whether `(object.client, object.handle)` still refers to the same `GpuClasses` entry
+    /// captured for a firmware-only mirror (`class_entry_id`).
+    fn matches_firmware_only_mirror(&self, _object: &ObjectRef, _class_entry_id: u64) -> bool {
+        true
+    }
+    /// Removes a freed policy-only mirror's `GpuClasses` entry without invoking host
+    /// destructors, skipping entries whose class-table parent, class, or entry identity no
+    /// longer matches `object` and `class_entry_id`.
+    fn drop_policy_mirror_class(&mut self, _object: &ObjectRef, _class_entry_id: u64) {}
     /// Whether `candidate` has registered itself as a dependant of `object`
     /// (`refAddDependant`). Queried during `clientUpdatePendingFreeList` to enumerate
     /// live dependants in `(internal_class, handle)` order. This is a read-only
@@ -389,6 +398,21 @@ struct Resource {
     /// `bSharePolicyListModified`: `NV_ESC_RM_SHARE` (`_nv000663rm`) changed the resource's own share list, whose
     /// policies are in [`Server::share_policies`]; until then its ancestors' or its client's list is used.
     share_modified: bool,
+    /// Mirror created solely to hold share policy for a class-table-only GSP-RM object.
+    /// Does not claim host destructor ownership or pin the object across GPU teardown.
+    policy_only: bool,
+    /// Sticky marker set on policy-only mirrors so promoting them for host-side controls
+    /// never makes a firmware-only object eligible for native `dup_object` or FD export.
+    firmware_only_mirror: bool,
+    /// Set when a non-leaf firmware-only mirror is kept purely as a structural parent link
+    /// after its GPU session stopped, disabling host share authority from that ended session.
+    mirror_session_retired: bool,
+    /// `GpuClasses::entry_ids` identity captured when a policy-only mirror was imported,
+    /// preventing same-class/same-parent handle reuse from inheriting or dropping a replacement.
+    class_entry_id: u64,
+    /// GPU id recorded for a firmware-only mirror so GPU retirement still removes orphaned
+    /// mirrors whose `GpuClasses` entry was already removed.
+    mirror_gpu_id: u32,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -413,12 +437,24 @@ impl Resource {
             high_priority,
             invalidated: false,
             share_modified: false,
+            policy_only: false,
+            firmware_only_mirror: false,
+            mirror_session_retired: false,
+            class_entry_id: 0,
+            mirror_gpu_id: 0,
             child_count: 0,
         }
     }
     /// The place in the child map and in `depRefMap`: NVOC class id, then handle.
     const fn key(&self) -> (u32, u32) {
         (self.internal_class, self.handle)
+    }
+    /// Whether this resource is a firmware-only mirror bound to `(gpu_id, entry_id)`.
+    const fn is_firmware_only_mirror_for(&self, gpu_id: u32, entry_id: u64) -> bool {
+        self.firmware_only_mirror
+            && self.mirror_gpu_id == gpu_id
+            && entry_id != 0
+            && self.class_entry_id == entry_id
     }
 }
 
@@ -1208,8 +1244,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         right: u32,
         same_device: bool,
     ) -> bool {
+        self.may_share_from_with_source(
+            caller,
+            src_client,
+            dst_client,
+            src_slot,
+            None,
+            right,
+            same_device,
+        )
+    }
+    pub(crate) fn dup_bypasses_share_policy(&self, caller: &Caller, src_client: u32) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
         let same_process = caller.pid != 0 && src_pid == caller.pid;
+        self.client_owned_by(src_client, caller) || caller.admin || same_process
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn may_share_from_with_source(
+        &self,
+        caller: &Caller,
+        src_client: u32,
+        dst_client: Option<u32>,
+        src_slot: Option<usize>,
+        source_override: Option<ShareSource>,
+        right: u32,
+        same_device: bool,
+    ) -> bool {
         // RS_SHARE_TYPE_CLIENT matches the client the object goes to (`resShareCallback_IMPL`); 0 names none
         let dst = dst_client.filter(|dc| *dc != 0);
         // the owner has every right (`RS_ACCESS_FLAG_ALLOW_OWNER`); administrator and same-process duplication are
@@ -1217,15 +1278,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // RS_ACCESS_DUP_OBJECT, sharing.c `serverInitGlobalSharePolicies`, and RS_ACCESS_DEBUG has no
         // RS_ACCESS_FLAG_ALLOW_PRIVILEGED, rs_access_rights.c)
         let dup = right == client::ACCESS_DUP_OBJECT;
-        let source = self.share_source(src_slot);
+        let source = source_override.unwrap_or_else(|| self.share_source(src_slot));
         // otherwise only the object's active list decides (`_rsAccessGetSharedRights`): one list, so a plain share on
         // the object replaces what its client shares, and a COMPOSE on it keeps the client's REQUIRE policies it copied
-        self.client_owned_by(src_client, caller)
-            || (dup && (caller.admin || same_process))
-            || self.active_shared_rights(src_client, src_slot, |p| {
-                self.share_callback(source, src_client, dst, caller, same_device, p)
-            }) & right
-                != 0
+        (if dup {
+            self.dup_bypasses_share_policy(caller, src_client)
+        } else {
+            self.client_owned_by(src_client, caller)
+        }) || (self.active_shared_rights(src_client, src_slot, |p| {
+            self.share_callback(source, src_client, dst, caller, same_device, p)
+        }) & right
+            != 0)
     }
     /// The share callback the source object's class takes (`resShareCallback` of an RsResource): the
     /// RmClientResource of a client object, `gpuresShareCallback_IMPL` of a GpuResource, `rmresShareCallback_IMPL`
@@ -1238,6 +1301,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         else {
             return ShareSource::Client;
         };
+        Self::share_source_for_internal_class(class)
+    }
+    fn share_source_for_internal_class(class: u32) -> ShareSource {
         if class == CLIENT_CLASS_ID {
             return ShareSource::Client;
         }
@@ -1316,15 +1382,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// not hold, which only its client's list covers): the first resource up the parent chain whose list was
     /// modified, else the client object.
     fn active_share_list(&self, slot: Option<usize>) -> ActiveShareList {
+        self.active_share_list_with_retired(slot).0
+    }
+    /// Like [`Self::active_share_list`], also returning `true` when any retired firmware-only
+    /// mirror lies on or above `slot` before the active share list is reached so inherited
+    /// grants from that ended session are suppressed while live `REQUIRE` policies stay visible.
+    fn active_share_list_with_retired(&self, slot: Option<usize>) -> (ActiveShareList, bool) {
         let mut cur = slot;
+        let mut grants_retired = false;
         // a parent chain is shorter than the table; the bound only keeps a corrupt one from looping
         let mut steps = 0;
         while let Some(s) = cur {
             let Some(r) = self.resources[s].as_ref() else {
                 break;
             };
+            grants_retired |= r.mirror_session_retired;
             if r.share_modified {
-                return ActiveShareList::Resource(s);
+                return (ActiveShareList::Resource(s), grants_retired);
             }
             if r.parent == 0 || r.parent == r.client || steps >= self.resources.len() {
                 break;
@@ -1332,7 +1406,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             steps += 1;
             cur = self.resource_slot(r.client, r.parent);
         }
-        ActiveShareList::Client
+        (ActiveShareList::Client, grants_retired)
     }
     /// The policies of the share list of the resource in `slot`.
     fn resource_share_policies(&self, slot: usize) -> impl Iterator<Item = SharePolicy> + '_ {
@@ -1342,6 +1416,39 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .filter(move |e| e.slot == slot)
             .map(|e| e.policy)
     }
+    /// Slot of a live resource `(client, handle)` in `self.resources`.
+    fn live_resource_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        self.resource_slot(client, handle)
+            .filter(|slot| self.resources[*slot].is_some())
+    }
+    /// Whether the active share list covering `(src_client, policy_handle)` contains a
+    /// GPU-scoped (`RS_SHARE_TYPE_SMC_PARTITION` or `RS_SHARE_TYPE_GPU`) `REQUIRE` policy
+    /// matching `right`.
+    pub(crate) fn active_list_has_gpu_require(
+        &self,
+        src_client: u32,
+        policy_handle: u32,
+        right: u32,
+    ) -> bool {
+        let policy_slot = self.live_resource_slot(src_client, policy_handle);
+        let is_gpu_require = |p: &SharePolicy| {
+            p.action & client::SHARE_ACTION_REQUIRE != 0
+                && p.access_mask & right != 0
+                && matches!(
+                    p.kind,
+                    client::SHARE_TYPE_SMC_PARTITION | client::SHARE_TYPE_GPU
+                )
+        };
+        match self.active_share_list(policy_slot) {
+            ActiveShareList::Resource(s) => {
+                self.resource_share_policies(s).any(|p| is_gpu_require(&p))
+            }
+            ActiveShareList::Client => match self.share_list(src_client) {
+                Some(list) => list.active().any(|p| is_gpu_require(&p)),
+                None => is_gpu_require(&client::DEFAULT_SHARE_POLICY),
+            },
+        }
+    }
     /// The rights the active list of the resource in `slot` of `src_client` shares with a caller that `matches`
     /// selects ([`client::shared_rights`]).
     fn active_shared_rights(
@@ -1350,7 +1457,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         slot: Option<usize>,
         matches: impl Fn(&SharePolicy) -> bool,
     ) -> u32 {
-        match self.active_share_list(slot) {
+        let (list, grants_retired) = self.active_share_list_with_retired(slot);
+        if grants_retired {
+            return 0;
+        }
+        match list {
             ActiveShareList::Resource(s) => {
                 client::shared_rights(self.resource_share_policies(s), matches)
             }
@@ -1379,9 +1490,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         }
         // RS_ACCESS_DEBUG on the object, not the right to duplicate it (kernel_sm_debugger_session.c:284-301)
-        let slot = self
-            .resource_slot(app, object)
-            .filter(|slot| self.resources[*slot].is_some());
+        let slot = self.live_resource_slot(app, object);
         if !self.may_share_from(caller, app, Some(root), slot, client::ACCESS_DEBUG, false) {
             return status::INSUFFICIENT_PERMISSIONS;
         }
@@ -1417,9 +1526,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         src_handle: u32,
         same_device: bool,
     ) -> bool {
-        let src_slot = self
-            .resource_slot(src_client, src_handle)
-            .filter(|slot| self.resources[*slot].is_some());
+        let src_slot = self.live_resource_slot(src_client, src_handle);
         if src_slot.is_some_and(|slot| {
             self.resources[slot]
                 .as_ref()
@@ -1432,6 +1539,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             src_client,
             Some(dst_client),
             src_slot,
+            client::ACCESS_DUP_OBJECT,
+            same_device,
+        )
+    }
+    /// Like [`Self::may_dup_from_device`], but resolves the inherited active share list
+    /// through `policy_handle` while evaluating the share callback against `source_internal_class`
+    /// (the original class-only source object's class).
+    pub(crate) fn may_dup_from_device_with_policy_ancestor(
+        &self,
+        caller: &Caller,
+        dst_client: u32,
+        src_client: u32,
+        policy_handle: u32,
+        source_internal_class: Option<u32>,
+        same_device: bool,
+    ) -> bool {
+        let policy_slot = self.live_resource_slot(src_client, policy_handle);
+        let source_override = Some(
+            source_internal_class
+                .map_or(ShareSource::Client, Self::share_source_for_internal_class),
+        );
+        self.may_share_from_with_source(
+            caller,
+            src_client,
+            Some(dst_client),
+            policy_slot,
+            source_override,
             client::ACCESS_DUP_OBJECT,
             same_device,
         )
@@ -1474,7 +1608,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return Err(status::OBJECT_NOT_FOUND);
         };
-        if self.resources[slot].is_none() {
+        let Some(res) = self.resources[slot] else {
+            return Err(status::OBJECT_NOT_FOUND);
+        };
+        if res.firmware_only_mirror {
             return Err(status::OBJECT_NOT_FOUND);
         }
         if !self.may_share_from(
@@ -1571,6 +1708,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         validated: ValidatedDup,
         dst_handle: &mut u32,
     ) -> Result<ObjectRef, NvStatus> {
+        self.commit_dup_with_promote(validated, dst_handle, true)
+    }
+
+    /// Like [`Self::commit_dup`], but defers clearing `policy_only` on destination ancestors
+    /// until the caller finishes fallible secondary table insertions and invokes
+    /// [`Self::clear_policy_only`].
+    pub(crate) fn commit_dup_deferred_promote(
+        &mut self,
+        validated: ValidatedDup,
+        dst_handle: &mut u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        self.commit_dup_with_promote(validated, dst_handle, false)
+    }
+
+    fn commit_dup_with_promote(
+        &mut self,
+        validated: ValidatedDup,
+        dst_handle: &mut u32,
+        promote_ancestors: bool,
+    ) -> Result<ObjectRef, NvStatus> {
         let handle = if *dst_handle == 0 {
             self.generate_resource_handle(validated.dst_client_slot)?
         } else {
@@ -1598,9 +1755,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             high_priority: validated.high_priority,
             invalidated: false,
             share_modified: false,
+            policy_only: false,
+            firmware_only_mirror: false,
+            mirror_session_retired: false,
+            class_entry_id: 0,
+            mirror_gpu_id: 0,
             child_count: 0,
         };
-        self.insert_resource_at(slot, dup);
+        self.insert_resource_at(slot, dup, promote_ancestors);
         Ok(dup.object())
     }
 
@@ -1671,7 +1833,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             descriptor.internal_class,
             false,
         );
-        self.insert_resource_at(slot, res);
+        self.insert_resource_at(slot, res, true);
         Ok(res.object())
     }
 
@@ -1683,11 +1845,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    fn needs_client_target(share_type: u16, action: u16) -> bool {
+    pub(crate) fn needs_client_target(share_type: u16, action: u16) -> bool {
         share_type == client::SHARE_TYPE_CLIENT
             && action & u16::from(client::SHARE_ACTION_REVOKE) == 0
     }
-
     /// Validates `NV_ESC_RM_SHARE` policy arguments (`action`, `share_type`, and zero
     /// non-revoke `RS_SHARE_TYPE_CLIENT` target) without inspecting handle existence or
     /// mutating server state.
@@ -1768,15 +1929,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         // once modified, or the active list its first change copies
         let base = compose.then(|| {
             if modified {
-                ActiveShareList::Resource(slot)
+                (ActiveShareList::Resource(slot), false)
             } else {
-                self.active_share_list(Some(slot))
+                self.active_share_list_with_retired(Some(slot))
             }
         });
         let mut len = 0;
         let mut keyed = false;
-        if let Some(list) = base {
+        if let Some((list, require_only)) = base {
             self.for_each_share_policy(client, list, |p| {
+                if require_only && p.action & client::SHARE_ACTION_REQUIRE == 0 {
+                    return;
+                }
                 len += 1;
                 keyed |= p.same_key(policy);
             });
@@ -1800,8 +1964,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::NO_MEMORY;
         }
         if !modified {
-            if let Some(list) = base {
-                self.copy_share_list(client, list, slot);
+            if let Some((list, require_only)) = base {
+                self.copy_share_list(client, list, slot, require_only);
             }
             if let Some(res) = self.resources[slot].as_mut() {
                 res.share_modified = true;
@@ -1866,13 +2030,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
     }
 
-    /// `rsShareListCopy`: the policies of `list` become the share list of the resource in `slot`, into slots
-    /// [`Slab::reserve_extra`] set aside. Each is read by index, as the copy may come from the same table.
-    fn copy_share_list(&mut self, client: u32, list: ActiveShareList, slot: usize) {
+    /// `rsShareListCopy`: the policies of `list` (or only its `REQUIRE` policies when
+    /// `require_only` is set across a retired mirror) become the share list of the resource in
+    /// `slot`, into slots [`Slab::reserve_extra`] set aside. Each is read by index, as the copy
+    /// may come from the same table.
+    fn copy_share_list(
+        &mut self,
+        client: u32,
+        list: ActiveShareList,
+        slot: usize,
+        require_only: bool,
+    ) {
+        let keep = |p: SharePolicy| !require_only || p.action & client::SHARE_ACTION_REQUIRE != 0;
         match list {
             ActiveShareList::Resource(s) => {
                 for idx in 0..self.share_policies.len() {
-                    if let Some(e) = self.share_policies[idx].filter(|e| e.slot == s) {
+                    if let Some(e) =
+                        self.share_policies[idx].filter(|e| e.slot == s && keep(e.policy))
+                    {
                         let _ = self.share_policies.insert(SharePolicyEntry {
                             slot,
                             policy: e.policy,
@@ -1886,7 +2061,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         Some(share) => share.active().nth(i),
                         None => (i == 0).then_some(client::DEFAULT_SHARE_POLICY),
                     };
-                    if let Some(policy) = policy {
+                    if let Some(policy) = policy.filter(|p| keep(*p)) {
                         let _ = self
                             .share_policies
                             .insert(SharePolicyEntry { slot, policy });
@@ -1925,6 +2100,94 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         internal_class: u32,
         high_priority: bool,
     ) -> Result<ObjectRef, NvStatus> {
+        self.import_resource_with_policy_mode(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            class,
+            internal_class,
+            high_priority,
+            false,
+            true,
+            0,
+            0,
+        )
+    }
+
+    /// Inserts a policy-only mirror of a class-table-only GSP resource so `share_resource`
+    /// can hold its policy without claiming host destructor ownership.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_policy_mirror(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+        internal_class: u32,
+        class_entry_id: u64,
+        mirror_gpu_id: u32,
+    ) -> Result<ObjectRef, NvStatus> {
+        self.import_resource_with_policy_mode(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            class,
+            internal_class,
+            false,
+            true,
+            false,
+            class_entry_id,
+            mirror_gpu_id,
+        )
+    }
+
+    /// Like [`Self::import_resource`], but defers clearing `policy_only` on ancestor
+    /// resources until the caller finishes all fallible table insertions and invokes
+    /// [`Self::clear_policy_only`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn import_resource_deferred_promote(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+        internal_class: u32,
+        high_priority: bool,
+    ) -> Result<ObjectRef, NvStatus> {
+        self.import_resource_with_policy_mode(
+            caller,
+            dst_client,
+            dst_parent,
+            dst_handle,
+            class,
+            internal_class,
+            high_priority,
+            false,
+            false,
+            0,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_resource_with_policy_mode(
+        &mut self,
+        caller: &Caller,
+        dst_client: u32,
+        dst_parent: u32,
+        dst_handle: &mut u32,
+        class: u32,
+        internal_class: u32,
+        high_priority: bool,
+        policy_only: bool,
+        promote_ancestors: bool,
+        class_entry_id: u64,
+        mirror_gpu_id: u32,
+    ) -> Result<ObjectRef, NvStatus> {
         let Some(dst_client_slot) = self.client_slot(dst_client) else {
             return Err(status::INVALID_CLIENT);
         };
@@ -1954,7 +2217,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.alloc_resource_slot() else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
-        let dup = Resource::new(
+        let mut dup = Resource::new(
             dst_client,
             handle,
             dst_parent,
@@ -1962,8 +2225,174 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class,
             high_priority,
         );
-        self.insert_resource_at(slot, dup);
+        dup.policy_only = policy_only;
+        dup.firmware_only_mirror = policy_only;
+        dup.class_entry_id = if policy_only { class_entry_id } else { 0 };
+        dup.mirror_gpu_id = if policy_only { mirror_gpu_id } else { 0 };
+        self.insert_resource_at(slot, dup, promote_ancestors && !policy_only);
         Ok(dup.object())
+    }
+
+    /// Marks `(client, handle)` and its ancestor chain in `Server` as host-owned so
+    /// GSP session retirement preserves them for host teardown. Leaves
+    /// `firmware_only_mirror` intact so firmware-only objects stay non-duplicable natively.
+    pub(crate) fn clear_policy_only(&mut self, client: u32, mut handle: u32) {
+        for _ in 0..MAX_RESOURCE_DEPTH {
+            if handle == 0 || handle == client {
+                break;
+            }
+            let Some(slot) = self.resource_slot(client, handle) else {
+                break;
+            };
+            let Some(res) = self.resources[slot].as_mut() else {
+                break;
+            };
+            res.policy_only = false;
+            if res.parent == handle {
+                break;
+            }
+            handle = res.parent;
+        }
+    }
+
+    /// Returns `true` when `(client, handle)` is a policy-only mirror in `Server`.
+    #[cfg(test)]
+    #[inline(never)]
+    pub(crate) fn is_policy_mirror(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.policy_only)
+    }
+
+    /// Returns `true` when `(client, handle)` was originally mirrored solely for policy
+    /// from a class-table-only GSP-RM object.
+    #[inline(never)]
+    pub(crate) fn is_firmware_only_mirror(&self, client: u32, handle: u32) -> bool {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.firmware_only_mirror)
+    }
+
+    /// Returns `true` when `(client, handle)` is a live non-mirror (host-native) resource.
+    #[inline(never)]
+    pub(crate) fn is_live_native_resource(&self, client: u32, handle: u32) -> bool {
+        self.live_resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| !res.firmware_only_mirror)
+    }
+
+    /// Returns `true` when `(client, handle)` is a retained non-leaf firmware-only mirror
+    /// whose originating GPU session has stopped.
+    #[inline(never)]
+    pub(crate) fn is_mirror_session_retired(&self, client: u32, handle: u32) -> bool {
+        self.live_resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.mirror_session_retired)
+    }
+
+    /// Revokes host share authority from a retained non-leaf firmware-only mirror belonging to
+    /// `(gpu_id, entry_id)` while leaving its structural parent link intact for live descendants.
+    #[inline(never)]
+    pub(crate) fn retire_firmware_only_mirror_authority(
+        &mut self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        entry_id: u64,
+    ) {
+        let Some(slot) = self.live_resource_slot(client, handle) else {
+            return;
+        };
+        let Some(was_modified) = self.resources[slot]
+            .as_ref()
+            .filter(|res| res.is_firmware_only_mirror_for(gpu_id, entry_id))
+            .map(|res| res.share_modified)
+        else {
+            return;
+        };
+        if was_modified {
+            self.remove_share_policies(slot, |p| p.action & client::SHARE_ACTION_REQUIRE == 0);
+        }
+        // Leave unmodified mirrors unmodified so surviving native children continue to see live
+        // inherited `REQUIRE` updates while `mirror_session_retired` suppresses inherited grants.
+        if let Some(res) = self.resources[slot].as_mut() {
+            res.mirror_session_retired = true;
+        }
+    }
+
+    /// Returns `true` when `(client, handle)` is a firmware-only mirror belonging to
+    /// `(gpu_id, entry_id)` (never matches `entry_id == 0` or a different GPU/entry).
+    #[inline(never)]
+    pub(crate) fn is_firmware_only_mirror_matching(
+        &self,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+        entry_id: u64,
+    ) -> bool {
+        self.live_resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|res| res.is_firmware_only_mirror_for(gpu_id, entry_id))
+    }
+
+    /// Returns the captured `GpuClasses::entry_ids` value for a policy mirror (`0` otherwise).
+    #[inline(never)]
+    pub(crate) fn resource_class_entry_id(&self, client: u32, handle: u32) -> u64 {
+        self.resource_slot(client, handle)
+            .and_then(|slot| self.resources[slot])
+            .map_or(0, |res| res.class_entry_id)
+    }
+
+    fn remove_mirror_leaf_if(
+        &mut self,
+        client: u32,
+        handle: u32,
+        pred: impl FnOnce(&Resource) -> bool,
+    ) -> bool {
+        let Some(slot) = self.resource_slot(client, handle) else {
+            return false;
+        };
+        let Some(res) = self.resources[slot] else {
+            return false;
+        };
+        if !pred(&res) || res.child_count != 0 {
+            return false;
+        }
+        let _ = self.remove_resource_at(slot);
+        true
+    }
+
+    /// Removes a leaf policy-only mirror `(client, handle)` without invoking destructors.
+    /// Returns `false` if absent, host-owned, or still has children.
+    pub(crate) fn remove_policy_mirror_leaf(&mut self, client: u32, handle: u32) -> bool {
+        self.remove_mirror_leaf_if(client, handle, |res| res.policy_only)
+    }
+
+    /// Removes all leaf firmware-only mirrors tagged with `gpu_id` for non-skipped clients,
+    /// including orphaned mirrors whose `GpuClasses` entry has already been removed.
+    pub(crate) fn remove_firmware_only_mirror_leaves_on_gpu(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip_client: impl FnMut(u32, Option<u64>) -> bool,
+    ) -> bool {
+        let mut removed = false;
+        for slot in 0..self.resources.len() {
+            let Some((client, _)) = self.resources[slot]
+                .as_ref()
+                .filter(|res| {
+                    res.firmware_only_mirror && res.mirror_gpu_id == gpu_id && res.child_count == 0
+                })
+                .map(|res| (res.client, res.handle))
+            else {
+                continue;
+            };
+            if should_skip_client(client, self.client_owner(client)) {
+                continue;
+            }
+            let _ = self.remove_resource_at(slot);
+            removed = true;
+        }
+        removed
     }
 
     /// Returns `true` when inserting a child under `(client, parent)` keeps the child's
@@ -2011,12 +2440,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.parent_depth_ok_with(client, parent, None, &[])
     }
 
-    fn insert_resource_at(&mut self, slot: usize, mut res: Resource) {
+    fn insert_resource_at(&mut self, slot: usize, mut res: Resource, promote_ancestors: bool) {
         res.instance_id = self.next_instance_id;
         self.next_instance_id += 1;
         self.resources[slot] = Some(res);
         self.res_index.insert(res.client, res.handle, slot);
         self.inc_parent_children(res.client, res.parent);
+        if promote_ancestors && !res.policy_only {
+            self.clear_policy_only(res.client, res.parent);
+        }
     }
 
     fn remove_resource_at(&mut self, slot: usize) -> Option<Resource> {
@@ -2560,6 +2992,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         child.internal_class,
                         descriptor.free_priority != 0,
                     ),
+                    true,
                 );
             }
             // the slot `alloc_resource_slot` took stays empty: the next allocation takes it again
@@ -2570,7 +3003,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 constructed
             };
         }
-        self.insert_resource_at(slot, resource);
+        let resource_parent = resource.parent;
+        let promote_resource = !resource.policy_only;
+        // Defer ancestor promotion until all granted internal children are installed so a
+        // failure in the loop below rolls back without leaving policy-only ancestors promoted.
+        self.insert_resource_at(slot, resource, false);
         for (handle, parent, class) in pending.iter().take(count) {
             // Room was held for every granted child; a class without a record (no constructor asks for one) or a
             // slot gone missing is not skipped: the new object and the children inserted so far are freed again,
@@ -2591,7 +3028,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     descriptor.internal_class,
                     descriptor.free_priority != 0,
                 ),
+                false,
             );
+        }
+        if promote_resource {
+            self.clear_policy_only(request.root, resource_parent);
+        }
+        for (_, parent, _) in pending.iter().take(count) {
+            self.clear_policy_only(request.root, *parent);
         }
         status::OK
     }
@@ -2620,7 +3064,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// Inserts a lightweight mirror `Resource` for an object that GSP-RM already allocated
     /// (e.g. R620 channel groups `0xa06c`, context shares `0x9067`, and GPFIFO channels
     /// `0xc36f..=0xcb6f` whose R620 alloc-param sizes differ from R580's table) without
-    /// re-running R580 parameter-size validation or modifying user params.
+    /// re-running R580 parameter-size validation or modifying user params. Leaves policy-only
+    /// ancestors unpromoted so callers can call [`Self::clear_policy_only`] after any companion
+    /// class-table insertion succeeds.
+    pub(crate) fn lookup_gsp_mirror_descriptor(class: u32) -> Option<&'static ResourceDescriptor> {
+        resources::lookup(class).or_else(|| {
+            matches!(class, 0xc76f | 0xcb6f)
+                .then(|| resources::lookup(0xc56f))
+                .flatten()
+        })
+    }
+
     pub fn insert_gsp_mirror(
         &mut self,
         caller: &Caller,
@@ -2629,11 +3083,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle: u32,
         class: u32,
     ) -> NvStatus {
-        let Some(descriptor) = resources::lookup(class).or_else(|| {
-            matches!(class, 0xc76f | 0xcb6f)
-                .then(|| resources::lookup(0xc56f))
-                .flatten()
-        }) else {
+        let Some(descriptor) = Self::lookup_gsp_mirror_descriptor(class) else {
             return status::INVALID_CLASS;
         };
         let Some(client_slot) = self.client_slot(root) else {
@@ -2672,6 +3122,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 descriptor.internal_class,
                 descriptor.free_priority != 0,
             ),
+            false,
         );
         status::OK
     }
@@ -2959,6 +3410,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         fail(status::OK)
     }
 
+    fn finalize_removed_resource<O: Objects>(resource: &Resource, objects: &mut O) {
+        let object = resource.object();
+        if resource.policy_only {
+            objects.drop_policy_mirror_class(&object, resource.class_entry_id);
+        } else if !resource.firmware_only_mirror
+            || objects.matches_firmware_only_mirror(&object, resource.class_entry_id)
+        {
+            objects.destruct(&object);
+        }
+    }
+
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
         let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
@@ -2969,13 +3431,22 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
             let object = resource.object();
             let real_free = self.is_freed(slot, target);
-            let nested = objects.nested_free(&object);
+            let nested_allowed = !(resource.policy_only || resource.firmware_only_mirror)
+                || ((!resource.policy_only || real_free)
+                    && objects.matches_firmware_only_mirror(&object, resource.class_entry_id));
+            let nested = if nested_allowed {
+                objects.nested_free(&object)
+            } else {
+                None
+            };
             if real_free {
                 let _ = self.remove_resource_at(slot);
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
-            objects.destruct(&object);
+            if !resource.policy_only || real_free {
+                Self::finalize_removed_resource(&resource, objects);
+            }
             if let Some(nested_handle) = nested {
                 if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
                     // If the nested handle is already on our pending list after `position`
@@ -2984,7 +3455,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
                         if let Some(nested_res) = self.remove_resource_at(nested_slot) {
-                            objects.destruct(&nested_res.object());
+                            Self::finalize_removed_resource(&nested_res, objects);
                         }
                     } else if target.is_some()
                         // Against the whole list: an outer frame may have queued it already.
@@ -3080,7 +3551,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 let Some(resource) = self.remove_resource_at(slot) else {
                     break;
                 };
-                objects.destruct(&resource.object());
+                Self::finalize_removed_resource(&resource, objects);
                 next = self.resource_slot(client, resource.parent);
             }
         }
@@ -3106,7 +3577,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 return;
             };
             if let Some(resource) = self.remove_resource_at(slot) {
-                objects.destruct(&resource.object());
+                Self::finalize_removed_resource(&resource, objects);
             }
         }
     }
@@ -3696,6 +4167,11 @@ mod dependant_order_tests {
                 high_priority: false,
                 invalidated: i % 13 == 0,
                 share_modified: false,
+                policy_only: false,
+                firmware_only_mirror: false,
+                mirror_session_retired: false,
+                class_entry_id: 0,
+                mirror_gpu_id: 0,
                 child_count: 0,
             };
             if i % 17 == 0 {

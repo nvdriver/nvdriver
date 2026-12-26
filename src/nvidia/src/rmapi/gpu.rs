@@ -8108,6 +8108,25 @@ impl<'a> From<&'a VideoRegion> for (&'a VideoRegion, bool) {
     }
 }
 
+pub(crate) fn release_subdevice_state(gpu: &mut GpuFacts, entry: &Entry) {
+    if gpu.props.compute_reservation == entry.client {
+        gpu.props.compute_reservation = 0;
+    }
+    // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
+    // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
+    for kind in 0..entry.resource_locks.len() {
+        gpu.props.resource_locks[kind] =
+            gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
+    }
+    // subdeviceDestruct: its watchdog requests are released.
+    let mut requests = entry.watchdog;
+    kernel_rc::change_state(
+        &mut gpu.props.watchdog,
+        &mut requests,
+        kernel_rc::OP_CLIENT_DESTRUCTION,
+    );
+}
+
 impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     /// Allocates video memory and zeroes every extent before anyone can map it: class 0x40
     /// and the modeset scanout fallback (which user space maps through a DRM GEM object).
@@ -10061,6 +10080,10 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let slot = self.entry_slot(client, handle)?;
         self.entries[slot]
     }
+    pub fn find_with_id(&self, client: u32, handle: u32) -> Option<(Entry, u64)> {
+        let slot = self.entry_slot(client, handle)?;
+        Some((self.entries[slot]?, self.entry_ids.get(slot)))
+    }
     fn find_device(&self, client: u32, handle: u32) -> Option<Entry> {
         if handle == 0 {
             return None;
@@ -11907,10 +11930,52 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn remove_gpu(&mut self, gpu_id: u32) {
         self.remove_gpu_except(gpu_id, |_| false);
     }
+    /// Visits every `GpuClasses` entry belonging to `gpu_id`.
+    pub fn for_each_entry_on_gpu(&self, gpu_id: u32, mut f: impl FnMut(&Entry)) {
+        self.for_each_entry_on_gpu_with_id(gpu_id, |entry, _| f(entry));
+    }
+    /// Visits every `GpuClasses` entry belonging to `gpu_id` together with its entry ID.
+    pub fn for_each_entry_on_gpu_with_id(&self, gpu_id: u32, mut f: impl FnMut(&Entry, u64)) {
+        if gpu_id == 0 {
+            return;
+        }
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if let Some(entry) = entry {
+                if entry.gpu_id == gpu_id {
+                    f(entry, self.entry_ids.get(idx));
+                }
+            }
+        }
+    }
     pub fn remove_gpu_except(
         &mut self,
         gpu_id: u32,
         mut should_skip_client: impl FnMut(u32) -> bool,
+    ) {
+        self.remove_gpu_except_entries(gpu_id, |entry, _| should_skip_client(entry.client));
+    }
+    pub fn remove_gpu_except_handles(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip: impl FnMut(u32, u32) -> bool,
+    ) {
+        self.remove_gpu_except_entries(gpu_id, |entry, _| should_skip(entry.client, entry.handle));
+    }
+    /// Removes all `GpuClasses` entries on `gpu_id` except those selected by `should_skip`.
+    pub fn remove_gpu_except_entries(
+        &mut self,
+        gpu_id: u32,
+        should_skip: impl FnMut(&Entry, u64) -> bool,
+    ) {
+        self.remove_gpu_except_entries_and(gpu_id, should_skip, |_| {});
+    }
+    /// Removes all `GpuClasses` entries on `gpu_id` except those selected by `should_skip`,
+    /// invoking `on_remove` once for each removed entry.
+    pub fn remove_gpu_except_entries_and(
+        &mut self,
+        gpu_id: u32,
+        mut should_skip: impl FnMut(&Entry, u64) -> bool,
+        mut on_remove: impl FnMut(&Entry),
     ) {
         if gpu_id == 0 {
             return;
@@ -11918,7 +11983,8 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.events.clear_host_trigger_marks(gpu_id);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
-                if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
+                if entry.gpu_id == gpu_id && !should_skip(&entry, self.entry_ids.get(idx)) {
+                    on_remove(&entry);
                     let _ = self.entries.clear_slot(idx);
                     self.unindex_entry(idx, &entry);
                     let (c, h) = (entry.client, entry.handle);
@@ -15453,26 +15519,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .memory
                 .drop_orphans(object.client, object.handle);
         }
-        // subdeviceDestruct: the client's compute-mode reservation goes with any of its
-        // subdevices on that GPU.
+        // subdeviceDestruct: release compute reservation, resource locks, and watchdog requests.
         if entry.kind == Kind::Subdevice {
             if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
-                if gpu.props.compute_reservation == object.client {
-                    gpu.props.compute_reservation = 0;
-                }
-                // subdeviceDestruct: reclaim any resource locks (`0x20808163`) held by this
-                // subdevice so crashed/killed encoders cannot permanently leak NVENC slots.
-                for kind in 0..entry.resource_locks.len() {
-                    gpu.props.resource_locks[kind] =
-                        gpu.props.resource_locks[kind].saturating_sub(entry.resource_locks[kind]);
-                }
-                // subdeviceDestruct: its watchdog requests are released.
-                let mut requests = entry.watchdog;
-                kernel_rc::change_state(
-                    &mut gpu.props.watchdog,
-                    &mut requests,
-                    kernel_rc::OP_CLIENT_DESTRUCTION,
-                );
+                release_subdevice_state(gpu, &entry);
             }
         }
     }
@@ -15642,6 +15692,43 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .channels
                 .share(child.client, child.handle)
                 .is_some()
+    }
+
+    fn matches_firmware_only_mirror(&self, object: &ObjectRef, class_entry_id: u64) -> bool {
+        self.classes
+            .find_with_id(object.client, object.handle)
+            .is_some_and(|(e, entry_id)| {
+                crate::rmapi::node::ControlNode::<0, 0>::class_entry_matches_object(
+                    &e,
+                    entry_id,
+                    object.client,
+                    object.parent,
+                    object.class,
+                    class_entry_id,
+                )
+            })
+    }
+
+    fn drop_policy_mirror_class(&mut self, object: &ObjectRef, class_entry_id: u64) {
+        if !self.matches_firmware_only_mirror(object, class_entry_id) {
+            return;
+        }
+        if let Some(entry) = self.classes.remove_entry(object.client, object.handle) {
+            if entry.kind == Kind::Subdevice {
+                if let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) {
+                    release_subdevice_state(gpu, &entry);
+                }
+            }
+        }
+        if let Some(mem) = self.classes.memory.remove(object.client, object.handle) {
+            self.classes.release_backing_if_unreferenced(
+                self.os,
+                self.engine,
+                mem.gpu,
+                mem.size,
+                mem.backing,
+            );
+        }
     }
 
     fn nested_free(&self, object: &ObjectRef) -> Option<u32> {

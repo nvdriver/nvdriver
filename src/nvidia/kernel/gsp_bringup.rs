@@ -294,6 +294,16 @@ impl<const N: usize> LegacyObjectTable<N> {
         false
     }
 
+    fn class_of(&self, client: u32, object: u32) -> Option<u32> {
+        if client == 0 || object == 0 || object == client {
+            return None;
+        }
+        self.entries
+            .iter()
+            .find(|e| e.state == LEGACY_OBJECT_LIVE && e.client == client && e.object == object)
+            .map(|e| e.class)
+    }
+
     fn record(&mut self, client: u32, parent: u32, object: u32, class: u32) -> bool {
         if client == 0 || object == 0 || object == client {
             return true;
@@ -4511,16 +4521,35 @@ pub fn forward_escape(
                 .unwrap_or_else(|e| e);
             #[cfg(not(nv_rs_edu_guest))]
             if st == NvStatus::OK {
-                let _ = ws
+                let mut dup_class = ws
                     .legacy_objects
-                    .record(payload.client, payload.parent, payload.object, 0);
+                    .class_of(payload.client_src, payload.object_src)
+                    .unwrap_or(0);
+                if dup_class == 0 {
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&mut Node` borrow (all call sites hold only shared `&*node` access).
+                    dup_class = unsafe {
+                        crate::rmapi_node::resolve_gsp_dup_class(
+                            payload.client_src,
+                            payload.object_src,
+                        )
+                    };
+                }
+                let _ = ws.legacy_objects.record(
+                    payload.client,
+                    payload.parent,
+                    payload.object,
+                    dup_class,
+                );
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
                 let _ = unsafe {
                     crate::rmapi_node::on_gsp_legacy_object_alloc(
                         session.gpu_id,
                         payload.client,
                         payload.parent,
                         payload.object,
-                        0,
+                        dup_class,
                         0,
                     )
                 };
