@@ -442,7 +442,11 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
 /// and stores the fields of each `'i'` token of version 0 to 2, so the last one counts, not the first.
 /// The size is 0 below version 2, where stock clears the fields that only version 2 has.
 fn prom_last_bit_info(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32)> {
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(rd32)?;
+    let h = prom_bit_scan(rd32, false)?;
+    prom_last_bit_info_in(rd32, h)
+}
+fn prom_last_bit_info_in(rd32: &mut impl FnMut(u64) -> u32, h: BitDirHeader) -> Option<(u32, u32)> {
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_offsets(h);
     let mut last = None;
     for i in 0..tok_cnt {
         let p = bit_off + hdr_sz + i * tok_sz;
@@ -2542,10 +2546,22 @@ fn resolve_effective_fan_cooler(
 ///
 /// Legacy BAR0 `THERM_PWM` path (Maxwell/Pascal): advertises cooler 0
 /// (`NV2080_CTRL_FAN_COOLER_TYPE_ACTIVE_PWM = 3`) in `super.objMask` and `coolerMask`.
-/// Headless boards (`live_fan_pwm_fxp16 == None`) retain a zero-filled `OK` reply.
+/// Headless boards (`live_fan_pwm_fxp16 == None`) get `OK` and an R580 request without a change.
 #[inline(never)]
 pub fn fan_cooler_get_info(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8]) -> NvStatus {
     fan_cooler_get_info_with_pmu(live_fan_pwm_fxp16, None, None, params)
+}
+
+/// Starts a reply of `0x2080852e` or `0x2080852f`. Stock 580 clears nothing: what it does not write
+/// stays the client's (`only_fields`). The R620 reply is cleared and begins with its version word, also
+/// when it is empty (as in `r620_translate::decode_single_reply`).
+fn start_fan_cooler_reply(params: &mut [u8], is_r620: bool, only_fields: bool) {
+    if is_r620 || !only_fields {
+        zero_slice(params);
+    }
+    if is_r620 {
+        put(params, 0x00, 1);
+    }
 }
 
 /// `0x2080852e` with optional per-activation GV100 cooler identity and PMU status: resolves the
@@ -2572,13 +2588,12 @@ pub fn fan_cooler_get_info_with_pmu(
         return status::INVALID_ARGUMENT;
     };
     let eff_cooler = resolve_effective_fan_cooler(cooler_identity, pmu_status);
-    zero_slice(params);
-    if is_r620 {
-        // R620 super header version word (`r620_translate.rs:803`), set unconditionally on
-        // valid replies (including empty headless and out-of-range-slot replies).
-        put(params, 0x00, 1);
-    }
-    if live_fan_pwm_fxp16.is_none() && eff_cooler.is_none() {
+    // Stock writes nothing without a fan (`_nv057638rm` `0x463800`), and else only the fields below.
+    // What it gives for a fan known by its PWM output only is not established: that stays cleared
+    // (stock divergence SD-232).
+    let pwm_only = eff_cooler.is_none() && live_fan_pwm_fxp16.is_some();
+    start_fan_cooler_reply(params, is_r620, !pwm_only);
+    if eff_cooler.is_none() && !pwm_only {
         return status::OK;
     }
     let (slot, cooler_ty, active_info) = match eff_cooler {
@@ -2587,9 +2602,9 @@ pub fn fan_cooler_get_info_with_pmu(
             if slot >= 16 {
                 return status::OK;
             }
-            (slot, u32::from(eff.host_type), Some(eff.info))
+            (slot, eff.host_type, Some(eff.info))
         }
-        None => (0usize, FAN_COOLER_TYPE_ACTIVE_PWM, None),
+        None => (0usize, FAN_COOLER_TYPE_ACTIVE_PWM as u8, None),
     };
     let (cooler_mask_off, cooler_idx_off, entry_base, body_off) = if is_r620 {
         let base = 0x18 + slot * 88;
@@ -2607,7 +2622,7 @@ pub fn fan_cooler_get_info_with_pmu(
     }
     put(params, 0x04, mask); // super.objMask
     put(params, cooler_mask_off, mask); // coolerMask
-    put(params, entry_base, cooler_ty); // coolers[slot].type
+    params[entry_base] = cooler_ty; // coolers[slot].type, one byte (`_nv018078rm` `0x93f993`)
     if let Some(info) = active_info {
         // Stock `_nv057638rm` (`0x4637b4..0x4637df`): 4-byte group cooler index map.
         crate::le::idx::copy(
@@ -2639,6 +2654,61 @@ pub fn fan_cooler_get_info_with_pmu(
 #[inline(never)]
 pub fn fan_cooler_get_status(live_fan_pwm_fxp16: Option<u32>, params: &mut [u8]) -> NvStatus {
     fan_cooler_get_status_with_pmu(live_fan_pwm_fxp16, None, None, params)
+}
+
+/// `0x20808530` `_nv057637rm` (912 B): the settings of the wanted coolers. Without a cooler whose
+/// settings we know it is NOT_SUPPORTED, as for a board without a fan (`0x463a30`).
+///
+/// The wanted mask is at `+0x04`, or at `+0x08` when that is zero (`0x4639ae..0x4639cf`). The byte
+/// at `+0x0c` asks for the settings from before any `0x2080c531` (`0x4639f7`). That control is
+/// refused here (stock divergence SD-145), so both are the same and every override is off. Stock
+/// writes only the fields, as here (`_nv017919rm`, `_nv027024rm`, `_nv027025rm`, `_nv013270rm`).
+#[inline(never)]
+pub fn fan_cooler_get_control(
+    cooler: Option<crate::gpu::fan_cooler::LiveFanCoolerIdentity>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() != crate::rmapi::r620_translate::SIZE_580_FAN_COOLER_CONTROL {
+        return status::INVALID_ARGUMENT;
+    }
+    let known = cooler.filter(|c| c.info.control.rpm[1] != 0 && c.cooler_slot < 16);
+    let Some(cooler) = known else {
+        return status::NOT_SUPPORTED;
+    };
+    if get(params, 0x04) == 0 {
+        let mask = get(params, 0x08);
+        put(params, 0x04, mask);
+    }
+    let mask = get(params, 0x04);
+    if mask & !(1 << cooler.cooler_slot) != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    params[0] = 0xff;
+    if mask == 0 {
+        return status::OK;
+    }
+    let row = 0x10 + usize::from(cooler.cooler_slot) * 56;
+    let control = cooler.info.control;
+    params[row] = cooler.cooler_type;
+    for (at, value) in [
+        (0x04, control.rpm[0]),
+        (0x08, control.rpm[1]),
+        (0x10, 0), // Level of the speed override.
+        (0x14, control.pwm[0]),
+        (0x18, control.pwm[1]),
+        (0x20, 0), // Duty of the PWM override.
+        (0x24, control.max_fan_pwm),
+        (0x28, control.tach_gain),
+        (0x2c, 0), // The floor duty: zero in every row that we accept (SD-119).
+        (0x34, 0), // Speed of the rpm override.
+    ] {
+        put(params, row + at, value);
+    }
+    // The three overrides are off.
+    for at in [0x0c, 0x1c, 0x30] {
+        params[row + at] = 0;
+    }
+    status::OK
 }
 
 /// Minimum `UFXP16_16` level (30%) for stock's alternate bounded fan-level scaling mode
@@ -2764,12 +2834,7 @@ pub fn fan_cooler_get_status_with_pmu(
     // Stock writes nothing for a zero `objMask` (`_nv017921rm` `0x940cf5..0x940d00`), and else byte 0
     // (the group type, `_nv017917rm` `0x94093d`) and the cooler's fields. Other bytes stay the client's.
     let only_fields = mask == 0 || eff_cooler.is_some_and(|eff| eff.pmu_status.is_some());
-    if is_r620 || !only_fields {
-        zero_slice(params);
-    }
-    if is_r620 {
-        put(params, 0x00, 1);
-    }
+    start_fan_cooler_reply(params, is_r620, only_fields);
     if mask == 0 {
         return status::OK;
     }
@@ -3042,6 +3107,17 @@ pub fn thermal_event_temp_for_gpu(
             .thermal_event_regs
             .and_then(|regs| regs.decode_event(event_id, apply_offset, pre_gp106))
         {
+            // `_nv058647rm` converts hotspot (4, 6) <-> average (5, 7); seen on GV100 only.
+            let offset = gpu
+                .vbios_thermal_policy
+                .filter(|_| gpu.is_gv100())
+                .and_then(|t| t.with_table(|t| t.map(|t| t.hotspot_offset_fxp)))
+                .filter(|&o| o != VbiosThermalPolicy::NO_HOTSPOT_OFFSET);
+            let (temp_fxp, flags) = match (offset, apply_offset, flags) {
+                (Some(o), false, 4 | 6) => (temp_fxp.wrapping_sub(o), flags + 1),
+                (Some(o), true, 5 | 7) => (temp_fxp.wrapping_add(o), flags - 1),
+                _ => (temp_fxp, flags),
+            };
             put(params, 0x04, temp_fxp);
             put(params, 0x0c, factor_a);
             put(params, 0x10, factor_b);
@@ -3162,14 +3238,20 @@ pub struct VbiosThermalPolicy {
     pub policy_mask: u32,
     pub therm_channel_mask: u32,
     pub indices: [u8; 4],
+    /// How far the hottest spot (sensor types 4 and 6) counts above the average (5 and 7), `SFXP24.8`.
+    pub hotspot_offset_fxp: u32,
     pub entries: [VbiosThermalPolicyEntry; MAX_VBIOS_THERMAL_POLICIES],
 }
 
 impl VbiosThermalPolicy {
+    /// What stock keeps when the table header has no such field (stock divergence SD-218).
+    pub const NO_HOTSPOT_OFFSET: u32 = 0xff00;
+
     pub const EMPTY: Self = Self {
         policy_mask: 0,
         therm_channel_mask: 0,
         indices: [0xff; 4],
+        hotspot_offset_fxp: Self::NO_HOTSPOT_OFFSET,
         entries: [VbiosThermalPolicyEntry::ZERO; MAX_VBIOS_THERMAL_POLICIES],
     };
 
@@ -3267,6 +3349,7 @@ pub fn reset_vbios_thermal_policy(out: &mut VbiosThermalPolicy) {
     out.policy_mask = 0;
     out.therm_channel_mask = 0;
     out.indices = [core::hint::black_box(0xffu8); 4];
+    out.hotspot_offset_fxp = VbiosThermalPolicy::NO_HOTSPOT_OFFSET;
     for e in &mut out.entries {
         e.policy_type = 0;
         e.ch_idx = 0xff;
@@ -3287,6 +3370,7 @@ pub fn reset_vbios_thermal_policy(out: &mut VbiosThermalPolicy) {
 pub fn copy_vbios_thermal_policy(dst: &mut VbiosThermalPolicy, src: &VbiosThermalPolicy) {
     dst.policy_mask = src.policy_mask;
     dst.therm_channel_mask = src.therm_channel_mask;
+    dst.hotspot_offset_fxp = src.hotspot_offset_fxp;
     for (d, s) in dst.indices.iter_mut().zip(src.indices.iter()) {
         *d = *s;
     }
@@ -3361,10 +3445,50 @@ pub fn read_prom_vbios_thermal_policy_into(
     mut rd32: impl FnMut(u64) -> u32,
     out: &mut VbiosThermalPolicy,
 ) -> bool {
+    prom_bit_scan(&mut rd32, true).is_some_and(|h| read_prom_vbios_thermal_policy_in(rd32, h, out))
+}
+
+/// Fallible thermal policy decoder separating BIT scan from required reads (`pri` rejects `0xbad*`).
+/// On `gv100` also applies `_nv059219rm` Tesla V100 short-header fixups (`SD-218`).
+#[inline(never)]
+pub fn try_read_prom_vbios_thermal_policy_into(
+    gv100: bool,
+    pri: bool,
+    mut rd: impl FnMut(u64) -> Option<u32>,
+    out: &mut VbiosThermalPolicy,
+) -> bool {
+    #[rustfmt::skip]
+    const TESLA_V100: [&[u8]; 5] = [b"G5000200", b"G5000201", b"G5030200", b"G5030201", b"G5030202"];
+    let mut s = PromReadStatus::default();
+    let Some(ph) = s.find_bit(&mut rd, pri, true) else {
+        return false;
+    };
+    let mut ok = read_prom_vbios_thermal_policy_in(s.pri(pri, &mut rd), ph, out);
+    if ok && gv100 {
+        let mut r = s.pri(pri, &mut rd);
+        let [no_off, no_idx] = [0x0157_3ccf, 0x015a_35da]
+            .map(|b| prom_board_listed(&mut r, ph, &TESLA_V100.map(|n| (n, b))));
+        if no_off == Some(true) {
+            out.hotspot_offset_fxp = 0xf00;
+        }
+        if no_idx == Some(true) && out.policy_mask & 1 != 0 {
+            out.indices[3] = 0;
+        }
+        ok = out.policy_mask != 0 && no_off.is_some();
+    }
+    !s.failed && ok
+}
+
+#[inline(never)]
+fn read_prom_vbios_thermal_policy_in(
+    mut rd32: impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    out: &mut VbiosThermalPolicy,
+) -> bool {
     const THERMAL_POLICY_TOKEN_SLOT: u32 = 0x50;
 
     let Some((dptr, image0_end, expansion_delta)) =
-        prom_bit_perf_v2_token(&mut rd32, THERMAL_POLICY_TOKEN_SLOT + 4)
+        prom_perf_token_location(&mut rd32, header, THERMAL_POLICY_TOKEN_SLOT + 4)
     else {
         return false;
     };
@@ -3407,11 +3531,16 @@ pub fn read_prom_vbios_thermal_policy_into(
             if hdr_sz >= 7 {
                 out.indices[2] = prom_u8(&mut rd32, ptr + 6);
             }
-            if hdr_sz >= 11 {
+            // `_nv013046rm`: from header size 9 on (`0x2a11ea`), and index 3 from 10 on (`0x2a11bd`).
+            if hdr_sz >= 9 {
+                out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 7)) << 3;
+            }
+            if hdr_sz >= 10 {
                 out.indices[3] = prom_u8(&mut rd32, ptr + 9);
             }
         }
         0x20 => {
+            out.hotspot_offset_fxp = u32::from(prom_u16(&mut rd32, ptr + 5)) << 3;
             out.indices[1] = prom_u8(&mut rd32, ptr + 7);
             out.indices[0] = prom_u8(&mut rd32, ptr + 8);
             out.indices[2] = prom_u8(&mut rd32, ptr + 9);
@@ -3626,8 +3755,9 @@ pub fn thermal_policy_info_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     // Stock tests header byte 0x20 (Pmgr+0xffd), which is not read here: a total GPU power
-    // policy stands for it, and limits of another policy do not.
-    let has_pwr_policy = gpu.vbios_pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp;
+    // policy stands for it, and limits of another policy do not. A GV100 reports none (stock divergence SD-218).
+    let pwr_limits = gpu.vbios_pwr_limits.filter(|_| !gpu.is_gv100());
+    let has_pwr_policy = pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp;
     match gpu.vbios_thermal_policy {
         Some(handle) => {
             handle.with_table(|tp| thermal_policy_info_with_vbios(tp, has_pwr_policy, params))
@@ -7013,16 +7143,30 @@ fn prom_max_clocks_gp10x(rd32: &mut impl FnMut(u64) -> u32, gp102: bool) -> Opti
 /// from 90 to 85 percent (`_nv019999rm`, list at `0xfb8980`): project, board SKU and chip SKU in BIT
 /// `'i'`, and a VBIOS build number below the one listed. Among them is the GTX 1080 Ti.
 fn prom_gp102_low_sys_board(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-    const BOARDS: [(&[u8; 11], u32); 5] = [
+    const BOARDS: [(&[u8], u32); 5] = [
         (b"G6110000400", 0x015d_87df),
         (b"G6110030450", 0x015d_87df),
         (b"G6110050350", 0x015d_87df),
         (b"G6110031450", 0x015d_adb3),
         (b"G6110032450", 0x015d_adb3),
     ];
-    let (size, info) = prom_last_bit_info(rd32)?;
-    if size < 0x3c || info == 0 || info > PROM_BYTES - 0x3c {
+    let h = prom_bit_scan(rd32, false)?;
+    prom_board_listed(rd32, h, &BOARDS)
+}
+
+/// Whether the board is in one of stock's lists (`_nv060129rm`): project and board SKU and, where the
+/// name goes on, the chip SKU in BIT `'i'`, and a VBIOS build number below the one listed.
+fn prom_board_listed(
+    rd32: &mut impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    boards: &[(&[u8], u32)],
+) -> Option<bool> {
+    let (size, info) = prom_last_bit_info_in(rd32, header)?;
+    if info == 0 || info > PROM_BYTES - size.max(0xb) {
         return None;
+    }
+    if size <= 0x40 {
+        return Some(false); // stock clears names for size <= 0x40 (`_nv037435rm`, `0x263489`)
     }
     let build = prom_u32(rd32, info + 7);
     let mut same = |name: &[u8], at: u32| {
@@ -7030,7 +7174,7 @@ fn prom_gp102_low_sys_board(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
             .zip(at..)
             .all(|(&byte, at)| prom_u8(rd32, info + at) == byte)
     };
-    Some(BOARDS.iter().any(|&(name, too_new)| {
+    Some(boards.iter().any(|&(name, too_new)| {
         build < too_new && same(&name[..8], 0x34) && same(&name[8..], 0x30)
     }))
 }
@@ -7606,6 +7750,32 @@ impl PromReadStatus {
             self.failed = word.is_none();
             word.unwrap_or(0)
         }
+    }
+
+    fn pri(&mut self, p: bool, mut rd: impl FnMut(u64) -> Option<u32>) -> impl FnMut(u64) -> u32 {
+        self.reader(move |a| if p { clock_prom_word(rd(a)) } else { rd(a) })
+    }
+    /// Scans for a BIT header ignoring `0xbad*` in pre-BIT scan payload, then re-checks the header on BAR0.
+    fn find_bit(
+        &mut self,
+        mut rd: impl FnMut(u64) -> Option<u32>,
+        pri: bool,
+        verify: bool,
+    ) -> Option<BitDirHeader> {
+        let h = prom_bit_scan(&mut self.reader(&mut rd), verify)?;
+        if !pri {
+            return (!self.failed).then_some(h);
+        }
+        let (h, ok) = {
+            let mut r = self.pri(true, rd);
+            let mut c = |at| prom_byte_opt(&mut r, at);
+            let h = BitDirHeader::read_with(&mut c, h.offset, PROM_BYTES as usize)?;
+            let ok = (1..=64).contains(&h.token_count)
+                && h.has_valid_sizes()
+                && (!verify || h.validate(&mut c, PROM_BYTES as usize).is_some());
+            (h, ok)
+        };
+        (!self.failed && ok).then_some(h)
     }
 
     fn finish<T>(self, result: Option<T>) -> Option<T> {
@@ -12015,12 +12185,80 @@ mod tests {
         }
     }
 
+    /// The words are the reply that stock 580.178.04 gave on two Quadro GV100 to a request full of
+    /// 0xa5; without a fan it wrote nothing. For another slot only the masks and the place change.
+    #[test]
+    fn fan_info_writes_only_what_stock_writes() {
+        use crate::gpu::fan_cooler::{LiveFanCoolerIdentity, LiveFanCoolerInfo};
+        let ask = |pwm, identity| {
+            let mut params = [0xa5u8; 528];
+            let done = fan_cooler_get_info_with_pmu(pwm, identity, None, &mut params);
+            (done, params)
+        };
+        let info = LiveFanCoolerInfo {
+            flags: 0x47,
+            tach_rate: 2,
+            tach_supported: true,
+            control_unit: 2,
+            tach_pin: 13,
+            pwm_source: 10,
+            pwm_freq_hz: 27_000,
+            max_fan_events: 0x60,
+            max_fan_min_time_ms: 5_000,
+            ..LiveFanCoolerInfo::DEFAULT
+        };
+        for (ty, slot) in [(2u8, 0u8), (2, 3), (1, 15)] {
+            let mut expected = [0xa5u8; 528];
+            for (at, word) in [
+                (0, 0xa5a5_a5ff),
+                (4, 1 << slot),
+                (8, 1 << slot),
+                (12, u32::MAX),
+            ] {
+                put(&mut expected, at, word);
+            }
+            let row = 0x10 + 32 * usize::from(slot);
+            let fields = [
+                0xa5a5_a500 | u32::from(ty),
+                0x47,
+                0x0d02_0102,
+                0x1000,
+                10,
+                0x6978,
+                0x60,
+                0xa5a5_1388,
+            ];
+            for (at, word) in (row..).step_by(4).zip(fields) {
+                put(&mut expected, at, word);
+            }
+            let identity = LiveFanCoolerIdentity {
+                cooler_slot: slot,
+                cooler_type: ty,
+                info,
+            };
+            for pwm in [Some(0x4ccd), None] {
+                assert_eq!(
+                    ask(pwm, Some(identity)),
+                    (status::OK, expected),
+                    "{ty} {slot}"
+                );
+            }
+        }
+        assert_eq!(ask(None, None), (status::OK, [0xa5; 528]));
+        // A fan known by its PWM output only (Maxwell, Pascal) answers as before.
+        let mut expected = [0u8; 528];
+        for (at, word) in [(4, 1), (8, 1), (0x10, 3)] {
+            put(&mut expected, at, word);
+        }
+        assert_eq!(ask(Some(0x8000), None), (status::OK, expected));
+    }
+
     #[test]
     fn fan_cooler_info_and_status_match_580_and_headless_contract() {
-        // Headless board (None): info returns zero-filled OK, status returns NOT_SUPPORTED.
+        // Headless board (None): info returns OK and writes nothing, status returns NOT_SUPPORTED.
         let mut info = [0xffu8; 528];
         assert_eq!(fan_cooler_get_info(None, &mut info), status::OK);
-        assert!(info.iter().all(|&b| b == 0));
+        assert!(info.iter().all(|&b| b == 0xff));
 
         let mut st = [0u8; 776];
         put(&mut st, 4, 1);
@@ -12065,6 +12303,7 @@ mod tests {
             pwm_freq_hz: 27_000,
             max_fan_events: 0x60,
             max_fan_min_time_ms: 5_000,
+            ..crate::gpu::fan_cooler::LiveFanCoolerInfo::DEFAULT
         };
         let pmu_st = crate::gpu::fan_cooler::LivePmuFanStatus {
             cooler_slot: 0,
@@ -12109,7 +12348,7 @@ mod tests {
         );
         let mut translated_info = [0u8; 1432];
         for pwm_opt in [Some(0x4ccd), None] {
-            let mut info580 = [0xa5u8; 528];
+            let mut info580 = [0u8; 528];
             assert_eq!(
                 fan_cooler_get_info_with_pmu(pwm_opt, Some(id0), None, &mut info580),
                 status::OK
@@ -12888,7 +13127,8 @@ mod tests {
         }
 
         // Empty GET_INFO replies (both headless and out-of-range slot >= 16) match between
-        // native R620 (`01 00 00 00` header version, zeroed body) and `r620_translate` of R580.
+        // native R620 (`01 00 00 00` header version, zeroed body) and `r620_translate` of R580,
+        // which writes nothing.
         let bad_slot_info_id = crate::gpu::fan_cooler::LiveFanCoolerIdentity {
             cooler_slot: 16,
             ..id0
@@ -12899,7 +13139,9 @@ mod tests {
                 fan_cooler_get_info_with_pmu(pwm_opt, id_opt, None, &mut empty_info580),
                 status::OK
             );
-            assert!(empty_info580.iter().all(|&b| b == 0));
+            assert!(empty_info580.iter().all(|&b| b == 0xa5));
+            // The translation starts from a zeroed R580 request.
+            empty_info580 = [0; 528];
             let mut empty_info620 = [0xa5u8; 1432];
             assert_eq!(
                 fan_cooler_get_info_with_pmu(pwm_opt, id_opt, None, &mut empty_info620),
@@ -13818,6 +14060,39 @@ mod tests {
         rom
     }
 
+    /// Table headers of GV100 boards and `_nv059219rm`; a Tesla V100 PCIe answers like stock [O].
+    #[test]
+    #[rustfmt::skip]
+    fn gv100_thermal_policy_headers_give_what_stock_takes() {
+        let row = |ch: u8, c: u16, p: u32, last: u32| {
+            let mut r = std::vec![u8::from(c != 0), ch]; r.extend([(c * 32).to_le_bytes(); 3].as_flattened());
+            for w in [0x4013_0000 | p, 0x7fff_ffff, 0x20, last, 0x1388] { r.extend(w.to_le_bytes()); } r
+        };
+        const N: u32 = VbiosThermalPolicy::NO_HOTSPOT_OFFSET; const S: [u8; 8] = [0x10, 8, 28, 2, 0xff, 0xff, 1, 0]; const T: [u8; 9] = [0x10, 9, 28, 2, 0xff, 0xff, 1, 0xe0, 1]; const Q: [u8; 10] = [0x10, 10, 28, 2, 2, 0xff, 1, 0xe0, 1, 1];
+        for (hdr, max_c, board, build, sz, offset, index) in [
+            (&T[..], 83, b"G5000200", 0x0157_9fc4_u32, 0x60u8, 0xf00, 0), (&Q, 87, b"G5000500", 0x0162_ad26, 0x60, 0xf00, 1), (&S, 83, b"G5030202", 0x0157_3cce, 0x41, 0xf00, 0),
+            (&S, 83, b"G5030202", 0x0157_3cce, 0x40, N, 0xff), (&S, 83, b"G5030202", 0x0157_3ccf, 0x60, N, 0), (&S, 83, b"G5030202", 0x015a_35d9, 0x60, N, 0),
+            (&S, 83, b"G5030202", 0x015a_35da, 0x60, N, 0xff), (&S, 83, b"G5000500", 0x0157_3cce, 0x60, N, 0xff), (&Q, 0, b"G5030202", 0x0157_3ccf, 0x60, 0xf00, 1),
+        ] {
+            let mut tbl = hdr.to_vec(); tbl.extend(row(0, max_c, 0xc8, 0xffa0_ffe0)); tbl.extend(row(28, 85, 0x64, 0xff61_ffe0)); let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &tbl);
+            (rom[0x10a], rom[0x10b]) = (2, rom[0x10b].wrapping_sub(1)); rom[0x112..0x118].copy_from_slice(&[b'i', 2, sz, 0, 0, 5]); rom[0x507..0x50b].copy_from_slice(&build.to_le_bytes()); rom[0x534..0x53c].copy_from_slice(board);
+            let (mut read, mut copy) = (VbiosThermalPolicy::EMPTY, VbiosThermalPolicy::EMPTY); assert!(try_read_prom_vbios_thermal_policy_into(true, true, |a| Some(prom_reader(&rom)(a)), &mut read));
+            copy_vbios_thermal_policy(&mut copy, &read); assert_eq!((copy.hotspot_offset_fxp, copy.indices[3]), (offset, index));
+            if hdr == T {
+                let mut g = crate::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1); g.vbios_pwr_limits = Some(GV100_PCIE_PWR_LIMITS); g.vbios_thermal_policy = Some(VbiosTableRef::Static(std::boxed::Box::leak(copy.into())));
+                let [mut reply, mut stock] = [[0u8; 1784]; 2]; thermal_policy_info_for_gpu(&g, &mut reply); thermal_policy_info(&mut stock); assert!(reply == stock);
+            }
+        }
+        // 8-byte BIT 'i' directory entry at 0x114 pointing at PROM_BYTES-0x40 with size 0x60 fails.
+        let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &[&S[..], &row(0, 83, 0xc8, 0xffa0_ffe0)].concat());
+        (rom[0x109], rom[0x10a], rom[0x10b]) = (8, 2, rom[0x10b].wrapping_sub(3)); rom[0x10c..0x114].copy_from_slice(&[b'P', 2, 0x58, 0, 0, 2, 0, 0]);
+        for (ptr, ok) in [(PROM_BYTES - 0x40, false), (PROM_BYTES - 0x60, true)] {
+            rom[0x114..0x11c].copy_from_slice(&[b'i', 2, 0x60, 0, ptr as u8, (ptr >> 8) as u8, (ptr >> 16) as u8, 0]);
+            let mut out = VbiosThermalPolicy::EMPTY;
+            assert_eq!(try_read_prom_vbios_thermal_policy_into(true, true, |a| Some(if a < PROM_BASE + 0x600 { prom_reader(&rom)(a) } else { 0 }), &mut out), ok);
+        }
+    }
+
     #[test]
     fn vbios_thermal_policy_tesla_p4_matches_stock_and_clears_gpu_max_operating() {
         // Exact Tesla P4 VBIOS Thermal Policy Table v1.0 bytes (BIT 'P' + 0x50 -> 0x3083f in image 0):
@@ -13992,7 +14267,7 @@ mod tests {
         v2_cls3[1] = 11;
         v2_cls3[2] = 40;
         v2_cls3[3] = 2;
-        v2_cls3[7..11].copy_from_slice(&[0xff; 4]);
+        v2_cls3[5..11].copy_from_slice(&[0xe0, 1, 0xff, 0xff, 0xff, 0xff]);
         v2_cls3[11] = 2;
         v2_cls3[11 + 40] = 3;
         let rom_v2_cls3 = build_prom_with_thermal_policy(0x300, 0x300, &v2_cls3);
@@ -14008,7 +14283,7 @@ mod tests {
             },
             &mut tp_v2
         ));
-        assert_eq!(tp_v2.policy_mask, 1);
+        assert_eq!((tp_v2.policy_mask, tp_v2.hotspot_offset_fxp), (1, 0xf00));
 
         let mut v2_cls6 = v2_cls3;
         v2_cls6[11 + 40] = 6;
