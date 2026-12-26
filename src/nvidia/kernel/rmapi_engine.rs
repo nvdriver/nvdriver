@@ -2681,15 +2681,16 @@ impl LiveEngine {
     /// Rebuilds the storm-guarded PGRAPH servicer state while the Linux IRQ line is
     /// quiesced by the caller (without calling `nv_rs_irq_arm`), capturing any newly
     /// arrived fatal PGRAPH exceptions into `batch` so the caller schedules them after
-    /// dropping `&mut LiveEngine`.
+    /// dropping `&mut LiveEngine`. Returns `false` if PMC mask verification failed
+    /// before the servicer could be rebuilt and published.
     #[inline(never)]
     pub fn refresh_pgraph_irq_servicer(
         &mut self,
         only_if_stuck: bool,
         batch: &mut FatalFaultBatch,
-    ) {
+    ) -> bool {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
-            return;
+            return true;
         }
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
@@ -2698,11 +2699,11 @@ impl LiveEngine {
             && self.irq_servicer.active_mask != 0
             && self.irq_servicer.stuck_mask == 0
         {
-            return;
+            return true;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         if !self.mask_all_pmc_irqs_or_note() {
-            return;
+            return false;
         }
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
@@ -2727,6 +2728,7 @@ impl LiveEngine {
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
+        true
     }
 
     /// Reads `(NV_PGRAPH_STATUS, NV_PGRAPH_PRI_FECS_CURRENT_CTX, NV_PFIFO_ENGINE_STATUS(0))`
@@ -29391,11 +29393,16 @@ mod tests {
             v.borrow_mut().clear();
         });
         let mut batch = FatalFaultBatch::new(eng.gpu_id);
-        eng.refresh_pgraph_irq_servicer(false, &mut batch);
+        assert!(!eng.refresh_pgraph_irq_servicer(false, &mut batch));
         assert!(!eng.irq_armed);
         assert!(eng.irq_handle.is_null());
         NOTES.with(|v| {
             assert_eq!(v.borrow().as_slice(), &[(NOTE_IRQ_STORM, (-5i32) as u32)]);
+            v.borrow_mut().clear();
         });
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0);
+        });
+        assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
     }
 }
