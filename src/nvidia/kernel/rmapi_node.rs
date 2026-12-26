@@ -4303,8 +4303,8 @@ fn with_live_vbios_thermal_policy(
 }
 
 /// Decodes a GPU's VBIOS Thermal Policy Table into heap scratch outside `nv_rs_rmapi_node_lock`.
-/// The table counts only if every word was read. On a `gv100` it also needs a policy, and the image has to
-/// say which board it is (stock divergence SD-218).
+/// The table counts only if all reads needed to decode it succeeded. On a `gv100` it also needs a policy
+/// and a readable board identity (stock divergence SD-218).
 #[cfg(not(nv_rs_edu_guest))]
 fn decode_vbios_thermal_policy(
     gv100: bool,
@@ -18696,14 +18696,14 @@ fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
     use nv_rs_core::rmapi::nvml_ctrl::{VbiosTableRef, VbiosThermalPolicy};
 
     let mut rom = [0u8; 0x500];
-    rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x03");
+    nv_rs_core::le::idx::copy(&mut rom[0x100..0x10b], b"\xff\xb8BIT\0\0\0\x0c\x06\x03");
     rom[0x10b] = rom[0x100..0x10b].iter().fold(0, |sum: u8, b| sum.wrapping_sub(*b));
     prom_token(&mut rom, 0x10c, b'P', 2, 0x58, 0x200);
     prom_token(&mut rom, 0x112, b'i', 2, 0x60, 0x400);
     prom_token(&mut rom, 0x118, b'B', 2, 5, 0x380);
     put_u32(&mut rom, 0x380, 0x8800_0000);
     put_u32(&mut rom, 0x250, 0x300);
-    rom[0x300..0x30c].copy_from_slice(&[0x10, 10, 28, 1, 255, 255, 255, 0, 0, 0, 1, 3]);
+    nv_rs_core::le::idx::copy(&mut rom[0x300..0x30c], &[0x10, 10, 28, 1, 255, 255, 255, 0, 0, 0, 1, 3]);
     put_u32(&mut rom, 0x312, 0x4000_0000);
     let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
     facts.vbios_thermal_policy = Some(VbiosTableRef::Static(&VbiosThermalPolicy::EMPTY));
@@ -18718,7 +18718,7 @@ fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
     ] {
         let prom = |addr: u64| {
             let off = usize::try_from(addr.checked_sub(0x30_0000)?).ok()?;
-            let word = rom.get(off..off + 4)?.first_chunk().map(|word| u32::from_le_bytes(*word));
+            let word = rom.get(off..off + 4).map(|s| nv_rs_core::le::idx::u32(s, 0));
             if off == at { value } else { word }
         };
         for version in [true, false] {
