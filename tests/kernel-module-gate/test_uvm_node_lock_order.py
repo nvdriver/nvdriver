@@ -6441,6 +6441,7 @@ int main(void) {{
             changed = True
             while changed:
                 changed = sync_mod_probers()
+                closed_block_cache.clear()
                 all_fn_names = {fn_n for _, fn_n in fn_probers}
                 all_known = set(all_fn_names)
                 for vis_s in mod_probers.values():
@@ -6940,6 +6941,7 @@ int main(void) {{
             def in_guard_drop_impl(pos):
                 return enclosing_impl_flags(pos)[1]
 
+            closed_block_cache.clear()
             all_fn_names = {fn_n for _, fn_n in fn_probers}
             all_known = set(all_fn_names)
             for vis_s in mod_probers.values():
@@ -8705,6 +8707,30 @@ int main(void) {{
             probe_under_lock_errors(unrelated_drop_alias_ctrl),
             [],
             "aliased `GuardDrop` on unrelated types, braced local shadowing structs, or nested unrelated `use` rebinds must not false-positive",
+        )
+        # Regression: closed-block cache must be invalidated between fixed-point passes
+        # so a late-discovered nested prober assigned inside an inner `{ ... }` block is
+        # still tracked as active in later passes and the final lock-held scan.
+        late_closed_block_prober_src = (
+            rmapi
+            + "\nfn closed_block_late_prober_caller(abi: GspAbiVersion) {\n"
+            + "    let mut f = dummy_noop;\n"
+            + "    { f = nested_late_cache::late_cache_probe; }\n"
+            + "    let _g = VersionLockGuard::acquire();\n"
+            + "    let _ = f(abi);\n"
+            + "}\n"
+            + "mod nested_late_cache {\n"
+            + "    pub fn late_cache_probe(abi: super::GspAbiVersion) -> bool {\n"
+            + "        super::late_cache_leaf(abi)\n"
+            + "    }\n"
+            + "}\n"
+            + "fn late_cache_leaf(abi: GspAbiVersion) -> bool {\n"
+            + "    auto_default_version_for_abi(abi).is_some()\n"
+            + "}\n"
+        )
+        self.assertTrue(
+            probe_under_lock_errors(late_closed_block_prober_src),
+            "late-discovered nested prober assigned inside a closed block must not be hidden by stale closed_block_cache entries",
         )
 
 
