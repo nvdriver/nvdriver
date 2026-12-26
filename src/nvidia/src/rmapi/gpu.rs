@@ -17906,6 +17906,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ctrl_ext5::CMD_DEV_FIFO17_1707 if let Some(zcull) = &gpu.gr_zcull => {
                 ctrl_ext5::engine_context_properties(zcull.context_bytes, params)
             }
+            // The GP10x graphics start loads the default tables, and no control changes them.
+            ctrl_ext10::CMD_CLS_9096_0107 if gpu.is_gp10x() => {
+                crate::gpu::memsys_zbc::default_table_entry(params)
+            }
             // `_nv022239rm` answers the device's control as the subdevice's.
             cmd if cmd == CMD_GR_INFO || cmd == ctrl_ext7::CMD_DEV_1104 && gpu.is_gp10x() => {
                 match &gpu.gr_fs {

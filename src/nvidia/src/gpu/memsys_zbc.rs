@@ -8,6 +8,8 @@
 //! Compared with the original instructions by
 //! `tools/check_gpu_graphics_zbc_binary.py`, which also shows that the original
 //! service reproduces lines 157715-158241 of the physical V100 transcript.
+//! Stock makes the same accesses on a GeForce GTX 1070
+//! (`memsys_zbc_gp104_vectors.txt`), so the GP10x graphics start uses it too.
 //!
 //! Scope: the path outside PM resume. The restore mode of the original
 //! (OBJMC+1ba, GPU+90c, a vGPU guest record or MemorySystem+8cf8), the
@@ -16,6 +18,7 @@
 //! and a Graphics that is already loaded are refused before any access.
 use super::gr_load_sequence::{self as load, Error, Io, TIMEOUT};
 use super::gr_zbc;
+use crate::{le, rmapi::status};
 use nv_rs_abi::NvStatus;
 
 /// What MemorySystem+ff0 (`_nv045159rm`) returns: entries per table, index 0 unused.
@@ -154,6 +157,48 @@ impl Tables {
         self.default_stencils = 0;
         self.stencil_last = 0;
     }
+}
+
+/// `_nv045160rm(gpu, memory system, 0, params)`: the 56-byte reply to
+/// `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY` (`0x90960107`, `_nv061402rm`) from the tables [`run`]
+/// leaves while no client has added an entry. Only the values of the requested table are written; an
+/// entry nobody set gives zeros and is not valid.
+pub fn default_table_entry(params: &mut [u8]) -> NvStatus {
+    let (Some(index), Some(table)) = (le::get::u32(params, 0x2c), le::get::u32(params, 0x34))
+    else {
+        return status::INVALID_PARAM_STRUCT;
+    };
+    if !(1..ENTRIES).contains(&index) {
+        return status::INVALID_ARGUMENT;
+    }
+    let position = index as usize - 1;
+    let (format, valid) = match table {
+        1 => {
+            let entry = DEFAULT_COLOURS.get(position);
+            for word in 0..4 {
+                let [ltc, graphics] =
+                    entry.map_or([0; 2], |entry| [entry.ltc[word], entry.graphics[word]]);
+                le::set::u32(params, 4 * word, ltc);
+                le::set::u32(params, 0x10 + 4 * word, graphics);
+            }
+            (entry.map_or(0, |entry| entry.format), entry.is_some())
+        }
+        2 | 3 => {
+            let (entries, offset): (&[(u32, u32)], usize) = if table == 2 {
+                (&DEFAULT_DEPTHS, 0x20)
+            } else {
+                (&DEFAULT_STENCILS, 0x24)
+            };
+            let entry = entries.get(position);
+            let (value, format) = entry.copied().unwrap_or((0, 0));
+            le::set::u32(params, offset, value);
+            (format, entry.is_some())
+        }
+        _ => return status::INVALID_ARGUMENT,
+    };
+    le::set::u32(params, 0x28, format);
+    params[0x30] = u8::from(valid);
+    NvStatus::OK
 }
 
 /// Selectors of original branches this module refuses.

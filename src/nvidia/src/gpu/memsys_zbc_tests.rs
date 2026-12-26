@@ -319,3 +319,132 @@ fn reset_in_place_gives_the_allocated_state() {
     tables.reset();
     assert_eq!(tables, Tables::allocated());
 }
+
+/// The registers of a chip whose fast clear tables are empty. Reads and writes are recorded.
+#[derive(Default)]
+struct Registers {
+    words: std::collections::BTreeMap<u32, u32>,
+    accesses: Vec<(char, u32, u32)>,
+}
+
+impl Io for Registers {
+    type Unavailable = ();
+    fn read(&mut self, offset: u32) -> Result<u32, ()> {
+        let value = self.words.get(&offset).copied().unwrap_or(0);
+        self.accesses.push(('r', offset, value));
+        Ok(value)
+    }
+    fn write(&mut self, offset: u32, value: u32) -> Result<(), ()> {
+        self.words.insert(offset, value);
+        self.accesses.push(('w', offset, value));
+        Ok(())
+    }
+    fn timeout_start(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
+    fn timeout_check(&mut self, _line: u32) -> Result<NvStatus, ()> {
+        panic!("graphics is idle")
+    }
+    fn yield_now(&mut self) -> Result<(), ()> {
+        panic!("graphics is idle")
+    }
+    fn engine_busy(&mut self) -> Result<Result<bool, NvStatus>, ()> {
+        // The runlist and the engine status word of graphics in the stock trace.
+        for offset in [0x3080, 0x2640] {
+            self.read(offset)?;
+        }
+        Ok(Ok(false))
+    }
+    fn idle_wait_trace(&mut self) -> Result<(), ()> {
+        panic!("graphics is idle")
+    }
+    fn idle_timeout_dump(&mut self) -> Result<(), ()> {
+        panic!("graphics is idle")
+    }
+    fn vbios_overrides(&mut self) -> Result<Result<Overrides, NvStatus>, ()> {
+        panic!("not a ZBC service")
+    }
+    fn zbc_tables(&mut self, _argument: u32) -> Result<(), ()> {
+        panic!("not a ZBC service")
+    }
+    fn lpwr_feature_supported(&mut self) -> Result<bool, ()> {
+        Ok(false)
+    }
+}
+
+#[test]
+fn a_gtx_1070_gets_the_accesses_of_the_stock_driver() {
+    let stock: Vec<(char, u32, u32)> = include_str!("memsys_zbc_gp104_vectors.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .map(|access| {
+            let (offset, value) = access[1..].split_once(':').unwrap();
+            let kind = access.chars().next().unwrap();
+            (kind, hex(offset) as u32, hex(value) as u32)
+        })
+        .collect();
+    let mut io = Registers::default();
+    // The registers outside the tables hold what stock read from them.
+    for &(kind, offset, value) in &stock {
+        if kind == 'r' && [0x12006c, 0x400700, 0x3080, 0x2640, 0x409b00, 0x200].contains(&offset) {
+            io.words.insert(offset, value);
+        }
+    }
+    let mut tables = Tables::allocated();
+    assert_eq!(run(&mut io, &config(), &mut tables, 0), Ok(NvStatus::OK));
+    let first = io.accesses.iter().zip(&stock).position(|(a, b)| a != b);
+    assert_eq!(first, None, "first difference");
+    assert_eq!(io.accesses.len(), stock.len());
+}
+
+/// Requests and replies of stock 580.178.04 on a GeForce GTX 1070.
+#[test]
+fn default_table_entries_match_stock() {
+    const ONE: u32 = 0x3f80_0000;
+    let entry = |table: u32, index: u32| {
+        let mut params = [0u8; 56];
+        params[0x2c..0x30].copy_from_slice(&index.to_le_bytes());
+        params[0x34..].copy_from_slice(&table.to_le_bytes());
+        let status = default_table_entry(&mut params);
+        let words = params.as_chunks::<4>().0;
+        let words: Vec<u32> = words.iter().map(|word| u32::from_le_bytes(*word)).collect();
+        assert_eq!([words[11], words[13]], [index, table]);
+        (status, words[..11].to_vec(), words[12])
+    };
+    let colour = |ltc: u32, graphics: u32, format: u32| {
+        let mut words = [ltc; 11];
+        words[4..8].fill(graphics);
+        words[8..].copy_from_slice(&[0, 0, format]);
+        words.to_vec()
+    };
+    let scalar = |at: usize, value: u32| {
+        let mut words = std::vec![0; 11];
+        words[at] = value;
+        words[10] = 1;
+        words
+    };
+    let ok = NvStatus::OK;
+    assert_eq!(entry(1, 1), (ok, colour(0, 0, 1), 1));
+    assert_eq!(entry(1, 2), (ok, colour(u32::MAX, ONE, 2), 1));
+    assert_eq!(entry(1, 3), (ok, colour(ONE, ONE, 4), 1));
+    assert_eq!(entry(2, 1), (ok, scalar(8, 0), 1));
+    assert_eq!(entry(2, 2), (ok, scalar(8, ONE), 1));
+    assert_eq!(entry(3, 1), (ok, scalar(9, 0), 1));
+    assert_eq!(entry(3, 2), (ok, scalar(9, 1), 1));
+    assert_eq!(entry(3, 3), (ok, scalar(9, 0xff), 1));
+    let empty = (ok, std::vec![0; 11], 0);
+    for (table, first) in [(1, 4), (2, 3), (3, 4)] {
+        for index in first..ENTRIES {
+            assert_eq!(entry(table, index), empty, "{table} {index}");
+        }
+        assert_eq!(entry(table, 0).0, status::INVALID_ARGUMENT);
+        assert_eq!(entry(table, ENTRIES).0, status::INVALID_ARGUMENT);
+    }
+    assert_eq!(entry(0, 1).0, status::INVALID_ARGUMENT);
+    assert_eq!(entry(4, 1).0, status::INVALID_ARGUMENT);
+    assert_eq!(
+        default_table_entry(&mut [0; 52]),
+        status::INVALID_PARAM_STRUCT
+    );
+}

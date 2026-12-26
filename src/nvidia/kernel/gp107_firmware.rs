@@ -3328,7 +3328,8 @@ impl Gp107RuntimeResources {
             zcull_bytes: 0,
             globals: 0,
             encoder_ready: false,
-            global_bytes: 0,
+            // The two buffers every graphics start has, with no attribute buffer behind them.
+            global_bytes: u64::from(BUNDLE_BYTES) + u64::from(PAGEPOOL_BYTES),
             graphics_runlist: 0,
             floorsweeping: nv_rs_core::rmapi::gpu::GrFloorsweeping::from_registers(&[0; 9]),
             pes_masks: nv_rs_core::gpu::pascal_sm_order::PesMasks {

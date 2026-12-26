@@ -36634,6 +36634,37 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
     (node, call, owner, device, subdevice)
 }
 
+/// OpenGL and Vulkan read the default fast clear entries from their 0x9096 object. Only the GP10x
+/// graphics start loads that table, so the other chips keep refusing.
+#[test]
+fn only_a_gp10x_answers_the_fast_clear_entries() {
+    for (boot0, pci_id, expected) in [
+        (0x1340_00a1, 0x1b81_10de, 0),
+        (0x1360_00a1, 0x1c03_10de, 0),
+        (0x1300_00a1, 0x15f8_10de, status::NOT_SUPPORTED.0),
+        (0x1400_00a1, 0x1db5_10de, status::NOT_SUPPORTED.0),
+    ] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let class = CLASS_GF100_ZBC_CLEAR;
+        let (rc, zbc) = alloc(&mut node, &call.caller, subdevice, class, &[]);
+        assert_eq!(rc, 0);
+        let mut params = [0u8; 56];
+        (params[0x2c], params[0x34]) = (2, 2);
+        let rc = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, zbc],
+            super::ctrl_ext10::CMD_CLS_9096_0107,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(rc, expected, "{boot0:#x}");
+        let depth = if rc == 0 { 0x3f80_0000 } else { 0 };
+        assert_eq!(crate::le::u32(&params, 0x20), depth, "{boot0:#x}");
+    }
+}
+
 /// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
 /// come from 580.178.04 run offline through the control entry with these register values; the GP104 and GP106 ones
 /// from the disassembly of `_nv018405rm`.
@@ -42063,8 +42094,8 @@ fn gtx1070_zcull_replies_match_stock() {
             let objects = [owner, object];
             let rc =
                 capability_control(&mut node, engine, &call, objects, cmd, &mut params, &mut []);
-            let words = params.chunks_exact(4);
-            let words = words.map(|word| u32::from_le_bytes(word.try_into().unwrap()));
+            let words = params.as_chunks::<4>().0.iter();
+            let words = words.map(|word| u32::from_le_bytes(*word));
             (rc, words.collect::<Vec<_>>())
         };
     let refused = (status::NOT_SUPPORTED.0, std::vec![0; 10]);
