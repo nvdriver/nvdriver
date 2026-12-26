@@ -80,6 +80,8 @@ struct LinuxBackend {
 }
 impl LinuxBackend {
     unsafe fn new(pci: *mut c_void, bits: u32, alignment: u64) -> Result<Self, i32> {
+        // SAFETY: Called only from `Pipeline::prepare` with a live driver-owned PCI lease
+        // verified against `gpu` and a valid aligned `&mut context` out-pointer.
         unsafe {
             let mut context = core::ptr::null_mut();
             let code = nv_rs_rom_fw_create(pci, bits, alignment, &mut context);
@@ -96,6 +98,8 @@ impl LinuxBackend {
     }
     fn close(&mut self) -> Result<(), i32> {
         let raw = self.context.ok_or(-22)?;
+        // SAFETY: `raw` is the live `nv_rs_rom_fw_create` context owned by `self.context`,
+        // and `self.context` is cleared immediately on `code == 0` so it is closed at most once.
         let code = unsafe { nv_rs_rom_fw_close(raw.as_ptr()) };
         if code != 0 {
             return Err(code);
@@ -106,6 +110,8 @@ impl LinuxBackend {
     fn info(&self, token: u64) -> Result<Info, i32> {
         let raw = self.context.ok_or(-19)?;
         let mut info = Info::default();
+        // SAFETY: `raw` is the live owned context from `nv_rs_rom_fw_create`, and `&mut info`
+        // is a valid aligned out-pointer.
         let code = unsafe { nv_rs_rom_fw_info(raw.as_ptr(), token, &mut info) };
         if code != 0 {
             return Err(code);
@@ -127,6 +133,8 @@ impl Backend for LinuxBackend {
             flags: spec.flags,
         };
         let mut token = 0;
+        // SAFETY: `self.raw()?` is the live owned context, `&raw` is a valid `#[repr(C)]`
+        // `RawSpec`, and `&mut token` is a valid aligned out-pointer.
         status(unsafe { nv_rs_rom_fw_desc_create(self.raw()?, &raw, &mut token) })?;
         if token == 0 {
             return Err(NvStatus(0x40));
@@ -134,13 +142,17 @@ impl Backend for LinuxBackend {
         Ok(token)
     }
     fn set_tag(&mut self, token: u64, tag: u32) -> Result<(), NvStatus> {
+        // SAFETY: `self.raw()?` is the live owned context; `nv_rs_rom_fw_tag` validates `token`.
         status(unsafe { nv_rs_rom_fw_tag(self.raw()?, token, tag) })
     }
     fn allocate(&mut self, token: u64) -> Result<(), NvStatus> {
+        // SAFETY: `self.raw()?` is the live owned context; `nv_rs_rom_fw_allocate` validates `token`.
         status(unsafe { nv_rs_rom_fw_allocate(self.raw()?, token) })
     }
     fn map_cpu(&mut self, token: u64, spec: Map) -> Result<u64, NvStatus> {
         let mut cookie = 0;
+        // SAFETY: `self.raw()?` is the live owned context, and `&mut cookie` is a valid aligned
+        // out-pointer; `nv_rs_rom_fw_map` validates `token` and range parameters.
         status(unsafe {
             nv_rs_rom_fw_map(
                 self.raw()?,
@@ -158,6 +170,8 @@ impl Backend for LinuxBackend {
         Ok(cookie)
     }
     fn copy(&mut self, token: u64, cookie: u64, source: &[u8]) -> Result<(), NvStatus> {
+        // SAFETY: `self.raw()?` is the live owned context, and `source.as_ptr()` is valid for
+        // `source.len()` readable bytes for the duration of this synchronous call.
         status(unsafe {
             nv_rs_rom_fw_copy(
                 self.raw()?,
@@ -169,12 +183,15 @@ impl Backend for LinuxBackend {
         })
     }
     fn unmap_cpu(&mut self, token: u64, cookie: u64) -> Result<(), NvStatus> {
+        // SAFETY: `self.raw()?` is the live owned context; C validates `token` and `cookie`.
         status(unsafe { nv_rs_rom_fw_unmap(self.raw()?, token, cookie) })
     }
     fn free(&mut self, token: u64) -> Result<(), NvStatus> {
+        // SAFETY: `self.raw()?` is the live owned context; C validates `token`.
         status(unsafe { nv_rs_rom_fw_free(self.raw()?, token) })
     }
     fn destroy(&mut self, token: u64) -> Result<(), NvStatus> {
+        // SAFETY: `self.raw()?` is the live owned context; C validates `token`.
         status(unsafe { nv_rs_rom_fw_destroy(self.raw()?, token) })
     }
 }
@@ -216,6 +233,9 @@ impl<I: OwnedCandidate> Pipeline<I> {
         bits: u32,
         alignment: u64,
     ) -> Result<Self, PrepareFailure<I>> {
+        // SAFETY: Caller upholds `prepare`'s `# Safety` contract (live owned `pci` lease,
+        // module context, non-recursive operation mutex); `gpu.matches_pci(pci)` is verified
+        // before `LinuxBackend::new`, and `_operation` is dropped on this task before return.
         unsafe {
             let mut owner = Self {
                 image: Some(image),
@@ -260,6 +280,9 @@ impl<I: OwnedCandidate> Pipeline<I> {
     /// This call only builds the FWcopy resource; winner/source/patch/cache and
     /// eventual device-consumer protocols remain mandatory before final use.
     pub unsafe fn copy_image(&mut self, gpu_530c: u32) -> Result<Outcome, i32> {
+        // SAFETY: Caller upholds `prepare` and `copy_image`'s `# Safety` contracts (module
+        // context, sleepable non-recursive GPU operation lock); `_operation` is dropped before
+        // returning on this task.
         unsafe {
             if self.closed {
                 return Err(-19);
@@ -305,6 +328,9 @@ impl<I: OwnedCandidate> Pipeline<I> {
         owner_key: u64,
         gpu_530c: u32,
     ) -> Result<nv_rs_core::gpu::rom_tail::Outcome, FinishError> {
+        // SAFETY: Caller upholds `prepare` and `finish_selected_tail`'s `# Safety` contracts
+        // (module context, sleepable non-recursive GPU operation lock); `_operation` is dropped
+        // on this task before returning.
         unsafe {
             if self.closed {
                 return Err(FinishError::Unavailable(-19));
@@ -365,6 +391,9 @@ impl<I: OwnedCandidate> Pipeline<I> {
     /// Every device consumer must have stopped before freeing this allocation.
     /// Retain self on error: WB restoration/pages/PCI/module remain owned.
     pub unsafe fn close(&mut self) -> Result<(), i32> {
+        // SAFETY: Caller upholds `close`'s `# Safety` contract (device consumers stopped);
+        // `gpu` is moved out via `take()` and dropped at most once after `copy` and
+        // `pending_backend` have closed cleanly.
         unsafe {
             if self.closed {
                 return Ok(());
