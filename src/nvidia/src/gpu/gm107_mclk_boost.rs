@@ -322,6 +322,7 @@ impl MclkError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedK2200Mclk {
     pub fb_pause_acked: bool,
+    disp_fb_lock: u32,
     arb_400: u32,
     arb_410: u32,
     arb_420: u32,
@@ -374,6 +375,7 @@ pub struct SavedK2200Mclk {
 impl SavedK2200Mclk {
     pub const EMPTY: Self = Self {
         fb_pause_acked: false,
+        disp_fb_lock: 0,
         arb_400: 0,
         arb_410: 0,
         arb_420: 0,
@@ -480,18 +482,25 @@ fn poll_eq(
 #[inline(never)]
 fn fb_block(
     io: &mut impl RegisterIo,
+    fallback_lock: u32,
     _delay_us: &mut impl FnMut(u32),
 ) -> Result<FbBlockGuard, MclkError> {
+    const HELD_LOCK: u32 = 0x0f0f_0000;
     #[cfg_attr(not(test), expect(unused_variables))]
     let r1620 = rd(io, HOST_PAUSE_1620)?;
     #[cfg_attr(not(test), expect(unused_variables))]
     let r26f0 = rd(io, HOST_PAUSE_26F0)?;
-    let r62c000 = io
+    let raw_lock = io
         .read32(DISP_FB_LOCK)
         .map_err(|status| MclkError::Register {
             offset: DISP_FB_LOCK,
             status,
         })?;
+    let r62c000 = if raw_lock == HELD_LOCK && fallback_lock != 0 && fallback_lock != HELD_LOCK {
+        fallback_lock
+    } else {
+        raw_lock
+    };
 
     // Host CPU must NOT clear HOST_PAUSE_1620/26F0 or assert PMU_OUTPUT_SET
     // FB_PAUSE over PCIe: those registers pause host/BAR access and stall
@@ -499,7 +508,7 @@ fn fb_block(
     // adapter_start time SDDM is stopped and zero channels exist, so only
     // the display ISO FB lock is held across the self-refresh window.
     if r62c000 != 0 && !is_bus_error(r62c000) {
-        wr(io, DISP_FB_LOCK, 0x0f0f_0000)?;
+        wr(io, DISP_FB_LOCK, HELD_LOCK)?;
     }
     Ok(FbBlockGuard {
         #[cfg(test)]
@@ -1210,7 +1219,7 @@ pub fn probe_gm107_k2200_mclk_stage(
         });
     }
 
-    let block = fb_block(io, &mut delay_us)?;
+    let block = fb_block(io, 0, &mut delay_us)?;
     let mut diag = MclkStageDiag {
         fb_pause_acked: block.fb_pause_acked,
         pmu_out_during: 0,
@@ -1304,11 +1313,13 @@ pub fn boost_gm107_k2200_mclk(
         });
     }
 
+    let prior_lock = saved.disp_fb_lock;
     capture_state_into(io, saved)?;
+    saved.disp_fb_lock = prior_lock;
     init_k2200_fbpa_tables(io)?;
     mask_wr(io, FBIO_CFG1, 0x4000_0000, 0x4000_0000)?;
 
-    let block = match fb_block(io, &mut delay_us) {
+    let block = match fb_block(io, prior_lock, &mut delay_us) {
         Ok(b) => b,
         Err(cause) => {
             if let Err(rec_err) = wr(io, FBIO_CFG1, saved.r10f808) {
@@ -1317,6 +1328,7 @@ pub fn boost_gm107_k2200_mclk(
             return Err(cause);
         }
     };
+    saved.disp_fb_lock = block.r62c000;
     saved.fb_pause_acked = block.fb_pause_acked;
 
     let mut progress = BoostProgress::default();
@@ -1514,10 +1526,16 @@ pub fn boost_gm107_k2200_mclk(
 
     if let Err(unblock_err) = fb_unblock(io, block, &mut delay_us) {
         let mut rp = RestoreProgress::default();
-        let rec_err = restore_p0_to_p8_while_fb_blocked(io, saved, &mut rp, &mut delay_us)
-            .err()
-            .unwrap_or(unblock_err);
-        return Err(MclkError::recovery_failed(unblock_err, rec_err));
+        if let Err(rec_err) = restore_p0_to_p8_while_fb_blocked(io, saved, &mut rp, &mut delay_us) {
+            return Err(MclkError::recovery_failed(unblock_err, rec_err));
+        }
+        if let Err(rec_err) = wr(io, FBPA_CFG0, saved.fbpa_cfg0) {
+            return Err(MclkError::recovery_failed(unblock_err, rec_err));
+        }
+        if let Err(retry_err) = fb_unblock(io, block, &mut delay_us) {
+            return Err(MclkError::recovery_failed(unblock_err, retry_err));
+        }
+        return Err(unblock_err);
     }
 
     let post_res = (|| -> Result<(), MclkError> {
@@ -1551,6 +1569,7 @@ pub fn restore_gm107_k2200_mclk(
     }
     let p0 = SavedK2200Mclk {
         fb_pause_acked: false,
+        disp_fb_lock: saved.disp_fb_lock,
         arb_400: rd(io, FBPA_ARB_400)?,
         arb_410: rd(io, FBPA_ARB_410)?,
         arb_420: rd(io, FBPA_ARB_420)?,
@@ -1625,7 +1644,7 @@ pub fn restore_gm107_k2200_mclk(
         return Err(cause);
     }
 
-    let block = match fb_block(io, &mut delay_us) {
+    let block = match fb_block(io, saved.disp_fb_lock, &mut delay_us) {
         Ok(b) => b,
         Err(cause) => {
             if let Err(rec_err) = restore_arb_regs(io, &p0, progress.arbiter_written) {
@@ -1694,15 +1713,24 @@ pub fn restore_gm107_k2200_mclk(
     }
 
     if let Err(unblock_err) = fb_unblock(io, block, &mut delay_us) {
-        let rec_err = recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)
-            .err()
-            .unwrap_or(unblock_err);
-        return Err(MclkError::recovery_failed(unblock_err, rec_err));
+        if let Err(rec_err) = recover_restore_post_sr_to_p0(io, &p0, &mut delay_us) {
+            return Err(MclkError::recovery_failed(unblock_err, rec_err));
+        }
+        if let Err(rec_err) = wr(io, FBPA_CFG0, p0.fbpa_cfg0) {
+            return Err(MclkError::recovery_failed(unblock_err, rec_err));
+        }
+        if let Err(rec_err) = restore_arb_regs(io, &p0, progress.arbiter_written) {
+            return Err(MclkError::recovery_failed(unblock_err, rec_err));
+        }
+        if let Err(retry_err) = fb_unblock(io, block, &mut delay_us) {
+            return Err(MclkError::recovery_failed(unblock_err, retry_err));
+        }
+        return Err(unblock_err);
     }
 
     if let Err(cause) = mask_wr(io, FBPA_CFG0, 0x800, 0x800) {
         let rec_res = (|| -> Result<(), MclkError> {
-            let blk = fb_block(io, &mut delay_us)?;
+            let blk = fb_block(io, saved.disp_fb_lock, &mut delay_us)?;
             recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
             wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
             fb_unblock(io, blk, &mut delay_us)?;
@@ -2423,5 +2451,113 @@ mod tests {
         );
         assert_eq!(io.regs[&FBPA_SELF_REF], 0xc000_007f);
         assert_eq!(io.regs[&DISP_FB_LOCK], 0x0f0f_0000);
+    }
+
+    #[test]
+    fn unblock_failure_recovers_state_and_preserves_display_lock() {
+        // 1. Boost: both fb_unblock and its retry fail -> P8 restored, lock held,
+        //    original lock preserved so retry restores 0x00ff_ffff.
+        struct FailUnblockN {
+            inner: MockK2200,
+            fail_left: usize,
+        }
+        impl RegisterIo for FailUnblockN {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == DISP_FB_LOCK && value != 0x0f0f_0000 && self.fail_left > 0 {
+                    self.fail_left -= 1;
+                    return Err(status::GENERIC);
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = FailUnblockN {
+            inner: MockK2200::new_p8(),
+            fail_left: 2,
+        };
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Register {
+                    offset: DISP_FB_LOCK,
+                    status: status::GENERIC,
+                },
+                recovery: MclkCause::Register {
+                    offset: DISP_FB_LOCK,
+                    status: status::GENERIC,
+                },
+            }
+        );
+        assert_eq!(io.inner.regs[&MCLK_SRC_SEL], 0x0000_1111);
+        assert_eq!(io.inner.regs[&FBPA_TIMING0], 0x040e_1409);
+        assert_eq!(io.inner.regs[&DISP_FB_LOCK], 0x0f0f_0000);
+        assert_eq!(saved.disp_fb_lock, 0x00ff_ffff);
+
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("retry boost should succeed and restore original display lock");
+        assert_eq!(io.inner.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+
+        // 2. Restore: single fb_unblock failure recovers P0 + CFG0 + arbiters and
+        //    succeeds on retry without fabricating a recovery error.
+        io.fail_left = 1;
+        let err_r1 = restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).unwrap_err();
+        assert_eq!(
+            err_r1,
+            MclkError::Register {
+                offset: DISP_FB_LOCK,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.inner.regs[&MCLK_SRC_SEL] & 0xf, 2);
+        assert_eq!(io.inner.regs[&FBPA_ARB_468], 0x0005_0050);
+        assert_eq!(io.inner.regs[&FBPA_CFG0], 0x02cf_1800);
+        assert_eq!(io.inner.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+
+        // 3. Restore: both fb_unblock and retry fail -> P0 + CFG0 + arbiters
+        //    restored, lock held, subsequent retry restores original 0x00ff_ffff.
+        io.fail_left = 2;
+        let err_r2 = restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).unwrap_err();
+        assert_eq!(
+            err_r2,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Register {
+                    offset: DISP_FB_LOCK,
+                    status: status::GENERIC,
+                },
+                recovery: MclkCause::Register {
+                    offset: DISP_FB_LOCK,
+                    status: status::GENERIC,
+                },
+            }
+        );
+        assert_eq!(io.inner.regs[&MCLK_SRC_SEL] & 0xf, 2);
+        assert_eq!(io.inner.regs[&FBPA_ARB_468], 0x0005_0050);
+        assert_eq!(io.inner.regs[&FBPA_CFG0], 0x02cf_1800);
+        assert_eq!(io.inner.regs[&DISP_FB_LOCK], 0x0f0f_0000);
+
+        restore_gm107_k2200_mclk(&mut io, &saved, |_| {})
+            .expect("retry restore should succeed and restore original display lock");
+        assert_eq!(io.inner.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+        assert_eq!(io.inner.regs[&MCLK_SRC_SEL], 0x0000_1111);
     }
 }
