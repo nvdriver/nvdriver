@@ -408,18 +408,18 @@ pub fn pwm_fallback_gpc_cap(
     margin_uv: u32,
 ) -> Option<u16> {
     let rail_uv = vid_pwm_to_rail_uv(pwm0, pwm1)?;
-    let hw_cap = match classify_boot_rail_cap(pwm0, pwm1) {
-        RailCap::Unknown => return None,
+    let hw_cap = pwm_fallback_rail_cap(rail_uv, margin_uv).min(boot_volt_cap);
+    (hw_cap >= MIN_SAFE_GPC_NDIV).then_some(hw_cap)
+}
+
+fn pwm_fallback_rail_cap(rail_uv: u32, margin_uv: u32) -> u16 {
+    match classify_boot_rail_uv(rail_uv) {
         RailCap::Nominal if rail_uv.saturating_sub(margin_uv) >= V100_BOOT_RAIL_UV => {
             BOOT_VOLT_MAX_GPC_NDIV
         }
-        RailCap::Derated(cap) if margin_uv == 0 && rail_uv > super::pmu_volt::MIN_SAFE_VOLT_UV => {
-            cap
-        }
-        RailCap::Nominal | RailCap::Derated(_) => MIN_SAFE_GPC_NDIV,
+        RailCap::Derated(cap) if margin_uv == 0 && rail_uv > pmu_volt::IDLE_VOLT_UV => cap,
+        _ => MIN_SAFE_GPC_NDIV,
     }
-    .min(boot_volt_cap);
-    (hw_cap >= MIN_SAFE_GPC_NDIV).then_some(hw_cap)
 }
 
 /// XBAR, NVD, and SYS ceiling that goes with a GPC cap from [`pwm_fallback_gpc_cap`]
@@ -698,6 +698,14 @@ pub struct SavedP0State {
 }
 
 impl SavedP0State {
+    /// Bounds the saved clocks by the rail they will run on during rollback.
+    pub fn with_rollback_clock_limits(mut self, limits: [u16; 4]) -> Self {
+        for (ndiv, limit) in self.orig_ndiv.iter_mut().zip(limits) {
+            *ndiv = (*ndiv).min(limit);
+        }
+        self
+    }
+
     /// Returns a copy of `self` preserving the untouched pre-first-write teardown baseline
     /// (`vid_pwm0`, `vid_pwm1`, `ldiv0`, `ldiv1`, `orig_ndiv`) captured in `baseline`, while
     /// keeping `self`'s newly boosted live tracking fields (`max_gpc_ndiv`, `cur_gpc_ndiv`,
@@ -998,6 +1006,14 @@ fn p0_targets(target_gpc: u16, rail_cap: u16) -> [u16; 4] {
     [xbar, nvd, sys, gpc]
 }
 
+/// The four clock ceilings supported by a pending PMU rail rollback.
+pub fn rollback_clock_limits(target_uv: u32) -> [u16; 4] {
+    let cap = pmu_volt::VfCurveProfile::Standard
+        .max_gpc_ndiv_for_rail_uv(target_uv)
+        .unwrap_or_else(|| pwm_fallback_rail_cap(target_uv, 0));
+    p0_targets(cap, cap)
+}
+
 fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
     let pwm0 = rd(regs, VID0_PWM_0);
     let pwm1 = rd(regs, VID0_PWM_1);
@@ -1153,6 +1169,11 @@ fn lower_fabric<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, gpc_ndiv: u16, delay
         ];
         let _ = ramp_naflls(regs, live, to, delay_us);
     }
+}
+
+/// Confirms the four requests represent locked clocks at or under the rollback ceilings.
+pub fn locked_clocks_at_most<R: RegisterIo>(regs: &mut R, limits: [u16; 4]) -> bool {
+    locked_ndivs(regs).is_ok_and(|live| live.into_iter().zip(limits).all(|(ndiv, max)| ndiv <= max))
 }
 
 fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
@@ -1427,8 +1448,7 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
 fn thermal_rail_may_change<R: RegisterIo>(regs: &mut R, duty: u32, ndiv: u16) -> bool {
     let limits = p0_targets(ndiv, u16::MAX);
     (duty < vid_duty_for_ndiv(ndiv) && vid_pwm_settled_at(regs, P0_VID_PERIOD, duty))
-        || locked_ndivs(regs)
-            .is_ok_and(|live| live.into_iter().zip(limits).all(|(ndiv, max)| ndiv <= max))
+        || locked_clocks_at_most(regs, limits)
 }
 
 /// Sets the rail for `ndiv` after a step down, or again if that did not work before. If a clock is still too high for
@@ -1722,6 +1742,17 @@ pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
 pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     saved: SavedP0State,
+    delay_us: D,
+) -> P0RestoreOutcome {
+    restore_gv100_p0_with_pwm_check(regs, saved, false, delay_us)
+}
+
+/// With `verify_pwm_only`, restore clocks and LDIVs using the settled PWM confirmed by PMU rollback.
+#[inline(never)]
+pub fn restore_gv100_p0_with_pwm_check<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    verify_pwm_only: bool,
     mut delay_us: D,
 ) -> P0RestoreOutcome {
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
@@ -1743,12 +1774,12 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     } else {
         false
     };
-    let vid_restored = if !failed[0]
-        && !failed[1]
-        && !failed[2]
-        && !failed[3]
-        && write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
-            == VidWriteResult::Applied
+    let vid_restored = if failed[0] || failed[1] || failed[2] || failed[3] {
+        false
+    } else if verify_pwm_only {
+        vid_pwm_settled_at(regs, saved.vid_pwm0, saved.vid_pwm1)
+    } else if write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
+        == VidWriteResult::Applied
     {
         delay_us(VR_SETTLE_US);
         true
