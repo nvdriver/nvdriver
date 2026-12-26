@@ -25,6 +25,18 @@ Existing entries keep their original numbers.
 
 ## PMU and FBQ
 
+### SD-3265: `PERF_BOOST` is validated but not applied on the CPU-RM path
+
+- **Stock:** 580.178.04 `_nv058209rm` -> `_nv042113rm` -> `_nv058095rm` sets a boost for `BOOST_TO_MAX` and clears it
+  for `CLEAR` (`_nv000124rm`).
+- **nvdriver:** checks the command and the duration with stock's statuses and answers OK, without changing any clock
+  or keeping a boost. GSP-RM GPUs take the control in `src/nvidia/kernel/gsp_route.rs` and are not affected.
+- **Why:** this path has no timed clock boost to drive.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a program asks for a boost and the clocks do not rise.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`perf_boost`), comment `stock divergence SD-3265`.
+- **Status:** open.
+
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.
@@ -120,12 +132,12 @@ Existing entries keep their original numbers.
 
 ### SD-215 — GV100 `VOLT_DEVICE` PWM limits are clamped to 650–1,050 mV instead of stock's 300–1,300 mV
 
-- **Stock**: 580.178.04 `_nv060674rm` (`0x9cfe55..0x9cfe68`) writes `voltageMinuV = 300,000` and `voltageMaxuV = 1,300,000` in the `VOLT_DEVICE` (`0x0e/0x00` class `0x13`) row (observed in recorded starts on Quadro GV100 and V100 PCIe). PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
-- **nvdriver**: Writes `650,000` and `1,050,000` (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`) while keeping the hardware PWM base and offset scale (`300 mV` / `1,000 mV`).
+- **Stock**: 580.178.04 `_nv000275rm` (`0x2a92d7`/`0x2a9489`/`0x2a990e`/`0x2a9931`) decodes 24-bit `VOLT_DEVICE` bounds and `_nv060674rm` (`0x9cfe55..0x9cfe68`) copies them into `VOLT_DEVICE` (`0x0e/0x00` class `0x13`, 300–1,300 mV on Quadro GV100 and V100 PCIe); PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
+- **nvdriver**: Intersects the default LOGIC PWM device bounds with `[650,000, 1,050,000]` µV (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`). A null device pointer on a usable BIT 'P' keeps those limits. Skipped or failed capture, an unusable table view, a damaged table, or a disjoint range blocks voltage SETs.
 - **Why**: Keeps a hard floor and ceiling on the PWM rail inside the PMU even if a limit calculation underflows or requests a higher voltage.
 - **Stock's likely reason**: Guess: stock exposes the full hardware PWM range so lower idle V/F points and higher boost bins round inside the device range without clamping.
 - **Suspect it when**: V/F points computed by `PERF LOAD` below 650 mV round up to 650 mV (producing equal voltages on adjacent low-clock points), or a voltage above 1,050 mV is clamped.
-- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`).
+- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`); `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`vbios_volt_bounds`).
 - **Status**: Open.
 
 ### SD-292 — GV100 `VOLT_POLICY` sends single-rail type 1 instead of stock's multi-step type 4
@@ -236,6 +248,23 @@ Existing entries keep their original numbers.
 - **Suspect it when:** Graphics stays busy after a fault despite scheduling being disabled.
 - **Code:** `src/nvidia/src/gpu/fault_stop.rs` (`stop_runlists`).
 - **Status:** Open. Tested with simulated registers only.
+
+### SD-323: An OS descriptor of user I/O memory is refused with NOT_SUPPORTED
+
+- **Stock:** `RmCreateOsDescriptor` (620.85.02 `escape.c:165-179`) asks `os_lookup_user_io_memory`
+  (`os-mlock.c:165-215`) when `os_lock_user_pages` cannot pin the range. A range in one `VM_IO` or `VM_PFNMAP`
+  mapping whose PFNs are contiguous and have no `struct page` becomes an `NV01_MEMORY_SYSTEM_OS_DESCRIPTOR` of
+  type `NVOS32_DESCRIPTOR_TYPE_OS_IO_MEMORY`; any other range is refused with `NV_ERR_INVALID_ADDRESS`.
+- **nvdriver:** `NV_ESC_RM_ALLOC_MEMORY` asks the same VMA question before the node mutex is taken
+  (`nv_rs_rmapi_os_lookup_user_io`). A range outside such a mapping gets stock's `NV_ERR_INVALID_ADDRESS`. A range in
+  one is refused with `NV_ERR_NOT_SUPPORTED`, without following its PFNs, and no object is made.
+- **Why:** This driver does not build objects over I/O memory of a process.
+- **Stock's likely reason:** Guess: lets a process hand device memory it has mapped (another device's BAR) to the GPU.
+- **Suspect it when:** `cudaHostRegister` with `cudaHostRegisterIoMemory`, or another OS-descriptor import of a
+  device mapping, fails with `cudaErrorNotSupported` where stock succeeds.
+- **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_lookup_user_io`, its call in `nv_rs_rmapi_ioctl`),
+  `src/nvidia/src/rmapi/node.rs` (`alloc_os_descriptor`), `src/nvidia/kernel/rmapi_memory.rs` (`lookup_user_io`).
+- **Status:** Open.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 
@@ -570,7 +599,7 @@ Existing entries keep their original numbers.
   whose last start succeeded and that reads cold may start once more, also when it lost its power before the sleep.
   This ends when the card reads as started at that resume or before a later runtime suspend. When a start is refused,
   the open fails with `-ENODEV`. On any other card without a measured size the open fails with `-EIO`, a log line and
-  note `4c470020`. It does not choose a size.
+  note `4c470020`. It does not choose a size. A P100's size counts only while `0x2240c` bit 1 says that devinit ran.
   The start after system sleep, or after D3cold with `rtd3_enable=1`, follows the same rule.
 - **Why:** devinit is not proven on the other cards, and a chosen size (16 GiB before) offers memory that does not exist.
 - **Stock's likely reason:** guess: a second card is often not initialized by the system firmware, and must work too.
@@ -939,16 +968,14 @@ Existing entries keep their original numbers.
 - **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
   subpartition (`0x478588`, `0x4785cb`), if the address differs from the last one printed for the GPU (`0x478553`).
 - **nvdriver:** the 1 Hz runtime tick prints one Xid 48 line per poll, without an address and without Xid 171. It lists
-  each `partition/subpartition` whose count is above its last known value (physical partition numbers, as in stock), or
-  `unknown` if there is none. Known values are those at the start and at each line. A new error at the last address is
-  reported again; errors from before the runtime started are not, unless the partition could not be read then.
+  each `partition/subpartition` whose count is above its last readable value (physical partition numbers, as in stock).
+  Sampling starts before any startup memory-clock raise. An unreadable subpartition keeps its previous count.
+  A first readable count establishes a baseline without Xid 48 or clock backoff.
 - **Why:** there is no FBPA interrupt service here, and the address words are not read. `nvdriver-tune` lowers the memory
   clock once per Xid 48 line, so one poll must not print several.
 - **Stock's likely reason:** guess: the address is needed to retire the page.
-- **Suspect it when:** a script finds no `physAddr` or no Xid 171, a line comes late or lists several places, the place
-  reads `unknown` (the total rose only because a partition with known counts could be read again), or a place is missing
-  (its count fell after the last line and rose again, but not above its known value).
-- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_risen_dbe`), `kernel-open/nvidia/gpu_owner.c`
+- **Suspect it when:** a script finds no `physAddr` or no Xid 171, or a line comes late or lists several places.
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_dbe_increases`), `kernel-open/nvidia/gpu_owner.c`
   (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
 - **Status:** open.
 
@@ -957,8 +984,8 @@ Existing entries keep their original numbers.
   single-bit, 18 double-bit), it adds 2^32 (`4787b4`, `478639`) and writes the status word back. `_nv044537rm` writes
   `0x60006` to the status words and 0 to the counts; the recorded first open of stock does the same.
 - **nvdriver:** writes none of them. A count is the word, plus 2^32 while its overflow bit is set. That bit stays set,
-  so a second overflow makes the count fall by 2^32: no Xid 48 line or lower memory clock until the total passes its old
-  maximum. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
+  so a second overflow makes the count fall by 2^32 without reporting a rise on that poll. Later increases compare with
+  the new reading. The NVML counts are tracked with independent per-subpartition baselines, so each subpartition stays or falls
   to its new reading if smaller (too low, never too high), and an already-established subpartition preserves its runtime
   delta even on a poll where a previously unreadable sibling subpartition is first observed and baselined at 0 (matching
   stock's per-subpartition session start without exposing pre-start errors). Counts from before the start are only in
@@ -4522,8 +4549,13 @@ Existing entries keep their original numbers.
 - **Status:** open.
 
 ### SD-218: a GV100 uses its VBIOS thermal policy table only if all required reads succeed
-- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C) when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
-- **nvdriver:** the table counts only if all reads needed to decode it succeeded, it has a policy, and the VBIOS names the board (the five Tesla V100 names bound the short-header fixups, not acceptance). Otherwise the other VBIOS copy or an earlier start's table counts; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset, and on other chips, thresholds stay raw; offset 0 is used; `bPowerPolicy` is 0 on GV100.
+- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C)
+  when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
+- **nvdriver:** the GV100 table counts if its required reads succeeded, it has a policy, and the VBIOS BIT `'i'`
+  token is usable (`size <= 0x40` yields unlisted per `_nv037435rm`). Without a newly decoded table, the driver retains
+  an earlier table if present; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset and on other
+  chips, thresholds stay raw. On GV100, `bPowerPolicy` follows 3.x header byte `0x20` (`_nv013040rm`). A refused or
+  unsupported Power Policy Table leaves the flag clear and the decoded thermal rows usable. Other chips use TGP limits.
 - **Why:** 255 C less is no temperature; conversion was seen on GV100 only. **Stock's likely reason:** Guess: every board with such thresholds has the table.
 - **Suspect it when:** `nvidia-smi` shows slowdown/shutdown 15 C high or 83 C max on a Quadro. **Code:** `nvml_ctrl.rs`; `rmapi_node.rs` (`decode_vbios_thermal_policy_for`). **Status:** open.
 
