@@ -342,6 +342,17 @@ void nv_rs_uvm_r620_fault_unlock(void)
     if (pthread_mutex_unlock(&uvm_r620_fault_lock))
         abort();
 }
+static pthread_mutex_t uvm_hmm_deferred_lock = PTHREAD_MUTEX_INITIALIZER;
+void nv_rs_uvm_hmm_deferred_lock(void)
+{
+    if (pthread_mutex_lock(&uvm_hmm_deferred_lock))
+        abort();
+}
+void nv_rs_uvm_hmm_deferred_unlock(void)
+{
+    if (pthread_mutex_unlock(&uvm_hmm_deferred_lock))
+        abort();
+}
 void nv_rs_ga10x_note(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_ga10x_route_trace(void) { return false; }
 /* Copies a recorded line out and forgets it. */

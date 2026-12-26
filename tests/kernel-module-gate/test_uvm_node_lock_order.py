@@ -2607,6 +2607,9 @@ static int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *start, u64 *
 }
 static int nv_rs_rmapi_node_trylock(void) { if (g_rmapi_lock) return 0; g_rmapi_lock = 1; return 1; }
 bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id) { (void)slot; (void)gpu_id; return false; }
+void nv_rs_uvm_hmm_unmapped(u32 gpu_id, u64 va_space, u64 address, u64 size) {
+    (void)gpu_id; (void)va_space; (void)address; (void)size;
+}
 bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id) { (void)gpu_id; return false; }
 bool nv_rs_uvm_hmm_gpu_flushable(u32 gpu_id) { (void)gpu_id; return false; }
@@ -2619,10 +2622,17 @@ bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, 
     (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; (void)migrations; return false;
 }
 u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
-                           bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
+                           bool writable, bool requeue, bool vma_ok, struct nv_rs_hmm_pte_slot *slot) {
     (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma; (void)video;
-    (void)writable; (void)requeue; (void)slot; return 0;
+    (void)writable; (void)requeue; (void)vma_ok; (void)slot; return 0;
 }
+bool nv_rs_uvm_hmm_next_denied(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write) {
+    (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; return false;
+}
+bool nv_rs_uvm_hmm_recheck(u32 gpu_id, u64 va_space, u64 address, bool vma_ok) {
+    (void)gpu_id; (void)va_space; (void)address; (void)vma_ok; return false;
+}
+void nv_rs_uvm_hmm_cancel_denied(u32 gpu_id) { (void)gpu_id; }
 /* HMM H4 (migration to video memory): off in the harness (uvm_hmm_migration defaults to false), so no device memory
  * is ever set up; the stubs only let the slice compile */
 #define DEFINE_MUTEX(name) struct mutex name

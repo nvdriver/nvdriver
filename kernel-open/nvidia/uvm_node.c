@@ -107,8 +107,9 @@ extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
 extern void nv_rs_uvm_lost_trees_stopped(u32 gpu_id);
 extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
-/* the R620 replayable buffers whose pushes need no BAR0 window, without the RM API node lock (uvm_r620.rs) */
-extern u32 nv_rs_uvm_service_r620(bool uvm_held);
+/* the R620 replayable buffers whose pushes need no BAR0 window, without the RM API node lock or nv_rs_uvm_lock
+ * (uvm_r620.rs) */
+extern u32 nv_rs_uvm_service_r620(void);
 extern u32 nv_rs_uvm_service_replayable_faults(bool legacy, u32 *pages_mapped_out,
                                                u32 *replays_out,
                                                u32 *cancelled_gpu_id_out,
@@ -309,6 +310,24 @@ void nv_rs_uvm_r620_fault_unlock(void)
 {
     mutex_unlock(&nv_rs_uvm_r620_fault_mutex);
 }
+
+/* HMM's deferred pages (uvm_node.rs HMM_DEFERRED, #2071 step 2c): a leaf, nothing is taken under it. The R620 pass
+ * answers a pageable fault from them under nv_rs_uvm_r620_fault_mutex alone, the HMM pass and a page tree's creation
+ * and end take it under nv_rs_uvm_lock, and a PTE retirement under nv_rs_hmm_lock (nv_rs_uvm_hmm_cleared), at a GPU's
+ * end under both. */
+static DEFINE_MUTEX(nv_rs_uvm_hmm_deferred_mutex);
+void nv_rs_uvm_hmm_deferred_lock(void);
+void nv_rs_uvm_hmm_deferred_unlock(void);
+
+void nv_rs_uvm_hmm_deferred_lock(void)
+{
+    mutex_lock(&nv_rs_uvm_hmm_deferred_mutex);
+}
+
+void nv_rs_uvm_hmm_deferred_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_hmm_deferred_mutex);
+}
 /* Set at module exit: the worker is never queued again, whatever is unregistered after. */
 static bool nv_rs_uvm_fault_poll_closed;
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work);
@@ -355,6 +374,7 @@ size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len);
 
 /* HMM H3b-3: the pageable pages the R620 fault service deferred, resolved with the locks dropped (below the handle) */
 static void nv_rs_uvm_hmm_pass(void);
+static void nv_rs_uvm_hmm_deny(void);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -433,19 +453,19 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             break;
     }
     /* The R620 buffers whose pushes need no BAR0 window, with the RM API node lock dropped: a pass may wait for its
-     * pushes (4 s each at most) without holding up RM API callers. nv_rs_uvm_lock is only tried, for a GPU in mode 3,
-     * which is left for a later round without it (stock divergence SD-175). */
+     * pushes (4 s each at most) without holding up RM API callers. A GPU in mode 3 needs no nv_rs_uvm_lock either:
+     * its pageable faults are deferred to nv_rs_uvm_hmm_pass below, which decides under that lock (stock divergence
+     * SD-175). */
     if (atomic_read(&nv_rs_uvm_fault_poll_active) & NV_RS_UVM_FAULT_POLL_R620) {
-        bool uvm_held = mutex_trylock(&nv_rs_uvm_lock);
-        u32 raw = nv_rs_uvm_service_r620(uvm_held);
+        u32 raw = nv_rs_uvm_service_r620();
 
-        if (uvm_held)
-            mutex_unlock(&nv_rs_uvm_lock);
         if (raw > 0)
             pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=0 replays=0\n", raw);
     }
-    if (atomic_read(&nv_rs_uvm_fault_poll_active))
+    if (atomic_read(&nv_rs_uvm_fault_poll_active)) {
         nv_rs_uvm_hmm_pass();
+        nv_rs_uvm_hmm_deny();
+    }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
 }
@@ -1271,6 +1291,7 @@ struct nv_rs_hmm_block {
 };
 
 extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id);
+extern void nv_rs_uvm_hmm_unmapped(u32 gpu_id, u64 va_space, u64 address, u64 size);
 extern bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id);
 extern bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id);
 /* uvm_node.rs, under nv_rs_hmm_lock: a TLB invalidate of the GPU can still be issued (it is published, or its end has
@@ -1283,6 +1304,17 @@ extern bool nv_rs_uvm_hmm_gpu_flushable(u32 gpu_id);
  * (stock divergence SD-269). */
 #define NV_RS_UVM_HMM_END_MS 1000
 extern void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address);
+
+/* Page i's recorded PTE cleared: true when written. A deferred page the R620 pass would answer as mapped is
+ * resolved again instead (nv_rs_uvm_hmm_unmapped). Under nv_rs_hmm_lock. */
+static bool nv_rs_uvm_hmm_cleared(struct nv_rs_hmm_block *block, u64 i)
+{
+    if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id))
+        return false;
+    nv_rs_uvm_hmm_unmapped(block->gpu_id, block->va_space,
+                           (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1)) + (i << PAGE_SHIFT), PAGE_SIZE);
+    return true;
+}
 
 /* Page i's stale page (nv_rs_uvm_hmm_page_replaced) goes: the GPU's translation to it is retired. Under
  * nv_rs_hmm_lock. */
@@ -1345,7 +1377,7 @@ static bool nv_rs_uvm_hmm_retire_clear(struct nv_rs_hmm_block *block, u64 first,
     for (i = first; i <= last; i++) {
         if (!test_bit(i, block->mapped))
             continue;
-        if (block->kept || !nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id)) {
+        if (block->kept || !nv_rs_uvm_hmm_cleared(block, i)) {
             nv_rs_uvm_hmm_page_hold(block, i);
             continue;
         }
@@ -1405,8 +1437,9 @@ static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 l
 static LIST_HEAD(nv_rs_hmm_orphans);
 
 /* The first half of a retirement of pages [first, last] of block (nv_rs_uvm_hmm_retire_pass): every recorded PTE
- * cleared, a kept tree's too, and its page held until a TLB invalidate is confirmed; a page whose PTE could not be
- * cleared stays mapped (*mapped_left) and held. True when a TLB invalidate must follow (a page is held or stale). */
+ * cleared (nv_rs_uvm_hmm_cleared: a deferred page answered as mapped is resolved again), a kept tree's too, and its
+ * page held until a TLB invalidate is confirmed; a page whose PTE could not be cleared stays mapped (*mapped_left) and
+ * held. True when a TLB invalidate must follow (a page is held or stale). */
 static bool nv_rs_uvm_hmm_retire_unmap(struct nv_rs_hmm_block *block, u64 first, u64 last, bool *mapped_left)
 {
     bool flush_needed = false;
@@ -1414,7 +1447,7 @@ static bool nv_rs_uvm_hmm_retire_unmap(struct nv_rs_hmm_block *block, u64 first,
 
     for (i = first; i <= last; i++) {
         if (test_bit(i, block->mapped)) {
-            if (nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id))
+            if (nv_rs_uvm_hmm_cleared(block, i))
                 clear_bit(i, block->mapped);
             else
                 *mapped_left = true;
@@ -1830,7 +1863,7 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
                 continue;
             for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
                 if (test_bit(i, block->mapped))
-                    (void)nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id);
+                    (void)nv_rs_uvm_hmm_cleared(block, i);
                 if (block->dma[i] || test_bit(i, block->mapped) || test_bit(i, block->held) ||
                     block->stale_dma[i] || block->stale_pfn[i])
                     nv_rs_uvm_hmm_page_drop(block, i);
@@ -2064,6 +2097,9 @@ struct nv_rs_uvm_deferred {
     bool migrations;
     /* 0: pfn and seq hold the page; -EBUSY: queued again; other: the page fails */
     int err;
+    /* the page's VMA allowed the access when the worker looked (nv_rs_uvm_hmm_fault): a failure under it is one the
+     * mapping did not cause (nv_rs_uvm_hmm_resolved) */
+    bool vma_ok;
     u64 pfn;
     unsigned long seq;
     /* a dma the new page replaced, unmapped after the pass (nv_rs_uvm_hmm_resolved invalidated the TLB) */
@@ -2089,7 +2125,7 @@ extern bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *ad
 #define NV_RS_HMM_MAPPED 1u
 #define NV_RS_HMM_WRITTEN 2u
 extern u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
-                                  bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot);
+                                  bool writable, bool requeue, bool vma_ok, struct nv_rs_hmm_pte_slot *slot);
 extern void nv_rs_uvm_hmm_requeue_resolving(void);
 extern bool nv_rs_uvm_hmm_pending(void);
 
@@ -2613,15 +2649,16 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
     if (test_bit(page, block->held)) {
         /* held since the check above (an invalidation whose TLB invalidate failed): the page moves all the same, and
          * the hold's reference keeps the system page until its tree goes; the PTE and its record stay untouched */
-        res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, NULL);
+        res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false,
+                                     d->vma_ok, NULL);
     } else if (block->invalidating) {
         /* an invalidation started since: the page moves, its fault waits for the pass after the invalidation */
-        res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
+        res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, d->vma_ok, NULL);
         if (test_bit(page, block->mapped))
             nv_rs_uvm_hmm_retire(block, page, page);
     } else {
         res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, vid, true, writable, false,
-                                     &block->slot[page]);
+                                     d->vma_ok, &block->slot[page]);
         /* the page moves all the same: a GPU mapping of the system page H3 made goes before finalize frees it */
         if (res == NV_RS_HMM_NOT_MAPPED && test_bit(page, block->mapped))
             nv_rs_uvm_hmm_retire(block, page, page);
@@ -2671,6 +2708,7 @@ static void nv_rs_uvm_hmm_fault(struct nv_rs_uvm_deferred *d)
     u64 vm_start = 0, vm_end = 0;
     bool writable = false, io_pfnmap = false;
 
+    d->vma_ok = false;
     if (!d->va) {
         d->err = -ESRCH;
         return;
@@ -2707,6 +2745,8 @@ static void nv_rs_uvm_hmm_fault(struct nv_rs_uvm_deferred *d)
     d->err = nv_rs_hmm_vma_check(d->mm, d->addr, &vm_start, &vm_end, &writable, &io_pfnmap);
     if (!d->err && (io_pfnmap || (d->write && !writable)))
         d->err = -EFAULT;
+    /* the same check as the denial stage's (nv_rs_uvm_hmm_deny) */
+    d->vma_ok = !d->err;
     if (!d->err) {
         d->block = nv_rs_uvm_hmm_block(d->va, d->mm, d->gpu_id, d->va_space, d->addr, vm_start, vm_end);
         if (!d->block)
@@ -2740,26 +2780,26 @@ static u64 nv_rs_uvm_hmm_map(struct nv_rs_uvm_deferred *d)
 
     /* the mm file's release started: the VA space is shut down (UVM_VA_SPACE_MM_STATE_RELEASED) */
     if (d->err || !d->va || !block || !READ_ONCE(d->va->mm_alive)) {
-        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, NULL);
+        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, d->vma_ok, NULL);
         return 0;
     }
     /* a CPU invalidation callback is retiring this block and has dropped nv_rs_hmm_lock between retries: do not
      * map into it meanwhile, queue the page for the pass after it finishes */
     if (block->invalidating) {
-        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
+        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, d->vma_ok, NULL);
         return 0;
     }
     page = (d->addr >> PAGE_SHIFT) & (NV_RS_HMM_BLOCK_PAGES - 1);
     /* a held page is not replaced: its dma and reference stay until the tree goes */
     if (test_bit(page, block->held)) {
-        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, NULL);
+        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, d->vma_ok, NULL);
         return 0;
     }
     /* a page whose earlier replacement is still unconfirmed is not replaced again before that one is retired: a TLB
      * invalidate first, and while it fails the page waits for the next pass */
     if ((block->stale_dma[page] || block->stale_pfn[page]) && block->pfn[page] != d->pfn) {
         if (!nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id)) {
-            nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
+            nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, d->vma_ok, NULL);
             return 0;
         }
         nv_rs_uvm_hmm_stale_drop(block, page);
@@ -2777,7 +2817,7 @@ static u64 nv_rs_uvm_hmm_map(struct nv_rs_uvm_deferred *d)
             block->dev = dev;
     }
     res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, dma, false,
-                                 nv_rs_hmm_pfn_writable(d->pfn), false, &block->slot[page]);
+                                 nv_rs_hmm_pfn_writable(d->pfn), false, d->vma_ok, &block->slot[page]);
     if (res == NV_RS_HMM_NOT_MAPPED) {
         /* nothing written: the old PTE, if any, still points at the old page, which stays; the new dma goes */
         if (fresh)
@@ -2836,7 +2876,8 @@ static void nv_rs_uvm_hmm_pass(void)
                 if (d->migrated)
                     continue;
                 if (d->err == -EBUSY || (!d->err && nv_rs_hmm_read_retry(d->block->notifier, d->seq))) {
-                    nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
+                    nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true,
+                                           d->vma_ok, NULL);
                     continue;
                 }
                 d->stale = nv_rs_uvm_hmm_map(d);
@@ -2855,6 +2896,92 @@ static void nv_rs_uvm_hmm_pass(void)
             nv_rs_uvm_mm_release(d->va);
     }
 }
+/* One failed page whose failure the HMM pass confirms (nv_rs_uvm_hmm_deny): its VA-space file with the mm retained
+ * (none when the VA space has no live mm), the GPU, the VA space's key, the address and whether it failed for a
+ * write. */
+struct nv_rs_uvm_denial {
+    struct nv_rs_uvm_handle *va;
+    struct mm_struct *mm;
+    u32 gpu_id;
+    u64 va_space;
+    u64 addr;
+    bool write;
+};
+static struct nv_rs_uvm_denial nv_rs_uvm_hmm_denials[NV_RS_UVM_HMM_PASS_MAX];
+
+extern bool nv_rs_uvm_hmm_next_denied(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write);
+extern bool nv_rs_uvm_hmm_recheck(u32 gpu_id, u64 va_space, u64 address, bool vma_ok);
+extern void nv_rs_uvm_hmm_cancel_denied(u32 gpu_id);
+
+/* The failed pages a fault came back for are cancelled only under the locks their failure depends on, held from a last
+ * check of the page to the end of the cancel, as stock's service_fault_batch_for_cancel flushes, refetches and cancels
+ * under the mmap_lock and the VA space lock (uvm_gpu_replayable_faults.c:2058-2064 in 580.178.04): the RM API node
+ * lock, the VA space's mmap_lock, then nv_rs_uvm_lock, in their order and only tried (the RM API side and teardown may
+ * wait for this worker). Each page is checked again under them (its VMA here, its VA range in nv_rs_uvm_hmm_recheck); a
+ * page that is serviceable now is resolved again instead, so a mapping or permission change since the failure does not
+ * cancel its fault. A confirmed one is cancelled by its GPU's R620 pass run under the same locks, no other GPU's
+ * (nv_rs_uvm_hmm_cancel_denied). A page whose locks are busy stays unconfirmed: its next fault asks again. */
+static void nv_rs_uvm_hmm_deny(void)
+{
+    u32 i, n = 0;
+
+    if (!mutex_trylock(&nv_rs_uvm_lock))
+        return;
+    while (n < NV_RS_UVM_HMM_PASS_MAX) {
+        struct nv_rs_uvm_denial *d = &nv_rs_uvm_hmm_denials[n];
+        struct nv_rs_uvm_handle *handle;
+        void *state = NULL;
+
+        memset(d, 0, sizeof(*d));
+        if (!nv_rs_uvm_hmm_next_denied(&state, &d->gpu_id, &d->va_space, &d->addr, &d->write))
+            break;
+        if (state) {
+            list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
+                if (handle->state == state) {
+                    d->mm = nv_rs_uvm_mm_retain(handle);
+                    if (d->mm)
+                        d->va = handle;
+                    break;
+                }
+            }
+        }
+        n++;
+    }
+    mutex_unlock(&nv_rs_uvm_lock);
+    for (i = 0; i < n; i++) {
+        struct nv_rs_uvm_denial *d = &nv_rs_uvm_hmm_denials[i];
+        bool vma_ok = false;
+
+        if (!nv_rs_rmapi_node_trylock())
+            continue;
+        if (d->mm && !mmap_read_trylock(d->mm)) {
+            nv_rs_rmapi_node_unlock();
+            continue;
+        }
+        if (mutex_trylock(&nv_rs_uvm_lock)) {
+            /* nv_rs_uvm_hmm_fault's failures, checked again: a VMA there, not an I/O or PFN mapping, writable for a
+             * write */
+            if (d->mm) {
+                u64 vm_start = 0, vm_end = 0;
+                bool writable = false, io_pfnmap = false;
+
+                vma_ok = !nv_rs_hmm_vma_check(d->mm, d->addr, &vm_start, &vm_end, &writable, &io_pfnmap) &&
+                         !io_pfnmap && (writable || !d->write);
+            }
+            if (nv_rs_uvm_hmm_recheck(d->gpu_id, d->va_space, d->addr, vma_ok))
+                nv_rs_uvm_hmm_cancel_denied(d->gpu_id);
+            mutex_unlock(&nv_rs_uvm_lock);
+        }
+        if (d->mm)
+            mmap_read_unlock(d->mm);
+        nv_rs_rmapi_node_unlock();
+    }
+    for (i = 0; i < n; i++) {
+        if (nv_rs_uvm_hmm_denials[i].va)
+            nv_rs_uvm_mm_release(nv_rs_uvm_hmm_denials[i].va);
+    }
+}
+
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;

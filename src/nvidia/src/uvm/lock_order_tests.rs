@@ -19,7 +19,7 @@ fn every_path_keeps_the_order_and_the_rules() {
 fn the_paths_make_no_cycle() {
     let mut e = [[false; NUM_RANKS]; NUM_RANKS];
     edges(&mut e);
-    assert_eq!(NUM_RANKS, 13);
+    assert_eq!(NUM_RANKS, 14);
     // an edge always goes up in rank, so a cycle is impossible; check it outright, and that no lock is taken under
     // itself (a second block mutex under one, a recursive rwsem)
     for (a, row) in e.iter().enumerate() {
@@ -43,12 +43,20 @@ fn the_paths_make_no_cycle() {
     assert!(e[Lock::Producer.rank() as usize][Lock::VramPool.rank() as usize]);
     assert!(e[Lock::FaultService.rank() as usize][Lock::ManagedRead.rank() as usize]);
     assert!(e[Lock::FaultService.rank() as usize][Lock::FaultIntr.rank() as usize]);
+    // #2071 step 2c: the pass answers pageable faults under the fault service mutex and the deferred-pages mutex only
+    assert!(e[Lock::FaultService.rank() as usize][Lock::HmmDeferred.rank() as usize]);
+    assert!(e[Lock::Uvm.rank() as usize][Lock::HmmDeferred.rank() as usize]);
     for (b, &on) in e[Lock::Pt.rank() as usize].iter().enumerate() {
         if on {
             assert_eq!(b, Lock::CpuDma.rank() as usize);
         }
     }
-    for leaf in [Lock::VramPool, Lock::NrWork, Lock::FaultIntr] {
+    for leaf in [
+        Lock::VramPool,
+        Lock::NrWork,
+        Lock::FaultIntr,
+        Lock::HmmDeferred,
+    ] {
         assert!(
             e[leaf.rank() as usize].iter().all(|&on| !on),
             "{leaf:?} must be a strict leaf lock (zero nested locks)"
@@ -74,6 +82,7 @@ fn the_servicer_paths_take_only_what_the_poller_may() {
                             | Lock::VramPool
                             | Lock::NrWork
                             | Lock::FaultIntr
+                            | Lock::HmmDeferred
                     ),
                     "{}: {l:?}",
                     p.name

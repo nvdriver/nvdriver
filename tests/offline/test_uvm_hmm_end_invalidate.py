@@ -316,6 +316,11 @@ static bool nv_rs_uvm_hmm_clear_pte(const unsigned *slot, unsigned gpu_id)
     clears[*slot]++;
     return *slot != 1 || clears[1] > 1;
 }
+/* the deferred-page notification of the real one (nv_rs_uvm_hmm_unmapped) has nothing to resolve here */
+static bool nv_rs_uvm_hmm_cleared(struct nv_rs_hmm_block *block, u64 i)
+{
+    return nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id);
+}
 static bool nv_rs_uvm_hmm_tlb_invalidate(unsigned gpu_id)
 {
     assert(clears[0] == 1 && clears[1] == (flushes ? 2 : 1));
