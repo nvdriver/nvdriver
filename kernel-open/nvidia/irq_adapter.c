@@ -5,6 +5,8 @@
 #else
 #include <linux/pci.h>
 #include <linux/interrupt.h>
+#include <linux/kthread.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
@@ -21,7 +23,14 @@
 #define PCI_IRQ_INTX PCI_IRQ_LEGACY
 #endif
 #define NV_RS_PCI_IRQ_INTX PCI_IRQ_INTX
-struct nv_rs_irq_vector { struct nv_rs_irq *owner; unsigned int index; int linux_irq; bool requested; };
+struct nv_rs_irq_vector {
+    struct nv_rs_irq *owner;
+    unsigned int index;
+    int linux_irq;
+    bool requested;
+    struct kthread_worker *bh_worker;
+    struct kthread_work bh_work;
+};
 struct nv_rs_irq {
     struct nv_rs_pci *pci;
     struct pci_dev *pdev;
@@ -82,20 +91,27 @@ static irqreturn_t nv_rs_irq_top(int number, void *cookie)
     }
     if (result == NV_RS_IRQ_WAKE_THREAD) {
         NV_RS_IRQ_BUMP(nv_rs_irq_handled, v->index);
-        return IRQ_WAKE_THREAD;
+        /*
+         * Queue the per-vector RT kthread_worker and return IRQ_HANDLED instead of
+         * IRQ_WAKE_THREAD. Single-MSI GPUs ack and rearm MSI in ops.top without
+         * IRQF_ONESHOT; returning IRQ_WAKE_THREAD triggers Linux note_interrupt()
+         * SPURIOUS_DEFERRED false IRQ_NONE conversion whenever the next MSI arrives
+         * while the bottom-half thread is still running.
+         */
+        kthread_queue_work(v->bh_worker, &v->bh_work);
+        return IRQ_HANDLED;
     }
     NV_RS_IRQ_BUMP(nv_rs_irq_none, v->index);
     return IRQ_NONE;
 }
-static irqreturn_t nv_rs_irq_thread(int number, void *cookie)
+static void nv_rs_irq_bh_work(struct kthread_work *work)
 {
-    struct nv_rs_irq_vector *v = cookie;
+    struct nv_rs_irq_vector *v = container_of(work, struct nv_rs_irq_vector, bh_work);
     struct nv_rs_irq *owner = v->owner;
-    (void)number;
     NV_RS_IRQ_BUMP(nv_rs_irq_threads, v->index);
-    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci)) return IRQ_NONE;
+    if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci))
+        return;
     owner->ops.thread(owner->context, v->index);
-    return IRQ_HANDLED;
 }
 /* Dumped from the modeset teardown so the counters land next to the vblank
  * provenance of the same session. */
@@ -130,6 +146,11 @@ static void nv_rs_irq_free_handlers(struct nv_rs_irq *owner)
             synchronize_irq(v->linux_irq);
             free_irq(v->linux_irq, v);
             v->requested = false;
+        }
+        if (v->bh_worker) {
+            kthread_flush_work(&v->bh_work);
+            kthread_destroy_worker(v->bh_worker);
+            v->bh_worker = NULL;
         }
     }
 }
@@ -206,8 +227,15 @@ static int nv_rs_irq_prepare_internal(struct nv_rs_pci *pci, unsigned int allowe
         v->owner = owner; v->index = i;
         v->linux_irq = pci_irq_vector(owner->pdev, i);
         if (v->linux_irq < 0) { error = v->linux_irq; goto fail_handlers; }
-        error = request_threaded_irq(v->linux_irq, nv_rs_irq_top, nv_rs_irq_thread,
-                                     irqflags, "nvidia_rs", v);
+        v->bh_worker = kthread_create_worker(0, "irq/%d-nvidia_rs", v->linux_irq);
+        if (IS_ERR(v->bh_worker)) {
+            error = PTR_ERR(v->bh_worker);
+            v->bh_worker = NULL;
+            goto fail_handlers;
+        }
+        sched_set_fifo(v->bh_worker->task);
+        kthread_init_work(&v->bh_work, nv_rs_irq_bh_work);
+        error = request_irq(v->linux_irq, nv_rs_irq_top, irqflags, "nvidia_rs", v);
         if (error) goto fail_handlers;
         v->requested = true;
     }
@@ -378,7 +406,11 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
         for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
         owner->lines_enabled = false;
     }
-    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+    for (i = 0; i < owner->count; i++) {
+        synchronize_irq(owner->vectors[i].linux_irq);
+        if (owner->vectors[i].bh_worker)
+            kthread_flush_work(&owner->vectors[i].bh_work);
+    }
 done:
     mutex_unlock(&owner->transition);
     return error;
@@ -413,8 +445,11 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)
                         disable_irq(owner->vectors[i].linux_irq);
                     owner->lines_enabled = false;
                 }
-                for (i = 0; i < owner->count; i++)
+                for (i = 0; i < owner->count; i++) {
                     synchronize_irq(owner->vectors[i].linux_irq);
+                    if (owner->vectors[i].bh_worker)
+                        kthread_flush_work(&owner->vectors[i].bh_work);
+                }
                 forced_teardown = true;
             }
         }

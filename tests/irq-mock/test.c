@@ -11,7 +11,8 @@ static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
-static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=enables=disables=intx_disabled=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;}
+static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0&&workers_alive==0);memset(handlers,0,sizeof(handlers));syncs=enables=disables=intx_disabled=queued_works=flushed_works=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;fail_worker=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;}
+static void run_bh(int idx){struct nv_rs_irq_vector *v=handlers[idx].cookie;assert(v&&v->bh_worker);if(v->bh_work.queued){v->bh_work.queued=false;v->bh_work.func(&v->bh_work);}}
 static struct nv_rs_irq *expected_retired;
 static unsigned int retire_calls;
 
@@ -25,7 +26,7 @@ static void retire(void *owner)
 }
 
 int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.top_result=NV_RS_IRQ_WAKE_THREAD};struct nv_rs_irq*irq=NULL;
- reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));assert(c.masks==1&&pci.refs==2&&module_refs==1);assert(nv_rs_irq_vectors(irq)==2&&nv_rs_irq_mode(irq)==1);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_NONE&&c.tops==0);assert(!nv_rs_irq_arm(irq)&&enables==2);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_WAKE_THREAD);assert(handlers[0].thread(100,handlers[0].cookie)==IRQ_HANDLED&&c.threads==1);assert(nv_rs_irq_arm(irq)==-EBUSY);assert(!nv_rs_irq_close(irq)&&pci.refs==1&&disables==2);tests++;
+ reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));assert(c.masks==1&&pci.refs==2&&module_refs==1&&workers_alive==2);assert(((struct nv_rs_irq_vector*)handlers[0].cookie)->bh_worker->task->sched_fifo==1&&((struct nv_rs_irq_vector*)handlers[1].cookie)->bh_worker->task->sched_fifo==1);assert(nv_rs_irq_vectors(irq)==2&&nv_rs_irq_mode(irq)==1);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_NONE&&c.tops==0);assert(!nv_rs_irq_arm(irq)&&enables==2);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_HANDLED&&queued_works==1);assert(handlers[0].top(100,handlers[0].cookie)==IRQ_HANDLED&&queued_works==1);run_bh(0);assert(c.threads==1);assert(nv_rs_irq_arm(irq)==-EBUSY);assert(!nv_rs_irq_close(irq)&&pci.refs==1&&disables==2&&workers_alive==0&&flushed_works>=2);tests++;
  reset();fail_alloc=1;assert(nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq)==-ENOSPC&&!irq&&pci.refs==1);tests++;
  reset();fail_request=1;assert(nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq)==-EBUSY&&!irq&&requested_handlers==0&&syncs==1&&pci.refs==1);tests++;
  reset();c.mask_error=-EIO;assert(nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq)==-EIO&&!irq&&pci.refs==1);c.mask_error=0;tests++;
@@ -93,9 +94,9 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_register_cold_pci(&pci, 1, 2, true, true, &irq));
  assert(requested_handlers == 2 && nv_rs_irq_arm(irq) == -EOPNOTSUPP);
  assert(handlers[0].top(100, handlers[0].cookie) == IRQ_NONE);
- assert(handlers[0].thread(100, handlers[0].cookie) == IRQ_NONE);
+ nv_rs_irq_bh_work(&((struct nv_rs_irq_vector *)handlers[0].cookie)->bh_work);
  assert(enables == 0 && !nv_rs_irq_close(irq));
- assert(pci.refs == 1 && syncs >= 2);
+ assert(pci.refs == 1 && syncs >= 2 && workers_alive == 0);
  tests++;
 
  reset();
@@ -108,9 +109,11 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(nv_rs_irq_bind(irq, &ops, &c) == -EBUSY);
  c.top_result = NV_RS_IRQ_WAKE_THREAD;
  assert(!nv_rs_irq_arm(irq));
- assert(handlers[0].top(100, handlers[0].cookie) == IRQ_WAKE_THREAD);
- assert(handlers[0].thread(100, handlers[0].cookie) == IRQ_HANDLED);
- assert(!nv_rs_irq_close(irq) && pci.refs == 1);
+ int prev_threads = c.threads;
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_HANDLED);
+ run_bh(0);
+ assert(c.threads == prev_threads + 1);
+ assert(!nv_rs_irq_close(irq) && pci.refs == 1 && workers_alive == 0);
  tests++;
 
  reset();
@@ -139,9 +142,11 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
  assert(module_refs == 0 && pci.refs == 2 && requested_handlers == 1);
  assert(!nv_rs_irq_arm(irq));
+ int threads_before_forced = c.threads;
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_HANDLED && queued_works == 1);
  c.mask_error = -EIO;
  module_available = 0;
- assert(!nv_rs_irq_close(irq) && module_refs == 0 && pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ assert(!nv_rs_irq_close(irq) && module_refs == 0 && pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0 && workers_alive == 0 && flushed_works >= 2 && c.threads == threads_before_forced);
  c.mask_error = 0;
  tests++;
 
@@ -166,8 +171,29 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close_lost(irq));
  assert(c.masks == masks && disables == 2 && syncs >= 2);
  assert(pci.refs == 1 && requested_handlers == 0 && allocated_vectors == 0);
+ c.mask_error = 0;
  tests++;
 
  reset();
- return tests == 24 ? 0 : 1;
+ fail_worker = 1;
+ assert(nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq) == -ENOMEM);
+ assert(!irq && requested_handlers == 0 && allocated_vectors == 0 && workers_alive == 0 && pci.refs == 1);
+ tests++;
+
+ reset();
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ struct nv_rs_irq_vector *v0 = handlers[0].cookie;
+ struct nv_rs_irq_vector *v1 = handlers[1].cookie;
+ assert(v0->bh_worker->task->sched_fifo == 1 && v1->bh_worker->task->sched_fifo == 1);
+ assert(!nv_rs_irq_arm(irq));
+ int threads_before_quiesce = c.threads;
+ assert(handlers[0].top(100, handlers[0].cookie) == IRQ_HANDLED);
+ assert(queued_works == 1 && v0->bh_work.queued);
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(flushed_works == 2 && !v0->bh_work.queued && c.threads == threads_before_quiesce);
+ assert(!nv_rs_irq_close(irq) && flushed_works >= 4 && workers_alive == 0 && pci.refs == 1);
+ tests++;
+
+ reset();
+ return tests == 26 ? 0 : 1;
 }
