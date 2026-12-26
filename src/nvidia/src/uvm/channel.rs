@@ -143,6 +143,13 @@ pub struct ChannelInfo {
     pub resources: [u64; MAX_RESOURCES],
 }
 
+fn write_channel_ctrl_header(buf: &mut [u8], engine_type: u32, client: u32, channel_handle: u32) {
+    crate::le::idx::put_u32(buf, 0, engine_type);
+    crate::le::idx::put_u32(buf, 4, client);
+    crate::le::idx::put_u32(buf, 12, client);
+    crate::le::idx::put_u32(buf, 16, channel_handle);
+}
+
 /// `rm_gpu_ops_bind_channel_resources` -> `_nv046776rm`: promotes the channel's context
 /// buffers into the externally owned VA space via `0x2080012b` (`PROMOTE_CTX`).
 #[allow(clippy::too_many_arguments)]
@@ -167,10 +174,7 @@ pub fn bind_channel_resources(
     let mut body = || {
         api.interface(Interface::GpuLockInternal)?;
         let mut params = [0u8; 560];
-        crate::le::idx::put_u32(&mut params, 0, engine_type);
-        crate::le::idx::put_u32(&mut params, 4, client);
-        crate::le::idx::put_u32(&mut params, 12, client);
-        crate::le::idx::put_u32(&mut params, 16, channel_handle);
+        write_channel_ctrl_header(&mut params, engine_type, client, channel_handle);
         crate::le::idx::put_u32(&mut params, 40, resources.len() as u32);
         for (i, res) in resources.iter().enumerate() {
             let base = 48 + 32 * i;
@@ -214,10 +218,7 @@ pub fn stop_channel(
         let stop_res = api.control(client, channel_handle, 0xa06f_0112, &mut stop_params)?;
         if stop_res == status::OK && engine_type == 1 {
             let mut evict_params = [0u8; 20];
-            crate::le::idx::put_u32(&mut evict_params, 0, engine_type);
-            crate::le::idx::put_u32(&mut evict_params, 4, client);
-            crate::le::idx::put_u32(&mut evict_params, 12, client);
-            crate::le::idx::put_u32(&mut evict_params, 16, channel_handle);
+            write_channel_ctrl_header(&mut evict_params, engine_type, client, channel_handle);
             api.control(client, subdevice, 0x2080_012c, &mut evict_params)
         } else {
             Ok(stop_res)
