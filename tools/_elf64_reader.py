@@ -18,6 +18,7 @@ PN_XNUM = 0xFFFF
 PT_LOAD = 1
 SHN_LORESERVE = 0xFF00
 SHN_XINDEX = 0xFFFF
+SHT_NULL = 0
 SHT_SYMTAB = 2
 SHT_STRTAB = 3
 SHT_NOBITS = 8
@@ -285,7 +286,10 @@ def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
             raise SystemExit(f'kcore section header offset is invalid: {e_shoff}') from exc
         if len(sh0_raw) < 64:
             raise SystemExit('kcore section header 0 is truncated')
-        e_phnum = struct.unpack_from('<IIQQQQIIQQ', sh0_raw, 0)[7]
+        sh0 = struct.unpack_from('<IIQQQQIIQQ', sh0_raw, 0)
+        if sh0[1] != SHT_NULL:
+            raise SystemExit(f'kcore section header 0 is not SHT_NULL (type {sh0[1]})')
+        e_phnum = sh0[7]
         if e_phnum == 0:
             raise SystemExit('kcore has no program headers')
     segments: list[tuple[int, int, int]] = []

@@ -295,7 +295,7 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "section index out of range"):
             reader.load_elf64_symbols(oob_ord_raw, sections, 1)
         abs_sym = struct.pack("<IBBHQQ", 1, 2, 0, 0xFFF1, 0x123, 0)
-        abs_raw = sym0 + abs_sym + strtab + struct.pack("<II", 0, 2)
+        abs_raw = sym0 + abs_sym + strtab + struct.pack("<II", 0, 0)
         self.assertEqual(reader.load_elf64_symbols(abs_raw, sections, 1)[1], ("foo", 0xFFF1, 0x123, 0, 2))
         bad_symtab_type = list(sections)
         bad_symtab_type[1] = (".symtab", (0, 1, 0, 0, 0, 48, 2, 1, 8, 24))
@@ -373,6 +373,9 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         struct.pack_into("<Q", bad_pn_xnum_ehdr, 40, 0)
         with self.assertRaisesRegex(SystemExit, "PN_XNUM"):
             reader.load_elf64_pt_load_segments(io.BytesIO(bytes(bad_pn_xnum_ehdr)))
+        bad_sh0_type = struct.pack("<IIQQQQIIQQ", 0, 1, 0, 0, 0, 0, 0, 2, 0, 0)
+        with self.assertRaisesRegex(SystemExit, "not SHT_NULL"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(pn_xnum_ehdr) + ph_note + ph_load + bad_sh0_type))
         eof_shoff_ehdr = bytearray(pn_xnum_ehdr)
         struct.pack_into("<Q", eof_shoff_ehdr, 40, (1 << 63) - 1)
         with tempfile.TemporaryFile() as reg_file:
