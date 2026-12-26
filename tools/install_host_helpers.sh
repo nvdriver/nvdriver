@@ -287,6 +287,18 @@ nvdriver_effective_pci_target() {
   printf '%s' "$target"
 }
 
+# True unless the loaded module is another build than the module file (#175): srcversion hashes only the
+# C sources, the linker's build ID also covers the Rust objects. Silent when either side has none.
+# Arguments: <module.ko> <sysfs module directory>
+nvdriver_same_build() {
+  local built loaded note="$2/notes/.note.gnu.build-id"
+  [ -r "$note" ] || return 0
+  built=$(readelf -n "$1" 2>/dev/null | awk '/Build ID:/ { id = $NF } END { print id }') || return 0
+  # ELF note: 12 bytes of header and the name "GNU\0", then the ID.
+  loaded=$(od -An -v -tx1 -j16 "$note" | tr -d ' \n')
+  [ -z "$built" ] || [ "$built" = "$loaded" ]
+}
+
 # Read-only ownership check, not a transfer of PCI ownership.
 nvdriver_verify_target() {
   local pci_root="$1" bdf="$2" driver

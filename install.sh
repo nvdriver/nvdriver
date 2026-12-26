@@ -830,6 +830,10 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
   exit 1
 }
+nvdriver_same_build kernel-open/nvidia_rs.ko /sys/module/nvidia_rs || {
+  echo "ABORT: loaded nvidia_rs is an older build than the freshly built module (build ID differs); unload it or reboot" >&2
+  exit 1
+}
 # Only report successful binding when the explicit single-device target
 # really belongs to nvdriver. Existing wildcard/legacy modes are unchanged.
 if [ "$UNLOAD_STOCK" = "0" ]; then
