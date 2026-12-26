@@ -2284,15 +2284,22 @@ pub(crate) unsafe fn lookup_direct_peer_bar1_bus(
     unsafe { (*ptr::addr_of!(LIVE_ENGINES)).direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) }
 }
 
+/// Returns the generation token of the active direct-BAR1 peer slot on `local_gpu` for `owner_gpu`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn direct_bar1_slot_gen(local_gpu: u32, owner_gpu: u32) -> Option<u64> {
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).direct_bar1_slot_gen(local_gpu, owner_gpu) }
+}
+
 /// Validates and retains one direct-BAR1 peer reference (creating the mapping or incrementing
-/// an existing slot's refcount). Never leaves an extra reference if range validation fails.
+/// an existing slot's refcount). Returns `(bus_addr, slot_gen)` and never leaves an extra
+/// reference if range validation fails.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn retain_direct_peer_bar1_bus(
     local_gpu: u32,
     owner_gpu: u32,
     vram_off: u64,
     len: u64,
-) -> Option<u64> {
+) -> Option<(u64, u64)> {
     unsafe {
         if !pcie_direct_bar1_allowed(local_gpu, owner_gpu) {
             return None;
@@ -2314,8 +2321,11 @@ pub(crate) unsafe fn retain_direct_peer_bar1_bus(
         engines.setup_p2p_mailbox(
             local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true, false,
         )?;
-        if let Some(bus) = engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) {
-            Some(bus)
+        if let (Some(bus), Some(slot_gen)) = (
+            engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len),
+            engines.direct_bar1_slot_gen(local_gpu, owner_gpu),
+        ) {
+            Some((bus, slot_gen))
         } else {
             engines.teardown_p2p_mailbox(local_gpu, owner_gpu);
             None
@@ -2328,6 +2338,7 @@ pub(crate) unsafe fn retain_direct_peer_bar1_bus(
 /// Never increments a peer refcount on an out-of-window range, and releases any newly acquired
 /// pair if the final lookup fails.
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
 pub(crate) unsafe fn acquire_direct_peer_bar1_bus(
     local_gpu: u32,
     owner_gpu: u32,
@@ -2339,13 +2350,14 @@ pub(crate) unsafe fn acquire_direct_peer_bar1_bus(
             return lookup_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len)
                 .map(|bus| (bus, false));
         }
-        retain_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len).map(|bus| (bus, true))
+        retain_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len).map(|(bus, _)| (bus, true))
     }
 }
 
 /// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
 /// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, creating the slot if allowed.
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
 pub(crate) unsafe fn direct_peer_bar1_bus(
     local_gpu: u32,
     owner_gpu: u32,
@@ -2393,11 +2405,11 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let has_nvlink =
             nvlink_link_count(local_gpu, remote_gpu) > 0 && nvlink_link_count(remote_gpu, local_gpu) > 0;
         let force_direct = !has_nvlink
-            && (pcie_direct_bar1_allowed(local_gpu, remote_gpu)
-                || lacks_p2p_mailbox(local_gpu)
+            && (lacks_p2p_mailbox(local_gpu)
                 || lacks_p2p_mailbox(remote_gpu)
                 || gpus.has_translating_iommu(local_gpu)
-                || gpus.has_translating_iommu(remote_gpu));
+                || gpus.has_translating_iommu(remote_gpu)
+                || engines.has_direct_bar1_slot(local_gpu, remote_gpu));
         if force_direct {
             return None;
         }
@@ -2515,6 +2527,26 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair_unlocked(gpu_a: u32, gpu_b: u32) 
             return;
         }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+    }
+}
+
+/// Generation-guarded variant of [`teardown_p2p_mailbox_pair_unlocked`] for late page-tree
+/// teardowns, preventing release of a successor GPU pair that reused the same GPU IDs.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn teardown_p2p_mailbox_pair_gen_unlocked(
+    gpu_a: u32,
+    gpu_b: u32,
+    expected_gen: u64,
+) {
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b || expected_gen == 0 {
+            return;
+        }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox_gen(
+            gpu_a,
+            gpu_b,
+            expected_gen,
+        );
     }
 }
 

@@ -14720,7 +14720,7 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
             || crate::rmapi_node::lacks_p2p_mailbox(local)
             || crate::rmapi_node::lacks_p2p_mailbox(owner))
     {
-        return unsafe { crate::rmapi_node::direct_peer_bar1_bus(local, owner, vram_off, len) };
+        return unsafe { crate::rmapi_node::lookup_direct_peer_bar1_bus(local, owner, vram_off, len) };
     }
     None
 }

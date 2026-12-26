@@ -1480,6 +1480,8 @@ impl ScrubCeState {
     }
 }
 
+static NEXT_P2P_SLOT_GEN: AtomicU64 = AtomicU64::new(1);
+
 /// One GV100/Maxwell hardware P2P peer slot (`peer_id` in `0..8`, NVLink HSHUB, PCIe Mailbox,
 /// or direct PCIe BAR1 mapped via `dma_map_resource`).
 #[derive(Clone, Copy)]
@@ -1491,6 +1493,7 @@ pub struct P2pPeerSlot {
     pub is_direct_bar1: bool,
     pub peer_bar1_dma: u64,
     pub peer_bar1_size: u64,
+    pub slot_gen: u64,
 }
 
 impl P2pPeerSlot {
@@ -1503,6 +1506,7 @@ impl P2pPeerSlot {
             is_direct_bar1: false,
             peer_bar1_dma: 0,
             peer_bar1_size: 0,
+            slot_gen: 0,
         }
     }
 }
@@ -13389,12 +13393,19 @@ impl LiveEnginePool {
 
     /// Returns `true` when `local_gpu` already holds a live direct-BAR1 peer slot for `owner_gpu`.
     pub fn has_direct_bar1_slot(&self, local_gpu: u32, owner_gpu: u32) -> bool {
-        let Some(eng) = self.by_gpu(local_gpu) else {
-            return false;
-        };
+        self.direct_bar1_slot_gen(local_gpu, owner_gpu).is_some()
+    }
+
+    /// Returns the non-zero generation token of the active direct-BAR1 slot on `local_gpu` for
+    /// `owner_gpu`, so late teardowns never release a successor GPU's slot that reused the ID.
+    pub fn direct_bar1_slot_gen(&self, local_gpu: u32, owner_gpu: u32) -> Option<u64> {
+        let eng = self.by_gpu(local_gpu)?;
         eng.p2p_peers
             .iter()
-            .any(|s| s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.is_direct_bar1)
+            .find(|s| {
+                s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.is_direct_bar1 && s.slot_gen != 0
+            })
+            .map(|s| s.slot_gen)
     }
 
     /// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` if an
@@ -13610,6 +13621,7 @@ impl LiveEnginePool {
             }
         }
 
+        let slot_gen = NEXT_P2P_SLOT_GEN.fetch_add(1, Ordering::Relaxed);
         self.engines[idx_a].p2p_peers[peer_a as usize] = P2pPeerSlot {
             remote_gpu_id: gpu_b,
             remote_peer_id: peer_b,
@@ -13618,6 +13630,7 @@ impl LiveEnginePool {
             is_direct_bar1: use_direct_bar1,
             peer_bar1_dma: dma_a_to_b,
             peer_bar1_size: len_b,
+            slot_gen,
         };
         self.engines[idx_b].p2p_peers[peer_b as usize] = P2pPeerSlot {
             remote_gpu_id: gpu_a,
@@ -13627,8 +13640,23 @@ impl LiveEnginePool {
             is_direct_bar1: use_direct_bar1,
             peer_bar1_dma: dma_b_to_a,
             peer_bar1_size: len_a,
+            slot_gen,
         };
         Some((peer_a, peer_b))
+    }
+
+    /// Releases one reference on the peer link between `gpu_a` and `gpu_b` only if the current
+    /// slot generation matches `expected_gen` (preventing stale trees from releasing a successor
+    /// GPU pair that later reused the same GPU IDs).
+    #[inline(never)]
+    pub fn teardown_p2p_mailbox_gen(&mut self, gpu_a: u32, gpu_b: u32, expected_gen: u64) {
+        if expected_gen == 0 {
+            return;
+        }
+        if self.direct_bar1_slot_gen(gpu_a, gpu_b) != Some(expected_gen) {
+            return;
+        }
+        self.teardown_p2p_mailbox(gpu_a, gpu_b);
     }
 
     /// Decrements the refcount on the P2P Mailbox link between `gpu_a` and `gpu_b` and
@@ -15899,6 +15927,7 @@ mod tests {
                 is_direct_bar1: false,
                 peer_bar1_dma: 0,
                 peer_bar1_size: 0,
+                slot_gen: 0,
             };
         }
         let ids = |pool: &LiveEnginePool| {
@@ -15997,6 +16026,42 @@ mod tests {
         assert!(!pool.engines[1].p2p_peers[pb as usize].is_direct_bar1);
         assert_eq!(pool.engines[0].p2p_peers[pa as usize].peer_bar1_dma, 0);
         assert_eq!(pool.engines[1].p2p_peers[pb as usize].peer_bar1_dma, 0);
+    }
+
+    #[test]
+    fn stale_slot_gen_teardown_does_not_touch_successor_peer_pair() {
+        const A: u32 = 0x1700;
+        const B: u32 = 0x6500;
+        let mut pool = LiveEnginePool::new();
+        for (idx, gpu) in [(0usize, A), (1usize, B)] {
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = gpu;
+            eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+            eng.bar1_identity_base = 0x40_0000;
+            eng.bar1_identity_bytes = 252 * 1024 * 1024;
+        }
+        let _ = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false)
+            .expect("first pair");
+        let gen1 = pool.direct_bar1_slot_gen(A, B).expect("gen1");
+        pool.teardown_p2p_mailbox_gen(A, B, gen1);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), None);
+
+        // Successor pair reusing the same GPU IDs receives a distinct generation.
+        let _ = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false)
+            .expect("successor pair");
+        let gen2 = pool.direct_bar1_slot_gen(A, B).expect("gen2");
+        assert_ne!(gen1, gen2);
+
+        // Late teardown with stale gen1 must leave the successor pair intact.
+        pool.teardown_p2p_mailbox_gen(A, B, gen1);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), Some(gen2));
+
+        // Teardown with matching gen2 releases the successor pair cleanly.
+        pool.teardown_p2p_mailbox_gen(A, B, gen2);
+        assert_eq!(pool.direct_bar1_slot_gen(A, B), None);
     }
 
     /// A mock PCI lease whose `NV_UFLUSH_*` registers (0x70000, 0x70010, 0x70004) read
