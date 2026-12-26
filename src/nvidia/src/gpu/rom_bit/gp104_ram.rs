@@ -88,8 +88,9 @@ fn read_strap(
                 }
                 read_register(io, addr)?
             }
-            // Selectors that return 0 in _nv000919rm; others need narrow/indexed/VGA access.
+            // Selectors that return 0 in _nv000919rm.
             (0 | 3 | 6 | 7, _) | (_, 3) | (4 | 5, 1 | 2) => 0,
+            // stock divergence SD-3222: narrow, indexed, and VGA virtual-register descriptors unimplemented.
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
         let width = high - low + 1;
