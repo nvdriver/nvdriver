@@ -345,6 +345,7 @@ void nv_rs_uvm_zero64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 void nv_rs_uvm_write32(void *cpu_ptr, u32 offset, u32 val);
 int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr);
 int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 count);
+void nv_rs_uvm_alloc_window(void **cpu_out);
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
@@ -1109,7 +1110,36 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
  * blocks and merging them again costs more than it saves (measured on a TU102 at 2 and 4 MiB; blocks win at 16). */
 #define NV_RS_UVM_SINGLE_PAGES_MAX (8ul << 20)
 
-/* `count` zeroed order-0 pages into cpu_out (all NULL on entry), inserted at `addr`. A mapping over
+/* The pages of a 2 MiB window (WINDOW_PAGES in uvm_node.rs). */
+#define NV_RS_UVM_WINDOW_PAGES 512u
+
+/* One block of zeroed pages from the page allocator, split so that each page is freed on its own by
+ * nv_rs_uvm_free_pt_page(). NULL if none is free at once: no reclaim or compaction. */
+static struct page *nv_rs_uvm_alloc_split_block(unsigned int order)
+{
+    struct page *head = alloc_pages(((GFP_KERNEL_ACCOUNT | __GFP_ZERO) & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
+                                    order);
+
+    if (head)
+        split_page(head, order);
+    return head;
+}
+
+/* One naturally aligned 2 MiB block for a whole window of managed memory into cpu_out (NV_RS_UVM_WINDOW_PAGES
+ * entries, all NULL on entry), so that the GPU can map it with one PTE. The entries stay NULL if there is none. */
+void nv_rs_uvm_alloc_window(void **cpu_out)
+{
+    struct page *head = nv_rs_uvm_alloc_split_block(ilog2(NV_RS_UVM_WINDOW_PAGES));
+    u32 i;
+
+    if (!head)
+        return;
+    for (i = 0; i < NV_RS_UVM_WINDOW_PAGES; i++)
+        cpu_out[i] = page_address(head + i);
+}
+
+/* `count` zeroed order-0 pages into cpu_out, inserted at `addr`. The entries are all NULL on entry, or all pages
+ * from nv_rs_uvm_alloc_window(), which are only inserted. A mapping over
  * NV_RS_UVM_SINGLE_PAGES_MAX takes high-order blocks. They are split, so each page is freed on its own by
  * nv_rs_uvm_free_pt_page(); a block that is not free at once is not waited for (no reclaim or compaction),
  * a smaller one is taken. On error the pages already in cpu_out stay the caller's. */
@@ -1129,13 +1159,15 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
         unsigned int order = blocks ? ilog2(count - done) : 0;
         struct page *head = NULL;
 
+        if (cpu_out[done]) {
+            pages[done] = virt_to_page(cpu_out[done]);
+            done++;
+            continue;
+        }
         for (; order > 0; order--) {
-            head = alloc_pages(((GFP_KERNEL_ACCOUNT | __GFP_ZERO) & ~__GFP_DIRECT_RECLAIM) | __GFP_NOWARN,
-                               order);
-            if (head) {
-                split_page(head, order);
+            head = nv_rs_uvm_alloc_split_block(order);
+            if (head)
                 break;
-            }
         }
         if (!head)
             head = alloc_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
