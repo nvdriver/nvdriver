@@ -81,6 +81,7 @@ static inline bool device_trylock(struct device *d)
 static inline void device_unlock(struct device *d)
 { assert(d->locked); d->locked = false; }
 struct pci_driver {const char *name;};
+static struct pci_driver nv_rs_driver __attribute__((unused)) = {"nvidia_rs"};
 #ifdef NV_RS_PCI_TEST_REBAR
 struct resource {struct resource *child; resource_size_t start,end; unsigned long flags;};
 static inline resource_size_t resource_size(const struct resource *r){return r->end-r->start+1;}

@@ -1160,7 +1160,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (!out) return -EINVAL;
     *out = NULL;
     /* Refuse to steal hardware from another driver or open unclaimed BARs. */
-    if (!pdev || !pdev->driver || strcmp(pdev->driver->name, "nvidia_rs"))
+    if (!pdev || pdev->driver != &nv_rs_driver)
         return -EPERM;
 #ifdef NV_RS_PCI_TEST_EDU
     /* Guest-test build only. Production never admits this emulated device. */

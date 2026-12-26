@@ -1788,7 +1788,7 @@ static DRIVER_ATTR_WO(release_retained);
 static struct attribute *nv_rs_driver_attrs[] = { &driver_attr_release_retained.attr, NULL };
 ATTRIBUTE_GROUPS(nv_rs_driver);
 
-static struct pci_driver nv_rs_driver = {
+struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
 #ifdef CONFIG_PCI_IOV
