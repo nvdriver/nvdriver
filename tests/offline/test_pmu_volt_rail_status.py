@@ -26,7 +26,7 @@ FUNCTIONS = [
     "pmu_has_input_limits",
     "pmu_inputs_unwatched",
     "startup_gpc_within_power_cap",
-    "board_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
+    "board_inputs_unwatched", "startup_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
     "pmu_log_power_floor",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",

@@ -635,7 +635,7 @@ struct Persist {
     /// Log stage 23 was written.
     #[cfg(not(nv_rs_edu_guest))]
     input_limit_logged: bool,
-    /// The last `nv_rs_power_floor_log` said that the clock is held.
+    /// The last `nv_rs_power_floor_log` said that the driver limits the clock.
     #[cfg(not(nv_rs_edu_guest))]
     power_floor_logged: bool,
     /// #136: this GPU's VBIOS, captured in `init_locked` before the PMU starts. The
@@ -6761,7 +6761,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // of failed power reads, with 1 behind it if the driver could not read a row of a good reply.
 // Stage 10 (PERF class, CPUCTL) records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
 // Stage 22 (channel, mW): the VBIOS limits one power input. With 1 behind it: the PMU does not sample this channel,
-// so nothing watches the limit. Stage 23 (channel, its mW,
+// so nothing watches the limit. That comes from the VBIOS alone, before it is known whether the PMU gets its power
+// tables: without them nothing watches any limit. Stage 23 (channel, its mW,
 // total mW): the first reading of this session above such a limit, in a tick that gets the
 // total from the PMU. When the CPU reads the total from an INA3221, no input is checked.
 // Stage 24 (speed fuse, uV for 1290 MHz, uV for 1530 MHz): what the V/F curve of the card's own VBIOS asks for, at
@@ -7142,7 +7143,8 @@ fn board_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool
     !cpu_reads_power && pmu_inputs_unwatched(io)
 }
 
-/// One kernel log line when the clock floor of stock divergence SD-186 starts, and one when it ends.
+/// One kernel log line when the clock limit of stock divergence SD-186 starts, and one when it ends. It
+/// names what the driver asks for, not a clock that it has measured.
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, held: bool) {
     if *field!(io, power_floor_logged) != held {
@@ -7156,11 +7158,20 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, held: bool) {
     }
 }
 
+/// `board_inputs_unwatched` for the start, which logs a change itself: until the first tick a reading can come back or
+/// get lost again, and the runtime can end before it.
+#[cfg(not(nv_rs_edu_guest))]
+fn startup_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool {
+    let unwatched = board_inputs_unwatched(io, cpu_reads_power);
+    pmu_log_power_floor(io, unwatched);
+    unwatched
+}
+
 /// The GPC clock for the start: `req_gpc`, or the floor of the power cap if the start got no reading on a board with
 /// input limits (stock divergence SD-186). From there the ticks raise it.
 #[cfg(not(nv_rs_edu_guest))]
 fn startup_gpc_within_power_cap(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool, req_gpc: u16) -> u16 {
-    if board_inputs_unwatched(io, cpu_reads_power) {
+    if startup_inputs_unwatched(io, cpu_reads_power) {
         req_gpc.min(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
     } else {
         req_gpc
@@ -7173,7 +7184,7 @@ fn seed_power_cap_gov(
     io: &mut PmuIo<'_, '_>, cpu_reads_power: bool,
     gov: &mut nv_rs_core::gpu::thermal_power::PowerCapGovernor, applied: u16,
 ) {
-    if board_inputs_unwatched(io, cpu_reads_power) {
+    if startup_inputs_unwatched(io, cpu_reads_power) {
         gov.tick_without_reading(applied);
     }
 }

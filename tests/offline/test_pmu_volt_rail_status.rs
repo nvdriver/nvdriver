@@ -3745,6 +3745,37 @@ fn a_start_without_a_power_reading_stays_at_the_floor() {
     }
 }
 
+/// The start and the ticks share one record of what was logged: each change gives one line, whoever sees it first.
+#[test]
+fn the_start_logs_its_clock_limit_and_a_reading_that_ends_it() {
+    runtime_case(693_750, |io| {
+        let logs = || FLOOR_LOGS.take();
+        let (start, end) = ((555_000, true), (555_000, false));
+        let mut gov = nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, 0);
+        watch_an_input(io);
+        assert_eq!((startup_gpc_within_power_cap(io, true, 172), logs()), (172, vec![]), "the CPU reads the power");
+        io.copy_out_power = vec![(0, 100_000)];
+        io.copy_out_read_fails = Some(0);
+        let mut run = started(io, 750_000);
+        assert_eq!(logs(), [start]);
+        seed_power_cap_gov(io, false, &mut gov, 74);
+        seconds(io, &mut run, 1);
+        assert_eq!(logs(), []);
+        // The last read before the first tick brings a reading back, and a tick loses it again.
+        io.copy_out_read_fails = None;
+        clock::NS.set(clock::NS.get() + 40 * S);
+        assert!(pmu_power_read(io).is_some());
+        seed_power_cap_gov(io, false, &mut gov, 74);
+        assert_eq!(logs(), [end]);
+        io.copy_out_read_fails = Some(0);
+        tick_once(io, &mut run);
+        assert_eq!(logs(), [start]);
+        io.copy_out_read_fails = None;
+        seconds(io, &mut run, 10);
+        assert_eq!(logs(), [end]);
+    });
+}
+
 /// The idle clock set above the floor follows the cap (SD-186), and rises again only with the next load.
 #[test]
 fn an_idle_clock_above_the_floor_goes_down_without_a_power_reading() {
