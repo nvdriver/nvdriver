@@ -4402,6 +4402,27 @@ pub(crate) fn pre_for_file(
         cmd if m.class == 0x2080 && is_host_watchdog_control(cmd) => {
             return None;
         }
+        // NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER (16 B: subDeviceInstance +0, head +4, lowLatencyHint +8,
+        // verticalBlankCounter +12; flags 0x109, no ROUTE_TO_PHYSICAL): CPU-RM's
+        // `dispcmnCtrlCmdSystemGetVblankCounter_IMPL` (620.85.02 disp_common_kern_ctrl_minimal.c:351-454), never sent to
+        // GSP-RM. The head VBLANK interrupt is serviced here, so GSP-RM's own count does not move: forwarded, the
+        // counter froze at whatever GSP-RM had counted and SteamVR direct mode waited on it for 1 s per frame. One count
+        // per head answers both `lowLatencyHint` forms (stock divergence SD-288).
+        nv_rs_core::gpu::display::display_channels::ctrl::NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER
+            if m.class == 0x0073 =>
+        {
+            let st = if params.len() < 16 {
+                ST_INVALID_PARAM_STRUCT
+            } else if let Some(count) = crate::ga10x_events::vblank_count(g, rd(params, 4)) {
+                wr(params, 12, count);
+                0
+            } else {
+                // `KDISP_GET_HEAD` finds no head
+                ST_INVALID_ARGUMENT
+            };
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION (20 B: event @ +0, action @ +4):
         // when `event` is a host-side non-stall engine notifier (`NV01_EVENT_NONSTALL_INTR`,
         // `eventConstruct_IMPL` `0x327d50`), handle locally without forwarding to GSP-RM
@@ -23550,6 +23571,45 @@ mod tests {
             let mut r580 = list(&[0x44]);
             patch_fb_info_v2_heap(g, node, gpu, &mut r580).unwrap();
             assert_eq!(rd(&r580, 8), 0xdead_beef);
+        });
+    }
+
+    /// `NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER` (`0x0073_0105`) on a DispCommon object is CPU-RM's: answered from
+    /// the head's serviced-vblank count at +12 without a GSP-RM control, per head and for either `lowLatencyHint`, and
+    /// a head past the display's is `INVALID_ARGUMENT`.
+    #[test]
+    fn vblank_counter_is_the_cpu_side_count_of_the_head() {
+        const GET_VBLANK_COUNTER: u32 =
+            nv_rs_core::gpu::display::display_channels::ctrl::NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER;
+        let (gpu, owner, client, disp) = (1u32, 0x7792u64, 0xc1e0_0f03u32, 0x0073_0f03u32);
+        // the transport fails the test when a control is sent
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            gsp.gmc = true;
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: disp, class: 0x0073, ..EMPTY }));
+                let mut node = Node::new();
+                let mut ask = |head: u32, hint: u8| {
+                    let mut p = [0xa5u8; 16];
+                    wr(&mut p, 0, 0);
+                    wr(&mut p, 4, head);
+                    p[8] = hint;
+                    let got = control_through_pre(&mut node, (client, owner), disp, GET_VBLANK_COUNTER, &mut p, &mut []);
+                    (got, rd(&p, 12))
+                };
+                let vblank = |head| ga10x::get(gpu).unwrap().ev.count_vblank_for_test(head);
+                vblank(2);
+                vblank(2);
+                vblank(3);
+                assert_eq!(ask(2, 0), ((Some(0), 0), 2));
+                assert_eq!(ask(2, 1), ((Some(0), 0), 2));
+                assert_eq!(ask(3, 0), ((Some(0), 0), 1));
+                assert_eq!(ask(0, 1), ((Some(0), 0), 0));
+                vblank(2);
+                assert_eq!(ask(2, 0), ((Some(0), 0), 3));
+                assert_eq!(ask(4, 0), ((Some(0), ST_INVALID_ARGUMENT), 0xa5a5_a5a5));
+                drop_client(gpu, client);
+            })
         });
     }
 
