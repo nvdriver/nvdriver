@@ -4882,6 +4882,8 @@ class LastRoundMainTests(unittest.TestCase):
 
         # A printk-timestamped marker counts; an embedded one or one printed by the workload does not
         self.assertTrue(vfio.guest_loaded_uvm("[    3.210000] NV_RS_VFIO_UVM_LOADED\r\n[    3.3] NV_RS_VFIO_RUN_START"))
+        # The start token inside a mkdir diagnostic is not the start line
+        self.assertTrue(vfio.guest_loaded_uvm("mkdir: /proc/NV_RS_VFIO_RUN_START: No such file\nNV_RS_VFIO_UVM_LOADED"))
         for log in ("NV_RS_VFIO_UVM_LOADED_FAILED", "echo NV_RS_VFIO_UVM_LOADED",
                     "NV_RS_VFIO_RUN_START\nNV_RS_VFIO_UVM_LOADED"):
             self.assertFalse(vfio.guest_loaded_uvm(log), log)

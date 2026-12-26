@@ -1865,12 +1865,11 @@ def serial_lines(text: str) -> List[str]:
 
 def guest_loaded_uvm(text: str) -> bool:
     """True when the guest init marked UVM as loaded: the marker on its own line (printk timestamp allowed)
-    before NV_RS_VFIO_RUN_START, so nothing the workload prints can count."""
+    before the NV_RS_VFIO_RUN_START line, so nothing the workload prints can count."""
     for line in serial_lines(text):
-        if "NV_RS_VFIO_RUN_START" in line:
-            break
-        if re.fullmatch(r"(?:\[[^\]]*\]\s*)*NV_RS_VFIO_UVM_LOADED", line.strip()):
-            return True
+        mark = re.fullmatch(r"(?:\[[^\]]*\]\s*)*(NV_RS_VFIO_UVM_LOADED|NV_RS_VFIO_RUN_START)", line.strip())
+        if mark:
+            return mark[1] == "NV_RS_VFIO_UVM_LOADED"
     return False
 
 
