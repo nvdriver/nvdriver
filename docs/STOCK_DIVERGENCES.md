@@ -3681,14 +3681,15 @@ a new entry starts at SD-26.
 ### SD-218: without a VBIOS thermal policy table a GV100 reports its thermal thresholds as they are
 - **Stock:** `_nv058647rm` subtracts the table's hottest spot offset from a threshold of the hottest spot. The offset
   is preset to `0xff00` (255 C, `_nv059152rm`), so stock subtracts that without a table. It refuses an offset of 0.
-- **nvdriver:** without a table, with a header too short for an offset on an unlisted board, or when the PROM could not
-  be read, the threshold is reported as the register has it, with its own type. A table with offset 0 is used. Chips
-  other than GV100 are never converted; stock converts on all. A power policy table of version 4.x is not parsed, so no
-  policy of thermal control is reported; stock reads it.
+- **nvdriver:** without a table, with a header too short for an offset on an unlisted board, or when no start of the GPU
+  could read the table or the page that names the board, the threshold is reported as the register has it, with its own
+  type. A table with offset 0 is used. Chips other than GV100 are never converted; stock converts on all. A power policy
+  table of version 4.x is not parsed, so no policy of thermal control is reported; stock reads it.
 - **Why:** 255 C less is no temperature. The conversion was seen on GV100 cards only.
 - **Stock's likely reason:** Guess: every board with such thresholds has the table.
 - **Suspect it when:** `nvidia-smi -q -d TEMPERATURE` shows a slowdown or shutdown temperature about 15 C above stock's.
-- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`convert_hotspot_temp`, `read_prom_vbios_thermal_policy_into`).
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`convert_hotspot_temp`, `read_prom_vbios_thermal_policy_into`,
+  `add_prom_thermal_policy_board`).
 - **Status:** open.
 
 ### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
