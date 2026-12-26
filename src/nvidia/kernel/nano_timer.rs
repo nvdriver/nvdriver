@@ -191,9 +191,10 @@ impl<C: Callback> NanoTimer<C> {
         }
         self.timer = None;
         let payload = self.payload.take().ok_or(-5)?;
-        // SAFETY: `nv_rs_nano_destroy` succeeded above so no callback can access `payload`,
-        // `self.payload` was cleared via `take()`, `callback` is dropped in place once, `gpu`
-        // is moved out via `ptr::read` before freeing `payload`, and `gpu` is dropped last.
+        // SAFETY: `nv_rs_nano_destroy` joined the timer callback. Owners must separately
+        // join deferred work borrowing the payload before close (see `timer_event`).
+        // `take()` gives us sole ownership to drop `callback` once, move `gpu` out
+        // before freeing `payload`, and drop `gpu` last.
         unsafe {
             // Destructor and C free finish before releasing the GPU/module pin.
             ptr::drop_in_place(ptr::addr_of_mut!((*payload.as_ptr()).callback));

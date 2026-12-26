@@ -887,9 +887,9 @@ fn release_with(g: &mut Ga10xGpu, cfg: &KchanConfig, idle: bool, drain: Option<f
         s.userd_sysmem,
     );
     if pb_token != 0 {
-        // SAFETY: Called under `nv_rs_rmapi_node_lock` after GSP-RM client free and FB flush /
-        // TLB invalidation succeeded; `pb_token` is owned by this channel and cleared by
-        // `pb_forget()` below so it is freed at most once.
+        // SAFETY: Under `nv_rs_rmapi_node_lock`, either setup failed before client creation
+        // or the required client free, FB flush and TLB invalidation succeeded. This channel
+        // owns `pb_token` and `pb_forget()` clears it immediately after the free.
         unsafe { nv_rs_rmapi_os_free_pages(pb_token) };
         ch(g, cfg).pb_forget();
     }
