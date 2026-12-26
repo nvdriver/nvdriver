@@ -2,6 +2,7 @@
 /* Character-device adapter for /dev/nvidia-rs-uvm. User memory is copied here;
  * all UVM ioctl and VA-space rules live in Rust (src/nvidia/src/uvm). */
 #include <linux/atomic.h>
+#include <linux/cdev.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
@@ -9,6 +10,7 @@
 #include <linux/file.h>
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
+#include <linux/jiffies.h>
 #include <linux/log2.h>
 #include <linux/memcontrol.h>
 #include <linux/miscdevice.h>
@@ -70,7 +72,8 @@ extern size_t nv_rs_uvm_file_size(void);
 extern void nv_rs_uvm_set_module_config(u32 bits);
 extern size_t nv_rs_uvm_file_align(void);
 extern const void *nv_rs_uvm_file_template(void);
-extern int nv_rs_uvm_file_init(void *file);
+extern int nv_rs_uvm_file_init(void *file, const char *caller_version, size_t len);
+extern bool nv_rs_uvm_file_open_module(const void *file);
 extern int nv_rs_uvm_route_size(u32 command, size_t *size);
 extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
@@ -101,6 +104,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
+extern void nv_rs_uvm_lost_trees_stopped(u32 gpu_id);
 extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
 /* the R620 replayable buffers whose pushes need no BAR0 window, without the RM API node lock (uvm_r620.rs) */
@@ -235,6 +239,20 @@ static int nv_rs_uvm_lock_with_node(bool interruptible)
     return 0;
 }
 
+/* For a holder of the RM node lock, which must not wait for a managed mmap. */
+bool nv_rs_uvm_trylock(void);
+void nv_rs_uvm_unlock(void);
+
+bool nv_rs_uvm_trylock(void)
+{
+    return mutex_trylock(&nv_rs_uvm_lock);
+}
+
+void nv_rs_uvm_unlock(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
@@ -261,8 +279,9 @@ void nv_rs_uvm_schedule_deferred_drain(void)
 }
 /* Why the fault poll worker runs: the legacy fault rings (GV100 and the managed ranges on demand) and the GA10x
  * R620 replayable buffers registered with GSP-RM (`uvm_r620`, counted in `nv_rs_uvm_fault_poll_r620_count`). The
- * worker runs while either is set, so a stop meant for the legacy rings (a ring disabled, stock nvidia-uvm.ko
- * taking the interrupt) does not strand a buffer GSP-RM still writes. Changed only under
+ * worker runs while either is set, so a stop meant for the legacy rings (the last ring nvidia_rs services disabled
+ * or taken by stock nvidia-uvm.ko, `serviced_fault_ring` in rmapi_engine.rs) does not strand a buffer GSP-RM still
+ * writes. Changed only under
  * `nv_rs_uvm_fault_poll_mutex`, a leaf lock the worker never takes. */
 #define NV_RS_UVM_FAULT_POLL_LEGACY 1
 #define NV_RS_UVM_FAULT_POLL_R620 2
@@ -298,7 +317,7 @@ static const struct file_operations nv_rs_uvm_fops;
 
 /* Zeroed 4 KiB sysmem page helpers for the 5-level GPU page-table tree
  * (streaming-mapped under the widened DMA mask) and UVM semaphore pools,
- * plus 16 KiB coherent contiguous ring for GV100 replayable faults. */
+ * plus a coherent contiguous ring for replayable faults. */
 void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
@@ -307,9 +326,10 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                     bool coherent);
 int nv_rs_uvm_alloc_pt_page(u64 *phys_out, void **cpu_out);
 void nv_rs_uvm_free_pt_page(void *cpu_ptr);
-int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
-                               void **dev_out, u32 *entries_out);
-void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr);
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
+                               void **cpu_out, void **dev_out);
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 entries);
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr);
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr);
 void nv_rs_uvm_fault_poll_start(void);
@@ -452,7 +472,7 @@ void nv_rs_uvm_fault_poll_start(void)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
-/* The legacy fault rings no longer want the worker: it stops unless an R620 buffer is still registered, and then
+/* No legacy fault ring wants the worker any more: it stops unless an R620 buffer is still registered, and then
  * passes without the legacy rings. Either way no pass that may service them is in flight on return: the cancel
  * waits for a running one, or, with the worker kept for R620, `nv_rs_uvm_fault_legacy_mutex` does. */
 void nv_rs_uvm_fault_poll_stop(void)
@@ -631,43 +651,50 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
     }
 }
 
-int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u64 *dma_out, void **cpu_out,
-                               void **dev_out, u32 *entries_out)
+/* Entries are 32 bytes. The caller names their number: the driver chooses it
+ * for the GV100, the hardware fixes it on Pascal. */
+static size_t nv_rs_uvm_fault_ring_bytes(u32 entries)
 {
+    return PAGE_ALIGN((size_t)entries * 32);
+}
+
+int nv_rs_uvm_alloc_fault_ring(u32 gpu_id, u32 entries, u64 *dma_out,
+                               void **cpu_out, void **dev_out)
+{
+    size_t bytes = nv_rs_uvm_fault_ring_bytes(entries);
     struct device *dev;
     dma_addr_t dma = 0;
     void *cpu;
     struct page *p;
 
-    if (!dma_out || !cpu_out || !dev_out || !entries_out)
+    if (!entries || !dma_out || !cpu_out || !dev_out)
         return -EINVAL;
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (dev) {
-        cpu = dma_alloc_coherent(dev, 4 * PAGE_SIZE, &dma, GFP_KERNEL);
+        cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL);
         if (!cpu) {
             put_device(dev);
             return -ENOMEM;
         }
-        memset(cpu, 0, 4 * PAGE_SIZE);
+        memset(cpu, 0, bytes);
         *dma_out = (u64)dma;
         *cpu_out = cpu;
         *dev_out = dev;
-        *entries_out = (4 * PAGE_SIZE) / 32;
         return 0;
     }
-    /* Order 2 = 4 pages = 16 KiB = 512 x 32-byte NVC369_BUF_ENTRY slots. */
-    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, 2);
+    p = alloc_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO, get_order(bytes));
     if (!p)
         return -ENOMEM;
     *dma_out = (u64)PFN_PHYS(page_to_pfn(p));
     *cpu_out = page_address(p);
     *dev_out = NULL;
-    *entries_out = (4 * PAGE_SIZE) / 32;
     return 0;
 }
 
-void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
+void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
+                               u32 entries)
 {
+    size_t bytes = nv_rs_uvm_fault_ring_bytes(entries);
     struct device *dev = dev_ptr;
     if (!cpu_ptr) {
         if (dev)
@@ -675,10 +702,10 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
         return;
     }
     if (dev) {
-        dma_free_coherent(dev, 4 * PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
+        dma_free_coherent(dev, bytes, cpu_ptr, (dma_addr_t)dma_addr);
         put_device(dev);
     } else {
-        __free_pages(virt_to_page(cpu_ptr), 2);
+        __free_pages(virt_to_page(cpu_ptr), get_order(bytes));
     }
 }
 
@@ -803,14 +830,17 @@ void nv_rs_uvm_retire_pci_dma(struct device *dev)
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
+static void nv_rs_uvm_hmm_gpu_unmap(u32 gpu_id);
 static void nv_rs_uvm_hmm_gpu_evict(u32 gpu_id);
 
 /* GA10x end (ga10x.rs) calls this under the RM API node lock, before the GPU's kernel-side video memory allocator
- * and its BAR1 window go, at removal and before a suspend's teardown: the GPU's HMM device pages go back to system
- * memory first, while it can still copy (uvm_hmm_unregister_gpu, nv_rs_uvm_hmm_gpu_evict), then page trees with
- * tables there stop using them (same rmapi -> uvm order as elsewhere). */
+ * and its BAR1 window go, at removal and before a suspend's teardown: the GPU's HMM mappings are retired first, while
+ * it can still confirm a TLB invalidate (nv_rs_uvm_hmm_gpu_unmap), its HMM device pages go back to system memory while
+ * it can still copy (uvm_hmm_unregister_gpu, nv_rs_uvm_hmm_gpu_evict), then page trees with tables there stop using
+ * them (same rmapi -> uvm order as elsewhere). */
 void nv_rs_uvm_vid_area_ending(u32 gpu_id)
 {
+    nv_rs_uvm_hmm_gpu_unmap(gpu_id);
     nv_rs_uvm_hmm_gpu_evict(gpu_id);
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_vid_area_lost(gpu_id);
@@ -1240,9 +1270,18 @@ struct nv_rs_hmm_block {
     DECLARE_BITMAP(releasing, NV_RS_HMM_BLOCK_PAGES);
 };
 
-extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot);
+extern bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id);
 extern bool nv_rs_uvm_hmm_tlb_invalidate(u32 gpu_id);
 extern bool nv_rs_uvm_hmm_gpu_ending(u32 gpu_id);
+/* uvm_node.rs, under nv_rs_hmm_lock: a TLB invalidate of the GPU can still be issued (it is published, or its end has
+ * not yet retired its HMM mappings) */
+extern bool nv_rs_uvm_hmm_gpu_flushable(u32 gpu_id);
+/* How long, in all, nv_rs_uvm_hmm_gpu_unmap and each nv_rs_uvm_hmm_invalidate during a GPU's end try again, 1 ms
+ * apart, a TLB invalidate the GPU did not confirm, before the pages it was for are left held: the time of each try's
+ * own wait for the GPU (up to its TLB poll timeout) counts, so one GPU that stopped answering holds the locks of
+ * either caller about this long, not once per try or per block. A healthy GPU confirms the first one
+ * (stock divergence SD-269). */
+#define NV_RS_UVM_HMM_END_MS 1000
 extern void nv_rs_uvm_hmm_prepare(u32 gpu_id, u64 va_space, u64 address);
 
 /* Page i's stale page (nv_rs_uvm_hmm_page_replaced) goes: the GPU's translation to it is retired. Under
@@ -1306,7 +1345,7 @@ static bool nv_rs_uvm_hmm_retire_clear(struct nv_rs_hmm_block *block, u64 first,
     for (i = first; i <= last; i++) {
         if (!test_bit(i, block->mapped))
             continue;
-        if (block->kept || !nv_rs_uvm_hmm_clear_pte(&block->slot[i])) {
+        if (block->kept || !nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id)) {
             nv_rs_uvm_hmm_page_hold(block, i);
             continue;
         }
@@ -1361,6 +1400,44 @@ static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 l
     return confirmed;
 }
 
+/* Blocks of closed files that still hold pages the GPU may translate to (nv_rs_uvm_hmm_blocks_free): kept until their
+ * tree goes (nv_rs_uvm_hmm_tree_gone) or unload. Under nv_rs_hmm_lock. */
+static LIST_HEAD(nv_rs_hmm_orphans);
+
+/* The first half of a retirement of pages [first, last] of block (nv_rs_uvm_hmm_retire_pass): every recorded PTE
+ * cleared, a kept tree's too, and its page held until a TLB invalidate is confirmed; a page whose PTE could not be
+ * cleared stays mapped (*mapped_left) and held. True when a TLB invalidate must follow (a page is held or stale). */
+static bool nv_rs_uvm_hmm_retire_unmap(struct nv_rs_hmm_block *block, u64 first, u64 last, bool *mapped_left)
+{
+    bool flush_needed = false;
+    u64 i;
+
+    for (i = first; i <= last; i++) {
+        if (test_bit(i, block->mapped)) {
+            if (nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id))
+                clear_bit(i, block->mapped);
+            else
+                *mapped_left = true;
+            nv_rs_uvm_hmm_page_hold(block, i);
+        }
+        if (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])
+            flush_needed = true;
+    }
+    return flush_needed;
+}
+
+/* The second half, once a TLB invalidate after the first is confirmed: the pages no PTE maps any more go. */
+static void nv_rs_uvm_hmm_retire_release(struct nv_rs_hmm_block *block, u64 first, u64 last)
+{
+    u64 i;
+
+    for (i = first; i <= last; i++) {
+        if (!test_bit(i, block->mapped) &&
+            (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i]))
+            nv_rs_uvm_hmm_page_drop(block, i);
+    }
+}
+
 /* One attempt at the GPU side of a CPU invalidation of pages [first, last] of block, under nv_rs_hmm_lock: every
  * recorded PTE in the range is cleared (also for a kept tree: holding its page does not stop a GPU write while the
  * CPU changes the page's mapping, e.g. for COW) and one TLB invalidate of the GPU confirmed. Pages stay referenced
@@ -1368,70 +1445,43 @@ static bool nv_rs_uvm_hmm_retire(struct nv_rs_hmm_block *block, u64 first, u64 l
  * is confirmed (or was not needed). */
 static bool nv_rs_uvm_hmm_retire_pass(struct nv_rs_hmm_block *block, u64 first, u64 last)
 {
-    DECLARE_BITMAP(cleared, NV_RS_HMM_BLOCK_PAGES);
-    bool flush_needed = false, mapped_left = false;
-    u64 i;
+    bool mapped_left = false;
 
-    bitmap_zero(cleared, NV_RS_HMM_BLOCK_PAGES);
-    for (i = first; i <= last; i++) {
-        if (!test_bit(i, block->mapped))
-            continue;
-        if (!nv_rs_uvm_hmm_clear_pte(&block->slot[i])) {
-            nv_rs_uvm_hmm_page_hold(block, i);
-            mapped_left = true;
-            continue;
-        }
-        set_bit(i, cleared);
-    }
-    for (i = first; i <= last; i++) {
-        if (test_bit(i, cleared) || test_bit(i, block->held) || block->stale_dma[i] ||
-            block->stale_pfn[i])
-            flush_needed = true;
-    }
-    if (!flush_needed)
+    if (!nv_rs_uvm_hmm_retire_unmap(block, first, last, &mapped_left))
         return !mapped_left;
-    if (!nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id)) {
-        /* not confirmed: a cleared page is held (reference and dma stay) until a retry answers */
-        for (i = first; i <= last; i++) {
-            if (test_bit(i, cleared)) {
-                clear_bit(i, block->mapped);
-                nv_rs_uvm_hmm_page_hold(block, i);
-            }
-        }
+    /* not confirmed: a cleared page stays held (reference and dma) until a retry answers */
+    if (!nv_rs_uvm_hmm_tlb_invalidate(block->gpu_id))
         return false;
-    }
-    for (i = first; i <= last; i++) {
-        if (test_bit(i, cleared))
-            clear_bit(i, block->mapped);
-        if (test_bit(i, cleared) ||
-            (!test_bit(i, block->mapped) &&
-             (test_bit(i, block->held) || block->stale_dma[i] || block->stale_pfn[i])))
-            nv_rs_uvm_hmm_page_drop(block, i);
-    }
-    for (i = first; i <= last; i++) {
-        if (test_bit(i, block->mapped))
-            return false;
-    }
-    return true;
+    nv_rs_uvm_hmm_retire_release(block, first, last);
+    return !mapped_left;
 }
 
 /* hmm_invalidate's GPU side (uvm_hmm.c [OGKM 615]: the block's pages in the range unmapped from every GPU, and the
  * unmap waited for, before the callback returns): the recorded PTEs cleared, one TLB invalidate of the GPU, then the
- * pages' dma unmapped. Called by the notifier (hmm_adapter.c) under nv_rs_hmm_lock, without the UVM or RM API lock:
- * the PTE writes and the invalidate need neither (nv_rs_uvm_hmm_clear_pte, nv_rs_uvm_hmm_tlb_invalidate). Does not
- * return while the GPU may still translate to a page of the range that is not held. When an attempt is not confirmed
- * it drops nv_rs_hmm_lock while it sleeps and retries; block->invalidating keeps the fault worker from mapping pages of
- * the block meanwhile, and the callback is running on its notifier so block stays alive until it returns
- * (mmu_interval_notifier_remove waits for it). Once the GPU's end has begun no attempt can be confirmed any more (its
- * record is no longer published): the callback stops waiting, as stock's uvm_tracker_wait ends on the global fatal
- * error rather than spinning on (uvm_tracker.c [OGKM 615]), and the pages stay held, referenced and DMA-mapped, so a
- * GPU access that may still come reaches a page nobody reuses. They go when the GPU's DMA is confirmed stopped
- * (nv_rs_uvm_hmm_gpu_quiesced), or never. The wait thus never depends on nv_rs_uvm_hmm_gpu_quiesced, whose
- * nv_rs_uvm_lock a task that reclaims into this callback may hold. */
+ * pages' dma unmapped. Called by the notifier (hmm_adapter.c) under nv_rs_hmm_lock, without the UVM or RM API lock: the
+ * PTE writes and the invalidate need neither (nv_rs_uvm_hmm_clear_pte, nv_rs_uvm_hmm_tlb_invalidate). Does not return
+ * while the GPU may still translate to a page of the range that is not held. When an attempt is not confirmed it drops
+ * nv_rs_hmm_lock while it sleeps and retries; block->invalidating keeps the fault worker from mapping pages of the
+ * block meanwhile, and the callback is running on its notifier so block stays alive until it returns
+ * (mmu_interval_notifier_remove waits for it). Once the GPU's end has begun (its record is no longer published), the
+ * GPU stays reachable for TLB invalidates until its end retired every HMM mapping of it with a confirmed one
+ * (nv_rs_uvm_hmm_gpu_unmap; the fault service is closed before, so nothing maps the GPU again): the callback goes on
+ * trying while it is, for about NV_RS_UVM_HMM_END_MS from the start of the first try that found it ending (each try's
+ * own wait for the GPU included; a try that starts just before the limit may still take one TLB wait more), since that
+ * end waits for nv_rs_uvm_lock, which a task that reclaims into this callback may hold. After it no PTE of the GPU is
+ * left to retire, and a later callback needs no invalidate. Only a GPU that stopped answering while still reachable, or
+ * one whose hardware is gone, leaves a translation unconfirmed: the callback then stops waiting, as stock's
+ * uvm_tracker_wait ends on the global fatal error rather than spinning on (uvm_tracker.c [OGKM 615]), and the pages
+ * stay held, referenced and DMA-mapped, so a GPU access that may still come reaches a page nobody reuses (stock
+ * divergence SD-269). They go when the GPU's DMA is confirmed stopped (nv_rs_uvm_hmm_gpu_quiesced), or never. The wait
+ * thus never depends on nv_rs_uvm_hmm_gpu_quiesced, whose nv_rs_uvm_lock a task that reclaims into this callback may
+ * hold. */
 void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
 {
     struct nv_rs_hmm_block *block = (struct nv_rs_hmm_block *)(uintptr_t)cookie;
     u64 first, last;
+    unsigned long deadline = 0, pass_start;
+    bool ending = false;
 
     if (!block)
         return;
@@ -1442,8 +1492,16 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     first = (start - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     last = (end - 1 - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     block->invalidating++;
-    while (!nv_rs_uvm_hmm_retire_pass(block, first, last)) {
-        if (nv_rs_uvm_hmm_gpu_ending(block->gpu_id)) {
+    for (;;) {
+        pass_start = jiffies;
+        if (nv_rs_uvm_hmm_retire_pass(block, first, last))
+            break;
+        /* the time counts from the start of the first try that found the GPU ending, its own wait included */
+        if (!ending && nv_rs_uvm_hmm_gpu_ending(block->gpu_id)) {
+            ending = true;
+            deadline = pass_start + msecs_to_jiffies(NV_RS_UVM_HMM_END_MS);
+        }
+        if (ending && (!nv_rs_uvm_hmm_gpu_flushable(block->gpu_id) || time_after(jiffies, deadline))) {
             pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: GPU %x is ending; pages kept until its DMA stop is confirmed\n",
                                block->gpu_id);
             break;
@@ -1453,6 +1511,78 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
         nv_rs_hmm_lock();
     }
     block->invalidating--;
+}
+
+/* GA10x end, the first step of nv_rs_uvm_vid_area_ending: uvm_hmm_unregister_gpu's unmap of the GPU from every block
+ * (uvm_hmm.c:322-375 [OGKM 615]), which stock does while the GPU still runs, done while the GPU can still confirm a TLB
+ * invalidate (ga10x.rs keeps it reachable for HMM from before its slot leaves ACTIVE until this returns). Every HMM PTE
+ * of the GPU, a kept tree's too and a closed file's block's (the orphans), is cleared and one TLB invalidate of the GPU
+ * confirmed for all of them, and the pages earlier unconfirmed retirements held go once it is
+ * (nv_rs_uvm_hmm_gpu_blocks_step). The fault service was closed before (uvm_r620::close under the RM API node lock,
+ * which every HMM mapping path holds), so no PTE of the GPU is written again: from here until its DMA stop is confirmed
+ * the GPU holds no translation to a pageable page, and a CPU invalidation has nothing left to wait for. What is not
+ * confirmed is tried again, 1 ms apart, while the GPU can be reached, for about NV_RS_UVM_HMM_END_MS in all (one TLB
+ * wait a try, whatever the number of blocks; the round that crosses the limit still ends its wait); what is left then
+ * (a GPU that stopped answering) stays held, referenced and DMA-mapped, logged (stock divergence SD-269). Takes
+ * nv_rs_uvm_lock (the handle lists), then nv_rs_hmm_lock. */
+static bool nv_rs_uvm_hmm_gpu_block_step(struct nv_rs_hmm_block *block, u32 gpu_id, bool release, bool *mapped_left)
+{
+    /* a lost tree's slots are not written again, and its held pages wait for the DMA stop */
+    if (block->gpu_id != gpu_id || block->lost)
+        return false;
+    if (!release)
+        return nv_rs_uvm_hmm_retire_unmap(block, 0, NV_RS_HMM_BLOCK_PAGES - 1, mapped_left);
+    nv_rs_uvm_hmm_retire_release(block, 0, NV_RS_HMM_BLOCK_PAGES - 1);
+    return false;
+}
+
+/* One half of nv_rs_uvm_hmm_gpu_unmap's pass over every block of gpu_id, the open files' and the orphans' (a closed
+ * file's block of a kept tree keeps its PTEs mapped there until a confirmed retirement or its tree's loss; one whose
+ * notifier is still being removed is only retired, not freed): the PTEs cleared (true when a TLB invalidate must
+ * follow), or, with `release`, the pages no PTE maps any more let go after it was confirmed. Under nv_rs_uvm_lock (the
+ * handle lists) and nv_rs_hmm_lock. */
+static bool nv_rs_uvm_hmm_gpu_blocks_step(u32 gpu_id, bool release, bool *mapped_left)
+{
+    struct nv_rs_uvm_handle *handle;
+    struct nv_rs_hmm_block *block;
+    bool flush_needed = false;
+
+    list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
+        list_for_each_entry(block, &handle->hmm_blocks, link)
+            flush_needed |= nv_rs_uvm_hmm_gpu_block_step(block, gpu_id, release, mapped_left);
+    }
+    list_for_each_entry(block, &nv_rs_hmm_orphans, link)
+        flush_needed |= nv_rs_uvm_hmm_gpu_block_step(block, gpu_id, release, mapped_left);
+    return flush_needed;
+}
+
+static void nv_rs_uvm_hmm_gpu_unmap(u32 gpu_id)
+{
+    unsigned long deadline;
+    bool confirmed, mapped_left;
+
+    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_hmm_lock();
+    deadline = jiffies + msecs_to_jiffies(NV_RS_UVM_HMM_END_MS);
+    for (;;) {
+        mapped_left = false;
+        /* every block's PTEs first, then one TLB invalidate of the GPU for all of them */
+        confirmed = !nv_rs_uvm_hmm_gpu_blocks_step(gpu_id, false, &mapped_left) || nv_rs_uvm_hmm_tlb_invalidate(gpu_id);
+        if (confirmed)
+            (void)nv_rs_uvm_hmm_gpu_blocks_step(gpu_id, true, &mapped_left);
+        confirmed = confirmed && !mapped_left;
+        if (confirmed || !nv_rs_uvm_hmm_gpu_flushable(gpu_id) || time_after(jiffies, deadline))
+            break;
+        nv_rs_hmm_unlock();
+        msleep(1);
+        nv_rs_hmm_lock();
+    }
+    nv_rs_hmm_unlock();
+    mutex_unlock(&nv_rs_uvm_lock);
+    if (!confirmed)
+        pr_err("nvidia_rs: UVM: HMM: GPU %x ends with mappings whose TLB invalidate was not confirmed; "
+               "their pages are kept until its DMA stop is confirmed\n",
+               gpu_id);
 }
 
 /* The GPU side of a CPU fault that moves the device page at `address` of block back to system memory (H4d, the unmap of
@@ -1474,9 +1604,6 @@ bool nv_rs_uvm_hmm_cpu_fault_retire(void *cookie, u64 address)
 }
 
 /* No lock that the notifier's invalidate takes may be held: mmu_interval_notifier_remove waits for it. */
-/* Blocks of closed files that still hold pages the GPU may translate to (nv_rs_uvm_hmm_blocks_free): kept until their
- * tree goes (nv_rs_uvm_hmm_tree_gone) or unload. Under nv_rs_hmm_lock. */
-static LIST_HEAD(nv_rs_hmm_orphans);
 
 /* Whether block still holds a page (held, or a stale page of an unconfirmed replacement). */
 static bool nv_rs_uvm_hmm_block_keeps(const struct nv_rs_hmm_block *block)
@@ -1687,8 +1814,8 @@ void nv_rs_uvm_hmm_tree_lost(u32 gpu_id, u64 va_space)
 /* GA10x end confirmed the GPU's DMA stopped (ga10x.rs, next to rmapi_node::on_ga10x_dma_quiesced): no translation
  * of this GPU can be used any more, so every block of it drops its pages now (also a kept tree's, and pages a CPU
  * invalidation callback was waiting to retire: its retry then finds nothing left), orphans left without pages go with
- * them, and so do the pages its unconfirmed HMM copies kept (nv_rs_hmm_kept_release). Called under the RM API node
- * lock; takes nv_rs_uvm_lock for the handle list. */
+ * them, and so do the pages its unconfirmed HMM copies kept (nv_rs_hmm_kept_release). Closed managed ranges stop
+ * waiting for its lost page trees. Called under the RM API node lock; takes nv_rs_uvm_lock for the handle list. */
 void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
 {
     struct nv_rs_uvm_handle *handle;
@@ -1703,7 +1830,7 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
                 continue;
             for (i = 0; i < NV_RS_HMM_BLOCK_PAGES; i++) {
                 if (test_bit(i, block->mapped))
-                    (void)nv_rs_uvm_hmm_clear_pte(&block->slot[i]);
+                    (void)nv_rs_uvm_hmm_clear_pte(&block->slot[i], block->gpu_id);
                 if (block->dma[i] || test_bit(i, block->mapped) || test_bit(i, block->held) ||
                     block->stale_dma[i] || block->stale_pfn[i])
                     nv_rs_uvm_hmm_page_drop(block, i);
@@ -1717,6 +1844,7 @@ void nv_rs_uvm_hmm_gpu_quiesced(u32 gpu_id)
             nv_rs_uvm_hmm_orphan_free(block);
     }
     nv_rs_hmm_unlock();
+    nv_rs_uvm_lost_trees_stopped(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
     /* and the system pages its unconfirmed HMM copies kept (H4) */
     nv_rs_hmm_kept_release(gpu_id);
@@ -2228,16 +2356,14 @@ static void nv_rs_uvm_hmm_evict(struct nv_rs_uvm_handle *va)
 
 /* uvm_hmm_unregister_gpu at GPU removal (uvm_va_space_unregister_gpu for each VA space, uvm_hmm.c:322-375), from GA10x
  * end while the GPU can still copy, before its video memory and client objects go (nv_rs_uvm_vid_area_ending, under
- * the RM API node lock; also before a suspend's teardown, which loses video memory): the GPU's HMM PTEs are retired,
- * every device page of the GPU goes back to system memory (a zeroed page when the copy fails, as stock), the emptied
- * roots go back, and the device is retired (nv_rs_hmm_devmem_set_dead): no migration, CPU fault or root allocation
- * uses its video memory again. A page that cannot move now (its address busy, see nv_rs_uvm_hmm_page_busy, or still
- * busy after NV_RS_UVM_HMM_EVICT_TRIES) stays, and its next CPU access gets a zeroed page. Takes the device mutex, then
- * nv_rs_uvm_lock. */
+ * the RM API node lock; also before a suspend's teardown, which loses video memory): after the GPU's HMM PTEs were
+ * retired (nv_rs_uvm_hmm_gpu_unmap), every device page of the GPU goes back to system memory (a zeroed page when the
+ * copy fails, as stock), the emptied roots go back, and the device is retired (nv_rs_hmm_devmem_set_dead): no
+ * migration, CPU fault or root allocation uses its video memory again. A page that cannot move now (its address busy,
+ * see nv_rs_uvm_hmm_page_busy, or still busy after NV_RS_UVM_HMM_EVICT_TRIES) stays, and its next CPU access gets a
+ * zeroed page. Takes the device mutex, then nv_rs_uvm_lock. */
 static void nv_rs_uvm_hmm_gpu_evict(u32 gpu_id)
 {
-    struct nv_rs_uvm_handle *handle;
-    struct nv_rs_hmm_block *block;
     struct nv_rs_hmm_devmem *devmem = NULL;
     u32 i, left = 0, tries = 0, root_handle;
     u64 offset;
@@ -2255,14 +2381,6 @@ static void nv_rs_uvm_hmm_gpu_evict(u32 gpu_id)
         return;
     }
     mutex_lock(&nv_rs_uvm_lock);
-    nv_rs_hmm_lock();
-    list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
-        list_for_each_entry(block, &handle->hmm_blocks, link) {
-            if (block->gpu_id == gpu_id)
-                nv_rs_uvm_hmm_retire(block, 0, NV_RS_HMM_BLOCK_PAGES - 1);
-        }
-    }
-    nv_rs_hmm_unlock();
     do {
         left = nv_rs_hmm_devmem_evict(devmem, nv_rs_uvm_hmm_gpu_evictable, NULL, true);
         if (left)
@@ -2740,6 +2858,8 @@ static void nv_rs_uvm_hmm_pass(void)
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle;
+    char caller_ver[32];
+    size_t caller_ver_len;
     int err;
     if (nv_rs_uvm_file_align() > ARCH_KMALLOC_MINALIGN ||
         nv_rs_uvm_file_size() > 4 * 1024 * 1024)
@@ -2767,8 +2887,12 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
     handle->mapping->host = inode;
     handle->mapping->a_ops = inode->i_mapping->a_ops;
     memcpy(handle->state, nv_rs_uvm_file_template(), nv_rs_uvm_file_size());
+    /* The caller's mapped libcuda.so.<ver> read before nv_rs_rmapi_node_lock (the mmap_read_lock inside
+     * must not nest in it), so a 610.43.03 libcuda that opens this file before (or without) its 0x101
+     * probe latches the open-module UVM it expects instead of the 580 booted fallback. */
+    caller_ver_len = nv_rs_rmapi_detect_caller_lib_version(caller_ver, sizeof(caller_ver));
     nv_rs_rmapi_node_lock();
-    err = nv_rs_uvm_file_init(handle->state);
+    err = nv_rs_uvm_file_init(handle->state, caller_ver_len ? caller_ver : NULL, caller_ver_len);
     nv_rs_rmapi_node_unlock();
     if (err) {
         kfree(handle->mapping);
@@ -2776,6 +2900,10 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         kfree(handle);
         return err;
     }
+    if (nv_rs_runtime_engines())
+        pr_info("nvidia_rs: UVM open caller_libcuda=%s open_module=%d\n",
+                caller_ver_len ? caller_ver : "-",
+                nv_rs_uvm_file_open_module(handle->state) ? 1 : 0);
     file->f_mapping = handle->mapping;
     mutex_lock(&nv_rs_uvm_lock);
     list_add(&handle->link, &nv_rs_uvm_handles);
@@ -3338,8 +3466,8 @@ out_interrupted:
     return -ERESTARTSYS;
 }
 
-/* Enters the gate (entry_gate.h) around the ioctl; .release below does the same. .mmap runs under mmap_lock and .open
- * under misc_mtx, where nobody may sleep for the gate; .open sets up host memory only. */
+/* Enters the gate (entry_gate.h) around the ioctl; .release below does the same. .mmap runs under mmap_lock and .open,
+ * when this is a misc device, under misc_mtx, where nobody may sleep for the gate; .open sets up host memory only. */
 static long nv_rs_uvm_ioctl_entry(struct file *file, unsigned int cmd, unsigned long arg)
 {
     long result = nv_rs_gate_enter();
@@ -3760,6 +3888,46 @@ static struct miscdevice nv_rs_uvm_device = {
     .fops = &nv_rs_uvm_fops,
 };
 
+/* Stock's device number (uvm_chardev_create in uvm.c, the minors in uvm_common.h). libnvidia-ml and libcuda look for
+ * the major of "nvidia-uvm" in /proc/devices and compare it with /dev/nvidia-uvm. When that fails, every start of a
+ * program runs the setuid nvidia-modprobe. Minor 1 (nvidia-uvm-tools) is reserved but not served: its open fails, and
+ * a failure here does not stop the load (stock divergence SD-252). */
+#define NV_RS_UVM_MINORS 2
+static dev_t nv_rs_uvm_devno;
+static struct cdev nv_rs_uvm_cdev;
+static struct device *nv_rs_uvm_chardev; /* NULL: nv_rs_uvm_device is registered instead */
+
+static int nv_rs_uvm_chardev_create(void)
+{
+    struct class *class = nv_rs_devnode_class();
+    int err = -ENOMEM;
+
+    if (class)
+        err = nv_rs_chrdev_add(&nv_rs_uvm_cdev, &nv_rs_uvm_fops, &nv_rs_uvm_devno, 1, NV_RS_UVM_MINORS, "nvidia-uvm");
+    if (!err) {
+        struct device *dev = device_create(class, NULL, nv_rs_uvm_devno, NULL, "%s", nv_rs_uvm_device.name);
+
+        if (!IS_ERR(dev)) {
+            nv_rs_uvm_chardev = dev;
+            return 0;
+        }
+        err = PTR_ERR(dev);
+        cdev_del(&nv_rs_uvm_cdev);
+        unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
+    }
+    pr_warn("nvidia_rs: no nvidia-uvm character device (%d); /dev/%s becomes a misc device\n", err,
+            nv_rs_uvm_device.name);
+    return err;
+}
+
+static void nv_rs_uvm_chardev_destroy(void)
+{
+    device_unregister(nv_rs_uvm_chardev);
+    nv_rs_uvm_chardev = NULL;
+    cdev_del(&nv_rs_uvm_cdev);
+    unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
+}
+
 /* /proc/driver/nvidia-uvm: the entries stock nvidia-uvm creates without uvm_enable_debug_procfs
  * (uvm_procfs.c, uvm_gpu.c init_parent_procfs_dir / init_procfs_dirs / init_procfs_files).
  * Rust (uvm::procfs, kernel/uvm_node.rs) chooses the GPU ids and names and counts retains, under
@@ -4126,7 +4294,7 @@ bool nv_rs_uvm_pt_location_vid(void)
 static bool uvm_sysfs_compat = true;
 module_param(uvm_sysfs_compat, bool, 0444);
 MODULE_PARM_DESC(uvm_sysfs_compat,
-                 "Expose /sys/module/nvidia_uvm for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
+                 "Expose /sys/module/nvidia_uvm and the nvidia-uvm device major for built-in UVM when nvidia_rs owns major 195 (default 1; set 0 to disable)");
 static bool nv_rs_sysfs_nvidia_uvm_linked;
 static bool nv_rs_uvm_proc_module_nb_registered;
 
@@ -4180,7 +4348,8 @@ static u32 nv_rs_uvm_module_config(void)
 int nv_rs_uvm_node_init(void)
 {
     struct kobject *module = &THIS_MODULE->mkobj.kobj;
-    int status;
+    bool as_stock = uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes();
+    int status = 0;
 
     nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
     nv_rs_uvm_set_module_config(nv_rs_uvm_module_config());
@@ -4189,7 +4358,8 @@ int nv_rs_uvm_node_init(void)
     nv_rs_uvm_proc_module_nb_registered = register_module_notifier(&nv_rs_uvm_proc_module_nb) == 0;
     if (!nv_rs_uvm_proc_module_nb_registered)
         pr_warn("nvidia_rs: cannot watch for nvidia_uvm; a later stock nvidia_uvm load may fail while built-in UVM holds /proc/driver/nvidia-uvm\n");
-    status = misc_register(&nv_rs_uvm_device);
+    if (!as_stock || nv_rs_uvm_chardev_create())
+        status = misc_register(&nv_rs_uvm_device);
     if (status) {
         if (nv_rs_uvm_proc_module_nb_registered) {
             unregister_module_notifier(&nv_rs_uvm_proc_module_nb);
@@ -4199,7 +4369,7 @@ int nv_rs_uvm_node_init(void)
     }
 
     /* CUDA probes initstate before asking nvidia-modprobe to load stock UVM. */
-    if (uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes() && module->parent)
+    if (as_stock && module->parent)
         nv_rs_sysfs_nvidia_uvm_linked =
             sysfs_create_link_nowarn(module->parent, module, "nvidia_uvm") == 0;
     return 0;
@@ -4236,7 +4406,10 @@ void nv_rs_uvm_node_exit(void)
         nv_rs_sysfs_nvidia_uvm_linked = false;
     }
     nv_rs_uvm_fault_poll_shutdown();
-    misc_deregister(&nv_rs_uvm_device);
+    if (nv_rs_uvm_chardev)
+        nv_rs_uvm_chardev_destroy();
+    else
+        misc_deregister(&nv_rs_uvm_device);
     cancel_work_sync(&nv_rs_uvm_drain_work);
     nv_rs_rm_api_lock();
     nv_rs_rmapi_node_lock();

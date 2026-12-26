@@ -153,6 +153,8 @@ pub const CMD_PERF20_2092: u32 = 0x2080_2092;
 /// `_nv058513rm` -> `_nv058514rm` (1 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
 pub const CMD_PERF20_2093: u32 = 0x2080_2093;
 /// `_nv058393rm` -> `_nv058394rm` (55888 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x56`, `stA=0x56`).
+/// `NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2`; Maxwell and Pascal answer from
+/// [`super::util_log::UtilLog`] before this table is asked.
 pub const CMD_PERF20_2096: u32 = 0x2080_2096;
 /// `_nv058632rm` -> `_nv058633rm` (4 B): GV100 REA-verified [T4_GV100_HAL] (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_RC_220D: u32 = 0x2080_220d;
@@ -357,14 +359,34 @@ fn nvlink_3044(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x20803088` (`_nv058277rm`): zeroes `params[4..14]`, `u32@16`, `u64@24 = 2`, `u32@48 = 0`, `OK`.
+/// `0x20803088` (`_nv058277rm`) as recorded on a GPU without a PCI location or device id: zeroes
+/// `params[4..14]`, `u32@16`, `u64@24 = 2`, `u32@48 = 0`, `OK`.
 #[inline(never)]
 fn nvlink_3088(params: &mut [u8]) -> NvStatus {
+    nvlink_local_device_info(params, (0, 0, 0), 0)
+}
+
+/// `0x20803088` `NV2080_CTRL_CMD_NVLINK_GET_LOCAL_DEVICE_INFO` (56 bytes) of a GPU at PCI `(domain, bus, device)`
+/// with PCI device id `pci_device_id` (`(device << 16) | vendor`). `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL`
+/// (620.85.02 `kernel_nvlinkapi.c:475-523`) writes `domain` (+4), `bus` (+8, u16), `device` (+10, u16), `function`
+/// 0 (+12, u16), `pciDeviceId` (+16), `deviceType` GPU (2, +24, u64) and `fabricRecoveryStatusMask` 0 (+48), and
+/// sets `deviceIdFlags` (+0) to PCI (1) only for a non-zero device id. Padding and `deviceUUID` keep the caller's
+/// bytes.
+pub fn nvlink_local_device_info(
+    params: &mut [u8],
+    (domain, bus, device): (u32, u16, u16),
+    pci_device_id: u32,
+) -> NvStatus {
     if params.len() < 56 {
         return status::INVALID_PARAM_STRUCT;
     }
-    zero_slice(&mut params[4..14]);
-    put_u32(params, 16, 0);
+    if pci_device_id != 0 {
+        put_u32(params, 0, 1);
+    }
+    put_u32(params, 4, domain);
+    put_u32(params, 8, u32::from(bus) | (u32::from(device) << 16));
+    zero_slice(&mut params[12..14]);
+    put_u32(params, 16, pci_device_id);
     put_u32(params, 24, 2);
     put_u32(params, 28, 0);
     put_u32(params, 48, 0);

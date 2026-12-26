@@ -147,6 +147,10 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_capable_nice() -> bool;
+    #[cfg(not(test))]
+    fn nv_rs_rmapi_node_lock();
+    #[cfg(not(test))]
+    fn nv_rs_rmapi_node_unlock();
 }
 
 /// Probes the ABI's GSP-RM releases with the configured `driver_version` tried first.
@@ -2331,9 +2335,7 @@ pub(crate) struct NodeLockGuard;
 impl NodeLockGuard {
     #[inline]
     pub(crate) fn acquire() -> Self {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_lock();
-        }
+        // SAFETY: `nv_rs_rmapi_node_lock` is provided by the C shim and paired with `Drop::drop`.
         unsafe { nv_rs_rmapi_node_lock() };
         Self
     }
@@ -2343,9 +2345,7 @@ impl NodeLockGuard {
 impl Drop for NodeLockGuard {
     #[inline]
     fn drop(&mut self) {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_node_unlock();
-        }
+        // SAFETY: `self` was returned by `NodeLockGuard::acquire`, which holds the node lock.
         unsafe { nv_rs_rmapi_node_unlock() };
     }
 }
@@ -2745,28 +2745,13 @@ pub(crate) fn access_bits_buf_alloc(
         *d = alloc_params[0] != 0;
     }
     if let Some(g) = granularity_out {
-        *g = u32::from_le_bytes([
-            alloc_params[4],
-            alloc_params[5],
-            alloc_params[6],
-            alloc_params[7],
-        ]);
+        *g = nv_rs_core::le::idx::u32(&alloc_params, 4);
     }
     if let Some(mask) = mask_out {
         for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
             let off = 8 + i * 8;
-            let lo = u32::from_le_bytes([
-                alloc_params[off],
-                alloc_params[off + 1],
-                alloc_params[off + 2],
-                alloc_params[off + 3],
-            ]);
-            let hi = u32::from_le_bytes([
-                alloc_params[off + 4],
-                alloc_params[off + 5],
-                alloc_params[off + 6],
-                alloc_params[off + 7],
-            ]);
+            let lo = nv_rs_core::le::idx::u32(&alloc_params, off);
+            let hi = nv_rs_core::le::idx::u32(&alloc_params, off + 4);
             mask[i] = core::hint::black_box(u64::from(lo) | (u64::from(hi) << 32));
         }
     }
@@ -3030,18 +3015,8 @@ pub(crate) fn access_bits_buf_dump(
     let mut total_set_bits: u32 = 0;
     for i in 0..nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS {
         let off = 8 + i * 8;
-        let lo = u32::from_le_bytes([
-            params[off],
-            params[off + 1],
-            params[off + 2],
-            params[off + 3],
-        ]);
-        let hi = u32::from_le_bytes([
-            params[off + 4],
-            params[off + 5],
-            params[off + 6],
-            params[off + 7],
-        ]);
+        let lo = nv_rs_core::le::idx::u32(params, off);
+        let hi = nv_rs_core::le::idx::u32(params, off + 4);
         let word = u64::from(lo) | (u64::from(hi) << 32);
         if let Some(ref mut out) = out_bits {
             out[i] = core::hint::black_box(word);
@@ -3204,6 +3179,11 @@ pub extern "C" fn nv_rs_gpu_pm_quarantine_state(gpu_id: u32) -> u32 {
     PM_QUARANTINE_NONE
 }
 
+/// Whether the GSP-RM of `gpu_id` ended without a confirmed stop: the GPU may still reach memory it was given.
+pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
+    nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE
+}
+
 /// Hook invoked on lost-GPU PM suspend after PCI Bus Master revocation when hardware teardown is
 /// skipped. Quarantines active GSP sessions and freezes in-progress GA10x boots until
 /// the boot owner reports whether it exposed DMA.
@@ -3237,7 +3217,7 @@ pub extern "C" fn nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id: u32) {
 #[inline(never)]
 pub extern "C" fn nv_rs_gpu_pm_retry_retained_cleanup(gpu_id: u32) -> i32 {
     nv_rs_gpu_pm_retry_dma_leases(gpu_id);
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE {
+    if !dma_quarantined(gpu_id) {
         0
     } else {
         -5
@@ -3326,7 +3306,8 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
     let mut sched_outcome = SchedSyncOutcome::Applied;
     if sched_now {
-        let mut il = (policy.interleave as u32).to_le_bytes();
+        let mut il = [0u8; 4];
+        nv_rs_core::le::idx::put_u32(&mut il, 0, policy.interleave as u32);
         let r_il = engine.rm_control_staged(
             host,
             cmdq,
@@ -3379,7 +3360,8 @@ fn apply_tsg_policy_with_host<H: SequencerHost>(
         }
 
         if sched_outcome == SchedSyncOutcome::Applied {
-            let mut ts = policy.timeslice_us.to_le_bytes();
+            let mut ts = [0u8; 8];
+            nv_rs_core::le::idx::put_u64(&mut ts, 0, policy.timeslice_us);
             let r_ts = engine.rm_control(
                 host,
                 cmdq,
@@ -4075,7 +4057,8 @@ pub fn forward_escape(
                     ) {
                         nv_rs_core::rmapi::status::INSUFFICIENT_PERMISSIONS
                     } else {
-                        let mut p = eff_level.to_le_bytes();
+                        let mut p = [0u8; 4];
+                        nv_rs_core::le::idx::put_u32(&mut p, 0, eff_level);
                         #[cfg(not(nv_rs_edu_guest))]
                         let st = {
                             let rpc_res = session.engine.rm_control_staged(
@@ -4329,10 +4312,10 @@ pub fn forward_escape(
                 } else {
                     false
                 };
-                // When an R580 GSP-RM session receives a 376-byte R620 `NV_CHANNEL_ALLOC_PARAMS`,
-                // translate it into the 368-byte R580 layout in `ws.payload_page` (unused after
-                // boot) and map the returned `cid` back to R620 +0x8c. R620 GSP-RM sessions and
-                // R580 callers forward `params` unchanged.
+                // When an R580 GSP-RM session receives a 376-byte R610+ `NV_CHANNEL_ALLOC_PARAMS`
+                // (610.43.02/610.43.03, 620), translate it into the 368-byte R580 layout in
+                // `ws.payload_page` (unused after boot) and map the returned `cid` back to +0x8c.
+                // 615/620 GSP-RM sessions and 580 callers forward `params` unchanged.
                 let translate_r620_channel = gsp_abi() == GspAbiVersion::R580
                     && nv_rs_core::rmapi::r620_translate::is_channel_alloc_class(class)
                     && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
@@ -4651,13 +4634,13 @@ fn check_quarantine_and_dispatch_ga102_r620(
     level: u32,
     diagnostic_boot: impl FnOnce() -> Result<(), i32>,
 ) -> OpenPrecheck {
-    if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+    if dma_quarantined(gpu_id) {
         return OpenPrecheck::Done(Err(-16)); // -EBUSY
     }
     #[cfg(not(test))]
     let already_live = {
         let _node_guard = NodeLockGuard::acquire();
-        if nv_rs_gpu_pm_quarantine_state(gpu_id) != PM_QUARANTINE_NONE {
+        if dma_quarantined(gpu_id) {
             return OpenPrecheck::Done(Err(-16));
         }
         level >= 9 && has_session_for(gpu_id)
@@ -4951,7 +4934,7 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
         Ok(outcome)
             if level >= 9
                 && !invalidated
-                && nv_rs_gpu_pm_quarantine_state(gpu_id) == PM_QUARANTINE_NONE =>
+                && !dma_quarantined(gpu_id) =>
         {
             let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
             if let Err(e) = pool.install(

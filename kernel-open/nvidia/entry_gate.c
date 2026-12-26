@@ -7,6 +7,7 @@
 #include <linux/lockdep.h>
 #include <linux/mutex.h>
 #include <linux/percpu-refcount.h>
+#include <linux/printk.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/wait.h>
@@ -56,6 +57,14 @@ int nv_rs_gate_enter(void)
             return -ERESTARTSYS;
     }
     rwsem_acquire_read(&nv_rs_gate_map, 0, 0, _RET_IP_);
+    return 0;
+}
+
+int nv_rs_gate_try_enter(void)
+{
+    if (!percpu_ref_tryget_live(&nv_rs_gate_ref))
+        return -EAGAIN;
+    rwsem_acquire_read(&nv_rs_gate_map, 0, 1, _RET_IP_);
     return 0;
 }
 
@@ -118,6 +127,8 @@ int nv_rs_gate_close(const void *closer, unsigned int timeout_ms)
                                 time_before(now, deadline) ? deadline - now : 0)) {
             nv_rs_gate_reopen();
             nv_rs_gate_timeout_count++;
+            pr_warn_ratelimited("nvidia_rs: entry gate close timed out after %u ms (timeouts=%u)\n",
+                                timeout_ms, nv_rs_gate_timeout_count);
             result = -EBUSY;
         }
         rwsem_release(&nv_rs_gate_map, _RET_IP_);

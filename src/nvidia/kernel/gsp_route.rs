@@ -23,7 +23,9 @@ use nv_rs_core::rmapi::mem_mapper::{
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
 use nv_rs_core::rmapi::node::nvos46;
 use nv_rs_core::rmapi::pid_info as pi;
+use nv_rs_core::rmapi::providers::kernel_graphics as kgr;
 use nv_rs_core::rmapi::rusd;
+use nv_rs_core::uvm::managed::InvalidateMembar;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_note(
@@ -38,8 +40,12 @@ unsafe extern "C" {
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_current_uid() -> u32;
+    fn nv_rs_rmapi_os_get_pid(pid: u32) -> u64;
+    fn nv_rs_rmapi_os_put_pid(handle: u64);
+    fn nv_rs_rmapi_os_pid_ns_nr(handle: u64) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
+    fn nv_rs_rmapi_reclaimable_pool_pages() -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
     fn nv_rs_rmapi_os_page_dma_batch(
         gpu_id: u32,
@@ -264,6 +270,29 @@ fn event_kernel_cb(
         callback_arg: e.callback_arg,
         ev_data: d.ev_data.0,
         ev_data_words: d.ev_data.1,
+    }
+}
+
+/// The kernel callback of a semaphore-surface waiter: `status` 0, or [`ST_OPERATING_SYSTEM`] when the wait ends because
+/// the GPU goes away (stock divergence SD-181).
+fn semsurf_waiter_cb(
+    gpu: u32,
+    client: u32,
+    handle: u32,
+    (callback_fn, callback_arg): (u64, u64),
+    status: u32,
+) -> crate::ga10x_events::PendingKernelCb {
+    crate::ga10x_events::PendingKernelCb {
+        gpu,
+        client,
+        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+        h_event: handle,
+        data: 0,
+        status,
+        callback_fn,
+        callback_arg,
+        ev_data: [0, 0],
+        ev_data_words: 0,
     }
 }
 
@@ -830,6 +859,7 @@ const ST_NO_MEMORY: u32 = 0x51;
 /// `NV_ERR_NOT_READY`: stock's answer to a submit that finds the mem-mapper queue full
 /// (`memmapperCtrlCmdSubmitOperations_IMPL`); userspace submits the rest again.
 const ST_NOT_READY: u32 = 0x55;
+const ST_OPERATING_SYSTEM: u32 = 0x59;
 const ST_TIMEOUT: u32 = 0x65;
 
 /// Confirmed GA10x PTE retirements performed during the current escape's `pre` hook (`0x58`
@@ -1002,6 +1032,100 @@ fn status(r: Result<u32, i32>) -> u32 {
     }
 }
 
+/// `NV2080_CTRL_PERF_BOOST_FLAGS_*`: the command (0 is CLEAR), and whether the boost is for CUDA.
+const PERF_BOOST_FLAGS_CMD: u8 = 3;
+const PERF_BOOST_FLAGS_CUDA: u8 = 1 << 4;
+
+/// The `NV2080_CTRL_CMD_PERF_BOOST` requests that GSP-RM holds for one subdevice, and those taken back for a sleep.
+///
+/// As the 580.178.04 RM keeps them (`_nv058095rm`, `_nv057380rm`, `_nv000124rm`): the CUDA requests of all programs share
+/// one boost, which has no end once one of them had none. They are counted, also after a finite one ran out, and the
+/// boost ends only after as many CLEARs. A CLEAR too many is refused, but ends the boost of another program. Measured
+/// on the GSP-RM of 620.85.02, also for requests of different priority. Requests without the CUDA flag are not counted:
+/// each replaces the last one of its client, but goes on without an end if that one had none, and a CLEAR after its end
+/// does nothing. If a subdevice asks for both kinds, a CLEAR reaches only the CUDA ones and the other one goes on (read
+/// in 580 only, which does not have the MULTIMEDIA flag of 620).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PerfBoosts {
+    /// The flags of the last request.
+    flags: u8,
+    /// One of the requests has no end.
+    infinite: bool,
+    held: u16,
+    paused: u16,
+    /// Those that a sleep took back, or may have, and that did not return. The program does not know it, and its CLEAR
+    /// for one of them would end the boost of another program.
+    lost: u16,
+}
+
+impl PerfBoosts {
+    const NONE: Self = Self {
+        flags: 0,
+        infinite: false,
+        held: 0,
+        paused: 0,
+        lost: 0,
+    };
+
+    /// GSP-RM answered a request or a CLEAR with status `st`. `None`: it is not known what it did, and no CLEAR is to
+    /// follow for what it may not hold.
+    fn answered(&mut self, flags: u32, duration: u32, st: Option<u32>) {
+        let flags = flags as u8;
+        if flags & PERF_BOOST_FLAGS_CMD == 0 {
+            // refused: GSP-RM holds none any more
+            self.held = if st.is_none_or(|st| st == 0) { self.held.saturating_sub(1) } else { 0 };
+            return;
+        }
+        if st != Some(0) {
+            return;
+        }
+        let more = self.held > 0 && (self.flags ^ flags) & PERF_BOOST_FLAGS_CUDA == 0;
+        self.infinite = duration == fw::PERF_BOOST_DURATION_INFINITE || (more && self.infinite);
+        self.held = if more && flags & PERF_BOOST_FLAGS_CUDA != 0 {
+            self.held.saturating_add(1)
+        } else {
+            1
+        };
+        self.flags = flags;
+    }
+
+    /// The flags of the CLEAR that takes one held request back.
+    fn clear_flags(&self) -> Option<u32> {
+        (self.held > 0).then_some(u32::from(self.flags & !PERF_BOOST_FLAGS_CMD))
+    }
+
+    /// That CLEAR was for a sleep. A boost with an end that is not for CUDA does not return: desktop programs ask for
+    /// two seconds and never clear it, so it is mostly over already.
+    fn pause(&mut self) {
+        if self.infinite || self.flags & PERF_BOOST_FLAGS_CUDA != 0 {
+            self.paused = self.paused.saturating_add(1);
+        }
+    }
+
+    /// `count` requests did not return from a sleep.
+    fn lose(&mut self, count: u16) {
+        self.lost = self.lost.saturating_add(count);
+    }
+
+    /// Whether a CLEAR of the program with these flags is for a lost request, which it then ends.
+    fn clears_lost(&mut self, flags: u32) -> bool {
+        let lost = flags as u8 & PERF_BOOST_FLAGS_CMD == 0 && self.lost > 0;
+        self.lost -= u16::from(lost);
+        lost
+    }
+
+    /// The flags and the duration of the next request to repeat after the sleep. A CUDA boost with an end returns only
+    /// for a moment, so that it does not last longer than the program wanted. It must be counted again: the program's
+    /// own CLEAR would otherwise be one too many.
+    fn unpause(&mut self) -> Option<(u32, u32)> {
+        self.paused = self.paused.checked_sub(1)?;
+        Some((
+            u32::from(self.flags),
+            if self.infinite { fw::PERF_BOOST_DURATION_INFINITE } else { 0 },
+        ))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Mirror {
     used: bool,
@@ -1026,6 +1150,8 @@ struct Mirror {
     /// A device whose default VA space was set by `NV0080_CTRL_CMD_DMA_SET_DEFAULT_VASPACE` (`0x0080_1812`)
     /// (`deviceSetDefaultVASpace`), for [`answer_cpu_rm_device_dma`].
     default_vaspace_set: bool,
+    /// The clock boosts a subdevice holds in GSP-RM.
+    perf_boosts: PerfBoosts,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -1074,6 +1200,7 @@ const EMPTY: Mirror = Mirror {
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
     default_vaspace_set: false,
+    perf_boosts: PerfBoosts::NONE,
     next: 0,
 };
 
@@ -1375,6 +1502,11 @@ struct RootSlot {
     gpu: u32,
     client: u32,
     owner: u64,
+    /// What GSP-RM got as `pOsPidInfo` with this root and gives back in the utilisation samples of its work: a
+    /// token from [`next_pid_token`], never a kernel pointer; 0 for a root of `KERNEL_PID` (stock divergence SD-285).
+    pid_token: u64,
+    /// The counted `struct pid` of the root's process (`nv_rs_rmapi_os_get_pid`), dropped with the slot; 0 for none.
+    pid_ref: u64,
 }
 
 const EMPTY_ROOT: RootSlot = RootSlot {
@@ -1385,7 +1517,45 @@ const EMPTY_ROOT: RootSlot = RootSlot {
     gpu: 0,
     client: 0,
     owner: 0,
+    pid_token: 0,
+    pid_ref: 0,
 };
+
+/// The last token given to GSP-RM as a root's `pOsPidInfo`. Tokens are not reused, so a sample of a freed root names
+/// no root.
+static PID_TOKENS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn next_pid_token() -> u64 {
+    PID_TOKENS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// A counted reference to the `struct pid` of init-namespace process `pid`, 0 for none; see `nv_rs_rmapi_os_get_pid`.
+fn take_pid(pid: u32) -> u64 {
+    // SAFETY: plain value; the C helper takes a reference under RCU, without sleeping or allocating.
+    unsafe { nv_rs_rmapi_os_get_pid(pid) }
+}
+
+fn release_pid(pid_ref: u64) {
+    if pid_ref != 0 {
+        // SAFETY: `pid_ref` came from `take_pid` and its one owner drops it once.
+        unsafe { nv_rs_rmapi_os_put_pid(pid_ref) };
+    }
+}
+
+/// The number, in the calling task's PID namespace, of the process of the root on `gpu` that GSP-RM got `token` with;
+/// 0 when no root of this driver has the token (it was freed) or the namespace cannot see the process. Stock's
+/// `osFindNsPid` on the `pOsPidInfo` of a sample (620.85.02 `kern_perf_ctrl.c:41-70`).
+fn token_ns_pid(gpu: u32, token: u64) -> u32 {
+    if token == 0 {
+        return 0;
+    }
+    match active_roots().iter().find(|r| r.used && r.gpu == gpu && r.pid_token == token) {
+        // SAFETY: the slot holds its reference until `remove_root_slot`; the caller holds the RM API node lock, under
+        // which alone the table changes.
+        Some(r) if r.pid_ref != 0 => unsafe { nv_rs_rmapi_os_pid_ns_nr(r.pid_ref) },
+        _ => 0,
+    }
+}
 
 static mut MIRRORS: [Mirror; MAX_MIRRORS] = [EMPTY; MAX_MIRRORS];
 /// Hash buckets for non-root mirrors (`0` = empty, else `slot_index + 1`).
@@ -1467,6 +1637,7 @@ fn remove_root_slot(mirror_idx: usize) {
     let hi = roots_hi();
     for slot in &mut roots[..hi] {
         if slot.used && slot.mirror_idx as usize == mirror_idx {
+            release_pid(slot.pid_ref);
             *slot = EMPTY_ROOT;
             break;
         }
@@ -1816,12 +1987,22 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
 
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
-    let t = table();
+    find_slot_of(table(), client, object, |class| class != CLASS_ROOT)
+}
+
+/// [`find_slot`] for an object of a class `wanted` takes. A retained mirror can have the same handles as a newer one of
+/// another class: this looks past the newer one. `t` is [`table`], from the caller, which may hold a borrow of it.
+fn find_slot_of(
+    t: &[Mirror; MAX_MIRRORS],
+    client: u32,
+    object: u32,
+    wanted: impl Fn(u32) -> bool,
+) -> Option<usize> {
     let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = t[idx];
-        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT {
+        if m.used && m.client == client && m.object == object && wanted(m.class) {
             return Some(idx);
         }
         cur = m.next;
@@ -1898,6 +2079,8 @@ fn add(m: Mirror) -> bool {
                 gpu: m.gpu,
                 client: m.client,
                 owner: m.owner,
+                pid_token: 0,
+                pid_ref: 0,
             };
             if ri + 1 > roots_hi() {
                 set_roots_hi(ri + 1);
@@ -2166,9 +2349,7 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     match gpu_nice {
         Some(tbl) => tbl.clear_gpu_scheduling(gpu),
         None => unsafe {
-            let dma_quiesced = crate::gsp_bringup::nv_rs_gpu_pm_quarantine_state(gpu)
-                == crate::gsp_bringup::PM_QUARANTINE_NONE;
-            crate::rmapi_node::on_gsp_gpu_teardown(gpu, dma_quiesced);
+            crate::rmapi_node::on_gsp_gpu_teardown(gpu, !crate::gsp_bringup::dma_quarantined(gpu));
         },
     }
 }
@@ -2274,8 +2455,27 @@ pub(crate) fn free_firmware_clients(g: &mut Ga10xGpu) {
     }
 }
 
+/// The `processID` of the root that GSP-RM gets for `client` when `owner` allocates under it
+/// (`NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, `rpc.h:67-76` of 580.178.04, `rpc.h:69-78` of 620.85.02):
+/// `KERNEL_PID` for a kernel caller, else the client's `ProcID`, the process that made the client. GSP-RM names the
+/// process of its utilisation samples (`0x20802096`) by it; a root of `KERNEL_PID` gives samples without one. The
+/// root's `pOsPidInfo` is a token, not stock's kernel pointer (stock divergence SD-285, [`ensure_client`]).
+fn root_process_id(node: &Node, client: u32, owner: u64) -> u32 {
+    match node.server.client_pid(client) {
+        Some(pid @ 1..) if owner != KERNEL_MODESET_OWNER => pid,
+        _ => nv_rs_core::gpu::kchan::KERNEL_PID,
+    }
+}
+
+/// Makes the firmware root of `client` (`NV0000_ALLOC_PARAMETERS` with `process_id`, see [`root_process_id`]) unless
+/// it has one; false when it cannot, or when the root belongs to another owner.
+///
+/// A root with a process gets a fresh token as `pOsPidInfo`, where stock gives the client's counted `struct pid *`
+/// (`NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, 580.178.04 `rpc.h:76`): GSP-RM gives it back in the samples of the root's
+/// work, and [`token_ns_pid`] finds the process through the `struct pid` the slot keeps (stock divergence SD-285). The
+/// `struct pid` is that of the process `process_id` names now: the caller's own when it made the client, as in stock.
 #[inline(never)]
-fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
+fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> bool {
     if let Some(root) = find_root(g.gpu_id, client) {
         // A root whose firmware free was refused keeps its mirror after the native object is gone,
         // and native RM is free to hand the same number to another file.  Approving the new file's
@@ -2289,11 +2489,16 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
     if !has_mirror_capacity_for_owner(owner) || !roots_table().iter().any(|r| !r.used) {
         return false;
     }
+    let (pid_token, pid_ref) = match process_id {
+        nv_rs_core::gpu::kchan::KERNEL_PID => (0, 0),
+        pid => (next_pid_token(), take_pid(pid)),
+    };
     // NV0000_ALLOC_PARAMETERS: hClient, processID, processName[100], pOsPidInfo (8-aligned): 120 bytes
     let p = scratch(120);
     wr(p, 0, client);
-    wr(p, 4, u32::MAX);
+    wr(p, 4, process_id);
     fw::copy(&mut p[8..17], b"nvidia_rs");
+    wr64(p, ROOT_OS_PID_INFO, pid_token);
     let r = g.rm_alloc(client, 0, client, CLASS_ROOT, p);
     trace(
         b"alloc client (client, status)\0",
@@ -2303,6 +2508,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         err(r),
     );
     if r != Ok(0) {
+        release_pid(pid_ref);
         return false;
     }
     let root = Mirror {
@@ -2319,14 +2525,23 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     };
     if add(root) {
-        return true;
+        if let Some(i) = find_root_slot(g.gpu_id, client) {
+            let slot = &mut roots_table()[i];
+            (slot.pid_token, slot.pid_ref) = (pid_token, pid_ref);
+            return true;
+        }
     }
+    release_pid(pid_ref);
     let _ = g.rm_free(client, 0, client);
     false
 }
+
+/// `NV0000_ALLOC_PARAMETERS.pOsPidInfo` (`cl0000.h:51`): after `hClient`, `processID` and `processName[100]`, 8-aligned.
+const ROOT_OS_PID_INFO: usize = 112;
 
 /// Applies post-control cache invalidations for mutating subdevice (`0x2080`) controls.
 #[inline]
@@ -2595,6 +2810,36 @@ fn class_list_cpu_rm(g: &Ga10xGpu, params: &mut [u8]) -> Option<u32> {
     }
 }
 
+/// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` on the kernel side: `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`
+/// (580.178.04 `kernel_graphics.c:3362-3431`, 620.85.02 `:3468-3537`) reads the first GR engine's SM issue throttle
+/// list from the static info `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) loads with
+/// `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` on the internal subdevice. Static info that does not
+/// change is asked for here, at each call, instead of at load (stock divergence SD-197): a NOT_SUPPORTED answer leaves
+/// no list (NOT_SUPPORTED, stock's answer on GA102); any other failure would have failed the static-info load
+/// (INVALID_STATE).
+#[inline(never)]
+fn sm_issue_throttle_ctrl(g: &mut Ga10xGpu, params: &mut [u8]) -> u32 {
+    let Ok(mut table) = crate::ga10x_mem::params(kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES) else {
+        return ST_NO_MEMORY;
+    };
+    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+    let reply = g.rm_control_with_copyback(
+        client,
+        subdevice,
+        kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL,
+        table.get(),
+    );
+    let st = match reply {
+        Ok((0, true)) => {
+            let gr0 = &table.get()[..kgr::SM_ISSUE_THROTTLE_LIST_BYTES];
+            kgr::sm_issue_throttle_ctrl(params, Some(gr0))
+        }
+        Ok((ST_NOT_SUPPORTED, _)) => kgr::sm_issue_throttle_ctrl(params, None),
+        _ => nv_rs_core::rmapi::status::INVALID_STATE,
+    };
+    st.0
+}
+
 /// `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 B) for every path that builds it (the control itself and its v1 form):
 /// the CPU-RM's own answer where there is one ([`class_list_cpu_rm`]), otherwise GSP-RM's (cached per GPU,
 /// stock divergence SD-60).
@@ -2710,9 +2955,11 @@ fn try_get_info_cached(g: &mut Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]
             g.rm_ctrl_cache
                 .try_get_info(class, cmd, params, |idx| cpu_rm_info::gpu_info(idx, family))
         }
-        0x2080_1303 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
-            matches!(idx, 0x09 | 0x12 | 0x16).then_some(0)
-        }),
+        0x2080_1303 => {
+            let host = fb_info_host_indices(g);
+            g.rm_ctrl_cache
+                .try_get_info(class, cmd, params, |idx| host(idx).then_some(0))
+        }
         0x2080_0810 | 0x2080_1109 | 0x2080_1228 => {
             g.rm_ctrl_cache.try_get_info(class, cmd, params, |_| None)
         }
@@ -2783,7 +3030,34 @@ fn mig_is_on(g: &mut Ga10xGpu) -> bool {
     info_v2(g, 0x2080, client, subdevice, 0x2080_0102, v2) == Ok(0) && matches!(rd(v2, 8), 1 | 4)
 }
 
-/// Executes `0x2080_0170` (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`), serving from `g.rm_ctrl_cache`
+/// GSP-RM's answer to the whole-reply control `cmd` of `class` in `block`: the kept one (`g.rm_ctrl_cache`) when warm,
+/// else GSP-RM's, shaped by `view` and kept only after a complete copyback (`Ok((0, true))`). Callers pass a zeroed
+/// scratch block, never a client's: the cache keeps the whole block and gives it back whole, so a client's bytes in
+/// fields GSP-RM does not write would reach every later caller. The result is the staged one of
+/// `rm_control_with_copyback_staged`, so that a client's request can still go to the native handler
+/// (`fw::route_control_copyback`) when GSP-RM never got it or does not support it.
+#[inline(never)]
+fn whole_answer_cached(
+    g: &mut Ga10xGpu,
+    class: u32,
+    client: u32,
+    object: u32,
+    cmd: u32,
+    block: &mut [u8],
+    view: impl FnOnce(&mut Ga10xGpu, &mut [u8]),
+) -> Result<(u32, bool), (i32, bool)> {
+    if g.rm_ctrl_cache.try_get(class, cmd, block) {
+        return Ok((0, true));
+    }
+    let r = g.rm_control_with_copyback_staged(client, object, cmd, block);
+    if r == Ok((0, true)) {
+        view(g, block);
+        g.rm_ctrl_cache.note_answer(class, cmd, None, 0, Some(block));
+    }
+    r
+}
+
+/// Executes `0x2080_0170` (`NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`) into `v2`, serving from `g.rm_ctrl_cache`
 /// when warm and filtering/caching only after a complete copyback (`Ok((0, true))`).
 #[inline(never)]
 fn gpu_engines_v2_cached(
@@ -2791,17 +3065,63 @@ fn gpu_engines_v2_cached(
     client: u32,
     object: u32,
     v2: &mut [u8],
-) -> Result<u32, i32> {
-    if g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, v2) {
-        return Ok(0);
+) -> Result<(u32, bool), (i32, bool)> {
+    whole_answer_cached(g, 0x2080, client, object, 0x2080_0170, v2, |g, v2| {
+        objs::kernel_view(g, 0x2080_0170, v2)
+    })
+}
+
+/// [`fw::route_control_copyback`] for an answer taken in a scratch block, except that a successful reply that copied
+/// no parameters back is `ST_INVALID_STATE`, as [`require_copyback`] has it: the scratch block holds no answer to
+/// give, and `NOT_SUPPORTED` would not reach the native handler either (`route_control_reply` keeps it as a status).
+fn scratch_copyback(r: Result<(u32, bool), (i32, bool)>, len: usize) -> Option<Result<bool, u32>> {
+    if len != 0 && r == Ok((0, false)) {
+        return Some(Err(ST_INVALID_STATE));
     }
-    let st = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_0170, v2))?;
-    if st == 0 {
-        objs::kernel_view(g, 0x2080_0170, v2);
-        g.rm_ctrl_cache
-            .note_answer(0x2080, 0x2080_0170, None, 0, Some(v2));
+    fw::route_control_copyback(r, len)
+}
+
+/// `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` (`0x2080_0170`, 340 B: `engineCount`, `engineList[84]`) for a client:
+/// `subdeviceCtrlCmdGpuGetEnginesV2_IMPL` (flags 0x10109, CPU-RM; 620.85.02 `subdevice_ctrl_gpu_kernel.c:1461-1580`,
+/// `kmigmgrFilterEngineList` `kernel_mig_manager.c:3766-3826`, `gpuGetNv2080EngineTypeList` `gpu_engine_type.c:198-212`)
+/// stores the count and the first `engineCount` entries;
+/// stock copies the whole block in and back out, so the entries past them keep the caller's bytes. GSP-RM's answer
+/// ([`gpu_engines_v2_cached`]) is taken in a scratch block and only the count and the listed entries are copied out.
+/// `None` leaves the request to the native handler.
+#[inline(never)]
+fn gpu_engines_v2_gsp(g: &mut Ga10xGpu, client: u32, object: u32, params: &mut [u8]) -> Option<u32> {
+    let v2 = scratch(params.len());
+    let r = gpu_engines_v2_cached(g, client, object, v2);
+    if let Err(st) = scratch_copyback(r, v2.len())? {
+        return Some(st);
     }
-    Ok(st)
+    let listed = 4 + 4 * (rd(v2, 0) as usize).min((params.len() - 4) / 4);
+    fw::copy(&mut params[..listed], &v2[..listed]);
+    Some(0)
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (`0x0080_0289`, 8 B) for a client. Stock answers it on the CPU
+/// (`deviceCtrlCmdGpuGetVirtualizationMode_IMPL`, flags 0x10b, 620.85.02 `device_ctrl.c:220-280`): `isGridBuild` (+4) is
+/// `os_is_grid_supported()`, `virtualizationMode` (+0) the mode, and the padding (+5..+8) keeps the caller's bytes.
+/// The mode is GSP-RM's (kept per GPU, [`whole_answer_cached`] in a scratch block). 580 GSP-RM's handler writes only
+/// the mode word (`gsp_ga10x.bin`, method `0x0080_0289` of the Device export table, RISC-V disassembly: one `sw` to
+/// +0), so `isGridBuild` is the host's, as stock's (`SystemProps::grid_supported`). `None` leaves the request to the
+/// native handler.
+#[inline(never)]
+fn virtualization_mode_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    grid_supported: bool,
+    params: &mut [u8],
+) -> Option<u32> {
+    let reply = scratch(params.len());
+    let r = whole_answer_cached(g, 0x0080, client, object, 0x0080_0289, reply, |_, _| {});
+    if let Err(st) = scratch_copyback(r, reply.len())? {
+        return Some(st);
+    }
+    nv_rs_core::rmapi::gpu::put_virtualization_mode(params, rd(reply, 0), grid_supported);
+    Some(0)
 }
 
 /// Host-side `KernelWatchdog` controls (`0x2080_2209..=0x2080_220c`, `0x2080_2210`):
@@ -3019,6 +3339,114 @@ fn disable_cuda_limit_for_teardown(
     g.cuda_limit_pending_disables = pending;
 }
 
+/// NV2080_CTRL_CMD_PERF_BOOST (0x2080200a) with `params` on the subdevice of mirror `slot`: a CPU-RM control (no
+/// ROUTE_TO_PHYSICAL flag). OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a) on
+/// the caller's own (client, subdevice), so GSP-RM tracks the boosts of each. Returns its status. The program's CLEAR
+/// (`by_program`) for a boost that a sleep lost is answered here.
+///
+/// Inlined for the stack check: without this RPC in [`pre_for_file`], LLVM pushes the arguments of its other calls, and
+/// the check adds up all pushes.
+#[inline(always)]
+fn perf_boost(g: &mut Ga10xGpu, slot: usize, params: &[u8], by_program: bool) -> Result<u32, i32> {
+    let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
+    let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
+        Ok(v) => v,
+        Err(st) => return Ok(st),
+    };
+    if by_program && table()[slot].perf_boosts.clears_lost(flags) {
+        return Ok(0);
+    }
+    let (client, object) = (table()[slot].client, table()[slot].object);
+    let sent = g.rm_control_staged(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
+    let r = sent.map_err(|(e, _)| e);
+    trace(
+        b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
+        object,
+        flags,
+        duration,
+        status(r),
+    );
+    if !matches!(sent, Err((_, false))) {
+        table()[slot].perf_boosts.answered(flags, duration, r.ok().filter(|&st| st != ST_TIMEOUT));
+    }
+    r
+}
+
+/// At most this many boosts are taken back for a sleep, each with one RPC: a program can ask for any number.
+const MAX_PAUSED_PERF_BOOSTS: u32 = if cfg!(test) { 8 } else { 1024 };
+
+/// [`perf_boost`] for a sleep. An error if it is not known what GSP-RM did.
+fn perf_boost_for_sleep(g: &mut Ga10xGpu, slot: usize, flags: u32, duration: u32) -> Result<u32, i32> {
+    let mut params = [0u8; fw::LEN_INTERNAL_PERF_BOOST_SET_2X];
+    wr(&mut params, 0, flags);
+    wr(&mut params, 4, duration);
+    let r = perf_boost(g, slot, &params, false);
+    if r != Ok(0) {
+        crate::ga10x_gsp::error(
+            g.pci,
+            b"clock boost not changed for the sleep (client, subdevice, flags, status)\0",
+            u64::from(table()[slot].client),
+            u64::from(table()[slot].object),
+            u64::from(flags),
+            u64::from(err(r)),
+        );
+    }
+    if r == Ok(ST_TIMEOUT) { Err(crate::ga10x_gsp::ETIMEDOUT) } else { r }
+}
+
+/// Takes back the clock boosts that programs hold on a GPU that stays on during a sleep: a program that is frozen does
+/// not do it, and GSP-RM would keep the highest clocks until the resume (stock divergence SD-170). A subdevice that
+/// GSP-RM refuses is skipped; without an answer, which may be a timeout, the pass ends. The caller holds the RM API node
+/// lock.
+pub(crate) fn pause_perf_boosts(g: &mut Ga10xGpu) {
+    let mut left = MAX_PAUSED_PERF_BOOSTS;
+    for slot in 0..mirror_hi() {
+        while table()[slot].used
+            && table()[slot].gpu == g.gpu_id
+            && let Some(flags) = table()[slot].perf_boosts.clear_flags()
+        {
+            if left == 0 {
+                return;
+            }
+            left -= 1;
+            let held = table()[slot].perf_boosts.held;
+            let r = perf_boost_for_sleep(g, slot, flags, 0);
+            let boosts = &mut table()[slot].perf_boosts;
+            if r == Ok(0) {
+                boosts.pause();
+                continue;
+            }
+            boosts.lose(held.saturating_sub(boosts.held));
+            if r.is_err() {
+                return;
+            }
+            break;
+        }
+    }
+}
+
+/// Asks again for the boosts that [`pause_perf_boosts`] took back and whose subdevice still exists. What is left of a
+/// subdevice that GSP-RM refuses, or of all of them once it does not answer, is lost: the program's CLEAR for it is
+/// answered without GSP-RM. The caller holds the RM API node lock.
+pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
+    let mut answers = true;
+    for slot in 0..mirror_hi() {
+        let mut ok = answers;
+        while table()[slot].used
+            && table()[slot].gpu == g.gpu_id
+            && let Some((flags, duration)) = table()[slot].perf_boosts.unpause()
+        {
+            if ok {
+                let r = perf_boost_for_sleep(g, slot, flags, duration);
+                (ok, answers) = (r == Ok(0), r.is_ok());
+            }
+            if !ok {
+                table()[slot].perf_boosts.lose(1);
+            }
+        }
+    }
+}
+
 /// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
 /// fell back to native CPU-RM (`GpuProps::cuda_limit_refs`) and succeeded.
 #[inline]
@@ -3108,11 +3536,21 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// (`RmGssLegacyRpcCmd` returns the physical RM's status). `pre` answers events `0x15` and `0x16`
 /// of the second from the thermal limits before it asks here.
 ///
+/// Also `NV2080_CTRL_CMD_GPU_QUERY_INFOROM_ECC_SUPPORT` (`0x2080_0157`): its flags (`0x48`) carry
+/// `ROUTE_TO_PHYSICAL`, and stock answers `NOT_SUPPORTED` on a TU117 and a GA104 without
+/// ECC. The pre-GSP answer is OK unless a closed VBIOS gate was read.
+///
 /// Also `NV2080_CTRL_CMD_CE_GET_CE_PCE_MASK` (`0x2080_2a02`): its flags (`0x30349`) carry
 /// `RMCTRL_FLAGS_ROUTE_TO_PHYSICAL`, so stock serializes it to GSP-RM on a firmware client
 /// (`rmresControlSerialization_Prologue_IMPL`, `resource.c:220`) and returns GSP-RM's status as
 /// is: `NOT_SUPPORTED` for a copy engine GSP-RM does not expose (COPY4..7 on AD102). The pre-GSP
 /// answer is the GV100 table in `ctrl_ext3`, which would report Volta PCE masks for them.
+///
+/// Also `0x2080_880a` (`_nv057392rm`, the VBIOS load record): flags `0x48` carry
+/// `ROUTE_TO_PHYSICAL` in 580.178.04 and 620.85.02, so stock returns GSP-RM's answer, whose handler
+/// copies 624 bytes from its own OBJVBIOS or returns `NOT_SUPPORTED` when it has none (580
+/// `gsp_ga10x.bin` task image VA `0x1445054`, 620 `0x134ca34`). The pre-GSP zero record must not
+/// stand in for that refusal.
 /// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
 /// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
 /// status or copyback.
@@ -3123,32 +3561,76 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
             && (matches!(
                 cmd,
                 0x2080_1322
+                    | nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_INFOROM_ECC_SUPPORT
                     | nv_rs_core::rmapi::r620_translate::CMD_GPU_QUERY_ECC_STATUS
                     | 0x2080_8546
+                    | nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A
             ) || gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
                 || gsp_vf_voltage_control(cmd)
                 || cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_CE_2A02))
 }
 
+/// The status a request of `cmd` with `len` parameter bytes gets on the 580 firmware before the 580 table's checks, when
+/// it is R620's `NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS` sent by a caller whose release (`userspace_major`: the issuing
+/// file's negotiated version, else the driver's, as `0x101` reports) is R620 or later: NOT_SUPPORTED, whatever its
+/// privilege. `None` for every other request, and for an R580 caller, whose `0x2080_1361` is another control.
+///
+/// 620.85.02 exports `0x2080_1361` as REMAPPED_BANKS (8,208 B, `ctrl2080fb.h:2992`) with flags 0x58: NON_PRIVILEGED,
+/// ROUTE_TO_PHYSICAL (`g_subdevice_nvoc.c:10622-10635`). CPU-RM sends it to 620 GSP-RM for any caller. The GSP-RM
+/// handler (620 `gsp_ga10x.bin` task image VA `0x126f24c`, the export entry of `0x2080_1361`) returns NOT_SUPPORTED
+/// when a GPU-level state it checks first is set or when the GPU object it asks has no instance, and otherwise
+/// tail-calls that object's method with the block; neither of its own exits reads the block. Stock 620.85.02 answered
+/// NOT_SUPPORTED on a GA102 for an unprivileged caller's all-0xa5 block, with the block untouched.
+///
+/// 580.178.04 exports `0x2080_1361` as FB_GET_CPU_COHERENT_RANGE (16 B, flags 0x514: PRIVILEGED;
+/// `g_subdevice_nvoc.c:6340-6355`), which nvdriver's table lists. The 8,208-byte request was refused as privileged to
+/// a caller without administrator rights before the existing answer (`r620_translate::is_unsupported_r620_control_on_580`);
+/// nothing goes to 580 GSP-RM either way. On chips other than GA10x, 620 GSP-RM's answer was not established
+/// (stock divergence SD-250).
+fn remapped_banks_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    cmd: u32,
+    len: usize,
+) -> Option<u32> {
+    use nv_rs_core::rmapi::r620_translate as r620;
+    if cmd != r620::CMD_FB_GET_REMAPPED_BANKS || len != r620::SIZE_620_FB_REMAPPED_BANKS {
+        return None;
+    }
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(ST_NOT_SUPPORTED)
+}
+
 /// NVIDIA's kernel-side checks for a control before it goes to GSP-RM. `Err(status)` to answer with.
+///
+/// `userspace_major` is the release of the caller's userspace (`Node::negotiated_major_for`); it picks the size of a
+/// control whose size changed with R620 and that no caller outside the kernel may run
+/// (`server::control_size_accepted`, stock divergence SD-191).
 #[inline(never)]
 fn validate(
     cmd: u32,
     params_len: usize,
     kernel_caller: bool,
     allow_nice_boost: bool,
+    userspace_major: Option<u32>,
 ) -> Result<(), u32> {
     let Some(m) = nv_rs_core::rmapi::server::control_info(cmd) else {
         return Err(ST_NOT_SUPPORTED);
     };
-    if m.param_size as usize != params_len
-        && !nv_rs_core::rmapi::server::extra_control_size_matches(cmd, params_len as u32)
-    {
+    if !nv_rs_core::rmapi::server::control_size_accepted(
+        cmd,
+        params_len as u32,
+        kernel_caller,
+        userspace_major,
+    ) {
         return Err(ST_INVALID_ARGUMENT);
     }
+    // The prologue's last check, for every caller once the others pass. nvdriver has no `RmEnableRmTestOnlyCode`, so
+    // `PDB_PROP_SYS_ENABLE_RM_TEST_ONLY_CODE` stays clear (`SystemView::test_only_code` of the GPU table is false).
+    let test_only = m.test_only_check(false).map_err(|st| st.0);
     if kernel_caller {
-        return Ok(());
+        return test_only;
     }
     if m.flags & RMCTRL_INTERNAL != 0 {
         return Err(ST_NOT_SUPPORTED);
@@ -3175,7 +3657,7 @@ fn validate(
     if m.flags & (RMCTRL_NON_PRIVILEGED | RMCTRL_PRIVILEGED | RMCTRL_INTERNAL) == 0 {
         return Err(ST_INSUFFICIENT_PERMISSIONS); // kernel-only
     }
-    Ok(())
+    test_only
 }
 
 /// Before native execution: a control aimed at a mirrored object goes to GSP-RM, or is answered here when it is the
@@ -3193,6 +3675,13 @@ pub(crate) fn pre(
     nested: &mut [u8],
 ) -> Option<i32> {
     pre_for_file(node, engine, owner, owner, control_node, escape, top, params, nested)
+}
+
+/// Whether the native path takes a call of `escape` with a block of `size` bytes on this node; it refuses others before
+/// it looks at them.
+fn native_accepts(escape: u32, size: usize, control_node: bool) -> bool {
+    use nv_rs_core::rmapi::escape::{route, Route};
+    matches!(route(escape, size, control_node, 0), Route::Accept { .. })
 }
 
 /// [`pre`] for an ioctl of the file `file_owner` (the issuing fd, which may be registered to `owner`'s control
@@ -3221,19 +3710,17 @@ pub(crate) fn pre_for_file(
             }
         }
         let in_mirror = object != client && find(client, object).is_some();
+        let accepted = native_accepts(escape, top.len(), control_node);
         if object != client {
             if let Some(st) = pre_free(node, owner, client, parent, object) {
                 wr(top, 12, st);
                 return Some(0);
             }
+            if accepted {
+                unbind_ctxdmas_of(node, owner, client, object);
+            }
         }
-        // only an RM_FREE the native path accepts (size, node)
-        if (object == client || in_mirror)
-            && matches!(
-                nv_rs_core::rmapi::escape::route(escape, top.len(), control_node, 0),
-                nv_rs_core::rmapi::escape::Route::Accept { .. }
-            )
-        {
+        if (object == client || in_mirror) && accepted {
             free_channel_groups_first(
                 node,
                 engine,
@@ -3253,6 +3740,9 @@ pub(crate) fn pre_for_file(
             if let Some(st) = pre_free(node, owner, client, rd(top, 4), object) {
                 wr(top, 0x14, st);
                 return Some(0);
+            }
+            if native_accepts(escape, top.len(), control_node) {
+                unbind_ctxdmas_of(node, owner, client, object);
             }
         }
         return None;
@@ -3480,6 +3970,15 @@ pub(crate) fn pre_for_file(
     if nv_rs_core::rmapi::server::gsp_host_side_control(cmd) {
         return None;
     }
+    // R620's FB_GET_REMAPPED_BANKS, which is NON_PRIVILEGED, shares its command with 580's privileged
+    // FB_GET_CPU_COHERENT_RANGE: the 580 table's flags do not apply to it
+    if !g.gmc()
+        && let Some(st) =
+            remapped_banks_r620_on_580(|| node.negotiated_major(file_owner), cmd, params.len())
+    {
+        wr(top, 28, st);
+        return Some(0);
+    }
     let kernel_caller = owner == KERNEL_MODESET_OWNER;
     let has_nice_cap = unsafe { nv_rs_os_capable_admin() || nv_rs_os_capable_nice() };
     let allow_nice_boost = matches!(cmd, 0xa06c_0107 | 0xa06f_0109)
@@ -3488,7 +3987,13 @@ pub(crate) fn pre_for_file(
                 && params.len() >= 4
                 && rd(params, 0) == 2
                 && crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice)));
-    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost) {
+    // the caller's release matters only for the controls whose size changed with R620 and that it is refused
+    let userspace_major = if nv_rs_core::rmapi::server::r620_refused_resized_control(cmd).is_some() {
+        node.negotiated_major_for(file_owner, owner)
+    } else {
+        None
+    };
+    if let Err(st) = validate(cmd, params.len(), kernel_caller, allow_nice_boost, userspace_major) {
         if st == ST_NOT_SUPPORTED && nv_rs_core::rmapi::server::control_info(cmd).is_none() {
             trace(
                 b"control unknown to the tables: nvdriver's (object, command)\0",
@@ -3701,6 +4206,15 @@ pub(crate) fn pre_for_file(
             wr(top, 28, 0);
             return Some(0);
         }
+        // NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION (4 B, flags 0x108, no ROUTE_TO_PHYSICAL):
+        // `subdeviceCtrlCmdGpuGetRecoveryAction_IMPL` (620.85.02 `subdevice_ctrl_gpu_kernel.c:3878-3893`) reports the
+        // kernel side's own `currentRecoveryAction` (`gpuGetRecoveryAction_IMPL`, `gpu.c:7478-7490`): NONE (0) on a
+        // healthy GPU. GSP-RM's copy of the control returned OK without writing the reply.
+        0x2080_01b2 if m.class == 0x2080 && params.len() >= 4 => {
+            wr(params, 0, g.recovery_action());
+            wr(top, 28, 0);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_GPU_GET_ID (4 bytes): `subdeviceCtrlCmdGpuGetId_IMPL` returns `gpuId`.
         0x2080_0142 if m.class == 0x2080 && params.len() >= 4 => {
             wr(params, 0, g.gpu_id);
@@ -3716,6 +4230,19 @@ pub(crate) fn pre_for_file(
             );
             wr(top, 28, 0);
             return Some(0);
+        }
+        // NV2080_CTRL_CMD_GPU_GET_GID_INFO (268 B): 620 CPU-RM's MODE check for a caller served R620 or later
+        c if c == nv_rs_core::rmapi::r620_translate::CMD_GPU_GET_GID_INFO
+            && m.class == 0x2080
+            && !g.gmc() =>
+        {
+            let arch = g.boot_id().arch_family();
+            if let Some(st) =
+                gid_info_r620_on_580(|| node.negotiated_major(file_owner), arch, params)
+            {
+                wr(top, 28, st);
+                return Some(0);
+            }
         }
         // NV2080_CTRL_CMD_GPU_ACQUIRE_COMPUTE_MODE_RESERVATION (0 bytes):
         // `subdeviceCtrlCmdGpuAcquireComputeModeReservation_IMPL` (`subdevice_ctrl_gpu_kernel.c:2190-2257`).
@@ -3833,6 +4360,26 @@ pub(crate) fn pre_for_file(
             );
             return Some(0);
         }
+        // NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL (2044 B, flags 0x8, no ROUTE_TO_PHYSICAL): the kernel side's
+        // KernelGraphics answers from its GR static info (`sm_issue_throttle_ctrl`). GSP-RM has no KernelGraphics and
+        // answered INVALID_STATE. With MIG on, stock takes the GR engine of the caller's GPU instance, which is not
+        // known here, so the control still goes to GSP-RM (stock divergence SD-197).
+        c if c == kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL
+            && m.class == 0x2080
+            && params.len() == kgr::SM_ISSUE_THROTTLE_LIST_BYTES
+            && !mig_is_on(g) =>
+        {
+            wr(top, 28, sm_issue_throttle_ctrl(g, params));
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_FIFO_GET_USERD_LOCATION (8 B): NOT_SUPPORTED past Turing for a caller served R620 or later
+        nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_110D if m.class == 0x2080 && !g.gmc() => {
+            let arch = g.boot_id().arch_family();
+            if let Some(st) = userd_location_r620_on_580(|| node.negotiated_major(file_owner), arch) {
+                wr(top, 28, st);
+                return Some(0);
+            }
+        }
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
         0x2080_1218 if params.len() >= 16 => {
             let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
@@ -3878,6 +4425,13 @@ pub(crate) fn pre_for_file(
             let st = disp_instmem_update(g, client, object, params);
             wr(top, 28, st);
             return Some(0);
+        }
+        // NV2080_CTRL_CMD_BIF_GET_DATA (268 B): 620 CPU-RM's `paramSize` check for a caller served R620 or later
+        c if c == nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA && m.class == 0x2080 && !g.gmc() => {
+            if let Some(st) = bif_get_data_r620_on_580(|| node.negotiated_major(file_owner), params) {
+                wr(top, 28, st);
+                return Some(0);
+            }
         }
         // Host-side OS_UNIX controls (580.178.04 `subdeviceCtrlCmdOsUnix*` / `deviceCtrlCmdOsUnix*`):
         // never handled by GSP-RM; answer directly on the host matching exact 580.178.04 status rules.
@@ -4031,22 +4585,15 @@ pub(crate) fn pre_for_file(
             wr(top, 28, 0);
             return Some(0);
         }
-        // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when every requested index is a host-
-        // managed VRAM heap or dynamic BAR1 metric (`0x09`, `0x12`, `0x16`, and `0x1d`/`0x1f`
-        // when dynamic BAR1 is active or on the 580 Turing BAR1-availability path), answer
-        // directly on the host without a GSP-RM RPC.
+        // NV2080_CTRL_CMD_FB_GET_INFO_V2 (`0x2080_1303`): when the host answers every requested index
+        // (`fb_info_host_indices`), answer directly without a GSP-RM RPC.
         0x2080_1303 if m.class == 0x2080 && params.len() >= 4 => {
             let count = rd(params, 0) as usize;
-            let bar1_580 = g.mem.turing_580_total && !g.gmc();
-            let dyn_bar1 = g.dyn_bar1.is_active();
+            let host = fb_info_host_indices(g);
             if count > 0
                 && count <= 128
                 && params.len() >= 4 + count * 8
-                && (0..count).all(|i| match rd(params, 4 + i * 8) {
-                    0x09 | 0x12 | 0x16 => true,
-                    0x1d | 0x1f => dyn_bar1 || bar1_580,
-                    _ => false,
-                })
+                && (0..count).all(|i| host(rd(params, 4 + i * 8)))
             {
                 let st = patch_fb_info_v2_heap(g, node, m.gpu, params)
                     .err()
@@ -4091,29 +4638,9 @@ pub(crate) fn pre_for_file(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_PERF_BOOST (0x2080200a): CPU-RM control (no ROUTE_TO_PHYSICAL flag).
-        // OpenRM's `kperfBoostSet_IMPL` translates it to `INTERNAL_PERF_BOOST_SET_2X` (0x20800a9a)
-        // on the caller's own (client, subdevice) so GSP-RM tracks per-client boosts independently.
         // Return GSP-RM's status directly rather than falling back to the software no-op stub.
         fw::CMD_PERF_BOOST if m.class == 0x2080 => {
-            let req = scratch(fw::LEN_INTERNAL_PERF_BOOST_SET_2X);
-            let (flags, duration) = match fw::translate_perf_boost_2x(params, req) {
-                Ok(v) => v,
-                Err(st) => {
-                    wr(top, 28, st);
-                    return Some(0);
-                }
-            };
-            let r = g.rm_control(client, object, fw::CMD_INTERNAL_PERF_BOOST_SET_2X, req);
-            let st = status(r);
-            trace(
-                b"control PERF_BOOST -> 0x20800a9a (object, flags, duration, status)\0",
-                object,
-                flags,
-                duration,
-                st,
-            );
-            wr(top, 28, st);
+            wr(top, 28, status(perf_boost(g, m_slot, params, true)));
             return Some(0);
         }
         // NV2080_CTRL_CMD_BIOS_GET_INFO: deprecated v1 (`{ count; NvP64 list; }`), converted per
@@ -4408,6 +4935,17 @@ pub(crate) fn pre_for_file(
         );
         return None; // other controls with user pointers: nvdriver's own
     }
+    // GSP-RM's answers to the engine list and the virtualization mode go through a scratch block: only the fields stock
+    // writes reach the caller, and no caller's bytes reach the cache
+    if cmd == 0x2080_0170 && m.class == 0x2080 && params.len() == 340 {
+        wr(top, 28, gpu_engines_v2_gsp(g, client, object, params)?);
+        return Some(0);
+    }
+    if cmd == 0x0080_0289 && m.is_device() && params.len() == 8 {
+        let grid_supported = node.gpus.props.grid_supported;
+        wr(top, 28, virtualization_mode_gsp(g, client, object, grid_supported, params)?);
+        return Some(0);
+    }
     // the R620 translations target 580 GSP-RM; 615 GSP-RM takes the 615 interface's own sizes
     if !g.gmc() {
         if nv_rs_core::rmapi::r620_translate::is_unsupported_r620_control_on_580(cmd, params.len())
@@ -4423,13 +4961,17 @@ pub(crate) fn pre_for_file(
             );
         }
     }
+    // a kept answer gives `numSm`, `numTpc` and the valid entries only; the rest keeps this caller's bytes
     if cmd == 0x2080_121b
         && m.class == 0x2080
         && tail_route_is_default(params, 20)
         && g.gr_sm_order_cached
         && params.len() == g.gr_sm_order_len as usize
+        && nv_rs_core::rmapi::r620_translate::global_sm_order_copy_answer(
+            &g.gr_sm_order_buf[..params.len()],
+            params,
+        )
     {
-        fw::copy(params, &g.gr_sm_order_buf[..params.len()]);
         wr(top, 28, 0);
         return Some(0);
     }
@@ -4723,6 +5265,12 @@ pub(crate) fn pre_for_file(
     if cmd == 0x2080_0170 || cmd == 0x2080_2a0a {
         // answers NVIDIA's kernel side shapes from GSP-RM's (the engines it exposes, CE roles)
         objs::kernel_view(g, cmd, params);
+    } else if copied_back && cmd == nv_rs_core::rmapi::ctrl_ext6::CMD_PERF20_2096 && m.class == 0x2080 {
+        let st = gpumon_samples_reply(m.gpu, || node.negotiated_major_for(file_owner, owner), params);
+        if st != 0 {
+            wr(top, 28, st);
+            return Some(0);
+        }
     } else if cmd == 0x2080_1303 && params.len() >= 4 {
         // NV2080_CTRL_CMD_FB_GET_INFO_V2: client VRAM lives in the kernel-side heap
         // (`subdeviceCtrlCmdFbGetInfoV2_IMPL` 0x273ea0 / 0x274748), so HEAP_SIZE (0x09),
@@ -4756,8 +5304,8 @@ pub(crate) fn pre_for_file(
             };
             pma.patch_single_region_reply(params, pma_total, g.mem.client_last);
         }
-    } else if cmd == 0x0080_1307 && params.len() >= 3 {
-        patch_fb_caps_gsp(params);
+    } else if matches!(cmd, 0x0080_1307 | 0x0080_1713) {
+        patch_device_caps_gsp(cmd, params);
     } else if copied_back && cmd == nv_rs_core::rmapi::gpu::CMD_NVLINK_STATUS && m.class == 0x2080 {
         if let Some(facts) = node.gpus.facts_mut(m.gpu) {
             nv_rs_core::rmapi::gpu::complete_nvlink_status(facts, m.gpu, params);
@@ -4812,6 +5360,9 @@ pub(crate) fn pre_for_file(
         }
     }
     if copied_back {
+        if cmd == nv_rs_core::rmapi::ctrl_ext5::CMD_MC_0808 && m.class == 0x2080 && !g.gmc() {
+            bios_sku_info_r620_on_580(|| node.negotiated_major(file_owner), params);
+        }
         answer_cpu_rm_entries(g, cmd, params);
         answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
@@ -4892,6 +5443,39 @@ fn rewrite_r620_reply_on_580(
     }
 }
 
+/// `NV2080_CTRL_CMD_BIOS_GET_SKU_INFO` as 580 GSP-RM answered it, rewritten for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later:
+/// stock 620 copies its zeroed static info, so the padding is 0 (`r620_translate::bios_sku_info_reply_r620`). Every
+/// other caller keeps 580 GSP-RM's answer: stock 580 copies 580 GSP-RM's own static info, whose padding is not known
+/// here.
+fn bios_sku_info_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) {
+    if userspace_major().is_some_and(|major| major >= 620) {
+        nv_rs_core::rmapi::r620_translate::bios_sku_info_reply_r620(params);
+    }
+}
+
+/// The status `NV2080_CTRL_CMD_GPU_GET_GID_INFO` is answered with on the 580 firmware instead of 580 GSP-RM's
+/// answer: stock 620's MODE check (`r620_translate::gid_info_r620_status`) for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later.
+/// `None` for every other caller, which keeps 580's answer (580.178.04 does not read MODE), and for a request whose
+/// 620 answer is 580's; the release is asked only for a request whose answers differ. A UGPU request on a Blackwell or
+/// Rubin GPU keeps 580 GSP-RM's answer (stock divergence SD-248).
+fn gid_info_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    arch: Option<nv_rs_core::gpu::chip_arch::ArchFamily>,
+    params: &[u8],
+) -> Option<u32> {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    let ugid_hal = matches!(
+        arch,
+        Some(ArchFamily::Blackwell1 | ArchFamily::Blackwell2 | ArchFamily::Rubin)
+    );
+    let st = nv_rs_core::rmapi::r620_translate::gid_info_r620_status(params, ugid_hal)?;
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(st)
+}
+
 /// Translates R620-sized RM controls accepted by `validate()` into R580 parameter layouts
 /// inside `g.scratch` before forwarding them to R580 GSP-RM (`ga10x_gsp=1`), then expands
 /// the reply back into the caller's R620 buffer.
@@ -4959,6 +5543,11 @@ fn forward_r620_resized_gsp(
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, class, cmd, top, params) else {
         return Some(0);
     };
+    // The hwmon sniffer below runs while `g` is borrowed by the in-scratch RPC; take the
+    // maps it needs first (a 853a/a612 map recorded by the previous call is already in place).
+    let mirror_therm_map = g.hwmon_therm_map();
+    let mirror_volt_rail = g.primary_hwmon_volt_rail();
+    let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
         r620::encode_single_req(cmd, params, v580)?;
         Ok(())
@@ -4997,6 +5586,29 @@ fn forward_r620_resized_gsp(
                 ) {
                     sync_hwmon_from_gsp_reply(node, gpu_id, cmd, v580);
                 }
+                // As the non-translated route does after copying a GSP-RM reply back:
+                // `mirror_control_reply_with_rails` parses 580 reply layouts, so it sees the 580
+                // reply here (a translated R620 `0x2080_853b` thermal status would otherwise
+                // never reach hwmon).
+                let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+                if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply_with_rails(
+                    cmd,
+                    v580,
+                    mirror_therm_map,
+                    mirror_volt_rail,
+                    mirror_pwr_rails.as_ref(),
+                    &mut sample,
+                ) {
+                    #[cfg(not(test))]
+                    // SAFETY: `gpu_id` is `m.gpu` of the caller's checked control slot
+                    // (`ga10x::get(m.gpu)` succeeded and the client belongs to the caller);
+                    // `sample` is a live stack `HwmonSample` matching the FFI `*const`
+                    // parameter for the duration of the call, and the C shim only reads it.
+                    unsafe {
+                        nv_rs_hwmon_update_sample(gpu_id, &sample);
+                    }
+                    let _ = (gpu_id, sample);
+                }
             }
             st
         }
@@ -5032,6 +5644,25 @@ fn forward_r620_resized_gsp(
     }
     wr(top, 28, st);
     Some(0)
+}
+
+/// The status `NV2080_CTRL_CMD_FIFO_GET_USERD_LOCATION` (`0x2080_110d`) is answered with on the 580 firmware instead of
+/// 580 GSP-RM's answer, for a caller whose release (`userspace_major`: the issuing file's negotiated version, else the
+/// driver's, as `0x101` reports) is R620 or later. 620.85.02 halifies `subdeviceCtrlCmdFifoGetUserdLocation`
+/// (`g_subdevice_nvoc.c:14725-14734`): `_IMPL` (`kernel_fifo_ctrl.c:402`) on TU102, TU104, TU106, TU116 and TU117, the
+/// NOT_SUPPORTED stub `_395e98` (`g_subdevice_nvoc.h:8583`) on every other chip, so NOT_SUPPORTED past Turing, the block
+/// untouched (flags 0x8: CPU-RM, no COPYOUT_ON_ERROR). 580.178.04 exports `_IMPL` on every chip (`g_subdevice_nvoc.c:4949`,
+/// flags 0x8). `None` on Turing and for every other caller: 580's answer. The release is asked only past Turing.
+fn userd_location_r620_on_580(
+    userspace_major: impl FnOnce() -> Option<u32>,
+    arch: Option<nv_rs_core::gpu::chip_arch::ArchFamily>,
+) -> Option<u32> {
+    if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing) {
+        return None;
+    }
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(ST_NOT_SUPPORTED)
 }
 
 /// Translates `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B: `ceEngineType` at `+0`,
@@ -5176,6 +5807,18 @@ fn fb_get_info_v1_gsp(
     Some(0)
 }
 
+/// The status `NV2080_CTRL_CMD_BIF_GET_DATA` is answered with on the 580 firmware instead of 580 GSP-RM's answer: 620
+/// CPU-RM's `paramSize` check (`r620_translate::bif_get_data_r620_status`) for a caller whose release
+/// (`userspace_major`: the issuing file's negotiated version, else the driver's, as `0x101` reports) is R620 or later.
+/// `None` for every other caller and for a request that passes the check, which go to 580 GSP-RM (stock divergence
+/// SD-249). The release is asked only for a request that fails the check.
+fn bif_get_data_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, params: &[u8]) -> Option<u32> {
+    let st = nv_rs_core::rmapi::r620_translate::bif_get_data_r620_status(params)?;
+    userspace_major()
+        .is_some_and(|major| major >= 620)
+        .then_some(st)
+}
+
 /// Translates v1 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST` (`0x0080_0201`, 16 B + nested `u32[]`)
 /// through `0x0080_0292` (`GET_CLASSLIST_V2`, 804 B inline; [`class_list_v2`]: the CPU-RM's answer or GSP-RM's).
 #[inline(never)]
@@ -5221,18 +5864,30 @@ fn class_list_v1_gsp(
     Some(0)
 }
 
-/// Patches `NV0080_CTRL_FB_CAPS` (`0x0080_1301` / `0x0080_1307`, 3 B) to match stock 580.196.07
-/// host `memmgrGetDeviceCaps` (`nv-kernel.o_binary` `0x2570d0` / `0x257197..0x2571a0`):
-/// GSP-RM does not own the host PMA scrubber (`PDB_PROP_MEMMGR_SCRUB_ON_FREE_ENABLED` at
-/// `MemoryManager + 0x470`, enabled by default on GP100+/TU102+/GA102+), so its `0x0080_1307`
-/// reply omits `capsTbl[2] & 0x02` (`NV0080_CTRL_FB_CAPS_VIDMEM_ALLOCS_ARE_CLEARED`).
-/// Without that bit, `libnvidia-eglcore.so` falls back to a legacy userspace `NV902D`
-/// `A8R8G8B8` solid-fill scrub inside `vkAllocateMemory` on 32-bit block-linear allocations,
-/// which triggers `Xid 13: 2D KIND Violation` on dedicated `VK_FORMAT_D24_UNORM_S8_UINT`
-/// (`NV_MMU_PTE_KIND_S8Z24 = 0x03`).
-fn patch_fb_caps_gsp(caps: &mut [u8]) {
-    if caps.len() >= 3 {
-        caps[2] |= 0x02;
+/// Patches GSP-RM's `NV0080_CTRL_CMD_FB_GET_CAPS_V2` (`0x0080_1307`, 3 B) and
+/// `NV0080_CTRL_CMD_FIFO_GET_CAPS_V2` (`0x0080_1713`, 2 B) replies, which the v1 forms (`0x0080_1301`,
+/// `0x0080_1701`) also read, into the tables NVIDIA's kernel side answers. Neither control routes to physical
+/// (flags 0x509 and 0x108): stock computes both on the kernel side, a GSP client.
+///
+/// - FB `capsTbl[2] & 0x02` (`VIDMEM_ALLOCS_ARE_CLEARED`) set: stock 580.196.07 host `memmgrGetDeviceCaps`
+///   (`nv-kernel.o_binary` `0x2570d0` / `0x257197..0x2571a0`). GSP-RM does not own the host PMA scrubber
+///   (`PDB_PROP_MEMMGR_SCRUB_ON_FREE_ENABLED` at `MemoryManager + 0x470`, enabled by default on
+///   GP100+/TU102+/GA102+), so its reply omits the bit. Without it, `libnvidia-eglcore.so` falls back to a legacy
+///   userspace `NV902D` `A8R8G8B8` solid-fill scrub inside `vkAllocateMemory` on 32-bit block-linear
+///   allocations, which triggers `Xid 13: 2D KIND Violation` on dedicated `VK_FORMAT_D24_UNORM_S8_UINT`
+///   (`NV_MMU_PTE_KIND_S8Z24 = 0x03`).
+/// - FB `capsTbl[2] & 0x08` (`PLC_BUG_3046774`) clear: `memmgrGetDeviceCaps` sets it from the kernel side's
+///   `bDisablePlcForCertainOffsetsBug3046774` (620.85.02 `mem_mgr_ctrl.c:116-119`), a HAL field the
+///   `PF_KERNEL_ONLY` variant fixes to `NV_FALSE` (`g_kern_mem_sys_nvoc.c:245-253`; 580.178.04 the same).
+///   GSP-RM, the physical variant, sets it on GA10x.
+/// - FIFO `capsTbl[0] & 0x80` (`NO_PIPELINED_PTE_BLIT`) set: `kfifoGetDeviceCaps_IMPL` (620.85.02
+///   `kernel_fifo.c:3063-3065`) sets it on a GSP client without pipelined PTE memory, which only an SR-IOV VF
+///   enables (`bPipelinedPteMemEnabled`, 580.178.04 `gpu.c:4244`). GSP-RM is no GSP client and leaves it clear.
+fn patch_device_caps_gsp(v2_cmd: u32, caps: &mut [u8]) {
+    match (v2_cmd, caps) {
+        (0x0080_1307, [_, _, fb2, ..]) => *fb2 = (*fb2 | 0x02) & !0x08,
+        (0x0080_1713, [fifo0, ..]) => *fifo0 |= 0x80,
+        _ => {}
     }
 }
 
@@ -5291,9 +5946,7 @@ fn dev_get_caps_v1_gsp(
             wr(top, 28, status(r));
             return Some(0);
         }
-        if cmd == 0x0080_1301 {
-            patch_fb_caps_gsp(v2);
-        }
+        patch_device_caps_gsp(v2_cmd, v2);
         let (class, sent, key) = if used_sub {
             (0x2080, 0x2080_1227, pre_sub)
         } else {
@@ -5365,7 +6018,7 @@ fn gpu_get_engines_v1_gsp(
         return Some(0);
     }
     let v2 = scratch(340);
-    let r = gpu_engines_v2_cached(g, client, object, v2);
+    let r = require_copyback(gpu_engines_v2_cached(g, client, object, v2).map_err(|(e, _)| e));
     if r != Ok(0) {
         wr(top, 28, status(r));
         return Some(0);
@@ -5435,9 +6088,24 @@ fn ns_pid(pid: u32) -> u32 {
     crate::rmapi_node::memory_os::KernelOs.caller_ns_pid(pid)
 }
 
+/// `NV2080_CTRL_CMD_PERF_GET_GPUMON_PERFMON_UTIL_SAMPLES_V2` as GSP-RM answered it on `gpu`: the processes of the
+/// samples as the caller's PID namespace sees them, found by the token of their root ([`token_ns_pid`]), by the rule
+/// of the CPU-RM release the caller's file negotiated ([`nv_rs_core::rmapi::util_log::sanitize_pids`]). The status for
+/// the caller.
+fn gpumon_samples_reply(gpu: u32, userspace_major: impl FnOnce() -> Option<u32>, params: &mut [u8]) -> u32 {
+    use nv_rs_core::rmapi::util_log::{sanitize_pids, PidRule};
+    let os = crate::rmapi_node::memory_os::KernelOs;
+    let rule = match userspace_major() {
+        Some(major) if major >= 620 => PidRule::R620,
+        _ => PidRule::R580,
+    };
+    sanitize_pids(params, rule, os.caller_in_init_pid_ns(), |token| token_ns_pid(gpu, token)).0
+}
+
 /// `NV2080_CTRL_CMD_GPU_GET_PIDS`: the processes whose clients hold the asked object on this GPU
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, else an object of the asked class under one of the GPU's channels (a `ChannelDescendant`).
+/// The processes come in the order of the mirrors, not of the clients (stock divergence SD-253).
 #[inline(never)]
 fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
     let query = match pi::pid_query(params) {
@@ -5445,8 +6113,8 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         Err(st) => return st.0,
     };
     let mut count = 0;
-    let mirrors = table();
-    for m in mirrors.iter() {
+    let mirrors = &*table();
+    for m in &mirrors[..mirror_hi()] {
         if !m.used || m.gpu != gpu {
             continue;
         }
@@ -5454,12 +6122,7 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && mirrors.iter().any(|p| {
-                        p.used
-                            && p.client == m.client
-                            && p.object == m.parent
-                            && is_gsp_channel_class(p.class)
-                    })
+                    && find_slot_of(mirrors, m.client, m.parent, is_gsp_channel_class).is_some()
             }
             pi::PidQuery::MpsCompute => {
                 m.class == 0x2080
@@ -5486,23 +6149,17 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
 /// `NV2080_CTRL_CMD_GPU_GET_PID_INFO`: the video memory the clients of the asked processes hold on this GPU
 /// (`gpuFindClientInfoWithPidIterator_IMPL`, `_gpuCollectMemInfo`), from `Node`'s memory objects.
 #[inline(never)]
-fn get_pid_info(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
+fn get_pid_info(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
     let count = match pi::pid_info_begin(params) {
         Ok(n) => n,
         Err(st) => return st.0,
     };
-    let server = &node.server;
-    let r = node
-        .classes
-        .memory
-        .video_usage(gpu, |client, bytes, share| {
-            let pid = ns_pid(server.client_pid(client).unwrap_or(0));
-            pi::pid_info_add(params, count, pid, bytes, share);
-        });
-    match r {
-        Ok(()) => 0,
-        Err(st) => st.0,
-    }
+    node.classes.memory.video_usage(
+        gpu,
+        |client| ns_pid(node.server.client_pid(client).unwrap_or(0)),
+        |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
+    );
+    0
 }
 
 /// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`
@@ -5608,12 +6265,27 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
     }
 }
 
+/// The `FB_GET_INFO_V2` indices the host answers without GSP-RM; [`patch_fb_info_v2_heap`] writes their values.
+/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12 and `HEAP_FREE` 0x16 always, the BAR1 availability
+/// 0x1d/0x1f where [`bar1_stats`] has it, and `HEAP_RECLAIMABLE` 0x44 under a driver profile: 615.71.09 and later
+/// answer it on the CPU (`kern_mem_sys_ctrl.c:507`), 580.178.04 ends at 0x3b.
+fn fb_info_host_indices(g: &Ga10xGpu) -> impl Fn(u32) -> bool + use<> {
+    let (bar1, gmc) = (bar1_stats(g).is_some(), g.gmc());
+    move |idx| match idx {
+        0x09 | 0x12 | 0x16 => true,
+        0x1d | 0x1f => bar1,
+        0x44 => gmc,
+        _ => false,
+    }
+}
+
 /// Overrides client-VRAM indices (`RAM_SIZE` 0x07 and `TOTAL_RAM_SIZE` 0x08 when capped,
 /// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
 /// (`NV2080_CTRL_CMD_FB_GET_INFO_V2`) reply using the kernel-side client heap ([`heap_info`]), effective
 /// `vram_limit_bytes`, and the BAR1 availability indices `0x1d`/`0x1f` with [`bar1_stats`]: what RUSD's
 /// `bar1MemoryInfo` and `pmaMemoryInfo` hold too ([`rusd_write_bar1`], [`rusd_write_pma`]), as stock answers both
-/// from the same heaps.
+/// from the same heaps. `HEAP_RECLAIMABLE` 0x44 is the system memory in the shrinkable page pools, in KiB, as in
+/// stock (`nv_get_reclaimable_memory_usage`).
 #[inline(never)]
 fn patch_fb_info_v2_heap(
     g: &Ga10xGpu,
@@ -5625,7 +6297,7 @@ fn patch_fb_info_v2_heap(
     if params.len() < 4 + count * 8 {
         return Ok(());
     }
-    let bar1_stats = bar1_stats(g);
+    let host = fb_info_host_indices(g);
     let mut needs_ram = false;
     let mut needs_heap = false;
     let mut needs_free = false;
@@ -5633,9 +6305,15 @@ fn patch_fb_info_v2_heap(
     for i in 0..count {
         match rd(params, 4 + i * 8) {
             0x07 | 0x08 if g.mem.vram_limit_bytes != 0 => needs_ram = true,
+            idx if !host(idx) => {}
             0x09 => needs_heap = true,
             0x12 | 0x16 => needs_free = true,
-            0x1d | 0x1f if bar1_stats.is_some() => needs_bar1 = true,
+            0x1d | 0x1f => needs_bar1 = true,
+            0x44 => {
+                // SAFETY: reads two counters
+                let pages = unsafe { nv_rs_rmapi_reclaimable_pool_pages() };
+                wr(params, 8 + i * 8, ((pages * g.host_page_size) >> 10) as u32);
+            }
             _ => {}
         }
     }
@@ -5649,25 +6327,27 @@ fn patch_fb_info_v2_heap(
         heap.size,
         heap.free,
         heap.largest_free,
-        bar1_stats.map(|b| b.bytes()),
+        bar1_stats(g).map(|b| b.bytes()),
     );
     Ok(())
 }
 
 /// A GA10x GPU's client heap as the stock CPU-RM's PMA reports it, in bytes.
 #[derive(Clone, Copy, Default)]
-struct HeapInfo {
+pub(crate) struct HeapInfo {
     /// `HEAP_SIZE` (`pmaGetTotalMemory`) and RUSD's `totalPmaMemory`.
-    size: u64,
+    pub size: u64,
     /// `HEAP_FREE` (`pmaGetFreeMemory`) and RUSD's `freePmaMemory`; 0 unless asked for.
-    free: u64,
+    pub free: u64,
     /// `LARGEST_FREE_REGION_SIZE_KB`'s bytes; 0 unless `free` is asked for.
-    largest_free: u64,
+    pub largest_free: u64,
 }
 
 /// [`HeapInfo`] from the kernel-side client heap `[client_base, client_last]` and `Node`'s live video-memory
-/// accounting; `with_free` adds what is free.
-fn heap_info(
+/// accounting; `with_free` subtracts live allocations from the client heap size. The kernel pool reduces the
+/// space available to clients. The free-memory gap to stock also depends on heap sizes and live usage on both
+/// drivers (stock divergence SD-177).
+pub(crate) fn heap_info(
     g: &Ga10xGpu,
     node: &mut Node,
     gpu_id: u32,
@@ -5813,9 +6493,7 @@ pub(crate) fn post(
                 if fired_any && owner == KERNEL_MODESET_OWNER {
                     schedule_engine_events_now();
                 } else if still_waiting {
-                    unsafe extern "C" {
-                        fn nv_rs_rmapi_engine_events_later();
-                    }
+                    // SAFETY: `nv_rs_rmapi_engine_events_later` is provided by the C shim and safe to call under the RMAPI lock.
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
             } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
@@ -5908,8 +6586,8 @@ pub(crate) fn post(
                         wr(top, 12, st);
                     }
                 }
-                // The native free also took the context DMAs that depended on `object` (its
-                // memory): their display bindings go with them.
+                // The native free may also have taken context DMAs with `object` (a device): their display
+                // bindings go with them.
                 if disp_bind_may_have_client(root) {
                     let node = &*node;
                     ga10x::each_active(|g| unbind_freed_ctxdmas(g, node, root));
@@ -6036,7 +6714,7 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_NO_MEMORY);
     }
-    if !ensure_client(g, dst_client, owner) {
+    if !ensure_client(g, dst_client, owner, root_process_id(node, dst_client, owner)) {
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(ST_INVALID_STATE);
     }
@@ -6075,6 +6753,7 @@ fn post_dup_object(
         cuda_limit_desynced: false,
         // a duplicate of a device whose default space was set keeps GSP-RM's answer as its source does
         default_vaspace_set: src_m.default_vaspace_set,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -6953,7 +7632,7 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         let flush_ok = g.flush_pt_writes().is_ok();
         let tlb_ok = g.mem.tlb_invalidate(unmap.root).is_ok();
         // tables the unmap detached are reused only once the GPU's TLB has dropped them
-        g.mem.retire_detached_tables(unmap.root, flush_ok && tlb_ok);
+        g.settle_unmaps(unmap.root, flush_ok && tlb_ok);
         return Some(ST_NO_MEMORY);
     }
     if let Err(st) = sync_dma_vas(g, unmap.root) {
@@ -7053,11 +7732,10 @@ fn post_alloc_mem_mapper(
 }
 
 #[inline(never)]
-/// Flushes FB and invalidates `root`'s TLB after its entries changed, and settles the tables an unmap detached
-/// (`Ga10xMem::retire_detached_tables`): freed when both succeeded.
+/// Flushes FB and invalidates `root`'s TLB after its entries changed, then [`Ga10xGpu::settle_unmaps`].
 fn sync_dma_vas(g: &mut Ga10xGpu, root: u64) -> Result<(), u32> {
     let res = g.flush_pt_writes().and_then(|()| g.mem.tlb_invalidate(root));
-    g.mem.retire_detached_tables(root, res.is_ok());
+    g.settle_unmaps(root, res.is_ok());
     res.map_err(|_| ST_TIMEOUT)
 }
 
@@ -7302,6 +7980,10 @@ fn exec_mm_op(
             )
             .map_err(|st| st.0)?;
             let result = unmap_dma_ga10x_no_flush(g, &unmap);
+            // The range may hold several binds, and holes: what the unmap saw of it says nothing about the rest.
+            if g.mem.cached_sysmem {
+                g.mem.set_l2_stale(unmap.root);
+            }
             sync_dma_vas(g, unmap.root)?;
             result.map_err(|_| ST_NO_MEMORY)?;
             Ok(true)
@@ -7673,9 +8355,7 @@ fn handle_mem_mapper_ctrl(
         if fired_any && owner == KERNEL_MODESET_OWNER {
             schedule_engine_events_now();
         } else if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
+            // SAFETY: `nv_rs_rmapi_engine_events_later` is provided by the C shim and safe to call under the RMAPI lock.
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
     }
@@ -7753,8 +8433,7 @@ fn post_alloc_virtual_sparse(
         // entry has been cleared, flushed, and TLB-invalidated; otherwise keep the VA
         // range reserved so it cannot be reused while stale sparse PTEs remain live.
         let unsparsified = g.mem.unsparsify_range(root, range.base, len).is_ok();
-        let invalidated = g.flush_pt_writes().is_ok() && g.mem.tlb_invalidate(root).is_ok();
-        g.mem.retire_detached_tables(root, invalidated);
+        let invalidated = sync_dma_vas(g, root).is_ok();
         let safe_to_drop = unsparsified && invalidated;
         return Some((st, safe_to_drop));
     }
@@ -7846,7 +8525,7 @@ fn pre_free_virtual_sparse(
     let flush_ok = g.flush_pt_writes().is_ok();
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
     // tables the free detached are reused only once the GPU's TLB has dropped them
-    g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
+    g.settle_unmaps(root, flush_ok && tlb_ok);
     if res.is_err() || !flush_ok || !tlb_ok {
         // Restore sparse PDE/PTE entries on the retained `FLAG_SPARSE` object so subsequent
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
@@ -7860,7 +8539,7 @@ fn pre_free_virtual_sparse(
         };
         let reinvalidated = tlb_ok && g.mem.tlb_invalidate(root).is_ok();
         // the sparsify may have detached a PD0 table it found empty
-        g.mem.retire_detached_tables(root, reflushed && reinvalidated);
+        g.settle_unmaps(root, reflushed && reinvalidated);
         Some(if res.is_err() {
             ST_NO_MEMORY
         } else {
@@ -7928,6 +8607,7 @@ fn post_alloc(
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     };
     match class {
@@ -7938,7 +8618,7 @@ fn post_alloc(
             if !has_mirror_slots(need) {
                 return Some(ST_NO_MEMORY);
             }
-            if !ensure_client(g, client, owner) {
+            if !ensure_client(g, client, owner, root_process_id(node, client, owner)) {
                 return Some(ST_INVALID_STATE);
             }
             // NV0080_ALLOC_PARAMETERS (56 bytes): GSP-RM has one device (deviceId = 0).
@@ -8088,9 +8768,10 @@ fn post_alloc(
             }
             let len = params.len().min(0x400);
             let p = scratch(len);
-            // An R620+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20);
-            // toward 580 GSP-RM the kernel-side channel path reads the R580 layout, so translate it first.
-            // 615's struct has the same size and is GSP-RM's own (`objs::channel_layout`).
+            // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends a 376-byte
+            // `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace` at +0x20); toward 580 GSP-RM the kernel-side
+            // channel path reads the R580 layout, so translate it first. 615's struct has the same
+            // size and is GSP-RM's own (`objs::channel_layout`).
             let r620_alloc = !g.gmc()
                 && is_gsp_channel_class(class)
                 && params.len() == nv_rs_core::rmapi::r620_translate::SIZE_620_CHANNEL_ALLOC;
@@ -8493,7 +9174,7 @@ fn rm_free_object(
     if kcb_may_exist(root, object) {
         purge_deferred_kcbs(root, object);
         ga10x::each_active(|g| {
-            g.ev.cancel_kernel_cb(root, object);
+            g.events().cancel_kernel_cb(root, object);
         });
         kcb_track_remove(root, object);
     }
@@ -9688,7 +10369,7 @@ fn queue_kernel_cb_tracked_locked(
     gpu: u32,
     cb: crate::ga10x_events::PendingKernelCb,
 ) -> bool {
-    if g.ev.queue_kernel_cb(cb) {
+    if g.events().queue_kernel_cb(cb) {
         kcb_track_add_locked(gpu, cb.client, cb.h_event);
         true
     } else {
@@ -9922,15 +10603,15 @@ fn queue_or_defer_kcb_inner(
     }
     *kcb_ring_full = true;
     if growable {
-        defer_kcb_or_grow_ev(gpu, Some(&g.ev), cb)
+        defer_kcb_or_grow_ev(gpu, Some(g.events()), cb)
     } else {
-        defer_kcb_inner(gpu, Some(&g.ev), cb, true, false) == KcbQueueOutcome::Queued
+        defer_kcb_inner(gpu, Some(g.events()), cb, true, false) == KcbQueueOutcome::Queued
     }
 }
 
-/// Queues `cb` into `g.ev.kcb_ring`, falling back to non-coalescing `DEFERRED_KCBS` insertion
+/// Queues `cb` into `g.events().kcb_ring`, falling back to non-coalescing `DEFERRED_KCBS` insertion
 /// when the ring is full so every distinct semsurf waiter emits its own callback. Rechecks
-/// `g.ev.kcb_is_stopped()` under `FastSemSurfLockGuard` so teardown purges cannot race inserts.
+/// `g.events().kcb_is_stopped()` under `FastSemSurfLockGuard` so teardown purges cannot race inserts.
 #[cfg(test)]
 fn queue_or_defer_semsurf_kcb(
     g: &crate::ga10x::Ga10xGpu,
@@ -9941,7 +10622,7 @@ fn queue_or_defer_semsurf_kcb(
     if queue_kernel_cb_tracked(g, gpu, cb) {
         return KcbQueueOutcome::Queued;
     }
-    defer_kcb_inner(gpu, Some(&g.ev), cb, false, reserve_headroom)
+    defer_kcb_inner(gpu, Some(g.events()), cb, false, reserve_headroom)
 }
 
 /// Queues `cb` into `g.ev.kcb_ring`, falling back to `DEFERRED_KCBS` when the ring is full.
@@ -9994,102 +10675,25 @@ fn sysmem_contiguous_dma(
         .ok_or(ST_INVALID_ARGUMENT)
 }
 
-#[inline(never)]
-fn set_disp_channel_pushbuf(
-    g: &mut Ga10xGpu,
-    node: &Node,
-    gpu_id: u32,
-    client: u32,
+struct DispChannelPushbufParams {
     class: u32,
-    params: &[u8],
-) -> u32 {
+    inst: u32,
+    pb_size: u32,
+    subdev_mask: u32,
+    /// `(addr_space, phys_addr, limit, snoop)` for DMA pushbuffer attach; `None` on detach or PIO.
+    backing: Option<(u32, u64, u64, u32)>,
+}
+
+fn encode_disp_channel_pushbuf(p: DispChannelPushbufParams) -> [u8; 56] {
     let mut pb = [0u8; 56];
-    let ch_inst = if params.len() >= 4 { rd(params, 0) } else { 0 };
-    wr(&mut pb, 0x1c, class);
-    wr(&mut pb, 0x20, ch_inst);
-    if is_disp_dma_channel_class(class) && params.len() >= 8 {
-        let h_ctxdma = rd(params, 4);
-        let pb_size = if params.len() >= 0x20 {
-            rd(params, 0x1c)
-        } else {
-            0
-        };
-        let subdev_id = if params.len() >= 0x24 {
-            rd(params, 0x20)
-        } else {
-            0
-        };
-        wr(&mut pb, 0x2c, pb_size);
-        wr(&mut pb, 0x30, subdev_id);
-        let ctx_entry = node.classes.find(client, h_ctxdma);
-        let h_mem = ctx_entry.map_or(0, |e| e.instance);
-        let ctx_offset = ctx_entry.map_or(0, |e| e.ctxdma_offset);
-        let ctx_limit = ctx_entry.map_or(0, |e| e.ctxdma_limit);
-        let pb_desc: Option<(u32, u64, u64, u32)> =
-            if let Some(mem) = node.classes.memory.find(client, h_mem) {
-                match mem.backing {
-                    nv_rs_core::rmapi::memory::Backing::System {
-                        pages, contiguous, ..
-                    } => {
-                        if mem.size == 0 || ctx_offset >= mem.size {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let remaining = mem.size - ctx_offset;
-                        let max_lim = remaining - 1;
-                        if ctx_limit > max_lim {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
-                        let phys = match sysmem_contiguous_dma(
-                            gpu_id,
-                            pages,
-                            contiguous,
-                            ctx_offset,
-                            lim.saturating_add(1),
-                        ) {
-                            Ok(p) => p,
-                            Err(st) => return st,
-                        };
-                        // Host sysmem pages in `rmapi_node.c` are mapped WB (`PAGE_KERNEL`), so the
-                        // Display FE MUST use snooped coherent PCIe reads (`snoop=1`, `aperture=3`).
-                        Some((1u32, phys, lim, 1u32))
-                    }
-                    nv_rs_core::rmapi::memory::Backing::Video {
-                        offset,
-                        bytes,
-                        scatter_id,
-                        ..
-                    } => {
-                        if scatter_id != 0 || bytes == 0 || ctx_offset >= bytes {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let remaining = bytes - ctx_offset;
-                        let max_lim = remaining - 1;
-                        if ctx_limit > max_lim {
-                            return ST_INVALID_ARGUMENT;
-                        }
-                        let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
-                        let Some(phys) = offset.checked_add(ctx_offset) else {
-                            return ST_INVALID_ARGUMENT;
-                        };
-                        Some((2u32, phys, lim, 0u32))
-                    }
-                    _ => return ST_INVALID_STATE,
-                }
-            } else if let Some(res) = lookup_modeset_ctxdma(gpu_id, client, h_ctxdma) {
-                let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
-                    Ok(v) => v,
-                    Err(st) => return st,
-                };
-                if is_vidmem {
-                    Some((2u32, phys_addr, limit, 0u32))
-                } else {
-                    Some((1u32, phys_addr, limit, 1u32))
-                }
-            } else {
-                None
-            };
-        if let Some((addr_space, phys_addr, limit, snoop)) = pb_desc {
+    wr(&mut pb, 0x1c, p.class);
+    wr(&mut pb, 0x20, p.inst);
+    wr(&mut pb, 0x2c, p.pb_size);
+    wr(&mut pb, 0x30, p.subdev_mask);
+    if let Some((addr_space, phys_addr, limit, snoop)) = p.backing {
+        // Detaching / zeroed pushbuffer (`phys_addr == 0 && limit == 0`) must keep `valid = 0`
+        // (`kdispSetPushBufferParamsToPhysical_IMPL`).
+        if phys_addr != 0 || limit != 0 {
             let aperture = if addr_space == 1 && snoop != 0 {
                 3u32
             } else if addr_space == 1 {
@@ -10103,15 +10707,124 @@ fn set_disp_channel_pushbuf(
             wr(&mut pb, 0x18, snoop);
             pb[0x24] = 1; // valid = true
             wr(&mut pb, 0x28, aperture);
-            trace(
-                b"disp pb detail (pa_lo, pa_hi, ctxdma, mem)\0",
-                phys_addr as u32,
-                (phys_addr >> 32) as u32,
-                h_ctxdma,
-                h_mem,
-            );
         }
     }
+    pb
+}
+
+#[inline(never)]
+fn set_disp_channel_pushbuf(
+    g: &mut Ga10xGpu,
+    node: &Node,
+    gpu_id: u32,
+    client: u32,
+    class: u32,
+    params: &[u8],
+) -> u32 {
+    let ch_inst = if params.len() >= 4 { rd(params, 0) } else { 0 };
+    let (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem) =
+        if is_disp_dma_channel_class(class) && params.len() >= 8 {
+            let h_ctxdma = rd(params, 4);
+            let pb_size = if params.len() >= 0x20 {
+                rd(params, 0x1c)
+            } else {
+                0
+            };
+            let subdev_id = if params.len() >= 0x24 {
+                rd(params, 0x20)
+            } else {
+                0
+            };
+            let ctx_entry = node.classes.find(client, h_ctxdma);
+            let h_mem = ctx_entry.map_or(0, |e| e.instance);
+            let ctx_offset = ctx_entry.map_or(0, |e| e.ctxdma_offset);
+            let ctx_limit = ctx_entry.map_or(0, |e| e.ctxdma_limit);
+            let pb_desc: Option<(u32, u64, u64, u32)> =
+                if let Some(mem) = node.classes.memory.find(client, h_mem) {
+                    match mem.backing {
+                        nv_rs_core::rmapi::memory::Backing::System {
+                            pages, contiguous, ..
+                        } => {
+                            if mem.size == 0 || ctx_offset >= mem.size {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let remaining = mem.size - ctx_offset;
+                            let max_lim = remaining - 1;
+                            if ctx_limit > max_lim {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
+                            let phys = match sysmem_contiguous_dma(
+                                gpu_id,
+                                pages,
+                                contiguous,
+                                ctx_offset,
+                                lim.saturating_add(1),
+                            ) {
+                                Ok(p) => p,
+                                Err(st) => return st,
+                            };
+                            // Host sysmem pages in `rmapi_node.c` are mapped WB (`PAGE_KERNEL`), so the
+                            // Display FE MUST use snooped coherent PCIe reads (`snoop=1`, `aperture=3`).
+                            Some((1u32, phys, lim, 1u32))
+                        }
+                        nv_rs_core::rmapi::memory::Backing::Video {
+                            offset,
+                            bytes,
+                            scatter_id,
+                            ..
+                        } => {
+                            if scatter_id != 0 || bytes == 0 || ctx_offset >= bytes {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let remaining = bytes - ctx_offset;
+                            let max_lim = remaining - 1;
+                            if ctx_limit > max_lim {
+                                return ST_INVALID_ARGUMENT;
+                            }
+                            let lim = if ctx_limit != 0 { ctx_limit } else { max_lim };
+                            let Some(phys) = offset.checked_add(ctx_offset) else {
+                                return ST_INVALID_ARGUMENT;
+                            };
+                            Some((2u32, phys, lim, 0u32))
+                        }
+                        _ => return ST_INVALID_STATE,
+                    }
+                } else if let Some(res) = lookup_modeset_ctxdma(gpu_id, client, h_ctxdma) {
+                    let (is_vidmem, phys_addr, limit, _pte_kind, _flags) = match res {
+                        Ok(v) => v,
+                        Err(st) => return st,
+                    };
+                    if is_vidmem {
+                        Some((2u32, phys_addr, limit, 0u32))
+                    } else {
+                        Some((1u32, phys_addr, limit, 1u32))
+                    }
+                } else {
+                    None
+                };
+            (pb_size, subdev_id, pb_desc, h_ctxdma, h_mem)
+        } else {
+            (0, 0, None, 0, 0)
+        };
+    if let Some((_, phys_addr, limit, _)) = pb_desc
+        && (phys_addr != 0 || limit != 0)
+    {
+        trace(
+            b"disp pb detail (pa_lo, pa_hi, ctxdma, mem)\0",
+            phys_addr as u32,
+            (phys_addr >> 32) as u32,
+            h_ctxdma,
+            h_mem,
+        );
+    }
+    let mut pb = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+        class,
+        inst: ch_inst,
+        pb_size,
+        subdev_mask: subdev_id,
+        backing: pb_desc,
+    });
     match g.internal_control(0x2080_0a58, &mut pb) {
         Ok(()) => 0,
         Err(_) => 0xffff,
@@ -10466,9 +11179,8 @@ fn disp_instmem_unbind(
     0
 }
 
-/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
-#[inline(never)]
-fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
+/// Unbinds all hash entries of `client` whose context DMA `goes` names.
+fn disp_instmem_unbind_where(g: &mut Ga10xGpu, client: u32, goes: impl Fn(u32) -> bool) {
     if g.disp_instmem_pa == 0 {
         return;
     }
@@ -10476,7 +11188,7 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     let hi = usize::from(g.disp_binds_hi);
     for i in 0..hi {
         let b = g.disp_binds[i];
-        if b.used && b.client == client && b.ctxdma == h_ctxdma {
+        if b.used && b.client == client && goes(b.ctxdma) {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -10486,51 +11198,41 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     }
 }
 
-/// Unbinds the display bindings of `client` whose context DMA is gone: neither a context DMA of the
-/// class table (what `disp_instmem_bind` binds) nor a host-only modeset context DMA (the raw bind,
-/// whose memory free `purge_and_unbind_modeset` handles). A free of a memory object frees the
-/// context DMAs naming it as dependants (`ctxdmaConstruct`'s `refAddDependant`), and the bindings
-/// are keyed by those handles, not by the one the free named.
+/// Unbinds all hash entries for `(client, h_ctxdma)` on `0x0002` free.
 #[inline(never)]
-fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) {
-    if g.disp_instmem_pa == 0 || g.disp_binds_hi == 0 {
+fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
+    disp_instmem_unbind_where(g, client, |h| h == h_ctxdma);
+}
+
+/// Before the native free of `client`'s context DMA or memory `object` for `owner`: unbinds the context DMA, or those
+/// that name the memory, which the free takes with it (`ctxdmaConstruct`'s `refAddDependant`). Stock's
+/// `_ctxdmaDestruct` starts with the same unbind, so the display engine lets go of the memory before the memory goes
+/// back. Only for a free that the native path does not refuse.
+#[inline(never)]
+fn unbind_ctxdmas_of(node: &Node, owner: u64, client: u32, object: u32) {
+    if !disp_bind_may_have_client(client) || node.server.client_owner(client) != Some(owner) {
         return;
     }
-    let mut cleared = false;
-    for i in 0..usize::from(g.disp_binds_hi) {
-        let b = g.disp_binds[i];
-        if b.used
-            && b.client == client
-            && node.classes.find(client, b.ctxdma).is_none()
-            && lookup_modeset_ctxdma(g.gpu_id, client, b.ctxdma).is_none()
-        {
-            clear_disp_bind_slot(g, i);
-            cleared = true;
-        }
-    }
-    if cleared {
-        let _ = g.fb_flush();
-    }
+    let goes = |h| h == object || node.classes.context_dma_memory(client, h) == Some(object);
+    ga10x::each_active(|g| disp_instmem_unbind_where(g, client, goes));
+}
+
+/// Unbinds the display bindings of `client` whose context DMA is gone: neither a context DMA of the
+/// class table (what `disp_instmem_bind` binds) nor a host-only modeset context DMA (the raw bind,
+/// whose memory free `purge_and_unbind_modeset` handles). [`unbind_ctxdmas_of`] left those that went with an object
+/// other than their memory, such as the device.
+#[inline(never)]
+fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) {
+    let gpu = g.gpu_id;
+    disp_instmem_unbind_where(g, client, |h| {
+        node.classes.find(client, h).is_none() && lookup_modeset_ctxdma(gpu, client, h).is_none()
+    });
 }
 
 /// Unbinds all hash entries for `client` on client teardown.
 #[inline(never)]
 fn disp_instmem_unbind_client(g: &mut Ga10xGpu, client: u32) {
-    if g.disp_instmem_pa == 0 {
-        return;
-    }
-    let mut cleared = false;
-    let hi = usize::from(g.disp_binds_hi);
-    for i in 0..hi {
-        let b = g.disp_binds[i];
-        if b.used && b.client == client {
-            clear_disp_bind_slot(g, i);
-            cleared = true;
-        }
-    }
-    if cleared {
-        let _ = g.fb_flush();
-    }
+    disp_instmem_unbind_where(g, client, |_| true);
 }
 
 /// Updates an existing `NV01_CONTEXT_DMA` descriptor in `disp_instmem_pa` (`0x0002_0101`).
@@ -10611,7 +11313,7 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     purge_deferred_kcbs(client, handle);
     ga10x::each_active(|g| {
         if kcb_may_exist_gpu(g.gpu_id, client, handle) {
-            g.ev.cancel_kernel_cb(client, handle);
+            g.events().cancel_kernel_cb(client, handle);
         }
     });
     kcb_track_remove(client, handle);
@@ -10665,7 +11367,7 @@ fn free_client(
         purge_deferred_kcbs_scoped(client, 0, Some(authorized));
         for &gpu in authorized {
             if let Some(g) = ga10x::get(gpu) {
-                g.ev.cancel_kernel_cb(client, 0);
+                g.events().cancel_kernel_cb(client, 0);
             }
             kcb_track_remove_gpu(gpu, client, 0);
         }
@@ -10969,6 +11671,7 @@ pub(crate) fn test_seed_client_root_and_action(
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
+        perf_boosts: PerfBoosts::NONE,
         next: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
@@ -11562,9 +12265,10 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
         w += 1;
     }
     // All pumps on `mask` have drained (`firing == false` for every remaining waiter).
-    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue an error
-    // completion into `SEMSURF_KCB` for every armed `callback_fn != 0` waiter so DRM/KMS
-    // fence waiters still release their refcounts even if the GPU disappears before cancel.
+    // Retire remaining waiters; on GPU teardown (`notify_gpu_teardown`), queue a completion into
+    // `SEMSURF_KCB` for every armed `callback_fn != 0` waiter, without an error if its value was
+    // reached and else with one, so DRM/KMS fence waiters still release their refcounts even if
+    // the GPU disappears before cancel.
     let mut queued_teardown_kcb = false;
     {
         let _guard = FastSemSurfLockGuard::acquire();
@@ -11575,18 +12279,9 @@ fn unpublish_fast_semsurf_matching<F: Fn(&FastSemSurf) -> bool>(
                 let s_idx = waiters[w_idx].surf_slot as usize;
                 if s_idx < MAX_FAST_SEMSURFS && (mask[s_idx >> 6] & (1u64 << (s_idx & 63))) != 0 {
                     if notify_gpu_teardown && waiters[w_idx].callback_fn != 0 {
-                        let cb = crate::ga10x_events::PendingKernelCb {
-                            gpu: waiters[w_idx].gpu,
-                            client: waiters[w_idx].client,
-                            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                            h_event: waiters[w_idx].handle,
-                            data: 0,
-                            status: 0x0000_0059, // NV_ERR_OPERATING_SYSTEM
-                            callback_fn: waiters[w_idx].callback_fn,
-                            callback_arg: waiters[w_idx].callback_arg,
-                            ev_data: [0, 0],
-                            ev_data_words: 0,
-                        };
+                        let w = &waiters[w_idx];
+                        let status = if w.satisfied { 0 } else { ST_OPERATING_SYSTEM };
+                        let cb = semsurf_waiter_cb(w.gpu, w.client, w.handle, (w.callback_fn, w.callback_arg), status);
                         let queued = if waiters[w_idx].kcb_reserved {
                             waiters[w_idx].kcb_reserved = false;
                             crate::ga10x_events::SEMSURF_KCB.queue_reserved(cb)
@@ -11667,9 +12362,54 @@ pub(crate) fn unpublish_fast_semsurf_client(client: u32) {
 
 /// Unpublishes every fast `0x00da` surface on `gpu`, notifies armed kernel-callback waiters
 /// via `SEMSURF_KCB` so callers release waiter/fence refcounts, and drains in-flight users.
+/// A waiter whose value was reached is completed as usual, the others with an error (stock divergence SD-181).
 #[inline(never)]
 pub(crate) fn unpublish_fast_semsurf_gpu(gpu: u32) {
+    unpublish_fast_semsurf_gpu_with(gpu, &mut AllocLockedSemMem);
+}
+
+fn unpublish_fast_semsurf_gpu_with(gpu: u32, os: &mut dyn FastSemSurfMem) {
+    // One call follows a chain of advances only so far. Each that returns true took a waiter off the table.
+    for _ in 0..MAX_FAST_SEMSURF_WAITERS {
+        if !pump_fast_semsurf_waiters_inner(Some(gpu), None, false, true, os) {
+            break;
+        }
+    }
     unpublish_fast_semsurf_matching(|e| e.gpu == gpu, true);
+}
+
+/// The same for the waiters with a kernel callback that RM holds (those the fast table did not take), when the GSP-RM
+/// session of `gpu` has ended. One the full ring has no slot for (more than 1,000 waits were pending) stays for the
+/// normal poll. If its value is not reached, its fence ends by its own timeout, but the reference that the waiter has
+/// on the fence is not released.
+#[inline(never)]
+pub(crate) fn end_rm_semsurf_callbacks(node: &mut Node, gpu: u32, os: &mut dyn nv_rs_core::rmapi::memory::OsMemory) {
+    let ring = &crate::ga10x_events::SEMSURF_KCB;
+    let mut queued = false;
+    let mut queue = |w: nv_rs_core::rmapi::gpu::FiredSemWaiter, reached: bool| {
+        let status = if reached { 0 } else { ST_OPERATING_SYSTEM };
+        let callback = (w.callback_fn, w.callback_arg);
+        queued |= ring.queue_reserved(semsurf_waiter_cb(w.gpu, w.client, w.handle, callback, status));
+    };
+    // the slot first: a waiter that was taken must not find the ring filled by the fast table
+    node.classes.end_semsurf_callbacks(gpu, &|| ring.try_reserve(0), &mut queue, os);
+    // the callbacks, and the normal poll for those that stay
+    if queued || node.classes.has_semsurf_waiters() {
+        schedule_engine_events_now();
+    }
+}
+
+/// The display module frees its surface `handle`, or its client if `handle` names that. It releases its waiters after
+/// that whatever RM answers, also when the surface went before, with its GPU. So their callbacks must not run any more.
+#[inline(never)]
+pub(crate) fn drop_semsurf_callbacks(node: &mut Node, client: u32, handle: u32) {
+    // most frees: RM still has the object, and it is no surface, so no callback came through it
+    let object = node.server.object(client, handle);
+    if handle != client && object.is_some_and(|o| o.class != nv_rs_core::rmapi::gpu::CLASS_SEMAPHORE_SURFACE) {
+        return;
+    }
+    crate::ga10x_events::SEMSURF_KCB.cancel(client, if handle == client { 0 } else { handle });
+    node.classes.drop_semsurf_callback_waiters(client, handle, &mut crate::rmapi_node::memory_os::KernelOs);
 }
 
 fn find_fast_semsurf_slot(
@@ -11985,6 +12725,14 @@ fn lower_fast_semsurf_threshold(
     ST_BUSY_RETRY
 }
 
+/// Generation counter that orders threshold writes for a surface's monitored words. It is picked by `semsurf_id`, not
+/// by handle slot: handles duplicated from one surface have their own slots but write the same words. Two surfaces that
+/// share a counter only cost each other an extra scan or, at the retry limit, an event-service pass.
+#[inline]
+fn fast_semsurf_threshold_gen(semsurf_id: u32) -> &'static core::sync::atomic::AtomicU64 {
+    &FAST_SEMSURF_THRESHOLD_GEN[semsurf_id as usize % MAX_FAST_SEMSURFS]
+}
+
 #[inline(never)]
 fn update_fast_semsurf_threshold(
     surf_slot: usize,
@@ -12004,15 +12752,16 @@ fn update_fast_semsurf_threshold(
     if off.checked_add(8).is_none_or(|end| end > rec.sem_size) {
         return;
     }
-    // Order threshold writes against concurrent `REGISTER_WAITER` insertions via per-slot
+    // Order threshold writes against concurrent `REGISTER_WAITER` insertions via per-surface
     // `FAST_SEMSURF_THRESHOLD_GEN` so a stale `u64::MAX` write can never stick over a newly
     // inserted waiter's lower threshold.
+    let generation = fast_semsurf_threshold_gen(rec.semsurf_id);
     let mut attempt = 0u32;
     let mut saw_race = false;
     while attempt < 8 {
         let (gen_before, min_fast) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            let g = FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
+            let g = generation.load(core::sync::atomic::Ordering::Acquire);
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             let mut min_w: Option<u64> = None;
             let mut i = 0usize;
@@ -12058,8 +12807,7 @@ fn update_fast_semsurf_threshold(
                 let _ = lower_fast_semsurf_threshold(rec, index, m, os);
             }
         }
-        let gen_after =
-            FAST_SEMSURF_THRESHOLD_GEN[surf_slot].load(core::sync::atomic::Ordering::Acquire);
+        let gen_after = generation.load(core::sync::atomic::Ordering::Acquire);
         if gen_after == gen_before {
             if saw_race {
                 if let Some(m) = min_fast {
@@ -12545,18 +13293,7 @@ fn pump_fast_semsurf_waiters_inner(
                 }
             }
             if need_queued_kcb {
-                let cb = crate::ga10x_events::PendingKernelCb {
-                    gpu,
-                    client,
-                    class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                    h_event: handle,
-                    data: 0,
-                    status: 0,
-                    callback_fn,
-                    callback_arg,
-                    ev_data: [0, 0],
-                    ev_data_words: 0,
-                };
+                let cb = semsurf_waiter_cb(gpu, client, handle, (callback_fn, callback_arg), 0);
                 #[cfg(test)]
                 let outcome = if let Some(g) = ga10x::get(gpu) {
                     queue_or_defer_semsurf_kcb(g, gpu, cb, true)
@@ -12846,7 +13583,7 @@ fn fast_semsurf_control_with(
                             w.callback_fn = callback_fn;
                             w.callback_arg = callback_arg;
                             w.order = my_order;
-                            FAST_SEMSURF_THRESHOLD_GEN[pin.idx]
+                            fast_semsurf_threshold_gen(pin.rec.semsurf_id)
                                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                             FAST_SEMSURF_WAITER_COUNT
                                 .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
@@ -13120,18 +13857,7 @@ fn poll_semsurf_waiters_and_queue(
             pass_fired = true;
             for f in &batch[..n] {
                 if f.callback_fn != 0 {
-                    let cb = crate::ga10x_events::PendingKernelCb {
-                        gpu: f.gpu,
-                        client: f.client,
-                        class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
-                        h_event: f.handle,
-                        data: 0,
-                        status: 0,
-                        callback_fn: f.callback_fn,
-                        callback_arg: f.callback_arg,
-                        ev_data: [0, 0],
-                        ev_data_words: 0,
-                    };
+                    let cb = semsurf_waiter_cb(f.gpu, f.client, f.handle, (f.callback_fn, f.callback_arg), 0);
                     let _ = crate::ga10x_events::SEMSURF_KCB.queue(cb);
                 } else if f.os_file != 0 {
                     unsafe { nv_rs_rmapi_file_post(f.os_file) };
@@ -13269,8 +13995,8 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_gpu_dispatch_pending_kcbs() {
     ga10x::each_active(|g| {
-        if g.ev.has_pending_kcb() {
-            g.ev.dispatch_kernel_cbs();
+        if g.events().has_pending_kcb() {
+            g.events().dispatch_kernel_cbs();
         }
     });
     if crate::ga10x_events::SEMSURF_KCB.has_pending() {
@@ -13316,6 +14042,7 @@ unsafe fn gpu_events(
     mask: u32,
     remaining: &mut usize,
 ) -> u32 {
+    // SAFETY: Caller (`nv_rs_gpu_events`) holds the RMAPI node lock and passes a valid `Node` pointer (null-checked below); FFI shims are safe under the RMAPI lock.
     unsafe {
         if node.is_null() {
             return 0;
@@ -13327,9 +14054,6 @@ unsafe fn gpu_events(
         #[cfg(not(nv_rs_edu_guest))]
         sync_fast_nonstall_table(node);
         if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         let events = &node.classes.events;
@@ -13346,7 +14070,7 @@ unsafe fn gpu_events(
                 let idx = pe.notify_index & 0xffff;
                 // Only this notifier's eventData is a plug / unplug display mask pair.
                 if idx == nv_rs_core::gpu::ga10x_gsp::NV2080_NOTIFIERS_HOTPLUG {
-                    g.ev.queue_hotplug(pe.ev_data[0], pe.ev_data[1]);
+                    g.events().queue_hotplug(pe.ev_data[0], pe.ev_data[1]);
                 }
                 deliver_gsp_post(g, gpu, &node.classes, &pe, &mut kcb_ring_full);
             }
@@ -13354,13 +14078,13 @@ unsafe fn gpu_events(
                 g.log_gsp_xids(gpu);
             }
             if mask & (1 << crate::ga10x_events::SLOT_DISP) != 0 {
-                let awaken_win = g.ev.take_awaken_win();
-                let awaken_core = g.ev.take_awaken_core();
-                let win_sem = g.ev.take_win_sem();
+                let awaken_win = g.events().take_awaken_win();
+                let awaken_core = g.events().take_awaken_core();
+                let win_sem = g.events().take_win_sem();
                 let mut rg_sem = [0u32; 4];
                 let mut any_rg_sem = false;
                 for head in 0..4 {
-                    rg_sem[head] = g.ev.take_rg_sem(head);
+                    rg_sem[head] = g.events().take_rg_sem(head);
                     if rg_sem[head] != 0 {
                         any_rg_sem = true;
                     }
@@ -13410,10 +14134,10 @@ unsafe fn gpu_events(
                                 };
                                 if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
                                     if win_hit {
-                                        g.ev.requeue_awaken_win(1 << src_inst);
+                                        g.events().requeue_awaken_win(1 << src_inst);
                                     }
                                     if core_hit {
-                                        g.ev.requeue_awaken_core(awaken_core);
+                                        g.events().requeue_awaken_core(awaken_core);
                                     }
                                     requeue_disp = true;
                                 }
@@ -13449,7 +14173,7 @@ unsafe fn gpu_events(
                         );
                     }
                     if requeue_disp {
-                        g.ev.requeue_pending(1 << crate::ga10x_events::SLOT_DISP);
+                        g.events().requeue_pending(1 << crate::ga10x_events::SLOT_DISP);
                     }
                 }
             }
@@ -13485,7 +14209,7 @@ unsafe fn gpu_events(
                         ev_data_words: 0,
                     };
                     if !queue_or_defer_kcb(g, gpu, cb, &mut kcb_ring_full) {
-                        g.ev.requeue_pending(fired_bits);
+                        g.events().requeue_pending(fired_bits);
                     }
                 }
             } else if (fired_bits & unposted_os_mask) != 0 {
@@ -13495,9 +14219,6 @@ unsafe fn gpu_events(
             }
         }
         if kcb_ring_full {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         registered
@@ -13536,13 +14257,19 @@ pub(crate) fn ga10x_has_vas_root(gpu: u32, root: u64) -> bool {
     ga10x::get(gpu).is_some_and(|g| objs::has_vas_root(g, root))
 }
 
+/// Whether `gpu`, which is not a running GA10x GPU, may still walk its page tables: it has a session of `gsp_bringup`,
+/// or its GSP-RM ended without a confirmed stop (stock divergence SD-182).
+fn ended_gpu_may_dma(gpu: u32) -> bool {
+    crate::gsp_bringup::has_active_session(gpu) || crate::gsp_bringup::dma_quarantined(gpu)
+}
+
 /// True when the specific GA10x address space `(gpu, root, space_id)` may still have active
 /// page-table entries or unretired TLB state. Returns `false` once the owning VA space has been
 /// confirmed torn down and flushed/invalidated by `vas_release` (even if `root` was later
-/// recycled for another client under a new `space_id`).
+/// recycled for another client under a new `space_id`), or the GPU was confirmed stopped.
 pub(crate) fn ga10x_space_active(gpu: u32, root: u64, space_id: u64) -> bool {
     let Some(g) = ga10x::get(gpu) else {
-        return crate::gsp_bringup::has_active_session(gpu);
+        return ended_gpu_may_dma(gpu);
     };
     if root == 0 {
         return objs::has_any_device_default_vas(g);
@@ -13586,16 +14313,13 @@ pub(crate) fn ga10x_unmap_root(
         if failed {
             let flush_ok = g.flush_pt_writes().is_ok();
             let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
-            g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
+            g.settle_unmaps(root, flush_ok && tlb_ok);
             return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
-        let invalidated = g.flush_pt_writes().is_ok() && g.mem.tlb_invalidate(root).is_ok();
-        // tables the unsparsify detached are reused only once the GPU's TLB has dropped them
-        g.mem.retire_detached_tables(root, invalidated);
-        if !invalidated {
-            return Some(nv_rs_core::rmapi::status::TIMEOUT);
-        }
-        return Some(nv_rs_core::rmapi::status::OK);
+        return Some(
+            sync_dma_vas(g, root)
+                .map_or_else(nv_rs_abi::NvStatus, |()| nv_rs_core::rmapi::status::OK),
+        );
     }
     if let Some(retired) = objs::retry_unretired_vas(g, root, space_id) {
         return Some(if retired {
@@ -13621,10 +14345,7 @@ pub(crate) fn ga10x_unmap_default_root(
         return Some(nv_rs_core::rmapi::status::OK);
     }
     let Some(g) = ga10x::get(gpu) else {
-        if !crate::gsp_bringup::has_active_session(gpu) {
-            return Some(nv_rs_core::rmapi::status::OK);
-        }
-        return None;
+        return (!ended_gpu_may_dma(gpu)).then_some(nv_rs_core::rmapi::status::OK);
     };
     if !objs::has_any_device_default_vas(g) {
         return Some(nv_rs_core::rmapi::status::OK);
@@ -13681,6 +14402,29 @@ pub(crate) fn zero_video(gpu: u32, phys: u64, bytes: u64) -> Option<bool> {
     ga10x::get(gpu).map(|g| crate::ga10x_scrub::zero_vram(g, phys, bytes).is_ok())
 }
 
+/// [`crate::ga10x_scrub::copy`]. `None`: not a GSP-RM gpu.
+pub(crate) fn scrub_copy(
+    gpu: u32,
+    path: nv_rs_core::gpu::gv100_ce_scrub::CopyPath<'_>,
+) -> Option<nv_rs_core::gpu::gv100_ce_scrub::ScrubCeOutcome> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::copy(g, path))
+}
+
+/// [`crate::ga10x_scrub::copy_retired`]. `None`: not a GSP-RM gpu, or its firmware is stopped.
+pub(crate) fn scrub_copy_retired(gpu: u32) -> Option<bool> {
+    ga10x::get(gpu).map(|g| crate::ga10x_scrub::copy_retired(g))
+}
+
+/// [`crate::ga10x_scrub::set_space_running`]. False when it failed, and on a gpu without GSP-RM.
+pub(crate) fn set_space_running(gpu: u32, space: u64, run: bool, space_of: &dyn Fn(u32, u32, u32) -> u64) -> bool {
+    ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::set_space_running(g, space, run, space_of).is_ok())
+}
+
+/// Whether a channel of `client` keeps its USERD or error notifier in the memory object `memory`.
+pub(crate) fn channel_holds_memory(gpu: u32, client: u32, memory: u32) -> bool {
+    ga10x::get(gpu).is_some_and(|g| objs::channel_using_memory(g, client, memory).is_some())
+}
+
 /// CE scrubber is up and may own scrub-on-free. `false` for a non-GA10x gpu.
 pub(crate) fn scrub_active(gpu: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::is_active(g))
@@ -13725,6 +14469,12 @@ pub(crate) fn scrub_wait(gpu: u32, seq: u32) -> bool {
     ga10x::get(gpu).is_some_and(|g| crate::ga10x_scrub::wait(g, seq).is_ok())
 }
 
+/// [`crate::ga10x_scrub::wait_over`] for scrub `seq` of the channel that the GPU has now; also when the GPU is gone.
+pub(crate) fn scrub_wait_over(gpu: u32, seq: u32) -> impl Fn() -> bool {
+    let channel = ga10x::get(gpu).map_or(0, |g| g.scrub.channel);
+    move || ga10x::get(gpu).is_none_or(|g| crate::ga10x_scrub::wait_over(g, channel, seq))
+}
+
 pub(crate) fn scrub_chunks() -> usize {
     crate::ga10x_scrub::noted_len()
 }
@@ -13740,10 +14490,10 @@ pub(crate) fn scrub_retire(gpu: u32) {
 }
 
 /// TLB invalidate of a GA10x GPU (all PDBs), after the posted BAR1 writes of video memory page tables are drained.
-/// `None`: not one; `Some(false)`: the flush or the invalidate timed out.
-pub(crate) fn ga10x_flush(gpu: u32) -> Option<bool> {
+/// `None`: not one; `Some(false)`: the flush or the invalidate timed out. `membar`: `Ga10xMem::tlb_invalidate_with`.
+pub(crate) fn ga10x_flush(gpu: u32, membar: InvalidateMembar) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok();
+    let ok = g.fb_flush().is_ok() & g.mem.tlb_invalidate_with(0, membar).is_ok();
     if !ok {
         crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
     }
@@ -14373,7 +15123,9 @@ fn purge_modeset_client(gpu: u32, client: u32) {
     }
 }
 
-/// Registers a kernel-side VRAM or DMA-coherent display buffer handle with GSP-RM on `gpu_id`.
+/// Detaches display channel `class`/`inst` from its pushbuffer via
+/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`) with `valid = 0` and
+/// zeroed physical address / limit.
 ///
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`
 /// order). Returns `0` (`NV_OK`) on success, or `0x56` (`NV_ERR_NOT_SUPPORTED`) when `gpu_id`
@@ -14387,12 +15139,16 @@ pub(crate) fn modeset_gsp_detach_pushbuf(gpu_id: u32, h_client: u32, class: u32,
     if h_client == 0 || class == 0 || !is_disp_channel_class(class) {
         return ST_INVALID_ARGUMENT;
     }
-    let mut pb = [0u8; 56];
-    wr(&mut pb, 0x1c, class);
-    wr(&mut pb, 0x20, inst);
-    // The 580 ABI carries the display subdevice instance in the last dword; nouveau always uses BIT(0).
-    wr(&mut pb, 0x30, 1);
-    pb[0x24] = if (class & 0xff) != 0x7a { 1 } else { 0 };
+    // On detach (`phys_addr == 0 && limit == 0`), `pb[0x24]` (`valid`) must be `0`
+    // (`kdispSetPushBufferParamsToPhysical_IMPL`), never `1`.
+    // The 580 ABI carries the display subdevice instance mask in the last dword; `BIT(0)` = subdevice 0.
+    let mut pb = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+        class,
+        inst,
+        pb_size: 0,
+        subdev_mask: 1,
+        backing: None,
+    });
     // The firmware's own status, not a collapsed 0xffff: the teardown log has to show whether GSP-RM
     // refused the detach or the control never reached it (`0x8000_0000 | errno` from `err()`).
     let rc = err(g.internal_control_status(0x2080_0a58, &mut pb));
@@ -14423,7 +15179,7 @@ pub(crate) fn modeset_gsp_register_mem(
     if h_client == 0 || h_device == 0 || h_memory == 0 || size == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // Map standard RM memory classes (`0x0040` / `0x003e`) to GSP-RM's `NV01_MEMORY_LIST_FBMEM`
@@ -14518,6 +15274,7 @@ pub(crate) fn modeset_gsp_register_mem(
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
             default_vaspace_set: false,
+            perf_boosts: PerfBoosts::NONE,
             next: 0,
         },
     )
@@ -14549,7 +15306,7 @@ pub(crate) fn modeset_gsp_alloc_ctxdma(
     if h_client == 0 || h_device == 0 || h_ctxdma == 0 || h_memory == 0 {
         return ST_INVALID_ARGUMENT;
     }
-    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER) {
+    if !ensure_client(g, h_client, KERNEL_MODESET_OWNER, nv_rs_core::gpu::kchan::KERNEL_PID) {
         return ST_INVALID_STATE;
     }
     // `NV01_CONTEXT_DMA` (`0x0002`) is 100% host-side in 580.x open-RM (`ctxdmaConstruct_IMPL`);
@@ -14896,7 +15653,8 @@ fn rusd_control(
     if find_root(gpu, client).is_none_or(|r| r.owner != owner) {
         return None;
     }
-    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false) {
+    // `0xde` commands are not among the controls whose size depends on the caller's release
+    if let Err(st) = validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, None) {
         return Some(st);
     }
     let st = if cmd == rusd::CMD_REQUEST_DATA_POLL {
@@ -15143,7 +15901,28 @@ mod tests {
         assert!(!gsp_only(0x2080));
         assert_eq!(control_info(0x208f_1105).unwrap().flags & 0x40, 0x40);
         assert!(!gsp_host_side_control(0x208f_1105));
-        assert!(validate(0x208f_1105, 8, false, false).is_ok());
+        assert!(validate(0x208f_1105, 8, false, false, None).is_ok());
+    }
+
+    /// The display INTERNAL controls (flags 0xc0) from user space: INVALID_ARGUMENT for a size that is not the
+    /// exported one, else NOT_SUPPORTED (`_rmapiRmControl`, then `serverControl_ValidateCookie`), never forwarded.
+    /// An in-kernel caller goes on to GSP-RM (stock divergence SD-245).
+    #[test]
+    fn display_internal_controls_are_refused_to_user_callers() {
+        for (cmd, size) in [(0x2080_0a01, 36), (0x2080_0a4b, 4), (0x2080_0af0, 0)] {
+            assert_eq!(validate(cmd, size, false, false, None), Err(ST_NOT_SUPPORTED), "{cmd:#x}");
+            assert_eq!(validate(cmd, size + 4, false, false, None), Err(ST_INVALID_ARGUMENT), "{cmd:#x}");
+            assert_eq!(validate(cmd, size, true, false, None), Ok(()), "{cmd:#x}");
+        }
+    }
+
+    /// 0x20800a45 (flags 0xc0, no parameters) from user space: NOT_SUPPORTED, INVALID_ARGUMENT with parameters, never
+    /// forwarded. An in-kernel caller goes on to GSP-RM (stock divergence SD-246).
+    #[test]
+    fn pfm_dependency_check_is_refused_to_user_callers() {
+        assert_eq!(validate(0x2080_0a45, 0, false, false, None), Err(ST_NOT_SUPPORTED));
+        assert_eq!(validate(0x2080_0a45, 4, false, false, None), Err(ST_INVALID_ARGUMENT));
+        assert_eq!(validate(0x2080_0a45, 0, true, false, None), Ok(()));
     }
 
     #[test]
@@ -15218,6 +15997,7 @@ mod tests {
     }
 
     unsafe extern "C" {
+        fn fixture_gsp_reg_touched(offset: u64) -> bool;
         /// The kernel-unit fixture's register window on or off (`tests/kernel-unit`).
         fn fixture_gsp_regs(on: bool);
     }
@@ -15388,6 +16168,260 @@ mod tests {
             // nothing past the two sections
             assert!((5..0x1000 / 8).all(|i| word(i) == 0));
         });
+    }
+
+    /// The root client a process allocates.
+    fn client_of(node: &mut Node, pid: u32) -> u32 {
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+        let caller = Caller {
+            owner: u64::from(pid),
+            pid,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut root = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+        let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
+        assert_eq!(st.0, 0);
+        root.new
+    }
+
+    unsafe extern "C" {
+        fn nv_rs_test_pid_refs() -> core::ffi::c_long;
+        fn nv_rs_test_set_outside_init_pid_ns(outside: bool);
+    }
+
+    /// The root GSP-RM gets for a client names the process that made it, as stock's
+    /// `NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT` does: GSP-RM names the process of its utilisation samples by it. A
+    /// client of the kernel (modeset) or one without a process has `KERNEL_PID`. The `pOsPidInfo` of a user client's
+    /// root is a token whose `struct pid` the driver holds while the root lives; a kernel root has none.
+    #[test]
+    fn a_firmware_root_carries_the_process_of_its_client() {
+        use nv_rs_core::gpu::kchan::KERNEL_PID;
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        let gpu = 0xd1e0;
+        let mut node = Node::new();
+        let user = client_of(&mut node, 4242);
+        let no_process = client_of(&mut node, 0);
+        let modeset = 0xc1d0_00e1;
+        let owner = node.server.client_owner(user).unwrap();
+        assert_eq!(root_process_id(&node, user, owner), 4242);
+        assert_eq!(root_process_id(&node, user, KERNEL_MODESET_OWNER), KERNEL_PID);
+        assert_eq!(root_process_id(&node, no_process, 0), KERNEL_PID);
+        assert_eq!(root_process_id(&node, modeset, KERNEL_MODESET_OWNER), KERNEL_PID);
+        let ok = [0u8; H + nv_rs_core::gpu::kchan::CLIENT_PARAMS];
+        let replies: [(u32, &[u8]); 2] = [(fw::function::GSP_RM_ALLOC, &ok), (fw::function::GSP_RM_ALLOC, &ok)];
+        // SAFETY: a fixture switch; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: a counter of the kernel-unit FFI, on this thread
+        let refs = || unsafe { nv_rs_test_pid_refs() };
+        let before = refs();
+        let mut token = 0;
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                // a client that GSP-RM has already: no second root, no second reference
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                assert!(ensure_client(g, modeset, KERNEL_MODESET_OWNER, KERNEL_PID));
+                assert_eq!(refs(), before + 1);
+                token = find_root_slot(gpu, user).map(|i| roots_table()[i].pid_token).unwrap();
+                assert_ne!(token, 0);
+                // the fixture's namespace sees a process by its init-namespace number
+                assert_eq!(token_ns_pid(gpu, token), 4242);
+                assert_eq!(token_ns_pid(gpu + 1, token), 0);
+                assert_eq!(token_ns_pid(gpu, 0), 0);
+                drop_client(gpu, user);
+                drop_client(gpu, modeset);
+                // the root is gone: its reference is dropped and its token names nothing
+                assert_eq!(refs(), before);
+                assert_eq!(token_ns_pid(gpu, token), 0);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            for (page, client, pid, pid_info) in [(0, user, 4242, token), (1, modeset, KERNEL_PID, 0)] {
+                let sent = gsp.test_cmdq_payload(page, H + 120);
+                // hClient, hParent, hObject, hClass, then NV0000_ALLOC_PARAMETERS: hClient, processID
+                let words = [0, 4, 8, 12, H, H + 4].map(|at| rd(&sent, at));
+                assert_eq!(words, [client, 0, client, CLASS_ROOT, client, pid]);
+                assert_eq!(rd64(&sent, H + ROOT_OS_PID_INFO), pid_info);
+            }
+        });
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
+    }
+
+    /// GSP-RM's utilisation samples go to the caller by the CPU-RM rule of the release its file negotiated: 620 returns
+    /// no token, 580 leaves the reply of a caller in the init PID namespace (the fixture's) as it is.
+    #[test]
+    fn gpumon_samples_follow_the_negotiated_release() {
+        const BYTES: usize = 55_888;
+        // sample 0, GR: share, scale, process, process in a vGPU, name, then the token at +120
+        const GR: usize = 16 + 8 + 128;
+        const TOKEN: u64 = 0x7e57;
+        let reply = || {
+            let mut params = std::vec![0u8; BYTES];
+            params[0] = 2;
+            wr(&mut params, 4, (BYTES - 16) as u32);
+            wr(&mut params, GR, 4200);
+            wr(&mut params, GR + 8, 4242);
+            wr64(&mut params, GR + 120, TOKEN);
+            params
+        };
+        for (major, token) in [(Some(620), 0), (Some(630), 0), (Some(580), TOKEN), (None, TOKEN)] {
+            let mut params = reply();
+            assert_eq!(gpumon_samples_reply(0xd1e1, || major, &mut params), 0, "{major:?}");
+            assert_eq!((rd(&params, GR + 8), rd64(&params, GR + 120)), (4242, token), "{major:?}");
+        }
+        let mut params = reply();
+        wr(&mut params, 4, (BYTES - 16 + 776) as u32);
+        assert_eq!(
+            gpumon_samples_reply(0xd1e1, || Some(620), &mut params),
+            nv_rs_core::rmapi::status::BUFFER_TOO_SMALL.0
+        );
+    }
+
+    /// For a caller outside the init PID namespace a sample names the process of its root's token, not of its number:
+    /// while the root lives the number GSP-RM gives does not matter, and once the root is freed the sample names no
+    /// process (620) even though its number may be in use again.
+    #[test]
+    fn a_gpumon_sample_names_the_process_of_its_root() {
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES;
+        const BYTES: usize = 55_888;
+        const GR: usize = 16 + 8 + 128;
+        let gpu = 0xd1e2;
+        let mut node = Node::new();
+        let user = client_of(&mut node, 4242);
+        let owner = node.server.client_owner(user).unwrap();
+        let reply = |token: u64| {
+            let mut params = std::vec![0u8; BYTES];
+            params[0] = 2;
+            wr(&mut params, 4, (BYTES - 16) as u32);
+            wr(&mut params, GR + 8, 9999);
+            wr64(&mut params, GR + 120, token);
+            params
+        };
+        let ok = [0u8; H + nv_rs_core::gpu::kchan::CLIENT_PARAMS];
+        let replies: [(u32, &[u8]); 1] = [(fw::function::GSP_RM_ALLOC, &ok)];
+        // SAFETY: fixture switches; the kernel-unit tests run on one thread
+        unsafe {
+            fixture_gsp_regs(true);
+            nv_rs_test_set_outside_init_pid_ns(true);
+        }
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                assert!(ensure_client(g, user, owner, root_process_id(&node, user, owner)));
+                let token = find_root_slot(gpu, user).map(|i| roots_table()[i].pid_token).unwrap();
+                let mut params = reply(token);
+                assert_eq!(gpumon_samples_reply(gpu, || Some(620), &mut params), 0);
+                assert_eq!((rd(&params, GR + 8), rd64(&params, GR + 120)), (4242, 0));
+                drop_client(gpu, user);
+                let mut params = reply(token);
+                assert_eq!(gpumon_samples_reply(gpu, || Some(620), &mut params), 0);
+                assert_eq!((rd(&params, GR + 8), rd(&params, GR + 12), rd64(&params, GR + 120)), (u32::MAX, u32::MAX, 0));
+                // 580 keeps the number of a process it cannot name
+                let mut params = reply(token);
+                assert_eq!(gpumon_samples_reply(gpu, || Some(580), &mut params), 0);
+                assert_eq!((rd(&params, GR + 8), rd64(&params, GR + 120)), (9999, token));
+            });
+        });
+        // SAFETY: as above
+        unsafe {
+            nv_rs_test_set_outside_init_pid_ns(false);
+            fixture_gsp_regs(false);
+        }
+    }
+
+    /// `GET_PID_INFO` adds the video memory objects of a client to the entry of its process: a private one, a shared one
+    /// it allocated and a duplicate in fields of their own.
+    #[test]
+    fn get_pid_info_adds_up_the_objects_of_a_process() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        const GPU: u32 = 0x0007_0010;
+        let mut node = std::boxed::Box::new(Node::new());
+        let [a, b] = [4100, 4200].map(|pid| client_of(&mut node, pid));
+        for (handle, client, gpu, offset, size, duped) in [
+            (1, a, GPU, 0, 0x1000, false),
+            (2, a, GPU, 0x1_0000, 0x2000, false),
+            (3, b, GPU, 0x1_0000, 0x2000, true),
+            (4, a, GPU, 0x2_0000, 0x4000, false),
+            (5, a, GPU + 1, 0, 0x8000, false),
+        ] {
+            let backing = Backing::Video { offset, bytes: size, page: 0x1000, pte_kind: 0, scatter_id: 0 };
+            let object = Object { client, handle, gpu, size, backing, p2p: 0, device_read_only: false, duped };
+            node.classes.memory.insert(object).unwrap();
+        }
+        let mut p = std::vec![0u8; pi::GET_PID_INFO_PARAMS];
+        wr(&mut p, 0, 2);
+        wr(&mut p, 8, 4100);
+        wr(&mut p, 80, 4200);
+        assert_eq!(get_pid_info(&node, GPU, &mut p), 0);
+        // memPrivate, memSharedOwned, memSharedDuped
+        let usage = |at: usize| [rd(&p, at), rd(&p, at + 8), rd(&p, at + 16)];
+        assert_eq!(usage(24), [0x5000, 0x2000, 0]);
+        assert_eq!(usage(96), [0, 0, 0x2000]);
+    }
+
+    /// `GET_PIDS` lists the processes in the order of their mirrors in the table (SD-253), and an object counts when
+    /// one of the mirrors with its parent's handles is a channel, whichever of them the hash chain gives first.
+    #[test]
+    fn get_pids_lists_the_holders_in_slot_order() {
+        const GPU: u32 = 0x0007_0010;
+        const OTHER_GPU: u32 = 0x0007_0011;
+        const DEVICE: u32 = 0x80;
+        const SUBDEVICE: u32 = 0x2080;
+        const CHANNEL: u32 = 0xc56f;
+        const COMPUTE: u32 = 0xc7c0;
+        let mut node = std::boxed::Box::new(Node::new());
+        let [a, b, c, d] = [4100, 4200, 4300, 4400].map(|pid| client_of(&mut node, pid));
+        let mirror = |gpu: u32, client: u32, parent: u32, class: u32| {
+            assert!(add(Mirror { gpu, owner: 1, client, parent, object: class, class, ..EMPTY }));
+        };
+        for client in [a, b, c] {
+            mirror(GPU, client, DEVICE, SUBDEVICE);
+            mirror(GPU, client, DEVICE, CHANNEL);
+            mirror(GPU, client, CHANNEL, COMPUTE);
+        }
+        // the second process exits, and a new one gets its slots
+        drop_client(GPU, b);
+        mirror(GPU, d, DEVICE, SUBDEVICE);
+        mirror(GPU, d, DEVICE, CHANNEL);
+        mirror(GPU, d, CHANNEL, COMPUTE);
+        // a newer mirror of another file with the handles of `a`'s channel, which is no channel
+        assert!(add(Mirror {
+            gpu: OTHER_GPU,
+            owner: 2,
+            client: a,
+            parent: DEVICE,
+            object: CHANNEL,
+            class: DEVICE,
+            ..EMPTY
+        }));
+        // not listed: an object under no channel, one on another GPU, one of a client without a process
+        mirror(GPU, c, DEVICE, 0xc797);
+        mirror(OTHER_GPU, b, DEVICE, SUBDEVICE);
+        mirror(GPU, 0x7fff_0001, DEVICE, SUBDEVICE);
+
+        let ask = |id_type: u32, id: u32| {
+            let mut p = std::vec![0xa5u8; pi::GET_PIDS_PARAMS];
+            wr(&mut p, 0, id_type);
+            wr(&mut p, 4, id);
+            assert_eq!(get_pids(&node, GPU, &mut p), 0);
+            let n = rd(&p, 8) as usize;
+            // the entries past the count keep what the caller sent
+            assert!(p[12 + 4 * n..].iter().all(|&b| b == 0xa5));
+            (0..n).map(|i| rd(&p, 12 + 4 * i)).collect::<std::vec::Vec<_>>()
+        };
+        let got = [ask(0, SUBDEVICE), ask(0, COMPUTE), ask(0, 0xc797), ask(1, COMPUTE)];
+        for client in [a, c, d, 0x7fff_0001] {
+            drop_client(GPU, client);
+        }
+        for client in [a, b] {
+            drop_client(OTHER_GPU, client);
+        }
+        assert_eq!(got[0], [4100, 4400, 4300]);
+        assert_eq!(got[1], [4100, 4400, 4300]);
+        assert!(got[2].is_empty() && got[3].is_empty());
     }
 
     /// Video memory the kernel side takes for itself outside any escape (an HMM root, a modeset scanout buffer)
@@ -15639,6 +16673,16 @@ mod tests {
     }
 
     #[test]
+    fn scratch_copyback_rejects_a_short_successful_reply() {
+        assert_eq!(scratch_copyback(Ok((0, false)), 340), Some(Err(ST_INVALID_STATE)));
+        assert_eq!(scratch_copyback(Ok((0, true)), 340), Some(Ok(true)));
+        // a control without parameters needs only the reply header
+        assert_eq!(scratch_copyback(Ok((0, false)), 0), Some(Ok(false)));
+        assert_eq!(scratch_copyback(Ok((ST_NOT_SUPPORTED, false)), 340), None);
+        assert_eq!(scratch_copyback(Ok((ST_INVALID_ARGUMENT, false)), 340), Some(Err(ST_INVALID_ARGUMENT)));
+    }
+
+    #[test]
     fn require_copyback_rejects_short_zero_status_reply() {
         assert_eq!(require_copyback(Ok((0, true))), Ok(0));
         assert_eq!(require_copyback(Ok((0, false))), Ok(ST_INVALID_STATE));
@@ -15780,6 +16824,57 @@ mod tests {
                 }
                 drop_client(gpu, client);
             });
+        });
+    }
+
+    /// R620's `FB_GET_REMAPPED_BANKS` (8,208 B) on the 580 firmware: a caller served R620 or later gets NOT_SUPPORTED, as
+    /// stock 620.85.02 on a GA102, without administrator rights and without a GSP-RM control; an R580 caller's request
+    /// of that size is still held to 580's PRIVILEGED `FB_GET_CPU_COHERENT_RANGE` at the same command.
+    #[test]
+    fn remapped_banks_is_not_supported_to_unprivileged_r620_callers_on_580_gsp_rm() {
+        use nv_rs_core::rmapi::r620_translate::{CMD_FB_GET_REMAPPED_BANKS as BANKS, SIZE_620_FB_REMAPPED_BANKS};
+        assert_eq!(remapped_banks_r620_on_580(|| Some(620), BANKS, SIZE_620_FB_REMAPPED_BANKS), Some(0x56));
+        assert_eq!(remapped_banks_r620_on_580(|| Some(630), BANKS, SIZE_620_FB_REMAPPED_BANKS), Some(0x56));
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(remapped_banks_r620_on_580(|| major, BANKS, SIZE_620_FB_REMAPPED_BANKS), None);
+        }
+        // 580's 16-byte control and other commands: the release is not asked
+        assert_eq!(remapped_banks_r620_on_580(|| panic!("release asked"), BANKS, 16), None);
+        assert_eq!(remapped_banks_r620_on_580(|| panic!("release asked"), 0x2080_1362, 8_208), None);
+
+        // through `pre` (kernel-unit callers have no administrator rights); the transport fails the test when a
+        // control is sent
+        let (gpu, client, subdev) = (0x0007_1361u32, 0xc1e0_1361u32, 0x2080_1361u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x7136_0620u64, &b"620.85.02"[..], 0x56),
+                    (0x7136_0580u64, &b"580.178.04"[..], ST_INSUFFICIENT_PERMISSIONS),
+                ] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = std::vec![0xa5u8; SIZE_620_FB_REMAPPED_BANKS];
+                    let got = control_through_pre(&mut node, (client, owner), subdev, BANKS, &mut p, &mut []);
+                    assert_eq!(got, (Some(0), expected), "{}", core::str::from_utf8(version).unwrap());
+                    assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    drop_client(gpu, client);
+                }
+            })
         });
     }
 
@@ -16287,7 +17382,7 @@ mod tests {
         let (sub, file) = (0xceef_00d1u32, 0xbbbb_00d1u64);
         let mut node = Node::new();
         // the program listens for the loss of its GPU on its subdevice
-        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+        insert_test_entry(&mut node.classes, user, gpu, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
         let mut esc = [0u8; 16];
         (wr(&mut esc, 0, user), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, 20));
         node.classes.events.alloc_os_event(file, &mut esc).unwrap();
@@ -16933,6 +18028,346 @@ mod tests {
             [client, dev, CMD_INTERNAL_PERF_CUDA_LIMIT_SET_CONTROL, 1]
         );
         assert_eq!(rpc1[CTRL_HDR], 0);
+    }
+
+    #[test]
+    fn perf_boosts_are_counted_as_gsp_rm_does_and_return_after_a_sleep_as_often() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        // (requests, flags of the CLEARs for a sleep, requests after it)
+        type Requests = &'static [(u32, u32)];
+        let cases: [(Requests, &[u32], Requests); 13] = [
+            (&[], &[], &[]),
+            // libcuda's pair
+            (&[(0x12, INF)], &[0x10], &[(0x12, INF)]),
+            (&[(0x12, INF), (0x10, 0)], &[], &[]),
+            // CUDA requests are counted, whatever their priority
+            (&[(0x52, INF), (0x52, INF)], &[0x50, 0x50], &[(0x52, INF), (0x52, INF)]),
+            (&[(0x12, INF), (0x52, INF)], &[0x50, 0x50], &[(0x52, INF), (0x52, INF)]),
+            (&[(0x12, INF), (0x12, INF), (0x10, 0)], &[0x10], &[(0x12, INF)]),
+            // one with an end returns for a moment, unless another one has none
+            (&[(0x12, 5), (0x12, 9)], &[0x10, 0x10], &[(0x12, 0), (0x12, 0)]),
+            (&[(0x12, INF), (0x12, 5)], &[0x10, 0x10], &[(0x12, INF), (0x12, INF)]),
+            // the end of an earlier boost says nothing about a later one
+            (&[(0x12, INF), (0x10, 0), (0x12, 5)], &[0x10], &[(0x12, 0)]),
+            // others replace each other, and a CLEAR ends what is left
+            (&[(2, INF), (1, INF)], &[0], &[(1, INF)]),
+            (&[(2, INF), (2, INF), (0, 0), (0, 0)], &[], &[]),
+            // but none gives an end to one that had none
+            (&[(2, INF), (1, 5)], &[0], &[(1, INF)]),
+            // after one of them, a CLEAR reaches only the CUDA one
+            (&[(2, INF), (0x12, 5)], &[0x10], &[(0x12, 0)]),
+        ];
+        for (requests, clears, again) in cases {
+            let mut b = PerfBoosts::NONE;
+            for &(flags, duration) in requests {
+                b.answered(flags, duration, Some(0));
+            }
+            // a second sleep finds what the first one found
+            for _ in 0..2 {
+                for &flags in clears {
+                    assert_eq!(b.clear_flags(), Some(flags), "{requests:x?}");
+                    b.answered(flags, 0, Some(0));
+                    b.pause();
+                }
+                assert_eq!(b.clear_flags(), None, "{requests:x?}");
+                for &(flags, duration) in again {
+                    assert_eq!(b.unpause(), Some((flags, duration)), "{requests:x?}");
+                    b.answered(flags, duration, Some(0));
+                }
+                assert_eq!(b.unpause(), None, "{requests:x?}");
+            }
+        }
+        // one with an end that is not for CUDA is taken back, but does not return
+        let mut b = PerfBoosts::NONE;
+        b.answered(2, 2, Some(0));
+        assert_eq!(b.clear_flags(), Some(0));
+        b.answered(0, 0, Some(0));
+        b.pause();
+        assert_eq!((b.clear_flags(), b.unpause()), (None, None));
+        // a refused request is not held, and after a refused CLEAR nothing is
+        let mut b = PerfBoosts::NONE;
+        b.answered(0x12, INF, Some(0xffff));
+        assert_eq!(b, PerfBoosts::NONE);
+        for (flags, st) in [(0x12, 0), (0x12, 0), (0x10, 0xffff)] {
+            b.answered(flags, INF, Some(st));
+        }
+        assert_eq!(b.clear_flags(), None);
+    }
+
+    /// Runs `run` on a GPU whose GSP-RM answers the RPCs one after another with these statuses, and none after them.
+    /// Returns `[client, object, flags, duration]` of each `INTERNAL_PERF_BOOST_SET_2X` it got, zeros for another RPC.
+    /// Each of `clients` has a subdevice [`BOOST_SUB`].
+    fn with_boost_gpu(gpu: u32, clients: &[u32], rpcs: &[(u32, u32)], run: impl FnOnce(&mut Node)) -> Vec<[u32; 4]> {
+        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let replies: Vec<(u32, [u8; CTRL_HDR])> = rpcs
+            .iter()
+            .map(|&(function, st)| {
+                let mut b = [0u8; CTRL_HDR];
+                wr(&mut b, 12, st);
+                (function, b)
+            })
+            .collect();
+        let replies: Vec<(u32, &[u8])> = replies.iter().map(|(f, b)| (*f, &b[..])).collect();
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for &client in clients {
+                    drop_client(gpu, client);
+                    let owner = BOOST_OWNER;
+                    assert!(add(Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+                    let (parent, object) = (client, BOOST_SUB);
+                    assert!(add(Mirror { gpu, owner, client, parent, object, class: 0x2080, ..EMPTY }));
+                }
+                run(&mut node);
+                for &client in clients {
+                    drop_client(gpu, client);
+                }
+            });
+            (0..gsp.test_cmdq_writes())
+                .map(|page| {
+                    let b = gsp.test_cmdq_payload(page, CTRL_HDR + 8);
+                    if rd(&b, 8) != fw::CMD_INTERNAL_PERF_BOOST_SET_2X {
+                        return [0; 4];
+                    }
+                    [rd(&b, 0), rd(&b, 4), rd(&b, CTRL_HDR), rd(&b, CTRL_HDR + 4)]
+                })
+                .collect()
+        })
+    }
+    const BOOST_OWNER: u64 = 0x777d;
+    const BOOST_SUB: u32 = 0x5c00_0003;
+    const BOOST_OK: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0);
+
+    /// What a sleep sends for libcuda's boost of `client`.
+    fn boost_cleared(client: u32) -> [u32; 4] {
+        [client, BOOST_SUB, 0x10, 0]
+    }
+
+    /// What the resume sends for it.
+    fn boost_renewed(client: u32) -> [u32; 4] {
+        [client, BOOST_SUB, 0x12, fw::PERF_BOOST_DURATION_INFINITE]
+    }
+
+    /// The program's `NV2080_CTRL_CMD_PERF_BOOST`; the status it gets.
+    fn program_boost(node: &mut Node, client: u32, flags: u32, duration: u32) -> u32 {
+        let mut top = [0u8; 32];
+        for (off, v) in [(0, client), (4, BOOST_SUB), (8, fw::CMD_PERF_BOOST), (16, 0x1000), (24, 8)] {
+            wr(&mut top, off, v);
+        }
+        let mut params = [0u8; 8];
+        wr(&mut params, 0, flags);
+        wr(&mut params, 4, duration);
+        let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+        let r = pre(node, &mut engine, BOOST_OWNER, true, 0x2a, &mut top, &mut params, &mut []);
+        assert_eq!(r, Some(0));
+        rd(&top, 28)
+    }
+
+    #[test]
+    fn a_sleep_takes_back_the_held_boosts_and_the_resume_asks_for_them_again() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        let gpu = 0xd21;
+        let clients =
+            [0xc1d0_0041, 0xc1d0_0042, 0xc1d0_0043, 0xc1d0_0044, 0xc1d0_0045, 0xc1d0_0046, 0xc1d0_0048];
+        let [one, two, finite, cleared, freed, refused, desktop] = clients;
+        let mut rpcs = std::vec![BOOST_OK; 8];
+        rpcs.push((fw::function::GSP_RM_CONTROL, 0xffff));
+        rpcs.push((fw::function::FREE, 0));
+        rpcs.extend([BOOST_OK; 9]);
+        let sent = with_boost_gpu(gpu, &clients, &rpcs, |node| {
+            for (client, flags, duration, st) in [
+                (one, 0x12, INF, 0),
+                (two, 0x52, INF, 0),
+                (two, 0x52, INF, 0),
+                (finite, 0x12, 60, 0),
+                (cleared, 0x12, INF, 0),
+                (cleared, 0x10, 0, 0),
+                (freed, 0x12, INF, 0),
+                (desktop, 2, 2, 0),
+                (refused, 0x12, INF, 0xffff),
+            ] {
+                assert_eq!(program_boost(node, client, flags, duration), st);
+            }
+            // another GPU, which sleeps too: one boost held, one taken back
+            let other = Mirror { gpu: gpu + 1, client: 0xc1d0_0047, object: BOOST_SUB, class: 0x2080, ..EMPTY };
+            assert!(add(other));
+            let other = find_slot(0xc1d0_0047, BOOST_SUB).unwrap();
+            table()[other].perf_boosts.answered(0x12, INF, Some(0));
+            table()[other].perf_boosts.pause();
+            let before = table()[other].perf_boosts;
+            // its slot stays empty, with others behind it
+            assert_eq!(rm_free_object(&mut node.gpu_nice, freed, freed, BOOST_SUB, false), Some(Ok(0)));
+
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            // nothing is left to ask for
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            assert_eq!(table()[other].perf_boosts, before);
+            clear_mirror_slot(other);
+        });
+        assert_eq!(sent[9..10], [[0; 4]]); // the free
+        assert_eq!(
+            sent[10..],
+            [
+                boost_cleared(one),
+                [two, BOOST_SUB, 0x50, 0],
+                [two, BOOST_SUB, 0x50, 0],
+                boost_cleared(finite),
+                [desktop, BOOST_SUB, 0, 0],
+                boost_renewed(one),
+                [two, BOOST_SUB, 0x52, INF],
+                [two, BOOST_SUB, 0x52, INF],
+                [finite, BOOST_SUB, 0x12, 0],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_boost_whose_subdevice_or_client_or_gpu_went_during_the_sleep_is_not_asked_for_again() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const FREE: (u32, u32) = (fw::function::FREE, 0);
+        let gpu = 0xd22;
+        // the last one keeps the freed ones below the end of the table
+        let [sub, client, idle] = [0xc1d0_0051, 0xc1d0_0052, 0xc1d0_0053];
+        let rpcs = [BOOST_OK, BOOST_OK, BOOST_OK, BOOST_OK, FREE, FREE];
+        let sent = with_boost_gpu(gpu, &[sub, client, idle], &rpcs, |node| {
+            for c in [sub, client] {
+                assert_eq!(program_boost(node, c, 0x12, INF), 0);
+            }
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            assert_eq!(rm_free_object(&mut node.gpu_nice, sub, sub, BOOST_SUB, false), Some(Ok(0)));
+            assert_eq!(free_client(&mut node.gpu_nice, client, BOOST_OWNER), 0);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[2..], [boost_cleared(sub), boost_cleared(client), [0; 4], [0; 4]]);
+
+        let sent = with_boost_gpu(gpu, &[sub], &[BOOST_OK, BOOST_OK], |node| {
+            assert_eq!(program_boost(node, sub, 0x12, INF), 0);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            forget_gpu(gpu, Some(&mut node.gpu_nice));
+            // the same handles on the GPU after it was set up again
+            let (client, object) = (sub, BOOST_SUB);
+            assert!(add(Mirror { gpu, client, object, class: 0x2080, ..EMPTY }));
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[1..], [boost_cleared(sub)]);
+    }
+
+    #[test]
+    fn a_subdevice_that_gsp_rm_refuses_does_not_keep_the_others_from_their_turn() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const REFUSED: (u32, u32) = (fw::function::GSP_RM_CONTROL, 0xffff);
+        let gpu = 0xd23;
+        let [a, b, c] = [0xc1d0_0061, 0xc1d0_0062, 0xc1d0_0063];
+        let mut rpcs = [BOOST_OK; 20];
+        (rpcs[6], rpcs[8]) = (REFUSED, REFUSED);
+        let sent = with_boost_gpu(gpu, &[a, b, c], &rpcs, |node| {
+            for client in [a, a, b, c] {
+                assert_eq!(program_boost(node, client, 0x12, INF), 0);
+            }
+            for _ in 0..2 {
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            }
+            // both of `a` and the one of `b` are lost: GSP-RM gets the CLEAR for the new one, for `c`, and one too many
+            assert_eq!(program_boost(node, a, 0x12, INF), 0);
+            // a sleep takes back the new one, not a lost one
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            // one with an invalid duration says nothing about a boost
+            assert_eq!(program_boost(node, a, 0x10, 3601), 0x1f);
+            for client in [a, a, a, b, c, b] {
+                assert_eq!(program_boost(node, client, 0x10, 0), 0);
+            }
+        });
+        let (off, on) = (boost_cleared, boost_renewed);
+        // the CLEAR for `b` is refused, then the first request for `a`: neither holds one in the second sleep
+        assert_eq!(sent[4..12], [off(a), off(a), off(b), off(c), on(a), on(c), off(c), on(c)]);
+        assert_eq!(sent[12..], [on(a), off(a), off(c), on(a), on(c), off(a), off(c), off(b)]);
+    }
+
+    #[test]
+    fn a_gsp_rm_that_does_not_answer_ends_the_pass_and_leaves_nothing_for_a_later_resume() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        let gpu = 0xd25;
+        let clients = [0xc1d0_0081, 0xc1d0_0082, 0xc1d0_0083];
+        let [a, b, c] = clients;
+        let (off, on) = (boost_cleared, boost_renewed);
+        let _regs = RegsFixture::on(); // a timeout logs registers
+        // `answers`: the CLEAR for `a` only, or all three
+        for (answers, want) in [(1, &[off(a), off(b), on(a)][..]), (3, &[off(a), off(b), off(c), on(a)])] {
+            let sent = with_boost_gpu(gpu, &clients, &std::vec![BOOST_OK; 3 + answers], |node| {
+                for client in clients {
+                    assert_eq!(program_boost(node, client, 0x12, INF), 0);
+                }
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+                ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+                // the one that GSP-RM was not asked about is still held
+                let boosts = clients.map(|client| table()[find_slot(client, BOOST_SUB).unwrap()].perf_boosts);
+                let last = if answers == 1 { (1, 0) } else { (0, 1) };
+                assert_eq!(boosts.map(|b| (b.held, b.lost)), [(0, 1), (0, 1), last]);
+                assert_eq!(program_boost(node, b, 0x10, 0), 0);
+            });
+            assert_eq!(sent[3..], *want);
+        }
+    }
+
+    #[test]
+    fn a_boost_whose_clear_was_not_sent_is_still_held() {
+        let (gpu, client) = (0xd27, 0xc1d0_0095);
+        for (sent, left) in [(false, (1, 0)), (true, (0, 1))] {
+            crate::ga10x_gsp::with_test_enodev_transport(sent, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    drop_client(gpu, client);
+                    assert!(add(Mirror { gpu, client, object: BOOST_SUB, class: 0x2080, ..EMPTY }));
+                    let slot = find_slot(client, BOOST_SUB).unwrap();
+                    table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, Some(0));
+                    ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+                    let boosts = table()[slot].perf_boosts;
+                    assert_eq!((boosts.held, boosts.lost), left, "sent: {sent}");
+                    drop_client(gpu, client);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn a_timeout_status_is_no_answer_about_a_boost() {
+        const INF: u32 = fw::PERF_BOOST_DURATION_INFINITE;
+        const TIMEOUT: (u32, u32) = (fw::function::GSP_RM_CONTROL, ST_TIMEOUT);
+        let gpu = 0xd26;
+        let [a, b] = [0xc1d0_0091, 0xc1d0_0092];
+        // the program's own CLEAR, then the one of the sleep for its other boost
+        let rpcs = [BOOST_OK, BOOST_OK, BOOST_OK, TIMEOUT, TIMEOUT];
+        let sent = with_boost_gpu(gpu, &[a, b], &rpcs, |node| {
+            for client in [a, a, b] {
+                assert_eq!(program_boost(node, client, 0x12, INF), 0);
+            }
+            assert_eq!(program_boost(node, a, 0x10, 0), ST_TIMEOUT);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+            let boosts = [a, b].map(|client| table()[find_slot(client, BOOST_SUB).unwrap()].perf_boosts);
+            assert_eq!(boosts.map(|b| (b.held, b.paused, b.lost)), [(0, 0, 1), (1, 0, 0)]);
+        });
+        assert_eq!(sent[3..], [boost_cleared(a), boost_cleared(a)]);
+    }
+
+    #[test]
+    fn a_program_with_countless_boosts_does_not_hold_up_the_sleep() {
+        let gpu = 0xd24;
+        let client = 0xc1d0_0071;
+        const MAX: usize = MAX_PAUSED_PERF_BOOSTS as usize;
+        let sent = with_boost_gpu(gpu, &[client], &[BOOST_OK; 2 * MAX], |_| {
+            let slot = find_slot(client, BOOST_SUB).unwrap();
+            for _ in 0..=MAX {
+                table()[slot].perf_boosts.answered(0x12, fw::PERF_BOOST_DURATION_INFINITE, Some(0));
+            }
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[..MAX], [boost_cleared(client); MAX]);
+        assert_eq!(sent[MAX..], [boost_renewed(client); MAX]);
     }
 
     #[test]
@@ -17681,9 +19116,9 @@ mod tests {
                 let mask = 1 << crate::ga10x_events::SLOT_GSP;
                 unsafe { gpu_events((&raw mut node).cast(), gpu, mask, &mut remaining) };
                 let g = ga10x::get(gpu).unwrap();
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
                 // the cache size was not taken for a display mask
-                let pm = g.ev.take_pending_modeset();
+                let pm = g.events().take_pending_modeset();
                 assert_eq!((pm.plug_mask, pm.unplug_mask), (0x100, 0x200));
             });
         });
@@ -17822,6 +19257,169 @@ mod tests {
 
         drop_client(gpu, client);
         assert_eq!(res, Some(ST_NO_MEMORY));
+    }
+
+    /// GET_ENGINES_V2 for a client: the count and the listed entries from the kept answer, every entry past them the
+    /// caller's (stock `subdevice_ctrl_gpu_kernel.c:1461-1580`); the kept answer is not touched by the caller's bytes.
+    #[test]
+    fn get_engines_v2_writes_only_the_listed_engines() {
+        const ENGINES: [u32; 9] = [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x14, 0x15, 0x26];
+        const GPU: u32 = 1;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                let mut v2 = [0u8; 340];
+                wr(&mut v2, 0, ENGINES.len() as u32);
+                for (i, engine) in ENGINES.into_iter().enumerate() {
+                    wr(&mut v2, 4 + 4 * i, engine);
+                }
+                g.rm_ctrl_cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut v2));
+                let mut expected = [0xa5u8; 340];
+                expected[..40].copy_from_slice(&v2[..40]);
+                for _ in 0..2 {
+                    let mut params = [0xa5u8; 340];
+                    assert_eq!(gpu_engines_v2_gsp(g, 2, 3, &mut params), Some(0));
+                    assert_eq!(params, expected);
+                }
+                // the kept answer still has zeros past the list
+                let mut kept = [0x5au8; 340];
+                assert!(g.rm_ctrl_cache.try_get(0x2080, 0x2080_0170, &mut kept));
+                assert_eq!(kept, v2);
+            })
+        });
+    }
+
+    /// GET_VIRTUALIZATION_MODE for a client: GSP-RM's mode word, the host's `isGridBuild` (stock `device_ctrl.c:234`),
+    /// and the caller's padding; nothing else of the kept block reaches the caller.
+    #[test]
+    fn virtualization_mode_takes_the_mode_from_gsp_rm_and_keeps_the_padding() {
+        const GPU: u32 = 1;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                // 580 GSP-RM writes only the mode word: a block it answered keeps whatever was past it
+                let mut reply = [0x5au8; 8];
+                wr(&mut reply, 0, 1);
+                g.rm_ctrl_cache.note_answer(0x0080, 0x0080_0289, None, 0, Some(&mut reply));
+                for grid in [false, true] {
+                    let mut params = [0xa5u8; 8];
+                    assert_eq!(virtualization_mode_gsp(g, 2, 3, grid, &mut params), Some(0));
+                    assert_eq!(params, [1, 0, 0, 0, u8::from(grid), 0xa5, 0xa5, 0xa5]);
+                }
+            })
+        });
+    }
+
+    /// The replies GSP-RM can give to the two controls: a refusal is the caller's status, a successful reply without
+    /// the parameters is `ST_INVALID_STATE` (as `require_copyback` had it before), "not supported" goes to the native
+    /// handler, and none of them reaches the caller's block or is kept.
+    #[test]
+    fn uncached_engines_and_virtualization_mode_keep_the_fallback_of_the_route() {
+        const GPU: u32 = 1;
+        const HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let not_supported = nv_rs_core::rmapi::status::NOT_SUPPORTED.0;
+        let busy = nv_rs_core::rmapi::status::BUSY_RETRY.0;
+        let invalid_state = ST_INVALID_STATE;
+        let control = fw::function::GSP_RM_CONTROL;
+        let reply = |st: u32, mode: u32| {
+            let mut b = [0x5au8; HDR + 8];
+            wr(&mut b, 12, st);
+            wr(&mut b, HDR, mode);
+            b
+        };
+        let (refused, unsupported, short, full) = (reply(busy, 1), reply(not_supported, 1), reply(0, 1), reply(0, 1));
+        let replies: [(u32, &[u8]); 7] = [
+            (control, &refused),
+            (control, &unsupported),
+            (control, &short[..HDR]),
+            (control, &refused),
+            (control, &unsupported),
+            (control, &short[..HDR]),
+            (control, &full),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                for expected in [Some(busy), None, Some(invalid_state)] {
+                    let mut params = [0xa5u8; 340];
+                    assert_eq!(gpu_engines_v2_gsp(g, 2, 3, &mut params), expected);
+                    assert_eq!(params, [0xa5; 340]);
+                }
+                for expected in [Some(busy), None, Some(invalid_state)] {
+                    let mut params = [0xa5u8; 8];
+                    assert_eq!(virtualization_mode_gsp(g, 2, 3, false, &mut params), expected);
+                    assert_eq!(params, [0xa5; 8]);
+                }
+                // The first complete answer is kept: the second call has no reply left to read.
+                for _ in 0..2 {
+                    let mut params = [0xa5u8; 8];
+                    assert_eq!(virtualization_mode_gsp(g, 2, 3, false, &mut params), Some(0));
+                    assert_eq!(params, [1, 0, 0, 0, 0, 0xa5, 0xa5, 0xa5]);
+                }
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 7);
+        });
+    }
+
+    /// Through the route, a client's GET_ENGINES_V2 and GET_VIRTUALIZATION_MODE take from the kept answers only the
+    /// fields stock writes: bytes the kept block carries past them (here 0x5a) never reach a 0xa5-filled caller.
+    #[test]
+    fn the_route_gives_kept_engines_and_virtualization_mode_only_their_fields() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        let gpu = 1u32;
+        let owner = 0x7789u64;
+        let (client, dev, sub) = (0xc1d0_0098u32, 0x0080_0098u32, 0x2080_0098u32);
+        let mut node = Node::new();
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
+                for (parent, object, class) in [(0, client, CLASS_ROOT), (client, dev, 0x80), (dev, sub, 0x2080)] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                let ask = |node: &mut Node, object: u32, cmd: u32, params: &mut [u8]| {
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, object);
+                    wr(&mut top, 8, cmd);
+                    wr(&mut top, 16, 0x1000);
+                    wr(&mut top, 24, params.len() as u32);
+                    let r = pre(node, &mut NoEngine, owner, true, 0x2a, &mut top, params, &mut []);
+                    (r, rd(&top, 28))
+                };
+                // No cached answer and the transport never posted: leave the request to the native provider.
+                for (object, cmd, len) in [(sub, 0x2080_0170, 340), (dev, 0x0080_0289, 8)] {
+                    let mut params = [0xa5u8; 340];
+                    assert_eq!(ask(&mut node, object, cmd, &mut params[..len]), (None, 0));
+                    assert_eq!(params, [0xa5; 340]);
+                }
+                let g = ga10x::get(gpu).unwrap();
+                let mut engines = [0x5au8; 340];
+                wr(&mut engines, 0, 2);
+                wr(&mut engines, 4, 0x1);
+                wr(&mut engines, 8, 0x13);
+                g.rm_ctrl_cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut engines));
+                let mut mode = [0x5au8; 8];
+                wr(&mut mode, 0, 0);
+                g.rm_ctrl_cache.note_answer(0x0080, 0x0080_0289, None, 0, Some(&mut mode));
+                let mut params = [0xa5u8; 340];
+                assert_eq!(ask(&mut node, sub, 0x2080_0170, &mut params), (Some(0), 0));
+                let mut expected = [0xa5u8; 340];
+                expected[..12].copy_from_slice(&engines[..12]);
+                assert_eq!(params, expected);
+                let mut params = [0xa5u8; 8];
+                assert_eq!(ask(&mut node, dev, 0x0080_0289, &mut params), (Some(0), 0));
+                assert_eq!(params, [0, 0, 0, 0, 0, 0xa5, 0xa5, 0xa5]);
+                drop_client(gpu, client);
+            })
+        });
     }
 
     /// With GSP-RM, GET_ENGINES v1 answers by the rules of stock `_nv057801rm` as well.
@@ -18241,7 +19839,7 @@ mod tests {
                 // one notification each had a post refused
                 assert_eq!((first, second), (1, 1));
                 // nothing goes back to the pending semaphore bits for a later pass
-                assert_eq!(g.ev.take_win_sem(), 0);
+                assert_eq!(g.events().take_win_sem(), 0);
             });
         });
         // the first occurrence: A and B once each, C refused; the second: A once, B refused, C (DISABLE) not tried.
@@ -18475,7 +20073,7 @@ mod tests {
         mem: [u8; 256],
         max_mem: [u8; 256],
         on_read_once: Option<fn()>,
-        on_write_once: Option<fn()>,
+        on_write_once: Option<fn(&mut Self)>,
         on_cmpxchg_mut_once: Option<fn(&mut [u8], &mut [u8])>,
         fail_next_write: bool,
         fail_next_cmpxchg: Option<nv_rs_abi::NvStatus>,
@@ -18566,7 +20164,7 @@ mod tests {
             bytes: &[u8],
         ) -> nv_rs_abi::NvStatus {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if self.fail_next_write {
                 self.fail_next_write = false;
@@ -18591,7 +20189,7 @@ mod tests {
             desired: u64,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if let Some(hook) = self.on_cmpxchg_mut_once.take() {
                 hook(&mut self.mem, &mut self.max_mem);
@@ -18625,7 +20223,7 @@ mod tests {
             desired: u32,
         ) -> Result<u32, nv_rs_abi::NvStatus> {
             if let Some(hook) = self.on_write_once.take() {
-                hook();
+                hook(self);
             }
             if let Some(hook) = self.on_cmpxchg_mut_once.take() {
                 hook(&mut self.mem, &mut self.max_mem);
@@ -19360,7 +20958,7 @@ mod tests {
             Some(0)
         );
         os.wr64(0x1001, 0, 10);
-        fn assert_firing_set() {
+        fn assert_firing_set(_: &mut MockSemOs) {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
             if waiters
@@ -19616,7 +21214,7 @@ mod tests {
         unreg[0..8].copy_from_slice(&0u64.to_le_bytes());
         unreg[8..16].copy_from_slice(&50u64.to_le_bytes());
         unreg[16..24].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
-        fn insert_racing_waiter_30() {
+        fn insert_racing_waiter_30(_: &mut MockSemOs) {
             let _guard = FastSemSurfLockGuard::acquire();
             let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
             let mut slot = 0usize;
@@ -19633,7 +21231,7 @@ mod tests {
             waiters[slot].index = 0;
             waiters[slot].wait_val = 30;
             waiters[slot].order = nv_rs_core::rmapi::gpu::next_semsurf_waiter_order();
-            FAST_SEMSURF_THRESHOLD_GEN[0].fetch_add(1, Ordering::AcqRel);
+            fast_semsurf_threshold_gen(904).fetch_add(1, Ordering::AcqRel);
             FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
         }
         os.on_write_once = Some(insert_racing_waiter_30);
@@ -19649,6 +21247,71 @@ mod tests {
             Some(0)
         );
         assert_eq!(os.rd64(0x1001, 16), 30);
+    }
+
+    #[test]
+    fn fast_semsurf_threshold_survives_unregister_through_a_duplicate_handle() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        const CLIENT: u32 = 0xc1d4_0003;
+        const ORIGINAL: u32 = 0x000b_0403;
+        const DUPLICATE: u32 = 0x000b_0404;
+
+        // Two handles of one surface, as after `NV_ESC_RM_DUP_OBJECT`: two table slots, one `semsurf_id` and one
+        // monitored word.
+        let original = FastSemSurf {
+            active: true,
+            same_as_sem: false,
+            is_64bit: true,
+            monitored_fence: true,
+            atomic_pinned: false,
+            client: CLIENT,
+            handle: ORIGINAL,
+            parent: 0x80002,
+            device: 0x80001,
+            semsurf_id: 906,
+            gpu: 0x204,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            max_pages: 0,
+            max_size: 0,
+            slots: 8,
+        };
+        let duplicate = FastSemSurf {
+            handle: DUPLICATE,
+            ..original
+        };
+        assert!(publish_fast_semsurf_entry(&original));
+        assert!(publish_fast_semsurf_entry(&duplicate));
+
+        // `REGISTER_WAITER` for value 30 through the original handle.
+        let mut os = MockSemOs::new();
+        let mut reg = [0u8; 32];
+        reg[8..16].copy_from_slice(&30u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(CLIENT, ORIGINAL, 0x00da_0003, &mut reg, true, &mut os),
+            Some(0)
+        );
+        assert_eq!(os.rd64(0x1001, 16), 30);
+
+        // `UNREGISTER_WAITER` through the original handle finds no waiter left and is about to store `u64::MAX`. Before
+        // it does, the duplicate handle registers a waiter for 25.
+        os.on_write_once = Some(|os| {
+            let mut reg = [0u8; 32];
+            reg[8..16].copy_from_slice(&25u64.to_le_bytes());
+            assert_eq!(
+                fast_semsurf_control_with(CLIENT, DUPLICATE, 0x00da_0003, &mut reg, true, os),
+                Some(0)
+            );
+            assert_eq!(os.rd64(0x1001, 16), 25);
+        });
+        let mut unreg = [0u8; 24];
+        unreg[8..16].copy_from_slice(&30u64.to_le_bytes());
+        assert_eq!(
+            fast_semsurf_control_with(CLIENT, ORIGINAL, 0x00da_0005, &mut unreg, true, &mut os),
+            Some(0)
+        );
+        assert!(os.on_write_once.is_none());
+        assert_eq!(os.rd64(0x1001, 16), 25);
     }
 
     #[test]
@@ -20117,7 +21780,7 @@ mod tests {
             fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
                 status::OK
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> { Ok(()) }
             fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
                 Err(status::NOT_SUPPORTED)
             }
@@ -20161,7 +21824,9 @@ mod tests {
         }
 
         let _test_guard = FastSemSurfTestGuard::acquire();
-        let mut node = std::boxed::Box::new(Node::new());
+        let test_node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test owns this node.
+        let mut node = unsafe { &mut *test_node.node };
         let pci_id = (0x2208u32 << 16) | 0x10de;
         let gpu = Gpu {
             card: CardInfo {
@@ -20518,6 +22183,69 @@ mod tests {
             }
             assert!(!node.classes.has_semsurf_waiters());
         }
+
+        // F. When the GSP-RM session of the GPU ends, each waiter with a kernel callback on it is completed: without an
+        //    error if its value was reached, else with one. One without a callback stays, and so do one on another GPU
+        //    and those the ring has no room for. Those with a callback go when the display module frees the surface.
+        extern "C" fn status_cb(
+            _arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            status: u32,
+        ) {
+            SEM_WAITER_CALLS.fetch_add(1 + (status << 8), Ordering::AcqRel);
+        }
+        let callback_fn = status_cb as *const () as usize as u64;
+        let mut register = |node: &mut Node, wait_val: u64, gpu: u32, callback_fn: u64| {
+            let waiter = SemSurfWaiter { gpu, callback_fn, ..mk_rm_waiter(wait_val, 0) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        };
+        let left = |node: &Node, wait_vals: core::ops::RangeInclusive<u64>| {
+            let waits = |&v: &u64| node.classes.oldest_semsurf_waiter_order(client, rec.id, 0, v, 0).is_some();
+            wait_vals.filter(waits).count()
+        };
+        // SAFETY: a switch of the test fixture for this thread: every read of a semaphore answers 6_000.
+        unsafe { nv_rs_test_fake_sem_memory(true, 6_000) };
+        register(&mut node, 7_000, rec.gpu, 0);
+        register(&mut node, 7_001, rec.gpu + 1, callback_fn);
+        const LOST: u32 = 1 + (0x59 << 8);
+        for (room, calls, kept) in [(1024, 1 + 11 * LOST, 0), (3, 1 + 2 * LOST, 9), (0, 0, 12)] {
+            for wait_val in 6_000..=6_011 {
+                register(&mut node, wait_val, rec.gpu, callback_fn);
+            }
+            fill_semsurf_kcb(room);
+            // SAFETY: the test owns the node, which is the global one; no reference into it is held during the call.
+            unsafe { crate::rmapi_node::on_gsp_gpu_teardown(rec.gpu, true) };
+            kcb.dispatch();
+            assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), calls, "room {room}");
+            assert_eq!(left(&node, 6_000..=6_011), kept, "room {room}");
+            assert_eq!(left(&node, 7_000..=7_001), 2);
+            for other in [0x105, 0x102] {
+                drop_semsurf_callbacks(&mut node, client, other);
+                assert_eq!(left(&node, 6_000..=6_011), kept, "another surface, or the subdevice");
+            }
+            drop_semsurf_callbacks(&mut node, client, if room == 3 { client } else { 0x104 });
+            assert_eq!(left(&node, 6_000..=6_011), 0);
+            assert_eq!(left(&node, 7_000..=7_001), 1, "only the one without a callback");
+            register(&mut node, 7_001, rec.gpu + 1, callback_fn);
+        }
+        // SAFETY: as above
+        unsafe { nv_rs_test_fake_sem_memory(false, 0) };
+
+        // A wait that is reached only by a chain of 100 advances, each registered before the one that leads to it.
+        let mut wait = |node: &mut Node, wait_val: u64, new_val: u64, callback_fn: u64| {
+            let waiter = SemSurfWaiter { callback_fn, ..mk_rm_waiter(wait_val, new_val) };
+            assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        };
+        wait(&mut node, 8_100, 0, callback_fn);
+        for value in (8_000..8_100).rev() {
+            wait(&mut node, value, value + 1, 0);
+        }
+        assert_eq!(node.classes.write_semsurf_value(&rec, 0, 8_000, &mut rm_os), Ok(()));
+        end_rm_semsurf_callbacks(&mut node, rec.gpu, &mut rm_os);
+        kcb.dispatch();
+        assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), 1, "completed, without an error");
     }
 
     std::thread_local! {
@@ -20587,6 +22315,62 @@ mod tests {
         EVENTS_LATER_CALLS.with(|n| n.replace(0))
     }
 
+    /// A mapping whose unmap was not confirmed keeps its pages, and its address, when its GPU then ends without a
+    /// confirmed stop. The free of any object retries all such unmaps, also one of a client that never used that GPU.
+    #[test]
+    fn a_quarantined_gpu_keeps_the_mappings_whose_unmap_was_not_confirmed() {
+        use crate::gsp_bringup::{
+            mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
+        };
+        let _guard = test_quarantine_lock();
+        let (gpu, other) = (0xd31, 0xd32);
+        for (space_pdb, space_id) in [(0x10_0000, 5), (0, 0)] {
+            for quarantined in [other, gpu] {
+                reset_native_quarantine_for_test();
+                mark_native_quarantine_for_test(quarantined);
+                let mut node = Node::new();
+                let unconfirmed = nv_rs_core::rmapi::gpu::DmaMapRecord {
+                    client: 0,
+                    dma: 0,
+                    memory: 0,
+                    resolved_mem: 0,
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    va: 0x20_0000,
+                    size: 0x1000,
+                    phys_gpu: gpu,
+                    phys_size: 0x1000,
+                    phys_backing: None,
+                    pending_cleanup: true,
+                    hw_mapped: true,
+                    mem_mapper_cleanup: false,
+                    dma_sparse: false,
+                };
+                node.classes.record_dma_map(unconfirmed).unwrap();
+                nv_rs_core::rmapi::gpu::Bound {
+                    classes: &mut node.classes,
+                    gpus: &mut node.gpus,
+                    os: &mut nv_rs_core::rmapi::memory::NoOs,
+                    engine: &mut crate::rmapi_engine::LiveEnginePool::new(),
+                    nested: &mut [],
+                }
+                .drain_pending_unmap_cleanups();
+                // a new mapping at the address shows whether the old one is still held
+                let new = nv_rs_core::rmapi::gpu::DmaMapRecord {
+                    client: 0xc1d0_0031,
+                    dma: 0x50a0_0031,
+                    memory: 0x0040_0031,
+                    resolved_mem: 0x0040_0031,
+                    pending_cleanup: false,
+                    ..unconfirmed
+                };
+                assert_eq!(node.classes.record_dma_map(new).is_err(), quarantined == gpu, "{space_pdb:x}");
+            }
+        }
+        reset_native_quarantine_for_test();
+    }
+
     /// A native free whose dependants included context DMAs (a memory object's) clears their display
     /// bindings: a binding whose context DMA is neither in the class table nor a host-only modeset
     /// record goes, while a live context DMA's binding and another client's stay.
@@ -20598,36 +22382,105 @@ mod tests {
         let mut node = Node::new();
         insert_test_ctxdma(&mut node.classes, client, gpu, live);
         insert_test_ctxdma(&mut node.classes, other, gpu, gone);
-        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
-        let flush_reply = [0u8; CTRL_HDR];
-        let bound = crate::ga10x_gsp::with_test_rm_replies(
-            &[(fw::function::GSP_RM_CONTROL, &flush_reply)],
-            |gsp| {
-                ga10x::with_test_control_gpu(gpu, gsp, || {
-                    let g = ga10x::get(gpu).unwrap();
-                    g.mem.zero_fb = true;
-                    g.mem.flush_mode = fw::SysmembarFlush::GspControl;
-                    g.disp_instmem_pa = 0x10_0000;
-                    for (i, (c, h)) in [(client, live), (client, gone), (other, gone)]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        g.disp_binds[i] = crate::ga10x::DispInstBind {
-                            used: true,
-                            client: c,
-                            ctxdma: h,
-                            chn_num: 1,
-                            hash_slot: i as u16,
-                            inst_32b_idx: i as u16,
-                        };
-                    }
-                    g.disp_binds_hi = 3;
-                    unbind_freed_ctxdmas(g, &node, client);
-                    [g.disp_binds[0].used, g.disp_binds[1].used, g.disp_binds[2].used]
-                })
-            },
-        );
+        let binds = [(client, live), (client, gone), (other, gone)];
+        let bound = with_test_disp_binds(gpu, &binds, true, || {
+            unbind_freed_ctxdmas(ga10x::get(gpu).unwrap(), &node, client);
+        });
         assert_eq!(bound, [true, false, true]);
+    }
+
+    /// Runs `run` on a GPU whose display has the bindings `binds` of `(client, context DMA)`; it needs one FB flush if
+    /// `flushes`, else none. Returns which of the bindings are left.
+    fn with_test_disp_binds(gpu: u32, binds: &[(u32, u32)], flushes: bool, run: impl FnOnce()) -> std::vec::Vec<bool> {
+        let flush = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        let replies = [(fw::function::GSP_RM_CONTROL, &flush[..])];
+        crate::ga10x_gsp::with_test_rm_replies(&replies[..usize::from(flushes)], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.mem.zero_fb = true;
+                g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                g.disp_instmem_pa = 0x10_0000;
+                for (i, &(client, ctxdma)) in binds.iter().enumerate() {
+                    g.disp_binds[i] = crate::ga10x::DispInstBind {
+                        used: true,
+                        client,
+                        ctxdma,
+                        chn_num: 1,
+                        hash_slot: i as u16,
+                        inst_32b_idx: i as u16,
+                    };
+                    disp_bind_track_mark(gpu, client);
+                }
+                g.disp_binds_hi = binds.len() as u16;
+                run();
+                disp_bind_track_remove_gpu(gpu);
+                let g = ga10x::get(gpu).unwrap();
+                g.disp_binds[..binds.len()].iter().map(|b| b.used).collect()
+            })
+        })
+    }
+
+    /// A free of memory, or of a context DMA, unbinds that context DMA from the display before the native free, which
+    /// gives the memory back. Not one of other memory, and none for a free that the native path refuses: of another
+    /// owner, on a device node, or from the heap of a guest.
+    #[test]
+    fn a_context_dma_is_unbound_before_its_memory_goes() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
+        let (gpu, owner, client) = (0xd08, 0x9997, 0xc1d0_0080);
+        let (memory, other_memory) = (0x5c00_0d01, 0x5c00_0d02);
+        let (ctxdma, other_ctxdma) = (0x5c00_0c11, 0x5c00_0c12);
+        let mut node = Node::new();
+        let caller = Caller { owner, pid: 0, admin: false, gpu_access: 1, pinned: false };
+        let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+        assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects).0, 0);
+        for (handle, names) in [(memory, ctxdma), (other_memory, other_ctxdma)] {
+            let backing = Backing::Video { offset: 0, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0 };
+            let object =
+                Object { client, handle, gpu, size: 0x1000, backing, p2p: 0, device_read_only: false, duped: false };
+            node.classes.memory.insert(object).unwrap();
+            insert_test_entry(&mut node.classes, client, gpu, names, nv_rs_core::rmapi::gpu::Kind::ContextDma, handle);
+            node.classes.rebind_copied_context_dma(client, names);
+            assert_eq!(node.classes.context_dma_memory(client, names), Some(handle));
+        }
+        let mirror = Mirror { gpu, owner, client, parent: client, object: memory, class: 0x40, ..EMPTY };
+        let rm_free = |object| {
+            let mut top = std::vec![0u8; 0x10];
+            (wr(&mut top, 0, client), wr(&mut top, 4, client), wr(&mut top, 8, object));
+            (0x29, top)
+        };
+        let vid_heap = |function, handle_at, guest_heap| {
+            let mut top = std::vec![0u8; 0xb8];
+            let words = [(0, client), (4, client), (8, function), (0x10, guest_heap), (0x30, 1), (handle_at, memory)];
+            words.into_iter().for_each(|(at, value)| wr(&mut top, at, value));
+            (0x4a, top)
+        };
+        let (gone, stays, all) = ([false, true], [true, false], [true, true]);
+        for (i, (caller, control_node, (escape, mut top), mirrored, left)) in [
+            (owner, true, rm_free(memory), false, gone),
+            (owner, true, rm_free(memory), true, gone),
+            (owner, true, rm_free(ctxdma), false, gone),
+            (owner, true, rm_free(other_memory), false, stays),
+            (owner, true, vid_heap(3, 0x2c, 0), false, gone),
+            (owner, true, vid_heap(20, 0x28, 0), false, gone),
+            (owner + 1, true, rm_free(memory), false, all),
+            (owner, false, rm_free(memory), false, all),
+            (owner, false, vid_heap(3, 0x2c, 0), false, all),
+            (owner, true, vid_heap(3, 0x2c, 1), false, all),
+            (owner, true, vid_heap(20, 0x28, 1), false, all),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(!mirrored || add(mirror));
+            let bound = with_test_disp_binds(gpu, &[(client, ctxdma), (client, other_ctxdma)], left != all, || {
+                let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+                let answer = pre(&mut node, &mut engine, caller, control_node, escape, &mut top, &mut [], &mut []);
+                assert_eq!(answer, None, "{i}");
+            });
+            drop_client(gpu, client);
+            assert_eq!(bound, left, "{i}");
+        }
     }
 
     fn insert_test_ctxdma<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
@@ -20636,7 +22489,7 @@ mod tests {
         gpu: u32,
         handle: u32,
     ) -> u64 {
-        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma);
+        insert_test_entry(classes, client, gpu, handle, nv_rs_core::rmapi::gpu::Kind::ContextDma, 0);
         classes.context_dma_object_id(client, handle).unwrap()
     }
 
@@ -20646,6 +22499,7 @@ mod tests {
         gpu: u32,
         handle: u32,
         kind: nv_rs_core::rmapi::gpu::Kind,
+        instance: u32,
     ) {
         classes
             .insert_entry(nv_rs_core::rmapi::gpu::Entry {
@@ -20654,7 +22508,7 @@ mod tests {
                 parent: client,
                 kind,
                 gpu_id: gpu,
-                instance: 0,
+                instance,
                 cache_instance: None,
                 watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
                 va_mode: 0,
@@ -20667,7 +22521,7 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
-                ctxdma_memory_id: 0,
+                ctxdma_memory_id: u32::from(instance != 0),
                 is_notifier: false,
                 resource_locks: [0; 3],
             })
@@ -20685,7 +22539,7 @@ mod tests {
         let mut node = Node::new();
         // the armed sources are subdevices of the GPU ([`notify_subdevices`] posts only those)
         for (c, h) in [(client, sub), (other, other_sub)] {
-            insert_test_entry(&mut node.classes, c, gpu, h, nv_rs_core::rmapi::gpu::Kind::Subdevice);
+            insert_test_entry(&mut node.classes, c, gpu, h, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
         }
         for (c, fd, f) in [(client, 20u32, file), (other, 21, other_file)] {
             let mut esc = [0u8; 16];
@@ -21002,9 +22856,9 @@ mod tests {
                     take_posted_event_data(),
                     std::vec![(os_file_idx0_data, 0xe000_0006, 0, 0, 0)]
                 );
-                assert!(g.ev.has_pending_kcb());
+                assert!(g.events().has_pending_kcb());
                 assert_eq!(take_events_later_calls(), 1);
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
                 assert_eq!(
                     kcb_fired[0].load(core::sync::atomic::Ordering::Relaxed),
                     0xe000_0005
@@ -21013,7 +22867,7 @@ mod tests {
                     kcb_fired[1].load(core::sync::atomic::Ordering::Relaxed),
                     ctxdma
                 );
-                assert!(!g.ev.has_pending_kcb());
+                assert!(!g.events().has_pending_kcb());
 
                 // Repeated error-notifier notifications queue distinct data-bearing records
                 // without coalescing.
@@ -21048,7 +22902,7 @@ mod tests {
                 );
                 let _ = take_posted_files();
                 let _ = take_events_later_calls();
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
 
                 // Queue admission failure (OOM or full event queue) must report ST_NO_MEMORY
                 // while still delivering to sibling listeners.
@@ -21066,7 +22920,7 @@ mod tests {
                 assert_eq!(take_posted_files(), std::vec![os_file_idx0]);
                 assert!(take_posted_event_data().is_empty());
                 let _ = take_events_later_calls();
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
 
                 // FIFO trigger path passes data = 0 to CLASS_KERNEL_CALLBACK_EX.
                 let kcb_event = node
@@ -21089,7 +22943,7 @@ mod tests {
                     &mut ring_full,
                     &mut queued,
                 ));
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
                 assert_eq!(
                     kcb_fired[1].load(core::sync::atomic::Ordering::Relaxed),
                     0
@@ -21113,7 +22967,7 @@ mod tests {
                 );
                 assert!(take_posted_files().is_empty());
                 assert!(take_posted_event_data().is_empty());
-                assert!(!g.ev.has_pending_kcb());
+                assert!(!g.events().has_pending_kcb());
                 assert_eq!(take_events_later_calls(), 0);
 
                 // End-to-end pre() path on a channel with missing notifier (err_pa == 0) must fail
@@ -21156,7 +23010,7 @@ mod tests {
                 );
                 assert_eq!(rd(&top, 28), ST_OBJECT_NOT_FOUND);
                 assert!(take_posted_files().is_empty());
-                assert!(!g.ev.has_pending_kcb());
+                assert!(!g.events().has_pending_kcb());
                 assert_eq!(take_events_later_calls(), 0);
                 drop_client(gpu, client);
             });
@@ -21247,7 +23101,7 @@ mod tests {
                     for &pm in &modeset_out[..count] {
                         crate::ga10x_events::dispatch_one_modeset(pm);
                     }
-                    if !has_deferred_kcbs(gpu) && !g.ev.has_pending_kcb() {
+                    if !has_deferred_kcbs(gpu) && !g.events().has_pending_kcb() {
                         break;
                     }
                 }
@@ -21384,7 +23238,7 @@ mod tests {
                 assert!(!has_deferred_kcbs(gpu_a));
 
                 assert!(flush_deferred_kcbs(g_a, gpu_a));
-                g_a.ev.dispatch_kernel_cbs();
+                g_a.events().dispatch_kernel_cbs();
                 assert_eq!(fired_cross.load(core::sync::atomic::Ordering::Relaxed), 0);
                 assert_eq!(
                     fired_same.load(core::sync::atomic::Ordering::Relaxed),
@@ -21496,7 +23350,7 @@ mod tests {
                 );
 
                 assert!(flush_deferred_kcbs(g, gpu_id));
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
                 assert_eq!(explicit_static.load(Ordering::Relaxed), 2);
                 assert_eq!(irq_counter.load(Ordering::Relaxed), 1);
 
@@ -21514,9 +23368,9 @@ mod tests {
                 assert!(defer_kcb_or_grow(gpu_id, cb_ov));
 
                 while !flush_deferred_kcbs(g, gpu_id) {
-                    g.ev.dispatch_kernel_cbs();
+                    g.events().dispatch_kernel_cbs();
                 }
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
                 assert_eq!(filler_counter.load(Ordering::Relaxed), DEFERRED_KCB_CAP as u32);
                 assert_eq!(explicit_ov.load(Ordering::Relaxed), 2);
                 purge_deferred_kcbs_gpu(gpu_id);
@@ -21979,6 +23833,165 @@ mod tests {
         (handled, rd(&top, 28))
     }
 
+    /// `HEAP_RECLAIMABLE` (0x44) of `FB_GET_INFO` under a driver profile is the size of the shrinkable page pools,
+    /// answered without a GSP-RM control: alone, in `cuMemGetInfo`'s request (with the cached 0x10) and through v1.
+    /// 580.178.04 has no such index and leaves it to GSP-RM.
+    #[test]
+    fn fb_info_heap_reclaimable_is_the_page_pools_without_gsp_rm() {
+        // `nv_rs_rmapi_reclaimable_pool_pages` of tests/kernel-unit/ffi.c, 4 KiB pages
+        const POOL_KIB: u32 = 0x1230 * 4;
+        let (gpu, owner, client, subdev) = (1u32, 0x7791u64, 0xc1e0_0f02u32, 0x2080_0f02u32);
+        let list = |indices: &[u32]| {
+            let mut p = [0u8; 1028];
+            wr(&mut p, 0, indices.len() as u32);
+            for (i, &idx) in indices.iter().enumerate() {
+                wr(&mut p, 4 + i * 8, idx);
+                wr(&mut p, 8 + i * 8, 0xdead_beef);
+            }
+            p
+        };
+        // the transport fails the test when a control is sent
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            gsp.gmc = true;
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.host_page_size = 0x1000;
+                g.mem.client_base = 0x0600_0000;
+                g.mem.client_last = 0x0600_0000 + (1u64 << 30) - 1;
+                g.rm_ctrl_cache
+                    .note_answer(0x2080, 0x2080_1303, None, 0, Some(&mut list(&[0x10])));
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let mut node = Node::new();
+                let mut ask = |cmd, params: &mut [u8], nested: &mut [u8]| {
+                    control_through_pre(&mut node, (client, owner), subdev, cmd, params, nested)
+                };
+                let mut alone = list(&[0x44]);
+                assert_eq!(ask(0x2080_1303, &mut alone, &mut []), (Some(0), 0));
+                assert_eq!(rd(&alone, 8), POOL_KIB);
+                let mut cuda = list(&[0x16, 0x44, 0x09, 0x10]);
+                assert_eq!(ask(0x2080_1303, &mut cuda, &mut []), (Some(0), 0));
+                assert_eq!(
+                    [8, 16, 24, 32].map(|at| rd(&cuda, at)),
+                    [1 << 20, POOL_KIB, 1 << 20, 0xdead_beef]
+                );
+                let mut v1 = [0u8; 16];
+                wr(&mut v1, 0, 1);
+                wr(&mut v1, 8, 0x1000); // a list pointer; the list is in `nested`
+                let mut nested = [0u8; 8];
+                wr(&mut nested, 0, 0x44);
+                assert_eq!(ask(0x2080_1301, &mut v1, &mut nested), (Some(0), 0));
+                assert_eq!(rd(&nested, 4), POOL_KIB);
+                drop_client(gpu, client);
+            })
+        });
+        with_dyn_bar1_test_gpu(|g, node| {
+            let host = fb_info_host_indices(g);
+            assert!(!g.gmc() && !host(0x44) && host(0x1d));
+            let mut r580 = list(&[0x44]);
+            patch_fb_info_v2_heap(g, node, gpu, &mut r580).unwrap();
+            assert_eq!(rd(&r580, 8), 0xdead_beef);
+        });
+    }
+
+    /// `FIFO_GET_USERD_LOCATION` on the 580 firmware: past Turing a caller served R620 or later gets 620's NOT_SUPPORTED
+    /// (620.85.02 `g_subdevice_nvoc.c:14725-14734`) without a GSP-RM control and with its block untouched; on Turing,
+    /// and for a 580 caller, the request goes to 580 GSP-RM as before.
+    #[test]
+    fn userd_location_is_not_supported_past_turing_for_r620_callers_on_580_gsp_rm() {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        for arch in [ArchFamily::Ampere, ArchFamily::Ada, ArchFamily::Hopper, ArchFamily::Blackwell2] {
+            assert_eq!(userd_location_r620_on_580(|| Some(620), Some(arch)), Some(0x56));
+            assert_eq!(userd_location_r620_on_580(|| Some(630), Some(arch)), Some(0x56));
+            for major in [Some(580), None, Some(595), Some(615)] {
+                assert_eq!(userd_location_r620_on_580(|| major, Some(arch)), None);
+            }
+        }
+        assert_eq!(userd_location_r620_on_580(|| panic!("release asked"), Some(ArchFamily::Turing)), None);
+
+        // through `pre`: a GA102's request of the 620 file is answered without GSP-RM; the 580 file's, and a Turing
+        // GPU's of the 620 file, reach the RPC (which fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_110du32, 0xc1e0_110du32, 0x2080_110du32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        let mut node = Node::new();
+        let (r620, r580) = (0x7110_0620u64, 0x7110_0580u64);
+        negotiate(&mut node, r620, b"620.85.02");
+        negotiate(&mut node, r580, b"580.178.04");
+        for (boot42, owner, expected) in [
+            (0x1720_00a1, r620, (Some(0), 0x56)),
+            (0x1720_00a1, r580, (None, 0)),
+            (0x1620_00a1, r620, (None, 0)),
+        ] {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, boot42);
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let mut p = [0xa5u8; 8];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::ctrl_ext7::CMD_SUBDEV_110D,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "boot42 {boot42:#x}, file {owner:#x}");
+                    assert_eq!(p, [0xa5u8; 8], "the block is not copied back");
+                    drop_client(gpu, client);
+                })
+            });
+        }
+    }
+
+    /// BIOS_GET_SKU_INFO from 580 GSP-RM: an R620+ caller gets stock 620's zero padding (bytes 18..20, 42..44) and its
+    /// fields untouched; an R580 caller, or one with no release, keeps 580 GSP-RM's answer with its own padding.
+    #[test]
+    fn bios_sku_info_padding_follows_the_caller_release() {
+        let reply = {
+            let mut p = [0xa5u8; 48];
+            for (i, b) in p.iter_mut().enumerate() {
+                if !(18..20).contains(&i) && !(42..44).contains(&i) {
+                    *b = i as u8;
+                }
+            }
+            p
+        };
+        for major in [Some(620), Some(630)] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            let mut expected = reply;
+            expected[18..20].fill(0);
+            expected[42..44].fill(0);
+            assert_eq!(p, expected, "{major:?}");
+        }
+        for major in [Some(580), Some(615), None] {
+            let mut p = reply;
+            bios_sku_info_r620_on_580(|| major, &mut p);
+            assert_eq!(p, reply, "{major:?}");
+        }
+    }
+
     /// 580 GSP-RM's `0x9096_0106` answer is rewritten to 620 GSP-RM's only for an R620 caller on the 580 firmware, only
     /// for a successful reply of the ZBC class, and the caller's version is not looked up for any other control.
     #[test]
@@ -22014,6 +24027,88 @@ mod tests {
         assert_eq!(run(true, false, 0x9096, 0x9096_0107, &ok, 2), (1, 15, 2));
         let mut p = reply(2);
         rewrite_r620_reply_on_580(|| panic!("version looked up"), false, 0x2080, 0x2080_0102, &ok, &mut p);
+    }
+
+    /// `GPU_GET_GID_INFO` on the 580 firmware: a caller served R620 or later gets stock 620's MODE check (620.85.02
+    /// `subdevice_ctrl_gpu_kernel.c:3727-3738`) without a GSP-RM control and with its block untouched; a 580 caller's
+    /// request goes to 580 GSP-RM, which does not read MODE, as before.
+    #[test]
+    fn gid_info_mode_check_follows_the_caller_release_on_580_gsp_rm() {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        let with_flags = |flags: u32| {
+            let mut p = [0u8; 268];
+            wr(&mut p, 4, flags);
+            p
+        };
+        let ga102 = Some(ArchFamily::Ampere);
+        let r620 = || Some(620);
+        // MODE GPU: 620 answers as 580 (GSP-RM's GID); the release is not asked
+        for flags in [0, 2, 4, 0xffff_ffc7] {
+            let p = with_flags(flags);
+            assert_eq!(gid_info_r620_on_580(|| panic!("release asked"), ga102, &p), None);
+        }
+        // MODE UGPU: INVALID_FLAGS for a TYPE other than SHA1, else NOT_SUPPORTED below Blackwell
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x0c)), Some(0x29));
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x08)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(0x0a)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Turing), &with_flags(0x08)), Some(0x56));
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Blackwell2), &with_flags(0x08)), None);
+        assert_eq!(gid_info_r620_on_580(r620, Some(ArchFamily::Blackwell2), &with_flags(0x0c)), Some(0x29));
+        // any other MODE: INVALID_PARAMETER, the sweep's all-0xa5 block (MODE 4) included
+        for mode in 2..8u32 {
+            assert_eq!(gid_info_r620_on_580(r620, ga102, &with_flags(mode << 3)), Some(0x3b));
+        }
+        assert_eq!(gid_info_r620_on_580(|| Some(630), ga102, &[0xa5; 268]), Some(0x3b));
+        // a 580 caller, an unknown release and one between 580 and 620 keep 580 GSP-RM's answer
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(gid_info_r620_on_580(|| major, ga102, &[0xa5; 268]), None);
+        }
+
+        // through `pre`: the 620 file's request is answered without GSP-RM, the 580 file's reaches the RPC (which
+        // fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_0f14u32, 0xc1e0_0f14u32, 0x2080_0f14u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x7914_0620u64, &b"620.85.02"[..], (Some(0), 0x3b)),
+                    (0x7914_0580u64, &b"580.178.04"[..], (None, 0)),
+                ] {
+                    let client = client + owner as u32 % 2;
+                    let subdev = subdev + owner as u32 % 2;
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = [0xa5u8; 268];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::r620_translate::CMD_GPU_GET_GID_INFO,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "{}", core::str::from_utf8(version).unwrap());
+                    if got.0.is_some() {
+                        assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    }
+                    drop_client(gpu, client);
+                }
+            })
+        });
     }
 
     /// `0x0080_1806` takes every field from GSP-RM but `vaRangeLo`, which is stock CPU-RM's: 1 MiB for `hVASpace` 0
@@ -22141,6 +24236,68 @@ mod tests {
                 assert_eq!(ask(&mut node, duplicate, 0), 0x400_0000);
                 drop_client(gpu, client);
             });
+        });
+    }
+
+    /// `BIF_GET_DATA` on the 580 firmware: a caller served R620 or later gets 620 CPU-RM's `paramSize` check
+    /// (620.85.02 `kernel_bif.c:1769-1772`) without a GSP-RM control and with its block untouched; a request that passes
+    /// it, and every request of a 580 caller, goes to 580 GSP-RM as before.
+    #[test]
+    fn bif_get_data_param_size_check_follows_the_caller_release_on_580_gsp_rm() {
+        let with_size = |size: u32| {
+            let mut p = [0xa5u8; 268];
+            wr(&mut p, 264, size);
+            p
+        };
+        assert_eq!(bif_get_data_r620_on_580(|| Some(620), &[0xa5; 268]), Some(0x1f));
+        assert_eq!(bif_get_data_r620_on_580(|| Some(630), &with_size(33)), Some(0x1f));
+        for major in [Some(580), None, Some(595), Some(615)] {
+            assert_eq!(bif_get_data_r620_on_580(|| major, &[0xa5; 268]), None);
+        }
+        assert_eq!(bif_get_data_r620_on_580(|| panic!("release asked"), &with_size(32)), None);
+
+        // through `pre`: the 620 file's request is answered without GSP-RM, the 580 file's reaches the RPC (which
+        // fails with ENODEV here, so `pre` returns `None`)
+        let (gpu, client, subdev) = (0x0007_3b01u32, 0xc1e0_3b01u32, 0x2080_3b01u32);
+        let negotiate = |node: &mut Node, owner: u64, version: &[u8]| {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(owner, &mut request), 0);
+        };
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let mut node = Node::new();
+                for (owner, version, expected) in [
+                    (0x73b0_0620u64, &b"620.85.02"[..], (Some(0), 0x1f)),
+                    (0x73b0_0580u64, &b"580.178.04"[..], (None, 0)),
+                ] {
+                    assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    negotiate(&mut node, owner, version);
+                    let mut p = [0xa5u8; 268];
+                    let got = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        nv_rs_core::rmapi::r620_translate::CMD_BIF_GET_DATA,
+                        &mut p,
+                        &mut [],
+                    );
+                    assert_eq!(got, expected, "{}", core::str::from_utf8(version).unwrap());
+                    if got.0.is_some() {
+                        assert!(p.iter().all(|&b| b == 0xa5), "the block is not copied back");
+                    }
+                    drop_client(gpu, client);
+                }
+            })
         });
     }
 
@@ -22578,9 +24735,9 @@ mod tests {
                     callback_arg: h_keep as u64,
                     ..cb_cancel
                 };
-                assert!(g.ev.queue_kernel_cb(cb_cancel));
+                assert!(g.events().queue_kernel_cb(cb_cancel));
                 kcb_track_add(gpu_active, client, h_cancel);
-                assert!(g.ev.queue_kernel_cb(cb_keep));
+                assert!(g.events().queue_kernel_cb(cb_keep));
                 kcb_track_add(gpu_active, client, h_keep);
 
                 assert!(!kcb_may_exist_gpu(gpu_inactive, client, h_cancel));
@@ -22593,7 +24750,7 @@ mod tests {
                 assert!(kcb_may_exist_gpu(gpu_active, client, h_keep));
 
                 // Dispatching GPU B's ring invokes only the surviving callback (`h_keep`), never `h_cancel`.
-                g.ev.dispatch_kernel_cbs();
+                g.events().dispatch_kernel_cbs();
                 assert_eq!(FIRED.load(Ordering::SeqCst), 1);
                 assert_eq!(LAST_ARG.load(Ordering::SeqCst), h_keep as usize);
 
@@ -22698,7 +24855,7 @@ mod tests {
                     ev_data_words: 0,
                 };
                 assert_eq!(
-                    defer_kcb_inner(gpu, Some(&g.ev), cb, false, false),
+                    defer_kcb_inner(gpu, Some(g.events()), cb, false, false),
                     KcbQueueOutcome::Queued
                 );
                 assert!(has_deferred_kcbs(gpu));
@@ -22707,7 +24864,7 @@ mod tests {
                 assert!(!has_deferred_kcbs(gpu));
                 assert!(kcb_may_exist_gpu(gpu, client, h_ev));
 
-                g.ev.cancel_kernel_cb(client, h_ev);
+                g.events().cancel_kernel_cb(client, h_ev);
                 kcb_track_remove_all_gpu(gpu);
             });
         });
@@ -22716,6 +24873,7 @@ mod tests {
     #[test]
     fn semsurf_kcb_cancel_scoped_and_gpu_unpublish_notifies_armed_waiters() {
         use core::sync::atomic::{AtomicU32, Ordering};
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
         let _serial = FastSemSurfTestGuard::acquire();
 
         static FIRED_ARG: AtomicU32 = AtomicU32::new(0);
@@ -22778,30 +24936,67 @@ mod tests {
             max_size: 4096,
             slots: 128,
         };
-        assert!(publish_fast_semsurf_entry(&surf));
         let kcb: [u64; 2] = [record_cb as *const () as usize as u64, 0xcc];
         let mut reg = [0u8; 32];
-        reg[0..8].copy_from_slice(&0u64.to_le_bytes());
-        reg[8..16].copy_from_slice(&50u64.to_le_bytes());
-        reg[16..24].copy_from_slice(&0u64.to_le_bytes());
-        reg[24..32].copy_from_slice(&(kcb.as_ptr() as usize as u64).to_le_bytes());
-        assert_eq!(
-            fast_semsurf_control_with(0xc1d9_0002, 0x000b_0902, 0x00da_0003, &mut reg, false, &mut os),
-            Some(0)
-        );
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
-        TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
-        FIRED_COUNT.store(0, Ordering::Release);
-        FIRED_ARG.store(0, Ordering::Release);
-        FIRED_STATUS.store(0, Ordering::Release);
+        wr(&mut reg, 8, 50);
+        wr64(&mut reg, 24, kcb.as_ptr() as usize as u64);
+        let mut arm = |os: &mut MockSemOs| {
+            FIRED_COUNT.store(0, Ordering::Release);
+            assert!(publish_fast_semsurf_entry(&surf));
+            assert_eq!(fast_semsurf_control_with(surf.client, surf.handle, 0x00da_0003, &mut reg, false, os), Some(0));
+            assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 1);
+        };
+        // With an error only if the value was not reached, and the event pass is started for the callback. The
+        // unpublish queues the first two: the value of the first was not reached, and the pump finds no room for the
+        // second. The third one the pump queues itself, which the test build only counts.
+        for (value, ring_full, status) in [(49u64, true, 0x59), (50, true, 0), (50, false, 0)] {
+            os.wr64(0x1001, 0, 0);
+            arm(&mut os);
+            os.wr64(0x1001, 0, value);
+            TEST_RM_ENGINE_EVENTS_KICKS.store(0, Ordering::Release);
+            TEST_QUEUED_KCBS.store(0, Ordering::Release);
+            TEST_FORCE_KCB_FULL.store(ring_full, Ordering::Release);
+            unpublish_fast_semsurf_gpu_with(0x303, &mut os);
+            TEST_FORCE_KCB_FULL.store(false, Ordering::Release);
+            assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
+            assert!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire) >= 1, "{value} {ring_full}");
+            crate::ga10x_events::SEMSURF_KCB.dispatch();
+            assert_eq!(FIRED_COUNT.load(Ordering::Acquire), u32::from(ring_full));
+            assert_eq!(TEST_QUEUED_KCBS.load(Ordering::Acquire), u32::from(!ring_full));
+            assert_eq!(FIRED_ARG.load(Ordering::Acquire), 0xcc);
+            assert_eq!(FIRED_STATUS.load(Ordering::Acquire), status, "{value}");
+        }
 
-        unpublish_fast_semsurf_gpu(0x303);
-        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 0);
-        assert!(TEST_RM_ENGINE_EVENTS_KICKS.load(Ordering::Acquire) >= 1);
+        // A wait that is reached only by a chain of advances, each registered before the one that leads to it.
+        os.wr64(0x1001, 0, 0);
+        arm(&mut os);
+        let mut advance = [0u8; 32];
+        for value in (43..50u64).rev() {
+            wr64(&mut advance, 8, value);
+            wr64(&mut advance, 16, value + 1);
+            let st = fast_semsurf_control_with(surf.client, surf.handle, 0x00da_0003, &mut advance, false, &mut os);
+            assert_eq!(st, Some(0));
+        }
+        os.wr64(0x1001, 0, 43);
+        TEST_QUEUED_KCBS.store(0, Ordering::Release);
+        unpublish_fast_semsurf_gpu_with(0x303, &mut os);
         crate::ga10x_events::SEMSURF_KCB.dispatch();
-        assert_eq!(FIRED_COUNT.load(Ordering::Acquire), 1);
-        assert_eq!(FIRED_ARG.load(Ordering::Acquire), 0xcc);
-        assert_eq!(FIRED_STATUS.load(Ordering::Acquire), 0x0000_0059);
+        assert_eq!((TEST_QUEUED_KCBS.load(Ordering::Acquire), FIRED_COUNT.load(Ordering::Acquire)), (1, 0));
+
+        // The display module frees the surface or its client after that, when RM no longer has the surface, and then
+        // releases the waiter: the callback must not come any more.
+        let _node = crate::rmapi_node::test_rmapi_node();
+        os.wr64(0x1001, 0, 0);
+        for freed in [surf.handle, surf.client] {
+            arm(&mut os);
+            unpublish_fast_semsurf_gpu_with(0x303, &mut os);
+            // opcode 0 (free), then NVOS00 from +8: hRoot, hObjectParent, hObjectOld, status
+            let mut op = [0u32, 0, surf.client, surf.parent, freed, 0];
+            // SAFETY: `op` holds the opcode and a whole NVOS00, all that this operation reads and writes.
+            unsafe { crate::rmapi_node::execute_kernel_rmapi_op(op.as_mut_ptr().cast()) };
+            crate::ga10x_events::SEMSURF_KCB.dispatch();
+            assert_eq!(FIRED_COUNT.load(Ordering::Acquire), 0, "{freed:#x}");
+        }
 
         // 3. Repeated teardown rounds without draining SEMSURF_KCB never drop an admitted
         //    waiter's teardown completion: once capacity + RM headroom is reached, new fast
@@ -22829,7 +25024,7 @@ mod tests {
                     break;
                 }
             }
-            unpublish_fast_semsurf_gpu(s.gpu);
+            unpublish_fast_semsurf_gpu_with(s.gpu, &mut os);
         }
         // Capacity capped at 1024 - RM_DEFERRED_KCB_RESERVE (8) = 1016 across all rounds.
         assert_eq!(admitted, 1024 - RM_DEFERRED_KCB_RESERVE);
@@ -22840,6 +25035,16 @@ mod tests {
         crate::ga10x_events::SEMSURF_KCB.dispatch();
         assert_eq!(FIRED_COUNT.load(Ordering::Acquire) as usize, admitted);
         assert_eq!(crate::ga10x_events::SEMSURF_KCB.free_slots(), 1024);
+    }
+
+    /// `serverControl_Prologue` (620.85.02 `control.c:858-865`): a test-only command never reaches GSP-RM while
+    /// test-only code is off, for a kernel caller too. `0x2080_01a9` is ROUTE_TO_PHYSICAL and test-only (0x100048).
+    #[test]
+    fn validate_refuses_test_only_commands() {
+        assert_eq!(validate(0x2080_01a9, 0, false, false, None), Err(0x7e));
+        assert_eq!(validate(0x2080_01a9, 0, true, false, None), Err(0x7e));
+        // the earlier checks keep their order: a wrong size is still INVALID_ARGUMENT
+        assert_eq!(validate(0x2080_01a9, 4, true, false, None), Err(ST_INVALID_ARGUMENT));
     }
 
     #[test]
@@ -22873,13 +25078,13 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             assert_eq!(
-                validate(cmd, size as usize + 4, false, false),
+                validate(cmd, size as usize + 4, false, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             // Kernel callers (the boot-time offset path has its own clamp) pass the gate.
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
         }
@@ -22895,6 +25100,57 @@ mod tests {
         // Retired Pages as N/A (stock) instead of the CPU-RM zero fallback (0/0/No).
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_1322));
         assert!(!gsp_not_supported_is_final(0x0080, 0x2080_1322));
+    }
+
+    /// The hardware reply of stock 620.85.02 to a user caller on a GA10x GSP GPU (0xa5-filled buffer): 0x2080_0a01
+    /// (INTERNAL, 36 bytes in 580.178.04, 32 in 620) answers 32 -> NOT_SUPPORTED and 36 -> INVALID_ARGUMENT; 580
+    /// userspace the reverse. The size follows the caller's release; a kernel caller keeps the 580 size, and a
+    /// release between them (or an unknown one) is held to neither.
+    #[test]
+    fn refused_resized_control_size_follows_the_caller_release() {
+        const CMD: u32 = 0x2080_0a01;
+        for major in [620, 621] {
+            assert_eq!(validate(CMD, 32, false, false, Some(major)), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 36, false, false, Some(major)), Err(ST_INVALID_ARGUMENT));
+        }
+        assert_eq!(validate(CMD, 36, false, false, Some(580)), Err(ST_NOT_SUPPORTED));
+        assert_eq!(validate(CMD, 32, false, false, Some(580)), Err(ST_INVALID_ARGUMENT));
+        for major in [None, Some(610)] {
+            assert_eq!(validate(CMD, 32, false, false, major), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 36, false, false, major), Err(ST_NOT_SUPPORTED));
+            assert_eq!(validate(CMD, 40, false, false, major), Err(ST_INVALID_ARGUMENT));
+        }
+        assert_eq!(validate(CMD, 36, true, false, Some(620)), Ok(()));
+        assert_eq!(validate(CMD, 32, true, false, Some(620)), Err(ST_INVALID_ARGUMENT));
+        // kernel-only (flags 0x5c040): INSUFFICIENT_PERMISSIONS after the size check
+        assert_eq!(validate(0x2080_1112, 3_468, false, false, Some(620)), Err(ST_INSUFFICIENT_PERMISSIONS));
+        assert_eq!(validate(0x2080_1112, 3_212, false, false, Some(620)), Err(ST_INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn gsp_not_supported_for_inforom_ecc_support_is_final() {
+        // Stock sends it to GSP-RM (flag 0x40) and answers 0x56 on boards without ECC.
+        // The local answer must not replace that.
+        let m = nv_rs_core::rmapi::server::control_info(0x2080_0157).expect("in 580 table");
+        assert_eq!((m.param_size, m.flags), (0, 0x48));
+        assert!(!nv_rs_core::rmapi::server::gsp_host_side_control(0x2080_0157));
+        assert!(gsp_not_supported_is_final(0x2080, 0x2080_0157));
+        assert!(!gsp_not_supported_is_final(0x0080, 0x2080_0157));
+        // The InfoROM version controls beside it keep their fallback.
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_014b));
+        assert!(!gsp_not_supported_is_final(0x2080, 0x2080_0156));
+    }
+
+    #[test]
+    fn vbios_load_record_goes_to_gsp_rm_and_its_refusal_is_final() {
+        use nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A as CMD;
+        // flags 0x48 (NON_PRIVILEGED | ROUTE_TO_PHYSICAL), 624 bytes: an unprivileged caller's
+        // request is sent to GSP-RM as stock sends it, and only at the declared size.
+        assert_eq!(validate(CMD, 624, false, false, None), Ok(()));
+        assert_eq!(validate(CMD, 620, false, false, None), Err(ST_INVALID_ARGUMENT));
+        // GSP-RM without an OBJVBIOS answers NOT_SUPPORTED; that is the reply, not the CPU-side record.
+        assert!(gsp_not_supported_is_final(0x2080, CMD));
+        assert!(!gsp_not_supported_is_final(0x0080, CMD));
     }
 
     #[test]
@@ -22930,9 +25186,9 @@ mod tests {
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
             // Exact size only; a different size is INVALID_ARGUMENT even for a kernel caller.
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert_eq!(
-                validate(cmd, size as usize + 4, true, false),
+                validate(cmd, size as usize + 4, true, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             // GPU lock (`-lgc`) is root/admin (`RMCTRL_PRIVILEGED`, and GSS-legacy privileged);
@@ -22942,7 +25198,7 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             // GSP-RM's NOT_SUPPORTED is final for both controls (no CPU-RM fallback).
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
@@ -23026,9 +25282,9 @@ mod tests {
             }
             assert!(ga10x_route_forwards_flat(cmd, true));
             assert!(!ga10x_route_forwards_flat(cmd, false));
-            assert_eq!(validate(cmd, size as usize, true, false), Ok(()));
+            assert_eq!(validate(cmd, size as usize, true, false, None), Ok(()));
             assert_eq!(
-                validate(cmd, size as usize + 4, true, false),
+                validate(cmd, size as usize + 4, true, false, None),
                 Err(ST_INVALID_ARGUMENT)
             );
             let non_admin = if privileged {
@@ -23036,7 +25292,7 @@ mod tests {
             } else {
                 Ok(())
             };
-            assert_eq!(validate(cmd, size as usize, false, false), non_admin);
+            assert_eq!(validate(cmd, size as usize, false, false, None), non_admin);
             assert!(gsp_not_supported_is_final(0x2080, cmd));
             assert!(!gsp_not_supported_is_final(0x0080, cmd));
         }
@@ -23610,6 +25866,107 @@ mod tests {
         }
     }
 
+    /// An unmap of system memory that was mapped through the L2 owes one L2 eviction, paid right after the first TLB
+    /// invalidate of its VA space that completes. Other unmaps owe none.
+    #[test]
+    fn an_unmap_of_cached_sysmem_evicts_the_l2_after_the_tlb_invalidate() {
+        use nv_rs_core::gpu::ga10x_gsp::SysmembarFlush;
+        use objs::tests::{take_cache_ops, TestGspRegsGuard, FB_FLUSH, L2_EVICT, TLB_INVALIDATE};
+        const VA: u64 = 0x2_0000_0000;
+        // The FB flush is the one for tables in system memory, as the test pool's are (`Ga10xGpu::flush_pt_writes`).
+        const SYNC: [u32; 2] = [FB_FLUSH, TLB_INVALIDATE];
+        let (gpu, client, vas, space_id) = (0x0007_007bu32, 0xc1d0_6002u32, 0x6002_0001u32, 9302u64);
+        objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+            let g = || ga10x::get(gpu).unwrap();
+            g().test_set_ga102();
+            let _regs = TestGspRegsGuard::enable();
+            let root = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            objs::seed_test_vas(g(), 0, client, 0, vas, root, space_id);
+            let sync_and_evict = [&SYNC[..], &L2_EVICT].concat();
+            let map_sys_in = |root, va, volatile| {
+                let dmas = [0x3000_0000u64, 0x3000_1000];
+                g().mem.map4k_range_sysmem_flags_tracked(root, va, &dmas, 6, false, volatile).unwrap();
+            };
+            let map_sys = |va, volatile| map_sys_in(root, va, volatile);
+            let unmap_in = |root| {
+                let range = Ga10xDmaUnmap { root, space_id, va: VA, end: VA + 0x2000, sparse: false };
+                unmap_dma_ga10x_no_flush(g(), &range).unwrap();
+            };
+            let unmap = || unmap_in(root);
+            let owed = |root| g().mem.test_l2_stale(root);
+
+            // Without a cached mapping on this GPU, no unmap looks for one.
+            map_sys(VA, true);
+            unmap();
+            assert!(!g().mem.cached_sysmem && !owed(root));
+
+            // GSP-RM does not answer the flush: owed until a later TLB invalidate completes.
+            map_sys(VA, false);
+            assert!(!owed(root));
+            unmap();
+            g().mem.flush_mode = SysmembarFlush::GspControl;
+            assert_eq!(sync_dma_vas(g(), root), Err(ST_TIMEOUT));
+            assert!(owed(root));
+            assert!(take_cache_ops().is_empty());
+            g().mem.flush_mode = SysmembarFlush::LegacyUflush;
+
+            // Until then the GPU can bring lines back, so what other VA spaces and UVM evict does not count. The unmap
+            // that is tried again finds no PTE.
+            let other = g().mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            map_sys_in(other, VA, false);
+            unmap_in(other);
+            assert_eq!(sync_dma_vas(g(), other), Ok(()));
+            assert_eq!(take_cache_ops(), sync_and_evict);
+            g().invalidate_l2_after_unmap();
+            assert_eq!(take_cache_ops(), L2_EVICT);
+            assert!(owed(root) && !owed(other));
+            unmap();
+            assert_eq!(sync_dma_vas(g(), root), Ok(()));
+            assert!(!owed(root));
+            assert_eq!(take_cache_ops(), sync_and_evict);
+
+            // The unmaps of a free go through `ga10x_unmap_root`: of the mapping, or of a range it lies in, up to a whole
+            // 512 MiB region, whose page tables go without a look at their entries.
+            let free = |size, restore_sparse| {
+                let st = ga10x_unmap_root(gpu, root, space_id, VA, size, restore_sparse);
+                assert_eq!(st, Some(nv_rs_core::rmapi::status::OK));
+                take_cache_ops()
+            };
+            for (offset, size, restore_sparse) in [
+                (0, 0x2000, true),
+                (0, 0x2000, false),
+                (0, 0x2000_0000, true),
+                (0, 0x2000_0000, false),
+                (0x5000, 0x20_0000, false),
+                (0x5000, 0x2000_0000, false),
+            ] {
+                map_sys(VA + offset, false);
+                assert_eq!(free(size, restore_sparse), sync_and_evict, "{offset:#x} {size:#x} {restore_sparse}");
+            }
+
+            // Video memory in a 2 MiB page and in 4 KiB pages, uncached system memory, and a range without a mapping.
+            g().mem.map4k_range_vram(root, VA, 0x2000_0000, 512, 0).unwrap();
+            assert_eq!(free(0x20_0000, false), SYNC);
+            g().mem.map4k_range_vram(root, VA, 0x2000_0000, 2, 0).unwrap();
+            unmap();
+            map_sys(VA, true);
+            unmap();
+            unmap();
+            assert_eq!(sync_dma_vas(g(), root), Ok(()));
+            assert_eq!(take_cache_ops(), SYNC);
+
+            // A free without room for the table that splits a 2 MiB page fails, and settles what was owed before it.
+            let large = VA + 0x100_0000;
+            g().mem.map4k_range_vram(root, large, 0x2000_0000, 512, 0).unwrap();
+            while g().mem.alloc(0x1000, 0x1000).is_some() {}
+            g().mem.set_l2_stale(root);
+            let st = ga10x_unmap_root(gpu, root, space_id, large, 0x1000, true);
+            assert_eq!(st, Some(nv_rs_core::rmapi::status::NO_MEMORY));
+            assert_eq!(take_cache_ops(), sync_and_evict);
+            assert!(!owed(root));
+        });
+    }
+
     fn tsg_sched_ok_replies(hdr: usize) -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
         use nv_rs_core::gpu_nice::{CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE};
         let mut il_ok = std::vec![0u8; hdr + 4];
@@ -23627,10 +25984,16 @@ mod tests {
         use nv_rs_core::gpu_nice::{
             InterleaveLevel, CMD_TSG_SET_INTERLEAVE_LEVEL, CMD_TSG_SET_TIMESLICE,
         };
+        // These independent fixtures are large. Keep each temporary out of the test frame.
+        #[inline(never)]
+        fn boxed_node() -> std::boxed::Box<Node> {
+            std::boxed::Box::new(Node::new())
+        }
+
         let gpu = 0x0007_0099u32;
 
         // 1. Default policy (Medium, 1024 us) sends ZERO scheduling RPCs and confirms cleanly.
-        let mut node = Node::new();
+        let mut node = boxed_node();
         let def_client = 0xc1d0_9001u32;
         let def_tsg = 0x10u32;
         let def_pol = node
@@ -23672,7 +26035,7 @@ mod tests {
         assert_eq!(demote.policy.interleave, InterleaveLevel::Low);
 
         // 2. Non-default policy sends BOTH SET_INTERLEAVE_LEVEL and SET_TIMESLICE and confirms.
-        let mut node_nondef = Node::new();
+        let mut node_nondef = boxed_node();
         let hi_client = 0xc1d0_9002u32;
         let hi_tsg = 0x11u32;
         let hi_pol = node_nondef
@@ -23735,7 +26098,7 @@ mod tests {
         // 3. Non-default policy with rejected SET_INTERLEAVE_LEVEL preserves UnchangedFailed
         //    (pending sync stays set, conservative baseline stays at Medium/1024 us so returning
         //    to nice 0 does NOT require preemption).
-        let mut node_fail = Node::new();
+        let mut node_fail = boxed_node();
         let fail_client = 0xc1d0_9003u32;
         let fail_tsg = 0x12u32;
         let fail_pol = node_fail
@@ -23817,7 +26180,7 @@ mod tests {
         //    preserves PartialUnknown: pending sync remains set AND conservative baseline_policy
         //    is raised to High/4000 us (`prev_policy == part_pol`) so renicing back to nice 0
         //    emits `preempt_now == true` (distinguishing PartialUnknown from UnchangedFailed).
-        let mut node_part = Node::new();
+        let mut node_part = boxed_node();
         let part_client = 0xc1d0_9004u32;
         let part_tsg = 0x13u32;
         let part_pol = node_part
@@ -23963,7 +26326,7 @@ mod tests {
                 class: 0x80,
                 ..EMPTY
             }));
-            let mut node = Node::new();
+            let mut node = std::boxed::Box::new(Node::new());
             let mut params = [0u8; 32];
             wr(&mut params, 12, 1); // engineType = GR0
             let (st, writes, ctrl3, ctrl4) = crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
@@ -24190,7 +26553,6 @@ mod tests {
     fn page_table_sync_flushes_with_reads_and_no_fb_flush_on_ampere() {
         unsafe extern "C" {
             fn fixture_gsp_regs(on: bool);
-            fn fixture_gsp_reg_touched(offset: u64) -> bool;
             fn fixture_pci_create() -> *mut core::ffi::c_void;
             fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
         }
@@ -24271,6 +26633,7 @@ mod tests {
 
     #[test]
     fn sparse_virtual_free_retains_range_until_tlb_invalidate_succeeds() {
+        use objs::tests::{take_cache_ops, FB_FLUSH, L2_EVICT, TLB_INVALIDATE};
         unsafe extern "C" {
             fn fixture_tlb_invalidate_stuck(stuck: bool);
             fn fixture_pci_create() -> *mut core::ffi::c_void;
@@ -24311,6 +26674,7 @@ mod tests {
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 let g = ga10x::get(gpu).expect("test gpu");
+                g.test_set_ga102();
                 g.sys.open(pci, 0x1000).expect("open test syspool");
                 g.mem
                     .init_zero_fb_sized(
@@ -24450,9 +26814,200 @@ mod tests {
                     "successful sparse free must clear the PD0 entry back to INVALID"
                 );
 
+                // 3. Pages a memory mapper bound to system memory through the L2 go with the free, without a record of
+                // them: the free that gets its TLB invalidate evicts the L2.
+                g.mem
+                    .sparsify_range(root_pa, base_va, len)
+                    .expect("sparsify again");
+                g.mem
+                    .map4k_range_sysmem_flags_tracked(
+                        root_pa,
+                        base_va + 0x5000,
+                        &[0x3000_0000, 0x3000_1000],
+                        6,
+                        false,
+                        false,
+                    )
+                    .expect("map cached system memory");
+                // SAFETY: Test-only register fixture toggle. The restart forgets the registers touched above.
+                unsafe {
+                    fixture_gsp_regs(true);
+                    fixture_tlb_invalidate_stuck(true);
+                }
+                assert_eq!(
+                    pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
+                    Some(ST_TIMEOUT)
+                );
+                assert!(g.mem.test_l2_stale(root_pa));
+                // SAFETY: Test-only read of the register fixture, and a restart, which ends the stuck state.
+                unsafe {
+                    assert!(!fixture_gsp_reg_touched(u64::from(L2_EVICT[1])));
+                    fixture_gsp_regs(true);
+                }
+                assert_eq!(
+                    pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner),
+                    None
+                );
+                assert_eq!(
+                    take_cache_ops(),
+                    [&[FB_FLUSH, TLB_INVALIDATE][..], &L2_EVICT].concat()
+                );
+                assert!(!g.mem.test_l2_stale(root_pa));
+                assert!(take_pre_unmapped_dma(
+                    gpu, root_pa, space_id, base_va, len
+                ));
+
+                // 4. So does the mapper's own unmap, which may begin with a hole.
+                g.mem
+                    .sparsify_range(root_pa, base_va, len)
+                    .expect("sparsify for the mapper");
+                g.mem
+                    .map4k_range_sysmem_flags_tracked(
+                        root_pa,
+                        base_va + 0x5000,
+                        &[0x3000_0000, 0x3000_1000],
+                        6,
+                        false,
+                        false,
+                    )
+                    .expect("bind cached system memory");
+                let mm = MemMapper { gpu, owner, client, h_device: dev_h, ..EMPTY_MEM_MAPPER };
+                let mut op = MemMapperNode { op_type: 2, h_virt: mem_h, size: len, ..MemMapperNode::EMPTY };
+                node.classes.stamp_mem_mapper_op(client, 0, &mut op);
+                let mut engine = nv_rs_core::rmapi::channel::NoEngine;
+                assert_eq!(exec_mm_op(&mut node, &mut engine, mm, &op, &mut false), Ok(true));
+                assert_eq!(
+                    take_cache_ops(),
+                    [&[FB_FLUSH, TLB_INVALIDATE][..], &L2_EVICT].concat()
+                );
+
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
                 assert!(g.sys.close());
+                forget_gpu(gpu, None);
+            });
+        });
+    }
+
+    /// The free of a sparse range in the shape of the Vulkan CTS `memory.allocation` cases (64 KiB, top-down, 8 KiB of
+    /// video memory mapped and unmapped again) with the tables in video memory behind the BAR1 window: the page-table
+    /// writes, one flush and one TLB invalidate (stock `_gvaspaceInternalFree`), and the RM free's unmap of the range
+    /// after it (`unmap_range_for_space`) takes the receipt and touches nothing.
+    #[test]
+    fn sparse_virtual_free_flushes_and_invalidates_once() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+        }
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: a fixture switch without arguments.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        let kinds = || -> std::vec::Vec<(u8, u64)> {
+            crate::ga10x_mem::fixture_log::accesses().into_iter().map(|(k, o, _)| (k, o)).collect()
+        };
+
+        let gpu = 0x7777_00f6u32;
+        let owner = 0x1736_0002u64;
+        let client = 0xc136_0002u32;
+        let dev_h = 0x0080_0002u32;
+        let vas_h = 0x90f1_0002u32;
+        let mem_h = 0x50a0_0002u32;
+        let space_id = 0x737u64;
+        let (a, b, pa, len) = (0xdf_ffff_0000u64, 0xdf_fffe_0000u64, 0x2000_0000u64, 0x1_0000u64);
+        let floor = 0x0100_0000u64;
+        let mut map = [0u64; 1];
+
+        // SAFETY: a fixture switch without arguments; torn down by `_reset`.
+        unsafe { fixture_gsp_regs(true) };
+        crate::ga10x_mem::fixture_log::bar1_store(true);
+        let _reset = RegsReset;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).expect("test gpu");
+                // Ampere: tables in video memory, all of the area in the BAR1 window, `NV_UFLUSH` chip.
+                g.mem.zero_fb = false;
+                g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
+                g.mem.test_set_pool(floor, 64, map.as_mut_ptr());
+                g.mem.test_set_pt_window(Some(floor));
+                let root = g.mem.alloc(0x1000, 0x1000).expect("alloc test root pd3");
+                g.mem.test_register_vas_pages(root, &[root]).expect("register test root");
+                g.mem.sparsify_range(root, a, len).expect("sparsify a");
+                g.mem.sparsify_range(root, b, len).expect("sparsify b");
+                g.mem
+                    .map4k_range_vram_flags_tracked(root, a, pa, 2, 6, false, false)
+                    .expect("map");
+                g.mem.unmap4k_range_opt(root, a, 2, true).expect("unmap");
+                objs::seed_test_vas(g, 0, client, dev_h, vas_h, root, space_id);
+
+                let mut node = Node::default();
+                node.classes
+                    .memory
+                    .insert(nv_rs_core::rmapi::memory::Object {
+                        client,
+                        handle: mem_h,
+                        gpu,
+                        size: len,
+                        backing: nv_rs_core::rmapi::memory::Backing::Virtual {
+                            space: vas_h,
+                            range: Some(nv_rs_core::rmapi::memory::Extent {
+                                base: a,
+                                last: a + len - 1,
+                            }),
+                            pte_kind: 0,
+                            page_size: 0x1000,
+                            sparse: true,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .expect("insert sparse virtual object");
+                assert!(add(Mirror {
+                    used: true,
+                    gpu,
+                    owner,
+                    client,
+                    parent: 0,
+                    object: client,
+                    class: CLASS_ROOT,
+                    ..EMPTY
+                }));
+
+                // SAFETY: a fixture switch without arguments; it clears the log.
+                unsafe { fixture_gsp_regs(true) };
+                assert_eq!(pre_free_virtual_sparse(&node, client, dev_h, mem_h, owner), None);
+                let invalidate = u64::from(fw::VF_MMU_INVALIDATE);
+                let got = kinds();
+                // the slot's two words, the range's 64 KiB entry and its 4 KiB entries, the flush read, the invalidate
+                let want: [u8; 10] = *b"RRQFRrwwwr";
+                assert_eq!(got.iter().map(|&(k, _)| k).collect::<std::vec::Vec<_>>(), want, "{got:x?}");
+                assert_eq!(got[4], (b'R', 0), "one flush, through the window");
+                assert_eq!(got.iter().filter(|&&a| a == (b'w', invalidate)).count(), 1, "one TLB invalidate");
+                assert_eq!(g.mem.probe4k(root, a).1, 0, "freed");
+
+                // the RM free's unmap of the range: the receipt, nothing on the bus
+                // SAFETY: a fixture switch without arguments; it clears the log.
+                unsafe { fixture_gsp_regs(true) };
+                let mut engines = crate::rmapi_engine::LiveEnginePool::new();
+                assert_eq!(
+                    nv_rs_core::rmapi::channel::Engine::unmap_space_checked(
+                        &mut engines,
+                        gpu,
+                        root,
+                        space_id,
+                        a,
+                        len,
+                        false
+                    ),
+                    nv_rs_core::rmapi::status::OK
+                );
+                assert_eq!(kinds(), [], "nothing done twice");
+
+                g.mem.test_set_pt_window(None);
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
                 forget_gpu(gpu, None);
             });
         });
@@ -24719,8 +27274,8 @@ mod tests {
                 &[0x5a; 48],
                 &[0x5a; 23],
             ),
-            (0x0080_1301, 0x0080_1307, &[0x0b, 0x01, 0x10], &[0x0b, 0x01, 0x12]),
-            (0x0080_1701, 0x0080_1713, &[6, 32], &[6, 32]),
+            (0x0080_1301, 0x0080_1307, &[0x0b, 0x01, 0x1a], &[0x0b, 0x01, 0x12]),
+            (0x0080_1701, 0x0080_1713, &[6, 32], &[0x86, 32]),
         ];
         for (cmd, v2_cmd, reply_params, expected) in cases {
             let mut node = Node::new();
@@ -24774,6 +27329,27 @@ mod tests {
             assert_eq!(rd(&top, 28), 0, "{cmd:#x} canonical size status");
             assert_eq!(&nested[..], expected, "{cmd:#x} caps table");
         }
+    }
+
+    /// The kernel side's FB and FIFO caps (`memmgrGetDeviceCaps`, `kfifoGetDeviceCaps_IMPL`) replace GSP-RM's
+    /// physical-side bits: VIDMEM_ALLOCS_ARE_CLEARED and NO_PIPELINED_PTE_BLIT set, PLC_BUG_3046774 clear.
+    #[test]
+    fn device_caps_v2_match_the_kernel_side() {
+        let mut fb = [0x0b, 0x01, 0x18];
+        patch_device_caps_gsp(0x0080_1307, &mut fb);
+        assert_eq!(fb, [0x0b, 0x01, 0x12]);
+        let mut fb = [0x0b, 0x01, 0x12];
+        patch_device_caps_gsp(0x0080_1307, &mut fb);
+        assert_eq!(fb, [0x0b, 0x01, 0x12], "stock's table is a fixed point");
+        let mut fifo = [0x06, 0x00];
+        patch_device_caps_gsp(0x0080_1713, &mut fifo);
+        assert_eq!(fifo, [0x86, 0x00]);
+        let mut short = [0x08];
+        patch_device_caps_gsp(0x0080_1307, &mut short);
+        assert_eq!(short, [0x08], "a short FB table is left alone");
+        let mut other = [0x08, 0x08, 0x08];
+        patch_device_caps_gsp(0x0080_1b02, &mut other);
+        assert_eq!(other, [0x08; 3]);
     }
 
     #[test]
@@ -25906,6 +28482,7 @@ mod tests {
             revision: 0xa2,
             boot0: 0x1400_00a1,
             pci_class: 0x30000,
+            reserved_minors: 0,
         };
         // SAFETY: `node` is a live node and `gpu` a live local of the call.
         assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut *node, &gpu) } >= 0);
@@ -26224,6 +28801,98 @@ mod tests {
         assert_eq!(params, [0], "persistence status reply byte must be zeroed");
     }
 
+    /// `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080_123d`, 2044 B) on the kernel side
+    /// (`subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, 620.85.02 `kernel_graphics.c:3468`): after the MIG query,
+    /// GSP-RM's static list is asked for on the internal subdevice (`0x2080_0b05`). NOT_SUPPORTED there (GA102) is
+    /// NOT_SUPPORTED with the caller's bytes untouched, as stock answered; a list is read as stock reads it.
+    #[test]
+    fn sm_issue_throttle_ctrl_answers_from_gsp_rms_static_list() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0014u32;
+        let owner = 0x7714u64;
+        let client = 0xc1e0_0014u32;
+        let subdev = 0x2080_0014u32;
+        let size = kgr::SM_ISSUE_THROTTLE_LIST_BYTES;
+        let run = |static_reply: &[u8], params: &mut [u8]| {
+            let mut mig = std::vec![0u8; H];
+            wr(&mut mig, 8, 0x2080_0102);
+            wr(&mut mig, 12, ST_NOT_SUPPORTED);
+            let replies: [(u32, &[u8]); 2] = [
+                (fw::function::GSP_RM_CONTROL, &mig),
+                (fw::function::GSP_RM_CONTROL, static_reply),
+            ];
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, kgr::CMD_GET_SM_ISSUE_THROTTLE_CTRL);
+            wr(&mut top, 24, size as u32);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut node = Node::new();
+            let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        params,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_writes())
+            });
+            (res, rd(&top, 28), sent)
+        };
+        // GA102: GSP-RM has no list
+        let mut none = std::vec![0u8; H];
+        wr(&mut none, 8, kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL);
+        wr(&mut none, 12, ST_NOT_SUPPORTED);
+        let mut params = std::vec![0xa5u8; size];
+        // the MIG query, then the static query (16 KiB: more than one queue page)
+        let (res, st, pages) = run(&none, &mut params);
+        assert_eq!((res, st), (Some(0), ST_NOT_SUPPORTED));
+        assert!(pages > 2, "{pages}");
+        assert!(params.iter().all(|&b| b == 0xa5));
+        // a chip with a list: GR0's entry, read for list size 0
+        let mut list = std::vec![0u8; H + kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES];
+        wr(&mut list, 8, kgr::CMD_INTERNAL_STATIC_GET_SM_ISSUE_THROTTLE_CTRL);
+        wr(&mut list, 16, kgr::INTERNAL_STATIC_SM_ISSUE_THROTTLE_BYTES as u32);
+        for (at, v) in [(0, 2), (4, 5), (8, 0x55), (12, 6), (16, 0x66)] {
+            wr(&mut list, H + at, v);
+        }
+        // GR1's entry is not read
+        wr(&mut list, H + size, 1);
+        let mut params = std::vec![0u8; size];
+        assert_eq!(run(&list, &mut params).1, 0);
+        assert_eq!(
+            [0, 4, 8, 12, 16, 20].map(|at| rd(&params, at)),
+            [2, 5, 0x55, 6, 0x66, 0]
+        );
+    }
+
     /// `0x2080_3d03` is an OK-only host-side control (no output): its caller byte stays as sent.
     #[test]
     fn os_unix_3d03_keeps_caller_byte() {
@@ -26276,6 +28945,71 @@ mod tests {
         assert_eq!(res, Some(0));
         assert_eq!(rd(&top, 28), 0);
         assert_eq!(params, [0xff]);
+    }
+
+    /// `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION` (`0x2080_01b2`, 4 B): the kernel side answers from its own recovery
+    /// state (`subdeviceCtrlCmdGpuGetRecoveryAction_IMPL`, 620.85.02 `subdevice_ctrl_gpu_kernel.c:3878`): NONE (0)
+    /// written over the caller's bytes on a healthy GPU, NODE_REBOOT (2) once GSP-RM asked for a GPU reboot; nothing
+    /// is sent to GSP-RM.
+    #[test]
+    fn gpu_get_recovery_action_is_the_kernel_sides_action() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0013u32;
+        let owner = 0x7713u64;
+        let client = 0xc1e0_0013u32;
+        let subdev = 0x2080_0013u32;
+        let run = |flags: nv_rs_core::gpu::gsp_event::RecoveryFlags| {
+            let mut node = Node::new();
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, subdev);
+            wr(&mut top, 8, 0x2080_01b2);
+            wr(&mut top, 24, 4);
+            wr(&mut top, 28, ST_BUSY_RETRY);
+            let mut params = [0xa5u8; 4];
+            let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.recovery.flags = flags;
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        object: client,
+                        class: CLASS_ROOT,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent: client,
+                        object: subdev,
+                        class: 0x2080,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            });
+            (res, rd(&top, 28), rd(&params, 0))
+        };
+        assert_eq!(run(Default::default()), (Some(0), 0, 0));
+        let reboot = nv_rs_core::gpu::gsp_event::RecoveryFlags {
+            gpu_reboot: true,
+            ..Default::default()
+        };
+        assert_eq!(run(reboot), (Some(0), 0, 2));
     }
 
     #[test]
@@ -26770,5 +29504,180 @@ mod tests {
             assert_eq!(rd(&sent, 16), 12);
             assert_eq!(&sent[H..H + 12], &req_params[..], "case {idx}: request bytes unchanged");
         }
+    }
+
+    #[test]
+    fn disp_channel_pushbuf_detach_clears_valid_and_attach_sets_valid() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+
+        // 1. Encoder invariants:
+        //    - Detach (`backing: None`) and zeroed `phys_addr == 0 && limit == 0` yield `pb[0x24] == 0`.
+        //    - Attach (`backing: Some((1, phys, limit, 1))`) yields `pb[0x24] == 1` with phys/limit.
+        //    - PIO CursorImm (`0xc57a`, `backing: None`) yields `pb[0x24] == 0`.
+        let detach_c57d = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57d,
+            inst: 0,
+            pb_size: 0,
+            subdev_mask: 1,
+            backing: None,
+        });
+        assert_eq!(detach_c57d[0x24], 0);
+        assert_eq!(rd64(&detach_c57d, 0x08), 0);
+        assert_eq!(rd64(&detach_c57d, 0x10), 0);
+        assert_eq!(rd(&detach_c57d, 0x1c), 0xc57d);
+        assert_eq!(rd(&detach_c57d, 0x20), 0);
+        assert_eq!(rd(&detach_c57d, 0x30), 1);
+
+        let zero_backing = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57e,
+            inst: 2,
+            pb_size: 0,
+            subdev_mask: 1,
+            backing: Some((1, 0, 0, 1)),
+        });
+        assert_eq!(zero_backing[0x24], 0);
+        assert_eq!(rd(&zero_backing, 0x00), 0);
+        assert_eq!(rd64(&zero_backing, 0x08), 0);
+        assert_eq!(rd64(&zero_backing, 0x10), 0);
+        assert_eq!(rd(&zero_backing, 0x18), 0);
+        assert_eq!(rd(&zero_backing, 0x28), 0);
+
+        let attach_c57e = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57e,
+            inst: 1,
+            pb_size: 0x1000,
+            subdev_mask: 1,
+            backing: Some((1, 0x2000_4000, 0xfff, 1)),
+        });
+        assert_eq!(attach_c57e[0x24], 1);
+        assert_eq!(rd(&attach_c57e, 0x00), 1);
+        assert_eq!(rd64(&attach_c57e, 0x08), 0x2000_4000);
+        assert_eq!(rd64(&attach_c57e, 0x10), 0xfff);
+        assert_eq!(rd(&attach_c57e, 0x18), 1);
+        assert_eq!(rd(&attach_c57e, 0x1c), 0xc57e);
+        assert_eq!(rd(&attach_c57e, 0x20), 1);
+        assert_eq!(rd(&attach_c57e, 0x28), 3);
+        assert_eq!(rd(&attach_c57e, 0x2c), 0x1000);
+        assert_eq!(rd(&attach_c57e, 0x30), 1);
+
+        let pio_c57a = encode_disp_channel_pushbuf(DispChannelPushbufParams {
+            class: 0xc57a,
+            inst: 0,
+            pb_size: 0,
+            subdev_mask: 0,
+            backing: None,
+        });
+        assert_eq!(pio_c57a[0x24], 0);
+        assert_eq!(rd64(&pio_c57a, 0x08), 0);
+        assert_eq!(rd64(&pio_c57a, 0x10), 0);
+        assert_eq!(rd(&pio_c57a, 0x1c), 0xc57a);
+
+        // 2. End-to-end `modeset_gsp_detach_pushbuf` sends `0x2080_0a58` with `pb[0x24] == 0`
+        //    and zeroed `phys_addr`/`limit` for `C57D`, `C57E`, `C57B`, and `C57A`.
+        let gpu = 0x0007_0a58u32;
+        let client = 0xc1e0_0a58u32;
+        assert_eq!(
+            modeset_gsp_detach_pushbuf(gpu, client, 0xc57d, 0),
+            ST_NOT_SUPPORTED
+        );
+
+        let mut reply = std::vec![0u8; H + 56];
+        wr(&mut reply, 8, 0x2080_0a58);
+        wr(&mut reply, 12, 0);
+        for (idx, (class, inst)) in [(0xc57du32, 0u32), (0xc57e, 0), (0xc57b, 1), (0xc57a, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let replies = [(fw::function::GSP_RM_CONTROL, reply.as_slice())];
+            let (rc, sent) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let rc = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    modeset_gsp_detach_pushbuf(gpu, client, class, inst)
+                });
+                (rc, gsp.test_cmdq_payload(0, H + 56))
+            });
+            assert_eq!(rc, 0, "case {idx} class {class:#x}");
+            assert_eq!(rd(&sent, 8), 0x2080_0a58);
+            assert_eq!(rd(&sent, 16), 56);
+            let pb = &sent[H..H + 56];
+            assert_eq!(pb[0x24], 0, "detach valid flag must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x00), 0, "addr_space must be 0 for {class:#x}");
+            assert_eq!(rd64(pb, 0x08), 0, "phys_addr must be 0 for {class:#x}");
+            assert_eq!(rd64(pb, 0x10), 0, "limit must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x18), 0, "snoop must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x1c), class);
+            assert_eq!(rd(pb, 0x20), inst);
+            assert_eq!(rd(pb, 0x28), 0, "aperture must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x2c), 0, "pb_size must be 0 for {class:#x}");
+            assert_eq!(rd(pb, 0x30), 1, "subdev_mask must be 1 for {class:#x}");
+        }
+
+        // 3. End-to-end `set_disp_channel_pushbuf` sets `pb[0x24] == 1` for C57D/C57E with
+        //    recorded modeset VidMem backing and `pb[0x24] == 0` for PIO 0xc57a.
+        let mut node = Node::new();
+        let h_dev = 0x8000_0001u32;
+        let h_mem = 0x9000_0001u32;
+        let h_ctx = 0xa000_0001u32;
+        let mut dma_params = [0u8; 40];
+        wr(&mut dma_params, 0x00, 0); // inst
+        wr(&mut dma_params, 0x04, h_ctx); // hObjectBuffer
+        wr(&mut dma_params, 0x1c, 0x1000); // pb_size
+        wr(&mut dma_params, 0x20, 1); // subdev_id
+
+        for class in [0xc57du32, 0xc57eu32] {
+            let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(
+                &[(fw::function::GSP_RM_CONTROL, &reply)],
+                |gsp| {
+                    let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                        assert!(record_modeset_mem(
+                            gpu, client, h_dev, h_mem, true, 0x1200_0000, 0x1000, 0
+                        ));
+                        assert!(record_modeset_ctx(
+                            gpu, client, h_dev, h_ctx, h_mem, 0, 0, 0xfff
+                        ));
+                        let g = ga10x::get(gpu).expect("test gpu");
+                        let st = set_disp_channel_pushbuf(
+                            g,
+                            &node,
+                            gpu,
+                            client,
+                            class,
+                            &dma_params,
+                        );
+                        purge_modeset_client(gpu, client);
+                        st
+                    });
+                    (st, gsp.test_cmdq_payload(0, H + 56))
+                },
+            );
+            assert_eq!(st, 0);
+            let pb = &sent[H..H + 56];
+            assert_eq!(pb[0x24], 1, "attach valid flag must be 1 for {class:#x}");
+            assert_eq!(rd(pb, 0x00), 2);
+            assert_eq!(rd64(pb, 0x08), 0x1200_0000);
+            assert_eq!(rd64(pb, 0x10), 0xfff);
+            assert_eq!(rd(pb, 0x1c), class);
+            assert_eq!(rd(pb, 0x28), 1);
+            assert_eq!(rd(pb, 0x2c), 0x1000);
+            assert_eq!(rd(pb, 0x30), 1);
+        }
+
+        let pio_params = [0u8; 16];
+        let (st_pio, sent_pio) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).expect("test gpu");
+                    set_disp_channel_pushbuf(g, &node, gpu, client, 0xc57a, &pio_params)
+                });
+                (st, gsp.test_cmdq_payload(0, H + 56))
+            },
+        );
+        assert_eq!(st_pio, 0);
+        let pb_pio = &sent_pio[H..H + 56];
+        assert_eq!(pb_pio[0x24], 0, "PIO 0xc57a valid flag must be 0");
+        assert_eq!(rd64(pb_pio, 0x08), 0);
+        assert_eq!(rd64(pb_pio, 0x10), 0);
+        assert_eq!(rd(pb_pio, 0x1c), 0xc57a);
+        let _ = &mut node;
     }
 }

@@ -197,6 +197,9 @@ pub struct RmUserObject {
     pub control_fd: i32,
     pub client: u32,
     pub object: u32,
+    /// nvidia_rs: `object` is a [`Backend::pin_external`] reference named by the driver itself, so the caller's rights do
+    /// not matter. Never set from a request.
+    pub kernel_pin: bool,
 }
 
 /// What the handlers read of a registered `uvm_gpu_t`.
@@ -446,6 +449,20 @@ pub enum UnmapOutcome {
     PostUnmapUnconfirmed(NvStatus),
 }
 
+/// nvidia_rs: the result of [`VaSpace::remap_pinned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Remap {
+    Done,
+    /// It ended before the first entry changed: all of them still point to the old backing.
+    Unchanged(NvStatus),
+    /// The first of the mappings, that many, point to the new backing or to nothing; the others were not touched. No
+    /// translation is in doubt: the caller moves the pins back and calls again for only these.
+    Failed(NvStatus, usize),
+    /// An invalidate was not confirmed. The GPU VA space is quarantined, and both backings must stay allocated.
+    Unconfirmed(NvStatus),
+}
+
 impl UnmapOutcome {
     pub const fn status(self) -> NvStatus {
         match self {
@@ -550,6 +567,13 @@ pub trait Backend {
         offset: u64,
         attributes: &MappingAttributes,
     ) -> Result<NvStatus, Unavailable>;
+    /// Whether the last [`Self::map_external`], failed or not, was of system memory through the GPU's L2 cache.
+    fn last_map_cached_sysmem(&self) -> bool {
+        false
+    }
+    /// `uvm_mmu_l2_invalidate` for system memory, on a GPU whose RM sets `bNeedL2InvalidateAtUnmap` for such a
+    /// mapping. Stock ignores its status in release builds, so none is returned.
+    fn invalidate_l2_after_unmap(&mut self, _gpu_va_space: u64) {}
     /// Pre-splits any huge/large page-table entries covering the partial boundaries of the exact
     /// interval `[base, base + length)` so an immediate `unmap_external` of that exact interval
     /// (with no intervening mapping changes) cannot fail on split OOM. Preparing a larger aligned
@@ -1011,6 +1035,32 @@ struct ExternalMap {
     /// nvidia_rs: the reference [`Backend::pin_external`] gave for this mapping, so freeing
     /// the user's handle does not free memory the GPU still maps.
     pin: u32,
+    /// `need_l2_invalidate_at_unmap`; a split copies it to both pieces (`uvm_ext_gpu_map_split`, 620.73.04
+    /// `uvm_map_external.c:738`).
+    cached_sysmem: bool,
+    /// nvidia_rs: [`MappingAttributes`] of the request without the GPU, to write the same mapping again when
+    /// the memory has moved ([`VaSpace::remap_pinned`]).
+    attributes: [u8; 5],
+}
+
+impl ExternalMap {
+    /// Unmaps `[base, end]` of this mapping, then invalidates the L2 if system memory was cached there, as
+    /// `uvm_ext_gpu_map_destroy` does (580.178.04 `uvm_map_external.c:1279-1295`). Stock invalidates before it clears
+    /// the PTEs; here the TLB invalidate is confirmed first, so no line can come back (stock divergence SD-25). An
+    /// unconfirmed unmap keeps the memory until the page tree goes ([`Backend::destroy_gpu_va_space`]).
+    fn unmap_piece(
+        &self,
+        backend: &mut impl Backend,
+        token: u64,
+        base: u64,
+        end: u64,
+    ) -> Result<UnmapOutcome, Unavailable> {
+        let outcome = backend.unmap_external_checked(token, base, end - base + 1)?;
+        if outcome == UnmapOutcome::Ok && self.cached_sysmem {
+            backend.invalidate_l2_after_unmap(token);
+        }
+        Ok(outcome)
+    }
 }
 
 const NO_MAP: ExternalMap = ExternalMap {
@@ -1021,6 +1071,8 @@ const NO_MAP: ExternalMap = ExternalMap {
     object: 0,
     offset: 0,
     pin: 0,
+    cached_sysmem: false,
+    attributes: [0; 5],
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1196,6 +1248,152 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         found
     }
 
+    /// nvidia_rs: the one GPU VA space whose external mappings hold all of `pins`.
+    pub fn space_of_pins(&self, pins: &[u32]) -> Option<u64> {
+        let mut found = None;
+        for pin in pins {
+            let map = self.maps[..self.map_count]
+                .iter()
+                .find(|map| map.pin == *pin)?;
+            let space = self.gpu_va_space(map.gpu)?;
+            if found.is_some_and(|other| other != space) {
+                return None;
+            }
+            found = Some(space);
+        }
+        found
+    }
+
+    /// nvidia_rs: writes the page table entries of the mappings that hold one of `pins` again, after the RM memory table
+    /// moved these pins to another backing. The addresses, the records and the pins stay as they are. The caller has
+    /// stopped the channels: an address has no translation between its two steps.
+    ///
+    /// Only the first `first` of these mappings, `usize::MAX` for all. The page tables of a mapping are reserved before
+    /// its old entries go.
+    pub fn remap_pinned(
+        &mut self,
+        backend: &mut impl Backend,
+        pins: &[u32],
+        first: usize,
+    ) -> Result<Remap, Unavailable> {
+        let mut reserved = 0u32;
+        let result = self.remap_pinned_reserving(backend, pins, first, &mut reserved);
+        let released = self.release_external_replace_reservations(backend, reserved);
+        let outcome = result?;
+        released?;
+        Ok(outcome)
+    }
+
+    fn remap_pinned_reserving(
+        &mut self,
+        backend: &mut impl Backend,
+        pins: &[u32],
+        first: usize,
+        reserved: &mut u32,
+    ) -> Result<Remap, Unavailable> {
+        let by_pin = |map: &ExternalMap| RmUserObject {
+            control_fd: -1,
+            client: 0,
+            object: map.pin,
+            kernel_pin: true,
+        };
+        let mut changed = 0;
+        let stopped_at = |changed, st| match changed {
+            0 => Remap::Unchanged(st),
+            _ => Remap::Failed(st, changed),
+        };
+        for index in 0..self.map_count {
+            let map = self.maps[index];
+            if !pins.contains(&map.pin) {
+                continue;
+            }
+            if changed == first {
+                break;
+            }
+            let (Some(token), Some(gpu)) =
+                (self.gpu_va_space(map.gpu), self.gpus[map.gpu as usize])
+            else {
+                return Ok(stopped_at(changed, status::INVALID_STATE));
+            };
+            let length = map.end - map.start + 1;
+            // Per mapping: a reservation is not added to that of another one.
+            *reserved |= 1 << map.gpu;
+            let st = backend.prepare_external_replace_tables(
+                token,
+                map.start,
+                length,
+                &by_pin(&map),
+                map.offset,
+            )?;
+            if st != status::OK {
+                return Ok(if self.rollback_settled(backend, map.gpu, token)? {
+                    stopped_at(changed, st)
+                } else {
+                    Remap::Unconfirmed(st)
+                });
+            }
+            match map.unmap_piece(backend, token, map.start, map.end)? {
+                UnmapOutcome::Ok => changed += 1,
+                UnmapOutcome::PreUnmapFailed(st) => {
+                    return Ok(if self.rollback_settled(backend, map.gpu, token)? {
+                        stopped_at(changed, st)
+                    } else {
+                        Remap::Unconfirmed(st)
+                    });
+                }
+                UnmapOutcome::PostUnmapUnconfirmed(st) => {
+                    self.quarantine_gpu_va_space(backend, map.gpu, Some(token))?;
+                    return Ok(Remap::Unconfirmed(st));
+                }
+            }
+            let [mapping_type, caching_type, format_type, element_bits, compression_type] =
+                map.attributes.map(u32::from);
+            let attributes = MappingAttributes {
+                gpu_uuid: gpu.properties.uuid,
+                mapping_type,
+                caching_type,
+                format_type,
+                element_bits,
+                compression_type,
+            };
+            let st = backend.map_external(
+                token,
+                &by_pin(&map),
+                map.start,
+                length,
+                map.offset,
+                &attributes,
+            )?;
+            self.maps[index].cached_sysmem = backend.last_map_cached_sysmem();
+            if st != status::OK {
+                return Ok(if self.rollback_settled(backend, map.gpu, token)? {
+                    Remap::Failed(st, changed)
+                } else {
+                    Remap::Unconfirmed(st)
+                });
+            }
+        }
+        Ok(Remap::Done)
+    }
+
+    /// Whether a failed step of [`Self::remap_pinned`] left no entry to restore and no TLB invalidate to repeat, after
+    /// one more try. Otherwise the space takes no new mappings.
+    fn rollback_settled(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        token: u64,
+    ) -> Result<bool, Unavailable> {
+        if !backend.external_map_rollback_pending(token)
+            || (backend.flush_pending_external_rollback(token)? == status::OK
+                && !backend.external_map_rollback_pending(token))
+        {
+            return Ok(true);
+        }
+        self.quarantine_gpu_va_space(backend, gpu, Some(token))?;
+        Ok(false)
+    }
+
     /// Test-only: `(gpu, start, end, offset)` of each external mapping, in storage order.
     #[cfg(test)]
     pub(crate) fn external_maps(&self) -> std::vec::Vec<(u8, u64, u64, u64)> {
@@ -1276,7 +1474,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         for index in first..last {
             let map = self.maps[index];
             let outcome = if let Some(token) = token {
-                match backend.unmap_external_checked(token, map.start, map.end - map.start + 1) {
+                match map.unmap_piece(backend, token, map.start, map.end) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         self.remove_maps(first, index);
@@ -1897,6 +2095,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             control_fd: get32(block, 0x18) as i32,
             client: get32(block, 0x1c),
             object: get32(block, 0x20),
+            kernel_pin: false,
         };
         let properties = match backend.retain_gpu(&uuid(block, 0), &rm)? {
             Ok(properties) => properties,
@@ -1943,7 +2142,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         // uvm_uuid_copy(&params->gpu_uuid, &gpu_instance_uuid) and the NUMA outputs.
-        block[..16].copy_from_slice(&properties.uuid);
+        crate::le::idx::copy(&mut block[..16], &properties.uuid);
         block[0x10] = u8::from(properties.numa_enabled);
         put32(block, 0x14, properties.numa_node_id as u32);
         Ok(status::OK)
@@ -2011,6 +2210,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             control_fd: get32(block, 0x10) as i32,
             client: get32(block, 0x14),
             object: get32(block, 0x18),
+            kernel_pin: false,
         };
         let Some(gpu) = self.gpu_by_uuid(&uuid(block, 0)) else {
             return Ok(status::INVALID_DEVICE);
@@ -2311,6 +2511,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             control_fd: get32(block, 0x2420) as i32,
             client: get32(block, 0x2424),
             object: get32(block, 0x2428),
+            kernel_pin: false,
         };
         if range_invalid(base, length, PAGE_SIZE_4K) {
             return Ok(status::INVALID_ADDRESS);
@@ -2486,6 +2687,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     }
                 };
                 result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
+                let cached_sysmem = backend.last_map_cached_sysmem();
                 if result != status::OK {
                     if backend.external_map_rollback_pending(token) {
                         // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
@@ -2494,6 +2696,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
+                        if cached_sysmem {
+                            backend.invalidate_l2_after_unmap(token);
+                        }
                         backend.unpin_external(pin)?;
                     }
                     break;
@@ -2510,6 +2715,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         object: memory.object,
                         offset,
                         pin,
+                        cached_sysmem,
+                        // Validated above: each at most 6.
+                        attributes: [
+                            attributes.mapping_type as u8,
+                            attributes.caching_type as u8,
+                            attributes.format_type as u8,
+                            attributes.element_bits as u8,
+                            attributes.compression_type as u8,
+                        ],
                     },
                 );
                 mapped |= 1 << gpu.id;
@@ -2996,7 +3210,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 Ok(pin) => pin,
                 Err(failed) => return Ok(failed),
             };
-            let outcome = match backend.unmap_external_checked(token, base, end - base + 1) {
+            let outcome = match head.unmap_piece(backend, token, base, end) {
                 Ok(outcome) => outcome,
                 Err(error) => {
                     // The tail piece is not stored: drop its reference, keep the first error.
@@ -3041,7 +3255,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let mut unconfirmed = status::OK;
         if head.start < base {
             // Trim right tail: keep [head.start, base - 1].
-            match backend.unmap_external_checked(token, base, head.end - base + 1)? {
+            match head.unmap_piece(backend, token, base, head.end)? {
                 UnmapOutcome::Ok => {}
                 UnmapOutcome::PreUnmapFailed(st) => return Ok(st),
                 UnmapOutcome::PostUnmapUnconfirmed(st) => unconfirmed = st,
@@ -3069,7 +3283,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
         if trim_tail {
             // Trim left head: keep [end + 1, tail.end]. The removal moved it to `whole`.
-            match backend.unmap_external_checked(token, tail.start, end - tail.start + 1)? {
+            match tail.unmap_piece(backend, token, tail.start, end)? {
                 UnmapOutcome::Ok => {}
                 UnmapOutcome::PreUnmapFailed(st) => {
                     if unconfirmed != status::OK {
@@ -3313,6 +3527,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             control_fd: get32(block, 0x10) as i32,
             client: get32(block, 0x14),
             object: get32(block, 0x18),
+            kernel_pin: false,
         };
         let (base, length) = (get64(block, 0x20), get64(block, 0x28));
         // uvm_user_channel_create.
@@ -4705,6 +4920,14 @@ impl<const R: usize, const C: usize> File<R, C> {
         self.va_space()?.external_object(va, len)
     }
 
+    #[cfg(test)]
+    pub(crate) fn va_space_mut(&mut self) -> Option<&mut VaSpace<R, C>> {
+        match self {
+            Self::VaSpace(va_space) => Some(va_space),
+            _ => None,
+        }
+    }
+
     pub fn va_space(&self) -> Option<&VaSpace<R, C>> {
         match self {
             Self::VaSpace(va_space) => Some(va_space),
@@ -4972,6 +5195,27 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             return None;
         }
         self.va_space.external_object(va, len)
+    }
+
+    /// [`VaSpace::space_of_pins`].
+    pub fn space_of_pins(&self, pins: &[u32]) -> Option<u64> {
+        if !self.is_va_space() {
+            return None;
+        }
+        self.va_space.space_of_pins(pins)
+    }
+
+    /// [`VaSpace::remap_pinned`].
+    pub fn remap_pinned(
+        &mut self,
+        backend: &mut impl Backend,
+        pins: &[u32],
+        first: usize,
+    ) -> Result<Remap, Unavailable> {
+        if !self.is_va_space() {
+            return Ok(Remap::Unchanged(status::INVALID_STATE));
+        }
+        self.va_space.remap_pinned(backend, pins, first)
     }
 
     /// Transitions an uninitialized file to a VA space with `flags` (`UVM_INITIALIZE`),
@@ -5524,7 +5768,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         break;
                     }
                     let off = (count as usize) * 16;
-                    block[off..off + 16].copy_from_slice(&gpu.properties.uuid);
+                    crate::le::idx::copy(&mut block[off..off + 16], &gpu.properties.uuid);
                     count += 1;
                 }
                 put32(block, 0x200, count);
