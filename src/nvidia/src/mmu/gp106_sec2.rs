@@ -152,7 +152,7 @@ impl Mapping {
             (0x38, layout[6]),
             (0x48, layout[3]),
         ] {
-            descriptor[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u32(descriptor, offset, value);
         }
         put64(descriptor, 0x24, VA);
         put64(descriptor, 0x40, VA + u64::from(layout[2]));
@@ -168,7 +168,7 @@ impl Mapping {
     }
 }
 fn put64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 #[cfg(test)]

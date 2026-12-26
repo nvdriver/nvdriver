@@ -45,7 +45,7 @@ impl LegacyHal {
             (0x40, base.get()),
             (0x48, SETUP_IDENTITY),
         ] {
-            object.image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u64(&mut object.image, offset, value);
         }
         Ok(object)
     }

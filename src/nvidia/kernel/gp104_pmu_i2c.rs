@@ -23,10 +23,10 @@ use nv_rs_core::{
         firmware_pack::Pack,
         firmware_unpack::{self, Limits, Workspace},
         gp106_acr, gp106_acr_verify, gp106_sec2_boot, gp106_sec2_control, gp106_sec2_inputs,
-        gp106_sec2_run, gp106_upload, gp106_wpr, nvdec_hs_run as flcn, pmu_bar2,
+        gp106_sec2_run, gp106_upload, gp106_wpr, gr_level, nvdec_hs_run as flcn, pmu_bar2,
         pmu_events, pmu_fbq,
         pmu_i2c::{self, CarveLayout, PMU_PT_PAGES, WPR_BYTES},
-        pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload,
+        pmu_irq_service, pmu_level, pmu_ls_start, pmu_reset, pmu_unload,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
 }
 
+const NV_PMC_BOOT_0: u32 = 0;
 const NOTE_PMU_I2C_STAGE: u32 = 0x5049_0001;
 const NOTE_PMU_I2C_DETAIL: u32 = 0x5049_0002;
 
@@ -217,9 +218,7 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
     if pages.len() < PMU_PT_PAGES * page_bytes {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    for b in pages.iter_mut() {
-        *b = black_box(0);
-    }
+    nv_rs_core::le::idx::zero(pages);
     let inst_root = layout.pmu_page(1);
     let pd2 = layout.pmu_page(2);
     let pd1 = layout.pmu_page(3);
@@ -425,8 +424,11 @@ impl pmu_ls_start::Io for PmuIo<'_> {
         let domain = pmu_level::clock_domain_13_classified(&mut regs, false, false)?;
         Ok(clock_frequency_from_domain(domain))
     }
+    /// Bit 2 of the PMU argument flags: the display is not fused off (`_nv051947rm`,
+    /// `_nv028946rm`). The PMU stops before `INIT` when the flag and the fuse differ.
+    /// Jtag+108 is 1 for chip HAL 0x20 (`_nv006537rm`).
     fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
-        Ok((NvStatus::OK, false))
+        pmu_level::fuse_slot_150(self, false, false, true)
     }
     fn state_dump(&mut self) -> Result<(), NvStatus> {
         Ok(())
@@ -478,9 +480,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
                 .read(&mut bus, aligned, &mut scratch)
                 .map_err(|_| NvStatus(0xffff))?;
             let take = (4 - skip).min(out.len() - pos);
-            for i in 0..take {
-                out[pos + i] = black_box(scratch[skip + i]);
-            }
+            nv_rs_core::le::idx::copy(&mut out[pos..pos + take], &scratch[skip..skip + take]);
             pos += take;
         }
         Ok(())
@@ -510,15 +510,9 @@ impl pmu_fbq::Io for PmuIo<'_> {
         if used > elem {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        for i in 0..elem {
-            self.cmd_buf[i] = if i < header.len() {
-                black_box(header[i])
-            } else if i < used {
-                black_box(request[i - header.len()])
-            } else {
-                black_box(0)
-            };
-        }
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[..header.len()], header);
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[header.len()..used], request);
+        nv_rs_core::le::idx::zero(&mut self.cmd_buf[used..elem]);
         let mut bus = Bus(self.guard);
         self.win
             .write(
@@ -588,6 +582,13 @@ impl RegisterIo for PmuIo<'_> {
         self.guard
             .write(offset, value)
             .map_err(|_| NvStatus(0xffff))
+    }
+}
+
+impl gr_level::FuseDiagnostics for PmuIo<'_> {
+    /// Stock only logs an assertion here (`_nv029045rm`).
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        Ok(())
     }
 }
 
@@ -948,8 +949,7 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
 }
 
 fn pmu_stop_observation(cpuctl: Result<u32, i32>, reset: Result<u32, i32>) -> bool {
-    let halted =
-        cpuctl.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
+    let halted = cpuctl.is_ok_and(flcn::cpuctl_is_halted);
     let held_in_reset =
         reset.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
     halted || held_in_reset
@@ -967,20 +967,20 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     if allowed == u32::MAX || (allowed >> 4) & 1 == 0 {
         return Err(pmu_unload::NOT_SUPPORTED);
     }
-    io.write32(pmu_unload::ENGINE_RESET, 1)?;
-    for _ in 0..10 {
-        io.read32(pmu_unload::ENGINE_RESET)?;
-    }
-    io.write32(pmu_unload::ENGINE_RESET, 0)?;
-    for _ in 0..10 {
-        io.read32(pmu_unload::ENGINE_RESET)?;
-    }
+    pmu_reset::set_hold(io, true).map_err(|e| e.status)?;
+    pmu_reset::set_hold(io, false).map_err(|e| e.status)?;
     if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
         return Err(NvStatus(0xffff));
     }
     for _ in 0..10_000 {
-        if io.read32(pmu_ls_start::DMACTL)? & 6 == 0 {
+        let word = io.read32(pmu_ls_start::DMACTL)?;
+        if word & 6 == 0 {
             return Ok(());
+        }
+        // All ones is a GPU that is gone only if NV_PMC_BOOT_0 is too (_nv031155rm,
+        // osHandleGpuLost). Stop polling; stock's wait (_nv059506rm) still ends in 0x65.
+        if word == u32::MAX && io.read32(NV_PMC_BOOT_0)? == u32::MAX {
+            return Err(NvStatus(0x65));
         }
         // SAFETY: thread-safe busy-wait delay helper.
         unsafe { nv_rs_os_busy_us(1) };
@@ -1135,9 +1135,9 @@ impl Session {
                 StartError::Clean(-12)
             },
         )?;
+        let inner = inner_ptr.cast::<SessionInner>().as_ptr();
         // SAFETY: `storage` is an exclusively owned `HeapBuf` of `size_of::<SessionInner>()` bytes;
         // writing every field individually initializes `SessionInner` in place without stack-copy `memcpy`.
-        let inner = inner_ptr.cast::<SessionInner>().as_ptr();
         unsafe {
             (&raw mut (*inner).layout).write(layout);
             (&raw mut (*inner).transport).write(pmu_fbq::Transport::default());
@@ -1295,8 +1295,9 @@ impl Session {
         };
         let mut ws_buf =
             HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or_else(|| late_err(-12))?;
-        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
+        // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
         let ws = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }.map_err(late_err)?;
 
         let inner = self.inner_mut();
@@ -2303,6 +2304,55 @@ mod tests {
     }
 
     #[test]
+    fn pmu_reset_ends_the_scrub_wait_early_only_for_a_lost_gpu() {
+        extern crate std;
+        struct Io {
+            dmactl: std::vec::Vec<u32>,
+            boot0: u32,
+            polls: usize,
+            boot0_reads: usize,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    pmu_unload::ENGINE_RESET_STATUS => 0x10,
+                    pmu_ls_start::DMACTL => {
+                        let last = self.dmactl.len() - 1;
+                        self.polls += 1;
+                        self.dmactl[last.min(self.polls - 1)]
+                    }
+                    NV_PMC_BOOT_0 => {
+                        self.boot0_reads += 1;
+                        self.boot0
+                    }
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+        let timeout = Err(NvStatus(0x65));
+        for (dmactl, boot0, expected, polls, boot0_reads) in [
+            (std::vec![6, 4, 0], 0x1340_00a1, Ok(()), 3, 0),
+            // The GPU still answers: all ones alone does not end the wait.
+            (std::vec![u32::MAX, 0], 0x1340_00a1, Ok(()), 2, 1),
+            (std::vec![u32::MAX], u32::MAX, timeout, 1, 1),
+            (std::vec![6], u32::MAX, timeout, 10_000, 0),
+        ] {
+            let mut io = Io { dmactl, boot0, polls: 0, boot0_reads: 0, writes: std::vec![] };
+            assert_eq!(pmu_reset_hold_release(&mut io), expected);
+            assert_eq!((io.polls, io.boot0_reads), (polls, boot0_reads));
+            assert_eq!(
+                io.writes,
+                [(pmu_unload::ENGINE_RESET, 1), (pmu_unload::ENGINE_RESET, 0)]
+            );
+        }
+    }
+
+    #[test]
     fn encode_pmu_page_tables_populates_pascal_pdb_and_ptes() {
         extern crate std;
         let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
@@ -2471,6 +2521,7 @@ mod tests {
             fn fixture_gp104_mmu_pdb_lo_value() -> u32;
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
             fn fixture_gp104_sec2_irq_value() -> u32;
+            fn fixture_gp104_set_display_fuse(word: u32);
         }
 
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
@@ -2905,7 +2956,7 @@ mod tests {
                 assert!(rec.wpr_owned());
                 assert!(rec.wpr_unresolved());
                 {
-                    let mut guard = lease.lock_register_io().unwrap();
+                    let guard = lease.lock_register_io().unwrap();
                     guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
                 }
                 lease.release_gp104_recovery_if_clean();
@@ -4281,6 +4332,60 @@ mod tests {
                 fixture_pci_remove(pci);
                 assert_eq!(fixture_pci_close(pci), 0);
                 assert_eq!(fixture_module_pins(), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        /// Stock `_nv028946rm` answers true when bit 0 of 0x21c04 is clear.
+        #[test]
+        fn pmu_argument_flag_follows_the_display_fuse() {
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x100, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let mut win = pramin::Window::new();
+                    let mut cmd_buf = [0u8; 4];
+                    let mut io = PmuIo {
+                        guard: &mut guard,
+                        win: &mut win,
+                        layout: &layout,
+                        cmd_buf: &mut cmd_buf,
+                    };
+                    for (word, display) in [(0, true), (1, false)] {
+                        fixture_gp104_set_display_fuse(word);
+                        assert_eq!(
+                            pmu_ls_start::Io::fuse_slot_150(&mut io),
+                            Ok((NvStatus::OK, display))
+                        );
+                    }
+                }
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
                 fixture_gp104_disable();
             }
         }

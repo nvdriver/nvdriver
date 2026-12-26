@@ -970,7 +970,16 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
         fputs("unexpected kernel call: nv_rs_ga10x_link_caps\n", stderr);
         abort();
     }
-    *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
+    if (gpu)
+        *gpu = 0;
+    if (root)
+        *root = 0;
+    if (gpu_ctrl_status)
+        *gpu_ctrl_status = 0;
+    if (root_ctrl_status)
+        *root_ctrl_status = 0;
+    if (irq)
+        *irq = 0;
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)

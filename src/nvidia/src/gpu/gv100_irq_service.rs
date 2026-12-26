@@ -988,14 +988,17 @@ pub struct NonReplayableMmuFault {
     pub fault_status: u32,
 }
 
-/// Peeks a latched GV100 non-replayable HUB MMU fault (`0x100e60` bit 31 `VALID`,
-/// `_nv040904rm`/`_nv040998rm`) without clearing `VALID`, validating that neither instance
-/// pointer half nor the full snapshot read back as a PCI bus-error all-ones value.
+/// Peeks a latched GV100 non-replayable HUB MMU fault (`0x100e60` bit 31 `VALID`; stock
+/// `_nv040886rm` reads `0x100e4c`/`0x100e50`, `_nv040895rm` `0x100e54`/`0x100e58`, and
+/// `_nv040892rm` `0x100e5c`) without clearing `VALID`, rejecting PCI bus-error / PRI fault
+/// words in status and in snapshot fields that cannot legitimately carry `0xbad0_xxxx`.
 pub fn peek_non_replayable_mmu_fault(
     io: &mut impl RegisterIo,
 ) -> Result<Option<NonReplayableMmuFault>, NvStatus> {
+    use crate::gpu::bar0_poll::is_pri_fault_word;
+
     let fstat = io.read32(MMU_FAULT_STATUS)?;
-    if fstat == u32::MAX || (fstat & MMU_FAULT_STATUS_VALID) == 0 {
+    if is_pri_fault_word(fstat) || (fstat & MMU_FAULT_STATUS_VALID) == 0 {
         return Ok(None);
     }
     let addr_lo = io.read32(MMU_FAULT_ADDR_LO)?;
@@ -1003,11 +1006,21 @@ pub fn peek_non_replayable_mmu_fault(
     let inst_lo = io.read32(MMU_FAULT_INST_LO)?;
     let inst_hi = io.read32(MMU_FAULT_INST_HI)?;
     let fault_info = io.read32(MMU_FAULT_INFO)?;
-    // On GV100, MMU_FAULT_INST_LO has reserved zero low bits and MMU_FAULT_INST_HI is 20-bit,
-    // so an all-ones read in either instance half indicates an unreadable/bus-error snapshot.
-    if inst_lo == u32::MAX
-        || inst_hi == u32::MAX
-        || (addr_lo == u32::MAX && addr_hi == u32::MAX && fault_info == u32::MAX)
+    // On GV100 (`dev_fb.h:78-98`), `MMU_FAULT_ADDR_LO` defines bits 31:12 (address) and 1:0
+    // (aperture) with bits 11:2 undefined (`0x0ffc`), while `MMU_FAULT_INST_LO` defines bits
+    // 31:12 (address), 11:10 (aperture), and 8:0 (engine ID) with bit 9 undefined (`0x0200`).
+    // Both `_HI` fields are 32-bit in `dev_fb.h`, while GV100 virtual/physical address widths
+    // leave `0xbad0_0000..` and `0xffff_ffff` out of range. Reject sentinel words
+    // distinguishable from valid aligned addresses: `addr_lo` with any undefined bit in 11:2
+    // set, `inst_lo` with undefined bit 9 set (which includes `u32::MAX`), PRI fault words on
+    // `_HI`, `fault_info == u32::MAX`, or paired PRI faults on `addr_lo`+`fault_info`
+    // (covering aligned `0xbad0_x000` sentinels).
+    if (is_pri_fault_word(addr_lo) && (addr_lo & 0x0ffc) != 0)
+        || (is_pri_fault_word(inst_lo) && (inst_lo & 0x0200) != 0)
+        || is_pri_fault_word(inst_hi)
+        || is_pri_fault_word(addr_hi)
+        || fault_info == u32::MAX
+        || (is_pri_fault_word(addr_lo) && is_pri_fault_word(fault_info))
     {
         return Err(NvStatus(0x0000_0065));
     }
@@ -1106,12 +1119,17 @@ impl ServiceOutcome {
 /// (`0x40120 + p * 0x2000`, when `ID_TYPE == TSGID` and not mid-`CHSW_LOAD`), then read
 /// `NV_PCCSR_CHANNEL_INST(chid)` (`0x800000 + chid * 8`).
 fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvStatus> {
+    use crate::gpu::bar0_poll::is_pri_fault_word;
+
+    let valid_inst = |word: u32| {
+        !is_pri_fault_word(word) && (word & 0x8000_0000) != 0 && (word & 0x0fff_ffff) != 0
+    };
     let inst = io.read32(PFIFO_PBDMA_STATUS_INST_BASE + p * 4)?;
-    if inst != u32::MAX && (inst & 0x8000_0000) != 0 && (inst & 0x0fff_ffff) != 0 {
+    if valid_inst(inst) {
         return Ok(inst);
     }
     let st = io.read32(PFIFO_PBDMA_STATUS_BASE + p * 4)?;
-    if st == u32::MAX {
+    if is_pri_fault_word(st) {
         return Ok(0);
     }
     let chan_status = (st >> 13) & 0x7;
@@ -1133,13 +1151,13 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     } else {
         // ID_TYPE == TSGID: active channel CHID is held in NV_PPBDMA_CHANNEL(p).
         let ch_reg = io.read32(PPBDMA_CHANNEL_BASE + p * PPBDMA_STRIDE)?;
-        (ch_reg != u32::MAX).then_some(ch_reg & 0x0fff)
+        (!is_pri_fault_word(ch_reg)).then_some(ch_reg & 0x0fff)
     };
     let Some(chid) = chid else {
         return Ok(0);
     };
     let ch_inst = io.read32(PCCSR_CHANNEL_INST_BASE + chid * 8)?;
-    if ch_inst != u32::MAX && (ch_inst & 0x8000_0000) != 0 && (ch_inst & 0x0fff_ffff) != 0 {
+    if valid_inst(ch_inst) {
         Ok(ch_inst)
     } else {
         Ok(0)
@@ -1643,7 +1661,7 @@ mod tests {
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
-                PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR => {
+                PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR | MMU_FAULT_STATUS => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
                     if offset == PGRAPH_INTR
@@ -4209,5 +4227,134 @@ mod tests {
             summary2.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         );
+    }
+
+    #[test]
+    fn pbdma_faulting_ctx_rejects_pri_fault_words() {
+        // PRI fault 0xbadf_1100 on STATUS_INST has bit 31 = 1 and must not decode as a live context
+        // or cause drop_failed_pbdma_method to clobber NV_PPBDMA_METHOD0 on an unbound PBDMA.
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1400_00a1);
+        gpu.set(PMC_INTR_EN_0, PMC_BIT_PFIFO);
+        gpu.set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR);
+        gpu.set(PFIFO_INTR_PBDMA_ID, 1);
+        gpu.set(PPBDMA_INTR_0_BASE, 0x0020_0000);
+        gpu.set(PFIFO_PBDMA_STATUS_INST_BASE, 0xbadf_1100);
+        gpu.set(PPBDMA_METHOD0_BASE, 0x1234_5678);
+        let out = StormGuardedServicer::new(PMC_BIT_PFIFO)
+            .thread_service(&mut gpu)
+            .expect("PBDMA IRQ service succeeds");
+        assert_eq!((out.fatal_xid, out.fatal_inst_ptr), (XID_PBDMA_ERROR, 0));
+        assert_eq!(gpu.read32(PPBDMA_METHOD0_BASE).unwrap(), 0x1234_5678);
+
+        // PRI fault 0xbadf_2005 on PBDMA_STATUS (chan_status=1, ID_TYPE=CHID, chid=5) must not
+        // blame channel 5.
+        let mut gpu2 = FakeGpu::new();
+        gpu2.set(PFIFO_PBDMA_STATUS_INST_BASE, 0);
+        gpu2.set(PFIFO_PBDMA_STATUS_BASE, 0xbadf_2005);
+        gpu2.set(PCCSR_CHANNEL_INST_BASE + 5 * 8, 0x8001_2345);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu2, 0).unwrap(), 0);
+
+        // PRI fault on PPBDMA_CHANNEL (TSGID path) must not index PCCSR_CHANNEL_INST.
+        let mut gpu3 = FakeGpu::new();
+        gpu3.set(PFIFO_PBDMA_STATUS_INST_BASE, 0);
+        gpu3.set(PFIFO_PBDMA_STATUS_BASE, (1 << 13) | (1 << 12));
+        gpu3.set(PPBDMA_CHANNEL_BASE, 0xbadf_1003);
+        gpu3.set(PCCSR_CHANNEL_INST_BASE + 3 * 8, 0x8002_3456);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu3, 0).unwrap(), 0);
+
+        // PRI fault on PCCSR_CHANNEL_INST must return 0.
+        let mut gpu4 = FakeGpu::new();
+        gpu4.set(PFIFO_PBDMA_STATUS_INST_BASE, 0);
+        gpu4.set(PFIFO_PBDMA_STATUS_BASE, (1 << 13) | 4);
+        gpu4.set(PCCSR_CHANNEL_INST_BASE + 4 * 8, 0xbadf_1100);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu4, 0).unwrap(), 0);
+
+        // PRI fault on STATUS_INST falls back to PBDMA_STATUS + PCCSR_CHANNEL_INST.
+        let mut gpu5 = FakeGpu::new();
+        gpu5.set(PFIFO_PBDMA_STATUS_INST_BASE, 0xbadf_1100);
+        gpu5.set(PFIFO_PBDMA_STATUS_BASE, (1 << 13) | 7);
+        gpu5.set(PCCSR_CHANNEL_INST_BASE + 7 * 8, 0x8000_1234);
+        assert_eq!(read_pbdma_faulting_ctx(&mut gpu5, 0).unwrap(), 0x8000_1234);
+    }
+
+    #[test]
+    fn peek_non_replayable_mmu_fault_rejects_pri_fault_words() {
+        let mut gpu = FakeGpu::new();
+        for reg in [
+            MMU_FAULT_STATUS,
+            MMU_FAULT_ADDR_LO,
+            MMU_FAULT_ADDR_HI,
+            MMU_FAULT_INST_LO,
+            MMU_FAULT_INST_HI,
+            MMU_FAULT_INFO,
+        ] {
+            gpu.set(reg, 0xbadf_1100);
+        }
+        assert_eq!(poll_non_replayable_mmu_fault(&mut gpu).unwrap(), None);
+        assert_eq!(gpu.read32(MMU_FAULT_STATUS).unwrap(), 0xbadf_1100);
+
+        // Valid aligned low addresses (including aperture/engine bits) must NOT be rejected.
+        for inst_lo in [0xbad0_1000u32, 0xbadf_1100, 0xbadf_1900, 0xbadf_1d00] {
+            let mut valid_inst = FakeGpu::new();
+            valid_inst.set(MMU_FAULT_STATUS, MMU_FAULT_STATUS_VALID);
+            valid_inst.set(MMU_FAULT_ADDR_LO, 0x1000);
+            valid_inst.set(MMU_FAULT_ADDR_HI, 0x1);
+            valid_inst.set(MMU_FAULT_INST_LO, inst_lo);
+            valid_inst.set(MMU_FAULT_INST_HI, 0x0);
+            valid_inst.set(MMU_FAULT_INFO, 0x10);
+            let got = peek_non_replayable_mmu_fault(&mut valid_inst)
+                .expect("valid inst_lo succeeds")
+                .expect("fault present");
+            assert_eq!(got.inst_ptr, u64::from(inst_lo & !0xfff));
+        }
+
+        for addr_lo in [0xbad0_1000u32, 0xbad0_1003, 0xffff_f003] {
+            let mut valid_addr = FakeGpu::new();
+            valid_addr.set(MMU_FAULT_STATUS, MMU_FAULT_STATUS_VALID);
+            valid_addr.set(MMU_FAULT_ADDR_LO, addr_lo);
+            valid_addr.set(MMU_FAULT_ADDR_HI, 0x1);
+            valid_addr.set(MMU_FAULT_INST_LO, 0x2000);
+            valid_addr.set(MMU_FAULT_INST_HI, 0x0);
+            valid_addr.set(MMU_FAULT_INFO, 0x10);
+            let got_va = peek_non_replayable_mmu_fault(&mut valid_addr)
+                .expect("valid addr_lo succeeds")
+                .expect("fault present");
+            assert_eq!(got_va.fault_va, (1u64 << 32) | u64::from(addr_lo & !0xfff));
+        }
+
+        // Unreadable snapshot cases: lone ADDR_LO sentinels with undefined bits 11:2 set,
+        // PRI faults on upper halves, all-ones on inst_lo/fault_info, or paired PRI faults
+        // with aligned addr_lo + fault_info. None may W1C-ack MMU_FAULT_STATUS.
+        for (reg_a, val_a, reg_b) in [
+            (MMU_FAULT_ADDR_LO, u32::MAX, None),
+            (MMU_FAULT_ADDR_LO, 0xbadf_1100, None),
+            (MMU_FAULT_ADDR_LO, 0xbad0_1004, None),
+            (MMU_FAULT_INST_LO, u32::MAX, None),
+            (MMU_FAULT_INST_LO, 0xbadf_1300, None),
+            (MMU_FAULT_INST_HI, 0xbadf_1100, None),
+            (MMU_FAULT_ADDR_HI, 0xbadf_1100, None),
+            (MMU_FAULT_INFO, u32::MAX, None),
+            (
+                MMU_FAULT_ADDR_LO,
+                0xbad0_1000,
+                Some((MMU_FAULT_INFO, 0xbadf_1100)),
+            ),
+        ] {
+            let mut g = FakeGpu::new();
+            let status_in = MMU_FAULT_STATUS_VALID | 1;
+            g.set(MMU_FAULT_STATUS, status_in);
+            g.set(MMU_FAULT_ADDR_LO, 0x1000);
+            g.set(MMU_FAULT_ADDR_HI, 0x1);
+            g.set(MMU_FAULT_INST_LO, 0x2000);
+            g.set(MMU_FAULT_INST_HI, 0x2);
+            g.set(MMU_FAULT_INFO, 0x10);
+            g.set(reg_a, val_a);
+            if let Some((rb, vb)) = reg_b {
+                g.set(rb, vb);
+            }
+            assert_eq!(poll_non_replayable_mmu_fault(&mut g), Err(NvStatus(0x65)));
+            assert_eq!(g.get(MMU_FAULT_STATUS), status_in);
+        }
     }
 }

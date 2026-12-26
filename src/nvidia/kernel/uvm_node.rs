@@ -146,6 +146,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_tools_unlock();
     fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
     fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_tgid() -> u32;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -8124,6 +8126,19 @@ pub extern "C" fn nv_rs_uvm_hmm_gpu_ending(gpu_id: u32) -> bool {
     !crate::ga10x::published(gpu_id)
 }
 
+/// HMM: a TLB invalidate of `gpu_id` can still be issued ([`nv_rs_uvm_hmm_tlb_invalidate`]): the GPU is published, or
+/// its end has not yet retired its HMM mappings (`ga10x::get_hmm`, `nv_rs_uvm_hmm_gpu_unmap`). Once the end has begun
+/// ([`nv_rs_uvm_hmm_gpu_ending`]) the CPU invalidation callback goes on trying only while this holds.
+///
+/// # Safety
+/// The caller holds `nv_rs_hmm_lock`, which a GPU's end takes before it frees the record
+/// ([`nv_rs_uvm_hmm_tlb_invalidate`] reads it under the same lock).
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_gpu_flushable(gpu_id: u32) -> bool {
+    crate::ga10x::get_hmm(gpu_id).is_some()
+}
+
 /// HMM H3c: before the fault worker takes `nv_rs_hmm_lock`, the 4 KiB table that will hold the PTE of `address`
 /// exists (an invalid PTE written there), so mapping the page under that lock allocates nothing: an allocation could
 /// reclaim into the HMM invalidation callback, which takes the lock.
@@ -8498,17 +8513,13 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(
     caller_version: *const u8,
     caller_version_len: usize,
 ) -> i32 {
+    // SAFETY: `file` is validated via `valid(file)` below; `caller_version` and `nv_rs_os_tgid` are provided by the kernel C shim.
     unsafe {
         if !valid(file) {
             return EINVAL;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
+        let pid = nv_rs_os_tgid();
         #[cfg(nv_rs_edu_guest)]
         let pid = 0u32;
         #[cfg(nv_rs_edu_guest)]
