@@ -439,6 +439,9 @@ struct nv_rs_drm_crtc {
 	u32 head;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
+	struct drm_framebuffer *hw_scanout_fb;
+	struct drm_framebuffer *hw_scanout_retire_fb;
+	const void *hw_scanout_retire_commit;
 };
 
 struct nv_rs_drm_connector {
@@ -4784,19 +4787,86 @@ static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 	drm_crtc_vblank_on(crtc);
 }
 
+/* Records `new_fb` (or NULL when the head/window is turned off) as the primary
+ * framebuffer actually acknowledged by KMS on `nv_crtc`, deferring release of
+ * the replaced live-scanout reference until after wait_for_flip_done(). If a
+ * commit fails before KMS replaces the programmed surface, callers leave
+ * `hw_scanout_fb` untouched so drm_atomic_helper_cleanup_planes() cannot free
+ * the backing memory while the display engine is still scanning it out. */
+static void nv_rs_crtc_swap_scanout_fb_locked(struct nv_rs_drm_crtc *nv_crtc,
+					      struct drm_framebuffer *new_fb,
+					      const void *commit_tag,
+					      struct drm_framebuffer **drop_now)
+{
+	*drop_now = NULL;
+	if (new_fb == nv_crtc->hw_scanout_fb)
+		return;
+	if (new_fb)
+		drm_framebuffer_get(new_fb);
+	*drop_now = nv_crtc->hw_scanout_retire_fb;
+	nv_crtc->hw_scanout_retire_fb = nv_crtc->hw_scanout_fb;
+	nv_crtc->hw_scanout_retire_commit = nv_crtc->hw_scanout_retire_fb ? commit_tag : NULL;
+	nv_crtc->hw_scanout_fb = new_fb;
+}
+
+static void nv_rs_crtc_retire_scanout_fb(struct nv_rs_drm_crtc *nv_crtc,
+					 const void *commit_tag)
+{
+	struct drm_framebuffer *retire = NULL;
+
+	mutex_lock(&nv_crtc->cursor_lock);
+	if (nv_crtc->hw_scanout_retire_fb &&
+	    nv_crtc->hw_scanout_retire_commit == commit_tag) {
+		retire = nv_crtc->hw_scanout_retire_fb;
+		nv_crtc->hw_scanout_retire_fb = NULL;
+		nv_crtc->hw_scanout_retire_commit = NULL;
+	}
+	mutex_unlock(&nv_crtc->cursor_lock);
+	if (retire)
+		drm_framebuffer_put(retire);
+}
+
+static void nv_rs_drm_release_scanout_fbs(struct nv_rs_drm_device *nv_dev)
+{
+	u32 i;
+
+	if (!nv_dev || !nv_dev->mode_config_inited)
+		return;
+	for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+		struct drm_framebuffer *live, *retire;
+
+		mutex_lock(&nv_crtc->cursor_lock);
+		live = nv_crtc->hw_scanout_fb;
+		retire = nv_crtc->hw_scanout_retire_fb;
+		nv_crtc->hw_scanout_fb = NULL;
+		nv_crtc->hw_scanout_retire_fb = NULL;
+		nv_crtc->hw_scanout_retire_commit = NULL;
+		mutex_unlock(&nv_crtc->cursor_lock);
+		if (retire)
+			drm_framebuffer_put(retire);
+		if (live)
+			drm_framebuffer_put(live);
+	}
+}
+
 static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 					  nv_rs_drm_atomic_state_t *state,
 					  struct nv_rs_kms_device *kms)
 {
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+	struct drm_crtc_state *new_crtc_state =
+		state ? drm_atomic_get_new_crtc_state(state, crtc) : NULL;
+	const void *commit_tag = new_crtc_state ? new_crtc_state->commit : NULL;
 	struct nv_rs_kms_head_commit commit;
+	struct drm_framebuffer *drop_now = NULL;
+	int rc = 0;
 
-	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
 	if (kms) {
-		int rc = 0, tries;
+		int tries;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
@@ -4811,8 +4881,12 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
+	if (!kms || rc == 0)
+		nv_rs_crtc_swap_scanout_fb_locked(nv_crtc, NULL, commit_tag, &drop_now);
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
+	if (drop_now)
+		drm_framebuffer_put(drop_now);
 	drm_crtc_vblank_off(crtc);
 	if (crtc->state && !crtc->state->active && crtc->state->event) {
 		unsigned long flags;
@@ -5017,6 +5091,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
+			struct drm_framebuffer *drop_now = NULL;
 			int tries;
 
 			for (tries = 0; tries < 3; tries++) {
@@ -5030,6 +5105,9 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					     commit.primary_mem ? commit.primary_mem->handle_id : 0,
 					     crtc_state ? crtc_state->async_flip : 0, commit_rc);
 			if (commit_rc == 0) {
+				nv_rs_crtc_swap_scanout_fb_locked(
+					nv_crtc, (ps && ps->fb) ? ps->fb : NULL,
+					crtc_state->commit, &drop_now);
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
@@ -5040,8 +5118,10 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, commit_rc);
 			}
+			mutex_unlock(&nv_crtc->cursor_lock);
+			if (drop_now)
+				drm_framebuffer_put(drop_now);
 		}
-		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
 	if (crtc_state && crtc_state->event) {
@@ -5322,6 +5402,16 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 	drm_atomic_helper_fake_vblank(old_state);
 	drm_atomic_helper_commit_hw_done(old_state);
 	drm_atomic_helper_wait_for_flip_done(dev, old_state);
+	{
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *new_crtc_state;
+		int i;
+
+		for_each_new_crtc_in_state(old_state, crtc, new_crtc_state, i)
+			nv_rs_crtc_retire_scanout_fb(
+				to_nv_crtc(crtc),
+				new_crtc_state ? new_crtc_state->commit : NULL);
+	}
 	drm_atomic_helper_cleanup_planes(dev, old_state);
 }
 
@@ -5613,6 +5703,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
 		drm_kms_helper_poll_fini(dev);
+		nv_rs_drm_release_scanout_fbs(nv_dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
 	}
@@ -5732,6 +5823,7 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 	/* a GEM object freed meanwhile waited for this before it looked at its KMS memory */
 	complete_all(&nv_dev->kms_detached);
 	nv_kms.close_device(kms);
+	nv_rs_drm_release_scanout_fbs(nv_dev);
 }
 
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,

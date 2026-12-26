@@ -17,6 +17,7 @@ from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 MODESET_DIR = ROOT / "kernel-open/nvidia-modeset"
 MODESET_SOURCE = MODESET_DIR / "nvidia_rs_modeset.c"
+DRM_SOURCE = ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 
 
 def extract_function(source: str, signature: str) -> str:
@@ -1043,6 +1044,26 @@ int main(void)
             assert(!(ev_log[i].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && ev_log[i].arg == 0U));
     }
 
+    /* D2. Mode switch on active HDMI output to an FRL mode where FRL training
+     * SUCCEEDS (mutating link configuration in GSP-RM) and then Core pb_make_room
+     * fails: rollback must NOT keep outgoing hw_active/audio alive — it disables
+     * HDMI under AUX, unlocks AUX, clears hw_active so the next commit runs full
+     * link setup, and returns -EBUSY. */
+    assert(dev.heads[0].hw_active && dev.heads[0].hw_audio_active);
+    c.mode.pixel_clock_khz = 1188000U;
+    c.mode.hdisplay = 3840U; c.mode.htotal = 4400U;
+    c.mode.vdisplay = 2160U; c.mode.vtotal = 2250U;
+    ev_n = 0U; kickoff_calls = 0U; pb_room_calls = 0U; pb_room_fail_after = 2U;
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+    pb_room_fail_after = 0U;
+    assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
+    assert(kickoff_calls == 0U && !dev.heads[0].hw_active && !dev.heads[0].hw_audio_active);
+    assert(ev_n >= 4U);
+    assert(ev_log[ev_n - 2U].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG &&
+           ev_log[ev_n - 2U].aux_held);
+    assert(ev_log[ev_n - 1U].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE &&
+           ev_log[ev_n - 1U].arg == 0U && ev_log[ev_n - 1U].aux_held);
+
     /* E. Inactive head HDMI 2.1 FRL commit where FRL training fails after SET_HDMI_ENABLE(1):
      * rollback calls SET_HDMI_ENABLE(0) WHILE HOLDING AUX, unlocks AUX, clears hw_active,
      * and returns -EIO. */
@@ -1176,6 +1197,112 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 check=True,
             )
             run_probe(probe, "hdmi_commit_probe", cwd=tmp)
+
+    def test_drm_live_scanout_fb_ref_survives_failed_commit(self) -> None:
+        drm_src = DRM_SOURCE.read_text()
+        funcs = [
+            extract_function(drm_src, sig)
+            for sig in (
+                "static void nv_rs_crtc_swap_scanout_fb_locked(",
+                "static void nv_rs_crtc_retire_scanout_fb(",
+                "static void nv_rs_drm_release_scanout_fbs(",
+            )
+        ]
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint32_t u32;
+#define NV_RS_KMS_MAX_HEADS 4U
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+
+struct drm_framebuffer { int refcount; };
+static void drm_framebuffer_get(struct drm_framebuffer *fb) { assert(fb->refcount > 0); fb->refcount++; }
+static void drm_framebuffer_put(struct drm_framebuffer *fb) { assert(fb->refcount > 0); fb->refcount--; }
+
+struct nv_rs_drm_crtc {
+    u32 head;
+    struct mutex cursor_lock;
+    struct drm_framebuffer *hw_scanout_fb;
+    struct drm_framebuffer *hw_scanout_retire_fb;
+    const void *hw_scanout_retire_commit;
+};
+struct nv_rs_drm_device {
+    u32 num_heads;
+    bool mode_config_inited;
+    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
+};
+"""
+        main_c = r"""
+int main(void)
+{
+    struct nv_rs_drm_device dev;
+    struct drm_framebuffer fb1 = { .refcount = 1 };
+    struct drm_framebuffer fb2 = { .refcount = 1 };
+    struct drm_framebuffer fb3 = { .refcount = 1 };
+    struct drm_framebuffer *drop_now = NULL;
+    int tag1 = 1, tag2 = 2, tag3 = 3;
+
+    memset(&dev, 0, sizeof(dev));
+    dev.num_heads = 1U;
+    dev.mode_config_inited = true;
+
+    /* 1. Initial successful commit pins fb1 for live hardware scanout. */
+    mutex_lock(&dev.crtcs[0].cursor_lock);
+    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb1, &tag1, &drop_now);
+    mutex_unlock(&dev.crtcs[0].cursor_lock);
+    assert(drop_now == NULL && fb1.refcount == 2);
+    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag1);
+    assert(fb1.refcount == 2);
+
+    /* 2. A failed depth-change commit does NOT swap hw_scanout_fb; even when DRM
+     * drops its plane-state reference (fb1.refcount--), live scanout still pins fb1. */
+    drm_framebuffer_put(&fb1);
+    assert(fb1.refcount == 1 && dev.crtcs[0].hw_scanout_fb == &fb1);
+
+    /* 3. Subsequent successful commit to fb2 defers fb1 retirement until wait_for_flip_done. */
+    mutex_lock(&dev.crtcs[0].cursor_lock);
+    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb2, &tag2, &drop_now);
+    mutex_unlock(&dev.crtcs[0].cursor_lock);
+    assert(drop_now == NULL && fb1.refcount == 1 && fb2.refcount == 2);
+
+    /* 4. Overlapping commit tag3 swaps fb2->fb3 BEFORE tag2 runs retire: tag3 drops
+     * already-flipped fb1 via drop_now, and stale tag2 retire must NOT drop fb2 early. */
+    mutex_lock(&dev.crtcs[0].cursor_lock);
+    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb3, &tag3, &drop_now);
+    mutex_unlock(&dev.crtcs[0].cursor_lock);
+    assert(drop_now == &fb1);
+    drm_framebuffer_put(drop_now);
+    assert(fb1.refcount == 0 && fb2.refcount == 2 && fb3.refcount == 2);
+
+    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag2);
+    assert(fb2.refcount == 2); /* tag2 did NOT drop tag3's retired fb2 */
+    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag3);
+    assert(fb2.refcount == 1 && fb3.refcount == 2);
+
+    /* 5. Teardown/detach releases remaining live scanout reference cleanly. */
+    nv_rs_drm_release_scanout_fbs(&dev);
+    assert(fb3.refcount == 1 && dev.crtcs[0].hw_scanout_fb == NULL);
+    return 0;
+}
+"""
+        program = "\n\n".join([harness, *funcs, main_c])
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "drm_scanout_fb_probe"
+            subprocess.run(
+                [
+                    *cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                    "-x", "c", "-", "-o", str(probe),
+                ],
+                input=program,
+                text=True,
+                check=True,
+            )
+            run_probe(probe, "drm_scanout_fb_probe", cwd=tmp)
 
 
 if __name__ == "__main__":

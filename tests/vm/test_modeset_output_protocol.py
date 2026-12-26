@@ -97,10 +97,10 @@ static bool setup_link(u32 port, u64 tmds_hz) {
     int link_rc = 0;
     bool hdmi_aux_held = false;
     bool hdmi_enabled_by_commit = false;
-    bool hdmi_frl_failed = false;
+    bool hdmi_frl_attempted = false;
     bool was_active_same_hdmi = false;
     (void)hdmi_aux_held; (void)hdmi_enabled_by_commit;
-    (void)hdmi_frl_failed; (void)was_active_same_hdmi;
+    (void)hdmi_frl_attempted; (void)was_active_same_hdmi;
 ''' + commit[proto_stmt_start:proto_stmt_end] + commit[branch_start:branch_end] + "return link_rc == 0; }"
         parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)

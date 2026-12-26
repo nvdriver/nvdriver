@@ -8762,7 +8762,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		int link_rc = 0;
 		bool hdmi_aux_held = false;
 		bool hdmi_enabled_by_commit = false;
-		bool hdmi_frl_failed = false;
+		bool hdmi_frl_attempted = false;
 		bool head_still_active = false;
 		bool was_active_same_hdmi = false;
 		struct nv_rs_kms_saved_audio saved_audio;
@@ -8903,10 +8903,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 						      was_active_same_hdmi, &hdmi_aux_held);
 			if (link_rc == 0) {
 				hdmi_enabled_by_commit = true;
-				if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
-				    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz)) {
-					hdmi_frl_failed = true;
-					link_rc = -EIO;
+				if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL) {
+					hdmi_frl_attempted = true;
+					if (!kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
+						link_rc = -EIO;
 				}
 			}
 		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
@@ -8923,7 +8923,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					 hs->pending_dsc_plan.dsc_enabled ? 720U : 400U))
 			link_rc = -EBUSY;
 		if (link_rc != 0) {
-			bool keep_outgoing = was_active_same_hdmi && !hdmi_frl_failed;
+			bool keep_outgoing = was_active_same_hdmi && !hdmi_frl_attempted;
 
 			if (hdmi_enabled_by_commit && !keep_outgoing) {
 				if (hdmi_aux_held) {
