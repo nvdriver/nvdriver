@@ -26,7 +26,7 @@ use nv_rs_core::{
         gp106_sec2_run, gp106_upload, gp106_wpr, gr_level, nvdec_hs_run as flcn, pmu_bar2,
         pmu_events, pmu_fbq,
         pmu_i2c::{self, CarveLayout, PMU_PT_PAGES, WPR_BYTES},
-        pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload,
+        pmu_irq_service, pmu_level, pmu_ls_start, pmu_reset, pmu_unload,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -47,6 +47,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
 }
 
+const NV_PMC_BOOT_0: u32 = 0;
 const NOTE_PMU_I2C_STAGE: u32 = 0x5049_0001;
 const NOTE_PMU_I2C_DETAIL: u32 = 0x5049_0002;
 
@@ -976,20 +977,20 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     if allowed == u32::MAX || (allowed >> 4) & 1 == 0 {
         return Err(pmu_unload::NOT_SUPPORTED);
     }
-    io.write32(pmu_unload::ENGINE_RESET, 1)?;
-    for _ in 0..10 {
-        io.read32(pmu_unload::ENGINE_RESET)?;
-    }
-    io.write32(pmu_unload::ENGINE_RESET, 0)?;
-    for _ in 0..10 {
-        io.read32(pmu_unload::ENGINE_RESET)?;
-    }
+    pmu_reset::set_hold(io, true).map_err(|e| e.status)?;
+    pmu_reset::set_hold(io, false).map_err(|e| e.status)?;
     if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
         return Err(NvStatus(0xffff));
     }
     for _ in 0..10_000 {
-        if io.read32(pmu_ls_start::DMACTL)? & 6 == 0 {
+        let word = io.read32(pmu_ls_start::DMACTL)?;
+        if word & 6 == 0 {
             return Ok(());
+        }
+        // All ones is a GPU that is gone only if NV_PMC_BOOT_0 is too (_nv031155rm,
+        // osHandleGpuLost). Stop polling; stock's wait (_nv059506rm) still ends in 0x65.
+        if word == u32::MAX && io.read32(NV_PMC_BOOT_0)? == u32::MAX {
+            return Err(NvStatus(0x65));
         }
         // SAFETY: thread-safe busy-wait delay helper.
         unsafe { nv_rs_os_busy_us(1) };
@@ -2309,6 +2310,55 @@ mod tests {
         assert!(layout.pmu_page(PMU_PT_PAGES - 1) + K4 <= layout.base + pmu_i2c::CARVE_BYTES);
         assert!(CarveLayout::from_vram(None, 8u64 << 30, &[], &[]).is_none());
         assert!(CarveLayout::from_vram(Some(256 << 20), 256 << 20, &[], &[]).is_none());
+    }
+
+    #[test]
+    fn pmu_reset_ends_the_scrub_wait_early_only_for_a_lost_gpu() {
+        extern crate std;
+        struct Io {
+            dmactl: std::vec::Vec<u32>,
+            boot0: u32,
+            polls: usize,
+            boot0_reads: usize,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    pmu_unload::ENGINE_RESET_STATUS => 0x10,
+                    pmu_ls_start::DMACTL => {
+                        let last = self.dmactl.len() - 1;
+                        self.polls += 1;
+                        self.dmactl[last.min(self.polls - 1)]
+                    }
+                    NV_PMC_BOOT_0 => {
+                        self.boot0_reads += 1;
+                        self.boot0
+                    }
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                Ok(())
+            }
+        }
+        let timeout = Err(NvStatus(0x65));
+        for (dmactl, boot0, expected, polls, boot0_reads) in [
+            (std::vec![6, 4, 0], 0x1340_00a1, Ok(()), 3, 0),
+            // The GPU still answers: all ones alone does not end the wait.
+            (std::vec![u32::MAX, 0], 0x1340_00a1, Ok(()), 2, 1),
+            (std::vec![u32::MAX], u32::MAX, timeout, 1, 1),
+            (std::vec![6], u32::MAX, timeout, 10_000, 0),
+        ] {
+            let mut io = Io { dmactl, boot0, polls: 0, boot0_reads: 0, writes: std::vec![] };
+            assert_eq!(pmu_reset_hold_release(&mut io), expected);
+            assert_eq!((io.polls, io.boot0_reads), (polls, boot0_reads));
+            assert_eq!(
+                io.writes,
+                [(pmu_unload::ENGINE_RESET, 1), (pmu_unload::ENGINE_RESET, 0)]
+            );
+        }
     }
 
     #[test]
