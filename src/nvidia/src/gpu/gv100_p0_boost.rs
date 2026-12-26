@@ -1473,19 +1473,11 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         // Raising clock: raise voltage FIRST (and always reprogram when voltage is unknown),
         // wait VR settle, then ramp clock UP. If hardware retained another rail (e.g.
         // PRIV-locked silicon), proceed only when the live rail already supports `next_ndiv`.
+        // Read it even when the duty stays the same: the rail may be lower than what was written last.
         if !volt_synced {
             match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
-                VidWriteResult::Applied => {
-                    delay_us(VR_SETTLE_US);
-                    state.cur_vid_duty = next_duty;
-                }
-                VidWriteResult::Unchanged => {
-                    if !live_rail_supports_ndiv(regs, next_ndiv) {
-                        state.cur_vid_duty = VID_DUTY_UNKNOWN;
-                        return None;
-                    }
-                    state.cur_vid_duty = next_duty;
-                }
+                VidWriteResult::Applied => delay_us(VR_SETTLE_US),
+                VidWriteResult::Unchanged => {}
                 VidWriteResult::PreWriteFailed => return None,
                 VidWriteResult::PostWriteAmbiguous => {
                     state.cur_vid_duty = VID_DUTY_UNKNOWN;
@@ -1493,6 +1485,11 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 }
             }
         }
+        if !live_rail_supports_ndiv(regs, next_ndiv) {
+            state.cur_vid_duty = VID_DUTY_UNKNOWN;
+            return None;
+        }
+        state.cur_vid_duty = next_duty;
         let (reached, ok) = ramp_gpc_with_fabric(
             regs,
             state.cur_gpc_ndiv,
@@ -3677,11 +3674,11 @@ mod tests {
     ) {
         // Cover three persistent post-settle failure modes:
         // 1) Bus error (`u32::MAX`) across post-settle and rollback reads (rollback PreWriteFailed;
-        //    rail stays at lowered duty 62).
+        //    rail stays at lowered duty 72).
         // 2) Non-bus-error invalid duty/period (`0xa0, 0x1ff | VID_PWM_TRIGGER`) with rollback
-        //    writes ignored (rollback PostWriteAmbiguous; rail stays at lowered duty 62).
+        //    writes ignored (rollback PostWriteAmbiguous; rail stays at lowered duty 72).
         // 3) Non-bus-error invalid duty/period (`0xa0, 0x1ff`) where rollback write still lands
-        //    (`VID0_PWM_1` restored to 71).
+        //    (`VID0_PWM_1` restored to 86).
         struct PersistentPostSettleFailVid<'a> {
             inner: MockGv100,
             fail_vid_reads: &'a core::cell::Cell<bool>,
@@ -4086,7 +4083,7 @@ mod tests {
         let mut notice = P0GpcClampNotice::new();
 
         // 2) Live downclock to 124 lowers GPC to 124 and XBAR to 117 before writing
-        //    duty 62, then fails on post-settle + rollback bus error.
+        //    duty 72, then fails on post-settle + rollback bus error.
         let mut failed_down = false;
         let step1 = notice.retune_with_cap_dirty(
             124,
@@ -4184,9 +4181,9 @@ mod tests {
 
     #[test]
     fn baseline_snapshot_preserved_when_first_attempt_lowers_clocks_and_fails() {
-        // Pre-boost hardware starts above boot clocks (e.g. XBAR/NVD/SYS/GPC = 160, duty = 71).
-        // First boost attempt requests 124 (duty 62), lowers clocks in Step 0, then fails
-        // on post-settle readback. The pre-write baseline must restore the untouched 160/71
+        // Pre-boost hardware starts above boot clocks (e.g. XBAR/NVD/SYS/GPC = 160, duty = 80).
+        // First boost attempt requests 124 (duty 72), lowers clocks in Step 0, then fails
+        // on post-settle readback. The pre-write baseline must restore the untouched 160/80
         // state on teardown AND be inherited if a later retry succeeds.
         struct FailOncePostSettle<'a> {
             inner: MockGv100,
@@ -4223,7 +4220,7 @@ mod tests {
         assert_eq!(baseline.vid_pwm0, P0_VID_PERIOD);
         assert_eq!(baseline.vid_pwm1, 80);
 
-        // First attempt lowers clocks to [142, 142, 142, 124], writes duty 62, then fails.
+        // First attempt lowers clocks to [142, 142, 142, 124], writes duty 72, then fails.
         let st = boost_gv100_p0(&mut gpu, 124, |us| {
             if us == VR_SETTLE_US {
                 fail.set(true);
@@ -4245,7 +4242,7 @@ mod tests {
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
             124
         );
-        // 2) Once VID0_PWM recovers, teardown raises VID0_PWM back to 71 BEFORE ramping
+        // 2) Once VID0_PWM recovers, teardown raises VID0_PWM back to 80 BEFORE ramping
         //    any domain UP to 160.
         fail.set(false);
         let mut vid_raised_before_ramp_up = false;
@@ -5045,6 +5042,37 @@ mod tests {
                 P0RestoreOutcome::Incomplete,
                 "bus-error saved baseline must return Incomplete"
             );
+        }
+    }
+
+    /// 1200 MHz and 1290 MHz have the same duty. The way up still needs a live rail that carries the higher clock.
+    #[test]
+    fn the_way_back_up_waits_for_the_live_rail_at_the_same_duty_too() {
+        assert_eq!(vid_duty_for_ndiv(160), vid_duty_for_ndiv(172));
+        let (good, low) = (pwm_for(750_000), pwm_for(712_500));
+        // The rail when the card is cool again, and one step later. The last board takes the write of the duty.
+        for (bad, later, writable) in [
+            (low, good, false),
+            ((good.0, u32::MAX), good, false),
+            (low, low, true),
+        ] {
+            let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+            gpu.set_rail(750_000);
+            let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {})
+            else {
+                panic!("expected initial boost");
+            };
+            for (temp, pwm, ndiv) in [(82, good, 160), (40, bad, 160), (40, later, 172)] {
+                gpu.0.regs.insert(VID0_PWM_0, pwm.0);
+                gpu.0.regs.insert(VID0_PWM_1, pwm.1);
+                gpu.0.regs.insert(THERM_TEMP_C, temp);
+                let _ = if writable {
+                    thermal_tick_gv100_p0(&mut gpu.0, &mut saved, |_| {})
+                } else {
+                    thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {})
+                };
+                assert_eq!(requested(&mut gpu.0)[3], ndiv, "{temp} {pwm:x?} {writable}");
+            }
         }
     }
 
