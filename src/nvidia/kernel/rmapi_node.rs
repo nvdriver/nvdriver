@@ -10211,12 +10211,11 @@ unsafe fn rc_recover_fault_inner(
                         )
                     };
                     if !diag.3 {
-                        if irq_quiesced {
-                            refresh_ok =
-                                eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
+                        refresh_ok = if irq_quiesced {
+                            eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults)
                         } else {
-                            eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
-                        }
+                            eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults))
+                        };
                     }
                     node.classes.channels.keep_sm_errors(eng, gpu_id, inst_ptr);
                     if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
@@ -10274,6 +10273,11 @@ unsafe fn rc_recover_fault_inner(
             } else {
                 finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
             }
+        } else if !refresh_ok {
+            // Initial/recovery binding or arming failed transiently while no live IRQ
+            // handle was bound: schedule a bounded delayed retry so deferred servicing
+            // re-runs `arm_pgraph_irq_capturing` to complete binding and arming.
+            crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         }
         if stale {
             if !stale_out.is_null() {
@@ -10532,11 +10536,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                if deferred_rearm {
+                if deferred_rearm && irq_quiesced {
                     refresh_ok = eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                 }
             }
             engines.service_interrupts_for_gpu(gpu_id);
+            if deferred_rearm
+                && !irq_quiesced
+                && let Some(eng) = engines.by_gpu_mut(gpu_id)
+            {
+                // Run after `service_interrupts_for_gpu` so binding and arming the
+                // Linux IRQ owner never races with polled PFIFO/PGRAPH servicing.
+                refresh_ok = eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
+            }
             let (gen_val, pci_val) = engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci));

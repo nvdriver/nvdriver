@@ -2562,15 +2562,31 @@ impl LiveEngine {
     }
 
     /// Arms storm-guarded PGRAPH-only (`0x1000`) PCI interrupts when `live_pci_irq=1`.
+    /// Probes and arms the storm-guarded PGRAPH IRQ servicer on the GPU's published
+    /// cold IRQ owner. Returns `false` and schedules a bounded delayed retry
+    /// (`defer_irq_refresh_retry`) on any transient pre-mask capture, disarm, mask
+    /// verification, bind, arm, or post-arm Pascal HUB restoration failure so
+    /// deferred servicing completes binding and arming once BAR0 recovers.
     #[inline(never)]
-    pub fn arm_pgraph_irq(&mut self) {
-        self.arm_pgraph_irq_capturing(None);
+    pub fn arm_pgraph_irq(&mut self) -> bool {
+        let ok = self.arm_pgraph_irq_capturing(None);
+        #[cfg(not(nv_rs_edu_guest))]
+        if !ok {
+            defer_irq_refresh_retry(self.gpu_id, self.pci);
+        }
+        ok
     }
 
     /// Variant of [`Self::arm_pgraph_irq`] that forwards any fatal PGRAPH exceptions
-    /// cleared during initial servicer probing into `follow_up`.
+    /// cleared during initial servicer probing into `follow_up`. Returns `false` on
+    /// transient capture/disarm/mask/bind/arm/HUB failures so callers can schedule a
+    /// single bounded delayed retry (`defer_irq_refresh_retry`) that re-runs binding
+    /// and arming.
     #[inline(never)]
-    pub(crate) fn arm_pgraph_irq_capturing(&mut self, follow_up: Option<&mut FatalFaultBatch>) {
+    pub(crate) fn arm_pgraph_irq_capturing(
+        &mut self,
+        follow_up: Option<&mut FatalFaultBatch>,
+    ) -> bool {
         // with nvdriver's own interrupt service off, the GV100's engine non-stall interrupts still become RM events
         // (ga10x_events.rs) on the GPU's cold IRQ owner
         #[cfg(not(nv_rs_edu_guest))]
@@ -2588,31 +2604,31 @@ impl LiveEngine {
                 self.irq_handle = raw;
                 register_live_irq_handle(self.gpu_id, raw);
             }
-            return;
+            return true;
         }
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
-            return;
+            return true;
         }
         if self.capture_pascal_replayable_fault_before_mask().is_err() {
-            return;
+            return false;
         }
         let had_pascal_fault = self.pascal_fault_intr_restore_pending;
         if !self.disarm_pgraph_irq() {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
-            return;
+            return false;
         }
         self.pascal_fault_intr_restore_pending = had_pascal_fault;
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         if !self.mask_all_pmc_irqs_or_note() {
-            return;
+            return false;
         }
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
-            return;
+            return true;
         }
         let Some(irq_ctx) = self.live_irq_ctx() else {
-            return;
+            return true;
         };
         if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
@@ -2678,6 +2694,7 @@ impl LiveEngine {
                     // Keep HUB masked on arm failure while preserving restoration intent
                     // for a subsequent retry once IRQ arming succeeds.
                     self.pascal_fault_intr_restore_pending = keep_pending;
+                    return false;
                 } else {
                     self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
                     if self.irq_armed {
@@ -2685,10 +2702,10 @@ impl LiveEngine {
                             #[cfg(not(nv_rs_edu_guest))]
                             reset_irq_refresh_retries(self.gpu_id);
                         } else {
-                            #[cfg(not(nv_rs_edu_guest))]
-                            defer_irq_refresh_retry(self.gpu_id, self.pci);
+                            return false;
                         }
                     }
+                    return true;
                 }
             } else {
                 if !already_bound {
@@ -2704,6 +2721,7 @@ impl LiveEngine {
                 let _ = self.mask_all_pmc_irqs_or_note();
                 // SAFETY: `self.pci` is live while `self.active` holds.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
+                return false;
             }
         } else {
             // Do not leave partial `active_mask` bits enabled when arming is skipped.
@@ -2721,6 +2739,7 @@ impl LiveEngine {
                 pmc0,
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
+            true
         }
     }
 
@@ -7068,7 +7087,9 @@ impl LiveEngine {
             }
         }
         self.active = true;
-        self.arm_pgraph_irq();
+        // `arm_pgraph_irq` schedules a bounded delayed bind/arm retry if initial
+        // capture, mask, bind, arm, or Pascal HUB restoration fails transiently.
+        let _ = self.arm_pgraph_irq();
         self.start_pex_util_counters();
         self.enable_replayable_fault_buffer();
         self.init_scrub_ce(runlists);
@@ -29737,7 +29758,7 @@ mod tests {
             m.plain_regs.insert(0x144, 0x1);
         });
         NOTES.with(|v| v.borrow_mut().clear());
-        eng.arm_pgraph_irq();
+        assert!(!eng.arm_pgraph_irq());
         assert!(!eng.irq_armed);
         assert!(eng.irq_handle.is_null());
         NOTES.with(|v| {
@@ -29863,11 +29884,35 @@ mod tests {
             eng.pci = pci;
             eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
 
+            // Transient pre-mask `PMC_INTR_EN_0` capture failure on initial arm must
+            // return `false`, leave `pascal_fault_intr_restore_pending == false`, leave
+            // `PMC_BIT_HUB` untouched, and schedule a bounded delayed bind/arm retry.
+            clear_gr_reset_deferred(eng.gpu_id);
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            // SAFETY: injects a one-shot `0x140` read failure on the test fixture.
+            unsafe { fixture_gsp_read_fails_once(0x140, -5) };
+            assert!(!eng.arm_pgraph_irq());
+            assert!(!eng.irq_armed);
+            assert!(eng.irq_handle.is_null());
+            assert!(!eng.pascal_fault_intr_restore_pending);
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().as_slice(),
+                    &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+                );
+                v.borrow_mut().clear();
+            });
+            // SAFETY: confirms `0x140` was left untouched (`PMC_BIT_HUB`) on aborted capture.
+            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
+            assert_eq!(effective, PMC_BIT_HUB);
+
             // Arm failure (`PMC_INTR_EN_SET_0` ignored): HUB must stay masked (not
-            // re-enabled on failed arm) while restoration intent is retained for retry.
+            // re-enabled on failed arm) while restoration intent is retained and a
+            // bounded retry is scheduled.
             // SAFETY: serialized by `lock_test_engine_pool`; `pci` is registered above.
             unsafe { fixture_pmc_en_set_ignored(true) };
-            eng.arm_pgraph_irq();
+            assert!(!eng.arm_pgraph_irq());
             assert!(!eng.irq_armed);
             assert!(eng.irq_handle.is_null());
             assert!(eng.pascal_fault_intr_restore_pending);
@@ -29880,11 +29925,11 @@ mod tests {
 
             // Retry arming with a transient HUB restore write failure: `arm_pgraph_irq`
             // stays armed for `PFIFO | PGRAPH`, retains `pascal_fault_intr_restore_pending`,
-            // and schedules a bounded delayed retry via `defer_irq_refresh_retry`.
+            // returns `false`, and schedules a bounded delayed retry via `defer_irq_refresh_retry`.
             clear_gr_reset_deferred(eng.gpu_id);
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
             mock.with(|m| m.fail_hub_set_once = true);
-            eng.arm_pgraph_irq();
+            assert!(!eng.arm_pgraph_irq());
             assert!(eng.irq_armed);
             assert!(eng.pascal_fault_intr_restore_pending);
             assert_eq!(eng.irq_handle, cold.raw_ptr());
@@ -29901,17 +29946,17 @@ mod tests {
             assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
             // Disarm `mask_all` verification failure inside re-arm (`0x144` fails once)
-            // must preserve `pascal_fault_intr_restore_pending` so a subsequent arm
-            // succeeds and restores `PMC_BIT_HUB`.
+            // must preserve `pascal_fault_intr_restore_pending` and return `false` so a
+            // subsequent arm succeeds and restores `PMC_BIT_HUB`.
             // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` above.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
-            eng.arm_pgraph_irq();
+            assert!(!eng.arm_pgraph_irq());
             assert!(!eng.irq_armed || eng.irq_handle.is_null());
             assert!(eng.pascal_fault_intr_restore_pending);
 
             // Next arm attempt succeeds cleanly: restores `PFIFO | PGRAPH | PMC_BIT_HUB`
             // and clears `pascal_fault_intr_restore_pending`.
-            eng.arm_pgraph_irq();
+            assert!(eng.arm_pgraph_irq());
             assert!(eng.irq_armed);
             assert!(!eng.pascal_fault_intr_restore_pending);
             assert_eq!(eng.irq_handle, cold.raw_ptr());
