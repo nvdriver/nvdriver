@@ -37,10 +37,11 @@ verify_rust_input() {
 }
 
 load_rust() {
-    module=/accept/guest/modules/nvidia_rs.ko
+    module=/tmp/nvidia_rs.ko
     firmware_dir=/lib/firmware/nvidia-rs/580.178.04
     mkdir -p "$firmware_dir"
     cp /lab/firmware/gp10x.fw "$firmware_dir/"
+    cp /accept/guest/modules/nvidia_rs.ko "$module"
     verify_rust_input p4_devinit_sha256 "$firmware_dir/gp10x.fw"
     if [ -f /etc/p4-gp104-linux-firmware.sha256 ]; then
         (cd /lib/firmware/nvidia/gp104 && sha256sum -c /etc/p4-gp104-linux-firmware.sha256)
@@ -82,30 +83,24 @@ cleanup() {
         esac
     fi
     status=0
-    if grep -q '^nvidia_rs ' "$proc_modules"; then
-        for node in /sys/module /proc/driver /dev/nvidia-uvm /dev/nvidia0 /dev/nvidiactl; do
-            if grep -q " $node " "$proc_mounts"; then umount "$node" || status=1; fi
-        done
+    if grep -q '^nvidia_rs ' "$proc_modules" 2>/dev/null; then
+        if [ ! -r "$proc_mounts" ]; then status=1; else
+            for node in /sys/module /proc/driver /dev/nvidia-uvm /dev/nvidia0 /dev/nvidiactl; do
+                if grep -q " $node " "$proc_mounts"; then step "umount-${node##*/}" 10 umount "$node" || status=1; fi
+            done
+        fi
         if [ -n "$bdf" ] && [ -e "$sys_pci/drivers/nvidia_rs/$bdf" ]; then
             step rust-unbind 12 sh -c 'printf "%s\n" "$1" > "$2/drivers/nvidia_rs/unbind"' sh "$bdf" "$sys_pci" || status=1
         fi
         step rust-rmmod 12 rmmod nvidia_rs || status=1
     fi
-    if grep -q '^nvidia_uvm ' "$proc_modules"; then
-        step stock-uvm-rmmod 10 rmmod nvidia_uvm || status=1
-    fi
-    if grep -q '^nvidia ' "$proc_modules"; then
-        step stock-rmmod 12 rmmod nvidia || status=1
-    fi
-    if grep -q '^drm ' "$proc_modules"; then
-        step drm-rmmod 10 rmmod drm || status=1
-    fi
-    if grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' "$proc_modules" ||
-        { [ -n "$bdf" ] && [ -e "$sys_pci/devices/$bdf/driver" ]; }; then
-        status=1
-    fi
+    if grep -q '^nvidia_uvm ' "$proc_modules" 2>/dev/null; then step stock-uvm-rmmod 10 rmmod nvidia_uvm || status=1; fi
+    if grep -q '^nvidia ' "$proc_modules" 2>/dev/null; then step stock-rmmod 12 rmmod nvidia || status=1; fi
+    if grep -q '^drm ' "$proc_modules" 2>/dev/null; then step drm-rmmod 10 rmmod drm || status=1; fi
+    mod_rc=0; grep -Eq '^(nvidia_uvm|nvidia|nvidia_rs) ' "$proc_modules" 2>/dev/null || mod_rc=$?
+    if [ "$mod_rc" -ne 1 ] || { [ -n "$bdf" ] && [ -e "$sys_pci/devices/$bdf/driver" ]; }; then status=1; fi
     # PCI unbind can succeed even when the driver's void remove callback reports an error.
-    if dmesg | grep -Eiq 'Devinit DMA (retained|drain failed)|unload:.*(failed|retained|all-ones)|runtime worker teardown (failed|reported error)|retaining GP104 DMA mappings after an unverified stop|BUG:|Oops:|Kernel panic'; then
+    if ! dmesg_log=$(dmesg) || printf '%s\n' "$dmesg_log" | grep -Eiq 'Devinit DMA (retained|drain failed)|unload:.*(failed|retained|all-ones)|runtime worker teardown (failed|reported error)|retaining GP104 DMA mappings after an unverified stop|BUG:|Oops:|Kernel panic'; then
         status=1
     fi
     printf 'P4_TEARDOWN_EXIT=%s\n' "$status"

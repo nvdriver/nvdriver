@@ -13,22 +13,16 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/pci"
 
 # Stub every privileged command so host-side tests can never invoke them.
-poweroff() { return 99; }
-reboot() { return 99; }
-halt() { return 99; }
-sync() { return 99; }
-insmod() { return 99; }
-rmmod() { return 99; }
-mount() { return 99; }
-umount() { return 99; }
-mknod() { return 99; }
+poweroff() { return 99; }; reboot() { return 99; }; halt() { return 99; }
+sync() { return 99; }; insmod() { return 99; }; mount() { return 99; }; mknod() { return 99; }
+rmmod() { printf 'rmmod:%s\n' "$*" >> "$tmp/log"; return 99; }
+umount() { printf 'umount:%s\n' "$*" >> "$tmp/log"; return 1; }
 step() {
+    printf 'step:%s:%s\n' "$1" "$2" >> "$tmp/log"
     shift 2
     "$@"
 }
-dmesg() {
-    printf '%s\n' "$diagnostic"
-}
+dmesg() { [ "${dmesg_rc:-0}" -eq 0 ] || return "$dmesg_rc"; printf '%s\n' "$diagnostic"; }
 
 bdf=
 P4_PROC_MODULES="$tmp/modules"
@@ -55,10 +49,18 @@ expect_teardown 1 'nvidia_rs: retaining GP104 DMA mappings after an unverified s
 expect_teardown 1 'Devinit DMA drain failed'
 expect_teardown 1 'BUG: unable to handle page fault'
 
-# A lingering loaded module must fail teardown even when dmesg is clean.
+# A lingering loaded module must run bounded umounts via step, continue to rmmod, and fail teardown.
+: > "$tmp/log"
 printf 'nvidia_rs 16384 0 - Live 0x0\n' > "$tmp/modules"
+printf 'tmpfs /sys/module tmpfs rw 0 0\ntmpfs /dev/nvidiactl tmpfs rw 0 0\n' > "$tmp/mounts"
 expect_teardown 1 'nvidia_rs: module unloaded'
-: > "$tmp/modules"
+grep -qx 'step:umount-module:10' "$tmp/log" && grep -qx 'step:umount-nvidiactl:10' "$tmp/log" && grep -qx 'step:rust-rmmod:12' "$tmp/log"
+: > "$tmp/modules"; : > "$tmp/mounts"
+
+# Missing/unreadable module list or failing dmesg must fail closed.
+P4_PROC_MODULES="$tmp/missing" expect_teardown 1 'nvidia_rs: module unloaded'
+dmesg_rc=1 expect_teardown 1 'nvidia_rs: module unloaded'
+dmesg_rc=0
 
 # A still-bound PCI device must fail teardown even when modules and dmesg look clean.
 mkdir -p "$tmp/pci/devices/0000:01:00.0"
