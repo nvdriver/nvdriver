@@ -1685,11 +1685,11 @@ mod verified_readback_tests {
     use super::*;
     use crate::gpu::gv100_p0_boost::{
         classify_boot_rail_cap, pwm_fallback_gpc_cap, vid_pwm_to_rail_uv, RailCap,
-        BOOT_VOLT_MAX_GPC_NDIV, MIN_SAFE_GPC_NDIV, VID_PWM_TRIGGER,
+        BOOT_VOLT_MAX_GPC_NDIV, VID_PWM_TRIGGER,
     };
 
     #[test]
-    fn shared_predicates_match_legacy_decoders_and_preserve_66_pending_boot_caps() {
+    fn shared_pwm_predicates_distinguish_pending_from_settled() {
         // Live PMU [500_000, 1_200_000] range boundaries.
         for (uv, expected) in [
             (0, false),
@@ -1736,12 +1736,11 @@ mod verified_readback_tests {
             );
         }
 
-        // Full 4,096-duty period-160 linear grid and conservative pending boot-cap preservation.
+        // Full 4,096-duty period-160 grid, including pending updates.
         let period = 0x00a0u32;
         let mut settled_count = 0usize;
         let mut pending_count = 0usize;
         let mut invalid_count = 0usize;
-        let mut blanket_none_raises = 0usize;
 
         for duty in 0..=0x0fffu32 {
             let expected_uv = (1..=period)
@@ -1793,39 +1792,19 @@ mod verified_readback_tests {
                         Err(RailVerifyError::PendingPwm),
                     );
 
-                    // Compare conservative cap from live decoder / Pending::reading
-                    // against the unsafe blanket pending -> None mapping.
-                    let preserved_cap = classify_boot_rail_cap(period, duty | VID_PWM_TRIGGER);
-                    let fallback_preserved_quiet = pwm_fallback_gpc_cap(
-                        period,
-                        duty | VID_PWM_TRIGGER,
-                        BOOT_VOLT_MAX_GPC_NDIV,
-                        0,
+                    assert_eq!(
+                        classify_boot_rail_cap(period, duty | VID_PWM_TRIGGER),
+                        RailCap::Unknown
                     );
-                    let fallback_preserved_margin = pwm_fallback_gpc_cap(
-                        period,
-                        duty | VID_PWM_TRIGGER,
-                        BOOT_VOLT_MAX_GPC_NDIV,
-                        MAX_VOLT_STEP_UV,
+                    assert_eq!(
+                        pwm_fallback_gpc_cap(
+                            period,
+                            duty | VID_PWM_TRIGGER,
+                            BOOT_VOLT_MAX_GPC_NDIV,
+                            0
+                        ),
+                        None
                     );
-                    let blanket_none_cap = classify_boot_rail_cap(period, 0);
-                    let blanket_none_fallback =
-                        pwm_fallback_gpc_cap(period, 0, BOOT_VOLT_MAX_GPC_NDIV, 0);
-                    assert_eq!(blanket_none_cap, RailCap::Unknown);
-                    assert_eq!(blanket_none_fallback, None);
-                    if let RailCap::Derated(cap) = preserved_cap {
-                        assert!(cap < BOOT_VOLT_MAX_GPC_NDIV);
-                        let expected_quiet = if expected_uv > MIN_SAFE_VOLT_UV {
-                            cap
-                        } else {
-                            MIN_SAFE_GPC_NDIV
-                        };
-                        assert_eq!(fallback_preserved_quiet, Some(expected_quiet));
-                        assert_eq!(fallback_preserved_margin, Some(MIN_SAFE_GPC_NDIV));
-                        // Mapping pending blindly to None / Unknown would lose the
-                        // derated cap for all 66 low-rail duties (0x01..=0x42).
-                        blanket_none_raises += 1;
-                    }
                 }
                 None => {
                     invalid_count += 1;
@@ -1847,7 +1826,6 @@ mod verified_readback_tests {
         assert_eq!(settled_count, 160);
         assert_eq!(pending_count, 160);
         assert_eq!(invalid_count, 4096 - 160);
-        assert_eq!(blanket_none_raises, 66);
     }
 
     #[test]

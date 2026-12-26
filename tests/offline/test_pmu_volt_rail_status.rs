@@ -157,9 +157,11 @@ struct Reg {
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
+    pwm_pending_until_ns: u64,
     fail_read: Option<u32>,
     half_fault: bool,
     temp_reads: usize,
+    fail_read_left: u32,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
     fan_source: u32,
@@ -215,9 +217,11 @@ impl Default for Reg {
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
+            pwm_pending_until_ns: 0,
             fail_read: None,
             half_fault: false,
             temp_reads: 0,
+            fail_read_left: 0,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
             fan_source: 0x0800_0000,
@@ -299,6 +303,12 @@ impl Reg {
             self.pwm_reads.push(off);
         }
         if self.fail_read == Some(off) {
+            if self.fail_read_left > 0 {
+                self.fail_read_left -= 1;
+                if self.fail_read_left == 0 {
+                    self.fail_read = None;
+                }
+            }
             return Err(pmu_fbq::INVALID_STATE);
         }
         Ok(match off {
@@ -311,6 +321,7 @@ impl Reg {
             },
             fan_cooler::NV_PGC6_SCI_FAN_CFG0 => self.fan_source,
             VID0_PWM_0 => self.pwm0.get(),
+            VID0_PWM_1 if clock::NS.get() < self.pwm_pending_until_ns => self.pwm1.get() | 0x8000_0000,
             VID0_PWM_1 => self.pwm1.get(),
             0x0008_8000 => (0x1dba << 16) | 0x10de,
             other if self.clocks.contains_key(&other) => self.clocks[&other],
@@ -3361,7 +3372,7 @@ fn vid_pair_reads_both_words_in_order_on_error() {
 fn voltage_load_validates_pwm_before_service_and_after_retirement() {
     let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
     for live in [false, true] {
-        for duty in [0, 160] {
+        for duty in [0, 160, 0x8000_00a0] {
             with_rail_set_mode(1, Mode::Silent, |io| {
                 if live {
                     io.mode = Mode::Silent;
@@ -3407,7 +3418,7 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 io.registers.pwm0.set(160);
                 io.registers.pwm_reads.clear();
                 io.pwm_on_message = Some((320, duty));
-                if duty == 0 {
+                if duty != 160 {
                     assert_without_bar2_or_posts(io, load, (0x80, 0x80), 1);
                 } else {
                     let before = (io.posts.len(), io.interrupt_passes);
@@ -3426,7 +3437,7 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 }
                 assert_eq!(
                     io.registers.pwm_reads,
-                    [VID0_PWM_0, VID0_PWM_1, VID0_PWM_0, VID0_PWM_1],
+                    [VID0_PWM_0, VID0_PWM_1].repeat(if duty != 160 { 5 } else { 2 }),
                 );
                 assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
                 assert!(!io
@@ -3435,7 +3446,7 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                     .borrow()
                     .has_unretired_voltage_mutation_or_rail_set());
 
-                if duty != 0 {
+                if duty == 160 {
                     io.registers.pwm_reads.clear();
                     let passes = io.interrupt_passes;
                     assert_eq!(load(io), (0, 0));
@@ -5963,5 +5974,73 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
         assert_eq!(sent, vec![[0x0d, 0, 1, 0], [0x0d, 0, 2, 0]]);
         assert!(!*io.state.clk_groups_loaded.borrow());
         assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
+    });
+}
+
+#[test]
+fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
+    runtime_case(718_750, |io| {
+        let mut run1 = started(io, 750_000);
+        ask(|a| a.gpu_pct = 0);
+        seconds(io, &mut run1, 6);
+        io.silent_after = Some(io.posts.len());
+        unload(io, &run1);
+        let retained = io.registers.retained_gv100_pmu_volt().unwrap();
+        assert_eq!(io.registers.rail_uv(), 650_000);
+
+        for (auto_volt, ask_ndiv, silent) in [
+            (true, 172, true), (true, 172, false), (false, 172, false),
+            (true, 75, false), (true, 106, false),
+        ] {
+            let (s2, r2) = (State::default(), RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]));
+            let mut io2 = PmuIo::started(&s2, &r2);
+            (io2.sync_pwm, io2.set_fault) = (true, silent.then_some((675_000, SetFault::Silent)));
+            io2.set_synced_uv(650_000);
+            io2.registers.set_boot_clocks();
+            io2.registers.retain_gv100_pmu_volt(retained);
+            ASKED.set(Asked { gpc_ndiv: ask_ndiv, ..DEFAULTS });
+            let cap = read_startup_boot_volt_cap(&mut io2.registers);
+            let override_uv = if silent { 675_000 } else { 0 };
+            let bounds = *s2.vbios_volt_bounds.borrow();
+            let (req, uv) = compute_startup_gpc_and_volt(0, None, override_uv, auto_volt, cap, bounds);
+            let (mut p0, raised, live) = start_up_to(&mut io2, uv);
+            assert_eq!(io2.set_rpcs.as_slice(), if silent { &[675_000][..] } else { &[] });
+            assert!(!raised);
+            let _ = runtime_startup_p0_boost(&mut io2.registers, req, rail_supports_ndiv(raised, live, req), cap, &mut p0, &mut None);
+            assert!([NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].iter().all(|b| ((io2.registers.clocks[&(b + NAFLL_OFF_SW_FREQ_REQ)] >> 4) as u16 & 0x1ff) <= 74));
+        }
+        runtime_case(718_750, |io| {
+            // Loading voltage groups cannot seed a boot limit from a pending duty.
+            io.registers.pwm1.set(0x8000_0043);
+            assert_without_bar2_or_posts(io, |io| runtime_pmu_volt_load(io, None), (0x80, 0x80), 0);
+            assert_eq!(*io.state.volt_groups_loaded.borrow(), None);
+            io.registers.pwm1.set(0x43);
+            POWER_BALANCE.set(true);
+            runtime_pmu_volt_load_for_power(io);
+            assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(true));
+            assert!(io.set_rpcs.is_empty());
+        });
+        for (pending_ns, settles) in [(100_000, true), (300_000, true), (400_000, false)] {
+            runtime_case(718_750, |io| {
+                io.registers.pwm_pending_until_ns = pending_ns;
+                let init = runtime_pmu_volt_init_and_scale(io, 750_000, None);
+                assert_eq!((init.loaded, init.raised, init.verified_uv), (settles, settles, settles.then_some(750_000)));
+                assert_eq!(io.posts.is_empty(), !settles);
+                assert_eq!(io.set_rpcs.is_empty(), !settles);
+            });
+        }
+        let mut pending = Reg { pwm1: Cell::new(0x8000_0043), ..Reg::default() };
+        assert_eq!(read_startup_boot_volt_cap(&mut pending), 74);
+        assert_eq!(pending.pwm_reads, [VID0_PWM_0, VID0_PWM_1].repeat(4));
+        assert_eq!(read_startup_boot_volt_cap(&mut Reg { fail_read: Some(VID0_PWM_0), fail_read_left: 3, ..Reg::default() }), 172);
+        assert_eq!(read_startup_boot_volt_cap(&mut Reg { fail_read: Some(VID0_PWM_0), fail_read_left: 4, ..Reg::default() }), 74);
+        let (s3, r3) = (State::default(), RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]));
+        let mut io3 = PmuIo::started(&s3, &r3);
+        let mut run3 = started(&mut io3, 0);
+        (io3.registers.fail_read, io3.registers.fail_read_left) = (Some(VID0_PWM_0), 1);
+        tick_once(&mut io3, &mut run3);
+        assert_eq!(io3.registers.gpc_ndiv(), 74);
+        seconds(&mut io3, &mut run3, 5);
+        assert_eq!(io3.registers.gpc_ndiv(), 172);
     });
 }
