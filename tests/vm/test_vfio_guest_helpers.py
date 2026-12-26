@@ -4880,6 +4880,12 @@ class LastRoundMainTests(unittest.TestCase):
         self.assertIs(rep["stock"]["uvm_staged"], True)
         self.assertIs(rep["stock"]["uvm_loaded"], False)
 
+        # A printk-timestamped marker counts; an embedded one or one printed by the workload does not
+        self.assertTrue(vfio.guest_loaded_uvm("[    3.210000] NV_RS_VFIO_UVM_LOADED\r\n[    3.3] NV_RS_VFIO_RUN_START"))
+        for log in ("NV_RS_VFIO_UVM_LOADED_FAILED", "echo NV_RS_VFIO_UVM_LOADED",
+                    "NV_RS_VFIO_RUN_START\nNV_RS_VFIO_UVM_LOADED"):
+            self.assertFalse(vfio.guest_loaded_uvm(log), log)
+
         # Not staged on host -> uvm_loaded stays False even if a workload prints the marker string
         rc, rep, *_ = self._run(extra_argv=("--driver", "stock"), stub=with_marker, stock_uvm_staged=False)
         self.assertEqual(rc, 0)

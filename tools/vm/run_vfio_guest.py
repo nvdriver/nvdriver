@@ -1863,6 +1863,17 @@ def serial_lines(text: str) -> List[str]:
     return re.split(r"[\r\n]+", text)
 
 
+def guest_loaded_uvm(text: str) -> bool:
+    """True when the guest init marked UVM as loaded: the marker on its own line (printk timestamp allowed)
+    before NV_RS_VFIO_RUN_START, so nothing the workload prints can count."""
+    for line in serial_lines(text):
+        if "NV_RS_VFIO_RUN_START" in line:
+            break
+        if re.fullmatch(r"(?:\[[^\]]*\]\s*)*NV_RS_VFIO_UVM_LOADED", line.strip()):
+            return True
+    return False
+
+
 def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
 
@@ -3960,7 +3971,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
         if stock is not None:
-            uvm_loaded = bool(stock.get("uvm_staged")) and ("NV_RS_VFIO_UVM_LOADED" in out)
+            uvm_loaded = bool(stock.get("uvm_staged")) and guest_loaded_uvm(out)
             result["stock"] = {**stock, "uvm_loaded": uvm_loaded}
         return result
 
