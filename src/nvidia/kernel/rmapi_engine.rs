@@ -141,6 +141,8 @@ unsafe extern "C" {
         cfg1: u32,
         cfg2: u32,
     );
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
 }
 
 static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
@@ -13615,13 +13617,12 @@ impl Engine for LiveEnginePool {
         &mut self,
         gpu: u32,
     ) -> Option<&mut dyn nv_rs_core::rmapi::gpu::EvictionEngine> {
-        unsafe extern "C" {
-            fn nv_rs_rmapi_gtt_evict_enabled() -> bool;
-        }
         // Also while no copy can start (`copy_ready`): an earlier one may still hold memory that can go.
         let copies = crate::ga10x::get(gpu).is_some()
             || self.by_gpu(gpu).is_some_and(|e| e.arch_mode == EngineArchMode::VoltaGv100);
-        if copies && unsafe { nv_rs_rmapi_gtt_evict_enabled() } {
+        // SAFETY: `nv_rs_rmapi_gtt_evict_enabled` reads a read-mostly module parameter boolean from the C shim.
+        let gtt_evict = unsafe { nv_rs_rmapi_gtt_evict_enabled() };
+        if copies && gtt_evict {
             Some(self)
         } else {
             None
