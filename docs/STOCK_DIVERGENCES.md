@@ -4036,6 +4036,27 @@ Existing entries keep their original numbers.
 
 - **Status:** open.
 
+### SD-3315: a 620 caller's clock-domain control records lose the bytes 620 added at `+0x3c`
+
+- **Stock:** 620.85.02 answers `0x2080_901b` (clock-domain GET_CONTROL) and takes `0x2080_d01c` (SET_CONTROL) at
+  2,108 B from its own GSP-RM: the 580 `0x3c`-byte header and 32 domain records `0x40` B apart instead of `0x3c`.
+  Each record keeps the 580 fields and adds 4 bytes at `+0x3c`. One of 620 GSP-RM's per-domain exporters fills
+  `+0x3c`/`+0x3d` from its object (`gsp_ga10x.bin` RM task image VA `0x10c6d90`, importer `0x10c7202`); the other
+  writes nothing past `+0x3b` (`0x10c6bd0`). 620 `libnvidia-api.so.1` reads and writes the two bytes only for
+  records of type `0x10` (`0x33525`, `0x33857`).
+- **nvdriver:** on 580 GSP-RM it sends the header and the first `0x3c` bytes of each record at the 1,980-byte 580
+  size and moves the answer back. A GET answers the 4 bytes as zero; a SET does not pass them on and its copyback
+  keeps the caller's bytes there. On a GV100 both controls refuse with `INVALID_STATE` at either size, as at 580.
+- **Why:** 580 GSP-RM has no field for them; its per-domain exporters stop at `+0x3b` (VA `0x1101dc0`,
+  `0x1102500`).
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** on a chip whose clock domains include type `0x10` (not the GA10x: a stock RTX 3090 reports
+  types `0x0b` and `0x03` in `0x2080_9019`), a 620 tool reads a different value at record `+0x3c`/`+0x3d` from
+  stock, or a SET of those bytes has no effect.
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`CMD_CLK_DOMAINS_GET_CONTROL`, `clk_domains_control_copy`,
+  `decode_single_reply`).
+- **Status:** open.
+
 ### SD-165: without GSP-RM, `0x800294` follows the Tesla fuse alone, and an unreadable fuse word gives no brand
 
 - **Stock:** 580.178.04 `_nv030821rm` leaves a board with the Tesla fuse (`0x21510` bit 0) without the Quadro and NVS
