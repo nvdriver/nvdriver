@@ -15,7 +15,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
         self.assertNotIn("PIP_BREAK_SYSTEM_PACKAGES", setup)
         self.assertIn('SCARF_ANALYTICS=false npm install -g --prefix "$HOME/.local" gitnexus@1.6.3', setup)
         start = setup.index('python3 -I -m venv --upgrade "$PWD/target/agent-venv";')
-        end = setup.index('; if ! type -P gitnexus', start)
+        end = setup.index('; need_gitnexus=0;', start)
         fragment = setup[start:end]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -59,6 +59,42 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
                 self.assertEqual(Path(result.stdout.strip()).resolve(),
                                  (root / "target/agent-venv/bin/python").resolve())
                 self.assertEqual(len((root / "installs").read_text().splitlines()), count)
+
+    def test_node_prerequisite_before_gitnexus_install(self):
+        setup = json.loads((ROOT / ".agents/environment.json").read_text())["install"]
+        start = setup.index("need_gitnexus=0;")
+        end = setup.index("; gn=", start)
+        fragment = setup[start:end]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir = root / "bin"
+            bindir.mkdir()
+            node = bindir / "node"
+            node.write_text('#!/bin/sh\n[ "${NODE_OK:-0}" = 1 ]\n')
+            node.chmod(0o755)
+            npm = bindir / "npm"
+            npm.write_text(
+                '#!/bin/sh\n'
+                '[ "$SCARF_ANALYTICS" = false ] || exit 99\n'
+                'printf "installed\\n" >> installs\n'
+                'mkdir -p "$HOME/.local/bin"\n'
+                'printf "#!/bin/sh\\n" > "$HOME/.local/bin/gitnexus"\n'
+                'chmod +x "$HOME/.local/bin/gitnexus"\n'
+            )
+            npm.chmod(0o755)
+            env = dict(os.environ, HOME=str(root), PATH=f"{root}/.local/bin:{bindir}:/usr/bin:/bin")
+
+            def run(ok):
+                return subprocess.run(
+                    ["bash", "-c", f"set -e; {fragment}"], cwd=root,
+                    env=dict(env, NODE_OK=str(ok)), text=True, capture_output=True, check=False,
+                )
+
+            self.assertNotEqual(run(0).returncode, 0)
+            self.assertFalse((root / "installs").exists())
+            self.assertEqual(run(1).returncode, 0)
+            self.assertEqual(run(1).returncode, 0)
+            self.assertEqual((root / "installs").read_text().splitlines(), ["installed"])
 
 
 if __name__ == "__main__":
