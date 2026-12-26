@@ -472,7 +472,7 @@ fn serviced_fault_ring(on: bool) {
         // SAFETY: only queues the fault worker.
         unsafe { nv_rs_uvm_fault_poll_start() };
     } else if SERVICED_FAULT_RINGS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         == Ok(1)
     {
         // SAFETY: clears the worker's legacy reason; the worker never takes the RM API node lock blocking.

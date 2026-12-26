@@ -15749,6 +15749,9 @@ unsafe fn execute(
     os_desc: *mut OsDescPin,
     build_major: *mut u32,
 ) -> i32 {
+    // SAFETY: Caller holds the RMAPI node lock, passes a valid initialized `node` (checked below),
+    // valid kernel-copied input/output buffers for the declared lengths, and valid `writes`,
+    // `write_count`, `os_desc`, and `build_major` pointers.
     unsafe {
         if !valid(node)
             || (top.is_null() && top_length != 0)
@@ -15990,9 +15993,8 @@ unsafe fn execute(
                                 {
                                     let rd = |off: u64| -> Option<u32> {
                                         let mut v = 0u32;
-                                        // SAFETY: `pci` came from the active `LIVE_ENGINES` entry for `target_gpu`.
-                                        (unsafe { nv_rs_pci_read32(pci, off, &mut v) } == 0)
-                                            .then_some(v)
+                                        // `pci` came from the active `LIVE_ENGINES` entry for `target_gpu`.
+                                        (nv_rs_pci_read32(pci, off, &mut v) == 0).then_some(v)
                                     };
                                     refresh_live_fb_geometry(f, &rd);
                                 }
@@ -16010,10 +16012,8 @@ unsafe fn execute(
                                     let expected_gen = engine_pci
                                         .and_then(crate::gpu_registry::generation_for_pci)
                                         .unwrap_or(0);
-                                    // SAFETY: Holds `RMAPI` node lock; `expected_gen` is synchronized under `nv_rs_live_ecc_lock`.
-                                    unsafe {
-                                        sync_live_ecc_into_facts(target_gpu, expected_gen, f);
-                                    }
+                                    // Holds `RMAPI` node lock; `expected_gen` is synchronized under `nv_rs_live_ecc_lock`.
+                                    sync_live_ecc_into_facts(target_gpu, expected_gen, f);
                                 }
                             }
                         }
