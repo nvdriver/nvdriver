@@ -265,6 +265,7 @@ impl Reg {
             fan_cooler::NV_PGC6_SCI_FAN_CFG0 => self.fan_source,
             VID0_PWM_0 => self.pwm0.get(),
             VID0_PWM_1 => self.pwm1.get(),
+            0x0008_8000 => (0x1dba << 16) | 0x10de,
             other if self.clocks.contains_key(&other) => self.clocks[&other],
             other => panic!("unexpected register read {other:#x}"),
         })
@@ -289,6 +290,7 @@ thread_local! {
     static FAN_LOGS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
     static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
     static CLAMP_LOGS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
+    static VBIOS_LIMIT_OPS: RefCell<Vec<Option<(u32, u32, u32)>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn reset_logs() {
@@ -513,6 +515,12 @@ mod rmapi_node {
     }
     pub fn set_live_clock_state(_: u32, _: bool, _: u32) {}
     pub fn add_live_power_cap_time(_: u32, _: u64) {}
+    pub fn set_gpu_vbios_power_limits(_: u32, min: u32, def: u32, max: u32) {
+        VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(Some((min, def, max))));
+    }
+    pub fn clear_gpu_vbios_power_limits(_: u32, _: [u32; 3], _: u32) {
+        VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(None));
+    }
     pub fn update_live_telemetry(
         _: u32,
         _: u32,
@@ -4153,4 +4161,31 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         seconds(io, &mut run, 1);
         assert!(io.state.power_pacing.borrow().has_failed());
     });
+}
+
+#[test]
+fn missing_runtime_vbios_keeps_probe_power_limits_while_parsed_tables_update_them() {
+    let (state, rpc) = (State::default(), RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]));
+    let mut io = PmuIo::started(&state, &rpc);
+    VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().clear());
+    // 1) Uncaptured pmu_vbios (None) and unparseable image must NOT clear probe limits.
+    let _ = publish_vbios_limits_and_vf(&mut io);
+    *io.state.pmu_vbios.borrow_mut() = Some(PmuVbios(vec![0u8; 32]));
+    let _ = publish_vbios_limits_and_vf(&mut io);
+    assert!(VBIOS_LIMIT_OPS.with(|v| v.borrow().is_empty()), "uncaptured VBIOS cleared probe limits");
+    // 2) Parsed VBIOS without PWR_POLICY clears stale limits.
+    *io.state.pmu_vbios.borrow_mut() = Some(PmuVbios::with_fan_policy(0));
+    let _ = publish_vbios_limits_and_vf(&mut io);
+    assert_eq!(VBIOS_LIMIT_OPS.with(|v| v.borrow().clone()), vec![None]);
+    // 3) Parsed VBIOS with PWR_POLICY TGP (100/250/250 W) publishes those limits.
+    let mut rom = PmuVbios::with_fan_policy(0).0;
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x280u32.to_le_bytes());
+    rom[0x280..0x28b].copy_from_slice(&[0x30, 0x0b, 14, 1, 0, 0, 0, 0, 0, 0, 0]);
+    rom[0x28b..0x28d].copy_from_slice(&[1, 0]);
+    rom[0x28d..0x291].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[0x291..0x295].copy_from_slice(&250_000u32.to_le_bytes());
+    rom[0x295..0x299].copy_from_slice(&250_000u32.to_le_bytes());
+    *io.state.pmu_vbios.borrow_mut() = Some(PmuVbios(rom));
+    let _ = publish_vbios_limits_and_vf(&mut io);
+    assert_eq!(VBIOS_LIMIT_OPS.with(|v| v.borrow().clone()), vec![None, Some((100_000, 250_000, 250_000))]);
 }

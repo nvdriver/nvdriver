@@ -5620,17 +5620,18 @@ fn publish_vbios_limits_and_vf(
     // voltage limits only after PMU boot succeeds (and before `pmu_vbios` is
     // consumed/dropped after VOLT startup).
     let pwr_gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    let (vbios_limits, parsed_vf, input_limits) = field!(io, pmu_vbios)
+    let (has_tables, vbios_limits, parsed_vf, input_limits) = field!(io, pmu_vbios)
         .as_ref()
         .and_then(|cap| {
             let vb = cap.tables()?;
             Some((
+                true,
                 gv100_pmu_tables::pwr_policy_tgp_limits(&vb),
                 gv100_pmu_tables::extract_vbios_vf_profile(&vb),
                 gv100_pmu_tables::pwr_policy_input_limits(&vb),
             ))
         })
-        .unwrap_or((None, None, Default::default()));
+        .unwrap_or((false, None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
     *field!(io, input_limit_logged) = false;
     for input in input_limits.iter().filter(|input| input.limit_mw != 0) {
@@ -5639,7 +5640,7 @@ fn publish_vbios_limits_and_vf(
     }
     if let Some((min_mw, default_mw, max_mw)) = vbios_limits {
         crate::rmapi_node::set_gpu_vbios_power_limits(pwr_gpu_id, min_mw, default_mw, max_mw);
-    } else {
+    } else if has_tables {
         let xve_id = io.registers.read32(0x0008_8000).unwrap_or(0);
         crate::rmapi_node::clear_gpu_vbios_power_limits(pwr_gpu_id, [0x140, 0, 0], xve_id);
     }

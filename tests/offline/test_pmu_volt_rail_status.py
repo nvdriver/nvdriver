@@ -85,6 +85,7 @@ FUNCTIONS = [
     "runtime_apply_p8_clock",
     "runtime_apply_idle_boost",
     "runtime_startup_p0_boost",
+    "publish_vbios_limits_and_vf",
     "teardown_gv100_p0_and_volt",
     "teardown_gv100_p0",
     "teardown_gv100_pmu_volt",
