@@ -211,6 +211,9 @@ impl FixedSurface {
         Self::ClkVfPointStatus,
         Self::SeqScript,
     ];
+    /// Regions that only a clean reply and a completed retirement give back
+    /// (stock divergences SD-107 and SD-193).
+    const STRICT: [Self; 2] = [Self::ClkVfPointStatus, Self::SeqScript];
 
     const fn index(self) -> usize {
         match self {
@@ -1247,8 +1250,7 @@ impl Transport {
                     Some(pending) => pending.fixed_surface == Some(surface),
                     None => self.fixed_surface_owner(surface) == Some(sequence),
                 };
-                let strict_surface = owns_surface(FixedSurface::ClkVfPointStatus)
-                    || owns_surface(FixedSurface::SeqScript);
+                let strict_surface = FixedSurface::STRICT.into_iter().any(owns_surface);
                 if owns_surface(FixedSurface::FanCoolerStatus) {
                     // Stock divergence SD-187: retire the command but keep its output
                     // unavailable. Reusing this sequence cannot clear the quarantine.
@@ -1305,8 +1307,8 @@ impl Transport {
             }
             let retired = self.retire(io, pending.slot);
             if retired.is_err()
-                && let Some(surface @ (FixedSurface::ClkVfPointStatus | FixedSurface::SeqScript)) =
-                    pending.fixed_surface
+                && let Some(surface) = pending.fixed_surface
+                && FixedSurface::STRICT.contains(&surface)
             {
                 // Retirement may have partially released the command slot.
                 // Keep the fixed surface unavailable for the rest of this session.
