@@ -10044,7 +10044,7 @@ impl LiveEngine {
         &self,
         prev_fault: Option<NonReplayableMmuFault>,
     ) -> Gv100HubFaultCapture {
-        let mut io = IrqCheckedIo(self.pci);
+        let mut io = IrqCheckedIo(self.pci, None);
         // Stock 580.178.04 `kgmmuServicePriFaults_GV100` (`bNonReplayBufDis` path,
         // stock divergence SD-279) reads and clears one latched PRI fault per service pass.
         let fault = match peek_non_replayable_mmu_fault(&mut io) {
@@ -10137,7 +10137,7 @@ impl LiveEngine {
                 }
             }
         }
-        let mut io = IrqCheckedIo(self.pci);
+        let mut io = IrqCheckedIo(self.pci, None);
         if !latch_clear && !quarantine_hub {
             match peek_non_replayable_mmu_fault(&mut io) {
                 Ok(None) => {}
@@ -10285,7 +10285,7 @@ impl LiveEngine {
             return true;
         }
         self.with_gv100_hub_latch_exclusive(|| {
-            let mut io = IrqCheckedIo(self.pci);
+            let mut io = IrqCheckedIo(self.pci, None);
             let mut last_fault: Option<NonReplayableMmuFault> = None;
             let mut confirmed = false;
             let mut cap_exhausted = true;
@@ -29734,7 +29734,7 @@ mod tests {
         ctx.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Release);
         ctx.armed.store(false, Ordering::Release);
         mock.with(|m| m.reg_writes.clear());
-        let mut io = IrqCheckedIo(mock.pci());
+        let mut io = IrqCheckedIo(mock.pci(), None);
         let unmask_rc = live_irq_unmask_with_io(&ctx, mock.pci(), &mut io);
         assert_eq!(unmask_rc, 0);
         assert!(ctx.armed.load(Ordering::Acquire));
