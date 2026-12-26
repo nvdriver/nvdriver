@@ -2613,7 +2613,7 @@ impl LiveEngine {
             return false;
         }
         let had_pascal_fault = self.pascal_fault_intr_restore_pending;
-        if !self.disarm_pgraph_irq() {
+        if !self.disarm_pgraph_irq_inner(false) {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
             return false;
@@ -2625,9 +2625,13 @@ impl LiveEngine {
         }
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
         if raw.is_null() || r#gen == 0 {
+            #[cfg(not(nv_rs_edu_guest))]
+            reset_irq_refresh_retries(self.gpu_id);
             return true;
         }
         let Some(irq_ctx) = self.live_irq_ctx() else {
+            #[cfg(not(nv_rs_edu_guest))]
+            reset_irq_refresh_retries(self.gpu_id);
             return true;
         };
         if let Some(batch) = follow_up {
@@ -2690,21 +2694,18 @@ impl LiveEngine {
                     // SAFETY: `self.pci` is live while `self.active` holds.
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
                     let keep_pending = self.pascal_fault_intr_restore_pending;
-                    let _ = self.disarm_pgraph_irq();
+                    let _ = self.disarm_pgraph_irq_inner(false);
                     // Keep HUB masked on arm failure while preserving restoration intent
                     // for a subsequent retry once IRQ arming succeeds.
                     self.pascal_fault_intr_restore_pending = keep_pending;
                     return false;
                 } else {
                     self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
-                    if self.irq_armed {
-                        if self.restore_pascal_replayable_fault_if_pending() {
-                            #[cfg(not(nv_rs_edu_guest))]
-                            reset_irq_refresh_retries(self.gpu_id);
-                        } else {
-                            return false;
-                        }
+                    if self.irq_armed && !self.restore_pascal_replayable_fault_if_pending() {
+                        return false;
                     }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    reset_irq_refresh_retries(self.gpu_id);
                     return true;
                 }
             } else {
@@ -2739,6 +2740,8 @@ impl LiveEngine {
                 pmc0,
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
+            #[cfg(not(nv_rs_edu_guest))]
+            reset_irq_refresh_retries(self.gpu_id);
             true
         }
     }
@@ -2844,6 +2847,11 @@ impl LiveEngine {
     /// GR-reset state, and `LiveIrqContext` retained until retry or `on_irq_owner_closed`).
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) -> bool {
+        self.disarm_pgraph_irq_inner(true)
+    }
+
+    #[inline(never)]
+    fn disarm_pgraph_irq_inner(&mut self, clear_deferred: bool) -> bool {
         let mut quiesce_ok = true;
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
@@ -2867,7 +2875,9 @@ impl LiveEngine {
         }
         if quiesce_ok {
             register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
-            clear_gr_reset_deferred(self.gpu_id);
+            if clear_deferred {
+                clear_gr_reset_deferred(self.gpu_id);
+            }
             if self.irq_armed
                 && !self.pci.is_null()
                 && !pci_is_removed(self.pci)
@@ -29799,7 +29809,98 @@ mod tests {
                 &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
             );
         });
+        // Unbound `arm_pgraph_irq_capturing` retries must preserve the delayed retry
+        // counter across internal disarm (`disarm_pgraph_irq_inner(false)`) so a
+        // persistent bank-1 mask failure exhausts `MAX_IRQ_REFRESH_RETRIES` instead of
+        // resetting the counter on every attempt, and reset the counter once setup settles.
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0x1);
+        });
         clear_gr_reset_deferred(eng.gpu_id);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        for attempt in 1..=(MAX_IRQ_REFRESH_RETRIES + 2) {
+            if attempt > 1 {
+                assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            }
+            assert!(!eng.arm_pgraph_irq_capturing(None));
+            defer_irq_refresh_retry(eng.gpu_id, eng.pci);
+            let expected_calls = attempt.min(MAX_IRQ_REFRESH_RETRIES) as usize;
+            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), expected_calls));
+        }
+        mock.with(|m| {
+            m.plain_regs.insert(0x144, 0);
+        });
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        assert!(eng.arm_pgraph_irq_capturing(None));
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        defer_irq_refresh_retry(eng.gpu_id, eng.pci);
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+            );
+        });
+        clear_gr_reset_deferred(eng.gpu_id);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn poll_quiesce_failure_schedules_bounded_delayed_retry() {
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        // SAFETY: `lock_test_engine_pool` makes this test the sole user of `LIVE_ENGINES`.
+        let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        pool.clear_test_engine();
+
+        let fail_flag = AtomicBool::new(false);
+        // SAFETY: `fail_flag` outlives `owner`, which is freed before this test returns.
+        let owner = unsafe { alloc_and_arm_flaky_test_irq(&fail_flag) };
+
+        let gpu_id = 0x7781u32;
+        let slot = &mut pool.engines[0];
+        slot.gpu_id = gpu_id;
+        slot.active = true;
+        slot.pci = mock.pci();
+        slot.irq_handle = owner;
+        slot.bound_irq_handle = owner;
+        slot.bound_irq_gen = 1;
+        slot.irq_armed = true;
+        register_live_irq_handle(gpu_id, owner);
+        clear_gr_reset_deferred(gpu_id);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+
+        // Persistent quiesce failure during polled servicing must schedule bounded delayed
+        // retries up to `MAX_IRQ_REFRESH_RETRIES` instead of silently dropping the poll.
+        fail_flag.store(true, Ordering::Release);
+        for attempt in 1..=(MAX_IRQ_REFRESH_RETRIES + 2) {
+            // SAFETY: serialized under `lock_test_engine_pool`.
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+            let expected_calls = attempt.min(MAX_IRQ_REFRESH_RETRIES) as usize;
+            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), expected_calls));
+        }
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+
+        // Once quiesce succeeds again, servicing completes, rearms `owner`, and resets
+        // the retry budget so a later retry starts from attempt 1.
+        fail_flag.store(false, Ordering::Release);
+        // SAFETY: serialized under `lock_test_engine_pool`.
+        unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        defer_irq_refresh_retry(gpu_id, mock.pci());
+        assert!(take_irq_rearm_after_gr_reset(gpu_id));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+            );
+        });
+
+        register_live_irq_handle(gpu_id, core::ptr::null_mut());
+        clear_gr_reset_deferred(gpu_id);
+        // SAFETY: frees the raw mock IRQ slot allocated by `alloc_and_arm_flaky_test_irq`.
+        unsafe { nv_rs_test_irq_free_raw(owner) };
+        pool.clear_test_engine();
     }
 
     #[cfg(not(nv_rs_edu_guest))]

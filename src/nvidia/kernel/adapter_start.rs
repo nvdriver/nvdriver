@@ -3432,6 +3432,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             Some(PublishedColdIrq::new(pci, irq))
                         }
                         Err(err) => {
+                            // Degraded polled-only fallback: record `NOTE_LEGACY_IRQ_FAIL`,
+                            // keep `PMC_BIT_HUB` masked so no unowned replayable-fault
+                            // interrupt can fire, publish no cold IRQ owner, and continue
+                            // activation with polled PFIFO/PGRAPH servicing (`0x2080_1702` /
+                            // deferred poll) and replayable-fault IRQ service disabled.
                             mask_pascal_fault_intr(&mut g);
                             drop(g);
                             nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
