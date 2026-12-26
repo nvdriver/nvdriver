@@ -4736,7 +4736,7 @@ unsafe fn populate_live_inforom(
 unsafe fn apply_live_inforom_retired_pages(
     node: &mut Node,
     gpu_id: u32,
-    ecc_enabled: bool,
+    ecc_enabled: Option<bool>,
     pci: *mut core::ffi::c_void,
     try_gp100_block_fs: bool,
 ) -> Result<(), i32> {
@@ -4777,15 +4777,23 @@ unsafe fn apply_live_inforom_retired_pages(
     let excluded = if count == 0 {
         Ok(())
     } else {
-        let pfns = if ecc_enabled {
-            &scratch.pbl.ecc_on[..count]
-        } else {
-            &scratch.pbl.ecc_off[..count]
+        let res = match ecc_enabled {
+            Some(true) => node
+                .classes
+                .memory
+                .set_retired_pfns(gpu_id, &scratch.pbl.ecc_on[..count]),
+            Some(false) => node
+                .classes
+                .memory
+                .set_retired_pfns(gpu_id, &scratch.pbl.ecc_off[..count]),
+            // stock divergence SD-237: when ECC mode is still unknown on a first
+            // activation, exclude both ECC-on and ECC-off PFNs of every entry.
+            None => node.classes.memory.set_retired_pfn_lists(
+                gpu_id,
+                &[&scratch.pbl.ecc_on[..count], &scratch.pbl.ecc_off[..count]],
+            ),
         };
-        node.classes
-            .memory
-            .set_retired_pfns(gpu_id, pfns)
-            .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
+        res.map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
     };
     // The same entries answer FB_GET_OFFLINED_PAGES (0x20801322) for this GPU, but only pages
     // that the allocator now excludes (stock divergence SD-104).
@@ -4796,13 +4804,29 @@ unsafe fn apply_live_inforom_retired_pages(
     excluded
 }
 
+/// Reads `NV_PFB_FBPA_ECC_CONTROL` (`0x9a_050c`), retrying once if the first read fails or
+/// returns a PRI-fault word. If both reads fail, keeps the previously known state, or leaves
+/// the mode unknown on a first activation (stock divergence SD-237).
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_ecc_enabled_with(
+    facts: &mut GpuFacts,
+    mut read: impl FnMut(u64) -> Result<u32, nv_rs_abi::NvStatus>,
+) {
+    for _ in 0..2 {
+        if let Ok(ecc_ctl) = read(0x9a_050c)
+            && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(ecc_ctl)
+        {
+            facts.update_ecc_enabled(ecc_ctl);
+            return;
+        }
+    }
+}
+
 /// Refreshes `facts.ecc_enabled` from `NV_PFB_FBPA_ECC_CONTROL` (`0x9a_050c`, same register as
-/// attach slot 22). A failed PCI read or a PRI-fault word keeps the previously known state.
+/// attach slot 22).
 #[cfg(not(nv_rs_edu_guest))]
 fn refresh_ecc_enabled(facts: &mut GpuFacts, pci: *mut core::ffi::c_void) {
-    if let Ok(ecc_ctl) = crate::rmapi_engine::pci_read32_checked(pci, 0x9a_050c) {
-        facts.update_ecc_enabled(ecc_ctl);
-    }
+    refresh_ecc_enabled_with(facts, |off| crate::rmapi_engine::pci_read32_checked(pci, off));
 }
 
 /// Gives the retired pages of a GV100 to the client heap, before `LiveEnginePool::activate` takes
@@ -4824,7 +4848,7 @@ unsafe fn apply_gv100_retired_pages(
         // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
         // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
         refresh_ecc_enabled(f, pci);
-        let ecc_enabled = f.ecc_enabled;
+        let ecc_enabled = f.known_ecc_enabled();
         apply_live_inforom_retired_pages(node, gpu_id, ecc_enabled, pci, true)
     }
 }
@@ -5055,6 +5079,28 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         replace_gpu();
         let empty = &images.last().unwrap().1;
         let empty_then_unread = [apply(empty), apply(&images[0].1)];
+        // Fresh GPU whose first ECC-control read fails or hits a PRI fault keeps both PFNs out.
+        let mut unknown_first = std::vec::Vec::new();
+        for fault in [None, Some(0xbadf_0001u32), Some(u32::MAX)] {
+            replace_gpu();
+            fixture_mmio_disable();
+            fixture_mmio_enable();
+            match fault {
+                None => fixture_mmio_fail_read(0x9a_050c),
+                Some(word) => fixture_mmio_set(0x9a_050c, word),
+            }
+            let first = apply(&prom);
+            let pages = (*test_node.node).classes.memory.retired_pages().to_vec();
+            fixture_mmio_disable();
+            fixture_mmio_enable();
+            fixture_mmio_set(0x9a_050c, 1);
+            let later = apply(&prom);
+            let pages_later = (*test_node.node).classes.memory.retired_pages().to_vec();
+            unknown_first.push((fault, first, pages, later, pages_later));
+        }
+        replace_gpu();
+        fixture_mmio_set(0x9a_050c, 1);
+        let _ = apply(empty);
         fixture_mmio_fail_read(0x9a_050c);
         let first_of_two = [apply(&prom), apply(&other_page)];
         let failed_ecc_read = (*test_node.node).classes.memory.retired_pages().to_vec();
@@ -5067,7 +5113,7 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl.status = nv_rs_abi::NvStatus::OK;
         let node = &mut *test_node.node;
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id, true, pci, true),
+            apply_live_inforom_retired_pages(node, gpu_id, Some(true), pci, true),
             Ok(())
         );
         let flat_only = node.gpus.pbl_status(gpu_id).0;
@@ -5078,6 +5124,12 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
             assert_eq!(result, &[*expected, page, page], "{name}");
         }
         assert_eq!(ecc_off, [(gpu_id, 0x2345_6000)]);
+        for (fault, first, pages, later, pages_later) in unknown_first {
+            assert_eq!(first, page, "{fault:x?}");
+            assert_eq!(later, page, "{fault:x?}");
+            assert_eq!(pages, [(gpu_id, 0x1234_5000), (gpu_id, 0x2345_6000)], "{fault:x?}");
+            assert_eq!(pages_later, [(gpu_id, 0x1234_5000), (gpu_id, 0x2345_6000)], "{fault:x?}");
+        }
         assert_eq!(failed_ecc_read, [(gpu_id, 0x1234_5000)]);
         assert_eq!(empty_then_unread, [(0, None, [false; 2]); 2]);
         assert_eq!((first_of_two, failed_later), ([page; 2], page));
@@ -5128,7 +5180,7 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
             let facts = node.gpus.facts_mut(gpu_id).unwrap();
             let flash_list = facts.has_flash_page_list();
             populate_live_inforom(gpu_id, pci, &mut facts.props);
-            let applied = apply_live_inforom_retired_pages(node, gpu_id, ecc, pci, flash_list);
+            let applied = apply_live_inforom_retired_pages(node, gpu_id, Some(ecc), pci, flash_list);
             assert_eq!(applied, Ok(()));
             let kept_back = [0x27_a4ddu64, 0x2a_4971, 0x27_a4de].map(|page| {
                 let (base, last) = (page << 12, (page << 12) + 0xfff);
@@ -5183,7 +5235,7 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
             let retired_after_fail = if chip == P40 {
                 fixture_prom_set(prom.as_ptr(), prom.len());
                 let facts = node.gpus.facts_mut(gpu_id).unwrap();
-                let (ecc, flash_list) = (facts.ecc_enabled, facts.has_flash_page_list());
+                let (ecc, flash_list) = (facts.known_ecc_enabled(), facts.has_flash_page_list());
                 populate_live_inforom(gpu_id, pci, &mut facts.props);
                 assert_eq!(apply_live_inforom_retired_pages(node, gpu_id, ecc, pci, flash_list), Ok(()));
                 node.classes.memory.retired_pages().to_vec()
@@ -5253,7 +5305,7 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
             let node = &mut *test_node.node;
             nv_rs_test_rmapi_alloc_fails(fails);
             let result =
-                apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false);
+                apply_live_inforom_retired_pages(node, gpu_id, Some(true), ptr::null_mut(), false);
             nv_rs_test_rmapi_alloc_fails(false);
             let listed = node.gpus.pbl_entries(gpu_id).map(|entries| entries.count);
             assert_eq!(node.gpus.pbl_status(gpu_id).0 == 0, result.is_ok());
@@ -5268,6 +5320,90 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
     assert_eq!(apply(MAX, false), (Ok(()), Some(MAX)));
     assert_eq!(apply(2, true), (Ok(()), Some(MAX)));
     assert_eq!(apply(0, false), (Ok(()), Some(MAX)));
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
+    use nv_rs_abi::NvStatus;
+    const MAX: usize = nv_rs_core::gpu::vbios_devinit::INFOROM_PBL_MAX_ENTRIES;
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+
+    // 1) Retry behavior of `refresh_ecc_enabled_with` on first-read errors/PRI faults.
+    for (seq, want_reads, want_mode) in [
+        ([Ok(1u32), Ok(0)], 1, Some(true)),
+        ([Err(NvStatus(0x40)), Ok(1)], 2, Some(true)),
+        ([Ok(0xbadf_0001), Ok(0)], 2, Some(false)),
+        ([Err(NvStatus(0x40)), Ok(u32::MAX)], 2, None),
+    ] {
+        let gpu_id = add_test_gpu(test_node.node, 0x5c, 0x1db5, 0x1400_00a1);
+        // SAFETY: the test owns the node under the engine pool lock.
+        unsafe {
+            let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(facts.known_ecc_enabled(), None);
+            let mut reads = 0usize;
+            refresh_ecc_enabled_with(facts, |off| {
+                assert_eq!(off, 0x9a_050c);
+                let out = seq[reads];
+                reads += 1;
+                out
+            });
+            assert_eq!((reads, facts.known_ecc_enabled()), (want_reads, want_mode), "{seq:x?}");
+            assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5c, 0), 0);
+        }
+    }
+
+    // 2) Full 64-entry PBL with 128 distinct PFNs on unknown ECC mode excludes all 128 pages
+    //    in both the client heap and the GV100 runtime VRAM window (`RetiredPages`).
+    let gpu_id = add_test_gpu(test_node.node, 0x5c, 0x1db5, 0x1400_00a1);
+    // SAFETY: the test owns the node and scan scratch under the engine pool lock; each mutable
+    // borrow of `INFOROM_SCAN_SCRATCH` ends before calling `apply_live_inforom_retired_pages`.
+    unsafe {
+        {
+            let pbl = &mut (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl;
+            *pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            pbl.status = NvStatus::OK;
+            pbl.count = MAX;
+            for index in 0..MAX {
+                (pbl.ecc_on[index], pbl.ecc_off[index]) = (0x1000 + index as u32, 0x2000 + index as u32);
+            }
+        }
+        let node = &mut *test_node.node;
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_id, None, ptr::null_mut(), false),
+            Ok(())
+        );
+        let list = node.classes.memory.retired_pages();
+        assert_eq!(list.len(), MAX * 2);
+        assert!(list.contains(&(gpu_id, 0x1000 << 12)));
+        assert!(list.contains(&(gpu_id, 0x2000 << 12)));
+        assert!(list.contains(&(gpu_id, (0x2000 + (MAX as u64 - 1)) << 12)));
+        let mut window = nv_rs_core::mmu::vram::RetiredPages::EMPTY;
+        window.load(gpu_id, list);
+        let page65 = 0x2000u64 << 12;
+        assert_eq!(window.block_below(page65 + 0x1000, 0x1000, 0x1000, 0), Some(page65 - 0x1000));
+        let page128 = (0x2000 + (MAX as u64 - 1)) << 12;
+        assert_eq!(window.block_below(page128 + 0x1000, 0x1000, 0x1000, 0), Some(0x1fff << 12));
+        // Duplicate ECC-on/off PFNs deduplicate cleanly on a fresh GPU.
+        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x5c, 0), 0);
+        let gpu2 = add_test_gpu(test_node.node, 0x5c, 0x1b38, 0x1320_00a1);
+        {
+            let pbl = &mut (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl;
+            *pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            (pbl.status, pbl.count) = (NvStatus::OK, 2);
+            (pbl.ecc_on[0], pbl.ecc_off[0]) = (0x3000, 0x3000);
+            (pbl.ecc_on[1], pbl.ecc_off[1]) = (0x3001, 0x3002);
+        }
+        assert_eq!(
+            apply_live_inforom_retired_pages(&mut *test_node.node, gpu2, None, ptr::null_mut(), false),
+            Ok(())
+        );
+        assert_eq!(
+            (*test_node.node).classes.memory.retired_pages(),
+            [(gpu2, 0x3000 << 12), (gpu2, 0x3001 << 12), (gpu2, 0x3002 << 12)]
+        );
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -7737,7 +7873,7 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
         scratch.pbl.ecc_on[0] = 0x1_ffc0_0;
         scratch.pbl.ecc_off[0] = 0x1_ffc0_0;
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false),
+            apply_live_inforom_retired_pages(node, gpu_id, Some(true), ptr::null_mut(), false),
             Ok(())
         );
         let mut retired2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
@@ -8000,7 +8136,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let (legacy_ecc_enabled, flash_list) = (&*node)
             .gpus
             .facts(gpu_id)
-            .map_or((false, false), |f| (f.ecc_enabled, f.has_flash_page_list()));
+            .map_or((None, false), |f| (f.known_ecc_enabled(), f.has_flash_page_list()));
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
         let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))

@@ -4670,6 +4670,28 @@ impl<A: RmAlloc> Table<A> {
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
     /// existing retired-page list and `video_cache` coherent.
     pub fn set_retired_pfns(&mut self, gpu: u32, pfns: &[u32]) -> Result<(), NvStatus> {
+        self.set_retired_pfn_lists(gpu, &[pfns])
+    }
+
+    /// Replaces the retired-page ledger for `gpu` with the deduplicated union of one or
+    /// more PFN slices (used when ECC mode is unknown and both ECC-on and ECC-off PFNs
+    /// must be excluded, stock divergence SD-237).
+    pub fn set_retired_pfn_lists(&mut self, gpu: u32, lists: &[&[u32]]) -> Result<(), NvStatus> {
+        let seen_before = |list_idx: usize, elem_idx: usize, pfn: u32| -> bool {
+            for prev_list in &lists[..list_idx] {
+                for &prev in *prev_list {
+                    if (prev & 0x0fff_ffff) == pfn {
+                        return true;
+                    }
+                }
+            }
+            for &prev in &lists[list_idx][..elem_idx] {
+                if (prev & 0x0fff_ffff) == pfn {
+                    return true;
+                }
+            }
+            false
+        };
         let mut kept = 0usize;
         for &(rgpu, _) in self.retired_pages.as_slice() {
             if rgpu != gpu {
@@ -4677,17 +4699,12 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let mut add_count = 0usize;
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
+        for (list_idx, list) in lists.iter().enumerate() {
+            for (elem_idx, &raw_pfn) in list.iter().enumerate() {
+                let pfn = raw_pfn & 0x0fff_ffff;
+                if !seen_before(list_idx, elem_idx, pfn) {
+                    add_count += 1;
                 }
-            }
-            if !dup {
-                add_count += 1;
             }
         }
         if !self
@@ -4712,18 +4729,13 @@ impl<A: RmAlloc> Table<A> {
         while self.retired_pages.len() > write {
             let _ = self.retired_pages.pop();
         }
-        for (idx, &raw_pfn) in pfns.iter().enumerate() {
-            let pfn = raw_pfn & 0x0fff_ffff;
-            let mut dup = false;
-            for &prev in &pfns[..idx] {
-                if (prev & 0x0fff_ffff) == pfn {
-                    dup = true;
-                    break;
+        for (list_idx, list) in lists.iter().enumerate() {
+            for (elem_idx, &raw_pfn) in list.iter().enumerate() {
+                let pfn = raw_pfn & 0x0fff_ffff;
+                if !seen_before(list_idx, elem_idx, pfn) {
+                    let base = u64::from(pfn) << 12;
+                    let _ = self.retired_pages.try_push((gpu, base));
                 }
-            }
-            if !dup {
-                let base = u64::from(pfn) << 12;
-                let _ = self.retired_pages.try_push((gpu, base));
             }
         }
         Ok(())

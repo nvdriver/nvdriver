@@ -3112,6 +3112,9 @@ pub struct GpuFacts {
     pub l2_layout: Option<super::l2_layout::L2Layout>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
+    /// Whether `ecc_enabled` has received a valid non-PRI reading of `0x9a050c`
+    /// (stock divergence SD-237).
+    pub ecc_enabled_known: bool,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
@@ -3573,6 +3576,7 @@ impl GpuFacts {
             fb_geo: None,
             l2_layout: None,
             ecc_enabled: false,
+            ecc_enabled_known: false,
             gv100_ecc_units: None,
             ecc_modes: None,
             active_nvlink_mask: 0,
@@ -3961,7 +3965,13 @@ impl GpuFacts {
     pub fn update_ecc_enabled(&mut self, ecc_ctl: u32) {
         if !crate::gpu::bar0_poll::is_pri_fault_word(ecc_ctl) {
             self.ecc_enabled = (ecc_ctl & 1) != 0;
+            self.ecc_enabled_known = true;
         }
+    }
+    /// Returns `Some(ecc_enabled)` once `0x9a050c` has been read validly, or `None` while the
+    /// ECC mode is still unknown (stock divergence SD-237).
+    pub fn known_ecc_enabled(&self) -> Option<bool> {
+        self.ecc_enabled_known.then_some(self.ecc_enabled)
     }
     /// Whether the ECC units are on: `None` where `0x2080012f` answers NOT_SUPPORTED.
     fn ecc_units_enabled(&self) -> Option<bool> {

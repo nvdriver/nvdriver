@@ -3472,6 +3472,33 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
+### SD-237: an unread ECC mode on first activation excludes both retired-page addresses of each PBL entry
+
+- **Stock:** 580.178.04 `_nv043894rm` (`0x4e9e87..0x4e9f8c`) queries `0x20801322` (`0x4e9f18`, `_nv057676rm`
+  `0x474628..0x47463f` returning the two 28-bit PFNs) and tests the single boolean ECC state byte (`0x4e9f7a`; on
+  GV100 derived from `_nv041619rm` / FECS `0x409660` bits 16/15 in `_nv031834rm` `0x6782ab..0x6782cb`, per SD-113).
+  For each returned row it selects one address for reservation (`+0 << 12` at `0x4e9f50` when nonzero, `+8 << 12` at
+  `0x4e9f81` when zero; `_nv043851rm` `0x4d07b7` -> `_nv035539rm` `0x72de20` handles allocation failure, per SD-125).
+  There is no unknown-mode branch and no fallback to `0x9a050c` bit 0 (SD-113).
+- **nvdriver:** `refresh_ecc_enabled` reads `0x9a050c` (`NV_PFB_FBPA_ECC_CONTROL`), retrying once if the first read
+  fails or returns a PRI-fault word. If no valid reading has been seen yet (`GpuFacts::known_ecc_enabled() == None`),
+  activation still succeeds and `apply_live_inforom_retired_pages` excludes the deduplicated union of both the ECC-on
+  and ECC-off PFNs of every PBL entry (up to 128 distinct 4 KiB pages for a 64-entry PBL in `rmapi::memory::Table` and
+  in the GV100 downward runtime allocator `mmu::vram::RetiredPages`; the top 48 MiB, UVM, and legacy/Pascal runtime
+  window exceptions of SD-125 still apply). `0x20801322` keeps reporting the original PBL records, and per SD-111 the
+  first nonempty list stays in force until the GPU is removed.
+- **Why:** guessing ECC off when `0x9a050c` cannot be read on first activation leaves ECC-on retired pages allocatable
+  for the whole binding, risking repeated uncorrectable memory errors, whereas failing activation over a transient mode
+  read would refuse to open the card.
+- **Stock's likely reason:** guess: stock reads ECC state once during chip initialization before building the heap and
+  assumes that boolean is known when reserving PBL pages.
+- **Suspect it when:** up to twice as many 4 KiB pages (at most 512 KiB) are held out of the VRAM heap and runtime
+  window after a first activation whose `0x9a050c` reads failed.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`ecc_enabled_known`, `known_ecc_enabled`), `src/nvidia/src/rmapi/memory.rs`
+  (`set_retired_pfn_lists`), `src/nvidia/src/mmu/vram.rs` (`RETIRED_PAGES_MAX`, `RetiredPages`),
+  `src/nvidia/kernel/rmapi_node.rs` (`refresh_ecc_enabled_with`, `apply_live_inforom_retired_pages`), comment
+  `stock divergence SD-237`. **Status:** open.
+
 ### SD-128: a GeForce with a list of retired pages would keep them out of use
 - **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
   (`_nv030208rm`, GPU slot `0x3b8`). The query `0x20801322` has no such test, and no test of the chip (`_nv037253rm`).
