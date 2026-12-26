@@ -17,6 +17,7 @@ bool nv_rs_hardware_inventory(void);
 u32 nv_rs_bringup_level(void);
 bool nv_rs_bringup_bar1(void);
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value);
+void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail);
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status);
 void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err);
 void nv_rs_legacy_no_compute_log(struct nv_rs_pci *pci, u32 fecs_cpuctl, int acr_state, u32 acr_mailbox);
@@ -61,4 +62,5 @@ void nv_rs_gpu_release_driver(void *storage);
 void nv_rs_gpu_retry_cleanup(void *storage);
 int nv_rs_gpu_retry_gp100_hbm_restore(void *storage);
 int nv_rs_gpu_retry_gv100_p0_restore(void *storage);
+int nv_rs_gpu_cleanup_gm200_devinit(void *storage);
 #endif

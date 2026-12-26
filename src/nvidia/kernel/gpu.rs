@@ -3745,6 +3745,30 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gp100_hbm_restore(storage: *mut KernelG
     }
 }
 
+/// Invokes `f` with a live [`DirectPciRegIo`], raw PCI token, and [`PciIdentity`] for `storage`
+/// while the caller holds the serialized operation lock and BAR0 is still mapped.
+/// Returns `-22` when `storage` is invalid or `0` if `pci_identity` was never recorded.
+/// # Safety
+/// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
+/// before `nv_rs_pci_mark_removed` tears down register access.
+#[allow(dead_code)]
+pub(crate) unsafe fn with_live_storage_io(
+    storage: *mut KernelGpu,
+    f: impl FnOnce(&mut DirectPciRegIo, *mut c_void, PciIdentity) -> i32,
+) -> i32 {
+    unsafe {
+        if !valid(storage) {
+            return -22;
+        }
+        let Some(id) = (*storage).pci_identity else {
+            return 0;
+        };
+        let pci = (*storage).pci.as_ptr();
+        let mut io = DirectPciRegIo(pci);
+        f(&mut io, pci, id)
+    }
+}
+
 /// Begin S3 (`action = 1`, Standby) or S4 (`action = 0`, Hibernate) suspend.
 /// Returns `1` when caller must perform hardware/modeset suspend, `0` when
 /// already suspended (nested refcount incremented), or negative errno.

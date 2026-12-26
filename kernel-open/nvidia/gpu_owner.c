@@ -738,6 +738,10 @@ size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap)
         out[i] = (u8)vram_limit_mb_map[i];
     return n;
 }
+static unsigned int maxwell_devinit = 0;
+module_param(maxwell_devinit, uint, 0444);
+MODULE_PARM_DESC(maxwell_devinit, "Opt-in GM200 cold start at first open, nouveau-derived (0=off default, 1=dry run: parse PROM and log, 2=run VBIOS DEVINIT on the PMU if not posted, 3=also start the VBIOS PRE_OS app)");
+u32 nv_rs_maxwell_devinit(void) { return maxwell_devinit; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
@@ -2071,6 +2075,12 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
         return;
     smp_store_release(&owner->aer_recovering, recovering);
 }
+void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail)
+{
+    if (!pci)
+        return;
+    dev_alert(nv_rs_pci_device(pci), "MAXWELL-STAGE %u detail=%08x\n", stage, detail);
+}
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
     if (!pci)
@@ -2480,12 +2490,16 @@ void nv_rs_gpu_owner_remove(struct nv_rs_gpu_owner *owner)
     {
         int hbm_rc = nv_rs_gpu_retry_gp100_hbm_restore(owner->gpu);
         int p0_rc = nv_rs_gpu_retry_gv100_p0_restore(owner->gpu);
+        int gm200_rc = nv_rs_gpu_cleanup_gm200_devinit(owner->gpu);
         if (hbm_rc)
             pr_err("nvidia_rs: GP100 HBM baseline restore failed (%d) during removal; retaining stock baseline\n",
                    hbm_rc);
         if (p0_rc)
             pr_err("nvidia_rs: GV100 P0/VOLT restore incomplete (%d) during removal; pinning module and retaining recovery baseline until the same die rebinds and restores, completes a verified cold reset, or host reboot\n",
                    p0_rc);
+        if (gm200_rc)
+            pr_err("nvidia_rs: GM200 devinit teardown cleanup incomplete (%d) during removal\n",
+                   gm200_rc);
     }
     nv_rs_pci_mark_removed(owner->pci);
     unlock_operation(owner);
