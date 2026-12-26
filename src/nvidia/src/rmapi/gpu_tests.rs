@@ -4934,12 +4934,13 @@ fn ce_caps_of_one_engine_are_those_of_ce_all_caps() {
                 assert_eq!(run(size, pointer), refused, "{engine:#x} {size}");
             }
         }
-        // The whole block of 8 bytes must be there, also for an engine that the chip has.
+        // The whole block of 8 bytes must be there, also for an engine that the chip has. The size check
+        // that all controls share refuses another size.
         for len in [4, 6, 7] {
             let mut v2 = std::vec![0xa5u8; len];
             v2[..4].copy_from_slice(&9u32.to_le_bytes());
             let rc = gpu.control(CMD_CE_CAPS_V2, &mut v2);
-            assert_ne!(rc, 0, "{boot0:#x} {len}");
+            assert_eq!(rc, status::INVALID_ARGUMENT.0, "{boot0:#x} {len}");
             assert!(v2[4..].iter().all(|&byte| byte == 0xa5));
         }
         // Without a valid map: the same for a copy engine, for GR0 and for no engine.
