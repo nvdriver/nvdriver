@@ -27210,8 +27210,12 @@ mod tests {
             SIZE_580_CLK_DOMAINS_CONTROL as S580, SIZE_620_CLK_DOMAINS_CONTROL as S620,
         };
 
-        let owner = 0x777cu64;
-        for (idx, cmd) in [0x2080_901bu32, 0x2080_d01c].into_iter().enumerate() {
+        // SET_CONTROL is privileged (export flags 0x44): the host stub of `nv_rs_os_capable_admin` says no, so the
+        // kernel's own client sends it
+        for (idx, (cmd, owner)) in [(0x2080_901bu32, 0x777cu64), (0x2080_d01c, KERNEL_MODESET_OWNER)]
+            .into_iter()
+            .enumerate()
+        {
             let gpu = 0x0007_0f21u32 + idx as u32;
             let client = 0xc1e0_0f21u32 + ((idx as u32) << 16);
             let subdev = 0x2080_0f21u32 + ((idx as u32) << 16);
