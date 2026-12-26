@@ -1259,13 +1259,102 @@ pub struct CreatedPtLink {
     pub sparse_adopt_pending: bool,
 }
 
+/// The page sizes the engine writes into its own page tables. A PDE0 entry covers 2 MiB and points to one table of
+/// each size; the MMU looks at the 64 KiB table first and falls through to the 4 KiB table where its entry is 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PtePage {
+    Small,
+    Big,
+}
+
+impl PtePage {
+    const fn bytes(self) -> u64 {
+        match self {
+            Self::Small => nv_rs_core::mmu::v2_map::PAGE_4K,
+            Self::Big => nv_rs_core::mmu::v2_map::PAGE_64K,
+        }
+    }
+
+    /// Entries of one table.
+    const fn entries(self) -> u64 {
+        nv_rs_core::mmu::v2_map::PAGE_2M / self.bytes()
+    }
+
+    /// Index of the entry for `va`.
+    const fn index(self, va: u64) -> u64 {
+        (va / self.bytes()) % self.entries()
+    }
+
+    /// Where in the 16-byte PDE0 entry the pointer to the table is.
+    const fn pointer_offset(self) -> u64 {
+        match self {
+            Self::Small => 8,
+            Self::Big => 0,
+        }
+    }
+
+    /// First index and number of the entries that `[va, end)`, a range inside one 2 MiB slot, covers completely.
+    const fn covered(self, va: u64, end: u64) -> (u64, u64) {
+        let first = va.div_ceil(self.bytes());
+        (first % self.entries(), (end / self.bytes()).saturating_sub(first))
+    }
+}
+
+/// `count` pages of one size that start at `va`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PteRun {
+    va: u64,
+    count: u64,
+    page: PtePage,
+}
+
+impl PteRun {
+    const fn small(va: u64, count: u64) -> Self {
+        Self { va, count, page: PtePage::Small }
+    }
+
+    /// The runs that map `pages` 4 KiB pages of contiguous video memory from `phys` on at `va`: 64 KiB pages between
+    /// the first and the last 64 KiB boundary if `big` allows them and both addresses reach a boundary together.
+    fn video(va: u64, phys: u64, pages: u64, big: bool) -> [Self; 3] {
+        let per_big = PtePage::Big.bytes() / PtePage::Small.bytes();
+        let head = PtePage::Small.index(va).wrapping_neg() % per_big;
+        let count = pages.saturating_sub(head) / per_big;
+        if !big || (va ^ phys) % PtePage::Big.bytes() != 0 || count == 0 {
+            return [Self::small(va, pages), Self::small(va, 0), Self::small(va, 0)];
+        }
+        let body = va + head * PtePage::Small.bytes();
+        [
+            Self::small(va, head),
+            Self { va: body, count, page: PtePage::Big },
+            Self::small(body + count * PtePage::Big.bytes(), pages - head - count * per_big),
+        ]
+    }
+}
+
+/// The page tables of one PDE0 entry (0: none) and the address of the entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Pde0Slot {
+    entry: u64,
+    small: u64,
+    big: u64,
+}
+
+impl Pde0Slot {
+    const fn table(&self, page: PtePage) -> u64 {
+        match page {
+            PtePage::Small => self.small,
+            PtePage::Big => self.big,
+        }
+    }
+}
+
 /// One journaled leaf PTE entry recorded before overwriting it during a map transaction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct JournaledPte {
     pte_addr: u64,
     va: u64,
     prev: u64,
-    /// Index of the newly created 4 KiB leaf link in `created_links` owning `pte_addr`,
+    /// Index of the newly created leaf link in `created_links` owning `pte_addr`,
     /// or `NO_CREATED_LINK` when the leaf table pre-existed this transaction.
     created_leaf_idx: u32,
 }
@@ -4007,15 +4096,42 @@ impl LiveEngine {
         (any_full_invalidation, total_promoted)
     }
 
+    /// Whether RM-managed page tables use 64 KiB pages for video memory, as stock does. Only the Pascal graphics
+    /// runtime has been tried with them.
+    fn uses_big_pages(&self) -> bool {
+        self.has_gp107_graphics()
+    }
+
+    /// Reads one page-table entry; an all-ones half is a failed read.
+    fn read_mmu_entry_checked(&self, addr: u64) -> Result<u64, NvStatus> {
+        let entry = self.pramin_read64_checked(addr)?;
+        if Self::mmu_entry_half_all_ones(entry) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(entry)
+    }
+
+    /// The table of 64 KiB pages that the low half of a PDE0 entry points to (0: none). Everything the engine did not
+    /// put there itself (a 2 MiB page, a sparse mark, a table of UVM) is NOT_SUPPORTED.
+    fn owned_big_table(&self, pde0_lo: u64) -> Result<u64, NvStatus> {
+        let table = (pde0_lo >> 8) << 12;
+        match pde0_lo & 0xff {
+            0 if pde0_lo == 0 => Ok(0),
+            0x2 if self.pt_4k_allocation(table).is_some() => Ok(table),
+            _ => Err(status::NOT_SUPPORTED),
+        }
+    }
+
     /// Walks (allocating intermediate tables in VRAM as needed) the 5-level GV100 MMU v2
-    /// page table from `pde3` to the 4 KiB PTE table covering `va`, recording every newly
+    /// page table from `pde3` to the table of `page` entries covering `va`, recording every newly
     /// published parent->child link in `created_links` (with O(1) `parent_link_idx` chaining)
     /// and propagating PCI/PRAMIN errors.
     #[inline(never)]
-    fn walk_or_alloc_v2_pte4k_with_ancestors(
+    fn walk_or_alloc_v2_table_with_ancestors(
         &mut self,
         pde3: u64,
         va: u64,
+        page: PtePage,
         created_links: &mut KernelVec<CreatedPtLink>,
         ancestors: &mut CreatedAncestorTracker,
     ) -> Result<u64, NvStatus> {
@@ -4026,21 +4142,13 @@ impl LiveEngine {
                                  parent_link_idx: u32,
                                  is_leaf: bool|
          -> Result<(u64, Option<u32>), NvStatus> {
-            let pde0_lo = if is_leaf {
-                let lo = self.pramin_read64_checked(entry_addr - 8)?;
-                if Self::mmu_entry_half_all_ones(lo) {
-                    return Err(status::INVALID_STATE);
-                }
-                lo
-            } else {
-                0
-            };
-            let existing = self.pramin_read64_checked(entry_addr)?;
-            if Self::mmu_entry_half_all_ones(existing) {
-                return Err(status::INVALID_STATE);
-            }
-            if is_leaf && pde0_lo != 0 {
-                return Err(status::NOT_SUPPORTED);
+            // The other half of the PDE0 entry.
+            let other = if is_leaf { self.read_mmu_entry_checked(entry_addr ^ 8)? } else { 0 };
+            let existing = self.read_mmu_entry_checked(entry_addr)?;
+            match page {
+                PtePage::Small => _ = self.owned_big_table(other)?,
+                PtePage::Big if other != 0 && other & 0x7 != 0x2 => return Err(status::NOT_SUPPORTED),
+                PtePage::Big => {}
             }
             // MMU v2 PDE bits 2:1 = aperture (0 invalid, 1 vidmem, 2/3 sysmem), bit 0 = IS_PTE.
             match existing & 0x7 {
@@ -4151,8 +4259,8 @@ impl LiveEngine {
         let (pde0, pde0_created) = read_or_alloc(pde1 + i1 * 8, 0x2000, pde1_idx, false)?;
         let pde0_idx = ancestors.record_or_lookup(2, pde0, pde0_created);
         let i0 = (va >> 21) & 0xff;
-        let (pte4k, _) = read_or_alloc(pde0 + i0 * 16 + 8, 0x1000, pde0_idx, true)?;
-        Ok(pte4k)
+        let (table, _) = read_or_alloc(pde0 + i0 * 16 + page.pointer_offset(), 0x1000, pde0_idx, true)?;
+        Ok(table)
     }
 
     #[inline(never)]
@@ -4163,7 +4271,7 @@ impl LiveEngine {
         created_links: &mut KernelVec<CreatedPtLink>,
     ) -> Result<u64, NvStatus> {
         let mut ancestors = CreatedAncestorTracker::new();
-        self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
+        self.walk_or_alloc_v2_table_with_ancestors(pde3, va, PtePage::Small, created_links, &mut ancestors)
     }
 
     /// Prepares all intermediate page tables before writing any leaf PTE.
@@ -4171,29 +4279,28 @@ impl LiveEngine {
     fn prepare_v2_tables_tracked(
         &mut self,
         pde3: u64,
-        ranges: &[(u64, u64)],
+        runs: &[PteRun],
         created_links: &mut KernelVec<CreatedPtLink>,
     ) -> Result<(), NvStatus> {
         self.retry_unresolved_pt_detaches_for_pdb(pde3);
         let mut ancestors = CreatedAncestorTracker::new();
-        for &(va_base, page_count) in ranges {
+        for &PteRun { va: va_base, count, page } in runs {
             let mut idx = 0u64;
-            while idx < page_count {
-                let va = va_base + idx * 0x1000;
+            while idx < count {
+                let va = va_base + idx * page.bytes();
                 if let Err(st) =
-                    self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
+                    self.walk_or_alloc_v2_table_with_ancestors(pde3, va, page, created_links, &mut ancestors)
                 {
                     self.retire_created_pt_links(pde3, created_links);
                     return Err(st);
                 }
-                let pte_start = (va >> 12) & 0x1ff;
-                idx += (512 - pte_start).min(page_count - idx);
+                idx += (page.entries() - page.index(va)).min(count - idx);
             }
         }
         Ok(())
     }
 
-    /// Advances a monotonic cursor over `created_links` to match the 4 KiB leaf link for the
+    /// Advances a monotonic cursor over `created_links` to match the leaf link for the
     /// current Pass-2 2 MiB chunk in O(1) amortized time, returning its index or `NO_CREATED_LINK`.
     fn advance_created_leaf_cursor(
         created_links: &[CreatedPtLink],
@@ -4435,7 +4542,7 @@ impl LiveEngine {
                 return status::NO_MEMORY;
             }
         }
-        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
+        self.map_ptes_in_pdb(pde3, &[PteRun::small(va_base, page_count)], restore_sparse, |_, page| {
             nv_rs_core::mmu::v2_map::encode_v2_pte(
                 dma_addrs.0.as_slice()[page as usize],
                 nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
@@ -4446,22 +4553,23 @@ impl LiveEngine {
         })
     }
 
+    /// Writes the pages of `runs`, all or none. `pte` gives the entry of a run's page from the indices of both.
     #[inline(never)]
     fn map_ptes_in_pdb(
         &mut self,
         pde3: u64,
-        ranges: &[(u64, u64)],
-        pages_usize: usize,
+        runs: &[PteRun],
         restore_sparse: bool,
         pte: impl Fn(usize, u64) -> u64,
     ) -> NvStatus {
         // Pre-allocate rollback storage for previous PTE values BEFORE modifying the
         // page-table tree so journal OOM never leaves newly published intermediate tables behind.
+        let ptes = runs.iter().map(|run| run.count).sum::<u64>() as usize;
         let mut old_ptes = AutoKernelVec::<JournaledPte>::new();
-        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(pages_usize) else {
+        let Some(restore_capacity) = self.failed_pte_restores.len().checked_add(ptes) else {
             return status::NO_MEMORY;
         };
-        if !old_ptes.0.reserve_total(pages_usize)
+        if !old_ptes.0.reserve_total(ptes)
             || !self.failed_pte_restores.reserve_total(restore_capacity)
         {
             return status::NO_MEMORY;
@@ -4470,112 +4578,127 @@ impl LiveEngine {
         // allocation failure across a 2 MiB boundary unwinds newly linked tables and preserves
         // existing translations.
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        if let Err(st) =
-            self.prepare_v2_tables_tracked(pde3, ranges, &mut created_links.0)
+        if let Err(st) = self
+            .demote_big_pages_under(pde3, runs)
+            .and_then(|()| self.prepare_v2_tables_tracked(pde3, runs, &mut created_links.0))
         {
             self.release_empty_pte_restore_capacity();
             return st;
         }
         // Pass 2: write leaf PTEs with checked PRAMIN reads/writes.
-        let mut created_leaf_cursor = 0usize;
-        for (range, &(va_base, page_count)) in ranges.iter().enumerate() {
-            let mut idx = 0u64;
-            while idx < page_count {
-                let va = va_base + idx * 0x1000;
-                let (pde0_slot, pte4k) = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => {
-                        self.rollback_map_failure(
-                            pde3,
-                            &mut old_ptes.0,
-                            &mut created_links.0,
-                            restore_sparse,
-                        );
-                        return status::INVALID_STATE;
-                    }
-                    Err(st) => {
-                        self.rollback_map_failure(
-                            pde3,
-                            &mut old_ptes.0,
-                            &mut created_links.0,
-                            restore_sparse,
-                        );
-                        return st;
-                    }
-                };
-                let created_leaf_idx = Self::advance_created_leaf_cursor(
-                    created_links.0.as_slice(),
-                    &mut created_leaf_cursor,
-                    pde0_slot,
-                    pte4k,
-                );
-                let pte_start = (va >> 12) & 0x1ff;
-                let chunk = (512 - pte_start).min(page_count - idx);
-                for i in 0..chunk {
-                    let pte_addr = pte4k + (pte_start + i) * 8;
-                    let prev = match self.pramin_read64_checked(pte_addr) {
-                        Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
-                        Ok(_) => {
-                            self.rollback_map_failure(
-                                pde3,
-                                &mut old_ptes.0,
-                                &mut created_links.0,
-                                restore_sparse,
-                            );
-                            return status::INVALID_STATE;
-                        }
-                        Err(st) => {
-                            self.rollback_map_failure(
-                                pde3,
-                                &mut old_ptes.0,
-                                &mut created_links.0,
-                                restore_sparse,
-                            );
-                            return st;
-                        }
-                    };
-                    if let Err((st, may_have_stored)) =
-                        self.pramin_write64_checked(pte_addr, pte(range, idx + i))
-                    {
-                        // Only include the current page in rollback if either 32-bit half may have
-                        // been stored; a failure before any store preserves an existing exact remap.
-                        if may_have_stored {
-                            let _ = old_ptes.0.push(JournaledPte {
-                                va: va + i * 0x1000,
-                                pte_addr,
-                                prev,
-                                created_leaf_idx,
-                            });
-                        }
-                        self.rollback_map_failure(
-                            pde3,
-                            &mut old_ptes.0,
-                            &mut created_links.0,
-                            restore_sparse,
-                        );
-                        return st;
-                    }
-                    let _ = old_ptes.0.push(JournaledPte {
-                        va: va + i * 0x1000,
-                        pte_addr,
-                        prev,
-                        created_leaf_idx,
-                    });
-                }
-                idx += chunk;
-            }
-        }
-        if let Err(st) = self.flush_bus_checked() {
-            self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
-            return st;
-        }
-        if let Err(st) = self.flush_tlb_checked(pde3) {
+        let written = self
+            .write_ptes(pde3, runs, &mut old_ptes.0, created_links.0.as_slice(), pte)
+            .and_then(|()| self.flush_bus_checked())
+            .and_then(|()| self.flush_tlb_checked(pde3));
+        if let Err(st) = written {
             self.rollback_map_failure(pde3, &mut old_ptes.0, &mut created_links.0, restore_sparse);
             return st;
         }
         let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
         self.release_empty_pte_restore_capacity();
         status::OK
+    }
+
+    /// Writes the entries of `runs` into tables that exist already and journals what they replace. An entry whose
+    /// write failed is in the journal if either half may have been stored.
+    #[inline(never)]
+    fn write_ptes(
+        &mut self,
+        pde3: u64,
+        runs: &[PteRun],
+        old_ptes: &mut KernelVec<JournaledPte>,
+        created_links: &[CreatedPtLink],
+        pte: impl Fn(usize, u64) -> u64,
+    ) -> Result<(), NvStatus> {
+        let mut created_leaf_cursor = 0usize;
+        for (run, &PteRun { va: va_base, count, page }) in runs.iter().enumerate() {
+            let mut idx = 0u64;
+            while idx < count {
+                let va = va_base + idx * page.bytes();
+                let slot = self.walk_v2_slot_checked(pde3, va)?.ok_or(status::INVALID_STATE)?;
+                let table = slot.table(page);
+                if table == 0 {
+                    return Err(status::INVALID_STATE);
+                }
+                let created_leaf_idx = Self::advance_created_leaf_cursor(
+                    created_links,
+                    &mut created_leaf_cursor,
+                    slot.entry + page.pointer_offset(),
+                    table,
+                );
+                let first = page.index(va);
+                let chunk = (page.entries() - first).min(count - idx);
+                for i in 0..chunk {
+                    let pte_addr = table + (first + i) * 8;
+                    let prev = self.read_mmu_entry_checked(pte_addr)?;
+                    let stored = self.pramin_write64_checked(pte_addr, pte(run, idx + i));
+                    if stored.is_ok() || stored.is_err_and(|(_, may_have_stored)| may_have_stored) {
+                        let _ = old_ptes.push(JournaledPte {
+                            va: va + i * page.bytes(),
+                            pte_addr,
+                            prev,
+                            created_leaf_idx,
+                        });
+                    }
+                    stored.map_err(|(st, _)| st)?;
+                }
+                idx += chunk;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes way for the 4 KiB pages of `runs`, which a 64 KiB page over the same address would hide.
+    fn demote_big_pages_under(&mut self, pde3: u64, runs: &[PteRun]) -> Result<(), NvStatus> {
+        runs.iter()
+            .filter(|run| run.page == PtePage::Small && run.count != 0)
+            .try_for_each(|run| self.demote_big_pages(pde3, run.va, run.va + run.count * PtePage::Small.bytes()))
+    }
+
+    /// Replaces every 64 KiB page that overlaps `[va, end)` by 4 KiB pages. No translation changes, so a failure of
+    /// what the caller does next has nothing to undo here.
+    #[inline(never)]
+    fn demote_big_pages(&mut self, pde3: u64, va: u64, end: u64) -> Result<(), NvStatus> {
+        if !self.uses_big_pages() {
+            return Ok(());
+        }
+        let mut at = va - va % PtePage::Big.bytes();
+        while at < end {
+            let next_slot = (at | (nv_rs_core::mmu::v2_map::PAGE_2M - 1)) + 1;
+            let big = self.walk_v2_slot_checked(pde3, at)?.map_or(0, |slot| slot.big);
+            while big != 0 && at < end.min(next_slot) {
+                let pte_addr = big + PtePage::Big.index(at) * 8;
+                let pte = self.read_mmu_entry_checked(pte_addr)?;
+                if pte != 0 {
+                    self.demote_big_page(pde3, at, pte_addr, pte)?;
+                }
+                at += PtePage::Big.bytes();
+            }
+            at = next_slot;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn demote_big_page(&mut self, pde3: u64, va: u64, pte_addr: u64, pte: u64) -> Result<(), NvStatus> {
+        let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
+        let small = match self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
+            Ok(table) => table,
+            Err(st) => {
+                self.retire_created_pt_links(pde3, &mut created_links.0);
+                return Err(st);
+            }
+        };
+        // The MMU does not look at these while the 64 KiB entry is there. If a write fails they stay behind it until the
+        // range is unmapped, which clears the entries of both sizes.
+        for page in 0..PtePage::Big.bytes() / PtePage::Small.bytes() {
+            // A sparse mark has no address.
+            let offset = if pte & 1 != 0 { page << 8 } else { 0 };
+            self.pramin_write64_checked(small + (PtePage::Small.index(va) + page) * 8, pte + offset)
+                .map_err(|(st, _)| st)?;
+        }
+        self.flush_bus_checked()?;
+        self.pramin_write64_checked(pte_addr, 0).map_err(|(st, _)| st)
     }
 
     /// Maps `page_count` 4 KiB sysmem pages of `os_token` at `va_base` in `pde3`
@@ -4655,12 +4778,6 @@ impl LiveEngine {
         }
     }
 
-    /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the 4 KiB PTE table
-    /// covering `va`, returning `Ok(None)` only when every traversed entry (including both halves
-    /// of the target PDE0 dual entry) is absent (`0`), `Err(status::NOT_SUPPORTED)` when any
-    /// non-4K/non-vidmem entry (such as a low-half 2 MiB PTE, 64 KiB PT, or sparse/sysmem entry)
-    /// is encountered, and propagating PCI/PRAMIN read errors (`Err(status::INVALID_STATE)` on
-    /// all-ones halves).
     #[cfg(test)]
     #[inline(never)]
     fn walk_v2_pte4k_checked(&self, pde3: u64, va: u64) -> Result<Option<u64>, NvStatus> {
@@ -4669,17 +4786,28 @@ impl LiveEngine {
             .map(|(_, pte4k)| pte4k))
     }
 
-    #[inline(never)]
+    /// The slot of the 4 KiB table covering `va` in its PDE0 entry, and the table.
     fn walk_v2_pte4k_with_slot_checked(
         &self,
         pde3: u64,
         va: u64,
     ) -> Result<Option<(u64, u64)>, NvStatus> {
+        Ok(self
+            .walk_v2_slot_checked(pde3, va)?
+            .filter(|slot| slot.small != 0)
+            .map(|slot| (slot.entry + PtePage::Small.pointer_offset(), slot.small)))
+    }
+
+    /// Read-only walk of the 5-level GV100 MMU v2 page table from `pde3` to the PDE0 entry
+    /// covering `va`, returning `Ok(None)` only when a traversed entry or both halves
+    /// of the target PDE0 dual entry are absent (`0`), `Err(status::NOT_SUPPORTED)` when any
+    /// non-vidmem entry, or a low half the engine did not write (a 2 MiB PTE, a foreign 64 KiB PT, or a
+    /// sparse/sysmem entry) is encountered, and propagating PCI/PRAMIN read errors
+    /// (`Err(status::INVALID_STATE)` on all-ones halves).
+    #[inline(never)]
+    fn walk_v2_slot_checked(&self, pde3: u64, va: u64) -> Result<Option<Pde0Slot>, NvStatus> {
         let read_next = |entry_addr: u64| -> Result<Option<u64>, NvStatus> {
-            let existing = self.pramin_read64_checked(entry_addr)?;
-            if Self::mmu_entry_half_all_ones(existing) {
-                return Err(status::INVALID_STATE);
-            }
+            let existing = self.read_mmu_entry_checked(entry_addr)?;
             match existing & 0x7 {
                 0x2 => Ok(Some((existing >> 8) << 12)),
                 0x0 if existing == 0 => Ok(None),
@@ -4699,20 +4827,11 @@ impl LiveEngine {
             return Ok(None);
         };
         let i0 = (va >> 21) & 0xff;
-        let pde0_lo_slot = pde0 + i0 * 16;
-        let pde0_lo = self.pramin_read64_checked(pde0_lo_slot)?;
-        if Self::mmu_entry_half_all_ones(pde0_lo) {
-            return Err(status::INVALID_STATE);
-        }
-        let pde0_slot = pde0_lo_slot + 8;
-        let pte4k = read_next(pde0_slot)?;
-        if pde0_lo != 0 {
-            return Err(status::NOT_SUPPORTED);
-        }
-        let Some(pte4k) = pte4k else {
-            return Ok(None);
-        };
-        Ok(Some((pde0_slot, pte4k)))
+        let entry = pde0 + i0 * 16;
+        let pde0_lo = self.read_mmu_entry_checked(entry)?;
+        let small = read_next(entry + PtePage::Small.pointer_offset())?.unwrap_or(0);
+        let big = self.owned_big_table(pde0_lo)?;
+        Ok((small != 0 || big != 0).then_some(Pde0Slot { entry, small, big }))
     }
 
     #[inline(never)]
@@ -4747,11 +4866,6 @@ impl LiveEngine {
             }
         }
         Ok(true)
-    }
-
-    #[inline(never)]
-    fn pte4k_all_zero_checked(&self, pte4k: u64) -> Result<bool, NvStatus> {
-        self.table_all_zero_checked(pte4k, 0x1000)
     }
 
     /// Records that both a checked bus flush and a checked full (`ALL_VA | ALL_PDB`)
@@ -4913,9 +5027,10 @@ impl LiveEngine {
         }
     }
 
-    /// Clears 4 KiB PTEs covering `[va_base, va_base + ceil_4k(size))` in `pde3`
+    /// Clears the PTEs covering `[va_base, va_base + ceil_4k(size))` in `pde3`
     /// (or restores `SPARSE_PTE` when `restore_sparse` is true) and invalidates the MMU TLB,
-    /// reclaiming any empty engine-owned 4 KiB leaf page tables when `!restore_sparse`.
+    /// reclaiming any empty engine-owned leaf page tables when `!restore_sparse`. A 64 KiB page that the range covers
+    /// only in part becomes 4 KiB pages first.
     #[inline(never)]
     pub fn unmap_in_pdb_checked(
         &mut self,
@@ -4959,6 +5074,11 @@ impl LiveEngine {
         if !restore_sparse {
             self.retry_unresolved_pt_detaches_for_pdb(pde3);
         }
+        for edge in [va_base, va_end] {
+            if edge % PtePage::Big.bytes() != 0 && let Err(st) = self.demote_big_pages(pde3, edge, edge + 1) {
+                return st;
+            }
+        }
         let fill_pte = if restore_sparse {
             nv_rs_core::mmu::bar2_setup::SPARSE_PTE
         } else {
@@ -4969,9 +5089,8 @@ impl LiveEngine {
         let mut idx = 0u64;
         while idx < page_count {
             let va = va_base + idx * 0x1000;
-            let pte_start = (va >> 12) & 0x1ff;
-            let chunk = (512 - pte_start).min(page_count - idx);
-            let slot_and_pte4k = match self.walk_v2_pte4k_with_slot_checked(pde3, va) {
+            let chunk = (512 - PtePage::Small.index(va)).min(page_count - idx);
+            let slot = match self.walk_v2_slot_checked(pde3, va) {
                 Ok(p) => p,
                 Err(st) => {
                     let flush_ok =
@@ -4984,32 +5103,32 @@ impl LiveEngine {
                     return st;
                 }
             };
-            if let Some((pde0_slot, pte4k)) = slot_and_pte4k {
-                let mut leaf_touched_sparse = false;
-                for i in 0..chunk {
-                    match self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte) {
-                        Ok(()) => {
-                            mutated_pte = true;
-                            if restore_sparse {
-                                leaf_touched_sparse = true;
-                            }
-                        }
+            for (slot, page) in slot.iter().flat_map(|slot| [(slot, PtePage::Big), (slot, PtePage::Small)]) {
+                let table = slot.table(page);
+                let pointer = slot.entry + page.pointer_offset();
+                let (first, count) = page.covered(va, va + chunk * 0x1000);
+                if table == 0 || count == 0 {
+                    continue;
+                }
+                for i in 0..count {
+                    match self.pramin_write64_checked(table + (first + i) * 8, fill_pte) {
+                        Ok(()) => mutated_pte = true,
                         Err((st, may_have_stored)) => {
                             self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
-                            for j in i..chunk {
-                                self.record_failed_unmap_pte(pde3, 0, va + j * 0x1000, pte4k + (pte_start + j) * 8);
+                            // Teardown finds the entries it has no address for through the tables.
+                            let mut unnamed = idx;
+                            if page == PtePage::Small {
+                                for j in i..chunk {
+                                    self.record_failed_unmap_pte(pde3, 0, va + j * 0x1000, table + (first + j) * 8);
+                                }
+                                unnamed += chunk;
                             }
-                            for j in idx + chunk..page_count {
+                            for j in unnamed..page_count {
                                 self.record_failed_unmap_pte(pde3, 0, va_base + j * 0x1000, 0);
                             }
-                            if may_have_stored {
-                                mutated_pte = true;
-                                if restore_sparse {
-                                    leaf_touched_sparse = true;
-                                }
-                            }
-                            if leaf_touched_sparse {
-                                self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
+                            mutated_pte |= may_have_stored;
+                            if restore_sparse && (i > 0 || may_have_stored) {
+                                self.mark_sparse_adopt_pending(pde3, pointer, table);
                             }
                             let flush_ok = self.flush_bus_checked().is_ok()
                                 && self.flush_tlb_checked(pde3).is_ok();
@@ -5022,19 +5141,19 @@ impl LiveEngine {
                         }
                     }
                 }
-                if leaf_touched_sparse {
-                    self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
-                } else if !restore_sparse
-                    && self.pt_4k_allocation(pte4k).is_some()
-                    && (chunk == 512 || self.pte4k_all_zero_checked(pte4k).unwrap_or(false))
+                if restore_sparse {
+                    self.mark_sparse_adopt_pending(pde3, pointer, table);
+                } else if self.pt_4k_allocation(table).is_some()
+                    && (count == page.entries()
+                        || self.table_all_zero_checked(table, page.entries() * 8).unwrap_or(false))
                     && !empty_tables
                         .0
                         .as_slice()
                         .iter()
-                        .any(|&(_, t, _)| t == pte4k)
+                        .any(|&(_, t, _)| t == table)
                 {
                     let pde3_index = nv_rs_core::uvm::mmu_v2::va_indices_4k(va).0 as u8;
-                    let _ = empty_tables.0.push((pde0_slot, pte4k, pde3_index));
+                    let _ = empty_tables.0.push((pointer, table, pde3_index));
                 }
             }
             idx += chunk;
@@ -5410,7 +5529,7 @@ impl LiveEngine {
             return status::OK;
         }
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        match self.prepare_v2_tables_tracked(pde3, &[(va_base, page_count)], &mut created_links.0) {
+        match self.prepare_v2_tables_tracked(pde3, &[PteRun::small(va_base, page_count)], &mut created_links.0) {
             Ok(()) => {
                 if !created_links.0.is_empty() {
                     self.prepared_map_pdb = pde3;
@@ -5473,7 +5592,7 @@ impl LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        match self.prepare_v2_tables_tracked(pde3, &[(va_base, page_count)], &mut created_links.0) {
+        match self.prepare_v2_tables_tracked(pde3, &[PteRun::small(va_base, page_count)], &mut created_links.0) {
             Ok(()) => status::OK,
             Err(st) => st,
         }
@@ -5562,12 +5681,19 @@ impl LiveEngine {
         {
             return status::INVALID_ARGUMENT;
         }
-        let Ok(pages_usize) = usize::try_from(page_count) else {
-            return status::INVALID_ARGUMENT;
-        };
-        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
-            default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)
+        // A failed map puts the sparse mark back into 4 KiB entries only, and a page directory of UVM is not ours to
+        // shape.
+        let big = self.uses_big_pages() && !restore_sparse && self.owns_root(pde3);
+        let runs = PteRun::video(va_base, vram_phys, page_count, big);
+        self.map_ptes_in_pdb(pde3, &runs, restore_sparse, |run, index| {
+            let PteRun { va, page, .. } = runs[run];
+            default_space_vram_pte(vram_phys + (va - va_base) + index * page.bytes(), pte_kind, read_only, volatile)
         })
+    }
+
+    /// Whether `pde3` is a page directory the engine made for an address space of RM.
+    fn owns_root(&self, pde3: u64) -> bool {
+        self.is_default_pdb(pde3) || self.native_space_pdbs.iter().any(|&(_, root)| root == pde3)
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in `pde3`
@@ -5923,6 +6049,17 @@ impl LiveEngine {
         status::OK
     }
 
+    /// Clears the 64 KiB entry that covers `va`, if there is one.
+    fn clear_big_pte_checked(&self, pde3: u64, va: u64) -> Result<(), NvStatus> {
+        if !self.uses_big_pages() {
+            return Ok(());
+        }
+        match self.walk_v2_slot_checked(pde3, va)?.map_or(0, |slot| slot.big) {
+            0 => Ok(()),
+            big => self.pramin_write64_checked(big + PtePage::Big.index(va) * 8, 0).map_err(|(st, _)| st),
+        }
+    }
+
     #[inline(never)]
     fn invalidate_for_quiesced_teardown(&mut self, pending_pdb: u64) -> bool {
         let previous_stop_unconfirmed = self.pt_quiescence_unconfirmed;
@@ -5955,6 +6092,9 @@ impl LiveEngine {
             let addr = if restore.pte_addr != 0 {
                 restore.pte_addr
             } else {
+                if restore.pde0 == 0 && self.clear_big_pte_checked(restore.pdb, restore.va).is_err() {
+                    continue;
+                }
                 match self.unmap_leaf_checked(restore.pdb, restore.pde0, restore.va) {
                     Ok((0, _, _)) => 0,
                     Ok((table, first, _)) => table + first * 8,
@@ -6338,9 +6478,9 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         let globals = self.global_ctx_buffers_phys();
-        let ranges = globals.map(|(va, phys, size)| (va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K }));
-        let pages = ranges.iter().map(|&(_, count)| count).sum::<u64>() as usize;
-        if pages == 0 {
+        let runs = globals
+            .map(|(va, phys, size)| PteRun::small(va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K }));
+        if runs.iter().all(|run| run.count == 0) {
             return Ok(());
         }
         if !self.uses_mmu_v2() {
@@ -6348,7 +6488,7 @@ impl LiveEngine {
         }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
-        let st = self.map_ptes_in_pdb(pde3, &ranges, pages, false, |range, page| {
+        let st = self.map_ptes_in_pdb(pde3, &runs, false, |range, page| {
             mmu_v2::make_pte_4k(
                 globals[range].1 + page * mmu_v2::PAGE_4K,
                 true,
@@ -18267,7 +18407,7 @@ mod tests {
         assert!(eng.failed_pte_restores.reserve_one());
         let reserved = eng.failed_pte_restores.cap();
         let mut created = AutoKernelVec::new();
-        assert_eq!(eng.prepare_v2_tables_tracked(pdb, &[(va, 1)], &mut created.0), Ok(()));
+        assert_eq!(eng.prepare_v2_tables_tracked(pdb, &[PteRun::small(va, 1)], &mut created.0), Ok(()));
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.free_pt_4k.as_slice().contains(&leaf));
         assert_eq!(eng.failed_pte_restores.cap(), reserved);
@@ -29116,6 +29256,226 @@ mod tests {
             status::NOT_SUPPORTED
         );
 
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn video_runs_use_64k_pages_between_common_boundaries() {
+        let big = |va, count| PteRun { va, count, page: PtePage::Big };
+        let small = PteRun::small;
+        // Aligned at both ends, a head and a tail, and only a head.
+        assert_eq!(
+            PteRun::video(0x20_0000, 0x80_0000, 32, true),
+            [small(0x20_0000, 0), big(0x20_0000, 2), small(0x22_0000, 0)]
+        );
+        assert_eq!(
+            PteRun::video(0x20_e000, 0x81_e000, 2 + 16 + 3, true),
+            [small(0x20_e000, 2), big(0x21_0000, 1), small(0x22_0000, 3)]
+        );
+        // No common boundary, no whole 64 KiB page, not allowed.
+        for (va, phys, pages, allowed) in [
+            (0x20_0000, 0x80_1000, 64, true),
+            (0x20_0000, 0x80_0000, 15, true),
+            (0x20_e000, 0x81_e000, 17, true),
+            (0x20_0000, 0x80_0000, 32, false),
+        ] {
+            assert_eq!(PteRun::video(va, phys, pages, allowed), [small(va, pages), small(va, 0), small(va, 0)]);
+        }
+        assert_eq!((PtePage::Small.entries(), PtePage::Big.entries()), (512, 32));
+        assert_eq!(PtePage::Big.covered(0x3f_f000, 0x40_0000), (0, 0));
+        assert_eq!(PtePage::Big.covered(0x3f_0000, 0x40_0000), (31, 1));
+        assert_eq!(PtePage::Big.covered(0x20_1000, 0x24_f000), (1, 3));
+        assert_eq!(PtePage::Small.covered(0x20_1000, 0x24_f000), (1, 0x4e));
+    }
+
+    /// An engine with the Pascal graphics runtime and the empty page directory of one RM address space.
+    fn big_page_engine(mock: &MockPraminGuard) -> (LiveEngine, u64) {
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1200_0000;
+        let root = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        eng.pramin_zero(root, 0x1000);
+        assert!(eng.native_space_pdbs.push((1, root)).is_some());
+        (eng, root)
+    }
+
+    /// What the MMU finds for `va`: the page size and the entry with the address of `va` itself in it, 0 for none.
+    fn mmu_entry(mock: &MockPraminGuard, root: u64, va: u64) -> (u64, u64) {
+        let read = |addr: u64| mock.with(|m| m.read64(addr));
+        let table = |entry: u64| (entry >> 8) << 12;
+        let mut directory = root;
+        for (shift, mask) in [(47, 0x3), (38, 0x1ff), (29, 0x1ff)] {
+            let entry = read(directory + ((va >> shift) & mask) * 8);
+            if entry == 0 {
+                return (0, 0);
+            }
+            directory = table(entry);
+        }
+        let slot = directory + ((va >> 21) & 0xff) * 16;
+        let within = |entry: u64, bytes: u64| if entry & 1 != 0 { entry + ((va % bytes) >> 12 << 8) } else { entry };
+        if read(slot) != 0 {
+            let entry = read(table(read(slot)) + ((va >> 16) & 0x1f) * 8);
+            if entry != 0 {
+                return (0x1_0000, within(entry, 0x1_0000));
+            }
+        }
+        if read(slot + 8) != 0 {
+            let entry = read(table(read(slot + 8)) + ((va >> 12) & 0x1ff) * 8);
+            return (if entry != 0 { 0x1000 } else { 0 }, entry);
+        }
+        (0, 0)
+    }
+
+    fn assert_mapped(mock: &MockPraminGuard, root: u64, va: core::ops::Range<u64>, phys: u64, page: u64, kind: u8) {
+        for at in va.clone().step_by(0x1000) {
+            assert_eq!(
+                mmu_entry(mock, root, at),
+                (page, default_space_vram_pte(phys + (at - va.start), kind, false, false)),
+                "{at:#x}"
+            );
+        }
+    }
+
+    fn assert_unmapped(mock: &MockPraminGuard, root: u64, va: core::ops::Range<u64>) {
+        for at in va.step_by(0x1000) {
+            assert_eq!(mmu_entry(mock, root, at), (0, 0), "{at:#x}");
+        }
+    }
+
+    #[test]
+    fn rm_video_maps_use_64k_pages_and_give_their_tables_back() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = big_page_engine(&mock);
+        // Two pages up to a boundary, 64 KiB pages across a 2 MiB boundary, and three pages after the last one.
+        let (va, phys) = (0x3d_e000u64, 0x80_e000u64);
+        let pages = 2 + 16 * 8 + 3;
+        let size = pages * 0x1000;
+        let map = |eng: &mut LiveEngine| eng.map_vram_in_pdb_full(root, va, phys, size, 0xfe, false, false, false);
+        assert_eq!(map(&mut eng), status::OK);
+        let (body, tail, end) = (va + 0x2000, va + 0x8_2000, va + pages * 0x1000);
+        assert_mapped(&mock, root, va..body, phys, 0x1000, 0xfe);
+        assert_mapped(&mock, root, body..tail, phys + 0x2000, 0x1_0000, 0xfe);
+        assert_mapped(&mock, root, tail..end, phys + 0x8_2000, 0x1000, 0xfe);
+        assert_unmapped(&mock, root, 0x20_0000..va);
+        assert_unmapped(&mock, root, end..0x60_0000);
+        // The same map again replaces the entries in place.
+        let tables = eng.owned_pt_4k.len();
+        assert_eq!(map(&mut eng), status::OK);
+        assert_eq!(eng.owned_pt_4k.len(), tables);
+        assert_mapped(&mock, root, body..tail, phys + 0x2000, 0x1_0000, 0xfe);
+
+        // Both slots had a table of each size.
+        assert_eq!(eng.unmap_in_pdb_checked(root, va, pages * 0x1000, false), status::OK);
+        assert_unmapped(&mock, root, 0x20_0000..0x60_0000);
+        assert_eq!(eng.free_pt_4k.len(), 4);
+        for slot in [0x20_0000, 0x40_0000] {
+            assert_eq!(eng.walk_v2_slot_checked(root, slot), Ok(None));
+        }
+        assert!(eng.unresolved_pt_detaches.is_empty() && eng.failed_pte_restores.is_empty());
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn only_the_pascal_runtime_shapes_its_own_directories_with_64k_pages() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = big_page_engine(&mock);
+        let (va, phys, size) = (0x20_0000u64, 0x80_0000u64, 0x2_0000u64);
+        let foreign = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        eng.pramin_zero(foreign, 0x1000);
+        // A sparse range and a directory of UVM keep 4 KiB pages.
+        for (pdb, va, sparse) in [(root, va, true), (foreign, va, false)] {
+            assert_eq!(eng.map_vram_in_pdb_full(pdb, va, phys, size, 0, false, false, sparse), status::OK);
+            assert_mapped(&mock, pdb, va..va + size, phys, 0x1000, 0);
+        }
+        eng.gp107_graphics = None;
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        assert_eq!(eng.map_vram_in_pdb_full(root, 0x40_0000, phys, size, 0, false, false, false), status::OK);
+        assert_mapped(&mock, root, 0x40_0000..0x40_0000 + size, phys, 0x1000, 0);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn a_partial_unmap_keeps_the_rest_of_a_64k_page() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = big_page_engine(&mock);
+        let (va, phys, size) = (0x20_0000u64, 0x80_0000u64, 0x4_0000u64);
+        assert_eq!(eng.map_vram_in_pdb_full(root, va, phys, size, 0xdb, false, false, false), status::OK);
+        // From the middle of page 0 to the middle of page 2.
+        let (from, to) = (va + 0x5000, va + 0x2_9000);
+        assert_eq!(eng.unmap_in_pdb_checked(root, from, to - from, false), status::OK);
+        assert_mapped(&mock, root, va..from, phys, 0x1000, 0xdb);
+        assert_unmapped(&mock, root, from..to);
+        assert_mapped(&mock, root, to..va + 0x3_0000, phys + 0x2_9000, 0x1000, 0xdb);
+        assert_mapped(&mock, root, va + 0x3_0000..va + size, phys + 0x3_0000, 0x1_0000, 0xdb);
+
+        // 4 KiB pages mapped into a 64 KiB page replace only what they cover.
+        let (hole, other) = (va + 0x3_4000, 0xa0_1000u64);
+        assert_eq!(eng.map_vram_in_pdb_full(root, hole, other, 0x2000, 0, false, false, false), status::OK);
+        assert_mapped(&mock, root, va + 0x3_0000..hole, phys + 0x3_0000, 0x1000, 0xdb);
+        assert_mapped(&mock, root, hole..hole + 0x2000, other, 0x1000, 0);
+        assert_mapped(&mock, root, hole + 0x2000..va + size, phys + 0x3_6000, 0x1000, 0xdb);
+
+        assert_eq!(eng.unmap_in_pdb_checked(root, va, size, false), status::OK);
+        assert_unmapped(&mock, root, va..va + 0x20_0000);
+        assert_eq!(eng.walk_v2_slot_checked(root, va), Ok(None));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn a_failed_map_with_64k_pages_leaves_the_old_translations() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = big_page_engine(&mock);
+        let (va, phys, size) = (0x20_0000u64, 0x80_0000u64, 0x3_0000u64);
+        assert_eq!(eng.map_vram_in_pdb_full(root, va, phys, size, 0, false, false, false), status::OK);
+        let big = eng.walk_v2_slot_checked(root, va).unwrap().unwrap().big;
+
+        // The third of four entries cannot be written: both kinds of old entry come back.
+        mock.with(|m| {
+            m.fail_write_phys = Some(big + 3 * 8);
+            m.fail_write_remaining = Some(1);
+        });
+        let st = eng.map_vram_in_pdb_full(root, va + 0x1_0000, 0xa0_0000, 0x4_0000, 0, false, false, false);
+        assert_ne!(st, status::OK);
+        assert!(!eng.last_map_unconfirmed);
+        assert_mapped(&mock, root, va..va + size, phys, 0x1_0000, 0);
+        assert_unmapped(&mock, root, va + size..va + 0x20_0000);
+
+        // A new slot: the table of 64 KiB pages made for the map goes back as well.
+        let free = eng.free_pt_4k.len();
+        let next = eng.vram_cursor - 0x1000;
+        mock.with(|m| {
+            m.fail_write_phys = Some(next + 8);
+            m.fail_write_remaining = Some(1);
+            m.skip_fail_write_hits = 2; // the table is cleared first, in halves
+        });
+        let st = eng.map_vram_in_pdb_full(root, 0x60_0000, 0xa0_0000, 0x4_0000, 0, false, false, false);
+        assert_ne!(st, status::OK);
+        assert_eq!(eng.walk_v2_slot_checked(root, 0x60_0000), Ok(None));
+        assert_eq!(eng.free_pt_4k.len(), free + 1);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn teardown_clears_64k_entries_of_a_failed_unmap() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = big_page_engine(&mock);
+        let (va, phys, size) = (0x20_0000u64, 0x80_0000u64, 0x3_0000u64);
+        assert_eq!(eng.map_vram_in_pdb_full(root, va, phys, size, 0, false, false, false), status::OK);
+        let big = eng.walk_v2_slot_checked(root, va).unwrap().unwrap().big;
+        mock.with(|m| {
+            m.fail_write_phys = Some(big + 8);
+            m.fail_write_remaining = Some(1);
+        });
+        assert_ne!(eng.unmap_in_pdb_checked(root, va, size, false), status::OK);
+        assert_eq!(eng.failed_pte_restores.len(), 0x30);
+        assert_mapped(&mock, root, va + 0x2_0000..va + size, phys + 0x2_0000, 0x1_0000, 0);
+        assert!(eng.invalidate_for_quiesced_teardown(root));
+        assert_unmapped(&mock, root, va..va + size);
+        assert!(eng.failed_pte_restores.is_empty());
         eng.clear_and_free();
     }
 
