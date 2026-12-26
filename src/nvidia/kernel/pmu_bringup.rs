@@ -7147,7 +7147,7 @@ fn pmu_upload_groups_sequence(
 }
 
 /// Gives the PMU its sample rings, as `_nv052316rm` does at this point. The original goes on when
-/// this fails; the rings then stay closed, and PMGR LOAD must not be sent.
+/// this fails. PMGR LOAD must not be sent then: the rings are closed, or unknown after a timeout.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_open_sample_rings(io: &mut PmuIo<'_, '_>, gpu_id: u32) {
