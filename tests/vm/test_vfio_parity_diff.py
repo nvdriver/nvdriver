@@ -755,7 +755,14 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertFalse(res["passed"])
             self.assertIs(res["stock_uvm_loaded"], False)
             self.assertTrue(any(d["field"] == "stock.uvm_loaded" and word in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
-        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
+        staged_only = run({"uvm_staged": True, "uvm_loaded": False})
+        self.assertFalse(staged_only["passed"])
+        self.assertIs(staged_only["stock_uvm_loaded"], False)
+        self.assertTrue(any(
+            d["field"] == "stock.uvm_loaded" and "did not confirm loading" in d["problem"]
+            for d in staged_only["strict_diffs"]
+        ), staged_only["strict_diffs"])
+        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_staged": True, "uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
             res = run(rec)
             self.assertFalse(res["passed"], rec)
             self.assertIsNone(res["stock_uvm_loaded"])
