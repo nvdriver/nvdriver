@@ -23389,8 +23389,158 @@ mod pr10_tests {
             0
         );
         assert_eq!(eng.native_pdb_calls, vec![(gpu_id, sid)]);
+        let root = eng
+            .native_space_pdb_cached(gpu_id, sid)
+            .expect("native root cached after map");
+        assert!(node.classes.has_pdb_references(root));
 
-        // Freeing one alias keeps the root: the duplicated space still names it.
+        // Failing unmap on the virtual memory's free (the VaSpace free cascades to it) leaves
+        // its DMA record as a pending cleanup on the native root; the root stays deferred until
+        // that record retires.
+        eng.fail_unmap = true;
+        let mut free_top = [0u8; 16];
+        free_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        free_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        free_top[8..12].copy_from_slice(&0x9111u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(node.classes.has_pdb_references(root));
+        assert!(
+            eng.released_native_pdbs.is_empty(),
+            "root must stay while another alias of the space exists: {:?}",
+            eng.released_native_pdbs
+        );
+        // Freeing the last alias with the pending cleanup still on the root defers the release.
+        free_top[8..12].copy_from_slice(&0x9112u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut free_top,
+                &mut []
+            ),
+            0
+        );
+        assert!(
+            eng.released_native_pdbs.is_empty(),
+            "root must stay while a pending DMA cleanup names it: {:?}",
+            eng.released_native_pdbs
+        );
+        assert!(eng.native_pdbs.contains(&(sid, root)));
+        assert!(node.classes.has_pdb_references(root));
+
+        // Draining the pending cleanup removes the last reference and retries the deferred
+        // release, returning the cached root to the engine.
+        eng.fail_unmap = false;
+        {
+            let mut bound = Bound {
+                classes: &mut node.classes,
+                gpus: &mut node.gpus,
+                os: &mut os,
+                engine: &mut eng,
+                nested: &mut [],
+            };
+            bound.drain_pending_unmap_cleanups();
+        }
+        assert_eq!(eng.released_native_pdbs, vec![(gpu_id, sid)]);
+        assert!(!eng.native_pdbs.contains(&(sid, root)));
+        assert!(!node.classes.has_pdb_references(root));
+    }
+
+    /// P0-3: a live channel built on an explicit native space root defers the root's release
+    /// until the retired channel drops its page-directory references.
+    #[test]
+    fn native_space_root_release_defers_while_a_channel_uses_it() {
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1074u32;
+        let mut gpu = v100(0);
+        gpu.card.gpu_id = gpu_id;
+        gpu.card.pci_info.device_id = 0x15f8;
+        let mut facts = GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1);
+        facts.video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x1_0fff_ffff,
+        });
+        facts.vram_total_bytes = 0x3_0000_0000;
+        gpu.facts = Some(facts);
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let who = caller(16, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        eng.allow_channel_alloc = true;
+        let cl = root(&mut node, &who);
+        let dev_p = device_block(cl); // va_mode 2 (MULTIPLE_VASPACES)
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut vas_p = [0u8; 56];
+        vas_p[4..8].copy_from_slice(&0x2u32.to_le_bytes());
+        vas_p[8..16].copy_from_slice(&0x0001_ffff_fff0_0000u64.to_le_bytes());
+        vas_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x9111, 0x90f1, &mut vas_p),
+            0
+        );
+        let sid = node.classes.space_id_of(cl, 0x9111);
+        assert_ne!(sid, 0);
+        let mut userd_p = [0u8; memory::PARAMS];
+        userd_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        userd_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        userd_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4001,
+                memory::CLASS_VIDEO,
+                &mut userd_p,
+            ),
+            0
+        );
+        let mut ch_p = [0u8; crate::rmapi::channel::CHANNEL_PARAMS];
+        ch_p[4..8].copy_from_slice(&0x4001u32.to_le_bytes());
+        ch_p[8..16].copy_from_slice(&0x2_0040_0000u64.to_le_bytes());
+        ch_p[16..20].copy_from_slice(&0x400u32.to_le_bytes());
+        ch_p[0x1c..0x20].copy_from_slice(&0x9111u32.to_le_bytes());
+        ch_p[32..36].copy_from_slice(&0x4001u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x5001,
+                crate::rmapi::channel::CLASS_CHANNEL,
+                &mut ch_p,
+            ),
+            0
+        );
+        assert_eq!(eng.native_pdb_calls, vec![(gpu_id, sid)]);
+        let root = eng.native_space_pdb_cached(gpu_id, sid).unwrap();
+        assert!(node.classes.root_in_use(sid, gpu_id, root, false));
+
+        // Freeing the space cascades to the group, shares and channel; the channel becomes
+        // retired and keeps its page-directory roots, so the native root release is deferred.
         let mut free_top = [0u8; 16];
         free_top[0..4].copy_from_slice(&cl.to_le_bytes());
         free_top[4..8].copy_from_slice(&dev.to_le_bytes());
@@ -23409,24 +23559,20 @@ mod pr10_tests {
         );
         assert!(
             eng.released_native_pdbs.is_empty(),
-            "root must stay while another alias of the space exists: {:?}",
+            "root must stay while a retired channel still names it: {:?}",
             eng.released_native_pdbs
         );
-        // Freeing the last alias returns the cached root to the engine.
-        free_top[8..12].copy_from_slice(&0x9112u32.to_le_bytes());
-        assert_eq!(
-            run_escape(
-                &mut node,
-                &mut os,
-                &mut eng,
-                who,
-                escape::RM_FREE,
-                &mut free_top,
-                &mut []
-            ),
-            0
-        );
+        assert!(eng.native_pdbs.contains(&(sid, root)));
+        assert!(node.classes.root_in_use(0, gpu_id, root, false));
+
+        // Forgetting the retired channel clears its roots and the queued release retries.
+        node.classes
+            .channels
+            .forget_retired(&mut eng, &mut node.classes.memory, &mut os, gpu_id);
+        node.classes.retry_pending_native_root_releases(&mut eng);
         assert_eq!(eng.released_native_pdbs, vec![(gpu_id, sid)]);
+        assert!(!eng.native_pdbs.contains(&(sid, root)));
+        assert!(!node.classes.root_in_use(sid, gpu_id, root, false));
     }
 
     /// P0-3: Maxwell (MMU v1, GM107) keeps `native_default_root == false` and its explicit

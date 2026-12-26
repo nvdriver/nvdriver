@@ -7994,6 +7994,9 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pending_evictions: Slab<(memory::Object, Backing), 0, A>,
     /// GPU, RM VA space and seconds since: channels that should run but could not be started ([`Self::start_stopped_spaces`]).
     stopped_spaces: Slab<(u32, u64, u32), 0, A>,
+    /// Deferred native per-space root releases `(gpu, space_id)` blocked by a live channel or
+    /// DMA mapping at alias-removal time; retried after channel retirement and DMA unmap.
+    pending_native_root_releases: DynVec<(u32, u64), A>,
     /// A video memory request that does not fit fails and is noted in `shortfall`, instead of getting system memory.
     pub hold_spill: bool,
     pub shortfall: Option<Shortfall>,
@@ -8166,6 +8169,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         Self {
             pending_evictions: Slab::new(),
             stopped_spaces: Slab::new(),
+            pending_native_root_releases: DynVec::new(),
             hold_spill: false,
             shortfall: None,
             scrub_wait: ScrubWait::Inside,
@@ -9091,11 +9095,57 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         self.remove_semsurf_waiters(&of_client, os);
     }
 
+    /// Removes one deferred native-root release identity from the retry list.
+    fn clear_pending_native_root_release(&mut self, gpu: u32, space_id: u64) {
+        let len = self.pending_native_root_releases.len();
+        let Some(pos) = self
+            .pending_native_root_releases
+            .as_slice()
+            .iter()
+            .position(|&(g, s)| g == gpu && s == space_id)
+        else {
+            return;
+        };
+        let last = len - 1;
+        if pos != last {
+            let tail = self.pending_native_root_releases.as_slice()[last];
+            self.pending_native_root_releases.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.pending_native_root_releases.pop();
+    }
+
+    /// Records `(gpu, space_id)` for a later release retry (idempotent; a failed push only
+    /// loses the retry, keeping the root owned until engine deactivation).
+    fn defer_native_root_release(&mut self, gpu: u32, space_id: u64) {
+        if space_id == 0
+            || self
+                .pending_native_root_releases
+                .as_slice()
+                .contains(&(gpu, space_id))
+        {
+            return;
+        }
+        let _ = self.pending_native_root_releases.try_push((gpu, space_id));
+    }
+
     /// Releases the cached native root of a removed VA space once its last alias is gone and
-    /// no live channel or deferred unmap still uses the root.
+    /// no live channel or DMA mapping still uses the root. When a channel or DMA record still
+    /// references the root the identity is kept in `pending_native_root_releases` and retried
+    /// after channel retirement or DMA record removal.
     #[inline(always)]
     fn release_native_space_root(
-        &self,
+        &mut self,
+        space_id: u64,
+        directory: Option<PageDir>,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) {
+        self.try_release_native_space_root(space_id, directory, gpu, engine);
+    }
+
+    #[inline(never)]
+    fn try_release_native_space_root(
+        &mut self,
         space_id: u64,
         directory: Option<PageDir>,
         gpu: u32,
@@ -9105,27 +9155,76 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return;
         }
         if self.space_handle_with(space_id, |_, _| true).is_some() {
+            // A live alias still (or again) names this space; its own removal retries.
+            self.clear_pending_native_root_release(gpu, space_id);
             return;
         }
         if let Some(dir) = directory {
             if dir.sysmem {
+                self.clear_pending_native_root_release(gpu, space_id);
                 return;
             }
         }
         let root = directory
             .map(|dir| dir.address)
             .or_else(|| engine.native_space_pdb_cached(gpu, space_id));
-        if let Some(root) = root {
-            if self.channels.root_in_use(gpu, root, false) {
-                return;
+        let Some(root) = root else {
+            // No cached root for this identity (never mapped, or already released). An
+            // engine without a native root cache (for example a quiesced teardown) cannot
+            // prove the root is gone, so the retry entry is kept for a real engine.
+            if engine.has_engine() {
+                self.clear_pending_native_root_release(gpu, space_id);
             }
-            if self.dma_maps.iter().flatten().any(|rec| {
-                rec.pending_cleanup && dma_record_matches_space(rec, gpu, root, space_id)
-            }) {
-                return;
-            }
+            return;
+        };
+        if self.channels.root_in_use(gpu, root, false) {
+            self.defer_native_root_release(gpu, space_id);
+            return;
+        }
+        // Any live DMA record in this address space (live map, pending cleanup, or
+        // mem-mapper recovery) still passes the saved root to the page-table walker on
+        // unmap, so the root must stay cached until every matching record retires.
+        if self
+            .dma_maps
+            .iter()
+            .flatten()
+            .any(|rec| dma_record_matches_space(rec, gpu, root, space_id))
+        {
+            self.defer_native_root_release(gpu, space_id);
+            return;
         }
         engine.release_native_space_pdb(gpu, space_id);
+        if engine.native_space_pdb_cached(gpu, space_id).is_some() {
+            // The engine kept the root (for example an unconfirmed page-table tree
+            // retirement); retry again after the next retire event.
+            self.defer_native_root_release(gpu, space_id);
+        } else {
+            self.clear_pending_native_root_release(gpu, space_id);
+        }
+    }
+
+    /// Retries deferred native-root releases after a channel retirement or DMA record
+    /// removal. Entries that are still referenced stay queued; entries whose root is gone
+    /// are dropped without calling the engine.
+    #[inline(never)]
+    pub fn retry_pending_native_root_releases(&mut self, engine: &mut dyn Engine) {
+        if self.pending_native_root_releases.is_empty() {
+            return;
+        }
+        let mut idx = 0usize;
+        while idx < self.pending_native_root_releases.len() {
+            let before = self.pending_native_root_releases.len();
+            let Some(&(gpu, space_id)) = self.pending_native_root_releases.as_slice().get(idx)
+            else {
+                break;
+            };
+            self.try_release_native_space_root(space_id, None, gpu, engine);
+            if self.pending_native_root_releases.len() == before {
+                idx += 1;
+            }
+            // A removal swap-moves the tail entry into `idx`; revisit it instead of
+            // skipping it.
+        }
     }
 
     fn space_slot(&self, client: u32, handle: u32) -> Option<usize> {
@@ -13639,6 +13738,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         classes
             .channels
             .drain_retired_userds(&mut classes.memory, self.os, self.engine);
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
         if result != status::OK {
             return result;
         }
@@ -13651,6 +13752,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 object.client,
                 object.handle,
             );
+            self.classes
+                .retry_pending_native_root_releases(&mut *self.engine);
         }
         result
     }
@@ -13929,6 +14032,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         classes
             .channels
             .drain_retired_userds(&mut classes.memory, self.os, self.engine);
+        // A retirement drained above can release the last hardware reference to a deferred
+        // native space root.
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
         st
     }
 
@@ -14037,17 +14144,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             }
         }
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     #[inline(never)]
     pub fn drain_pending_unmap_cleanups(&mut self) {
-        if self.classes.dma_maps_pending == 0 {
-            return;
+        if self.classes.dma_maps_pending != 0 {
+            let dtotal = self.classes.dma_maps.len();
+            for idx in 0..dtotal {
+                self.drain_pending_unmap_cleanup_at(idx);
+            }
         }
-        let dtotal = self.classes.dma_maps.len();
-        for idx in 0..dtotal {
-            self.drain_pending_unmap_cleanup_at(idx);
-        }
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     /// The DMA mappings of `object`, which [`Objects::destruct`] frees. `other_sparse_ref` is another
@@ -14129,6 +14239,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
             }
         }
+        // A DMA record removed above can be the last reference to a deferred native space root.
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     /// The memory object `object`, which [`Objects::destruct`] frees: its CPU mappings and its
@@ -14247,6 +14360,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 self.drain_pending_unmap_cleanup_at(idx);
             }
         }
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
     }
 
     #[inline(never)]
@@ -15271,6 +15386,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     object.client,
                     object.handle,
                 );
+                // The freed channel can be the last hardware reference to a deferred native
+                // space root.
+                self.classes
+                    .retry_pending_native_root_releases(&mut *self.engine);
                 // The channel held a reference on the descriptor of its USERD memory: an
                 // object that was freed meanwhile gives its frames back with the last
                 // such channel.
@@ -15353,6 +15472,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         } else {
             false
         };
+        // A channel or USERD freed above can be the last hardware reference to a deferred
+        // native space root.
+        self.classes
+            .retry_pending_native_root_releases(&mut *self.engine);
         // Check upfront whether `object` is a `FLAG_SPARSE` virtual reservation and whether any
         // other live memory handle (e.g. from `RM_DUP_OBJECT`) still shares that reservation.
         let sparse_cleanup_target = if entry_kind.is_none_or(|k| k == Kind::Memory) {
@@ -15550,12 +15673,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if object.client == object.handle {
             self.classes
                 .remove_client_with_engine(self.os, object.client, &mut *self.engine);
+            self.classes
+                .retry_pending_native_root_releases(&mut *self.engine);
             return;
         }
         let Some(entry) =
             self.classes
                 .remove_with_engine(object.client, object.handle, &mut *self.engine)
         else {
+            self.classes
+                .retry_pending_native_root_releases(&mut *self.engine);
             return;
         };
         if entry.kind == Kind::SemaphoreSurface && entry.instance != 0 {
