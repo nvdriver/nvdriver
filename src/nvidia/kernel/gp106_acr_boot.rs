@@ -534,6 +534,9 @@ fn resolve_stage1_clients_into<'a>(
                 scratch.as_mut_slice(),
             )?;
             let pi = pack.descriptor(gp106_wpr::PMU_IMAGE).ok_or(-22)?;
+            if pi.header.decoded_size == 0 {
+                return Err(-22);
+            }
             let ss = parse_packed_signature(
                 pack,
                 gp106_wpr::SEC2_SIGNATURE,
@@ -546,6 +549,9 @@ fn resolve_stage1_clients_into<'a>(
                 scratch.as_mut_slice(),
             )?;
             let si = pack.descriptor(gp106_wpr::SEC2_IMAGE).ok_or(-22)?;
+            if si.header.decoded_size == 0 {
+                return Err(-22);
+            }
             // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
             // every field is initialized in place without moving the struct through the stack.
             unsafe {
@@ -4866,6 +4872,49 @@ pub(crate) mod tests {
         assert_eq!(
             resolve_stage1_clients_into(
                 Some(&bad_ldr_pack),
+                hwcfg,
+                hwcfg,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+
+        // 4b. Zero-size packed PMU or SEC2 image propagates `-EINVAL` during preflight
+        // before any scrub or WPR1 unload can run.
+        let empty_pmu_img_bytes = make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::PMU_IMAGE, 0, 0, &[]),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
+        ]);
+        let empty_pmu_img_pack = Pack::parse(&empty_pmu_img_bytes).unwrap();
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&empty_pmu_img_pack),
+                hwcfg,
+                hwcfg,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+        let empty_sec2_img_bytes = make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::SEC2_IMAGE, 0, 0, &[]),
+        ]);
+        let empty_sec2_img_pack = Pack::parse(&empty_sec2_img_bytes).unwrap();
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&empty_sec2_img_pack),
                 hwcfg,
                 hwcfg,
                 valid_fb,
