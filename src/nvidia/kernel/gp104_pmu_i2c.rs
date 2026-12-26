@@ -72,13 +72,17 @@ const INIT_TIMEOUT_POLLS: u32 = 100_000;
 
 pub(crate) struct Bus<'a>(pub(crate) &'a mut LockedGpuRegisters);
 
+fn pramin_window_word_valid(raw: u32) -> bool {
+    raw != u32::MAX && (raw & 0xfff0_0000) != 0xbad0_0000 && (raw & 0x0300_0000) == 0
+}
+
 pub(crate) fn refresh_pramin_window(
     guard: &mut LockedGpuRegisters,
     win: &mut pramin::Window,
 ) -> Result<(), ()> {
     const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
     let raw_win = guard.read(NV_PBUS_BAR0_WINDOW).map_err(|_| ())?;
-    if raw_win == u32::MAX || (raw_win & 0xfff0_0000) == 0xbad0_0000 {
+    if !pramin_window_word_valid(raw_win) {
         return Err(());
     }
     win.observe_window(raw_win).map_err(|_| ())
@@ -86,7 +90,11 @@ pub(crate) fn refresh_pramin_window(
 
 impl pramin::Registers for Bus<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.0.read(offset).map_err(|_| NvStatus(0xffff))
+        let word = self.0.read(offset).map_err(|_| NvStatus(0xffff))?;
+        if offset == 0x1700 && !pramin_window_word_valid(word) {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(word)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.0.write(offset, value).map_err(|_| NvStatus(0xffff))
@@ -2497,6 +2505,7 @@ mod tests {
             fn fixture_gp104_set_devinit(word: u32);
             fn fixture_gp104_set_sec2_halted(halted: bool);
             fn fixture_gp104_set_pramin_window(win: u32, fail_write: bool, fail_at: u32);
+            fn fixture_gp104_set_pramin_read_fault(after_reads: u32, fault_word: u32);
             fn fixture_gp104_pramin_window() -> u32;
             fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32);
             fn fixture_gp104_set_fuse_word(word: u32, fail: bool);
@@ -4414,6 +4423,29 @@ mod tests {
                         assert_eq!(fixture_gp104_carve_writes_count(), 0);
                         assert_eq!(fixture_gp104_pramin_window(), bad_win);
                     }
+                    // Valid initial zero base (`cached_base == 0`) followed by a transient
+                    // PRI-fault (`0xbadf_0000`) or non-VID (`0x0101_7fc0`) reread inside
+                    // `Window::current()` must fail closed in `Bus::read32(0x1700)` with
+                    // zero PRAMIN writes and no fault bits restored to `0x1700`.
+                    for &transient_bad in &[0xbadf_0000u32, u32::MAX, 0x0101_7fc0u32] {
+                        fixture_gp104_set_pramin_window(0, false, 0);
+                        fixture_gp104_set_pramin_read_fault(1, transient_bad);
+                        fixture_gp104_reset_counters();
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &blob,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                        assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                        assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                        assert_eq!(fixture_gp104_pramin_window(), 0);
+                    }
+                    fixture_gp104_set_pramin_read_fault(0, 0);
                     fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
                     fixture_gp104_reset_counters();
                     assert!(
