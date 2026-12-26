@@ -3824,16 +3824,22 @@ fn elevated_idle_clocks_sample_and_obey_the_thermal_tier() {
         tick_once(io, &mut run);
         assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.gpc_ndiv()), (ThermalTier::Hot, 160));
     });
-    // 3) Board already idling at 172 heats to 82 C -> slow tick lowers idle clock to 160.
+    // 3) Board already idling at 172 heats to 82 C -> slow tick lowers idle clock to 160. The level ends only at
+    // 76 C. Then the idle clock that the user asked for comes back.
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
         io.copy_out_power = vec![(0, 50_000)];
         ask(|a| { a.gpu_pct = 0; a.idle_khz = 1_290_000; });
         seconds(io, &mut run, 3);
         assert_eq!((run.tick_aux.idle_gov.mode(), io.registers.gpc_ndiv()), (pmu_pmgr::IdlePstateMode::LowPower, 172));
-        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
-        seconds(io, &mut run, 2);
-        assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.gpc_ndiv()), (ThermalTier::Hot, 160));
+        for (temp, tier, ndiv) in
+            [(82, ThermalTier::Hot, 160), (77, ThermalTier::Hot, 160), (50, ThermalTier::Full, 172)]
+        {
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, temp);
+            seconds(io, &mut run, 2);
+            assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.gpc_ndiv()), (tier, ndiv), "{temp} C");
+        }
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
     });
 }
 
