@@ -1422,11 +1422,11 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     held
 }
 
-/// Whether a thermal step may set the rail for `ndiv`: always if that raises it. Otherwise all four clocks must be
-/// locked at or below what they have at that NDIV (stock divergence SD-200). An unknown duty counts as higher.
+/// Whether a thermal step may set the rail for `ndiv`: a confirmed raise may proceed immediately. Otherwise all four
+/// clocks must be locked at or below what they have at that NDIV (stock divergence SD-200).
 fn thermal_rail_may_change<R: RegisterIo>(regs: &mut R, duty: u32, ndiv: u16) -> bool {
     let limits = p0_targets(ndiv, u16::MAX);
-    duty < vid_duty_for_ndiv(ndiv)
+    (duty < vid_duty_for_ndiv(ndiv) && vid_pwm_settled_at(regs, P0_VID_PERIOD, duty))
         || locked_ndivs(regs)
             .is_ok_and(|live| live.into_iter().zip(limits).all(|(ndiv, max)| ndiv <= max))
 }
@@ -4112,9 +4112,19 @@ mod tests {
             ] {
                 let mut gpu = MockGv100::new(BOOT0_GV100);
                 gpu.regs.insert(base + offset, word);
-                for (duty, allowed) in [(high, ready), (VID_DUTY_UNKNOWN, ready), (low - 1, true)] {
+                gpu.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
+                for (duty, live, allowed) in [
+                    (high, high, ready),
+                    (VID_DUTY_UNKNOWN, high, ready),
+                    (low - 1, low - 1, true),
+                    (low - 1, high, ready),
+                ] {
+                    gpu.regs.insert(VID0_PWM_1, live);
                     let got = thermal_rail_may_change(&mut gpu, duty, HOT_GPC_NDIV);
-                    assert_eq!(got, allowed, "{base:#x} {word:#x} {duty}");
+                    assert_eq!(
+                        got, allowed,
+                        "{base:#x} {word:#x} cached={duty} live={live}"
+                    );
                 }
             }
         }
