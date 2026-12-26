@@ -3024,6 +3024,29 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let pci = lease.pci_token();
+    #[cfg(not(nv_rs_edu_guest))]
+    let (gm200_cg_mode, gm200_elcg_mode) = if level != 0 && runtime && profile.id == ChipId::Gm200 {
+        unsafe extern "C" {
+            fn nv_rs_gm200_cg() -> u32;
+            fn nv_rs_gm200_elcg() -> u32;
+        }
+        // SAFETY: `nv_rs_gm200_cg` and `nv_rs_gm200_elcg` read immutable `0444` module parameters.
+        let cg = nv_rs_core::gpu::gm200_clock_gating::CgMode::from_param(unsafe {
+            nv_rs_gm200_cg()
+        })
+        .ok_or(-22)?;
+        // SAFETY: `nv_rs_gm200_elcg` reads an immutable `0444` module parameter.
+        let elcg = nv_rs_core::gpu::gm200_clock_gating::ElcgMode::from_param(unsafe {
+            nv_rs_gm200_elcg()
+        })
+        .ok_or(-22)?;
+        (cg, elcg)
+    } else {
+        (
+            nv_rs_core::gpu::gm200_clock_gating::CgMode::Off,
+            nv_rs_core::gpu::gm200_clock_gating::ElcgMode::Off,
+        )
+    };
     unsafe {
         unsafe extern "C" {
             fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
@@ -3488,6 +3511,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut gm200_cg_saved = if profile.id == ChipId::Gm200 {
+                    apply_gm200_cg_session(pci, lease, gm200_cg_mode, gm200_elcg_mode)
+                } else {
+                    None
+                };
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
@@ -3534,6 +3563,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 park_err = Some(rc);
                             }
                             break;
+                        }
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(saved) = gm200_cg_saved.take() {
+                    if let Err(err) = restore_gm200_cg_session(pci, lease, saved.as_ref()) {
+                        if park_err.is_none() {
+                            park_err = Some(err);
                         }
                     }
                 }
@@ -3634,6 +3671,98 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         Ok(())
     } else {
         Err(-95)
+    }
+}
+
+/// Applies opt-in GM200 BLCG/SLCG and ELCG clock gating once after runtime activation
+/// (stock divergence SD-279).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm200_cg_session(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    cg_mode: nv_rs_core::gpu::gm200_clock_gating::CgMode,
+    elcg_mode: nv_rs_core::gpu::gm200_clock_gating::ElcgMode,
+) -> Option<crate::ga10x_gsp::Heap<nv_rs_core::gpu::gm200_clock_gating::Gm200CgState>> {
+    use nv_rs_core::gpu::gm200_clock_gating::{apply_blcg_slcg, apply_elcg, CgMode, Gm200CgState};
+    if cg_mode == CgMode::Off && !elcg_mode.writes_hardware() {
+        return None;
+    }
+    // Allocate the save buffer before touching any CG register so OOM leaves hardware unchanged.
+    // SAFETY: `Gm200CgState` holds only integer and bool fields, so all-zero is a valid value.
+    let mut saved = unsafe { crate::ga10x_gsp::Heap::<Gm200CgState>::zeroed() }?;
+    // SAFETY: `lease` is a live GPU lease owned by this active bring-up thread.
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        return None;
+    };
+    let s = saved.get();
+    let cg_writes = apply_blcg_slcg(&mut g, cg_mode, &mut s.blcg);
+    if cg_mode != CgMode::Off {
+        // SAFETY: `pci` is the live `nv_rs_pci` token for this device.
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_0710,
+                (((cg_mode as u32) & 0xff) << 16) | (cg_writes & 0xffff),
+            );
+        }
+    }
+    let elcg_writes = apply_elcg(&mut g, elcg_mode, &mut s.elcg);
+    if elcg_mode.writes_hardware() {
+        // SAFETY: `pci` is the live `nv_rs_pci` token for this device.
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_0740,
+                (((elcg_mode as u32) & 0xff) << 16) | (elcg_writes & 0xffff),
+            );
+        }
+    }
+    if cg_writes == 0 && elcg_writes == 0 {
+        None
+    } else {
+        Some(saved)
+    }
+}
+
+/// Restores saved GM200 ELCG and BLCG/SLCG baselines on runtime teardown
+/// (stock divergence SD-279).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm200_cg_session(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    saved: &nv_rs_core::gpu::gm200_clock_gating::Gm200CgState,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gm200_clock_gating::{restore_blcg_slcg, restore_elcg};
+    // SAFETY: `lease` is a live GPU lease owned by this teardown thread.
+    let mut g = unsafe { lease.lock_register_io() }?;
+    let (elcg_writes, elcg_failed) = restore_elcg(&mut g, &saved.elcg);
+    if elcg_writes > 0 || elcg_failed {
+        // SAFETY: `pci` is the live `nv_rs_pci` token for this device.
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_0742,
+                ((saved.elcg.mode & 0xff) << 16) | (elcg_writes & 0xffff),
+            );
+        }
+    }
+    let (cg_writes, cg_failed) = restore_blcg_slcg(&mut g, &saved.blcg);
+    if cg_writes > 0 || cg_failed {
+        // SAFETY: `pci` is the live `nv_rs_pci` token for this device.
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_0711,
+                ((saved.blcg.mode & 0xff) << 16) | (cg_writes & 0xffff),
+            );
+        }
+    }
+    if elcg_failed || cg_failed {
+        Err(-5)
+    } else {
+        Ok(())
     }
 }
 
