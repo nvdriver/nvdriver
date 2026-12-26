@@ -13,6 +13,36 @@ MODESET_FFI_SOURCE = ROOT / "src/nvidia/kernel/modeset_ffi.rs"
 DP_DSC_SOURCE = ROOT / "src/nvidia/src/gpu/dp_dsc.rs"
 LE_SOURCE = ROOT / "src/nvidia/src/le.rs"
 
+# Every display in these tests is Volta or later: the pre-Volta (EVO) hooks of the extracted functions never do anything.
+EVO_OFF = r"""
+#include <errno.h>
+#include <stdbool.h>
+#define kms_is_evo(dev) ((void)(dev), false)
+#define kms_hw_commit_head_evo(...) (-EINVAL)
+#define kms_query_evo_sor_proto(dev, dpy_id, khz, proto, sor) ((void)(sor), -EINVAL)
+#define kms_gop_fixed_mode(dev, dpy_id, head, sor, mode) ((void)(mode), false)
+#define kms_sor_proto_is_dp(proto) ((proto) == NVDISP_SOR_PROTO_DP_A || (proto) == NVDISP_SOR_PROTO_DP_B)
+#define kms_timings_equal(...) true
+#define kms_gop_scanout_retained(...) false
+#define kms_gop_restore_console(...) (-EINVAL)
+#define kms_gop_forget_scanout_mems(dev) ((void)(dev))
+#define kms_evo_vblank_poll_fn NULL
+#define nv_rs_modeset_evo_service_sv(...) 0U
+#define nv_rs_modeset_evo_dp_mode_fits(...) 0U
+#define nv_rs_modeset_evo_gop_handback(...) 0U
+#define nv_rs_modeset_evo_gop_heads(...) 0U
+#define nv_rs_modeset_evo_gop_dpys(...) 0U
+#define nv_rs_modeset_evo_gop_retire_head(...) 0U
+#define gop_handback false
+#define gop_restore_on_disable false
+#define gop_dp_output false
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define hrtimer_cancel(timer) ((void)(timer))
+#define hrtimer_setup(timer, fn, clock, mode) ((void)(timer))
+#define NV_RS_HAVE_HRTIMER_SETUP 1
+#define KERNEL_VERSION(a, b, c) 0
+"""
 MOCK_HEADER = r"""
 #include <assert.h>
 #include <errno.h>
@@ -2498,6 +2528,7 @@ fn main() {{
             "nvdisp_fourcc_is_10bpc(hs->hw_fb_format));",
         )
         harness = f"""
+{EVO_OFF}
 {DISABLE_ORDER_HEADER}
 {kms_fail_macro(source)}
 {pending_locked}
@@ -2748,6 +2779,7 @@ int main(void) {{
         retain_fn = extract_function(source, "static void kms_dp_retain_pending_cleanups(")
         close_fn = close_device(source)
         harness = f"""
+{EVO_OFF}
 #include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -2800,11 +2832,14 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
          &pos->member != (head); \\
          pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct {{ u32 rm_ctxdma_handle; }} mem; u32 unconfirmed_ctxdma_handle; }};
+#define kms_unmap_mem_entry(dev, entry) ((void)(dev), (void)(entry))
+#define kms_retain_mem_entry(dev, entry) ((void)(dev), (void)(entry))
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
+    bool unquiesced_evo_client;
     bool retiring;
     u64 seq;
     u32 gpu_id;
@@ -2818,6 +2853,8 @@ struct nv_rs_kms_retained_session {{
     struct list_head retained_mem_list;
 }};
 struct nv_rs_kms_head_state {{
+    int evo_vblank_poll, evo_poll_running;
+    bool gop_surface_saved;
     int vblank_enabled, hw_vblank_seq;
     u32 vblank_seq;
     int vblank_irq_slot;
@@ -2835,6 +2872,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
 struct nv_rs_kms_device {{
+    bool evo_poll_stopped;
     struct list_head link;
     struct list_head closing_link;
     u32 refcount;
@@ -3128,6 +3166,7 @@ int main(void) {{
         )
         query_fn = extract_function(source, "static int kms_query_connectors(")
         harness = f"""
+{EVO_OFF}
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -3165,6 +3204,7 @@ struct nv_rs_kms_connector_info {{
     u32 dpy_id, physical_index, sor_index, possible_heads, type;
     u8 display_type, connected, internal;
     u32 physical_location, or_type, or_protocol, or_location;
+    u8 is_virtual;
 }};
 struct nv_rs_kms_device {{
     u32 h_client;
@@ -3455,6 +3495,7 @@ int main(void) {{
             "static bool kms_dev_removing_locked(",
         ).removesuffix("static bool kms_dev_removing_locked(")
         harness = f"""
+{EVO_OFF}
 #include <assert.h>
 #include <errno.h>
 #include <pthread.h>
@@ -3536,11 +3577,14 @@ static bool mock_teardown_return = true;
     pthread_mutex_unlock(&(wq)->m); \\
 }} while (0)
 
-struct nv_rs_kms_mem_entry {{ struct list_head link; }};
+struct nv_rs_kms_mem_entry {{ struct list_head link; struct {{ u32 rm_ctxdma_handle; }} mem; u32 unconfirmed_ctxdma_handle; }};
+#define kms_unmap_mem_entry(dev, entry) ((void)(dev), (void)(entry))
+#define kms_retain_mem_entry(dev, entry) ((void)(dev), (void)(entry))
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
+    bool unquiesced_evo_client;
     bool retiring;
     u64 seq;
     u32 gpu_id;
@@ -3560,6 +3604,8 @@ struct nv_rs_kms_gpu_caps {{
     u64 bar0_phys, bar0_size;
 }};
 struct nv_rs_kms_head_state {{
+    int evo_vblank_poll, evo_poll_running;
+    bool gop_surface_saved;
     struct nv_rs_kms_device *dev;
     u32 head;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seq, vblank_irq_slot;
@@ -3575,6 +3621,7 @@ struct nv_rs_kms_head_state {{
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
 struct nv_rs_kms_device {{
+    bool evo_poll_stopped;
     struct list_head link;
     struct list_head closing_link;
     u32 refcount, gpu_id, h_client, num_heads;
@@ -4197,6 +4244,7 @@ int main(void)
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         unresolved_fn = extract_function(source, "static bool kms_scanout_vram_unresolved(")
         harness = f"""
+{EVO_OFF}
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -5012,6 +5060,7 @@ int main(void) {{
         ]
         funcs_code = "\n\n".join(funcs)
         harness = f"""
+{EVO_OFF}
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -5039,6 +5088,7 @@ static struct mutex nv_rs_dp_sink_lock;
 /* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
 #define NV_RS_KMS_CONN_EDP   3U
+#define NV_RS_KMS_CONN_DVI   4U
 #define msleep(ms) ((void)(ms))
 #include "dp_sink_caps.h"
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
@@ -6156,6 +6206,7 @@ int main(void) {{
 
         init_disp_harness = f"""
 #define _POSIX_C_SOURCE 200809L
+{EVO_OFF}
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -6596,6 +6647,7 @@ int main(void) {{
         set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
         set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
         harness = f"""
+{EVO_OFF}
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
