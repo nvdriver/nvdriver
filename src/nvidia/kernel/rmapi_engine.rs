@@ -81,6 +81,8 @@ unsafe extern "C" {
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_fail_closed(irq: *mut c_void) -> i32;
     fn nv_rs_irq_top_lock(irq: *mut c_void) -> usize;
     fn nv_rs_irq_top_unlock(irq: *mut c_void, flags: usize);
     #[cfg(not(any(test, feature = "host")))]
@@ -1061,6 +1063,14 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
         return 0;
     }
     unsafe { nv_rs_irq_arm(handle) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn fail_closed_irq_handle(handle: *mut c_void) {
+    if !handle.is_null() {
+        // SAFETY: Caller passes the live C IRQ handle with `&mut LiveEngine` dropped.
+        let _ = unsafe { nv_rs_irq_fail_closed(handle) };
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2583,8 +2593,8 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
-        let had_pascal_fault =
-            self.pascal_fault_intr_restore_pending || self.pascal_replayable_fault_enabled();
+        let had_pascal_fault = self.pascal_fault_intr_restore_pending
+            || self.pascal_replayable_fault_may_be_enabled();
         self.pascal_fault_intr_restore_pending = had_pascal_fault;
         if !self.disarm_pgraph_irq() {
             // SAFETY: `self.pci` is live while `self.active` holds.
@@ -2713,16 +2723,19 @@ impl LiveEngine {
         }
     }
 
-    /// Returns `true` when this engine is Pascal and the replayable-fault route
-    /// (`PMC_BIT_HUB = 0x200`) is currently enabled in `PMC_INTR_EN_0`.
-    fn pascal_replayable_fault_enabled(&self) -> bool {
+    /// Returns `true` when this engine is a live Pascal GPU whose replayable-fault
+    /// route (`PMC_BIT_HUB = 0x200`) is enabled — or whose `PMC_INTR_EN_0` read
+    /// fails / returns a PRI-fault word — so a subsequent all-bank mask never
+    /// silently drops an active HUB route without scheduling restoration once the
+    /// live cold IRQ owner is armed.
+    fn pascal_replayable_fault_may_be_enabled(&self) -> bool {
         if !self.arch_mode.is_pascal() || self.pci.is_null() || pci_is_removed(self.pci) {
             return false;
         }
-        matches!(
-            self.pci_read32_checked(u64::from(PMC_INTR_EN_0)),
-            Ok(en) if !is_pri_fault_word(en) && (en & PMC_BIT_HUB) != 0
-        )
+        match self.pci_read32_checked(u64::from(PMC_INTR_EN_0)) {
+            Ok(en) if !is_pri_fault_word(en) => (en & PMC_BIT_HUB) != 0,
+            _ => true,
+        }
     }
 
     /// Re-enables Pascal's replayable-fault route (`PMC_BIT_HUB = 0x200`) whenever
@@ -2756,15 +2769,17 @@ impl LiveEngine {
     /// Masks all PMC interrupt sources (including Pascal's `PMC_BIT_HUB`) when
     /// rearming a quiesced IRQ owner fails or is deferred, preserving Pascal HUB
     /// restoration intent so a subsequent retry restores HUB only after arming
-    /// succeeds.
+    /// succeeds. Returns `false` if all-bank PMC masking failed to verify on a
+    /// live device (caller must fail-closed disarm the C IRQ owner).
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn mask_all_after_rearm_failure(&mut self) {
-        if self.pascal_replayable_fault_enabled() {
+    pub(crate) fn mask_all_after_rearm_failure(&mut self) -> bool {
+        if self.pascal_replayable_fault_may_be_enabled() {
             self.pascal_fault_intr_restore_pending = true;
         }
-        if !self.pci.is_null() && !pci_is_removed(self.pci) {
-            let _ = self.mask_all_pmc_irqs_or_note();
+        if self.pci.is_null() || pci_is_removed(self.pci) {
+            return true;
         }
+        self.mask_all_pmc_irqs_or_note()
     }
 
     /// Masks both PMC interrupt enable banks (`0x140`/`0x144`) and records
@@ -2853,7 +2868,7 @@ impl LiveEngine {
         {
             return true;
         }
-        if self.pascal_replayable_fault_enabled() {
+        if self.pascal_replayable_fault_may_be_enabled() {
             self.pascal_fault_intr_restore_pending = true;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
@@ -29934,7 +29949,7 @@ mod tests {
                 fixture_gsp_read_fails_once(0x140, -5);
                 assert_eq!(nv_rs_irq_arm(eng.irq_handle), -5);
             }
-            eng.mask_all_after_rearm_failure();
+            assert!(eng.mask_all_after_rearm_failure());
             assert!(eng.pascal_fault_intr_restore_pending);
             // SAFETY: reads effective `0x140` (must be `0` while owner is disarmed) and
             // rearms cleanly for HUB restoration.
@@ -29975,7 +29990,21 @@ mod tests {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
                 assert_eq!(effective, PMC_BIT_HUB);
             }
-            eng.mask_all_after_rearm_failure();
+            // Unreadable `0x140` before all-bank masking must conservatively latch
+            // `pascal_fault_intr_restore_pending = true`; if all-bank mask verification
+            // fails (`0x144` readback error), `mask_all_after_rearm_failure()` returns
+            // `false` so the caller fails-closed on the C owner (`nv_rs_irq_fail_closed`).
+            // SAFETY: injects one-shot `0x140` and `0x144` read failures on the test fixture.
+            unsafe {
+                fixture_gsp_read_fails_once(0x140, -5);
+                fixture_gsp_read_fails_once(0x144, -5);
+            }
+            assert!(!eng.mask_all_after_rearm_failure());
+            assert!(eng.pascal_fault_intr_restore_pending);
+            // SAFETY: `eng.irq_handle` is the live C IRQ handle owned by `cold`.
+            unsafe { fail_closed_irq_handle(eng.irq_handle) };
+            // Clean retry of `mask_all_after_rearm_failure()` succeeds and clears `0x140 == 0`.
+            assert!(eng.mask_all_after_rearm_failure());
             assert!(eng.pascal_fault_intr_restore_pending);
             // SAFETY: verifies HUB was masked (`0x140 == 0`), then recovers rearm + HUB.
             unsafe {

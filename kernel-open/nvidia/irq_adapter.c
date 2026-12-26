@@ -508,6 +508,15 @@ int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
     return irq_quiesce(owner, true);
 }
+int nv_rs_irq_fail_closed(struct nv_rs_irq *owner)
+{
+    int error;
+    if (!owner) return -EINVAL;
+    mutex_lock(&owner->transition);
+    error = irq_fail_closed_disarm(owner, -EIO, -ENODEV);
+    mutex_unlock(&owner->transition);
+    return error;
+}
 unsigned long nv_rs_irq_top_lock(struct nv_rs_irq *owner)
 {
     unsigned long flags = 0;

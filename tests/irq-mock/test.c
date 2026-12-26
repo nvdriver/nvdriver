@@ -426,6 +426,25 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  c.active_mask = c.stuck_mask = c.effective_en = 0u;
  tests++;
 
+ /* Post-rearm caller all-bank mask failure on INTx: after nv_rs_irq_arm fails
+  * unmask and succeeds rollback mask (leaving armed=false, mask_required=false,
+  * intx_inhibited=false), nv_rs_irq_fail_closed inhibits INTx and latches
+  * mask_required=true until a subsequent nv_rs_irq_arm succeeds. */
  reset();
- return tests == 37 ? 0 : 1;
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ c.unmask_error = -EIO;
+ assert(nv_rs_irq_arm(irq) == -EIO);
+ assert(!irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_disabled == 0 && intx_enabled == 0);
+ assert(nv_rs_irq_fail_closed(irq) == -EIO);
+ assert(!irq->armed && irq->mask_required && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ c.unmask_error = 0;
+ assert(!nv_rs_irq_arm(irq));
+ assert(irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 1);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 38 ? 0 : 1;
 }

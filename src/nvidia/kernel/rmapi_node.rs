@@ -10258,9 +10258,14 @@ unsafe fn rc_recover_fault_inner(
                 // servicer refresh + IRQ rearm until `nv_rs_runtime_gr_reset_complete` wakes
                 // the deferred PGRAPH worker. Re-check after setting the flag so a reset that
                 // completed right before the store still schedules the wakeup.
-                let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-                if let Some(eng) = engines.by_gpu_mut(gpu_id) {
-                    eng.mask_all_after_rearm_failure();
+                let masked_ok = {
+                    let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+                    engines
+                        .by_gpu_mut(gpu_id)
+                        .is_none_or(crate::rmapi_engine::LiveEngine::mask_all_after_rearm_failure)
+                };
+                if !masked_ok {
+                    crate::rmapi_engine::fail_closed_irq_handle(irq_handle);
                 }
                 crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id, pci_for_note);
                 if !crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
@@ -10571,10 +10576,16 @@ unsafe fn finish_quiesced_irq_rearm(
     if rearm_err != 0 {
         // SAFETY: Caller guarantees `pci_for_note` is the GPU's live PCI handle or null.
         unsafe { crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err) };
-        // SAFETY: Caller holds `nv_rs_rmapi_lock` and `rearm_irq_handle` has returned.
-        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-        if let Some(eng) = engines.by_gpu_mut(gpu_id) {
-            eng.mask_all_after_rearm_failure();
+        let masked_ok = {
+            // SAFETY: Caller holds `nv_rs_rmapi_lock` and `rearm_irq_handle` has returned.
+            let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+            engines
+                .by_gpu_mut(gpu_id)
+                .is_none_or(crate::rmapi_engine::LiveEngine::mask_all_after_rearm_failure)
+        };
+        if !masked_ok {
+            // SAFETY: `irq_handle` is the live IRQ owner and `&mut LiveEngine` is dropped.
+            unsafe { crate::rmapi_engine::fail_closed_irq_handle(irq_handle) };
         }
         crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         return;

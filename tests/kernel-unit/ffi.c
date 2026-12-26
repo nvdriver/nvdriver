@@ -1144,6 +1144,14 @@ int nv_rs_irq_quiesce(void *ptr)
     return 0;
 }
 
+int nv_rs_irq_fail_closed(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    s->armed = false;
+    s->mask_required = true;
+    return -EIO;
+}
+
 int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))
 {
     int err = nv_rs_irq_quiesce(ptr);
