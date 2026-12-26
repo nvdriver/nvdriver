@@ -256,6 +256,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
     if (error) {
         nv_rs_dmabuf_unregister_block_pdev(pdev);
+        /* Nothing else says why the GPU stays unbound, e.g. -19 for a PCI ID not in the product table. */
+        dev_warn(&pdev->dev, "nvdriver: GPU %04x:%04x (subsystem %04x:%04x, boot0 0x%08x) not bound: error %d\n",
+                 info.vendor, info.device, info.subvendor, info.subdevice, info.boot0, error);
         goto fail_lease;
     }
     if (nv_rs_acpi_power_register(pdev) < 0)
