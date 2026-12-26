@@ -698,7 +698,7 @@ impl PowerCapGovernor {
     /// Whether the next tick should come after 50 ms (stock divergence SD-186): the last reading
     /// was above the limit. Not at the floor, where a tick changes nothing.
     pub const fn wants_fast_tick(&self) -> bool {
-        self.stepping_down
+        self.stepping_down && self.closed_loop_cap > self.floor_ndiv
     }
 
     /// The cap for a tick without a power reading on a board that has limits on its power inputs
@@ -831,6 +831,7 @@ impl PowerCapGovernor {
         if self.closed_loop_cap > max_ndiv {
             self.lowered = true;
             self.closed_loop_cap = max_ndiv;
+            self.stepping_down &= max_ndiv > self.floor_ndiv;
         }
     }
 }
@@ -1740,6 +1741,20 @@ mod tests {
         assert_eq!(fast(200_000, Some(260_000)), (142, true));
         gov.tick_without_reading(172);
         assert!(!gov.wants_fast_tick());
+        // An external clamp to the floor ends fast ticks across skipped reads; above it keeps them.
+        assert_eq!(gov.tick(0, 172, Some(260_000)), 172);
+        assert_eq!(gov.tick(200_000, 172, Some(260_000)), 157);
+        gov.clamp_closed_loop_cap(100);
+        assert_eq!(
+            (gov.skip_read(200_000, 172, false), gov.wants_fast_tick()),
+            (100, true)
+        );
+        gov.clamp_closed_loop_cap(74);
+        assert!(!gov.wants_fast_tick());
+        assert_eq!(
+            (gov.skip_read(200_000, 172, false), gov.wants_fast_tick()),
+            (74, false)
+        );
     }
 
     #[test]

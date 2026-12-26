@@ -3697,14 +3697,14 @@ fn tick_once(io: &mut PmuIo<'_, '_>, run: &mut Runtime) -> u64 {
 }
 
 fn seconds(io: &mut PmuIo<'_, '_>, run: &mut Runtime, seconds: u64) {
-    for _ in 0..5 * seconds {
-        // Four short waits take the time of a normal one.
-        for _ in 0..4 {
-            tick_once(io, run);
-            if !SHORT_WAIT.get() {
-                break;
-            }
+    let mut waited_ms = 0;
+    loop {
+        let wait_ms = if SHORT_WAIT.get() { 50 } else { 200 };
+        if waited_ms + wait_ms > seconds * 1_000 {
+            break;
         }
+        waited_ms += wait_ms;
+        tick_once(io, run);
     }
 }
 
@@ -4491,9 +4491,12 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
         run.p0_state.start_volt_missed = true;
-        // 50 ms ticks run 20 steps in 1 s; 305 W (2 steps/tick) lands between 74 and 148.
+        // 1 s of waits (200 ms + 16*50 ms) plus 3 fast ticks lands right before the next 1 Hz tick.
         io.copy_out_power = vec![(0, 305_000)];
         seconds(io, &mut run, 1);
+        for _ in 0..3 {
+            tick_once(io, &mut run);
+        }
         let ceiling = run.tick_aux.power_cap_gov.ceiling(300_000);
         assert!(74 < ceiling && ceiling < 148);
         // The next 1 Hz tick has to measure the rail, and its two answers leave too little time for the read.
