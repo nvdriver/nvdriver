@@ -22,6 +22,7 @@
 #include "entry_gate.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
+#include "turing_bar1.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
@@ -743,6 +744,14 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
 
     pci_set_power_state(pdev, PCI_D0);
     pci_restore_state(pdev);
+    /* pci_restore_state() writes BAR1 from saved config, but on kernels that skip a second restore
+     * once state_saved is clear the PCI core's earlier restore is the only one. Repair BAR1 from the
+     * assigned resource before decode goes on, including on a retry after a failed strap restore. */
+    if (nv_rs_turing_bar1_prepare_decode(pdev)) {
+        pdev->state_saved = true;
+        pci_set_power_state(pdev, PCI_D3hot);
+        return -EIO;
+    }
     error = pci_enable_device_mem(pdev);
     if (error) {
         dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);
@@ -750,6 +759,16 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         return -EIO;
     }
     pci_clear_master(pdev);
+    /* A power loss resets the BAR1 straps; on failure decode stays off and the caller's retry path runs.
+     * Not nv_rs_pm_return_to_d3hot(): its pci_save_state() would snapshot the undefined BAR1. Mark the
+     * last-good saved config restorable so a later pci_restore_state() still writes it on kernels that
+     * skip restore when state_saved is clear. */
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pdev->state_saved = true;
+        pci_disable_device(pdev);
+        pci_set_power_state(pdev, PCI_D3hot);
+        return -EIO;
+    }
     error = nv_rs_gpu_pm_verify_alive(gpu);
     if (error) {
         dev_err(dev, "GPU BAR0 PMC_BOOT_0 verification failed on PM resume (%d)\n", error);
@@ -1615,7 +1634,17 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         return PCI_ERS_RESULT_DISCONNECT;
     }
 
-    if (pci_enable_device_mem(pdev)) {
+    /* Turns memory decode off for a moment, so only after the open and the boot that may still use BAR0. */
+    if (nv_rs_turing_bar1_straps(pdev)) {
+        pci_clear_master(pdev);
+        if (pci_is_enabled(pdev))
+            pci_disable_device(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
+
+    /* The probe's enable reference is still held unless the GPU was suspended. A second one would survive the
+     * single disable below and in nv_rs_reset_done(), and opens would still be admitted. */
+    if (!pci_is_enabled(pdev) && pci_enable_device_mem(pdev)) {
         pci_clear_master(pdev);
         return PCI_ERS_RESULT_DISCONNECT;
     }
@@ -1712,10 +1741,25 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 
+/* pci_error_handlers.reset_done: a bound reset whose BAR1 restore fails leaves
+ * memory decode off, and the hook cannot return that error. A disabled device
+ * fails nv_rs_pci_power_get(), so new opens are refused. Nothing here retries:
+ * the reset also dropped the GPU state, which only a new probe builds again. */
+static void nv_rs_reset_done(struct pci_dev *pdev)
+{
+    if (!nv_rs_turing_bar1_straps(pdev))
+        return;
+    pci_clear_master(pdev);
+    if (pci_is_enabled(pdev))
+        pci_disable_device(pdev);
+    dev_err(&pdev->dev, "turing_bar1_straps: BAR1 restore failed after a reset; GPU disabled, unbind it from nvidia_rs and bind it again\n");
+}
+
 static const struct pci_error_handlers nv_rs_err_handlers = {
     .error_detected = nv_rs_aer_error_detected,
     .slot_reset     = nv_rs_aer_slot_reset,
     .resume         = nv_rs_aer_resume,
+    .reset_done     = nv_rs_reset_done,
 };
 
 static const struct pci_device_id nv_rs_ids[] = {

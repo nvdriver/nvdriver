@@ -18466,6 +18466,18 @@ pub extern "C" fn nv_rs_uvm_dma_bits_for_boot0(boot0: u32) -> u8 {
     nv_rs_core::uvm::va_space::GpuProperties::dma_bits_for_arch((boot0 >> 20) & 0x1f0)
 }
 
+/// VRAM in MiB for the Turing BAR1 strap override (`turing_bar1.c`): 0 unless `boot0` is a Turing chip whose
+/// `NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE` reads a size.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_turing_vram_mib(boot0: u32, local_memory_range: u32) -> u32 {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    if ArchFamily::from_boot0_arch((boot0 >> 20) & 0x1f0) == Some(ArchFamily::Turing) {
+        nv_rs_core::gpu::ga10x_gsp::local_memory_range_mb(local_memory_range)
+    } else {
+        0
+    }
+}
+
 /// Where one `(h_client, h_memory, offset, size)` entry of `NV_ESC_EXPORT_TO_DMABUF_FD (0xd9)`
 /// lives: its GPU, the owner of its client, and how many BAR1 ranges it took.
 #[repr(C)]

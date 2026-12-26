@@ -325,6 +325,14 @@ int main(void)
     CHECK(p.devctl_sets == 0 && dev_warns == 1);
     nv_rs_pci_put(lease);
 
+    /* 18. The final release does not disable a device whose enable reference a failed reset or resume dropped. */
+    p = base_pcie_gpu();
+    reset_counters();
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    pci_disable_device(&p);
+    nv_rs_pci_put(lease);
+    CHECK(p.enables == 0 && p.references == 1);
+
     CHECK(allocations == 0);
     printf("{\"production_relaxed_ordering_checks\":%u,\"physical_device_access\":false}\n", checks);
     return 0;

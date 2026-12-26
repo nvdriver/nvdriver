@@ -22,6 +22,11 @@ cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PR
 "$TASK_OUT/rebar-fixture-vga"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/relaxed_ordering_fixture.c -o "$TASK_OUT/relaxed-ordering-fixture"
 "$TASK_OUT/relaxed-ordering-fixture"
+# turing_bar1.c without its kernel headers, plus the reset hooks that act on its result
+{ sed '/^#include/d' kernel-open/nvidia/turing_bar1.c
+  sed -n -e '/^static pci_ers_result_t nv_rs_aer_slot_reset(/,/^}/p' -e '/^static void nv_rs_reset_done(/,/^}/p' kernel-open/nvidia/pci_driver.c; } >"$TASK_OUT/turing_bar1_production.inc"
+cc -std=gnu11 -Wall -Wextra -Werror -I "$TASK_OUT" tests/pci-mock/turing_bar1_fixture.c -o "$TASK_OUT/turing-bar1-fixture"
+"$TASK_OUT/turing-bar1-fixture"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 # hwmon_adapter.c freshness and source-dating semantics, with and without CONFIG_HWMON

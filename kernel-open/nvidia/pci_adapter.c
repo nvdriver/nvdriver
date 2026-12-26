@@ -48,6 +48,7 @@ int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar)
 #if (!defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_REBAR)) && !defined(NV_RS_PCI_TEST_EDU)
 #if !defined(NV_RS_PCI_HOST_FIXTURE)
 #include "sriov_reveal.h"
+#include "turing_bar1.h"
 #endif
 
 static void nv_rs_pci_restore_cleared_bar_metadata(struct pci_dev *pdev, int bar,
@@ -672,7 +673,9 @@ static void nv_rs_pci_release(struct kref *ref)
     if (p->bar1) pci_iounmap(p->pdev, p->bar1);
     pci_iounmap(p->pdev, p->bar0);
     nv_rs_pci_restore_relaxed_ordering(p);
-    pci_disable_device(p->pdev);
+    /* A failed PM resume, AER slot reset or BAR1 restore has already dropped this lease's enable reference. */
+    if (pci_is_enabled(p->pdev))
+        pci_disable_device(p->pdev);
     pci_release_region(p->pdev, 0);
     if (p->retained_dma) {
         struct nv_rs_pci **link;
@@ -1180,6 +1183,10 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
      * Mirrors Linux PCI ReBAR expansion before pci_enable_device_mem() / BAR1 mapping,
      * but refuses to disable PCI_COMMAND_MEMORY or release BAR1 when the GPU is the primary
      * boot display device or a child resource (e.g. simpledrm/efifb framebuffer) claims BAR1/BAR3. */
+#if !defined(NV_RS_PCI_HOST_FIXTURE)
+    error = nv_rs_turing_bar1_straps(pdev);
+    if (error) return error;
+#endif
     if (enable_resizable_bar) {
         bool skip_rebar = false;
         bool sriov_layout_err = false;
