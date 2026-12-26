@@ -23,6 +23,7 @@ typedef uint64_t resource_size_t;
 #define PCI_PM_CTRL_STATE_MASK 0x0003
 #define PCI_PM_CTRL_NO_SOFT_RESET 0x0008
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_STD_NUM_BARS 6
 #define PCI_BASE_ADDRESS_0 0x10
 #define PCI_BASE_ADDRESS_1 0x14
 #define PCI_BASE_ADDRESS_MEM_MASK (~0x0fUL)
@@ -270,9 +271,10 @@ static void pci_assign_unassigned_bus_resources(unsigned int bus){
   current->resource[bar3].flags &= ~IORESOURCE_UNSET;
 }
 #else
-static unsigned long pci_resource_flags(struct pci_dev*p,int bar){(void)bar;return p->flags;}
+/* Only BAR0 is there. */
+static unsigned long pci_resource_flags(struct pci_dev*p,int bar){return bar==0?p->flags:0;}
 static resource_size_t pci_resource_start(struct pci_dev*p,int bar){(void)bar;return p->start;}
-static resource_size_t pci_resource_len(struct pci_dev*p,int bar){(void)bar;return p->length;}
+static resource_size_t pci_resource_len(struct pci_dev*p,int bar){return bar==0?p->length:0;}
 #endif
 static int pci_enable_device_mem(struct pci_dev*p){if(fail_at==2)return -EIO;p->enables++;return 0;}
 static void pci_disable_device(struct pci_dev*p){assert(p->enables);p->enables--;}

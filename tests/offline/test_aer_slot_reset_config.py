@@ -40,7 +40,10 @@ typedef uint64_t u64;
 #define PCI_COMMAND_MASTER 0x4
 #define PCI_BASE_ADDRESS_0 0x10
 #define PCI_BASE_ADDRESS_1 0x14
+#define PCI_STD_NUM_BARS 6
+#define IORESOURCE_MEM 0x200UL
 #define IORESOURCE_MEM_64 0x00100000UL
+#define IORESOURCE_UNSET 0x20000000UL
 #define PCI_BASE_ADDRESS_MEM_MASK (~0x0fUL)
 #define BAR0 (0x10 / 4)
 #define BAR1 (0x14 / 4)
@@ -89,29 +92,47 @@ struct nv_rs_gpu_owner {
 static struct pci_dev pdev;
 static struct nv_rs_pci lease;
 static struct nv_rs_gpu_owner owner;
-static bool store_fails, load_fails, restore_lost, bar0_lost, gone, diagnostic_only, suspended, runtime_suspended, asleep;
+static bool store_fails, load_fails, restore_lost, gone, master_stuck;
+static bool diagnostic_only, suspended, runtime_suspended, asleep;
 static bool session_open, heap_zeroed, quarantined;
 static bool suspend_starts, suspend_at_read, lock_taken_late, open_hangs, boot_hangs;
-static int register_reads, state_restores, suspends_refused;
+static int register_reads, state_restores, suspends_refused, config_accesses;
+static int bar_lost; /* a register that the restore does not bring back */
 
 static int pci_read_config_word(struct pci_dev *p, int where, u16 *value)
 {
+    ++config_accesses;
     *value = gone ? U16_MAX : (u16)(p->config[where / 4] >> (where % 4 * 8));
     return 0;
 }
 static int pci_read_config_dword(struct pci_dev *p, int where, u32 *value)
 {
+    ++config_accesses;
     *value = gone ? UINT32_MAX : p->config[where / 4];
     return 0;
 }
 static const u32 bars[3] = { 0xf0000000, 0xc000000c, 0xe000000c };
-/* BAR0 has 32 bits here; pci-fixtures.c has the case of 64 bits. */
-static unsigned long pci_resource_flags(struct pci_dev *p, int bar) { (void)p; assert(bar == 0); return 0; }
-static uint64_t pci_bus_address(struct pci_dev *p, int bar) { (void)p; assert(bar == 0); return bars[0]; }
+/* BAR0 has 32 bits here; pci-fixtures.c has the case of 64 bits. BAR1 and BAR3 have 64 bits, and BAR5 is for I/O. */
+static unsigned long pci_resource_flags(struct pci_dev *p, int bar)
+{
+    (void)p;
+    assert(bar == 0 || bar == 1 || bar == 3 || bar == 5); /* never the upper half of a 64-bit BAR */
+    return bar == 5 ? 0x100 : IORESOURCE_MEM | (bar ? IORESOURCE_MEM_64 : 0);
+}
+static uint64_t pci_resource_len(struct pci_dev *p, int bar) { (void)p; return bar == 5 ? 0x80 : 0x1000000; }
+static uint64_t pci_bus_address(struct pci_dev *p, int bar)
+{
+    (void)p;
+    assert(bar == 0 || bar == 1 || bar == 3);
+    return bars[(bar + 1) / 2] & (u32)PCI_BASE_ADDRESS_MEM_MASK;
+}
 static void pci_set_master(struct pci_dev *p) { p->config[1] |= PCI_COMMAND_MASTER; }
 /* As __pci_set_master(): it writes back what it read, also all ones from a GPU that does not answer. */
 static void pci_clear_master(struct pci_dev *p)
 {
+    ++config_accesses;
+    if (master_stuck)
+        return;
     if (gone)
         p->config[1] = U16_MAX;
     p->config[1] &= ~(u32)PCI_COMMAND_MASTER;
@@ -142,8 +163,8 @@ static void pci_restore_state(struct pci_dev *p)
     assert(!(p->saved_config_space[1] & PCI_COMMAND_MASTER)); /* no DMA before the checks */
     if (!restore_lost)
         memcpy(p->config, p->saved_config_space, sizeof p->config);
-    if (bar0_lost)
-        p->config[BAR0] = 0;
+    if (bar_lost)
+        p->config[bar_lost] = 0;
     p->state_saved = false;
     ++state_restores;
 }
@@ -256,7 +277,8 @@ static int probed(bool firmware_master)
     owner = (struct nv_rs_gpu_owner){ .pci = &lease };
     diagnostic_only = suspended = runtime_suspended = asleep = session_open = quarantined = false;
     suspend_starts = suspend_at_read = lock_taken_late = open_hangs = boot_hangs = false;
-    load_fails = restore_lost = bar0_lost = gone = false;
+    load_fails = restore_lost = gone = master_stuck = false;
+    bar_lost = 0;
     heap_zeroed = true;
     register_reads = state_restores = suspends_refused = 0;
     return nv_rs_pci_keep_state_for_reset(&lease);
@@ -282,6 +304,7 @@ static pci_ers_result_t recover(enum recovery kind)
         memset(pdev.config, 0, sizeof pdev.config);
     if (open_hangs)
         owner.diagnostic_open.held = true;
+    config_accesses = 0;
     result = nv_rs_aer_slot_reset(&pdev);
     assert(pdev.enable_cnt == enabled); /* unbind takes back one enable, that of probe */
     return result;
@@ -326,10 +349,13 @@ int main(void)
         assert(state_restores == 0 && !heap_zeroed && bars_assigned() && master_on());
     }
 
-    /* Memory decoding is on again, but BAR0 is empty or somewhere else: the configuration is put back. */
-    for (i = 0; i < 2; ++i) {
+    /* Memory decoding is on again, but one BAR is empty or somewhere else, or only the upper half of its address is
+     * wrong: the configuration is put back. */
+    for (i = 0; i < 8; ++i) {
+        static const int where[8] = { BAR0, BAR1, BAR3, BAR0, BAR1, BAR3, BAR1 + 1, BAR3 + 1 };
+
         assert(probed(false) == 0);
-        pdev.config[BAR0] = i ? bars[0] + 0x1000000 : 0;
+        pdev.config[where[i]] = i < 3 ? 0 : pdev.config[where[i]] + 0x1000000;
         assert(recover(NONFATAL_KEEPS_CONFIG) == PCI_ERS_RESULT_RECOVERED);
         assert(state_restores == 1 && register_reads == 1 && bars_assigned() && master_on() && !heap_zeroed);
     }
@@ -359,7 +385,7 @@ int main(void)
         pci_disable_device(&pdev);
         memcpy(slept, pdev.saved_config_space, sizeof slept);
         assert(recover(kind) == PCI_ERS_RESULT_DISCONNECT);
-        assert(register_reads == 0 && state_restores == 0);
+        assert(register_reads == 0 && state_restores == 0 && config_accesses == 0);
         assert(pdev.state_saved && !memcmp(slept, pdev.saved_config_space, sizeof slept) && !master_on());
         assert(quarantined == open && !session_open && !heap_zeroed);
         assert(!owner.diagnostic_open.held);
@@ -389,18 +415,24 @@ int main(void)
     }
 
     /* The configuration cannot be put back, or the GPU does not answer: it is given up, and no register is read. */
-    for (i = 0; i < 5; ++i) {
+    for (i = 0; i < 7; ++i) {
         store_fails = i == 0;
         assert(probed(false) == (store_fails ? -ENOMEM : 0) && !pdev.state_saved);
         load_fails = i == 1;
         restore_lost = i == 2;
         gone = i == 3;
-        bar0_lost = i == 4; /* memory decoding comes back without BAR0 */
+        bar_lost = i == 4 ? BAR0 : i == 5 ? BAR1 : i == 6 ? BAR3 : 0; /* decoding comes back without this BAR */
         assert(recover(FATAL) == PCI_ERS_RESULT_DISCONNECT && !master_on());
-        assert(register_reads == 0 && state_restores == (restore_lost || bar0_lost) && !heap_zeroed);
+        assert(register_reads == 0 && state_restores == (restore_lost || bar_lost) && !heap_zeroed);
         assert(!gone || pdev.config[1] == 0); /* nothing is written to a GPU that does not answer */
         assert(!owner.diagnostic_open.held);
     }
+
+    /* Bus Master stays on although it was turned off: the GPU is given up, and no register is read. */
+    assert(probed(true) == 0);
+    master_stuck = true;
+    assert(recover(NONFATAL_KEEPS_CONFIG) == PCI_ERS_RESULT_DISCONNECT);
+    assert(register_reads == 0 && !heap_zeroed && !owner.diagnostic_open.held);
 
     assert(lease.refs == 0 && !lease.access.held && !owner.diagnostic_open.held);
     free(lease.reset_state);
@@ -417,7 +449,7 @@ class AerSlotResetConfigTests(unittest.TestCase):
         src_text = "\n".join((
             FIXTURE,
             extract_function(adapter, "int", "nv_rs_pci_keep_state_for_reset"),
-            extract_function(adapter, "static bool", "nv_rs_pci_decodes_bar0"),
+            extract_function(adapter, "static bool", "nv_rs_pci_decodes_bars"),
             extract_function(adapter, "int", "nv_rs_pci_restore_after_reset"),
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_trylock_diagnostic_open"),
             extract_function(gpu_owner, "void", "nv_rs_gpu_owner_unlock_diagnostic_open"),
@@ -425,7 +457,7 @@ class AerSlotResetConfigTests(unittest.TestCase):
             extract_function(gpu_owner, "bool", "nv_rs_gpu_owner_wait_diagnostic_open"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_error_detected"),
             extract_function(driver, "static int", "nv_rs_aer_restore_config"),
-            extract_function(driver, "static void", "nv_rs_aer_clear_master"),
+            extract_function(driver, "static bool", "nv_rs_aer_clear_master"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_give_up"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_recover_gpu"),
             extract_function(driver, "static pci_ers_result_t", "nv_rs_aer_slot_reset"),

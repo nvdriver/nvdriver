@@ -1574,9 +1574,9 @@ void nv_rs_pci_notify_boot_ended(void)
     wake_up_all(&nv_rs_aer_boot_wait);
 }
 
-/* stock divergence SD-272. The PCI core resets the link and leaves it to the driver to restore the BARs and the command
- * register, without which no register can be read. After an error the GPU is given up without reading one. The caller
- * holds the diagnostic open lock. */
+/* stock divergence SD-3146. The PCI core resets the link and leaves it to the driver to restore the BARs and the
+ * command register, without which no register can be read. After an error the GPU is given up without reading one. The
+ * caller holds the diagnostic open lock. */
 static int nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
 {
     void *gpu = nv_rs_gpu_owner_state(owner);
@@ -1597,15 +1597,20 @@ static int nv_rs_aer_restore_config(struct nv_rs_gpu_owner *owner, u32 gpu_id)
     return error;
 }
 
-/* Bus Master off, for a GPU that may not answer or may sleep. pci_clear_master() does not look at what it read: from a
- * GPU that is not back yet it would write all ones without the Bus Master bit into the command register. So nothing is
- * written unless the bit was read as on. */
-static void nv_rs_aer_clear_master(struct pci_dev *pdev)
+/* Bus Master off, for a GPU that may not answer. pci_clear_master() does not look at what it read: from a GPU that is
+ * not back yet it would write all ones without the Bus Master bit into the command register. So nothing is written
+ * unless the bit was read as on. Returns whether the bit was read as off at the end; a path that gives the GPU up
+ * anyway does not need the answer. */
+static bool nv_rs_aer_clear_master(struct pci_dev *pdev)
 {
     u16 command;
 
-    if (!pci_read_config_word(pdev, PCI_COMMAND, &command) && command != U16_MAX && (command & PCI_COMMAND_MASTER))
-        pci_clear_master(pdev);
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == U16_MAX)
+        return false;
+    if (!(command & PCI_COMMAND_MASTER))
+        return true;
+    pci_clear_master(pdev);
+    return !pci_read_config_word(pdev, PCI_COMMAND, &command) && command != U16_MAX && !(command & PCI_COMMAND_MASTER);
 }
 
 /* The end of a slot_reset that gives the GPU up before nv_rs_aer_restore_config(): the reset counts here as well. */
@@ -1646,11 +1651,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     }
 
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
-        u16 cmd;
-
-        nv_rs_aer_clear_master(pdev);
-        if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) ||
-            cmd == U16_MAX || (cmd & PCI_COMMAND_MASTER)) {
+        if (!nv_rs_aer_clear_master(pdev)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: could not confirm Bus Master disabled on AER slot_reset; disconnecting device\n");
             return PCI_ERS_RESULT_DISCONNECT;
@@ -1668,7 +1669,9 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         return nv_rs_aer_give_up(pdev, gpu_id);
     error = nv_rs_aer_restore_config(owner, gpu_id);
     if (error) {
-        nv_rs_aer_clear_master(pdev);
+        /* -EBUSY: it sleeps. Its suspend turned Bus Master off, and its configuration is left alone. */
+        if (error != -EBUSY)
+            nv_rs_aer_clear_master(pdev);
         dev_err(&pdev->dev,
                 "nvidia_rs: no PCI configuration on AER slot_reset (gpu_id=0x%08x, error %d); disconnecting device\n",
                 gpu_id, error);
@@ -1688,7 +1691,12 @@ static pci_ers_result_t nv_rs_aer_recover_gpu(struct pci_dev *pdev, struct nv_rs
 {
     u32 quarantine_state;
 
-    nv_rs_aer_clear_master(pdev);
+    if (!nv_rs_aer_clear_master(pdev)) {
+        dev_err(&pdev->dev,
+                "nvidia_rs: could not confirm Bus Master disabled on AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
+                gpu_id);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
 
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state != NV_RS_PM_QUARANTINE_NONE) {
