@@ -746,7 +746,6 @@ pub const BAR1_PT_WINDOW: u64 = 16 << 20;
 /// aperture is smaller than usable client VRAM (`bar1_usable < client_last + 1`).
 ///
 /// Returns `None` on:
-/// - MMU v3 GPUs (`v3 == true`, Hopper/Blackwell),
 /// - static-only GPUs (`static_only == true`): zero-FB integrated GPUs whose page tables live in
 ///   system memory, or `SysmembarFlush::GspControl` GPUs (GH100 / GB100 / GB102) whose `Ga10xMem`
 ///   dynamic BAR1 adapter cannot issue GSP-control sysmembar flushes,
