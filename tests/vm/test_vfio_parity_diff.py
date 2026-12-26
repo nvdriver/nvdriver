@@ -365,6 +365,46 @@ class VfioParityDiffTests(unittest.TestCase):
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual((seen["report"]["state"], seen["report"]["passed"]), ("started", False))
 
+    def test_signal_around_out_dir_never_leaves_directory_without_parity_json(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            # Signal before make_out_dir: exits 128+15 without creating the directory.
+            out_early = Path(td) / "early"
+            flag_early = rvg.SignalFlag()
+
+            def root_sets_sig(*_a, **_k):
+                flag_early.signum = 15
+                return None
+
+            with mock.patch.object(rvg, "SignalFlag", return_value=flag_early), \
+                    mock.patch.object(rvg, "root_refusal", side_effect=root_sets_sig), \
+                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("must not run")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out_early)])
+            self.assertEqual(rc, 128 + 15)
+            self.assertFalse(out_early.exists())
+
+            # Signal arriving just after make_out_dir creates the directory: parity.json is still published.
+            out_after = Path(td) / "after"
+            flag_after = rvg.SignalFlag()
+            real_make_out_dir = rvg.make_out_dir
+
+            def make_dir_then_signal(*a, **k):
+                d = real_make_out_dir(*a, **k)
+                flag_after.signum = 15
+                return d
+
+            with mock.patch.object(rvg, "SignalFlag", return_value=flag_after), \
+                    mock.patch.object(rvg, "make_out_dir", side_effect=make_dir_then_signal), \
+                    mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", side_effect=AssertionError("must not run")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm:
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out_after)])
+            self.assertEqual(cm.exception.code, 128 + 15)
+            rep = json.loads((out_after / "parity.json").read_text())
+            self.assertEqual((rep["state"], rep["passed"]), ("interrupted", False))
+
     def test_live_arms_with_different_recorded_inputs_fail_the_verdict(self) -> None:
         rvg = vdiff._rvg()
         log = "PASS smoke ok\n" + _smi_block("1530 MHz")

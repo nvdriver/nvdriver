@@ -1247,6 +1247,7 @@ def _main(argv: list[str] | None, flag: Any) -> int:
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs)
+    flag.check()  # before any directory exists: an early signal leaves nothing on disk
     try:
         run_dir = _rvg().make_out_dir(args.out_dir, f"parity-{tag}")
     except ValueError as exc:
@@ -1254,12 +1255,16 @@ def _main(argv: list[str] | None, flag: Any) -> int:
     print(f"run directory: {run_dir}", flush=True)
     out_path = run_dir / "parity.json"
     run_id = uuid.uuid4().hex
-    flag.check()
     phase_name = "compare_only" if args.compare_only else "hardware"  # a comparison of recorded runs touches no hardware
     _rvg().publish_json(out_path, {"run_id": run_id, "bdfs": bdfs, "phase": phase_name, "state": "started",
                                    "passed": False, "live_children": []})
+
+    def _run_checked() -> dict[str, Any]:
+        flag.check()
+        return {**do_run(), "bdfs": bdfs}
+
     diff_report = _rvg().run_lifecycle(
-        out_path, run_id, {"bdfs": bdfs}, lambda: {**do_run(), "bdfs": bdfs},
+        out_path, run_id, {"bdfs": bdfs}, _run_checked,
         flag=flag, phase=phase, tool="vfio_parity_diff", phase_name=phase_name)
     print(json.dumps(diff_report, indent=2, allow_nan=False))
     return 0 if diff_report["passed"] else 1
