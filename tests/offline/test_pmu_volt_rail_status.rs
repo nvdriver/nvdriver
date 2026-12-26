@@ -3173,6 +3173,11 @@ struct Runtime {
 /// A start that asks for 1290 MHz and `target_uv`, up to its first tick.
 fn started(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
     ASKED.set(DEFAULTS);
+    started_as_asked(io, target_uv)
+}
+
+/// A start with the clock lock and the other settings that are there already.
+fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
     io.registers.set_boot_clocks();
     io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
     let (pwm0, pwm1) = read_vid0_pwm_pair(&mut io.registers);
@@ -3785,6 +3790,21 @@ fn the_start_logs_its_clock_limit_and_a_reading_or_the_teardown_ends_it() {
         assert_eq!(logs(), [end]);
         unload(io, &run);
         assert_eq!(logs(), []);
+    });
+    // A clock lock from before the start keeps the clock at the floor anyway. Nothing is logged until it is taken back.
+    runtime_case(693_750, |io| {
+        without_a_reading(io);
+        ASKED.set(DEFAULTS);
+        ask(|asked| asked.lock = (GpcClockLock { min_ndiv: 0, max_ndiv: 74 }, 1));
+        let mut run = started_as_asked(io, 750_000);
+        assert_eq!((logs(), io.registers.gpc_ndiv()), (vec![], 74));
+        seconds(io, &mut run, 1);
+        assert_eq!(logs(), []);
+        ask(|asked| asked.lock = (GpcClockLock::UNLOCKED, 2));
+        tick_once(io, &mut run);
+        assert_eq!(logs(), [start]);
+        unload(io, &run);
+        assert_eq!(logs(), [end]);
     });
     // The runtime ends while no reading comes, also before the first tick.
     for ticks in [0, 1, 7] {

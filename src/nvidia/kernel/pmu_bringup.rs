@@ -4604,10 +4604,7 @@ fn run_runtime_engines(
                                                 let floor_holds = inputs_unwatched && effective_pl_mw != 0;
                                                 // What is asked for now: while the card is idle, `last_req_gpc` is older.
                                                 let req_gpc = if floor_holds {
-                                                    gpc_lock.clamp_active_ndiv(effective_v100_p0_gpc_ndiv(
-                                                        pio.registers.pci_token(),
-                                                        vbios_vf,
-                                                    ))
+                                                    effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf)
                                                 } else {
                                                     0
                                                 };
@@ -7155,17 +7152,18 @@ fn board_inputs_unwatched(io: &mut PmuIo<'_, '_>, cpu_reads_power: bool) -> bool
 }
 
 /// One kernel log line when the clock limit of stock divergence SD-186 starts, and one when it ends. It
-/// names what the driver asks for, not a clock that it has measured. A `req_gpc` at or below the limit is not limited,
-/// and 0 asks for no clock.
+/// names what the driver asks for, not a clock that it has measured: `req_gpc` within the clock lock, the clock for a
+/// load, also while the card is idle. At or below the limit that is not limited, and 0 asks for no clock.
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
     let floor = nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
-    let held = unwatched && req_gpc > floor;
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let (gpc_lock, _) = crate::rmapi_node::gpu_locked_gpc_clocks(gpu_id);
+    let held = unwatched && gpc_lock.clamp_active_ndiv(req_gpc) > floor;
     if *field!(io, power_floor_logged) != held {
         *field!(io, power_floor_logged) = held;
         let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
-        // SAFETY: the locked GPU registers provide the live PCI token.
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held) };
     }

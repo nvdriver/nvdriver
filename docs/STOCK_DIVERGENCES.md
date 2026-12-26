@@ -2993,11 +2993,11 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
   power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input. Or the clock
-  stays at 555 MHz under load and `nvidia-smi` shows no power: the kernel log says `no power reading from the PMU`, and
-  stage 8 has the status of the failed read, or stage 4 if the start-up sent it. 0x63 means that it was not sent,
-  because an earlier request has no answer, and 0x80000000 that the reply was short, or that an irregular or rejected
-  frame came during the call. If the driver could not read a row of a good reply, stage 8 has the status of that and a 1
-  at the end.
+  stays at 555 MHz under load and `nvidia-smi` shows no power: the kernel log says `no power reading from the PMU` (on an
+  idle card this is about the clock of its next load), and stage 8 has the status of the failed read, or stage 4 if the
+  start-up sent it. 0x63 means that it was not sent, because an earlier request has no answer, and 0x80000000 that the
+  reply was short, or that an irregular or rejected frame came during the call. If the driver could not read a row of a
+  good reply, stage 8 has the status of that and a 1 at the end.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
   `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
   (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`,
