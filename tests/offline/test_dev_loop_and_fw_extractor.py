@@ -2063,17 +2063,19 @@ class TestExtractGv100Firmware(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("does not authenticate", proc.stderr)
 
-            def raw_deflate(data: bytes) -> bytes:
-                comp = zlib.compressobj(wbits=-15)
+            def raw_deflate(data: bytes, level: int = zlib.Z_DEFAULT_COMPRESSION) -> bytes:
+                comp = zlib.compressobj(level=level, wbits=-15)
                 return comp.compress(data) + comp.flush()
 
             # Compressed record (flags & 1 != 0, including stock metadata bits like 0xb)
             # must inflate to exactly decoded_size bytes; trailing bytes are ignored.
             deflated_16 = raw_deflate(b"0123456789abcdef")
             deflated_130k = raw_deflate(b"\x00" * 131072)
+            deflated_192k_stored = raw_deflate(bytes(range(256)) * 768, level=0)
             for label, payload, decoded_sz in (
                 ("small_with_trailing", deflated_16 + b"\x00\x00", 16),
                 ("multi_chunk_exact", deflated_130k + b"\x00", 131072),
+                ("multi_input_chunk_level0", deflated_192k_stored + b"\x00", 196608),
             ):
                 with self.subTest(valid_compressed=label):
                     comp_recs = [dict(r) for r in valid_recs]
@@ -2091,6 +2093,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 ("decoded_too_long", raw_deflate(b"0123456789abcdefXXXX"), 16, "compressed size mismatch"),
                 ("multi_chunk_too_long", deflated_130k, 131071, "compressed size mismatch"),
                 ("multi_chunk_exact_boundary_overrun", deflated_130k, 65536, "compressed size mismatch"),
+                ("multi_input_chunk_level0_overrun", deflated_192k_stored, 196607, "compressed size mismatch"),
             ):
                 with self.subTest(compressed_case=case):
                     bad_comp = dict(valid_recs[0], flags=1, decoded_size=decoded_sz,

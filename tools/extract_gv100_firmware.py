@@ -363,17 +363,20 @@ def verify_pack(pack_path: Path, family: str) -> None:
             # matching firmware_unpack::unpack, bit 0 selects raw DEFLATE and trailing bytes are ignored.
             inflater = zlib.decompressobj(-15)
             decoded_len = 0
-            pending = payload
+            pos = 0
             try:
-                while not inflater.eof:
-                    chunk_limit = min(65536, decoded_size - decoded_len + 1)
-                    chunk = inflater.decompress(pending, chunk_limit)
-                    decoded_len += len(chunk)
-                    if decoded_len > decoded_size:
+                while not inflater.eof and decoded_len <= decoded_size:
+                    pending = payload[pos : pos + 65536]
+                    if not pending:
                         break
-                    pending = inflater.unconsumed_tail
-                    if not pending and not chunk:
-                        break
+                    pos += len(pending)
+                    while not inflater.eof and decoded_len <= decoded_size:
+                        chunk_limit = min(65536, decoded_size - decoded_len + 1)
+                        chunk = inflater.decompress(pending, chunk_limit)
+                        decoded_len += len(chunk)
+                        pending = inflater.unconsumed_tail
+                        if not pending and not chunk:
+                            break
             except zlib.error as exc:
                 raise SystemExit(
                     f"firmware pack invalid compressed payload at {index}: {pack_path}: {exc}"
