@@ -4117,6 +4117,37 @@ pub(crate) fn pre_for_file(
                 }
             }
         }
+        // NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS / _GET_NVLINK_STATUS (flags 0x10118 / 0x10108, no ROUTE_TO_PHYSICAL):
+        // stock's CPU-RM answers both from its KernelNvlink (`common_nvlinkapi.c` 580.178.04 :234, :726); GSP-RM, which
+        // has none, answers with every link mask zero. With `ga10x_nvlink=status` and NVLink discovered at boot, the
+        // kernel side answers as stock does, STATUS after GSP-RM's link and clock info (stock divergence SD-301);
+        // otherwise the control goes to GSP-RM as before.
+        nv_rs_core::gpu::nvlink_gsp_ctrl::CMD_GET_NVLINK_CAPS
+            if m.class == 0x2080
+                && g.nvlink.present
+                && nv_rs_core::gpu::nvlink_gsp_ctrl::CapsLayout::for_len(params.len()).is_some() =>
+        {
+            let state = g.nvlink;
+            let _ = nv_rs_core::gpu::nvlink_gsp_ctrl::encode_caps(&state, params);
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        nv_rs_core::gpu::nvlink_gsp_ctrl::CMD_GET_NVLINK_STATUS
+            if m.class == 0x2080
+                && g.nvlink.present
+                && nv_rs_core::gpu::nvlink_gsp_ctrl::StatusLayout::for_len(params.len()).is_some() =>
+        {
+            let st = g.nvlink_status(params).err().unwrap_or(0);
+            trace(
+                b"kernel-side: NVLink status after GSP-RM's link and clock info (object, size, status)\0",
+                object,
+                params.len() as u32,
+                st,
+                0,
+            );
+            wr(top, 28, st);
+            return Some(0);
+        }
         // NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO (4 B): `subdeviceCtrlCmdGpuGetSimulationInfo_IMPL`
         // (`ogkm-620.73.04/.../subdevice_ctrl_gpu_kernel.c:1393-1413`, flags 0x40b): always NONE (0) on silicon.
         0x2080_0119 if m.class == 0x2080 && params.len() >= 4 => {
@@ -23481,6 +23512,101 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    /// `ga10x_nvlink=status` with NVLink discovered on a GA102 (580 GSP-RM, no bridge): CAPS is answered without
+    /// GSP-RM in the caller's layout; STATUS sends GSP-RM one `GET_LINK_AND_CLOCK_INFO` for the enabled links on the
+    /// internal client and answers from it, as stock 620.85.02 did on an RTX 3090. Without the state both go to
+    /// GSP-RM as before (stock divergence SD-301).
+    #[test]
+    fn nvlink_caps_and_status_are_answered_on_the_kernel_side_with_nvlink_state() {
+        use nv_rs_core::gpu::nvlink_gsp::{DeviceInfo, Layout, LinkMask};
+        use nv_rs_core::gpu::nvlink_gsp_ctrl::KernelNvlinkLite;
+        let (gpu, owner, client, subdev) = (0x0000_0b00u32, 0x7792u64, 0xc1e0_0f03u32, 0x2080_0f03u32);
+        let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        // GSP-RM's link and clock info for links 0-3: INIT, sublinks OFF, 25.78125 GHz, refclk 156.25 MHz
+        let mut lc = std::vec![0u8; 3616];
+        wr(&mut lc, 24, 156_250);
+        for i in 0..4 {
+            let o = 32 + 56 * i;
+            lc[o + 3] = 4;
+            wr(&mut lc, o + 8, 7);
+            wr(&mut lc, o + 12, 7);
+            wr(&mut lc, o + 20, 25_781_250);
+            lc[o + 36] = 1;
+            wr(&mut lc, o + 40, 25_781);
+        }
+        let lc_reply = control_reply(0x2080_0a93, 0, &lc);
+        let forwarded = control_reply(0x2080_3001, 0, &[0u8; 48]);
+        let replies = [
+            (fw::function::GSP_RM_CONTROL, &lc_reply[..]),
+            (fw::function::GSP_RM_CONTROL, &forwarded[..]),
+        ];
+        let dev = DeviceInfo {
+            ioctrl_mask: 1,
+            discovered: LinkMask([0xf, 0]),
+            ip_ver_nvlink: 6,
+            max_supported_links: 12,
+            ..DeviceInfo::default()
+        };
+        let (caps, status, sent, absent_caps, writes) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let r = ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.test_set_ga102();
+                g.nvlink = KernelNvlinkLite::after_discovery(Layout::R580, &dev, 0x2204_10de);
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let mut node = Node::new();
+                let mut caps = [0u8; 64];
+                let r = control_through_pre(&mut node, (client, owner), subdev, 0x2080_3001, &mut caps, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                let mut status = std::vec![0u8; 27_704];
+                let r = control_through_pre(&mut node, (client, owner), subdev, 0x2080_3002, &mut status, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                // without the state, a 620 caller's CAPS goes to 580 GSP-RM as 48 bytes and its answer comes back
+                ga10x::get(gpu).unwrap().nvlink = KernelNvlinkLite::ABSENT;
+                let mut absent_caps = [0xa5u8; 64];
+                let r =
+                    control_through_pre(&mut node, (client, owner), subdev, 0x2080_3001, &mut absent_caps, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                drop_client(gpu, client);
+                (caps, status, absent_caps)
+            });
+            let p = gsp.test_cmdq_payload(0, h + 32);
+            let sent = (rd(&p, 8), rd(&p, 16), p[h], p[h + 8], p[h + 16], p[h + 28]);
+            let q = gsp.test_cmdq_payload(1, h);
+            assert_eq!((rd(&q, 8), rd(&q, 16)), (0x2080_3001, 48));
+            (r.0, r.1, sent, r.2, gsp.test_cmdq_writes())
+        });
+        // CAPS: 0x159f, NVLink 3.1, links 0-3 discovered and enabled, two mask words
+        assert_eq!(&caps[..16], &[0x9f, 0x15, 0, 0, 6, 6, 6, 6, 0xf, 0, 0, 0, 0xf, 0, 0, 0]);
+        assert_eq!((caps[0x10], caps[0x18], caps[0x28], caps[0x30]), (2, 0xf, 2, 0xf));
+        // STATUS asked GET_LINK_AND_CLOCK_INFO about links 0-3 (linkMask, links.lenMasks, links.masks[0],
+        // bSublinkStateInst) on GSP-RM's internal client
+        assert_eq!(sent, (0x2080_0a93, 3616, 0xf, 1, 0xf, 1));
+        assert_eq!(writes, 2);
+        assert_eq!((status[0], status[8], status[0x10]), (0xf, 2, 0xf));
+        for i in 0..4 {
+            let o = 0x28 + 0xd8 * i;
+            assert_eq!(&status[o..o + 2], &[0x80, 0x11]);
+            assert_eq!(rd(&status, o + 8), 0, "INIT");
+            assert_eq!((status[o + 0x0c], status[o + 0x0d], status[o + 0x0f]), (7, 7, 6));
+            assert_eq!((rd(&status, o + 0x14), rd(&status, o + 0x1c), rd(&status, o + 0x34)), (25_781_250, 156_250, 25_781));
+            assert_eq!((status[o + 0x38], status[o + 0x3a], status[o + 0x3b]), (0, 0xff, i as u8));
+            assert_eq!((rd(&status, o + 0x98), rd(&status, o + 0xa0), rd(&status, o + 0xa8)), (1, 0x0b, 0x2204_10de));
+            assert_eq!(rd(&status, o + 0xd0), i as u32, "nvlpwIdx");
+        }
+        assert_eq!(rd(&status, 0x6c28), 0xf, "enabledNvlpwMask");
+        // GSP-RM's answer, every mask zero, in the 620 layout
+        assert_eq!(absent_caps, [0u8; 64]);
     }
 
     /// `HEAP_RECLAIMABLE` (0x44) of `FB_GET_INFO` under a driver profile is the size of the shrinkable page pools,
