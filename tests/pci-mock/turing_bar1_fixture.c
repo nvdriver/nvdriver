@@ -36,6 +36,8 @@ typedef uint16_t u16;
 #define PCI_EXT_CAP_ID(header) ((header) & 0xffff)
 #define PCI_EXT_CAP_NEXT(header) (((header) >> 20) & 0xffc)
 #define PCI_EXT_CAP_ID_REBAR 0x15
+#define PCI_REBAR_CAP 4
+#define PCI_REBAR_CAP_SIZES 0xfffffff0
 #define PCI_REBAR_CTRL 8
 #define PCI_REBAR_CTRL_BAR_IDX 7
 #define PCI_REBAR_CTRL_NBAR_MASK 0xe0
@@ -49,7 +51,7 @@ typedef uint16_t u16;
 #define BAR1_SIZE 13 /* 8 GiB */
 
 struct device { int unused; };
-struct pci_dev { struct device dev; int enables, cfg_size; };
+struct pci_dev { struct device dev; u16 device; int enables, cfg_size; };
 static u32 config[0x400], mmio[0x101010 / 4];
 static int read_error_at, read_error_skip, write_error_at, errors;
 static bool gone, read_error_once;
@@ -59,6 +61,7 @@ static unsigned int checks;
 #define dev_warn dev_err
 #define dev_info(d, ...) ((void)(d), (void)snprintf(NULL, 0, __VA_ARGS__))
 
+static u32 rebar_cap(void);
 static bool lose_command; /* command writes succeed and change nothing */
 static int pci_read_config_dword(struct pci_dev *p, int at, u32 *v)
 {
@@ -70,7 +73,7 @@ static int pci_read_config_dword(struct pci_dev *p, int at, u32 *v)
         return -EIO;
     }
     if (!gone)
-        *v = config[at / 4];
+        *v = at == CAP + PCI_REBAR_CAP ? rebar_cap() : config[at / 4];
     return 0;
 }
 static int pci_read_config_word(struct pci_dev *p, int at, u16 *v)
@@ -106,14 +109,13 @@ static u64 pci_resource_len(struct pci_dev *p, int bar) { (void)p; return bar ? 
 static int unset_bar;
 static unsigned long pci_resource_flags(struct pci_dev *p, int bar) { (void)p; return (bar == unset_bar ? IORESOURCE_UNSET : 0) | IORESOURCE_MEM | (bar ? IORESOURCE_MEM_64 | 0xc : 0); }
 static int pci_rebar_bytes_to_size(u64 bytes) { return __builtin_ctzll(bytes) - 20; }
-static u64 pci_rebar_get_possible_sizes(struct pci_dev *p, int bar)
+static u32 rebar_cap(void)
 {
-    (void)p; (void)bar;
     /* 64 MiB << selector (NvStrapsReBar's encoding), 256 MiB unless both registers override. */
     u32 s0 = mmio[0x101000 / 4], s1 = mmio[0x10100c / 4], part1 = s0 >> 14 & 3, part2 = s1 >> 20 & 7;
     u32 sel = !(s0 & s1 & BIT(31)) ? 2 : part1 < 2 ? part1 : part1 == 2 ? 2 + part2 : 10;
 
-    return BIT_ULL(sel + 7) - BIT_ULL(6);
+    return FIELD_PREP(PCI_REBAR_CAP_SIZES, BIT(sel + 7) - BIT(6));
 }
 static void *ioremap(u64 at, size_t bytes) { (void)at; assert(bytes <= sizeof mmio); return mmio; }
 static void iounmap(void *at) { assert(at == mmio); }
@@ -178,7 +180,7 @@ static bool decodes(void) { return config[PCI_COMMAND / 4] & PCI_COMMAND_MEMORY;
 
 int main(void)
 {
-    struct pci_dev gpu = {.enables = 1, .cfg_size = 0x1000};
+    struct pci_dev gpu = {.device = 0x1e87, .enables = 1, .cfg_size = 0x1000};
     int fail_write[] = {CTRL, BAR1_REG, BAR1_REG + 4};
 
     after_reset();
@@ -238,6 +240,40 @@ int main(void)
     after_reset();
     gone = true;
     CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO);
+
+    /* The offered sizes cannot be read: all ones offer nothing. The straps go back, and a BAR1 that fits stays usable. */
+    for (int fits = 0; fits < 2; fits++) {
+        after_reset();
+        if (fits)
+            config[CTRL / 4] = 1 << 5 | BAR1_SIZE << 8 | 1;
+        read_error_at = CAP + PCI_REBAR_CAP;
+        CHECK(nv_rs_turing_bar1_straps(&gpu) == (fits ? 0 : -EIO) && decodes() == fits && straps_untouched() && errors);
+    }
+    after_reset();
+    read_error_at = CAP + PCI_REBAR_CAP;
+    read_error_skip = 1; /* it reads after the straps, and no more before the size is written */
+    CHECK(nv_rs_turing_bar1_straps(&gpu) == -EIO && !decodes());
+
+    /* Another GPU: whatever its config space says, the option changes and fails nothing. */
+    {
+        static const u16 other[] = {0x1dff, 0x2080, 0x217f, 0x2204, 0x2684}, turing[] = {0x1e00, 0x1fff, 0x2180, 0x21ff};
+
+        for (size_t i = 0; i < sizeof other / sizeof *other; i++) {
+            gpu.device = other[i];
+            after_reset();
+            read_error_at = CTRL;
+            config[BAR1_REG / 4 + 1] = 0;
+            unset_bar = 1;
+            CHECK(!nv_rs_turing_bar1_prepare_decode(&gpu) && !nv_rs_turing_bar1_straps(&gpu) && decodes());
+            CHECK(!errors && straps_untouched() && !config[BAR1_REG / 4 + 1]);
+        }
+        for (size_t i = 0; i < sizeof turing / sizeof *turing; i++) {
+            gpu.device = turing[i];
+            after_reset();
+            CHECK(!nv_rs_turing_bar1_straps(&gpu) && !straps_untouched());
+        }
+        gpu.device = 0x1e87;
+    }
 
     /* A resize that could not be undone: BAR1 is larger than its window and decode is off. It is put back before decode. */
     for (int prepare = 0; prepare < 2; prepare++) {

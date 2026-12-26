@@ -40,6 +40,13 @@ MODULE_PARM_DESC(turing_bar1_straps,
                  "Turing: override the BAR1 size straps so the GPU advertises a BAR1 covering its VRAM, and "
                  "restore it after reset/resume (default: 0, stock never does this)");
 
+/* By PCI device ID (TU10x, TU116/117; GA100 lies between them): the option is for the whole module, and no other GPU may
+ * depend on the reads and writes below. PMC_BOOT_0 still decides before a strap is written. */
+static bool nv_rs_turing_bar1_is_turing(const struct pci_dev *pdev)
+{
+    return (pdev->device >= 0x1e00 && pdev->device <= 0x1fff) || (pdev->device >= 0x2180 && pdev->device <= 0x21ff);
+}
+
 /* VRAM in MiB when boot0 is a Turing chip, else 0 (rmapi_node.rs). */
 extern u32 nv_rs_turing_vram_mib(u32 boot0, u32 local_memory_range);
 
@@ -86,6 +93,16 @@ static int nv_rs_turing_bar1_rebar_ctrl(struct pci_dev *pdev, int bar1)
             return pos + PCI_REBAR_CTRL;
     }
     return 0;
+}
+
+/* True when the GPU says that BAR1 can have ReBAR size `size` (1 MiB << size). pci_rebar_get_possible_sizes() does not
+ * report a failed read, whose all-ones value would offer every size. */
+static bool nv_rs_turing_bar1_size_offered(struct pci_dev *pdev, int ctrl_pos, u32 size)
+{
+    u32 cap;
+
+    return !pci_read_config_dword(pdev, ctrl_pos - PCI_REBAR_CTRL + PCI_REBAR_CAP, &cap) && cap != U32_MAX &&
+           (FIELD_GET(PCI_REBAR_CAP_SIZES, cap) & BIT_ULL(size));
 }
 
 static void nv_rs_turing_bar1_assigned_addr(struct pci_dev *pdev, int bar1, u32 *lo, u32 *hi, bool *is64)
@@ -233,7 +250,7 @@ static int nv_rs_turing_bar1_restore_ctrl(struct pci_dev *pdev, int bar1)
         }
         return 0;
     }
-    if (!(pci_rebar_get_possible_sizes(pdev, bar1) & BIT_ULL(want))) {
+    if (!nv_rs_turing_bar1_size_offered(pdev, ctrl_pos, want)) {
         dev_err(&pdev->dev, "turing_bar1_straps: BAR1 is assigned %llu MiB but the GPU does not advertise it\n",
                 (unsigned long long)(len >> 20));
         return -EIO;
@@ -299,7 +316,7 @@ int nv_rs_turing_bar1_prepare_decode(struct pci_dev *pdev)
 {
     int bar1 = nv_rs_pci_bar_index(pdev, 1);
 
-    if (!turing_bar1_straps)
+    if (!turing_bar1_straps || !nv_rs_turing_bar1_is_turing(pdev))
         return 0;
     if (pci_resource_flags(pdev, bar1) & IORESOURCE_UNSET) {
         dev_err(&pdev->dev, "turing_bar1_straps: BAR1 has no address assigned; memory decode stays off\n");
@@ -318,7 +335,7 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
     int ctrl_pos, ret = 0;
     u16 cmd, now;
 
-    if (!turing_bar1_straps)
+    if (!turing_bar1_straps || !nv_rs_turing_bar1_is_turing(pdev))
         return 0;
     /* Linux reserved no address for such a BAR, so nothing may turn its decode on. */
     if ((pci_resource_flags(pdev, 0) | pci_resource_flags(pdev, bar1)) & IORESOURCE_UNSET) {
@@ -373,7 +390,7 @@ int nv_rs_turing_bar1_straps(struct pci_dev *pdev)
            bar0 + NV_TURING_BAR1_STRAPS1);
 
     /* ReBAR size n is 1 MiB << n, so 64 MiB << sel is size sel + 6. */
-    if (!(pci_rebar_get_possible_sizes(pdev, bar1) & BIT_ULL(sel + 6))) {
+    if (!nv_rs_turing_bar1_size_offered(pdev, ctrl_pos, sel + 6)) {
         writel(s0, bar0 + NV_TURING_BAR1_STRAPS0);
         writel(s1, bar0 + NV_TURING_BAR1_STRAPS1);
         dev_warn(&pdev->dev, "turing_bar1_straps: GPU did not take the %u MiB BAR1 strap override; restored\n",
