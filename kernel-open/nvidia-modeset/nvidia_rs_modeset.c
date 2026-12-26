@@ -644,6 +644,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_DRM_FMT_XBGR8888      NV_FOURCC('X', 'B', '2', '4')
 #define NV_DRM_FMT_ABGR2101010   NV_FOURCC('A', 'B', '3', '0')
 #define NV_DRM_FMT_XBGR2101010   NV_FOURCC('X', 'B', '3', '0')
+#define NV_DRM_FMT_ARGB2101010   NV_FOURCC('A', 'R', '3', '0')
+#define NV_DRM_FMT_XRGB2101010   NV_FOURCC('X', 'R', '3', '0')
 #define NV_DRM_FMT_ABGR16161616F NV_FOURCC('A', 'B', '4', 'H')
 #define NV_DRM_FMT_XBGR16161616F NV_FOURCC('X', 'B', '4', 'H')
 
@@ -7253,6 +7255,8 @@ static bool nvdisp_fourcc_is_10bpc(u32 fourcc)
 	switch (fourcc) {
 	case NV_DRM_FMT_ABGR2101010:
 	case NV_DRM_FMT_XBGR2101010:
+	case NV_DRM_FMT_ARGB2101010:
+	case NV_DRM_FMT_XRGB2101010:
 	case NV_DRM_FMT_ABGR16161616F:
 	case NV_DRM_FMT_XBGR16161616F:
 		return true;
@@ -7278,6 +7282,9 @@ static u32 nvdisp_fourcc_to_hw_fmt(u32 win_class, u32 fourcc)
 		return 0xd1U;
 	case NV_DRM_FMT_XBGR2101010:
 		return (win_class == 0xc37eU) ? 0x22U : 0xd1U;
+	case NV_DRM_FMT_ARGB2101010:
+	case NV_DRM_FMT_XRGB2101010:
+		return 0xdfU; /* A2R10G10B10, RGB order */
 	case NV_DRM_FMT_ABGR16161616F:
 	case NV_DRM_FMT_XBGR16161616F:
 		return 0xcaU;

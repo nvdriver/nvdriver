@@ -659,6 +659,8 @@ static const u32 nv_rs_primary_formats[] = {
 	DRM_FORMAT_ABGR8888,
 	DRM_FORMAT_ABGR2101010,
 	DRM_FORMAT_XBGR2101010,
+	DRM_FORMAT_ARGB2101010,
+	DRM_FORMAT_XRGB2101010,
 #ifdef DRM_FORMAT_ABGR16161616F
 	DRM_FORMAT_ABGR16161616F,
 #endif
@@ -6007,8 +6009,8 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 	drm_dev_put(dev);
 }
 
-/* With fbdev the event lights heads itself. drm_dev_unplug() waits for the section, so the device is still registered
- * throughout, and a device that is already unplugged gets no event. */
+/* Send a hotplug event without holding nv_rs_drm_list_lock: the event can light a
+ * head and wait for its vblank, and nv_rs_drm_cb_vblank() takes that lock. */
 static void nv_rs_drm_send_hotplug(struct drm_device *dev)
 {
 	int idx;
@@ -6025,6 +6027,7 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 
 	if (!dev)
 		return;
+
 	drm_kms_helper_poll_enable(dev);
 	nv_rs_drm_send_hotplug(dev);
 	drm_dev_put(dev);

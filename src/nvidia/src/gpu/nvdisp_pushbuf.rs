@@ -905,6 +905,8 @@ pub const DRM_FORMAT_XBGR8888: u32 = drm_fourcc(b'X', b'B', b'2', b'4');
 pub const DRM_FORMAT_ABGR8888: u32 = drm_fourcc(b'A', b'B', b'2', b'4');
 pub const DRM_FORMAT_ABGR2101010: u32 = drm_fourcc(b'A', b'B', b'3', b'0');
 pub const DRM_FORMAT_XBGR2101010: u32 = drm_fourcc(b'X', b'B', b'3', b'0');
+pub const DRM_FORMAT_ARGB2101010: u32 = drm_fourcc(b'A', b'R', b'3', b'0');
+pub const DRM_FORMAT_XRGB2101010: u32 = drm_fourcc(b'X', b'R', b'3', b'0');
 pub const DRM_FORMAT_ABGR16161616F: u32 = drm_fourcc(b'A', b'B', b'4', b'H');
 pub const DRM_FORMAT_RGB565: u32 = drm_fourcc(b'R', b'G', b'1', b'6');
 
@@ -917,6 +919,7 @@ pub const DRM_FORMAT_RGB565: u32 = drm_fourcc(b'R', b'G', b'1', b'6');
 /// - `ABGR8888` -> `0xd5`
 /// - `ABGR2101010` -> `0xd1`
 /// - `XBGR2101010` -> `0xd1` on Turing+ (`is_c5_plus == true`), `0x22` on Volta (`C3`)
+/// - `ARGB2101010` / `XRGB2101010` -> `0xdf` (`A2R10G10B10`, RGB order)
 /// - `ABGR16161616F` -> `0xca`
 /// - `RGB565` -> `0xe8`
 pub const fn drm_fourcc_to_nvdisp_format(fourcc: u32, is_c5_plus: bool) -> Option<u8> {
@@ -927,6 +930,7 @@ pub const fn drm_fourcc_to_nvdisp_format(fourcc: u32, is_c5_plus: bool) -> Optio
         DRM_FORMAT_ABGR8888 => Some(0xd5),
         DRM_FORMAT_ABGR2101010 => Some(0xd1),
         DRM_FORMAT_XBGR2101010 => Some(if is_c5_plus { 0xd1 } else { 0x22 }),
+        DRM_FORMAT_ARGB2101010 | DRM_FORMAT_XRGB2101010 => Some(0xdf),
         DRM_FORMAT_ABGR16161616F => Some(0xca),
         DRM_FORMAT_RGB565 => Some(0xe8),
         _ => None,
@@ -1412,6 +1416,14 @@ mod tests {
         assert_eq!(
             drm_fourcc_to_nvdisp_format(DRM_FORMAT_XBGR2101010, true),
             Some(0xd1)
+        );
+        assert_eq!(
+            drm_fourcc_to_nvdisp_format(DRM_FORMAT_ARGB2101010, false),
+            Some(0xdf)
+        );
+        assert_eq!(
+            drm_fourcc_to_nvdisp_format(DRM_FORMAT_XRGB2101010, true),
+            Some(0xdf)
         );
         assert_eq!(
             drm_fourcc_to_nvdisp_format(DRM_FORMAT_ABGR16161616F, true),
