@@ -61,6 +61,7 @@ struct State {
     therm_loaded: RefCell<bool>,
     volt_groups_loaded: RefCell<Option<bool>>,
     clk_groups_loaded: RefCell<bool>,
+    perf_loaded: RefCell<bool>,
     kernel_state: RefCell<u32>,
     events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
@@ -779,6 +780,7 @@ struct PmuIo<'a, 'b> {
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     cmd_mode: Option<([u8; 4], usize, Mode)>,
+    bad_vf_curve: bool,
     number: u16,
     /// The channel whose copy-out record cannot be read.
     copy_out_read_fails: Option<u8>,
@@ -905,6 +907,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fail_on_func: None,
             fw_on_func: None,
             cmd_mode: None,
+            bad_vf_curve: false,
             number: 1,
             copy_out_read_fails: None,
             copy_out_power: Vec::new(),
@@ -1253,6 +1256,20 @@ impl Io for PmuIo<'_, '_> {
             let row = gv100_pmu_tables::vfe_var_status_at(0).unwrap() as usize;
             self.surface[row] = 7;
             self.surface[row + 0x10..][..4].copy_from_slice(&1949u32.to_le_bytes());
+        }
+        if self.surface[at + 1] == 0x0d && func == 0 && copy_out == 1 && self.surface[at + 0x10] == 5 {
+            use nv_rs_core::gpu::pmu_clk_vf_status as vf;
+            let base = vf::CLK_VF_POINT_STATUS_OFFSET;
+            assert_eq!((self.surface[base], self.surface[base + 2]), (5, 5), "VF status header not staged");
+            let gpc = (0..128u32).map(|i| (405 + 15 * i.saturating_sub(1), (450_000 + 6250 * i).max(650_000)));
+            let fixed = [(877, 693_750), (810, 650_000), (1080, 693_750), (1325, 768_750)];
+            for (slot, (freq, volt)) in gpc.chain(fixed).enumerate() {
+                let s = base + vf::HEADER_BYTES + slot * vf::ENTRY_STRIDE;
+                self.surface[s] = if slot < 128 { 3 } else { 2 };
+                let f = if self.bad_vf_curve && slot == 1 { 0 } else { freq };
+                self.surface[s + 0x0c..][..4].copy_from_slice(&f.to_le_bytes());
+                self.surface[s + 0x10..][..4].copy_from_slice(&volt.to_le_bytes());
+            }
         }
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
@@ -5881,7 +5898,7 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
     let clk_posts = |io: &PmuIo<'_, '_>| -> Vec<([u8; 4], u16)> {
         io.posts
             .iter()
-            .filter(|p| p.command[0] == 0x0d)
+            .filter(|p| p.command[0] == 0x0d && p.command[3] == 0)
             .map(|p| (p.command, p.heap_bytes))
             .collect()
     };
@@ -5964,4 +5981,89 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
         assert!(!*io.state.clk_groups_loaded.borrow());
         assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
     });
+}
+
+#[test]
+fn power_balance_runs_perf_load_and_vf_copy_out_only_after_volt_and_clk() {
+    const PERF_LOAD: [u8; 4] = [0x13, 2, 1, 0];
+    const VF_STATUS: [u8; 4] = [0x0d, 0, 5, 1];
+    let perf_and_vf = |io: &PmuIo<'_, '_>| -> Vec<[u8; 4]> {
+        io.posts.iter().map(|p| p.command).filter(|c| *c == PERF_LOAD || *c == VF_STATUS).collect()
+    };
+    let stage27_perf = || -> Vec<(u32, u32)> {
+        POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 3).map(|l| (l.2, l.3)).collect())
+    };
+    // 1. Success with equal low-voltage points (clamped at 650 mV); halt clears perf_loaded.
+    runtime_case(693_750, |io| {
+        setup_clk_balance(io, 2);
+        POWER_BALANCE.set(true);
+        POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+        let _ = start_up_to(io, 0);
+        POWER_ACCEPTED.set(None);
+        POWER_BALANCE.set(false);
+        assert_eq!(perf_and_vf(io), vec![PERF_LOAD, VF_STATUS]);
+        assert!(*io.state.perf_loaded.borrow());
+        assert_eq!(stage27_perf(), vec![(0, 693_750)]);
+        assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
+        assert!(!*io.state.perf_loaded.borrow());
+    });
+    // 2. Default off, or VOLT failed (A1), or CLK failed (A2), or an earlier PERF group SET had
+    //    an unclean/short reply (`replies_clean == false`): no PERF LOAD goes out.
+    for (enabled, fault, perf_fault) in [
+        (false, None, None),
+        (true, Some(([0x0e, 0, 0x14, 0], Mode::Fw(0x56))), None),
+        (true, Some(([0x0e, 3, 0, 0], Mode::Unclean(2, 0, 1))), None),
+        (true, Some(([0x0d, 0, 3, 0], Mode::Unclean(2, 0, 1))), None),
+        (true, None, Some(([0x19, 0], Mode::Unclean(2, 0, 1)))),
+        (true, None, Some(([0x1c, 0], Mode::Unclean(0, 1, 0)))),
+    ] {
+        runtime_case(693_750, |io| {
+            setup_clk_balance(io, 2);
+            if let Some((cmd, mode)) = fault {
+                io.cmd_mode = Some((cmd, 1, mode));
+            }
+            io.perf_mode = perf_fault;
+            POWER_BALANCE.set(enabled);
+            POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+            let _ = start_up_to(io, 0);
+            POWER_ACCEPTED.set(None);
+            POWER_BALANCE.set(false);
+            assert!(perf_and_vf(io).is_empty(), "{enabled} {fault:x?} {perf_fault:x?}");
+            assert!(!*io.state.perf_loaded.borrow(), "{enabled} {fault:x?} {perf_fault:x?}");
+            assert!(stage27_perf().is_empty(), "{enabled} {fault:x?} {perf_fault:x?}");
+        });
+    }
+    // 3. PERF LOAD error (clean, private short, irregular, or silent) stops VF copy-out;
+    //    VF copy-out error or bad curve leaves perf_loaded false.
+    for (fault, bad_curve, want_cmds, want_st) in [
+        (Some((PERF_LOAD, Mode::Fw(0x56))), false, vec![PERF_LOAD], None),
+        (Some((PERF_LOAD, Mode::Unclean(2, 0, 1))), false, vec![PERF_LOAD], Some(0xc0)),
+        (Some((PERF_LOAD, Mode::Unclean(0, 1, 0))), false, vec![PERF_LOAD], Some(0xc0)),
+        (Some((PERF_LOAD, Mode::Silent)), false, vec![PERF_LOAD], None),
+        (Some((VF_STATUS, Mode::Fw(0x56))), false, vec![PERF_LOAD, VF_STATUS], None),
+        (Some((VF_STATUS, Mode::Unclean(2, 0, 1))), false, vec![PERF_LOAD, VF_STATUS], None),
+        (None, true, vec![PERF_LOAD, VF_STATUS], Some(0x209)),
+    ] {
+        runtime_case(693_750, |io| {
+            setup_clk_balance(io, 2);
+            io.bad_vf_curve = bad_curve;
+            if let Some((cmd, mode)) = fault {
+                io.cmd_mode = Some((cmd, 1, mode));
+            }
+            POWER_BALANCE.set(true);
+            POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+            let _ = start_up_to(io, 0);
+            POWER_ACCEPTED.set(None);
+            POWER_BALANCE.set(false);
+            assert_eq!(perf_and_vf(io), want_cmds, "{fault:x?} {bad_curve}");
+            assert!(!*io.state.perf_loaded.borrow(), "{fault:x?} {bad_curve}");
+            let logs = stage27_perf();
+            assert_eq!(logs.len(), 1);
+            if let Some(st) = want_st {
+                assert_eq!(logs[0].0, st);
+            } else {
+                assert_ne!(logs[0].0, 0);
+            }
+        });
+    }
 }

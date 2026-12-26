@@ -48,7 +48,8 @@ pub struct ClkVfStatus<'a> {
 impl<'a> ClkVfStatus<'a> {
     /// Read the first 132 slots from a completed GET_STATUS window.
     /// The buffer starts at `CLK_VF_POINT_STATUS_OFFSET` and may be trimmed to
-    /// `MIN_READ_BYTES`. GPC frequencies may plateau as voltage increases.
+    /// `MIN_READ_BYTES`. GPC frequencies may plateau, and the PMU rounds voltages
+    /// into the `VOLT_DEVICE` range (`0x22783`), so points outside it share a voltage.
     pub fn parse(status: &'a [u8]) -> Option<Self> {
         let (header, entries) = status.get(..MIN_READ_BYTES)?.split_at(HEADER_BYTES);
         if header[0] != GROUP_TYPE
@@ -73,7 +74,7 @@ impl<'a> ClkVfStatus<'a> {
                 return None;
             }
             if gpc {
-                if point.freq_mhz < last_freq || point.volt_uv <= last_volt {
+                if point.freq_mhz < last_freq || point.volt_uv < last_volt {
                     return None;
                 }
                 last_freq = point.freq_mhz;
@@ -261,7 +262,13 @@ mod tests {
                 idx::put_u32(&mut status, start + field, saved);
             }
         }
-        for (field, bad) in [(0x0c, 404), (0x10, 450_000), (0x10, 449_999)] {
+        // The PMU rounds low/high points into the VOLT_DEVICE range (0x22783), giving equal voltages.
+        let second = entry_start(1) + 0x10;
+        let saved = idx::u32(&status, second);
+        idx::put_u32(&mut status, second, 450_000);
+        assert!(ClkVfStatus::parse(&status).is_some());
+        idx::put_u32(&mut status, second, saved);
+        for (field, bad) in [(0x0c, 404), (0x10, 449_999)] {
             let offset = entry_start(1) + field;
             let saved = idx::u32(&status, offset);
             idx::put_u32(&mut status, offset, bad);

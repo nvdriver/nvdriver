@@ -43,6 +43,7 @@ struct Persist {
     status_shape: Option<()>,
     volt_groups_loaded: Option<bool>,
     clk_groups_loaded: bool,
+    perf_loaded: bool,
     fan: Option<()>,
 }
 
@@ -124,6 +125,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             status_shape: Some(()),
             volt_groups_loaded: Some(true),
             clk_groups_loaded: true,
+            perf_loaded: true,
             fan: Some(()),
         };
         let mut freed = Vec::new();
@@ -150,6 +152,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
         if !detach {
             assert_eq!(state.volt_groups_loaded, None, "volt_groups_loaded: {case}");
             assert!(!state.clk_groups_loaded, "clk_groups_loaded: {case}");
+            assert!(!state.perf_loaded, "perf_loaded: {case}");
         }
         assert_eq!(state.space.descriptors_live, expected == Retained, "{case}");
         if expected == Complete {
