@@ -79,6 +79,9 @@ static char *pci_target = "*";
 #endif
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
+static bool pci_stock_name;
+module_param(pci_stock_name, bool, 0444);
+MODULE_PARM_DESC(pci_stock_name, "Try the nvidia PCI driver name for userspace compatibility (default: 0)");
 /* stock divergence SD-83: opt-in, and only while no client has the GPU open. */
 static bool rtd3_enable = false;
 module_param(rtd3_enable, bool, 0444);
@@ -143,7 +146,6 @@ static void nv_rs_pci_rmapi_release(void *cookie)
     nv_rs_pci_put(cookie);
 }
 #ifdef CONFIG_PCI_IOV
-static struct pci_driver nv_rs_driver;
 static struct workqueue_struct *nv_rs_sriov_wq;
 static DEFINE_MUTEX(nv_rs_sriov_guard_lock);
 static LIST_HEAD(nv_rs_sriov_disabling_list);
@@ -1788,7 +1790,7 @@ static DRIVER_ATTR_WO(release_retained);
 static struct attribute *nv_rs_driver_attrs[] = { &driver_attr_release_retained.attr, NULL };
 ATTRIBUTE_GROUPS(nv_rs_driver);
 
-static struct pci_driver nv_rs_driver = {
+struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
 #ifdef CONFIG_PCI_IOV
@@ -1801,6 +1803,21 @@ static struct pci_driver nv_rs_driver = {
     .driver.pm = &nv_rs_pm_ops,
 #endif
 };
+static int nv_rs_pci_register_named(void)
+{
+    int error;
+
+    if (pci_stock_name) {
+        nv_rs_driver.name = "nvidia";
+        error = pci_register_driver(&nv_rs_driver);
+        /* driver_register reports a duplicate as EBUSY; kobject_add can
+         * report EEXIST if two registrations race for the same name. */
+        if (error != -EBUSY && error != -EEXIST)
+            return error;
+    }
+    nv_rs_driver.name = "nvidia_rs";
+    return pci_register_driver(&nv_rs_driver);
+}
 int nv_rs_pci_driver_register(void)
 {
     int error;
@@ -1817,7 +1834,7 @@ int nv_rs_pci_driver_register(void)
         return error;
     }
     nv_rs_acpi_power_init();
-    error = pci_register_driver(&nv_rs_driver);
+    error = nv_rs_pci_register_named();
     if (error) {
         nv_rs_gsp_clk_override_exit();
         nv_rs_laptop_tgp_exit();

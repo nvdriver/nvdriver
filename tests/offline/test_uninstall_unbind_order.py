@@ -78,14 +78,21 @@ sudo() {
             elif [ "$FUSER_LATE" = 1 ]; then grep -qE '^(plat-)?unbind:' /work/events
             else [ "$FUSER_BUSY" = 1 ]; fi ;;
         tee)
-            local bdf; read -r bdf
-            case "$2" in
-                /sys/bus/pci/drivers/nvidia_rs/unbind)
-                    printf 'unbind:%s\n' "$bdf" >> /work/events
-                    [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
-                /sys/bus/pci/drivers/nvidia_rs/bind)
-                    printf 'bind:%s\n' "$bdf" >> /work/events
-                    [ "$FAIL_BIND" != 1 ] ;;
+            local bdf target="${@: -1}"; read -r bdf
+            case "$target" in
+                /proc/*/fd/9/bind|/proc/*/fd/9/unbind)
+                    [ "${target%/*}" -ef /work/original-driver ] ||
+                        { printf 'unexpected:%s\n' "$*" >> /work/events; return 98; }
+                    case "${target##*/}" in
+                        unbind)
+                            printf 'unbind:%s\n' "$bdf" >> /work/events
+                            [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
+                        bind)
+                            printf 'bind:%s\n' "$bdf" >> /work/events
+                            [ "$FAIL_BIND" != 1 ] ;;
+                    esac ;;
+                /sys/bus/pci/drivers/*/unbind|/sys/bus/pci/drivers/*/bind)
+                    printf 'unexpected:unpinned %s\n' "$*" >> /work/events; return 98 ;;
                 /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind)
                     printf 'plat-unbind:%s\n' "$bdf" >> /work/events
                     [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
@@ -96,6 +103,12 @@ sudo() {
             esac ;;
         rmmod)
             printf 'rmmod:%s\n' "$2" >> /work/events
+            if [ "$SWAP_PCI_DRIVER" = 1 ] && [ "$2" = nvidia_rs ]; then
+                local driver=/work/sys/bus/pci/drivers/nvidia
+                mv "$driver" /work/previous-driver || return 99
+                ln -snf /work/previous-driver /work/original-driver || return 99
+                mkdir "$driver" && ln -s /sys/module/nvidia "$driver/module" || return 99
+            fi
             [ "$FAIL_RMMOD" != "$2" ] ;;
         umount) printf 'alias-umount:%s\n' "${@: -1}" >> /work/events;
             [ "$ALIAS_CASE" != owned-busy ] || return 1
@@ -224,10 +237,11 @@ class UninstallUnbindOrder(unittest.TestCase):
                  fuser_stock_rm='0', stock_state='Live', stock_bound=True,
                  alias_case='none', check_placeholders=False, expected_rc=0,
                  fuser_match_node='', fuser_same_rdev=False,
-                 missing_private_source=False, custom_registry_name='zero'):
+                 missing_private_source=False, custom_registry_name='zero',
+                 pci_driver_name=CORE, pci_owner=CORE, swap_pci_driver=False):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
-            driver = work / 'sys/bus/pci/drivers/nvidia_rs'
+            driver = work / 'sys/bus/pci/drivers' / pci_driver_name
             driver.mkdir(parents=True)
             (work / 'etc').mkdir()
             if custom_registry_name is not None:
@@ -246,7 +260,10 @@ class UninstallUnbindOrder(unittest.TestCase):
             for bdf in devices:
                 (driver / bdf).mkdir()
             # Similar-looking names and a stale symlink must not be unbound.
-            (driver / 'module').mkdir()
+            for name in (CORE, 'nvidia'):
+                (work / 'sys/module' / name).mkdir(parents=True, exist_ok=True)
+            (driver / 'module').symlink_to(f'/sys/module/{pci_owner}')
+            (work / 'original-driver').symlink_to(f'/sys/bus/pci/drivers/{pci_driver_name}')
             (driver / 'unbind').touch()
             if dangling:
                 (driver / '0000:03:00.0').symlink_to('/missing-device')
@@ -272,6 +289,8 @@ class UninstallUnbindOrder(unittest.TestCase):
                 # other cases exercise the real character-device predicates.
                 source = source.replace(' -c ', ' -f ')
             (work / 'uninstall.sh').write_text(source)
+            (work / 'tools').mkdir()
+            shutil.copy(ROOT / 'tools/install_host_helpers.sh', work / 'tools')
             entrypoint = '/work/uninstall.sh'
             if check_placeholders:
                 (work / 'placeholder-case.sh').write_text(
@@ -298,6 +317,7 @@ class UninstallUnbindOrder(unittest.TestCase):
                        '--setenv', 'FAIL_INITIAL_LSMOD', fail_initial_lsmod,
                        '--setenv', 'FAIL_UNBIND', fail_unbind,
                        '--setenv', 'FAIL_RMMOD', fail_rmmod,
+                       '--setenv', 'SWAP_PCI_DRIVER', str(int(swap_pci_driver)),
                        '--setenv', 'FUSER_BUSY', fuser_busy,
                        '--setenv', 'FUSER_STOCK_RM', fuser_stock_rm,
                        '--setenv', 'FAIL_BIND', fail_bind,
@@ -508,10 +528,19 @@ class UninstallUnbindOrder(unittest.TestCase):
         self.assertEqual(ops, ['unbind:0000:01:00.0', 'unbind:0000:02:00.0', 'rmmod:nvidia_rs',
                                'bind:0000:01:00.0'])
 
-    def test_failed_rebind_names_the_gpu_and_the_command(self):
+    def test_failed_rebind_names_the_gpu(self):
         _, stderr = self.exercise(modules=[CORE], fail_rmmod=CORE, fail_bind='1')
         for bdf in ('0000:01:00.0', '0000:02:00.0'):
-            self.assertIn(f'echo {bdf} | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind', stderr)
+            self.assertIn(f'could not rebind {bdf} to the original nvdriver PCI instance', stderr)
+
+    def test_rollback_keeps_the_original_driver_when_the_bus_name_is_reused(self):
+        ops, _ = self.exercise(modules=[CORE], devices=('0000:01:00.0',),
+                               pci_driver_name='nvidia', swap_pci_driver=True, fail_rmmod=CORE)
+        self.assertEqual(ops, ['unbind:0000:01:00.0', 'rmmod:nvidia_rs', 'bind:0000:01:00.0'])
+
+    def test_never_unbinds_from_the_stock_driver(self):
+        ops, _ = self.exercise(modules=[CORE, 'nvidia'], pci_driver_name='nvidia', pci_owner='nvidia')
+        self.assertEqual(ops, ['rmmod:nvidia_rs'])
 
     def test_noncanonical_numeric_alias_is_not_a_client(self):
         ops, stderr = self.exercise(modules=[CORE], devices=(),

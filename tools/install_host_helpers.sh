@@ -55,6 +55,27 @@ nvdriver_detach_install_nodes() {
   done
 }
 
+nvdriver_owns_pci_driver() {
+  [[ "$1/module" -ef "$2/module/nvidia_rs" ]]
+}
+
+# Keep FD 9 open until unbind/rebind is complete so a reused bus name
+# cannot redirect a write. sudo can close its inherited FDs; use ours.
+nvdriver_open_pci_driver() {
+  local sys="$1" dir
+  for dir in "$sys/bus/pci/drivers/"{nvidia_rs,nvidia}; do
+    [[ -d "$dir" ]] || continue
+    if { exec 9< "$dir"; } 2>/dev/null; then
+      nvdriver_pci_dir="/proc/$BASHPID/fd/9"
+      if nvdriver_owns_pci_driver "$nvdriver_pci_dir" "$sys"; then
+        return 0
+      fi
+      exec 9<&-
+    fi
+  done
+  return 1
+}
+
 nvdriver_udev_rules() {
   local aliases="$1"
   cat <<'EOF'
@@ -81,9 +102,9 @@ EOF
   fi
   cat <<'EOF'
 # Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs|nvidia", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="/sys/module/nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs|nvidia", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="/sys/module/nvidia_rs", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs|nvidia", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="/sys/module/nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
 }
 
@@ -289,9 +310,8 @@ nvdriver_effective_pci_target() {
 
 # Read-only ownership check, not a transfer of PCI ownership.
 nvdriver_verify_target() {
-  local pci_root="$1" bdf="$2" driver
+  local sys="$1" bdf="$2"
   [[ "$bdf" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]] || return 1
   bdf=$(printf %s "$bdf" | tr A-F a-f)
-  driver=$(readlink -f -- "$pci_root/devices/$bdf/driver") || return 1
-  [ "$driver" = "$pci_root/drivers/nvidia_rs" ] && [ -d "$driver" ]
+  nvdriver_owns_pci_driver "$sys/bus/pci/devices/$bdf/driver" "$sys"
 }

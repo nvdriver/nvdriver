@@ -16,9 +16,8 @@ class NeedsSudo(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             top = Path(td)
             shutil.copy(ROOT / name, top / name)
-            if name == "install.sh":
-                (top / "tools").mkdir()
-                shutil.copy(ROOT / "tools/install_host_helpers.sh", top / "tools/install_host_helpers.sh")
+            (top / "tools").mkdir()
+            shutil.copy(ROOT / "tools/install_host_helpers.sh", top / "tools/install_host_helpers.sh")
             tools, log = top / "bin", top / "calls"
             tools.mkdir()
             for tool in ("bash", "cat", "dirname", "readlink", "uname", "tr"):

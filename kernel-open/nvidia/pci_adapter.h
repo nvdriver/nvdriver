@@ -9,6 +9,8 @@ struct pci_dev;
 struct device;
 struct task_struct;
 struct nv_rs_pci;
+struct pci_driver;
+extern struct pci_driver nv_rs_driver;
 /* Called only by this driver's PCI probe, after Linux has assigned ownership.
  * Does not initialize engines or claim CUDA readiness. */
 int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out);

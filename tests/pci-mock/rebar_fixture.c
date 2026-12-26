@@ -4,7 +4,6 @@
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 
-static struct pci_driver own = {"nvidia_rs"};
 static unsigned int checks;
 #define CHECK(v) do { assert(v); checks++; } while (0)
 
@@ -16,7 +15,7 @@ static void set_bar_len(struct resource *r, resource_size_t len)
 static struct pci_dev base_rebar_dev(void)
 {
     struct pci_dev p = {0};
-    p.driver = &own;
+    p.driver = &nv_rs_driver;
     p.vendor = 0x10de;
     p.class = 0x030000;
     p.references = 1;

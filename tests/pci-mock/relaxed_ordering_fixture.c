@@ -4,14 +4,13 @@
 #include "../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
 
-static struct pci_driver own = {"nvidia_rs"};
 static unsigned int checks;
 #define CHECK(v) do { assert(v); checks++; } while (0)
 
 static struct pci_dev base_pcie_gpu(void)
 {
     struct pci_dev p = {0};
-    p.driver = &own;
+    p.driver = &nv_rs_driver;
     p.vendor = 0x10de;
     p.class = 0x030000;
     p.references = 1;
@@ -305,7 +304,7 @@ int main(void)
         devs[0].driver = NULL;
         devs[0].devctl_write_error = 0;
         devs[0].devctl_clears = 0;
-        devs[1].driver = &own; /* simulated other driver now owns devs[1] */
+        devs[1].driver = &nv_rs_driver; /* a new binding now owns devs[1] */
         devs[1].devctl_write_error = 0;
         devs[1].devctl_clears = 0;
         nv_rs_pci_ro_exit();

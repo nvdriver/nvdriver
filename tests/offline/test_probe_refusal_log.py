@@ -100,16 +100,58 @@ int main(void) {
 
 
 class ProbeRefusalLogTests(unittest.TestCase):
+    def compile_and_run(self, source, name):
+        with tempfile.TemporaryDirectory() as d:
+            c, exe = Path(d) / "fixture.c", Path(d) / "fixture"
+            c.write_text(source)
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
+                           check=True)
+            run_probe(exe, name)
+
     def test_a_refused_gpu_is_named_in_the_log(self):
         source = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text()
         start = source.index("static int nv_rs_probe(")
         end = source.index("return error;\n}\n", source.index("fail_lease:", start)) + len("return error;\n}\n")
-        with tempfile.TemporaryDirectory() as d:
-            c, exe = Path(d) / "fixture.c", Path(d) / "fixture"
-            c.write_text(PRELUDE + source[start:end] + MAIN)
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-Wno-unused-function", str(c), "-o", str(exe)],
-                           check=True)
-            run_probe(exe, "probe_refusal_log")
+        self.compile_and_run(PRELUDE + source[start:end] + MAIN, "probe_refusal_log")
+
+    def test_pci_driver_name_fallback_is_limited_to_collisions(self):
+        source = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text()
+        start = source.index("static int nv_rs_pci_register_named(")
+        end = source.index("int nv_rs_pci_driver_register(", start)
+        self.compile_and_run(r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <string.h>
+static bool pci_stock_name;
+static struct pci_driver { const char *name; } nv_rs_driver;
+static int stock_status, private_status, stock_attempts, private_attempts;
+static int pci_register_driver(struct pci_driver *driver)
+{
+    assert(driver == &nv_rs_driver);
+    if (!strcmp(driver->name, "nvidia")) {
+        stock_attempts++;
+        return stock_status;
+    }
+    assert(!strcmp(driver->name, "nvidia_rs"));
+    private_attempts++;
+    return private_status;
+}
+""" + source[start:end] + r"""
+int main(void)
+{
+    assert(nv_rs_pci_register_named() == 0 && stock_attempts == 0 && private_attempts == 1);
+    pci_stock_name = true;
+    assert(nv_rs_pci_register_named() == 0 && stock_attempts == 1 && private_attempts == 1);
+    stock_status = -EBUSY;
+    assert(nv_rs_pci_register_named() == 0 && stock_attempts == 2 && private_attempts == 2);
+    stock_status = -EEXIST;
+    private_status = -EBUSY;
+    assert(nv_rs_pci_register_named() == -EBUSY && stock_attempts == 3 && private_attempts == 3);
+    stock_status = -ENOMEM;
+    assert(nv_rs_pci_register_named() == -ENOMEM && stock_attempts == 4 && private_attempts == 3);
+}
+""", "pci_driver_name")
 
 
 if __name__ == "__main__":
