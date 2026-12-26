@@ -42,27 +42,35 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
     return result
 
 
+def _wait_leader_without_reap(pid, timeout):
+    """Wait up to `timeout` seconds for `pid` to exit without reaping it (retaining PGID ownership)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return
+        except ChildProcessError:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.02, remaining))
+
+
 def stop_group(proc):
-    """TERM first so the build script's EXIT trap can clean up, then KILL if the leader did not exit."""
-    if proc.poll() is not None:
-        return
+    """TERM first so the build script's EXIT trap can clean up, then KILL before reaping the leader."""
+    if proc.returncode is not None:
+        return  # already reaped: PID/PGID may have been reused
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
+        pass
+    else:
+        _wait_leader_without_reap(proc.pid, TERM_GRACE)
         try:
-            proc.wait(timeout=TERM_GRACE)
-        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
             pass
-        return
-    try:
-        proc.wait(timeout=TERM_GRACE)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
-        pass
     try:
         proc.wait(timeout=TERM_GRACE)
     except subprocess.TimeoutExpired:
@@ -145,29 +153,59 @@ class ArchiveBuildTests(unittest.TestCase):
             )
         self._assert_pid_stopped(int(pid_file.read_text()))
 
-    def test_stop_group_does_not_sigkill_after_reap_and_bounds_waits(self):
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_timeout_kills_term_ignoring_descendant_after_leader_exits(self):
+        pid_file = self.root / "descendant.pid"
+        with mock.patch(f"{__name__}.TERM_GRACE", 0.5), self.assertRaises(subprocess.TimeoutExpired):
+            run(
+                ["/bin/sh", "-c", f"(trap '' TERM; exec sleep 60) & echo $! > '{pid_file}'; wait"],
+                timeout=2,
+            )
+        self._assert_pid_stopped(int(pid_file.read_text()))
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_timeout_kills_pipe_holding_child_after_leader_already_exited(self):
+        pid_file = self.root / "pipe_child.pid"
+        with mock.patch(f"{__name__}.TERM_GRACE", 0.5), self.assertRaises(subprocess.TimeoutExpired):
+            run(
+                ["/bin/sh", "-c", f"(trap '' TERM; exec sleep 60) & echo $! > '{pid_file}'"],
+                capture_output=True,
+                timeout=1,
+            )
+        self._assert_pid_stopped(int(pid_file.read_text()))
+
+    def test_stop_group_never_signals_after_reap_and_bounds_waits(self):
+        already_reaped = mock.Mock()
+        already_reaped.pid = 4141
+        already_reaped.returncode = 0
+        with mock.patch("os.killpg") as killpg:
+            stop_group(already_reaped)
+        killpg.assert_not_called()
+        already_reaped.wait.assert_not_called()
+
+        events = []
         proc = mock.Mock()
         proc.pid = 4242
-        proc.poll.return_value = None
-        proc.wait.return_value = -signal.SIGTERM
-        with mock.patch("os.killpg") as killpg:
-            stop_group(proc)
-        killpg.assert_called_once_with(4242, signal.SIGTERM)
-        proc.wait.assert_called_once_with(timeout=TERM_GRACE)
+        proc.returncode = None
 
-        stuck = mock.Mock()
-        stuck.pid = 4343
-        stuck.poll.return_value = None
-        stuck.wait.side_effect = subprocess.TimeoutExpired(["stuck"], TERM_GRACE)
-        with mock.patch("os.killpg") as killpg:
-            stop_group(stuck)
+        def record_wait(*, timeout):
+            events.append(("wait", timeout))
+            raise subprocess.TimeoutExpired(["stuck"], timeout)
+
+        proc.wait.side_effect = record_wait
+        with (
+            mock.patch("os.killpg", side_effect=lambda pgid, sig: events.append(("killpg", pgid, sig))),
+            mock.patch("os.waitid", side_effect=lambda *_a: (events.append(("waitid",)), object())[1]),
+        ):
+            stop_group(proc)
         self.assertEqual(
-            killpg.call_args_list,
-            [mock.call(4343, signal.SIGTERM), mock.call(4343, signal.SIGKILL)],
-        )
-        self.assertEqual(
-            stuck.wait.call_args_list,
-            [mock.call(timeout=TERM_GRACE), mock.call(timeout=TERM_GRACE)],
+            events,
+            [
+                ("killpg", 4242, signal.SIGTERM),
+                ("waitid",),
+                ("killpg", 4242, signal.SIGKILL),
+                ("wait", TERM_GRACE),
+            ],
         )
 
     def test_unverified_module_preserves_previous_archive(self):
