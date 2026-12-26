@@ -3503,7 +3503,7 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
-### SD-223: only one handle of a copied channel group takes shares and channels
+### SD-3312: only one handle of a copied channel group takes shares and channels
 
 - **Stock**: `kchangrpapiCopyConstruct_IMPL` (`_nv039886rm`) makes the copy of a channel group a reference to the same
   group. The copy can be in another client and below any parent. Shares and channels can be made under each handle.

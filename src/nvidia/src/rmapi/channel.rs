@@ -3018,7 +3018,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_OBJECT_HANDLE;
         };
         if group.copy_of.is_some() {
-            // stock divergence SD-223: only the first handle takes shares and channels.
+            // stock divergence SD-3312: only the first handle takes shares and channels.
             return status::NOT_SUPPORTED;
         }
         let (space_handle, flags, requested) = (
@@ -3257,7 +3257,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         };
         if group.copy_of.is_some() {
-            // stock divergence SD-223, as in `share_alloc`.
+            // stock divergence SD-3312, as in `share_alloc`.
             return status::NOT_SUPPORTED;
         }
         let notifier = match Self::notifier(

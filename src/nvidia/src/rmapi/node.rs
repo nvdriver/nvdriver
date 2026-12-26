@@ -1803,7 +1803,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(source) = self.classes.channels.group(client, handle) else {
             return status::INVALID_STATE;
         };
-        // stock divergence SD-223: only in the same client and below a device of the group's GPU.
+        // stock divergence SD-3312: only in the same client and below a device of the group's GPU.
         if copy.client != client || !same_device {
             return status::NOT_SUPPORTED;
         }

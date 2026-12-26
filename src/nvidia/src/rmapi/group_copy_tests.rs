@@ -61,7 +61,7 @@ fn the_last_handle_ends_the_group() {
         let empty = world.count();
         world.group(0);
         assert_eq!((world.copy(TSG, COPY), world.copy(COPY, COPY2)), (0, 0));
-        // Not there yet: work under a copy next to the first handle (SD-223).
+        // Not there yet: work under a copy next to the first handle (SD-3312).
         assert_eq!(world.share_in(COPY, SHARE1, 0), 0x56);
         assert_eq!(world.join_in(COPY, CH1, 1, 0), 0x56);
         assert_eq!(world.share_in(TSG, SHARE, 0), 0);
@@ -110,7 +110,7 @@ fn the_last_handle_ends_the_group() {
     }
 }
 
-/// Stock makes the last two of these copies (SD-223).
+/// Stock makes the last two of these copies (SD-3312).
 #[test]
 fn a_refused_copy_leaves_nothing() {
     let mut world = World::new();
@@ -216,7 +216,7 @@ fn the_state_goes_to_the_copy_of_the_same_client() {
     assert_eq!(copy, same);
 }
 
-/// A copy below a device of another GPU (SD-223).
+/// A copy below a device of another GPU (SD-3312).
 #[test]
 fn a_copy_stays_on_the_gpu_of_the_group() {
     let mut world = World::new();
