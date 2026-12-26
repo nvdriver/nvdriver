@@ -4155,25 +4155,53 @@ mod tests {
 
     #[test]
     fn heap_ga102_workspace_and_session_initialize_options_to_none() {
+        unsafe extern "C" {
+            fn nv_rs_test_gsp_free_arm(armed: bool);
+            fn nv_rs_test_gsp_radix3_free_hits(handle: *mut c_void) -> u32;
+            fn nv_rs_test_gsp_radix3_free_total() -> u32;
+            fn nv_rs_test_gsp_queue_free_hits(handle: *mut c_void) -> u32;
+            fn nv_rs_test_gsp_queue_free_total() -> u32;
+        }
+        struct FreeMockGuard;
+        impl Drop for FreeMockGuard {
+            fn drop(&mut self) {
+                // SAFETY: Single-threaded kernel-unit test disarming its own mock state.
+                unsafe { nv_rs_test_gsp_free_arm(false) };
+            }
+        }
+
+        // SAFETY: Single-threaded kernel-unit test arming counting release mocks.
+        unsafe { nv_rs_test_gsp_free_arm(true) };
+        let _mock_guard = FreeMockGuard;
+
         let mut ws_heap = HeapGa102Workspace::allocate().unwrap();
         let ws = ws_heap.as_mut();
         assert!(ws.booter_load_params.is_none());
         assert!(ws.bl_desc.is_none());
 
         let mut queue_buf = [0u8; 64];
+        let mut queue_tag = 1u8;
+        let mut fw_tag = 2u8;
+        let mut ucodes_tag = 3u8;
+        let queue_handle = core::ptr::addr_of_mut!(queue_tag).cast::<c_void>();
+        let fw_handle = core::ptr::addr_of_mut!(fw_tag).cast::<c_void>();
+        let ucodes_handle = core::ptr::addr_of_mut!(ucodes_tag).cast::<c_void>();
+        let mut shared = SharedQueueOwned::from_test_slice(&mut queue_buf);
+        shared.handle = queue_handle;
+
         let mut sess_heap = HeapGa102Session::allocate(
             ptr::null_mut(),
             7,
             ArchFamily::Ampere,
             GspAbiVersion::R620,
             GspFwRelease::V620_73_04,
-            SharedQueueOwned::from_test_slice(&mut queue_buf),
+            shared,
             Radix3Owned {
-                handle: ptr::null_mut(),
+                handle: fw_handle,
                 lvl0_dma: 0x1000,
             },
             Some(Radix3Owned {
-                handle: ptr::null_mut(),
+                handle: ucodes_handle,
                 lvl0_dma: 0x2000,
             }),
         )
@@ -4208,11 +4236,34 @@ mod tests {
         assert!(s.booter_unload_dma.is_none());
         assert!(s.booter_unload_params.is_none());
         assert!(!s.has_static_info);
-        // Transfer out one `Option<Radix3Owned>` and leave `fw_radix3` + `shared`
-        // to be dropped in place when `sess_heap` drops.
+        // SAFETY: Querying single-threaded mock release counters while armed.
+        unsafe {
+            assert_eq!(nv_rs_test_gsp_radix3_free_total(), 0);
+            assert_eq!(nv_rs_test_gsp_queue_free_total(), 0);
+        }
+
+        // Transfer out `ucodes_radix3` and verify dropping it releases only its handle once.
         let taken_ucodes = s.ucodes_radix3.take().unwrap();
         assert_eq!(taken_ucodes.lvl0_dma, 0x2000);
         drop(taken_ucodes);
+        // SAFETY: Querying single-threaded mock release counters while armed.
+        unsafe {
+            assert_eq!(nv_rs_test_gsp_radix3_free_total(), 1);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(ucodes_handle), 1);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(fw_handle), 0);
+            assert_eq!(nv_rs_test_gsp_queue_free_total(), 0);
+        }
+
+        // Dropping `sess_heap` must release the remaining owned handles once each
+        // without releasing the transferred `ucodes_handle` a second time.
         drop(sess_heap);
+        // SAFETY: Querying single-threaded mock release counters while armed.
+        unsafe {
+            assert_eq!(nv_rs_test_gsp_radix3_free_total(), 2);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(ucodes_handle), 1);
+            assert_eq!(nv_rs_test_gsp_radix3_free_hits(fw_handle), 1);
+            assert_eq!(nv_rs_test_gsp_queue_free_total(), 1);
+            assert_eq!(nv_rs_test_gsp_queue_free_hits(queue_handle), 1);
+        }
     }
 }
