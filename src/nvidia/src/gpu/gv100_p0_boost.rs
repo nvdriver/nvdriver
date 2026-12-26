@@ -1125,18 +1125,12 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
-fn locked_nafll_request<R: RegisterIo>(regs: &mut R, base: u32) -> Option<(u32, u16)> {
-    let ctrl = rd(regs, base + NAFLL_OFF_CTRL);
-    if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
-        return None;
-    }
+/// The NDIV that a software ramp of the NAFLL at `base` can start from: the requested one, if it can be read and is
+/// not below the P8 floor.
+fn ramp_start_ndiv<R: RegisterIo>(regs: &mut R, base: u32) -> Option<u16> {
     let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
     let ndiv = nafll_request_ndiv(req);
-    // A request below the P8 floor cannot be the starting point of a software ramp.
-    if is_bus_error(req) || ndiv < MIN_IDLE_GPC_NDIV {
-        return None;
-    }
-    Some((req, ndiv))
+    (!is_bus_error(req) && ndiv >= MIN_IDLE_GPC_NDIV).then_some(ndiv)
 }
 
 /// The requested NDIVs in [`NAFLLS`] order, or the base of the first domain without a valid locked request.
@@ -1144,8 +1138,11 @@ fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
     let mut ndivs = [0u16; 4];
     let mut i = 0usize;
     while i < 4 {
-        let (_, ndiv) = locked_nafll_request(regs, NAFLLS[i]).ok_or(NAFLLS[i])?;
-        ndivs[i] = ndiv;
+        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
+        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
+            return Err(NAFLLS[i]);
+        }
+        ndivs[i] = ramp_start_ndiv(regs, NAFLLS[i]).ok_or(NAFLLS[i])?;
         i += 1;
     }
     Ok(ndivs)
@@ -1175,8 +1172,9 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 
 /// Ramps the GPC with XBAR, NVD and SYS. Returns the GPC NDIV and whether the ramp arrived. `pending` says
 /// whether one of the four was left behind.
-/// Up needs all four locked and readable. Down can still move a verified GPC when a fabric clock
-/// cannot be read or moved.
+/// Up needs all four locked and readable. Down never waits for the three, so that a hot card always steps down:
+/// they go first, but if one cannot be read or moved, the GPC goes down all the same. That needs no lock, only the
+/// GPC's own request to start from, which is never raised here.
 fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
@@ -1188,11 +1186,7 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     let ndivs = locked_ndivs(regs);
     *pending = true;
     if to < from {
-        let Some(live) = (match ndivs {
-            Ok(ndivs) => Some(ndivs[3]),
-            Err(NAFLL_GPC) => None,
-            Err(_) => locked_nafll_request(regs, NAFLL_GPC).map(|(_, ndiv)| ndiv),
-        }) else {
+        let Some(live) = ramp_start_ndiv(regs, NAFLL_GPC) else {
             return (from, false);
         };
         if live < to {
@@ -4107,9 +4101,21 @@ mod tests {
         }
     }
 
+    /// A clock that lost its lock, also the GPC's own, does not keep a hot card from stepping down. Without a request
+    /// to start from, nothing is written, and the next tick tries again.
     #[test]
-    fn a_thermal_descent_requires_a_live_gpc_but_can_leave_the_fabric_pending() {
-        for bad_base in NAFLLS {
+    fn a_thermal_descent_needs_the_request_of_the_gpc_but_no_lock() {
+        let gpc_request = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
+        let unlocked = NAFLLS.map(|base| (base + NAFLL_OFF_CTRL, 0));
+        let no_start = [
+            0,
+            u32::from(MIN_IDLE_GPC_NDIV - 1) << 4,
+            0xbad0_0000 | (172 << 4),
+        ];
+        for (register, word) in unlocked
+            .into_iter()
+            .chain(no_start.map(|word| (gpc_request, word)))
+        {
             let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
             let P0BoostStatus::Boosted { mut saved, .. } =
                 boost_gv100_p0(&mut gpu, BOOT_VOLT_MAX_GPC_NDIV, |_| {})
@@ -4117,17 +4123,22 @@ mod tests {
                 panic!("expected boost");
             };
             gpu.0.regs.insert(THERM_TEMP_C, 82);
-            gpu.0.regs.insert(bad_base + NAFLL_OFF_CTRL, 0);
+            gpu.0.regs.insert(register, word);
             gpu.1.clear();
             let result = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
-            if bad_base == NAFLL_GPC {
-                assert_eq!(result, None);
-                assert!(gpu.1.is_empty());
+            if register == gpc_request {
+                assert_eq!((result, gpu.1.len()), (None, 0), "{word:#x}");
+                assert_eq!(saved.cur_gpc_ndiv, BOOT_VOLT_MAX_GPC_NDIV);
             } else {
-                assert_eq!(result, Some((82, ndiv_to_khz(HOT_GPC_NDIV))));
+                assert_eq!(
+                    result,
+                    Some((82, ndiv_to_khz(HOT_GPC_NDIV))),
+                    "{register:#x}"
+                );
                 assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
-                assert!(saved.fabric_pending);
+                assert!(gpu.1.iter().all(|&written| written == gpc_request));
             }
+            assert!(saved.fabric_pending);
         }
     }
 
@@ -4147,6 +4158,7 @@ mod tests {
             gpu.1.clear();
             thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
             assert_eq!(saved.cur_gpc_ndiv, expected);
+            assert!(saved.fabric_pending);
             assert_eq!(
                 gpu.1.iter().filter(|&&reg| reg == request).count(),
                 expected_writes
