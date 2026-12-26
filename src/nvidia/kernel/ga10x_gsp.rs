@@ -4035,6 +4035,8 @@ impl Ga10xGsp {
     /// `None` when it is not here.
     #[inline(never)]
     pub fn park_collect(&mut self, ticket: u32, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
+        // the queue may have moved on, or room come, since the caller's last look
+        self.park_over(ticket);
         Some(match self.parked.take(ticket)? {
             fw::Parked::Answered { result, len, .. } => {
                 let n = len.min(rx.len());
@@ -4047,8 +4049,8 @@ impl Ga10xGsp {
                     Err(ENODEV)
                 } else if now_ns() < deadline_ns {
                     Err(EIO)
-                } else if self.next_is_post() == Some(true) {
-                    // no timeout of GSP-RM: its reply may be behind the post
+                } else if !self.posted_room() && self.next_is_post() == Some(true) {
+                    // no timeout of GSP-RM: its reply may be behind the post that could not be read
                     Err(self.no_posted_room(function, seq))
                 } else {
                     self.rpc_timed_out();
@@ -7833,6 +7835,40 @@ fn a_parked_reply_behind_a_post_without_room_is_no_timeout() {
         let last = core::iter::from_fn(|| gsp.take_posted_event()).last().unwrap();
         assert_eq!((last.client, last.event), (2, 0x100));
     });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A post that comes after the last look and has room is read: it neither hides a timeout of GSP-RM nor the reply behind.
+#[cfg(test)]
+#[test]
+fn a_late_post_with_room_does_not_end_a_parked_request() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_clock_advance(ns: u64);
+    }
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    let post = test_post_event_payload(2, 0x100);
+    let ended: [(&[(u32, &[u8])], _, _); 2] = [
+        (&[(function::EVENT_POST_EVENT, &post)], Err(ETIMEDOUT), 1),
+        (&[(function::EVENT_POST_EVENT, &post), (control, &[2; 8])], Ok((0, 8)), 0),
+    ];
+    for (replies, result, timeouts) in ended {
+        with_test_rm_replies(replies, |gsp| {
+            let late = gsp.test_replies_written(0);
+            gsp.rpc_seq = 1;
+            let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+            assert!(gsp.park_over(ticket));
+            gsp.test_replies_written(late);
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(result));
+            assert_eq!(gsp.test_parked(), (false, true, timeouts));
+            assert_eq!(gsp.take_posted_event().map(|e| (e.client, e.event)), Some((2, 0x100)));
+        });
+    }
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
 }

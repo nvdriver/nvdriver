@@ -667,7 +667,8 @@ Existing entries keep their original numbers.
   takes the reply in place of sending. The list holds one control, `0x2080a0d1`. A control may join it only if
   stock takes the read lock for it and no host state or kept answer follows its reply. A request is never sent twice:
   when its reply is lost, or its object is on another GPU by then, the control fails. An object with the same handle,
-  made on the same GPU during the wait, gets the reply.
+  made on the same GPU during the wait, gets the reply. The file's owner and its access to GPUs are those from before
+  the wait, as in SD-278.
   One request per GPU waits this way; others wait under the lock, as do all on the R620 firmware interface and with
   `gtt_evict_mapped=1`.
 - **Why:** each Vulkan process sends `0x2080a0d1` ten times a second. On one GA102 it made up 40 % of the time that the
