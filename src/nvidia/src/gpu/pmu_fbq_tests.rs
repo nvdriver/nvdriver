@@ -5230,14 +5230,21 @@ fn receive_rejects_invalid_queue_index_without_advancing_tail_or_replaying() {
 #[test]
 fn failed_third_head_read_or_tail_store_preserves_sequence_bookkeeping() {
     for (fault, want) in [
-        (Ok(u32::MAX), INVALID_STATE),
-        (Err(NvStatus(0x999)), NvStatus(0x999)),
+        (Some(Ok(u32::MAX)), INVALID_STATE),
+        (Some(Err(NvStatus(0x999))), NvStatus(0x999)),
+        (None, NvStatus(0x999)),
     ] {
         let (mut model, mut transport) = ready();
         model.replies.push((1, 1, 1, 0, 0, 0, 4));
-        model
-            .read_overrides
-            .extend([(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, fault)]);
+        if let Some(third_head) = fault {
+            model.read_overrides.extend([
+                (MSGQ_HEAD, Ok(2)),
+                (MSGQ_HEAD, Ok(2)),
+                (MSGQ_HEAD, third_head),
+            ]);
+        } else {
+            model.fail_tail_write = true;
+        }
         let mut rpc = [0u8; 0x18];
         rpc[1] = pmu_volt::UNIT_VOLT;
         rpc[2] = pmu_volt::FUNC_VOLT_SET_VOLTAGE;
@@ -5348,31 +5355,4 @@ fn publish_rejects_a_discordant_occupied_or_out_of_range_command_head() {
     );
     assert_eq!(model.element(0), low0.as_slice());
     assert_eq!(model.registers[&HPQ_HEAD], ELEMENTS);
-}
-
-#[test]
-fn failed_msgq_tail_store_preserves_bookkeeping_for_voltage_reply() {
-    let (mut model, mut transport) = ready();
-    model.replies.push((1, 1, 1, 0, 0, 0, 4));
-    model.fail_tail_write = true;
-    let mut rpc = [0u8; 0x18];
-    rpc[1] = pmu_volt::UNIT_VOLT;
-    rpc[2] = pmu_volt::FUNC_VOLT_SET_VOLTAGE;
-    assert_eq!(
-        transport.execute(&mut model, &mut rpc),
-        Err(NvStatus(0x999))
-    );
-    assert_eq!(model.registers[&MSGQ_TAIL], 1);
-    assert!(transport.has_unretired_voltage_set());
-    assert_eq!(
-        (transport.next_number, transport.irregular_messages),
-        (1, 0)
-    );
-
-    assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
-    assert!(!transport.has_unretired_voltage_set());
-    assert_eq!(
-        (transport.next_number, transport.irregular_messages),
-        (2, 0)
-    );
 }

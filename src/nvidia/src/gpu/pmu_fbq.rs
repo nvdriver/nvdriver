@@ -1173,10 +1173,7 @@ impl Transport {
             if position >= ELEMENTS || position != tail {
                 return Err(INVALID_STATE);
             }
-            let head = io.read32(MSGQ_HEAD)?;
-            if head >= ELEMENTS || head == position {
-                return Err(INVALID_STATE);
-            }
+            Self::check_msgq_head_nonempty(io, position)?;
             let mut element = [0u8; MESSAGE_ELEMENT as usize];
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
@@ -1213,12 +1210,8 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
-                match io.read32(MSGQ_HEAD) {
-                    Ok(head) if head < ELEMENTS && head != position => Ok(()),
-                    Ok(_) => Err(INVALID_STATE),
-                    Err(status) => Err(status),
-                }
-                .map_err(|status| self.keep_queued(before, status))?;
+                Self::check_msgq_head_nonempty(io, position)
+                    .map_err(|status| self.keep_queued(before, status))?;
             }
             // Byte by byte through opaque values: the kernel module cannot
             // call the compiler's copy routine.
@@ -1352,6 +1345,14 @@ impl Transport {
             io.surface_read(source, target)?;
             Ok(ReplyCopy::CallerFull)
         }
+    }
+
+    fn check_msgq_head_nonempty<S: Io>(io: &mut S, position: u32) -> Result<(), NvStatus> {
+        let head = io.read32(MSGQ_HEAD)?;
+        if head >= ELEMENTS || head == position {
+            return Err(INVALID_STATE);
+        }
+        Ok(())
     }
 
     /// Stock divergence SD-36: the message is still queued after a failed check or store of its
