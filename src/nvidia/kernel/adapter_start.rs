@@ -2172,7 +2172,7 @@ pub(crate) fn run_generic_pcie_gen_stage<R: nv_rs_core::gpu::registers::Register
     let mut pending_pcie_restore =
         try_restore_pending_legacy_pcie(lease, pci, io, &mut delay_us)?;
     let req_gen = effective_force_pcie_gen(pci);
-    if req_gen < 2 || !lease.reserve_legacy_pcie_slot() {
+    if req_gen < 2 || !lease.reserve_legacy_pcie_slot()? {
         return Ok(None);
     }
     let outcome = apply_opt_in_pcie_gen_override_with_req_gen(
@@ -2260,7 +2260,7 @@ fn run_legacy_pcie_gen_stage(
     if req_gen < 2 {
         return Ok(());
     }
-    if !lease.reserve_legacy_pcie_slot() {
+    if !lease.reserve_legacy_pcie_slot()? {
         return Ok(());
     }
     let outcome =
