@@ -24,7 +24,7 @@ Verify the index before exploring or editing:
 gitnexus status
 ```
 
-If no index exists yet (or it is stale after switching branches/commits), build or refresh it without modifying `AGENTS.md`/`CLAUDE.md`:
+If no index exists yet (or it is stale after switching branches/commits), build or refresh it without modifying `AGENTS.md`/`GEMINI.md`/`CLAUDE.md`:
 
 ```bash
 gitnexus analyze --index-only
