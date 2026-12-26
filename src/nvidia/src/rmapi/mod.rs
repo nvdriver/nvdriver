@@ -35,6 +35,7 @@ pub mod ctrl_ext6;
 pub mod ctrl_ext7;
 pub mod ctrl_ext8;
 pub mod ctrl_ext9;
+pub mod disp_sw;
 pub mod escape;
 pub mod event;
 pub mod gpu;

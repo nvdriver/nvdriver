@@ -19,9 +19,17 @@ machine as in the next section.
   on `NVIDIA GeForce GTX 1070/PCIe/SSE2`, but OpenGL allocated no 3D object and drew nothing, and `vkCreateDevice` returned
   `VK_ERROR_INITIALIZATION_FAILED`. The only refused call that stock accepts was `RM_MAP_MEMORY` of a 4 KiB page of video
   memory: Pascal had only a fixed BAR1 map.
-- **Next step, in the commit after it:** BAR1 above 64 MiB is mapped on demand on Pascal
-  (`docs/STOCK_DIVERGENCES.md`, SD-282), for user and kernel clients.
-- **Offline:** RM API tests 1332 pass, kernel unit tests 1072 pass, clippy clean.
+- **BAR1:** above 64 MiB it is mapped on demand on Pascal (`docs/STOCK_DIVERGENCES.md`, SD-282), for user and kernel
+  clients.
+- **Second hardware run (0b358921):** `RM_MAP_MEMORY` works and OpenGL makes all its objects, but its first commands never
+  complete, freeing the graphics channel takes 4 seconds, and after that runlist 0 stays pending and the module cannot be
+  unloaded. A register dump showed PBDMA 0 stopped with `INTR_0` bit 23 (DEVICE) and methods of a `0x9072` object on
+  subchannel 6 (`0x104`, `0x108`): such software methods are for the driver to run, and nothing did.
+- **Next step, in the commit after it:** `0x9072` objects exist and their methods run
+  (`src/nvidia/src/fifo/sw_method.rs`, `src/nvidia/src/rmapi/disp_sw.rs`, SD-283). PFIFO's stall interrupt is on for them
+  on GP102, GP104, GP106 and GP107 (`gp102_events` bit 2, on by default), and the waits for a preempt or a runlist update
+  take them too, because they hold the lock that the interrupt thread needs.
+- **Offline:** core tests 5517 pass, kernel unit tests 1074 pass, clippy clean.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 

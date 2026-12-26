@@ -9,6 +9,8 @@ use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::fifo::init::{pbdma_count, PBDMA_COUNT_REG};
+use nv_rs_core::fifo::sw_method;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gp100_cold_post;
@@ -1927,6 +1929,8 @@ pub struct LiveEngine {
     pub ce_topo_hw_dirty: bool,
     /// One bit per 12-bit TSG id: remembering a timeout must not allocate during teardown.
     preempt_overdue: [u8; 4096 / 8],
+    /// Software methods taken from the PBDMAs ([`Self::take_sw_methods`]) that `rmapi_node::run_sw_methods` runs.
+    pub(crate) sw_methods: sw_method::Backlog,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -2197,6 +2201,7 @@ impl LiveEngine {
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
             preempt_overdue: [0; 4096 / 8],
+            sw_methods: sw_method::Backlog::new(),
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -6583,15 +6588,76 @@ impl LiveEngine {
         let (byte, bit) = Self::preempt_bit(group);
         let overdue = self.preempt_overdue[byte] & bit != 0;
         let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
+        let mut taken = false;
         let st = wait_while(timeout_us.unwrap_or(default), || {
+            // As in `wait_for_pfifo_1us`; these rounds get longer.
+            taken |= self.take_sw_methods();
             self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
         });
+        self.run_taken_sw_methods_later(taken);
         if st == status::OK {
             self.preempt_overdue[byte] &= !bit;
         } else if st == status::TIMEOUT && timeout_us.is_none() {
             self.preempt_overdue[byte] |= bit;
         }
         st
+    }
+
+    /// Takes the software methods that stop a PBDMA of a GP102 to GP108 out of it, so that its channel goes on
+    /// ([`sw_method::take`]). True when there were some.
+    ///
+    /// The interrupt thread does this with [`crate::rmapi_node::run_sw_methods`], but it needs the node lock: a wait for
+    /// PFIFO that holds the lock has to call this itself.
+    pub(crate) fn take_sw_methods(&mut self) -> bool {
+        if !self.has_gp107_graphics() {
+            return false;
+        }
+        let count = self.read_pri_register(PBDMA_COUNT_REG).map_or(0, pbdma_count);
+        let mut taken = false;
+        for pbdma in 0..count {
+            if self.sw_methods.is_full() {
+                break;
+            }
+            if let Ok(Some(batch)) = sw_method::take(self, pbdma) {
+                self.sw_methods.push(batch);
+                taken = true;
+            }
+        }
+        taken
+    }
+
+    /// One microsecond of a wait for PFIFO, which does not get on while a PBDMA waits for the driver. True when this
+    /// `round` took software methods.
+    fn wait_for_pfifo_1us(&mut self, round: u32) -> bool {
+        // SAFETY: only delays the calling thread.
+        unsafe { nv_rs_os_busy_us(1) };
+        round % 64 == 63 && self.take_sw_methods()
+    }
+
+    /// Waits until PFIFO has taken over the runlist it was given.
+    fn wait_runlist_update(&mut self, runlist: u32) -> Result<(), NvStatus> {
+        let reg = 0x2284u64 + 8 * u64::from(runlist);
+        let pci = self.pci;
+        let (mut round, mut taken) = (0, false);
+        let waited = runlist_wait_loop(
+            || pci_read32_checked(pci, reg),
+            || {
+                taken |= self.wait_for_pfifo_1us(round);
+                round += 1;
+            },
+        );
+        self.run_taken_sw_methods_later(taken);
+        waited
+    }
+
+    /// Has the deferred worker run the methods that a wait under the node lock took.
+    fn run_taken_sw_methods_later(&self, taken: bool) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if taken {
+            crate::gp102_events::defer_service(self.pci);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = taken;
     }
 
     fn preempt_bit(group: u32) -> (usize, u8) {
@@ -6738,6 +6804,7 @@ impl LiveEngine {
         if nv_rs_core::fifo::init::clear_pending_pbdma_interrupts(
             &mut &*self,
             self.arch_mode.fixed_pbdma_count(),
+            if self.has_gp107_graphics() { PPBDMA_INTR_0_DEVICE } else { 0 },
             // `rd32` gives 0 for a failed read, which here would be a count of no PBDMAs. All ones
             // ends the walk, and the summary bits in 0x2100 then stay unacknowledged.
             |eng, offset| eng.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX),
@@ -8470,15 +8537,15 @@ impl LiveEngine {
             st
         }
     }
-    fn wait_teardown_mask_clear(&self, reg: u64, mask: u32) -> bool {
-        for _ in 0..50_000 {
+    fn wait_teardown_mask_clear(&mut self, reg: u64, mask: u32) -> bool {
+        for round in 0..50_000 {
             let Some(value) = self.read_pri_register(reg as u32) else {
                 return false;
             };
             if value & mask == 0 {
                 return true;
             }
-            unsafe { nv_rs_os_busy_us(1) };
+            self.wait_for_pfifo_1us(round);
         }
         false
     }
@@ -8525,7 +8592,8 @@ impl LiveEngine {
             }
             // 2. Preempt all TSGs ever scheduled (`_nv040364rm` + `_nv028338rm`:
             //    write `0x2634 = 0x0100_0000 | tsg`, poll `0x2634 & (1 << 20) == 0`).
-            for &entry in self.tracked_tsgs.as_slice() {
+            for index in 0..self.tracked_tsgs.len() {
+                let entry = self.tracked_tsgs.as_slice()[index];
                 let Some(command) = entry.preempt_command else { continue };
                 if !self.arch_mode.is_pascal() && matches!(entry.runlist, 1..=5) {
                     continue;
@@ -9894,6 +9962,7 @@ impl LiveEngine {
         self.method_bufs.clear_and_free();
         self.raw_method_bufs.clear_and_free();
         nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
+        self.sw_methods.clear();
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram_bytes);
         self.vram_floor = floor;
@@ -10584,6 +10653,34 @@ impl LiveEngine {
         }
     }
 
+    /// Queues an error of the channel with this instance block for the deferred RC worker (`rc_recover_by_instance`: error
+    /// notifier, channel or TSG disabled). False when its ring has no room; it then polls the interrupts again.
+    fn queue_rc(&self, instance: u64, xid: u32, info: [u32; 3]) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if instance != 0 && self.gpu_id != 0 {
+            // SAFETY: the C ring has a lock of its own, and both calls take values only.
+            unsafe {
+                let epoch = nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true);
+                if epoch == 0 {
+                    return false;
+                }
+                let (gpu, generation) = (self.gpu_id, self.runtime_gen);
+                nv_rs_rmapi_schedule_pgraph_rc_fault(
+                    gpu, generation, instance, xid, info[0], info[1], info[2], epoch,
+                );
+            }
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (instance, xid, info);
+        true
+    }
+
+    /// Stops the channel with this instance block for a software method that stock refuses too.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn queue_sw_method_rc(&self, instance: u64) {
+        let _ = self.queue_rc(instance, XID_PBDMA_ERROR, [0; 3]);
+    }
+
     /// Maxwell and Pascal MMU faults: `NV_PFIFO_INTR_0` bit 28 with the faulting units in `0x259c` and
     /// each unit's record at `0x2800 + unit * 0x10` (INST: pointer `27:0` in 4 KiB units, VA_LO, VA_HI,
     /// INFO). Stock 580.178.04 `_nv027958rm` [A] reads `0x2100`, tests bit 28, then walks the 32 unit
@@ -10623,28 +10720,10 @@ impl LiveEngine {
                 continue;
             };
             let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
-            #[cfg(not(nv_rs_edu_guest))]
-            if inst_ptr != 0 && self.gpu_id != 0 {
-                let epoch = unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
-                if epoch == 0 {
-                    continue;
-                }
-                unsafe {
-                    nv_rs_rmapi_schedule_pgraph_rc_fault(
-                        self.gpu_id,
-                        self.runtime_gen,
-                        inst_ptr,
-                        nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
-                        va_hi,
-                        va_lo,
-                        info,
-                        epoch,
-                    );
-                }
+            let xid = nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+            if self.queue_rc(inst_ptr, xid, [va_hi, va_lo, info]) {
+                queued |= 1 << unit;
             }
-            #[cfg(nv_rs_edu_guest)]
-            let _ = (inst_ptr, va_lo, va_hi, info);
-            queued |= 1 << unit;
         }
         if queued != 0 {
             let _ = self.write_pascal_register(0x259c, queued);
@@ -12085,6 +12164,7 @@ impl Engine for LiveEngine {
 
     fn channel_retired(&mut self, _gpu: u32, channel: u32) {
         self.release_encoder_sched_hold(channel);
+        self.sw_methods.drop_channel(channel);
     }
 
     fn unbind(&mut self, _gpu: u32, channel: u32) -> NvStatus {
@@ -12136,19 +12216,12 @@ impl Engine for LiveEngine {
         if !self.runlist_pending[rl][0] && !self.runlist_pending[rl][1] {
             return status::OK;
         }
-        let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
-        let mut waited = runlist_wait_loop(
-            || self.pci_read32_checked(eng_rl_reg),
-            || unsafe { nv_rs_os_busy_us(1) },
-        );
+        let mut waited = self.wait_runlist_update(runlist);
         if waited == Err(status::TIMEOUT)
             && self.has_gp107_graphics()
             && self.ack_pfifo_sched_error()
         {
-            waited = runlist_wait_loop(
-                || self.pci_read32_checked(eng_rl_reg),
-                || unsafe { nv_rs_os_busy_us(1) },
-            );
+            waited = self.wait_runlist_update(runlist);
         }
         match waited {
             Ok(()) => {
@@ -19745,6 +19818,86 @@ mod tests {
             eng.video_notify_write(0x100, u64::MAX, 1, &[1]),
             status::INVALID_ARGUMENT
         );
+        eng.clear_and_free();
+    }
+
+    /// A GP104 with four PBDMAs, of which PBDMA 1 waits with `SET_OBJECT` of channel 9 on subchannel 5.
+    fn engine_with_a_software_method(mock: &MockPraminGuard) -> LiveEngine {
+        let regs = [
+            (0x2004, 4),
+            (0x2100, 0x2000_0000),
+            (0x259c, 0),
+            (0x4_0108, 0),
+            (0x4_2108, 0x0080_0000),
+            (0x4_4108, 0),
+            (0x4_6108, 0),
+            (0x4_2120, 0x2009),
+            (0x4_20c0, 0x8005_0001),
+            (0x4_20c4, 0x9072),
+            (0x4_20c8, 0),
+            (0x4_20d0, 0),
+            (0x4_20d8, 0),
+        ];
+        let mut eng = pascal_engine_with_mmu_fault(mock, &regs);
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
+        eng
+    }
+
+    /// The hardware takes back the interrupt of PBDMA 1 as soon as it is written.
+    fn software_method_is_taken_when_written() {
+        MOCK_PRAMIN.with(|m| {
+            m.borrow_mut().as_mut().unwrap().read_seq.insert(0x4_2108, [0x0080_0000].into());
+        });
+        set_reg(0x4_2108, 0);
+    }
+
+    #[test]
+    fn software_methods_wait_for_the_node_and_only_their_channel_forgets_them() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = engine_with_a_software_method(&mock);
+        // The clear of all PFIFO interrupts does not lose the method: its channel would go on without it.
+        eng.service_interrupts();
+        assert!(mock_writes_to(0x4_2108).is_empty());
+        for retired in [8, 9] {
+            software_method_is_taken_when_written();
+            assert!(eng.take_sw_methods());
+            assert!(!eng.take_sw_methods());
+            Engine::channel_retired(&mut eng, 0x100, retired);
+            let batch = eng.sw_methods.pop().unwrap();
+            assert_eq!(batch.methods().count(), usize::from(retired != 9));
+            assert!(eng.sw_methods.pop().is_none());
+        }
+        assert_eq!(mock_writes_to(0x4_20c0), [0x8040_0008; 2]);
+        assert_eq!(mock_writes_to(0x4_2108), [0x0080_0000; 2]);
+        // Another chip's methods stay where they are: nothing runs them.
+        eng.gp107_graphics = None;
+        set_reg(0x4_2108, 0x0080_0000);
+        assert!(!eng.take_sw_methods());
+        eng.clear_and_free();
+    }
+
+    /// PFIFO finishes neither a preempt nor a runlist update while a PBDMA waits for the driver, and both are waited for
+    /// with the lock that the interrupt thread needs.
+    #[test]
+    fn waits_for_pfifo_take_the_software_methods() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = engine_with_a_software_method(&mock);
+        software_method_is_taken_when_written();
+        set_reg(TSG_PREEMPT_REG, 0);
+        assert_eq!(eng.maxwell_wait_preempt(3, None), status::OK);
+        assert_eq!(eng.sw_methods.pop().unwrap().channel, 9);
+        software_method_is_taken_when_written();
+        eng.runlist_pending[0] = [true, false];
+        MOCK_PRAMIN.with(|m| {
+            let busy = std::iter::repeat_n(1 << 20, 100).collect();
+            m.borrow_mut().as_mut().unwrap().read_seq.insert(0x2284, busy);
+        });
+        set_reg(0x2284, 0);
+        assert_eq!(Engine::runlist_wait(&mut eng, 0x100, 0), status::OK);
+        assert_eq!(eng.sw_methods.pop().unwrap().channel, 9);
         eng.clear_and_free();
     }
 

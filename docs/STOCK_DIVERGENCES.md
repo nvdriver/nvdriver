@@ -4209,3 +4209,16 @@ a new entry starts at SD-26.
   than the aperture, or a stray write below 64 MiB of BAR1 changes video memory instead of faulting.
 - **Code:** `src/nvidia/src/gpu/legacy_hal.rs` (`Bar1VramSpan::STATIC_END`, comment `stock divergence SD-282`).
 - **Status:** open.
+
+### SD-283: OpenGL's vertical blank objects do not wait for the vertical blank
+
+- **Stock:** a `GF100_DISP_SW` object (`0x9072`) writes its notification, or releases its semaphore, at the next vertical
+  blank of its head, the semaphore only every so many of them (`SET_SWAP_INTERVAL`, `0x1b10`). It does so at once for a
+  head without vertical blank interrupts (`_nv041457rm`).
+- **nvdriver:** does so at once for every head.
+- **Why:** the vertical blank interrupt of a Pascal head has no service that these objects could wait for.
+- **Stock's likely reason:** an OpenGL program that draws on the screen itself shows a new frame without tearing, and
+  not more often than the monitor does.
+- **Suspect it when:** such a program tears or runs faster than the monitor's refresh rate with a swap interval of 1.
+- **Code:** `src/nvidia/src/rmapi/disp_sw.rs` (comment `stock divergence SD-283`).
+- **Status:** open.

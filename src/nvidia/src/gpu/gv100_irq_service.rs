@@ -852,6 +852,8 @@ pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
+/// `NV_PPBDMA_INTR_EN_0(0)` (`0x04010c`, stride `0x2000`): which bits of `INTR_0` PFIFO reports.
+pub const PPBDMA_INTR_EN_0_BASE: u32 = 0x0004_010c;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
 pub const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
 /// `NV_PPBDMA_INTR_0_CLEAR_FAULTED_ERROR` (bit 20, GV100). On Pascal the bit is `XBARCONNECT`.
@@ -859,10 +861,11 @@ const PPBDMA_INTR_0_CLEAR_FAULTED_ERROR: u32 = 0x0010_0000;
 /// `NV_PPBDMA_INTR_0_METHOD` (bit 21) and `NV_PPBDMA_INTR_0_SEMAPHORE` (bit 25): the host cannot
 /// execute the method in slot 0.
 const PPBDMA_INTR_0_METHOD_OR_SEMAPHORE: u32 = 0x0220_0000;
-/// `NV_PPBDMA_METHOD0(0)` (`0x0400c0`, stride `0x2000`). `NV_PPBDMA_DATA0` follows it.
-const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
-/// A valid host NOP: the word that stock writes over a method that failed (`_nv027740rm`).
-const PPBDMA_METHOD_NOP: u32 = 0x8040_0008;
+/// `NV_PPBDMA_METHOD0(0)` (`0x0400c0`, stride `0x2000`). `NV_PPBDMA_DATA0` follows it, then `METHOD1` to `DATA3`.
+pub(crate) const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
+/// A valid host NOP: the word that stock writes over a method that failed or that the driver has executed
+/// (`_nv027740rm`).
+pub(crate) const PPBDMA_METHOD_NOP: u32 = 0x8040_0008;
 /// `NV_PPBDMA_CHANNEL(0)` (`0x040120`, stride `0x2000`, GV100 `dev_pbdma.ref`): bits `11:0` = active `CHID`.
 pub const PPBDMA_CHANNEL_BASE: u32 = 0x0004_0120;
 /// `NV_PPBDMA_INTR_1(0)` (`0x040148`, stride `0x2000`).

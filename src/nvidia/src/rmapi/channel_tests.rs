@@ -43,6 +43,8 @@ use std::{
 
 #[path = "channel_model_tests.rs"]
 mod channel_model_tests;
+#[path = "disp_sw_tests.rs"]
+mod disp_sw_tests;
 
 type Node = ControlNode<8, 256>;
 
@@ -282,6 +284,25 @@ impl Engine for RecordingEngine {
             "map-default-sysmem {pages:x} {start:x} {count:x} ro={}",
             u8::from(read_only)
         ));
+        status::OK
+    }
+    fn map_space_sysmem(
+        &mut self,
+        _: u32,
+        pdb: u64,
+        va: u64,
+        pages: OsToken,
+        start: u64,
+        count: u64,
+    ) -> NvStatus {
+        self.log.push(format!(
+            "map-space-sysmem {pdb:x} {va:x} {pages:x} {start:x} {count:x}"
+        ));
+        status::OK
+    }
+    fn unmap_space(&mut self, _: u32, pdb: u64, va: u64, size: u64) -> NvStatus {
+        self.log
+            .push(format!("unmap-space {pdb:x} {va:x} {size:x}"));
         status::OK
     }
     fn dummy_page(&mut self, _: u32) -> Option<u64> {

@@ -2213,37 +2213,92 @@ struct XidNotification {
     engine_type: u16,
 }
 
-impl XidNotification {
-    fn writes(self) -> [(u64, u32, usize); 5] {
-        image::notification(0, self.time, self.code, self.engine_type, 0xffff)
+impl Notifier {
+    /// `size` bytes at `base` of the memory object `memory`. `None` when that is neither pages nor one piece of
+    /// video memory.
+    pub(super) fn new(memory: u32, backing: Backing, base: u64, size: u64) -> Option<Self> {
+        let (pages, video, kernel_mapped, base) = match backing {
+            Backing::System {
+                pages,
+                kernel_mapped,
+                ..
+            } => (pages, None, kernel_mapped, base),
+            Backing::Video {
+                offset,
+                scatter_id: 0,
+                ..
+            } => (0, Some(offset + base), false, 0),
+            _ => return None,
+        };
+        Some(Self {
+            memory,
+            pages,
+            video,
+            size,
+            kernel_mapped,
+            base,
+        })
     }
 
-    fn write(self, os: &mut dyn OsMemory, gpu: u32, notifier: Notifier) -> NvStatus {
-        // The record has to fit the notifier's window (its callers check this too).
-        if NOTIFICATION_BYTES > notifier.size {
-            return status::INVALID_LIMIT;
-        }
-        let Some(mapped) = notifier.base.checked_add(notifier.size) else {
-            return status::INVALID_LIMIT;
+    /// Makes `writes` (offset in the notifier array, value, bytes), which are asked for once the memory can be
+    /// written. The first one that fails ends it.
+    pub(super) fn store<const W: usize>(
+        &self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        writes: impl FnOnce(&mut dyn Engine) -> [(u64, u32, usize); W],
+    ) -> NvStatus {
+        let Some(address) = self.video else {
+            return self.store_pages(os, gpu, || writes(engine));
         };
-        let temp_map = !notifier.kernel_mapped;
-        if temp_map {
-            if let Err(st) = os.kernel_map(gpu, notifier.pages, mapped) {
-                return st;
+        let mut result = engine.video_notify_begin(gpu, address, self.size);
+        if result != status::OK {
+            return result;
+        }
+        for (offset, value, bytes) in writes(engine) {
+            let value = value.to_le_bytes();
+            result = engine.video_notify_write(gpu, address, offset, &value[..bytes]);
+            if result != status::OK {
+                break;
             }
         }
+        engine.video_notify_end(gpu, address);
+        result
+    }
+
+    /// [`Self::store`] for a notifier in system memory.
+    fn store_pages<const W: usize>(
+        &self,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        writes: impl FnOnce() -> [(u64, u32, usize); W],
+    ) -> NvStatus {
+        let Some(mapped) = self.base.checked_add(self.size) else {
+            return status::INVALID_LIMIT;
+        };
+        let temp_map = !self.kernel_mapped;
+        if temp_map && let Err(st) = os.kernel_map(gpu, self.pages, mapped) {
+            return st;
+        }
         let mut result = status::OK;
-        for (offset, value, bytes) in self.writes() {
-            let offset = notifier.base + offset;
-            result = os.kernel_write(gpu, notifier.pages, offset, &value.to_le_bytes()[..bytes]);
+        for (offset, value, bytes) in writes() {
+            let value = value.to_le_bytes();
+            result = os.kernel_write(gpu, self.pages, self.base + offset, &value[..bytes]);
             if result != status::OK {
                 break;
             }
         }
         if temp_map {
-            os.kernel_unmap(gpu, notifier.pages);
+            os.kernel_unmap(gpu, self.pages);
         }
         result
+    }
+}
+
+impl XidNotification {
+    fn writes(self) -> [(u64, u32, usize); 5] {
+        image::notification(0, self.time, self.code, self.engine_type, 0xffff)
     }
 }
 
@@ -2276,6 +2331,8 @@ pub struct Channel {
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
+    /// ID of the last software object made on the channel, 0 before the first (`disp_sw::Table::add`).
+    pub last_sw_id: u16,
     /// Client memory object that holds USERD (0 once that object was freed: the channel
     /// keeps the frames, as the original's descriptor reference does), the framebuffer
     /// offset of that allocation, and the framebuffer address of the 512 bytes.
@@ -2359,6 +2416,11 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// The identity of its address space, as `DmaMapRecord::space_id` has it.
+    pub(super) fn space_identity(&self) -> u64 {
+        self.va_space_identity
+    }
+
     fn defer_enable_restore(&mut self) {
         self.enabled = false;
         self.enable_staged = false;
@@ -2907,7 +2969,7 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
-    fn channel_mut(&mut self, client: u32, handle: u32) -> Option<&mut Channel> {
+    pub(super) fn channel_mut(&mut self, client: u32, handle: u32) -> Option<&mut Channel> {
         self.channels.iter_mut().flatten().find(|channel| {
             !channel.retire_pending && channel.client == client && channel.handle == handle
         })
@@ -3305,35 +3367,8 @@ impl<A: RmAlloc> Table<A> {
                 return Err(status::NOT_SUPPORTED);
             }
         }
-        match memory.backing {
-            Backing::System {
-                pages,
-                kernel_mapped,
-                ..
-            } => Ok(Some(Notifier {
-                memory: handle,
-                pages,
-                video: None,
-                size,
-                kernel_mapped,
-                base,
-            })),
-            Backing::Video {
-                offset,
-                scatter_id: 0,
-                ..
-            } => Ok(Some(Notifier {
-                memory: handle,
-                pages: 0,
-                video: Some(offset + base),
-                size,
-                kernel_mapped: false,
-                base: 0,
-            })),
-            Backing::Video { .. } => Err(status::NOT_SUPPORTED),
-            // Virtual memory with a kernel-mapped DMA mapping is not established here.
-            _ => Ok(None),
-        }
+        // Virtual memory with a kernel-mapped DMA mapping is not established here.
+        Ok(Notifier::new(handle, memory.backing, base, size))
     }
 
     /// 0xc36f `NV_CHANNEL_ALLOC_PARAMS` (368 bytes). `owner_of` gives the isolation id of
@@ -3839,6 +3874,7 @@ impl<A: RmAlloc> Table<A> {
             notifier,
             pending_xid: None,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
+            last_sw_id: 0,
             userd_memory,
             internal_userd: userd_memory == 0,
             pascal_bar1_userd,
@@ -6092,50 +6128,25 @@ impl<A: RmAlloc> Table<A> {
         if (index + 1) * NOTIFICATION_BYTES > notifier.size {
             return status::OK;
         }
-        if let Some(address) = notifier.video {
-            if engine.video_notify_begin(channel.gpu, address, notifier.size) != status::OK {
-                return status::INVALID_STATE;
-            }
-            let time = engine.timestamp(channel.gpu);
-            let mut result = status::OK;
-            for (offset, value, bytes) in
-                image::notification(index * NOTIFICATION_BYTES, time, token, 0, 0xffff)
-            {
-                let value = value.to_le_bytes();
-                if engine.video_notify_write(channel.gpu, address, offset, &value[..bytes])
-                    != status::OK
-                {
-                    result = status::INVALID_STATE;
-                    break;
-                }
-            }
-            engine.video_notify_end(channel.gpu, address);
-            return result;
-        }
-        let temp_map = !notifier.kernel_mapped;
-        if temp_map
-            && os
-                .kernel_map(channel.gpu, notifier.pages, notifier.base + notifier.size)
-                .is_err()
-        {
-            return status::INVALID_STATE;
-        }
-        let time = engine.timestamp(channel.gpu);
-        let mut result = status::OK;
-        for (offset, value, bytes) in
+        // The closure borrows this and not `channel`, whose copy the compiler then never makes.
+        let gpu = channel.gpu;
+        let stored = notifier.store(engine, os, gpu, |engine| {
+            let time = engine.timestamp(gpu);
             image::notification(index * NOTIFICATION_BYTES, time, token, 0, 0xffff)
-        {
-            let value = value.to_le_bytes();
-            let offset = notifier.base + offset;
-            if os.kernel_write(channel.gpu, notifier.pages, offset, &value[..bytes]) != status::OK {
-                result = status::INVALID_STATE;
-                break;
-            }
+        });
+        if stored == status::OK {
+            status::OK
+        } else {
+            status::INVALID_STATE
         }
-        if temp_map {
-            os.kernel_unmap(channel.gpu, notifier.pages);
-        }
-        result
+    }
+
+    /// The channel of `gpu` with the ChID `id`.
+    pub(super) fn channel_by_id(&self, gpu: u32, id: u32) -> Option<&Channel> {
+        self.channels
+            .iter()
+            .flatten()
+            .find(|channel| !channel.retire_pending && channel.gpu == gpu && channel.id == id)
     }
 
     /// `(client, space)` of the channel whose instance block is at `address` on
@@ -6462,27 +6473,12 @@ impl<A: RmAlloc> Table<A> {
             if NOTIFICATION_BYTES > notifier.size {
                 continue;
             }
-            if let Some(address) = notifier.video {
-                if engine.video_notify_begin(gpu, address, notifier.size) == status::OK {
-                    let ok = xid.writes().into_iter().all(|(offset, value, bytes)| {
-                        engine.video_notify_write(
-                            gpu,
-                            address,
-                            offset,
-                            &value.to_le_bytes()[..bytes],
-                        ) == status::OK
-                    });
-                    engine.video_notify_end(gpu, address);
-                    if ok {
-                        notified = notified.saturating_add(1);
-                    }
-                }
-            } else {
-                let st = xid.write(os, gpu, notifier);
+            let st = notifier.store(engine, os, gpu, |_| xid.writes());
+            if notifier.video.is_none() {
                 ch.pending_xid = (st == status::BUSY_RETRY).then_some(xid);
-                if st == status::OK {
-                    notified = notified.saturating_add(1);
-                }
+            }
+            if st == status::OK {
+                notified = notified.saturating_add(1);
             }
         }
         Some((fault_chid, group_id, runlist, notified))
@@ -6491,7 +6487,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
         for ch in self.channels.iter_mut().flatten() {
             if let (Some(record), Some(notifier)) = (ch.pending_xid, ch.notifier) {
-                if record.write(os, ch.gpu, notifier) != status::BUSY_RETRY {
+                if notifier.store_pages(os, ch.gpu, || record.writes()) != status::BUSY_RETRY {
                     ch.pending_xid = None;
                 }
             }
@@ -8365,6 +8361,7 @@ mod unit_tests {
                 userd_pages: 0,
                 internal_userd: false,
                 pascal_bar1_userd: false,
+                last_sw_id: 0,
                 gpfifo: 0,
                 entries: 16,
                 roots: None,
@@ -8864,6 +8861,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+            last_sw_id: 0,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -10531,6 +10529,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+            last_sw_id: 0,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -10785,6 +10784,7 @@ mod unit_tests {
                 userd_memory: 0,
                 internal_userd: false,
                 pascal_bar1_userd: false,
+                last_sw_id: 0,
                 userd_base: 0,
                 userd: 0,
                 userd_aperture: Aperture::Video,
@@ -11051,6 +11051,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+            last_sw_id: 0,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -11146,6 +11147,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+            last_sw_id: 0,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -11516,6 +11518,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+            last_sw_id: 0,
             userd_base: 0,
             userd: 0x8100_0000,
             userd_aperture: Aperture::SystemCoherent,
@@ -11576,6 +11579,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+            last_sw_id: 0,
             userd_base: 0x88_0000,
             userd: 0x88_0000,
             userd_aperture: Aperture::Video,
@@ -11751,6 +11755,7 @@ mod unit_tests {
                     userd_memory: 0,
                     internal_userd: false,
                     pascal_bar1_userd: false,
+                    last_sw_id: 0,
                     userd_base: 0,
                     userd: 0,
                     userd_aperture: Aperture::Video,

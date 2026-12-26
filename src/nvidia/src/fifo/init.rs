@@ -151,6 +151,17 @@ pub const fn fixed_pbdma_count(chip: ChipId) -> Option<u32> {
     }
 }
 
+/// The number of PBDMAs in the word of [`PBDMA_COUNT_REG`].
+pub fn pbdma_count(config: u32) -> u32 {
+    // Stock masks the count word with 0xff; the low byte of a PRI error is part of the
+    // error code, not a count (stock divergence SD-80).
+    if is_pri_fault_word(config) {
+        0
+    } else {
+        (config & 0xff).min(MAX_PBDMAS)
+    }
+}
+
 /// A register read returned the bus-loss word `0xffff_ffff`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BusLost;
@@ -169,11 +180,14 @@ pub struct BusLost;
 /// that reads as a PRI error is not written back [O]: on a GTX 750 Ti (GM107), PBDMAs 2-13
 /// read `0xbad00100` and stock writes only PBDMAs 0 and 1.
 ///
+/// `keep` names the bits of `INTR_0` that have their own service and stay pending.
+///
 /// `rd32` and `wr32` access `io`, so callers whose reads borrow it shared and whose writes
 /// borrow it exclusively can both use the walk.
 pub fn clear_pending_pbdma_interrupts<T: ?Sized>(
     io: &mut T,
     fixed_count: Option<u32>,
+    keep: u32,
     rd32: impl Fn(&T, u32) -> u32,
     wr32: impl Fn(&mut T, u32, u32),
 ) -> Result<u32, BusLost> {
@@ -185,21 +199,15 @@ pub fn clear_pending_pbdma_interrupts<T: ?Sized>(
         Some(count) => count,
         None => read(io, PBDMA_COUNT_REG)?,
     };
-    // Stock masks the count word with 0xff; the low byte of a PRI error is part of the
-    // error code, not a count (stock divergence SD-80).
-    let count = if is_pri_fault_word(config) {
-        0
-    } else {
-        (config & 0xff).min(MAX_PBDMAS)
-    };
+    let count = pbdma_count(config);
     for index in 0..count {
         let base = 0x40000 + index * 0x2000;
         let intr_0 = read(io, base + 0x108)?;
         if is_pri_fault_word(intr_0) {
             return Ok(index);
         }
-        if intr_0 != 0 {
-            wr32(io, base + 0x108, intr_0);
+        if intr_0 & !keep != 0 {
+            wr32(io, base + 0x108, intr_0 & !keep);
         }
         let intr_1 = read(io, base + 0x148)?;
         if intr_1 != 0 && !is_pri_fault_word(intr_1) {
@@ -461,6 +469,7 @@ mod tests {
             clear_pending_pbdma_interrupts(
                 &mut (),
                 None,
+                0,
                 |_, offset| {
                     let mut regs = cell.borrow_mut();
                     regs.reads.push(offset);
@@ -516,6 +525,7 @@ mod tests {
         let result = clear_pending_pbdma_interrupts(
             &mut (),
             None,
+            0,
             |_, offset| {
                 reads.borrow_mut().push(offset);
                 match offset {
@@ -536,6 +546,25 @@ mod tests {
     }
 
     #[test]
+    fn a_pbdma_clear_leaves_the_bits_that_have_their_own_service() {
+        let writes = RefCell::new(Vec::new());
+        let intr_0 = [0x0080_0000, 0x0181_0000];
+        let result = clear_pending_pbdma_interrupts(
+            &mut (),
+            Some(2),
+            0x0080_0000,
+            |_, offset| match offset {
+                0x40108 => intr_0[0],
+                0x42108 => intr_0[1],
+                _ => 0,
+            },
+            |_, offset, value| writes.borrow_mut().push((offset, value)),
+        );
+        assert_eq!(result, Ok(2));
+        assert_eq!(*writes.borrow(), [(0x42108, 0x0101_0000)]);
+    }
+
+    #[test]
     fn a_pri_error_intr_0_ends_the_walk_without_a_write() {
         let mut regs = Pbdmas::new(14, 0x40);
         regs.intr_1 = Some(0);
@@ -545,6 +574,7 @@ mod tests {
             clear_pending_pbdma_interrupts(
                 &mut (),
                 None,
+                0,
                 |_, offset| {
                     let mut regs = cell.borrow_mut();
                     regs.reads.push(offset);
@@ -603,6 +633,7 @@ mod tests {
         let result = clear_pending_pbdma_interrupts(
             &mut (),
             fixed_pbdma_count(ChipId::Gm107),
+            0,
             |_, offset| {
                 reads.borrow_mut().push(offset);
                 0

@@ -1,5 +1,6 @@
 //! GTX 1080 Ti / GP102 engine interrupts for the Pascal runtime: the engines' non-stall interrupts
-//! as RM events, and prompt service of the PGRAPH stall interrupt. Pure decision logic over
+//! as RM events, and prompt service of the PGRAPH stall interrupt and of PFIFO's for software
+//! methods. Pure decision logic over
 //! [`Bar0`]; the kernel side (`kernel/gp102_events.rs`) owns the MSI vector, RM event posting,
 //! locks, and bring-up notes.
 //!
@@ -14,6 +15,12 @@
 //! - LCE `i` status `0x104410 + 0x80 * i`, bit 1 `NONBLOCKPIPE`, write 1 to clear; enable
 //!   `0x10440c + 0x80 * i` (`nvkm/engine/ce/gp100.c` `gp100_ce_intr`).
 //! - MSI re-arm `NV_XVE` `0x88704 = 0` (`nvkm/subdev/pci/gp100.c` `gp100_pci_msi_rearm`).
+
+use crate::fifo::init::{pbdma_count, PBDMA_COUNT_REG};
+use crate::fifo::load::INTERRUPT_ENABLE;
+use crate::gpu::gv100_irq_service::{
+    PFIFO_INTR_0_PBDMA_INTR, PPBDMA_INTR_0_DEVICE, PPBDMA_INTR_EN_0_BASE, PPBDMA_STRIDE,
+};
 
 pub const PMC_INTR_STALL: u32 = 0x100;
 pub const PMC_INTR_NONSTALL: u32 = 0x104;
@@ -61,6 +68,8 @@ pub const fn stall_requeue(requeues: u32) -> Option<u32> {
 pub mod mode {
     pub const NONSTALL: u32 = 1;
     pub const GR_STALL: u32 = 2;
+    /// PFIFO's stall interrupt for the software methods ([`crate::fifo::sw_method`]).
+    pub const SW_METHODS: u32 = 4;
 }
 
 /// Bring-up notes `0x4c47_03d0..0x4c47_03df` (separate from GP100's `0x4c47_03e0..0x4c47_03f0`).
@@ -382,6 +391,22 @@ pub fn clear_owned(io: &mut impl Bar0, nonstall: u32, stall: u32) {
     }
     if stall != 0 {
         io.wr(PMC_INTR_EN_CLEAR_STALL, stall);
+    }
+}
+
+/// Has PFIFO report a PBDMA that waits with a software method ([`mode::SW_METHODS`]), or no PBDMA any more. Nothing else of
+/// a PBDMA is reported: stock enables all (`0x4010c` = `0xfffff7ff`, `0x2140` = `0x7fffffff`), here only this one is serviced.
+pub fn report_sw_methods(io: &mut impl Bar0, on: bool) {
+    let count = pbdma_count(io.rd(PBDMA_COUNT_REG));
+    let enables = (0..count)
+        .map(|pbdma| PPBDMA_INTR_EN_0_BASE + pbdma * PPBDMA_STRIDE)
+        .map(|enable| (enable, PPBDMA_INTR_0_DEVICE))
+        .chain([(INTERRUPT_ENABLE, PFIFO_INTR_0_PBDMA_INTR)]);
+    for (enable, bit) in enables {
+        let word = io.rd(enable);
+        if !io.failed() && !super::gr_golden::is_pri_error(word) {
+            io.wr(enable, if on { word | bit } else { word & !bit });
+        }
     }
 }
 

@@ -1415,6 +1415,7 @@ pub fn clear_pfifo_pbdma_mmu_intrs<H: ScrubCeHw>(hw: &mut H) {
     if clear_pending_pbdma_interrupts(
         hw,
         fixed_count,
+        0,
         |hw, offset| hw.rd32(u64::from(offset)),
         |hw, offset, value| hw.wr32(u64::from(offset), value),
     )

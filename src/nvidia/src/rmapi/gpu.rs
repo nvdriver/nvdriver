@@ -70,6 +70,7 @@ use crate::rmapi::ctrl_ext6;
 use crate::rmapi::ctrl_ext7;
 use crate::rmapi::ctrl_ext8;
 use crate::rmapi::ctrl_ext9;
+use crate::rmapi::disp_sw;
 use crate::rmapi::event;
 use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
 use crate::rmapi::providers::bif::{self, Atomics};
@@ -105,7 +106,6 @@ pub const CLASS_NVFBC_SW_SESSION: u32 = 0xa0bd;
 pub const CLASS_GF100_TIMED_SEMAPHORE_SW: u32 = 0x9074;
 pub const CLASS_SUBDEVICE_DIAG: u32 = 0x208f;
 pub const CLASS_NV40_I2C: u32 = 0x402c;
-pub const CLASS_GF100_DISP_SF_USER: u32 = 0x9072;
 pub const CLASS_GF100_ZBC_CLEAR: u32 = 0x9096;
 pub const CLASS_MEMORY_MAPPER: u32 = 0x00fe;
 pub const CLASS_AMPERE_SMC_PARTITION_REF: u32 = 0xc637;
@@ -7606,6 +7606,9 @@ pub struct DmaMapRecord {
     /// True when `dma` is a `FLAG_SPARSE` virtual allocation (so freeing backing memory while
     /// `dma` remains live restores sparse PTEs).
     pub dma_sparse: bool,
+    /// The offset of `va` in the memory, when the client asked for a kernel mapping too
+    /// ([`memory::MAP_DMA_KERNEL_MAPPING`]).
+    pub kernel_offset: Option<u64>,
 }
 
 /// The DMA-map records a new map is checked against ([`GpuClasses::dma_maps_meeting`]).
@@ -8196,6 +8199,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub memory: memory::Table<A>,
     /// Channel groups, context shares, channels and engine objects (`rmapi::channel`).
     pub channels: channel::Table<A>,
+    /// The objects of class 0x9072 on channels that this driver runs itself (`rmapi::disp_sw`).
+    pub(super) disp_sw: disp_sw::Table<A>,
     /// OS event records and registered events (`rmapi::event`).
     pub events: event::Table<A>,
     /// RM User Shared Data buffers of GPUs run by GSP-RM 615 and the `0xde` objects mapping them (`rmapi::rusd`).
@@ -8353,6 +8358,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             next_semsurf_id: 1,
             memory: memory::Table::new(),
             channels: channel::Table::new_in(),
+            disp_sw: disp_sw::Table::new(),
             events: event::Table::new(),
             rusd: rusd::Table::new(),
             control_userspace_major: None,
@@ -11738,6 +11744,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 hw_mapped: false,
                 mem_mapper_cleanup: false,
                 dma_sparse: false,
+                kernel_offset: None,
             })
             .is_none()
         {
@@ -12233,11 +12240,50 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 DmaMapRecord {
                     va: rec.va.saturating_add(size),
                     size: rec.size.saturating_sub(size),
+                    kernel_offset: rec.kernel_offset.map(|offset| offset + size),
                     ..rec
                 },
             );
         }
         Some((rec, removed_full))
+    }
+    /// The memory behind `bytes` bytes at `va` of a space for the software methods, which find it through the client's DMA
+    /// mapping. `None` without a mapping that has all of it; `Some(None)` when the kernel cannot write there: the client
+    /// did not ask for a kernel mapping (stock then only logs an assertion), or the video memory is not in one piece.
+    pub(super) fn kernel_mapping(
+        &self,
+        gpu: u32,
+        space_id: u64,
+        va: u64,
+        bytes: u64,
+    ) -> Option<Option<channel::Notifier>> {
+        let end = va.checked_add(bytes)?;
+        let has_all = |slot: usize| {
+            self.dma_maps.get(slot).is_some_and(|rec| {
+                !rec.pending_cleanup
+                    && rec.gpu == gpu
+                    && rec.space_id == space_id
+                    && rec.va <= va
+                    && end <= rec.va.saturating_add(rec.size)
+            })
+        };
+        let slot = if self.dma_maps_by_sid.is_active() {
+            let (k0, k1) = memory::space_sid_key(gpu, space_id);
+            self.dma_maps_by_sid.find(k0, k1, has_all)
+        } else {
+            (0..self.dma_maps.len()).find(|&slot| has_all(slot))
+        }?;
+        let rec = self.dma_maps.get(slot)?;
+        let (Some(offset), Some(backing)) = (rec.kernel_offset, rec.phys_backing) else {
+            return Some(None);
+        };
+        let base = offset + (va - rec.va);
+        Some(channel::Notifier::new(
+            rec.resolved_mem,
+            backing,
+            base,
+            bytes,
+        ))
     }
     pub fn take_dma_map(
         &mut self,
@@ -14128,6 +14174,47 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         result
     }
 
+    /// 0x9072 under a channel (`_nv026072rm`). The display mask is not compared with the outputs of the GPU, which the facts
+    /// do not hold; OpenGL passes 0, which names none.
+    #[inline(never)]
+    fn disp_sw_object(&mut self, object: &ObjectRef, params: &[u8]) -> NvStatus {
+        let device = match self.channel_device(object) {
+            Ok(device) => device,
+            Err(status) => return status,
+        };
+        let display = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .filter(|facts| {
+                facts
+                    .display_fuse
+                    .is_some_and(|fuse| fuse.display_present())
+            })
+            .and_then(|facts| facts.display_profile());
+        let Some(display) = display.filter(|_| params.len() >= disp_sw::PARAMS) else {
+            return status::INVALID_ARGUMENT;
+        };
+        if get(params, 0) >= u32::from(display.max_heads) {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let classes = &mut *self.classes;
+        let Some(channel) = classes.channels.channel_mut(object.client, object.parent) else {
+            return status::INVALID_ARGUMENT;
+        };
+        let last_id = &mut channel.last_sw_id;
+        if !classes
+            .disp_sw
+            .add(object.client, object.handle, object.parent, last_id)
+        {
+            return status::INSUFFICIENT_RESOURCES;
+        }
+        let result = self.child(object, Kind::BinaryApi);
+        if result != status::OK {
+            self.classes.disp_sw.free(object.client, object.handle);
+        }
+        result
+    }
+
     /// 0x79 (and 0x05 after the fixup) under any object (`event::Table::construct`).
     fn event(
         &mut self,
@@ -14433,7 +14520,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .preempt(&mut *self.engine, client, handle, params)
                 }
                 (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
-                    classes.channels.class_engine_id(client, handle, params)
+                    if classes.disp_sw.class_engine_id(client, handle, params) {
+                        status::OK
+                    } else {
+                        classes.channels.class_engine_id(client, handle, params)
+                    }
                 }
                 (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => classes
                     .channels
@@ -15178,7 +15269,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             object.class,
             0xa06c
                 | 0x902d
-                | 0x9072
+                | disp_sw::CLASS
                 // NV2082_BINAPI_PRIVILEGED (`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`, like NV2081_BINAPI); the server's
                 // class flags have already refused a caller without administrator rights
                 | 0x2082
@@ -15382,7 +15473,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_GF100_TIMED_SEMAPHORE_SW
             | CLASS_SUBDEVICE_DIAG
             | CLASS_NV40_I2C
-            | CLASS_GF100_DISP_SF_USER
             | CLASS_GF100_ZBC_CLEAR
             | CLASS_MEMORY_MAPPER
             | CLASS_AMPERE_SMC_PARTITION_REF
@@ -15405,6 +15495,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | 0xc3e0
             | 0xc3e1
             | channel::CLASS_FAULT_BUFFER_MAXWELL => self.child(object, Kind::BinaryApi),
+            disp_sw::CLASS => self.disp_sw_object(object, params),
             // `GP100_SUBDEVICE_FB` (`0xc0e1`, present on Pascal GPUs; `0xc0e0` is absent on GP104
             // so `libnvidia-ml` skips SRAM ECC and queries DRAM ECC via `0xc0e1`).
             0xc0e1 => {
@@ -15817,6 +15908,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
             }
             Some(Kind::Channel) => self.destruct_channel(object),
+            Some(Kind::BinaryApi) => self.classes.disp_sw.free(object.client, object.handle),
             Some(Kind::ContextShare) => self
                 .classes
                 .channels
@@ -16045,6 +16137,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             hw_mapped: true,
                             mem_mapper_cleanup: false,
                             dma_sparse: false,
+                            kernel_offset: None,
                         })
                         .is_err()
                 {
@@ -19672,6 +19765,7 @@ mod waiter_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            kernel_offset: None,
         };
         assert!(classes.dma_map_push(rec).is_some());
         let (va_split, _) = classes
@@ -19968,6 +20062,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            kernel_offset: None,
         };
         assert_eq!(classes.record_dma_map(rec), Ok(None));
         // another space, which holds no map: only the handle's own map in the first space meets the range
@@ -20043,6 +20138,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            kernel_offset: None,
         };
         let vas_of = |classes: &GpuClasses<0>, client: u32, handle: u32| {
             let mut vas = std::vec::Vec::new();
@@ -20106,6 +20202,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            kernel_offset: None,
         };
         assert!(classes.record_dma_map(rec).unwrap().is_none());
         assert_eq!(classes.dma_maps_live, 1);
@@ -20171,6 +20268,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: true,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            kernel_offset: None,
         };
         assert!(classes.record_dma_map(zero_dma_rec).unwrap().is_none());
         assert!(classes.dma_maps_active_may_ref(1, 0));
@@ -20292,6 +20390,7 @@ mod lowest_indexed_slot_tests {
             hw_mapped: false,
             mem_mapper_cleanup: false,
             dma_sparse: false,
+            kernel_offset: None,
         };
         assert!(classes.dma_map_push(rec).is_some());
         assert!(classes.dma_maps_by_dma.is_active());

@@ -3755,6 +3755,9 @@ impl Object {
     }
 }
 
+/// `NVOS46_FLAGS_KERNEL_MAPPING_ENABLE`: a GPU map that software methods write through (`rmapi::disp_sw`).
+pub const MAP_DMA_KERNEL_MAPPING: u32 = 0x20;
+
 /// Whether a GPU map of `backing` with `flags` gets read-only PTEs. `flags` are NVOS46 flags
 /// (`NV_ESC_RM_MAP_MEMORY_DMA`, and the `0x00fe` MAP op `dmaFlags`, ctrl00fe.h:47); ACCESS is
 /// bits 1:0 (0 READ_WRITE, 1 READ_ONLY, 2 WRITE_ONLY). Pinned user pages without write access

@@ -509,6 +509,43 @@ fn top_irq_does_not_commit_a_refused_nonstall_mask_write() {
     assert!(io.mock.wrote(MSI_REARM).is_empty());
 }
 
+/// GP104: four PBDMAs, nothing of them reported so far; a PBDMA that cannot be read is left alone.
+#[test]
+fn software_methods_are_reported_by_each_pbdma_and_pfifo() {
+    let mut io = Mock::default();
+    let enables = [0x4_010c, 0x4_210c, 0x4_410c, 0x4_610c];
+    io.set(0x2004, 4);
+    io.set(0x2140, 0x100);
+    io.set(enables[1], 0x1);
+    io.set(enables[3], 0xbadf_5040);
+    report_sw_methods(&mut io, true);
+    let all = [
+        (enables[0], 0x0080_0000),
+        (enables[1], 0x0080_0001),
+        (enables[2], 0x0080_0000),
+        (0x2140, 0x2000_0100),
+    ];
+    assert_eq!(io.writes, all);
+    io.writes.clear();
+    for (enable, word) in all {
+        io.set(enable, word);
+    }
+    report_sw_methods(&mut io, false);
+    let before = [
+        (enables[0], 0),
+        (enables[1], 1),
+        (enables[2], 0),
+        (0x2140, 0x100),
+    ];
+    assert_eq!(io.writes, before);
+    // PFIFO's bit then goes to the thread like that of PGRAPH.
+    io.set(PMC_INTR_STALL, 1 << 8);
+    io.set(PMC_INTR_EN_STALL, 1 << 8 | 1 << 12);
+    let top = top(&mut io, &routing(), 0, 1 << 8 | 1 << 12);
+    assert!(top.stall && top.foreign == 0);
+    assert_eq!(io.regs[&PMC_INTR_EN_STALL], 0);
+}
+
 #[test]
 fn storm_guard_trips_only_above_the_limit_inside_one_window() {
     let (mut s, mut c) = (0u64, 0u32);

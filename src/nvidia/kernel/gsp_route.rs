@@ -296,7 +296,7 @@ fn semsurf_waiter_cb(
 /// Posts an OS event as both of stock's paths do (`os.c:1451-1509`): a dataless post when the
 /// event asked for no data (`NV01_EVENT_WITHOUT_EVENT_DATA`), else the data record with
 /// `info32`/`info16`. Returns false when the record could not be queued.
-fn post_os_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
+pub(crate) fn post_os_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
     events: &nv_rs_core::rmapi::event::Table<A>,
     e: &nv_rs_core::rmapi::event::Event,
     info32: u32,
@@ -22088,6 +22088,7 @@ mod tests {
                     hw_mapped: true,
                     mem_mapper_cleanup: false,
                     dma_sparse: false,
+                    kernel_offset: None,
                 };
                 node.classes.record_dma_map(unconfirmed).unwrap();
                 nv_rs_core::rmapi::gpu::Bound {
@@ -26490,6 +26491,7 @@ mod tests {
                         hw_mapped: true,
                         mem_mapper_cleanup: false,
                         dma_sparse: true,
+                        kernel_offset: None,
                     })
                     .expect("record active dma map");
                 assert_eq!(

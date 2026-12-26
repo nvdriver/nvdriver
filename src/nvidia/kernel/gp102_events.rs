@@ -4,15 +4,15 @@
 //! `deactivate_runtime_checked` in `adapter_start.rs` (`serve_gp107_runtime`, GP102, and GP104
 //! with `gp104_runtime_boost=1`):
 //! - allocates one MSI vector (`nv_rs_irq_prepare`);
-//! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and, with `gp102_events` bit 1,
-//!   GR's PMC stall bit (`0x160`);
+//! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and the PMC stall bits (`0x160`) of
+//!   GR (`gp102_events` bit 1) and of PFIFO for software methods (bit 2);
 //! - top half clears non-stall sources, posts them through the fast non-stall table (leaving
-//!   only its remainder for the IRQ thread), masks GR's stall bit and foreign enabled stall
+//!   only its remainder for the IRQ thread), masks its own stall bits and foreign enabled stall
 //!   bits, and re-arms MSI (`0x88704 = 0`);
 //! - `stop` closes the vector; the slot itself is freed by `release_stopped`, which
 //!   `deactivate_runtime_checked` calls under the node lock the deferred worker runs under;
 //! - IRQ thread runs `rmapi_node::service_gpu_interrupts` under a tried RM API node lock,
-//!   re-enables GR's stall bit once clear, and posts non-stall slots via
+//!   re-enables the stall bits once clear, and posts non-stall slots via
 //!   `nv_rs_rmapi_engine_events`.
 
 use core::cell::UnsafeCell;
@@ -22,6 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use crate::ga10x_gsp;
 use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
 use nv_rs_core::gpu::gp102_nonstall::{self as ns, flags, mode, note, Bar0, Routing};
+use nv_rs_core::gpu::gv100_irq_service::PMC_BIT_PFIFO;
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -222,7 +223,8 @@ impl Entry {
 
     fn service_stall(&self) {
         let gpu = self.gpu.load(Ordering::Acquire);
-        for _ in 0..ns::MAX_STALL_RETRIES {
+        let mut retries = ns::MAX_STALL_RETRIES;
+        while retries != 0 {
             if self.stall_off.load(Ordering::Acquire) || !self.on.load(Ordering::Acquire) {
                 return;
             }
@@ -240,7 +242,7 @@ impl Entry {
                 Io::new(self.pci()).wr(ns::PMC_INTR_EN_CLEAR_STALL, self.owned_stall());
                 ga10x_gsp::error(
                     self.pci(),
-                    b"gp102 events: GR stall service rate limit, off (GPU, limit, window ns, 0)\0",
+                    b"gp102 events: stall service rate limit, off (GPU, limit, window ns, 0)\0",
                     u64::from(gpu),
                     u64::from(ns::STALL_LIMIT),
                     ns::STORM_WINDOW_NS,
@@ -249,21 +251,17 @@ impl Entry {
                 return;
             }
             let mut tries = 0u32;
-            loop {
+            let progress = loop {
                 if !self.on.load(Ordering::Acquire) {
                     return;
                 }
                 // SAFETY: the C `trylock` takes the RM API node lock and returns nonzero
                 // only when this thread now owns it; the paired service/unlock holds it.
                 if unsafe { nv_rs_rmapi_node_trylock() } != 0 {
-                    // SAFETY: the RM API node lock is held above, `gpu` is this slot's
-                    // registered GPU id, and the unlock releases the same lock.
-                    unsafe {
-                        crate::rmapi_node::service_gpu_interrupts(gpu);
-                        nv_rs_rmapi_node_unlock();
-                    }
-                    self.stall_serviced.fetch_add(1, Ordering::Relaxed);
-                    break;
+                    let progress = self.service_locked(gpu);
+                    // SAFETY: releases the node lock taken above.
+                    unsafe { nv_rs_rmapi_node_unlock() };
+                    break progress;
                 }
                 tries += 1;
                 if tries > LOCK_TRIES {
@@ -276,6 +274,12 @@ impl Entry {
                     return;
                 }
                 ga10x_gsp::sleep_us(75);
+            };
+            if progress {
+                // Not a pass of a storm: the program sent as many software methods.
+                self.stall_win_count.store(count - 1, Ordering::Relaxed);
+            } else {
+                retries -= 1;
             }
             self.stall_parked.store(true, Ordering::Release);
             if self.rearm_stall() {
@@ -285,7 +289,19 @@ impl Entry {
         self.settle_stall();
     }
 
-    /// After a service pass: re-enable the GR stall bit, or, while it is still pending, queue
+    /// One service pass; the caller holds the RM API node lock. True when it ran software methods: their channel goes on,
+    /// so the source is not one that stays pending whatever is done.
+    fn service_locked(&self, gpu: u32) -> bool {
+        // SAFETY: the caller holds the node lock.
+        let progress = unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
+        self.stall_serviced.fetch_add(1, Ordering::Relaxed);
+        if progress {
+            self.stall_requeues.store(0, Ordering::Release);
+        }
+        progress
+    }
+
+    /// After a service pass: re-enable the stall bits, or, while one is still pending, queue
     /// another deferred pass (`retry`). Once deferred retries are exhausted the bit stays parked
     /// until either another interrupt wakes `gp102_thread` or `recheck_parked_stall` observes it
     /// clear from the runtime wake loop.
@@ -683,7 +699,7 @@ pub(crate) fn start(pci: *mut c_void) {
     }
     // SAFETY: reads the module parameter through a lock-free C accessor.
     let want = unsafe { nv_rs_gp102_events() };
-    if want & (mode::NONSTALL | mode::GR_STALL) == 0 {
+    if want & (mode::NONSTALL | mode::GR_STALL | mode::SW_METHODS) == 0 {
         // SAFETY: `pci` is the caller's live device pointer and the note only records it.
         unsafe { nv_rs_bringup_note(pci, note::START, 1) };
         return;
@@ -732,11 +748,14 @@ pub(crate) fn start(pci: *mut c_void) {
     } else {
         0
     };
-    let owned_stall = if want & mode::GR_STALL != 0 {
-        routing.gr_stall_mask()
-    } else {
-        0
-    };
+    let mut owned_stall = 0;
+    if want & mode::GR_STALL != 0 {
+        owned_stall |= routing.gr_stall_mask();
+    }
+    if want & mode::SW_METHODS != 0 {
+        owned_stall |= PMC_BIT_PFIFO;
+        ns::report_sw_methods(&mut io, true);
+    }
     e.owned_nonstall.store(owned_nonstall, Ordering::Release);
     e.owned_stall.store(owned_stall, Ordering::Release);
     e.nonstall.store(owned_nonstall, Ordering::Release);
@@ -795,7 +814,7 @@ pub(crate) fn start(pci: *mut c_void) {
     unsafe { nv_rs_bringup_note(pci, note::START, 0) };
     ga10x_gsp::note(
         pci,
-        b"gp102 events: on (GPU, non-stall mask, GR stall mask, PMC_INTR_EN(0) before)\0",
+        b"gp102 events: on (GPU, non-stall mask, stall mask, PMC_INTR_EN(0) before)\0",
         u64::from(gpu),
         u64::from(owned_nonstall),
         u64::from(owned_stall),
@@ -838,6 +857,9 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) -> i32 {
     let mut io = Io::new(pci);
     if !abandoned {
         e.clear_owned(&mut io);
+        if e.owned_stall() & PMC_BIT_PFIFO != 0 {
+            ns::report_sw_methods(&mut io, false);
+        }
     }
     let mut fl = e.flags.load(Ordering::Relaxed);
     if e.stall_parked.load(Ordering::Relaxed) {
@@ -868,7 +890,7 @@ pub(crate) fn stop(pci: *mut c_void, abandoned: bool) -> i32 {
     }
     ga10x_gsp::note(
         pci,
-        b"gp102 events: off (close rc, interrupts, posts, GR stall services)\0",
+        b"gp102 events: off (close rc, interrupts, posts, stall services)\0",
         closed as u64,
         e.irqs.load(Ordering::Relaxed),
         e.posts.load(Ordering::Relaxed),
@@ -909,6 +931,15 @@ pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
     }
 }
 
+/// Has the deferred worker do a service pass of this GPU, for a caller that holds the RM API node lock.
+pub(crate) fn defer_service(pci: *mut c_void) {
+    if let Some(e) = find(pci) {
+        e.stall_deferred.store(true, Ordering::Release);
+        // SAFETY: only queues the worker, which takes the node lock itself.
+        unsafe { nv_rs_rmapi_engine_events_later() };
+    }
+}
+
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
 pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
     for cell in GP102.0.iter() {
@@ -923,9 +954,7 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
             && !e.tripped.load(Ordering::Acquire)
             && !e.stall_off.load(Ordering::Acquire)
         {
-            // SAFETY: `retry` runs under the RM API node lock as required by the callee.
-            unsafe { crate::rmapi_node::service_gpu_interrupts(gpu) };
-            e.stall_serviced.fetch_add(1, Ordering::Relaxed);
+            e.service_locked(gpu);
             e.settle_stall();
         }
         let p = e.pending.swap(0, Ordering::AcqRel);

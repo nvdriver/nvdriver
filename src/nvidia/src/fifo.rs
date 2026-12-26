@@ -14,6 +14,7 @@ pub mod load;
 pub mod lpwr;
 pub mod preempt;
 pub mod reset;
+pub mod sw_method;
 pub mod switch;
 pub mod timeslice;
 use crate::mmu::ramin::Aperture;

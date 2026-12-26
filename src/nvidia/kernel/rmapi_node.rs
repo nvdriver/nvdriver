@@ -8722,15 +8722,58 @@ pub(crate) unsafe fn activate_legacy_runtime(
     Ok(())
 }
 
-/// Runs the same stall interrupt service as `MC_SERVICE_INTERRUPTS` (`0x20801702`) for one GPU.
+/// Runs the same stall interrupt service as `MC_SERVICE_INTERRUPTS` (`0x20801702`) for one GPU. True when it ran software
+/// methods.
 ///
 /// # Safety
-/// Caller holds the RM API node lock (`nv_rs_rmapi_lock`).
+/// Caller holds the RM API node lock (`nv_rs_rmapi_lock`), and no reference to the node or a live engine.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) -> bool {
+    // SAFETY: the caller's lock guards the node and the engines.
     unsafe {
+        let methods = run_sw_methods(gpu_id);
         if let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id) {
             engine.service_interrupts();
+        }
+        methods
+    }
+}
+
+/// Runs the software methods of the channels of `gpu_id` ([`nv_rs_core::rmapi::disp_sw`]): those that a wait for PFIFO
+/// took, then what the PBDMAs hold. True when there were some.
+///
+/// # Safety
+/// As [`service_gpu_interrupts`].
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn run_sw_methods(gpu_id: u32) -> bool {
+    // A channel goes on to its next ones at once: with a limit the lock is not held for as long as it sends them.
+    const MOST_ROUNDS: u32 = 64;
+    // SAFETY: the caller's lock guards both, and it holds no reference to them.
+    let (node, engines) = unsafe { (RMAPI_NODE_PTR.as_mut(), &mut *ptr::addr_of_mut!(LIVE_ENGINES)) };
+    let (Some(node), Some(engine)) = (node, engines.by_gpu_mut(gpu_id)) else {
+        return false;
+    };
+    let mut rounds = 0;
+    loop {
+        if rounds < MOST_ROUNDS {
+            engine.take_sw_methods();
+        }
+        let Some(batch) = engine.sw_methods.pop() else {
+            return rounds != 0;
+        };
+        rounds += 1;
+        let refused = node.classes.run_sw_methods(
+            engine,
+            &mut memory_os::KernelOs,
+            gpu_id,
+            &batch,
+            &mut |events, event| {
+                let _ = crate::gsp_route::post_os_event(events, event, 0, 0);
+            },
+        );
+        if let Some(instance) = refused {
+            engine.queue_sw_method_rc(instance);
         }
     }
 }
@@ -11454,6 +11497,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         } else {
             false
         };
+        run_sw_methods(gpu_id);
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);

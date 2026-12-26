@@ -3293,6 +3293,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: false,
             mem_mapper_cleanup: true,
             dma_sparse: false,
+            kernel_offset: None,
         };
         let slot = self
             .classes
@@ -3837,6 +3838,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: engine.has_engine(),
             mem_mapper_cleanup: false,
             dma_sparse: plan.dma_sparse,
+            kernel_offset: None,
         }
     }
 
@@ -3917,6 +3919,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     hw_mapped: engine.has_engine(),
                     mem_mapper_cleanup: false,
                     dma_sparse: plan.dma_sparse,
+                    kernel_offset: (plan.flags & memory::MAP_DMA_KERNEL_MAPPING != 0)
+                        .then_some(plan.mem_off_aligned),
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);
