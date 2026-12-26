@@ -5714,6 +5714,7 @@ fn runtime_hbm_startup(
     use nv_rs_core::gpu::hbm_clock::{HbmSession, HbmUnlockStatus};
 
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
+    let device_id = registers.device_id().ok();
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
     let retained = registers.retained_gv100_hbm();
@@ -5741,6 +5742,7 @@ fn runtime_hbm_startup(
             }
         }
     }
+    hbm_session.set_backoff_device_id(device_id);
     if !precharged {
         hbm_session.refuse_unconfirmed_precharge();
     }
