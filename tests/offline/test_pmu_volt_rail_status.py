@@ -52,6 +52,7 @@ FUNCTIONS = [
     "pmu_fan_session_open",
     "pmu_fan_group_set",
     "pmu_fan_startup_pmu_alive",
+    "runtime_startup_fan_result",
     "runtime_pmu_fan_start",
     "pmu_fan_start_commands",
     "pmu_fan_load_on",

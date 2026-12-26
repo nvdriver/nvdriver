@@ -64,6 +64,8 @@ class CardRailWiring(unittest.TestCase):
             "start, after the voltage of every card and before the clock": "let req_gpc = if runtime_result.is_ok() { "
                 "runtime_startup_card_rail( io, vbios_vf_volt_bounds(vbios_vf), (gpc_parameter, base_gpc), (req_gpc, "
                 "startup_volt_uv), &mut p0_state, (&mut volt_raised, &mut live_volt_uv), ) } else { req_gpc }; "
+                "let volt_pending = p0_state.pending_pmu_volt.is_some(); "
+                "runtime_startup_fan_result(io, true, (&mut p0_state.touched, volt_pending), runtime_result); "
                 "runtime_startup_drop_vbios(io); // Gate the initial boost above `boot_volt_cap`",
             "start, clock and need": "let (ndiv, card_uv) = field!(io, card_rail).startup(parameter, base, today, bounds);",
             "start, rail that was reached": "rail_supports_ndiv(volt_raised, live_volt_uv, start_gpc, "

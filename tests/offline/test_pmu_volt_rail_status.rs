@@ -2543,6 +2543,40 @@ fn a_pmu_halt_after_fan_start_fails_active_open_and_keeps_passive_fallback() {
     }
 }
 
+/// The PMU stops in the second voltage step of the start, which comes after the fan start and the power groups (SD-198).
+/// A board with an active fan then fails before the clock is written, and keeps the record of the voltage (SD-185).
+#[test]
+fn a_pmu_halt_in_the_second_voltage_step_fails_active_open_and_keeps_passive_fallback() {
+    let mut passive = PmuVbios::with_fan();
+    (passive.0[0x204], passive.0[0x304], passive.0[0x37c]) = (0, 0, 0xff);
+    for (name, image, halt, expect_err) in [
+        ("active healthy", PmuVbios::with_fan(), false, false),
+        ("active halt", PmuVbios::with_fan(), true, true),
+        ("passive halt", passive, true, false),
+    ] {
+        runtime_case(693_750, |io| {
+            io.max_limit_uv = 1_050_000;
+            io.state.pmu_vbios.replace(Some(image));
+            let (mut st, mut raised, mut live) = start_up(io);
+            assert_eq!((raised, live, st.touched), (true, Some(750_000), false), "{name}");
+            // The made-up curve, as after the answer of the PMU. The image of the fan has none.
+            set_card(io.state, 1949);
+            if halt {
+                io.silent_after = Some(io.posts.len());
+                io.registers.cpuctl.set(0x10);
+            }
+            let rail = (&mut raised, &mut live);
+            let bounds = (650_000, 1_050_000);
+            runtime_startup_card_rail(io, bounds, (172, 172), (172, 750_000), &mut st, rail);
+            assert_eq!(io.state.transport.borrow().is_falcon_halted(), halt, "{name}");
+            let mut result = Ok(());
+            let pending = st.pending_pmu_volt.is_some();
+            runtime_startup_fan_result(io, true, (&mut st.touched, pending), &mut result);
+            assert_eq!((result.is_err(), st.touched, pending), (expect_err, expect_err, true), "{name}");
+        });
+    }
+}
+
 #[test]
 fn pre_park_gate_fails_active_fan_on_recorded_halt_and_keeps_passive_fallback() {
     let passive = || {

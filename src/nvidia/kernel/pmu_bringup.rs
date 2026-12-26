@@ -3164,6 +3164,8 @@ fn run_runtime_engines(
                                 } else {
                                     req_gpc
                                 };
+                                let volt_pending = p0_state.pending_pmu_volt.is_some();
+                                runtime_startup_fan_result(io, true, (&mut p0_state.touched, volt_pending), runtime_result);
                                 runtime_startup_drop_vbios(io);
                                 // Gate the initial boost above `boot_volt_cap` on the verified
                                 // live voltage meeting `start_gpc`'s full V/F requirement, matching
@@ -5608,12 +5610,24 @@ fn runtime_startup_pmu_volt_and_pmgr(
     if let Some((mask, count, done)) = power {
         runtime_pmu_power_poll_status(io, mask, count, done);
     }
+    runtime_startup_fan_result(io, fan_ok, (&mut st.touched, st.pending_pmu_volt.is_some()), runtime_result);
+    result
+}
+
+/// Fails the start of a board with an active fan if the fan start failed or the PMU stopped since (stock divergence
+/// SD-185). Called after each step of the start that can stop the PMU and before the first write of the clock.
+#[cfg(not(nv_rs_edu_guest))]
+fn runtime_startup_fan_result(
+    io: &PmuIo<'_, '_>,
+    fan_ok: bool,
+    (touched, volt_pending): (&mut bool, bool),
+    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
+) {
     if runtime_result.is_ok() && (!fan_ok || !pmu_fan_startup_pmu_alive(io)) {
         *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
         // No boost will mark it: if the voltage stays up, the next open needs the PWM from before.
-        st.touched |= st.pending_pmu_volt.is_some();
+        *touched |= volt_pending;
     }
-    result
 }
 
 #[cfg(not(nv_rs_edu_guest))]
