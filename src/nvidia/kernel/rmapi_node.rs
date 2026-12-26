@@ -91,6 +91,8 @@ unsafe extern "C" {
     fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
+    #[cfg(not(test))]
+    fn nv_rs_hwmon_invalidate_mem_util(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_rmapi_set_laptop_tgp_status(
@@ -904,6 +906,7 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
         crate::gsp_route::rusd_hwmon_sample(&mut *node_ptr, &mut KernelOs, g)
     }
 }
+
 
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
 /// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
@@ -7388,12 +7391,57 @@ fn refresh_live_pcie_link_caps(
 /// `pci` is null or a live PCI handle. Caller does not hold the node lock. Blocking
 /// callers hold the RM API lock. Parked runtime ticks use trylock so they can yield
 /// to RM ioctls waiting for the worker.
+/// Hardware utilization update policy for [`update_live_telemetry_with_util`].
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveHwUtil {
+    /// Publish a freshly sampled hardware utilization reading.
+    Sample(nv_rs_core::gpu::pmu_pmgr::HwUtil),
+    /// Window is still accumulating or retrying a counter reset; keep prior readings intact.
+    KeepPrevious,
+    /// Hardware utilization telemetry is unavailable; clear memory/video util and fall back on GR.
+    Unavailable,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl From<Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>> for LiveHwUtil {
+    fn from(v: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>) -> Self {
+        match v {
+            Some(u) => Self::Sample(u),
+            None => Self::Unavailable,
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
     hw_util: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
+    hw_power_mw: Option<u32>,
+    hw_volt_uv: Option<u32>,
+    blocking_node_lock: bool,
+) {
+    // SAFETY: Caller satisfies `update_live_telemetry_with_util`'s handle contract.
+    unsafe {
+        update_live_telemetry_with_util(
+            pci,
+            mclk_khz,
+            hw_util.into(),
+            hw_power_mw,
+            hw_volt_uv,
+            blocking_node_lock,
+        );
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn update_live_telemetry_with_util(
+    pci: *mut core::ffi::c_void,
+    mclk_khz: u32,
+    hw_util: LiveHwUtil,
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
     blocking_node_lock: bool,
@@ -7577,28 +7625,41 @@ pub(crate) unsafe fn update_live_telemetry(
         f.mclk_state =
             nv_rs_core::gpu::telemetry_validity::sampled_state(f.mclk_state, mclk_khz, mclk_state);
         let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
-        f.live_video_util = hw_util.map(|util| util.video).unwrap_or_default();
-        let _util = if let Some(util) = hw_util {
-            f.live_gpu_util_pct = util.gpu_pct.min(100);
-            f.live_mem_util_pct = util.mem_pct.min(100);
-            f.live_gpu_util_pct
-        } else {
-            let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
-                rd(0x00_0200),
-                rd(0x40_9b00),
-                rd(0x40_0700),
-                rd(0x00_2640),
-            );
-            let sample = if busy { 100u32 } else { 0u32 };
-            let u = (f.live_gpu_util_pct + sample) / 2;
-            f.live_gpu_util_pct = u;
-            u
+        let (publish_gpu_util, publish_mem_util, invalidate_hwmon_mem_util) = match hw_util {
+            LiveHwUtil::Sample(util) => {
+                f.live_video_util = util.video;
+                f.live_gpu_util_pct = util.gpu_pct.min(100);
+                f.live_mem_util_pct = util.mem_pct.min(100);
+                (Some(f.live_gpu_util_pct), Some(f.live_mem_util_pct), false)
+            }
+            LiveHwUtil::KeepPrevious => (None, None, false),
+            LiveHwUtil::Unavailable => {
+                f.live_video_util = Default::default();
+                f.live_mem_util_pct = 0;
+                let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
+                    rd(0x00_0200),
+                    rd(0x40_9b00),
+                    rd(0x40_0700),
+                    rd(0x00_2640),
+                );
+                let sample = if busy { 100u32 } else { 0u32 };
+                let u = (f.live_gpu_util_pct + sample) / 2;
+                f.live_gpu_util_pct = u;
+                (Some(u), None, true)
+            }
         };
         let power_mw = hw_power_mw.filter(|mw| (100..=450_000).contains(mw));
         f.live_power_mw = power_mw.unwrap_or(0);
         let gv100_power_mw = power_mw.filter(|_| f.is_gv100());
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
+        let _ = (
+            invalidate_hwmon_mem_clk,
+            invalidate_hwmon_volt,
+            invalidate_hwmon_mem_util,
+            publish_gpu_util,
+            publish_mem_util,
+            bar0_ok,
+        );
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -7606,8 +7667,8 @@ pub(crate) unsafe fn update_live_telemetry(
                 Some(f.live_power_mw),
                 Some(f.live_gpc_khz),
                 f.reported_mclk_khz(),
-                Some(f.live_gpu_util_pct),
-                Some(f.live_mem_util_pct),
+                publish_gpu_util,
+                publish_mem_util,
             )
             .with_volt_uv(f.live_volt_uv);
             if bar0_ok {
@@ -7659,6 +7720,9 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
+            }
+            if invalidate_hwmon_mem_util {
+                nv_rs_hwmon_invalidate_mem_util(gpu_id);
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
@@ -7813,7 +7877,6 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u64(&clocks, 8), 0x7_5000_0000);
         assert_eq!(idx::u32(&clocks, 8 + 0x10), 1_290_000);
         assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
-
         fixture_mmio_set(0x9400, 0x6000_0000);
         update_live_telemetry(pci, 850_000, None, Some(42_000), None, true);
         fixture_mmio_set(0x9400, 0x7000_0000);
@@ -7827,6 +7890,36 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u64(&powers, 8), 0x7_6000_0000);
         assert_eq!(idx::u32(&powers, 20), 42_000);
 
+        // KeepPrevious preserves prior GPU, memory, and video utilization even when GR busy is set.
+        nv_rs_test_pci_gpu_id_set(gpu_id);
+        update_live_telemetry(
+            pci,
+            0,
+            Some(HwUtil {
+                gpu_pct: 50,
+                mem_pct: 25,
+                video: VideoUtil {
+                    encoder: Some(12),
+                    decoder: Some(34),
+                },
+            }),
+            None,
+            None,
+            true,
+        );
+        fixture_mmio_set(0x40_0700, 1);
+        update_live_telemetry_with_util(pci, 0, LiveHwUtil::KeepPrevious, None, None, true);
+        let kept = (*node).gpus.facts(gpu_id).unwrap();
+        assert_eq!(kept.live_gpu_util_pct, 50);
+        assert_eq!(kept.live_mem_util_pct, 25);
+        assert_eq!(kept.live_video_util.encoder, Some(12));
+        assert_eq!(kept.live_video_util.decoder, Some(34));
+        // Unavailable clears stale memory/video utilization and falls back to GR busy.
+        update_live_telemetry_with_util(pci, 0, LiveHwUtil::Unavailable, None, None, true);
+        let facts = (*node).gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.live_mem_util_pct, 0);
+        assert_eq!(facts.live_video_util, VideoUtil::default());
+        assert_eq!(facts.live_gpu_util_pct, 75);
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_mmio_disable();

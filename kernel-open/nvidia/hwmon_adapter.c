@@ -1618,6 +1618,11 @@ void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
     nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_VOLT);
 }
 
+void nv_rs_hwmon_invalidate_mem_util(u32 gpu_id)
+{
+    nv_rs_hwmon_invalidate_live(gpu_id, NV_RS_HWMON_LIVE_MEM_UTIL);
+}
+
 static void nv_rs_hwmon_update_fan_channel(struct nv_rs_hwmon_slot *slot,
                                            u32 fan_mask,
                                            u32 bit,
@@ -1821,6 +1826,11 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 }
 
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
+{
+    (void)gpu_id;
+}
+
+void nv_rs_hwmon_invalidate_mem_util(u32 gpu_id)
 {
     (void)gpu_id;
 }

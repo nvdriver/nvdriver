@@ -2764,6 +2764,47 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// Configures Maxwell hardware PMU idle counters `0..5` under the runtime park lease.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn init_maxwell_idle_counters(lease: &GpuLease) -> nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit {
+    // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        return nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::NotConfigured;
+    };
+    nv_rs_core::gpu::pmu_pmgr::init_maxwell_hw_idle_counters(&mut McRegisters(&mut g))
+}
+
+/// Samples Maxwell hardware PMU idle counters `0..5` and resets them for the next window.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn sample_maxwell_idle_counters(
+    lease: &GpuLease,
+    saved: &mut nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
+) -> nv_rs_core::gpu::pmu_pmgr::MaxwellIdleSample {
+    // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        return nv_rs_core::gpu::pmu_pmgr::MaxwellIdleSample::Unavailable;
+    };
+    nv_rs_core::gpu::pmu_pmgr::sample_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved)
+}
+
+/// Restores the Maxwell PMU idle counter masks and modes captured at park entry.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_maxwell_idle_counters(
+    lease: &GpuLease,
+    saved: &nv_rs_core::gpu::pmu_pmgr::SavedMaxwellIdleCounters,
+) -> Result<(), i32> {
+    // SAFETY: Caller holds the runtime park lease keeping BAR0 mapped.
+    let mut g = unsafe { lease.lock_register_io() }?;
+    if nv_rs_core::gpu::pmu_pmgr::restore_maxwell_hw_idle_counters(&mut McRegisters(&mut g), saved) {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
 /// One poll of the board power by the CPU's own I2C, with its note. Sets `sensor` to `None` when
 /// polling again cannot help.
 ///
@@ -3520,6 +3561,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     });
                     gp102_events_started = true;
                 }
+                let mut maxwell_idle_state = if profile.id.is_maxwell() {
+                    let st = init_maxwell_idle_counters(lease);
+                    if matches!(st, nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::RollbackFailed(_)) {
+                        park_err = park_err.or(Some(-5));
+                    }
+                    st
+                } else {
+                    nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::NotConfigured
+                };
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
@@ -3552,8 +3602,34 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 ))
                             };
                             if let Some(hw_power_mw) = telemetry_power {
-                                crate::rmapi_node::update_live_telemetry(
-                                    pci, 0, None, hw_power_mw, None, false,
+                                let hw_util = match &mut maxwell_idle_state {
+                                    nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::Active(saved) => {
+                                        match sample_maxwell_idle_counters(lease, saved) {
+                                            nv_rs_core::gpu::pmu_pmgr::MaxwellIdleSample::Sample(
+                                                sample,
+                                                video,
+                                            ) => crate::rmapi_node::LiveHwUtil::Sample(
+                                                nv_rs_core::gpu::pmu_pmgr::HwUtil {
+                                                    gpu_pct: sample.gpu_pct,
+                                                    mem_pct: sample.mem_pct,
+                                                    video,
+                                                },
+                                            ),
+                                            nv_rs_core::gpu::pmu_pmgr::MaxwellIdleSample::KeepPrevious => {
+                                                crate::rmapi_node::LiveHwUtil::KeepPrevious
+                                            }
+                                            nv_rs_core::gpu::pmu_pmgr::MaxwellIdleSample::Unavailable => {
+                                                crate::rmapi_node::LiveHwUtil::Unavailable
+                                            }
+                                        }
+                                    }
+                                    nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::NotConfigured
+                                    | nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::RollbackFailed(_) => {
+                                        crate::rmapi_node::LiveHwUtil::Unavailable
+                                    }
+                                };
+                                crate::rmapi_node::update_live_telemetry_with_util(
+                                    pci, 0, hw_util, hw_power_mw, None, false,
                                 );
                             }
                             if pascal_ecc_mask != 0 {
@@ -3571,6 +3647,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             }
                             break;
                         }
+                    }
+                }
+                if let nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::Active(ref saved)
+                | nv_rs_core::gpu::pmu_pmgr::MaxwellIdleInit::RollbackFailed(ref saved) =
+                    maxwell_idle_state
+                {
+                    if let Err(err) = restore_maxwell_idle_counters(lease, saved) {
+                        park_err = park_err.or(Some(err));
                     }
                 }
             }
