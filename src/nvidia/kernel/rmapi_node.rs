@@ -7583,6 +7583,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_mem_util_pct = util.mem_pct.min(100);
             f.live_gpu_util_pct
         } else {
+            f.live_mem_util_pct = 0;
             let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
                 rd(0x00_0200),
                 rd(0x40_9b00),
@@ -7813,7 +7814,6 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u64(&clocks, 8), 0x7_5000_0000);
         assert_eq!(idx::u32(&clocks, 8 + 0x10), 1_290_000);
         assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
-
         fixture_mmio_set(0x9400, 0x6000_0000);
         update_live_telemetry(pci, 850_000, None, Some(42_000), None, true);
         fixture_mmio_set(0x9400, 0x7000_0000);
@@ -7827,6 +7827,26 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u64(&powers, 8), 0x7_6000_0000);
         assert_eq!(idx::u32(&powers, 20), 42_000);
 
+        // Restore gpu_id before verifying missing-sample clearing on the primary test GPU.
+        nv_rs_test_pci_gpu_id_set(gpu_id);
+        update_live_telemetry(
+            pci,
+            0,
+            Some(HwUtil {
+                gpu_pct: 50,
+                mem_pct: 25,
+                video: Default::default(),
+            }),
+            None,
+            None,
+            true,
+        );
+        assert_eq!((*node).gpus.facts(gpu_id).unwrap().live_mem_util_pct, 25);
+        fixture_mmio_set(0x40_0700, 1);
+        update_live_telemetry(pci, 0, None, None, None, true);
+        let facts = (*node).gpus.facts(gpu_id).unwrap();
+        assert_eq!(facts.live_mem_util_pct, 0);
+        assert_eq!(facts.live_gpu_util_pct, 75);
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_mmio_disable();
