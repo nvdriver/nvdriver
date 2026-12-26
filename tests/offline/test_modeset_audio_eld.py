@@ -955,7 +955,7 @@ typedef uint32_t u32;
 #define NVC370_CMD_GET_CHANNEL_INFO 0xc3700104U
 #define pr_warn_ratelimited(...) (warnings++)
 #define usleep_range(a, b) ((void)0)
-struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class; } caps; };
+struct nv_rs_kms_device { u32 h_client; struct { u32 core_channel_class, is_gsp_rm; } caps; };
 static u32 warnings, polls, idle_after, status, npkt;
 static u8 pkt[2][60];
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
@@ -975,7 +975,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
 """ + fns + r"""
 int main(void)
 {
-    struct nv_rs_kms_device dev = { 7U, { 0xc77dU } };
+    struct nv_rs_kms_device dev = { 7U, { 0xc77dU, 1U } };
     static const u8 avi_head[4] = { 0x82, 0x02, 0x0d, 0x6f }, gcp_head[4] = { 0x03, 0, 0, 0x10 };
     u32 h[5], i;
     u8 sum = 0;

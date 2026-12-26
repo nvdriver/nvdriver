@@ -207,7 +207,7 @@ struct nv_rs_kms_memory {
 typedef struct { long long v; } atomic64_t;
 static inline long long atomic64_read(const atomic64_t *a) { return a->v; }
 struct nv_rs_kms_head_state {
-    bool hw_win_off, hw_win_off_unconfirmed;
+    bool hw_win_off, hw_win_off_unconfirmed, hw_scanout_live;
     struct nv_rs_kms_device *dev;
     u32 vblank_seq;
     u64 virt_vblank_seq;
@@ -228,7 +228,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     u32 num_heads, h_client, gpu_id;
     bool rm_open;
-    bool has_physical_connectors;
+    bool has_physical_connectors, gpu_removed;
     struct mutex commit_lock;
 };
 struct nv_rs_kms_device_slot {
@@ -287,7 +287,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_k
     (void)dev; (void)commit; (void)ctrl; (void)put;
     return 0;
 }
-static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) { (void)ctrl; (void)put; return true; }
+static bool kms_win_wait_drained(void *ctrl, u32 put) { (void)ctrl; (void)put; return true; }
 static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void *ctrl) { (void)dev; (void)ctrl; return true; }
 
 static u8 map_buf[256];

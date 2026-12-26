@@ -193,24 +193,36 @@ bridge_ko() {
 # A module removed before a later unload is refused goes back next to the old core/modeset,
 # so it must come from a file of the loaded generation: a rebuilt copy may not match the
 # loaded ABI. Searches the installed/DKMS path (modinfo -n) and the supplied build path,
-# copies the matching file into the per-run staging directory, and re-verifies srcversion on
+# copies the matching file into the per-run staging directory, and checks the build again on
 # the private copy so a concurrent rebuild cannot invalidate the rollback file.
+same_build() {
+    [ -z "$want" ] || [ "$(modinfo -F srcversion "$1" 2>/dev/null)" = "$want" ] || return 1
+    # srcversion misses headers from another directory (nv_rs_kms_abi.h), the build ID does not. A compressed module
+    # has no readable one: it is taken only when no file has the right one ($exact empty).
+    id=$(LC_ALL=C readelf -n "$1" 2>/dev/null | awk '/Build ID:/ { print $3; exit }')
+    if [ -z "$id" ] || [ -z "$want_id" ]; then [ -z "$exact" ]; else [ "$id" = "$want_id" ]; fi
+}
+
 snapshot_loaded_ko() {
     mod=$1
     fallback=$2
     dest_dir=$3
-    want=$(cat "/sys/module/$mod/srcversion" 2>/dev/null) || return 0
-    [ -n "$want" ] || return 0
-    for src in "$(modinfo -n "$mod" 2>/dev/null)" "$fallback"; do
-        [ -f "$src" ] || continue
-        [ "$(modinfo -F srcversion "$src" 2>/dev/null)" = "$want" ] || continue
-        dest="$dest_dir/$(basename "$src")"
-        if cp "$src" "$dest" 2>/dev/null &&
-           [ "$(modinfo -F srcversion "$dest" 2>/dev/null)" = "$want" ]; then
-            echo "$dest"
-            return 0
-        fi
-        rm -f "$dest"
+    # absent without CONFIG_MODULE_SRCVERSION_ALL: then only the build ID can tell
+    want=$(cat "/sys/module/$mod/srcversion" 2>/dev/null) || want=
+    # The note is a 16-byte header and the 20-byte SHA-1.
+    want_id=$(cat "/sys/module/$mod/notes/.note.gnu.build-id" 2>/dev/null | tail -c 20 | od -An -v -tx1 | tr -d ' \n')
+    for exact in 1 ""; do
+        [ -n "$exact$want" ] || return 0
+        for src in "$(modinfo -n "$mod" 2>/dev/null)" "$fallback" "$KEEP_DIR/$mod.ko"; do
+            [ -f "$src" ] || continue
+            same_build "$src" || continue
+            dest="$dest_dir/$(basename "$src")"
+            if cp "$src" "$dest" 2>/dev/null && same_build "$dest"; then
+                echo "$dest"
+                return 0
+            fi
+            rm -f "$dest"
+        done
     done
 }
 
@@ -318,6 +330,9 @@ RELOAD_MODESET=0
 RELOAD_DRM=0
 MODESET_ARGS=""
 DRM_ARGS=""
+# Copy of the last DRM module loaded here: a rebuild overwrites $DRM_KO, and the kernel refuses a DRM built
+# for another nvidia_rs_modeset ABI. snapshot_loaded_ko looks here last.
+KEEP_DIR=/run/nvidia-rs-dev-reload
 
 read_bool_param() {
     if [ -r "$1" ]; then
@@ -575,6 +590,16 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    # Do not take DRM down when nvidia_rs_modeset cannot follow: each module in holders/ has one reference.
+    if [ "$RELOAD_DRM" -ne 0 ] && [ -r /sys/module/nvidia_rs_modeset/refcnt ]; then
+        refs=$(cat /sys/module/nvidia_rs_modeset/refcnt)
+        held=$(find /sys/module/nvidia_rs_modeset/holders -mindepth 1 | wc -l)
+        if [ "$refs" -gt "$held" ]; then
+            echo "nvidia_rs_modeset is in use ($refs references, $held from modules); nothing was unloaded" >&2
+            restore_persistence || :
+            exit 1
+        fi
+    fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
@@ -682,6 +707,8 @@ fi
 if [ "$RELOAD_DRM" -ne 0 ]; then
     # shellcheck disable=SC2086
     sudo insmod "$DRM_SNAP" $DRM_ARGS || { echo "insmod $DRM_KO failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+    sudo install -D -m 0644 "$DRM_SNAP" "$KEEP_DIR/nvidia_rs_drm.ko" ||
+        echo "cannot keep a copy of $DRM_KO for a later rollback" >&2
 fi
 UDEV_FAILED=0
 if ! sudo udevadm settle; then

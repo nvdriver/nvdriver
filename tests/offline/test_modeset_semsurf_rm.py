@@ -113,7 +113,8 @@ enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_S
 static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
 { (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
-struct nv_rs_kms_device { int dummy; };
+struct nv_rs_kms_device { int dummy; bool gpu_removed; };
+#define READ_ONCE(x) (x)
 struct nv_rs_rm_kernel_cb_ex {
     void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
     void *arg;

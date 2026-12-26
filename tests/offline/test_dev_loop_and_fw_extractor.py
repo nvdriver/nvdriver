@@ -196,8 +196,14 @@ class TestDevLoopScripts(unittest.TestCase):
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
-                        selected_bound=False, late_gpu=None):
-        """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
+                        selected_bound=False, late_gpu=None, modeset_refs=None,
+                        kept_drm_srcversion=None, drm_status=0, kept_after=None,
+                        drm_build_ids=None):
+        """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command.
+
+        modeset_refs is (references, holding modules) of nvidia_rs_modeset. kept_drm_srcversion puts the copy
+        an earlier reload kept in place; kept_after, a list, gets the kept copy's payload after the run.
+        drm_build_ids is (loaded, build tree, kept copy); None: no note file."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             tools = root / "tools"
@@ -243,9 +249,27 @@ class TestDevLoopScripts(unittest.TestCase):
                 drm_body = "payload=drm-new\n"
                 if drm_rebuilt_srcversion:
                     drm_body += f"srcversion={drm_rebuilt_srcversion}\n"
+                if drm_build_ids:
+                    (drm_sys / "notes").mkdir()
+                    if drm_build_ids[0] is not None:
+                        (drm_sys / "notes/.note.gnu.build-id").write_bytes(
+                            b"\x04\0\0\0\x14\0\0\0\x03\0\0\0GNU\0" + bytes.fromhex(drm_build_ids[0]))
+                    drm_body += f"buildid={drm_build_ids[1]}\n"
                 if "nvidia_rs_drm" in vm:
                     drm_body += f"vermagic={vm['nvidia_rs_drm']}\n"
                 (root / "nvidia_rs_drm.ko").write_bytes(build_minimal_ko(note=drm_body))
+            if modeset_refs:
+                refs, modules = modeset_refs
+                ms_sys = root / "sys/module/nvidia_rs_modeset"
+                (ms_sys / "refcnt").write_text(f"{refs}\n")
+                for holder in modules:
+                    (ms_sys / "holders" / holder).mkdir(parents=True)
+            kept_drm = root / "run/nvidia-rs-dev-reload/nvidia_rs_drm.ko"
+            if kept_drm_srcversion:
+                kept_drm.parent.mkdir()
+                kept_drm.write_bytes(build_minimal_ko(
+                    note=f"payload=drm-kept\nsrcversion={kept_drm_srcversion}\n"
+                         + (f"buildid={drm_build_ids[2]}\n" if drm_build_ids else "")))
             if dkms_modules:
                 dkms_dir = root / "dkms"
                 dkms_dir.mkdir()
@@ -348,6 +372,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'printf "%s\\n" "$*"\n'
                 'case "$mod" in\n'
                 '  nvidia_rs_modeset) [ "$TEST_DISPLAY_STATUS" -eq 0 ] || exit "$TEST_DISPLAY_STATUS" ;;\n'
+                '  nvidia_rs_drm) [ "$TEST_DRM_STATUS" -eq 0 ] || exit "$TEST_DRM_STATUS" ;;\n'
                 '  *_bridge) if [ "$TEST_BRIDGE_FAIL" = "$mod" ]; then exit 1; fi ;;\n'
                 '  nvidia_rs) [ "$TEST_INSMOD_STATUS" -eq 0 ] || exit "$TEST_INSMOD_STATUS" ;;\n'
                 'esac\n'
@@ -361,7 +386,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 '--unbind) printf "%s\\n" "$*"; exit "$TEST_UNBIND_STATUS" ;;\n'
                 '--bind) printf "%s\\n" "$*"; exit "$TEST_BIND_STATUS" ;;\n'
                 '*) exit 97 ;; esac ;;\n'
-                'systemctl|timeout) exec "$@" ;;\n'
+                'systemctl|timeout|install) exec "$@" ;;\n'
                 'udevadm) exit "$TEST_SETTLE_STATUS" ;;\n'
                 'esac\n',
                 "mountpoint": '[ "$2" = "$TEST_ROOT/dev/nvidia-uvm" ]\n',
@@ -398,6 +423,10 @@ class TestDevLoopScripts(unittest.TestCase):
                 '*) exit 1 ;;\n'
                 'esac\n',
             }
+            if drm_build_ids:
+                commands["readelf"] = (
+                    'if [ "$1" = -n ]; then grep -a -m1 "^buildid=" "$2" | sed "s/^buildid=/    Build ID: /"; exit; fi\n'
+                    f'exec {shutil.which("readelf")} "$@"\n')
             for name, body in commands.items():
                 command = bin_dir / name
                 command.write_text("#!/bin/sh\n" + body)
@@ -447,7 +476,7 @@ class TestDevLoopScripts(unittest.TestCase):
                        TEST_UNBIND_STATUS=str(unbind_status),
                        TEST_DISPLAY_FAIL_MOD=display_failure[0] if display_failure else "",
                        TEST_DISPLAY_RC=str(display_failure[1]) if display_failure else "",
-                       TEST_DISPLAY_STATUS=str(display_status or 0),
+                       TEST_DISPLAY_STATUS=str(display_status or 0), TEST_DRM_STATUS=str(drm_status),
                        TEST_RESTORE_HEALTH_STATUS=str(restore_health_status),
                        TEST_RESTORE_STATE=restore_state, TEST_LOAD_STATE=load_state,
                        TEST_ACTIVITY=activity or ("active" if persisted else "inactive"),
@@ -480,6 +509,8 @@ class TestDevLoopScripts(unittest.TestCase):
             # Per-run staging and lock-helper temp directories must always be cleaned up on exit.
             self.assertEqual(list(tmp_dir.iterdir()), [],
                              f"temp dir leaked: {list(tmp_dir.iterdir())}")
+            if kept_after is not None and kept_drm.exists():
+                kept_after.append(re.search(rb"payload=(\S+)", kept_drm.read_bytes())[1].decode())
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
 
@@ -652,6 +683,81 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertIn("nvidia_rs_drm was unloaded and no module file matches the loaded build",
                       proc.stderr)
         self.assertIn("bash tools/bind_dev_nodes.sh --bind", proc.stdout)
+
+    def test_modeset_refusal_restores_the_drm_an_earlier_reload_kept(self):
+        # A rebuild overwrote the only other file of the loaded DRM: the kept copy is the loaded build.
+        for kept, restored in (("OLD-DRM", True), ("OLDER-DRM", False)):
+            with self.subTest(kept=kept):
+                proc, _ = self.exercise_reload(
+                    display_failure=("nvidia_rs_modeset", 1),
+                    drm_loaded=True,
+                    drm_loaded_srcversion="OLD-DRM",
+                    drm_rebuilt_srcversion="NEW-DRM",
+                    kept_drm_srcversion=kept,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual("insmod-payload:nvidia_rs_drm:payload=drm-kept" in proc.stderr, restored,
+                                 proc.stderr)
+                self.assertEqual("no module file matches the loaded build" in proc.stderr, not restored)
+                self.assertNotIn("payload=drm-new", proc.stderr)
+
+    def test_modeset_refusal_restores_the_loaded_build_among_equal_srcversions(self):
+        # A rebuild that changed only nv_rs_kms_abi.h keeps the srcversion of nvidia_rs_drm.
+        old, new = "0a" * 20, "0b" * 20
+        # "": a compressed module, whose build ID cannot be read, is only the last choice.
+        for ids, payload in (((old, new, old), "drm-kept"), ((old, old, new), "drm-new"), ((old, new, new), None),
+                             ((old, "", old), "drm-kept"), ((old, "", new), "drm-new"),
+                             ((None, old, new), "drm-new")):
+            with self.subTest(ids=ids):
+                proc, _ = self.exercise_reload(
+                    display_failure=("nvidia_rs_modeset", 1), drm_loaded=True,
+                    drm_loaded_srcversion="DRM", drm_rebuilt_srcversion="DRM", kept_drm_srcversion="DRM",
+                    drm_build_ids=ids,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                restored = [p for p in ("drm-kept", "drm-new")
+                            if f"insmod-payload:nvidia_rs_drm:payload={p}" in proc.stderr]
+                self.assertEqual(restored, [payload] if payload else [], proc.stderr)
+
+    def test_modeset_refusal_without_srcversion_needs_the_exact_build_id(self):
+        old, new = "0a" * 20, "0b" * 20
+        for ids, restored in (((old, new, old), True), ((old, new, new), False), ((old, "", ""), False),
+                              ((None, old, old), False)):
+            with self.subTest(ids=ids):
+                proc, _ = self.exercise_reload(
+                    display_failure=("nvidia_rs_modeset", 1), drm_loaded=True,
+                    kept_drm_srcversion="DRM", drm_build_ids=ids,
+                )
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual("insmod-payload:nvidia_rs_drm:payload=drm-kept" in proc.stderr, restored, proc.stderr)
+                self.assertNotIn("insmod-payload:nvidia_rs_drm:payload=drm-new", proc.stderr)
+
+    def test_reload_keeps_the_drm_it_loaded(self):
+        # The copy is the staged file that was loaded, not what a rebuild left in the build tree meanwhile.
+        for drm_status, kept in ((0, "drm-new"), (1, "drm-kept")):
+            with self.subTest(drm_status=drm_status):
+                after = []
+                proc, _ = self.exercise_reload(
+                    display_status=0, drm_loaded=True, drm_loaded_srcversion="OLD-DRM",
+                    drm_rebuilt_srcversion="NEW-DRM", kept_drm_srcversion="OLD-DRM",
+                    mutate_on_rmmod="nvidia_rs_drm", drm_status=drm_status, kept_after=after,
+                )
+                self.assertEqual(proc.returncode, drm_status, proc.stderr)
+                self.assertEqual(after, [kept], proc.stderr)
+
+    def test_modeset_in_use_stops_before_drm_is_unloaded(self):
+        for refs, refused in ((2, True), (1, False)):
+            with self.subTest(refs=refs):
+                proc, calls = self.exercise_reload(
+                    display_status=0, drm_loaded=True, persisted=True,
+                    modeset_refs=(refs, ("nvidia_rs_drm",)),
+                )
+                output = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, int(refused), output)
+                self.assertEqual("nvidia_rs_modeset is in use (2 references, 1 from modules); nothing was unloaded"
+                                 in proc.stderr, refused, output)
+                self.assertEqual("sudo:rmmod" not in output and "--unbind" not in output, refused, output)
+                self.assertIn("service:start nvidia-persistenced", calls)
 
     def test_mid_reload_rebuild_cannot_mix_staged_modules(self):
         # #1743: overwriting build-tree .ko files after teardown begins must not affect insmod

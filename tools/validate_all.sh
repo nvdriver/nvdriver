@@ -349,6 +349,12 @@ step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
 step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
 step desktop_crc python3 tests/vm/test_desktop_crc.py
+step modeset_0x40_nvos02_flags python3 tests/vm/test_modeset_0x40_nvos02_flags.py
+step modeset_cursor_off python3 tests/offline/test_modeset_cursor_off.py
+step modeset_disp_instmem_restore python3 tests/offline/test_modeset_disp_instmem_restore.py
+step modeset_vblank_sem python3 tests/offline/test_modeset_vblank_sem.py
+step modeset_plane_src_rect python3 tests/offline/test_modeset_plane_src_rect.py
+step modeset_vblank_period python3 tests/vm/test_modeset_vblank_period.py
 step desktop_gl_probe_gate python3 tests/offline/test_verify_desktop_gl_probe.py
 step desktop_acceptance_script python3 tests/offline/test_verify_desktop_acceptance.py
 for t in device_software entry_gate software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do
@@ -367,6 +373,20 @@ step test_kernel_archive python3 tests/kernel-module-gate/test_kernel_archive.py
 skip77_step test_rust_kbuild python3 tests/kernel-module-gate/test_rust_kbuild.py
 step test_first_open_verdict python3 tests/first-open-verdict/test_runner.py
 step test_parity_ledger python3 tests/parity-ledger/test_ledger_integrity.py
+step test_drm_exit_order python3 tests/modeset/test_drm_exit_order.py
+step test_drm_master_lifecycle python3 tests/offline/test_drm_master_lifecycle.py
+step test_modeset_dp_aux_lock python3 tests/vm/test_modeset_dp_aux_lock.py
+step c9_core_defaults python3 tests/modeset/test_c9_core_defaults.py
+step modeset_audio_eld python3 tests/offline/test_modeset_audio_eld.py
+step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
+step test_modeset_dp_dsc python3 tests/vm/test_modeset_dp_dsc.py
+step test_modeset_output_protocol python3 tests/vm/test_modeset_output_protocol.py
+step test_drm_hotplug_list_lock python3 tests/vm/test_drm_hotplug_list_lock.py
+step test_modeset_unload_retained_backing python3 tests/vm/test_modeset_unload_retained_backing.py
+step test_drm_connector_reprobe python3 tests/vm/test_drm_connector_reprobe.py
+step test_drm_wayland_syncobj python3 tests/vm/test_drm_wayland_syncobj.py
+step test_modeset_semsurf_rm python3 tests/offline/test_modeset_semsurf_rm.py
+step test_nvkms_static_routing python3 tests/vm/test_nvkms_static_routing.py
 step composable_qualification python3 tests/offline/test_qualify_composable_hardware.py
 step qualification_assembly python3 tests/offline/test_assemble_qualification_evidence.py
 step build_receipt python3 tests/offline/test_build_receipt.py

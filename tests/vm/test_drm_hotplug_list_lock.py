@@ -24,10 +24,15 @@ static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 struct drm_device { int refs, sections; bool unplugged; };
 struct drm_crtc { int vblanks; };
-struct nv_rs_drm_device { u32 gpu_id, num_heads; struct drm_device *dev; struct { struct drm_crtc base; } crtcs[2]; };
+typedef struct { int v; } atomic64_t;
+static void atomic64_inc(atomic64_t *a) { a->v++; }
+struct nv_rs_drm_device { u32 gpu_id, num_heads, num_connectors; struct drm_device *dev; struct { struct drm_crtc base; } crtcs[2];
+    struct { struct { u32 dpy_id; } info; atomic64_t hpd_gen; } connectors[2]; };
 static struct drm_device drm[2];
 static struct nv_rs_drm_device devices[2] = {
-    { .gpu_id = 0x100, .num_heads = 2, .dev = &drm[0] }, { .gpu_id = 0x200, .num_heads = 2, .dev = &drm[1] } };
+    { .gpu_id = 0x100, .num_heads = 2, .dev = &drm[0] }, { .gpu_id = 0x200, .num_heads = 2, .dev = &drm[1],
+      .num_connectors = 2, .connectors = { { .info.dpy_id = 1 }, { .info.dpy_id = 2 } } } };
+#define to_nv_drm_dev(d) (&devices[(d) - drm])
 static int nv_rs_drm_devices;
 #define list_for_each_entry(p, head, member) \
     for ((void)(head), p = devices; p < devices + 2; p++)
@@ -38,8 +43,12 @@ static void drm_dev_put(struct drm_device *d) { assert(d->refs-- > 0); }
 static bool drm_dev_enter(struct drm_device *d, int *idx) { *idx = d == &drm[1]; d->sections += !d->unplugged; return !d->unplugged; }
 static void drm_dev_exit(int idx) { drm[idx].sections--; }
 static void drm_crtc_handle_vblank(struct drm_crtc *c) { c->vblanks++; }
-static int events, polls;
+static int events, polls, suspends;
 static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head);
+/* the suspend waits for a running flip retry, which can wait for a vblank */
+static void nv_rs_drm_set_suspended(struct nv_rs_drm_device *d, bool s) {
+    assert(d->dev->refs == 1 && polls == -1); suspends += s ? 1 : -1; nv_rs_drm_cb_vblank(0x200, 0);
+}
 /* a poll that is under way also sends the event, and disabling waits for it */
 static void drm_kms_helper_poll_disable(struct drm_device *d) { assert(d->refs == 1); polls--; nv_rs_drm_cb_vblank(0x200, 1); }
 static void drm_kms_helper_poll_enable(struct drm_device *d) { assert(d->refs == 1); polls++; }
@@ -54,9 +63,11 @@ MAIN = r"""
 int main(void) {
     nv_rs_drm_cb_hotplug(0x200, 1);
     assert(events == 1 && devices[1].crtcs[1].base.vblanks == 1);
+    assert(devices[1].connectors[0].hpd_gen.v == 1 && devices[1].connectors[1].hpd_gen.v == 0);
     nv_rs_drm_cb_gpu_suspend(0x200);
+    assert(suspends == 1);
     nv_rs_drm_cb_gpu_resume(0x200);
-    assert(events == 2 && polls == 0 && devices[1].crtcs[1].base.vblanks == 3);
+    assert(events == 2 && polls == 0 && suspends == 0 && devices[1].crtcs[1].base.vblanks == 3);
     nv_rs_drm_cb_hotplug(0x300, 1); /* not ours */
     drm[1].unplugged = true;
     nv_rs_drm_cb_hotplug(0x200, 1);

@@ -3,7 +3,7 @@
 
 Verifies that NV_RS_KMS_CMD_SET_CURSOR_IMAGE with surface 0 clears both
 hw_cursor_handle_id and hw_cursor_w (in addition to cursor_surface_handle)
-under commit_lock + nv_rs_kms_lock, so:
+once Core confirmed it, under commit_lock + nv_rs_kms_lock, so:
 1. A subsequent DRM commit using the same cursor handle and width sees
    cursor_changed == true and re-programs the cursor on Core.
 2. kms_move_cursor() rejects moving the disabled cursor (-EINVAL).
@@ -107,7 +107,7 @@ struct nv_rs_kms_device {
     struct mutex commit_lock;
     bool removing;
     u8 *disp_bar0;
-    bool hw_channels_ready;
+    bool hw_channels_ready, gpu_removed;
     bool cursor_ready[4];
     struct nv_rs_kms_pb core_pb;
     u32 core_put;
@@ -158,9 +158,11 @@ static bool nv_rs_nvkms_surface_exists(u64 owner, u32 dev, u32 surf) {
     (void)owner; (void)dev; (void)surf;
     return false;
 }
+static bool g_room = true;
 static bool nvdisp_pb_make_room(void *ctrl, struct nv_rs_kms_pb *pb, u32 *put, u32 words) {
-    (void)ctrl; (void)pb; (void)put; (void)words;
-    return true;
+    (void)ctrl; (void)pb; (void)put;
+    assert(words == 80U); /* bytes: the longest cursor-off sequence with its UPDATE */
+    return g_room;
 }
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *dev, u32 hbase,
                                     const struct nv_rs_kms_head_commit *c) {
@@ -175,6 +177,16 @@ static void nvdisp_pb_push1(struct nv_rs_kms_pb *pb, u32 *put, u32 method, u32 v
 static void nvdisp_pb_kickoff(void *ctrl, u32 put) {
     (void)ctrl; (void)put;
     g_core_kickoffs++;
+}
+static bool g_pb_drains = true, g_core_idles = true;
+static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {
+    (void)ctrl;
+    assert(g_dev.commit_lock.held == 1 && put == g_dev.core_put);
+    return g_pb_drains;
+}
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev) {
+    assert(dev->commit_lock.held == 1);
+    return g_core_idles;
 }
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y) {
     (void)dev; (void)head; (void)x; (void)y;
@@ -251,7 +263,40 @@ int main(void) {
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
     assert(g_last_hbase == 0x2800U);
 
-    /* Step 6: GPU-removal early admission cutoff under commit_lock. */
+    /* Step 6: an unconfirmed "off" fails and leaves a cache that matches neither "no cursor" nor any
+     * cursor, so the next DRM commit pushes and waits again. */
+    for (int i = 0; i < 2; i++) {
+        g_pb_drains = i != 0;
+        g_core_idles = i != 1;
+        g_dev.heads[1].hw_cursor_handle_id = cur_handle_id;
+        g_dev.heads[1].hw_cursor_w = cur_w;
+        payload[12] = 0xdeadbeefU;
+        assert(nv_rs_modeset_set_cursor_image(&f, &p) == -EBUSY);
+        assert(g_dev.heads[1].hw_cursor_handle_id == ~0ULL);
+        assert(g_dev.heads[1].hw_cursor_w == ~0U);
+        assert(payload[12] == 0xdeadbeefU);
+        assert(nv_rs_modeset_owner_lock.held == 0 && f.lock.held == 0);
+        assert(g_dev.commit_lock.held == 0 && nv_rs_kms_lock.held == 0);
+        /* DRM falls back to a full commit, which restores the image, only if the move is refused. */
+        g_dev.heads[1].hw_active = true;
+        assert(kms_move_cursor(&g_dev, 1, 1, 1) == -EINVAL && g_cursor_moves == 0);
+    }
+    g_pb_drains = g_core_idles = true;
+
+    /* A refused reservation sends nothing and keeps the cached cursor. */
+    int kicks = g_core_kickoffs, pushes = g_cursor_push_calls;
+    g_room = false;
+    g_dev.heads[1].cursor_surface_handle = 7U;
+    g_dev.heads[1].hw_cursor_handle_id = cur_handle_id;
+    g_dev.heads[1].hw_cursor_w = cur_w;
+    assert(nv_rs_modeset_set_cursor_image(&f, &p) == -EBUSY);
+    assert(g_core_kickoffs == kicks && g_cursor_push_calls == pushes);
+    assert(g_dev.heads[1].cursor_surface_handle == 7U);
+    assert(g_dev.heads[1].hw_cursor_handle_id == cur_handle_id && g_dev.heads[1].hw_cursor_w == cur_w);
+    assert(g_dev.commit_lock.held == 0 && nv_rs_modeset_owner_lock.held == 0 && f.lock.held == 0);
+    g_room = true;
+
+    /* Step 7: GPU-removal early admission cutoff under commit_lock. */
     g_dev.removing = true;
     int kicks_before = g_core_kickoffs;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == -ENODEV);

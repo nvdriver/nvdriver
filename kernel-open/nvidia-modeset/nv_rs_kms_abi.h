@@ -105,6 +105,7 @@ struct nv_rs_kms_connector_info {
 	u8  is_dp_mst;
 	u8  internal;
 	u8  display_type;     /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_* */
+	u8  is_virtual;       /* headless fallback: kms_hw_commit_head programs no Window for it */
 	u32 physical_location; /* GET_CONNECTOR_DATA data[0].location, or U32_MAX */
 	u32 or_type;          /* OR_GET_INFO type (NV0073_CTRL_SPECIFIC_OR_TYPE_*), 0 if unknown */
 	u32 or_protocol;      /* OR_GET_INFO protocol, U32_MAX if unknown */
@@ -154,9 +155,10 @@ struct device;
 /* The backing of a scanout entry that a retained session still holds when the modeset module unloads:
  * for sysmem its pages, the RM page pin and the DMA mapping the firmware may still read through, for
  * video memory the token of its allocation.
- * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
+ * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park_v2) cannot
  * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
- * Must match modeset_iface_exports.c. */
+ * Must match modeset_iface_exports.c. A layout change renames nv_rs_modeset_sysmem_park_v2, so that a core
+ * and a modeset module of different layouts do not load together, with or without CONFIG_MODVERSIONS. */
 struct nv_rs_modeset_sysmem_park {
 	struct list_head link;
 	u32 gpu_id;
@@ -222,6 +224,7 @@ struct nv_rs_kms_head_commit {
 	u8  enable;
 	u8  tearing;
 	u8  pad[2];
+	u64 sink_epoch;       /* changes with every hotplug, status or EDID change of this display */
 	struct nv_rs_kms_mode_timings mode;
 	struct nv_rs_kms_memory *primary_mem;
 	u64 primary_dma_addr; /* Fallback DMA address for foreign DMA-BUF FBs */
@@ -271,7 +274,9 @@ struct nv_rs_kms_ops {
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
 
 	int (*open_device)(u32 gpu_id, struct nv_rs_kms_device **out_dev);
-	void (*close_device)(struct nv_rs_kms_device *dev);
+	/* True once the RM client, and every display channel with it, is confirmed gone. False also while
+	 * another user keeps the device open. */
+	bool (*close_device)(struct nv_rs_kms_device *dev);
 
 	int (*get_gpu_caps)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_gpu_caps *out_caps);
@@ -305,10 +310,14 @@ struct nv_rs_kms_ops {
 	void (*free_memory)(struct nv_rs_kms_device *dev,
 			    struct nv_rs_kms_memory *mem);
 	/* The GPU goes: system memory keeps its pages and kernel mapping for the consumers still holding them, and
-	 * leaves the device; free_memory(NULL, mem) frees it later. Video memory is freed at once. */
+	 * leaves the device; free_memory(NULL, mem) frees it later. Other memory (video, or without `pages`) is
+	 * gone for the caller, and freed at once. While a head may still scan out, the backing of either outlives
+	 * this until the RM client's free is confirmed. */
 	void (*disown_memory)(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem);
 
+	/* A disable returns -EINPROGRESS when scanout is confirmed off but link
+	 * cleanup is still pending: framebuffers may go, repeat it to retry the cleanup. */
 	int (*commit_head)(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit);
 	int (*move_cursor)(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y);
@@ -347,12 +356,23 @@ struct nv_rs_kms_ops {
 	int (*prepare_scanout)(struct nv_rs_kms_device *dev,
 			       struct nv_rs_kms_memory *mem);
 	void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
+
+	/* Appended last so every older slot keeps its offset. Retries the Core head
+	 * detach of every head still scanning; 0 only when all are confirmed. Frees nothing. */
+	int (*quiesce_scanout)(struct nv_rs_kms_device *dev);
+	/* The check commit_head() makes before it touches the head, for a caller that has to turn
+	 * the head off first. */
+	int (*validate_commit)(struct nv_rs_kms_device *dev,
+			       const struct nv_rs_kms_head_commit *commit);
+	/* Hardware vblank interrupts of this head so far, not the timer passes that also call the
+	 * vblank callback. Stands still on a virtual head. */
+	u64 (*vblank_count)(struct nv_rs_kms_device *dev, u32 head);
 };
 
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      9U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);
