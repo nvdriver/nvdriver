@@ -397,6 +397,10 @@ bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
 u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
 void nv_rs_channel_sample_schedule(void) {}
+/* NVENC stats work requests (rmapi_node.rs after an escape), counted per test thread. */
+static _Thread_local u32 nvenc_schedules;
+void nv_rs_nvenc_schedule(void) { nvenc_schedules++; }
+u32 nv_rs_test_nvenc_schedules(void) { return nvenc_schedules; }
 bool nv_rs_pci_is_suspended(void *) { return false; }
 static _Thread_local struct {
     int rc;

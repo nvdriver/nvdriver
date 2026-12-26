@@ -150,6 +150,9 @@ pub struct Scope<'a> {
     /// The ChID isolation id of a client handle (its creation `pid` when non-zero, else
     /// its owning file); `None` when no such client exists.
     pub isolation_of: &'a dyn Fn(u32) -> Option<u64>,
+    /// The process a client handle was allocated by (`RmClient::ProcID`, 0 for a client the
+    /// kernel made); `None` when no such client exists.
+    pub pid_of: &'a dyn Fn(u32) -> Option<u32>,
     /// An allocation the constructor makes itself through the internal RM API, as the
     /// original's constructors do (a channel group's graphics context objects, a
     /// channel's physical channel): a child of `parent` (an object of the same client) of
@@ -272,9 +275,13 @@ pub enum ControlPlan {
 /// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
 /// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
 /// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
+/// `NvencSession` (`0xa0bc`) keeps `resCanCopy_IMPL` too (A `g_nvencsession_nvoc.c` :242, B :161): its session record
+/// belongs to the one handle that allocated it.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
-        || super::channel::is_gr_class(class)
+    matches!(
+        class,
+        0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER | super::gpu::CLASS_NVENC_SW_SESSION
+    ) || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
@@ -1006,12 +1013,15 @@ pub fn control_info_in(abi: abi::Abi, cmd: u32) -> Option<&'static ControlMethod
 /// 615.71.09 builds the same 0x0080180d answer: the same `deviceCtrlCmdDmaGetCaps_IMPL` body, flags 0x10109, and the
 /// same Turing+ ChipHal set for `bDmaEnforce32BitPointer` / `bDmaIsSupportedSparseVirtual` [S, open RM 615.71.09
 /// `dma.c`, `g_device_nvoc.c`, `g_virt_mem_allocator_nvoc.c`].
+/// 0x2080016d GET_NVENC_SW_SESSION_STATS (flags 0x8, no ROUTE_TO_PHYSICAL in 580 or 620,
+/// `g_subdevice_nvoc.c`) averages CPU-RM's own NVENC session list (`rmapi::nvenc_session`); GSP-RM
+/// never sees those sessions.
 pub fn gsp_host_side_control(cmd: u32) -> bool {
     GSP_HOST_SIDE_CONTROLS.contains(&cmd)
 }
 
 /// The members of [`gsp_host_side_control`], in one place so every route and test iterates the same list.
-pub const GSP_HOST_SIDE_CONTROLS: [u32; 8] = [
+pub const GSP_HOST_SIDE_CONTROLS: [u32; 9] = [
     0x003e_0102,
     0x003e_0103,
     0x0080_1401,
@@ -1020,6 +1030,7 @@ pub const GSP_HOST_SIDE_CONTROLS: [u32; 8] = [
     0x2080_183c,
     0x2080_0195,
     0x2080_01a3,
+    0x2080_016d,
 ];
 
 /// Whether a legacy GSP-RM session's escape forwarder keeps `cmd` on nvdriver's own server: a
@@ -2448,6 +2459,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     }
                 })
         };
+        let pid_of = |handle: u32| {
+            clients
+                .iter()
+                .flatten()
+                .find(|client| client.handle == handle)
+                .map(|client| client.pid)
+        };
         // Internal allocations of the constructor: handles come from the client's
         // generator (`_nv019538rm`), in the order the constructor asks.
         let generator = core::cell::Cell::new(
@@ -2506,6 +2524,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             caller,
             owner_of: &owner_of,
             isolation_of: &isolation_of,
+            pid_of: &pid_of,
             internal: &internal,
         };
         let constructed = objects.construct(&resource.object(), descriptor, params, &scope);
@@ -3498,21 +3517,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // It checks the lists of these three at the same place, for the same callers. Each row has the place of the
-        // count and the bytes of an entry.
-        let list = match request.cmd {
+        // It checks the lists of these three at the same place, for the same callers: the offset of
+        // the count and the size of an entry (NVENC session info: `embedded_param_copy.c` A :229-241).
+        let count = match request.cmd {
             ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
             ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
-            ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
+            ctrl_ext3::CMD_GPU_016E => Some((0, crate::rmapi::nvenc_session::SESSION_INFO_BYTES)),
             _ => None,
         };
-        if let (Some((count, entry_bytes)), 16) = (list, params.len()) {
+        if let (Some((count, entry_bytes)), 16) = (count, params.len()) {
             let count = crate::le::idx::u32(params, count);
             let list = crate::le::idx::u64(params, 8);
             let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-                // stock divergence SD-124: `Node::nested_plan` does not map a longer list of words. The list of
-                // encoder sessions is never mapped.
-                entry_bytes == 4 && list != 0 && count > abi::EMBEDDED_WORDS_MAX
+                // stock divergence SD-124: `Node::nested_plan` does not map a longer list.
+                list != 0 && count > abi::EMBEDDED_COPY_MAX / entry_bytes
             } else {
                 abi::embedded_entries_refused(count, list, entry_bytes)
             };

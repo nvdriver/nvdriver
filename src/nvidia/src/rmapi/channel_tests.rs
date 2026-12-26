@@ -764,6 +764,17 @@ impl OsMemory for TestOs {
         self.stored.insert((pages, offset), bytes.to_vec());
         status::OK
     }
+    /// What was stored at `(pages, offset)` (by `kernel_write` or the test), when it is long
+    /// enough; `NOT_SUPPORTED` otherwise, the default's answer.
+    fn kernel_read(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &mut [u8]) -> NvStatus {
+        match self.stored.get(&(pages, offset)) {
+            Some(data) if data.len() >= bytes.len() => {
+                bytes.copy_from_slice(&data[..bytes.len()]);
+                status::OK
+            }
+            _ => status::NOT_SUPPORTED,
+        }
+    }
     fn page_dma(&mut self, _: u32, pages: OsToken, page_index: u64) -> Result<u64, NvStatus> {
         0x8000_0000u64
             .checked_add(

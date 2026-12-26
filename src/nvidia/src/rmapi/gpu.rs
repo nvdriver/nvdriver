@@ -72,6 +72,7 @@ use crate::rmapi::ctrl_ext8;
 use crate::rmapi::ctrl_ext9;
 use crate::rmapi::event;
 use crate::rmapi::memory::{self, Backing, OsMemory, VideoRegion};
+use crate::rmapi::nvenc_session;
 use crate::rmapi::providers::bif::{self, Atomics};
 use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
 use crate::rmapi::providers::kernel_bus::{self, Chipset};
@@ -5226,7 +5227,9 @@ pub(super) fn gpu_info_v2_for_gpu(
             // 0x11 TESLA_GRID_VWS_CAPABILITY follows the board's Tesla brand flag;
             // unconditionally answering 1 made libnvidia-ml report GeForce boards as Tesla.
             0x11 => u32::from(tesla_brand),
-            0x31 | 0x37 | 0x3d => 1,
+            // 0x31 NVENC_STATS_REPORTING_STATE: what the NVENC session controls act on.
+            0x31 => nvenc_session::REPORTING_STATE,
+            0x37 | 0x3d => 1,
             0x22 => u32::from(gemini_board),
             // `_nv029324rm` ends the list with 0x56 when the chip has no PDI fuse words.
             0x23 | 0x24 => match pdi {
@@ -8022,6 +8025,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub events: event::Table<A>,
     /// RM User Shared Data buffers of GPUs run by GSP-RM 615 and the `0xde` objects mapping them (`rmapi::rusd`).
     pub rusd: rusd::Table<A>,
+    /// NVENC software sessions (`0xa0bc`) of every GPU (`rmapi::nvenc_session`).
+    pub nvenc: nvenc_session::Table<A>,
     /// The release of the userspace issuing the control being served (the issuing file's negotiated version, else the
     /// driver's), loaded by the control node only for the controls whose answer depends on it
     /// ([`compute_policy_config`]); `None` otherwise.
@@ -8178,6 +8183,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             channels: channel::Table::new_in(),
             events: event::Table::new(),
             rusd: rusd::Table::new(),
+            nvenc: nvenc_session::Table::new(),
             control_userspace_major: None,
             #[cfg(test)]
             destroyed: std::vec::Vec::new(),
@@ -9603,6 +9609,57 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 )
             },
         )
+    }
+
+    /// The identity of the memory object `(client, handle)` (`memory::Table::object_id`) while
+    /// any NVENC session lives, the only time one can depend on it.
+    fn nvenc_buffer_id(&self, client: u32, handle: u32) -> Option<u64> {
+        if self.nvenc.is_empty() {
+            return None;
+        }
+        self.memory.object_id(client, handle)
+    }
+
+    /// One run of the NVENC sessions' 1 Hz callbacks (`_gpuNvEncSessionDataProcessingCallback`
+    /// -> `_gpuNvEncSessionDataProcessingWorkItem` -> `_gpuNvEncSessionDataProcessing`,
+    /// `nvencsession.c` A/B :400-478; [`nvenc_session::Table::stats_pass`]). Each `_VER_1`
+    /// session's first `NVENC_SESSION_INFO_SIZE_V1` bytes of `hMem` are copied into one local
+    /// buffer, as `_gpuNvEncSessionProcessBuffer` copies them into its own (:276-286), through
+    /// the kernel mapping of the pages (`OsMemory::kernel_read`) rather than a mapping the session
+    /// keeps; a buffer in video memory, or one that is no longer the memory the session was made
+    /// with, is not read and keeps its statistics (stock divergence SD-287). Without the local
+    /// buffer the run changes nothing, as stock's does when its allocation fails (:276-281).
+    /// Returns whether a callback is still registered; the caller runs again a second later
+    /// while one is.
+    pub fn nvenc_stats_pass(&mut self, os: &mut dyn OsMemory) -> bool {
+        if !self.nvenc.pass_armed() {
+            return false;
+        }
+        let mut buffer = DynVec::<u8, A>::new();
+        if !buffer.reserve_total(nvenc_session::STATS_BUFFER_BYTES) {
+            return true;
+        }
+        while buffer.len() < nvenc_session::STATS_BUFFER_BYTES {
+            if !buffer.try_push(0) {
+                return true;
+            }
+        }
+        let memory = &self.memory;
+        self.nvenc
+            .stats_pass(&mut buffer, |client, h_mem, id, bytes| {
+                if memory.object_id(client, h_mem) != Some(id) {
+                    return false;
+                }
+                let Some(object) = memory.find(client, h_mem) else {
+                    return false;
+                };
+                let (Backing::System { pages, .. } | Backing::UserPages { pages, .. }) =
+                    object.backing
+                else {
+                    return false;
+                };
+                os.kernel_read(object.gpu, pages, 0, bytes) == status::OK
+            })
     }
 
     /// Returns the number of `SEMSURF_STRIDE`-byte (32 B) slots in `rec`, matching
@@ -11841,6 +11898,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 }
             }
         }
+        self.nvenc.remove_client(client);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.client == client {
@@ -11862,6 +11920,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             return;
         }
         self.events.clear_host_trigger_marks(gpu_id);
+        self.nvenc.remove_gpu(gpu_id, &mut should_skip_client);
         for idx in 0..self.entries.len() {
             if let Some(entry) = self.entries[idx] {
                 if entry.gpu_id == gpu_id && !should_skip_client(entry.client) {
@@ -14223,6 +14282,70 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         })
     }
 
+    /// `nvencsessionConstruct_IMPL` (`0xa0bc`, `nvencsession.c` A/B :39-185). A `_VER_1`
+    /// session's `hMem` must name a memory object of the client (`memGetByHandle`, :93-104:
+    /// `OBJECT_NOT_FOUND` for no object, `INVALID_OBJECT_HANDLE` for one that is not memory) that
+    /// `memdescMap` can map (:106-119): at least `NVENC_SESSION_INFO_SIZE_V1` bytes
+    /// (`INVALID_ARGUMENT`, `mem_desc.c` A :1816, B :1501), and system or video memory (any other
+    /// address space is `GENERIC`, A :1942-1945, B :1626-1629). The session then joins its GPU's
+    /// list with the client's process id and becomes a dependant of the memory
+    /// (`refAddDependant`, :121-123; [`Objects::depends_on`]). nvdriver reads the buffer on each
+    /// 1 Hz pass instead of mapping it here, and cannot read video memory there (stock divergence
+    /// SD-287).
+    #[inline(never)]
+    fn construct_nvenc_session(
+        &mut self,
+        object: &ObjectRef,
+        params: &[u8],
+        scope: &Scope,
+    ) -> NvStatus {
+        let alloc = nvenc_session::AllocParams::parse(params);
+        let mut memory_id = 0;
+        if alloc.has_stats_buffer() {
+            let Some(memory) = self.classes.memory.find(object.client, alloc.h_mem) else {
+                // the client root exists too, but only `Server` holds it
+                return if alloc.h_mem == object.client
+                    || self.classes.find(object.client, alloc.h_mem).is_some()
+                {
+                    status::INVALID_OBJECT_HANDLE
+                } else {
+                    status::OBJECT_NOT_FOUND
+                };
+            };
+            if memory.size < nvenc_session::STATS_BUFFER_BYTES as u64 {
+                return status::INVALID_ARGUMENT;
+            }
+            if !matches!(
+                memory.backing,
+                Backing::System { .. } | Backing::UserPages { .. } | Backing::Video { .. }
+            ) {
+                return status::GENERIC;
+            }
+            memory_id = self
+                .classes
+                .memory
+                .object_id(object.client, alloc.h_mem)
+                .unwrap_or(0);
+        }
+        let gpu = self
+            .classes
+            .find(object.client, object.parent)
+            .map_or(0, |parent| parent.gpu_id);
+        let pid = (scope.pid_of)(object.client).unwrap_or(0);
+        let st = self
+            .classes
+            .nvenc
+            .add(object.client, object.handle, gpu, pid, alloc, memory_id);
+        if st != status::OK {
+            return st;
+        }
+        let st = self.child(object, Kind::BinaryApi);
+        if st != status::OK {
+            self.classes.nvenc.remove(object.client, object.handle);
+        }
+        st
+    }
+
     /// `migconfigsessionConstruct_IMPL` (`0xc639`) and `migmonitorsessionConstruct_IMPL`
     /// (`0xc640`) (`mig_config_session.c:45-86`, `mig_monitor_session.c:45-86`, `os.c:4992-5073`).
     #[inline(never)]
@@ -14658,7 +14781,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | CLASS_MAXWELL_PROFILER_DEVICE
             | CLASS_ACCESS_COUNTER_NOTIFY_BUFFER
             | CLASS_MAXWELL_SEC2
-            | CLASS_NVENC_SW_SESSION
             | CLASS_NVFBC_SW_SESSION
             | CLASS_GF100_TIMED_SEMAPHORE_SW
             | CLASS_SUBDEVICE_DIAG
@@ -14701,6 +14823,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // `NV_SEMAPHORE_SURFACE` (`0x00da`, `semsurfConstruct_IMPL`, 16 B):
             // `+0 hSemaphoreMem`, `+4 hMaxSubmittedMem`, `+8 flags (must be 0)`.
             CLASS_SEMAPHORE_SURFACE => self.construct_semsurf(object, params),
+            CLASS_NVENC_SW_SESSION => self.construct_nvenc_session(object, params, scope),
             // `NV01_MEMORY_VIRTUAL` (`0x70`, `NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS`, 24 B):
             // dynamic virtual-address-space handle referencing `hVASpace` at +16 (0 = device default).
             0x70 => {
@@ -15371,6 +15494,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 .rusd
                 .remove_object(object.client, object.handle);
         }
+        // `nvencsessionDestruct_IMPL`'s `listRemove`
+        if object.class == CLASS_NVENC_SW_SESSION {
+            self.classes.nvenc.remove(object.client, object.handle);
+        }
         self.release_freed_memory(object, held_by_channel, keep_sparse_orphan);
         if object.client == object.handle {
             self.classes.remove_client(self.os, object.client);
@@ -15471,6 +15598,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         {
             return true;
         }
+        if self
+            .classes
+            .nvenc_buffer_id(client, handle)
+            .is_some_and(|id| self.classes.nvenc.has_dependants(client, handle, id))
+        {
+            return true;
+        }
         self.classes.p2p_live > 0
             && self
                 .classes
@@ -15565,6 +15699,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return true;
                 }
             }
+        }
+        // A `_VER_1` NVENC session depends on its stats buffer (`nvencsession.c` A/B :121-123).
+        if self
+            .classes
+            .nvenc_buffer_id(client, object.handle)
+            .is_some_and(|id| {
+                self.classes
+                    .nvenc
+                    .depends_on(client, candidate.handle, object.handle, id)
+            })
+        {
+            return true;
         }
         // P2P depends on its registered memory objects.
         self.classes.p2p_live > 0
@@ -17100,27 +17246,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     _ => status::NOT_SUPPORTED,
                 }
             }
+            // 0x2080016d `_nv057828rm` [A]: NV2080_CTRL_CMD_GPU_GET_ENCODER_STATS (12 bytes), from
+            // the GPU's NVENC sessions (also on a GSP-RM GPU: CPU-RM's own, no ROUTE_TO_PHYSICAL).
+            CMD_GPU_GET_ENCODER_STATS => self.classes.nvenc.encoder_stats(entry.gpu_id, params),
+            // NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO: the GPU's NVENC session records, into the
+            // copy of `sessionInfoTbl` (`Node::nested_plan`).
             ctrl_ext3::CMD_GPU_016E => {
-                if params.len() < 16 {
-                    return status::INVALID_PARAM_STRUCT;
-                }
-                // Stock divergence SD-280: active sessions cannot be enumerated.
-                // The list is per GPU, across all clients. Use the same object table
-                // that owns A0BC allocations so freeing one immediately updates this test.
-                if self.classes.entries.iter().flatten().any(|object| {
-                    object.gpu_id == entry.gpu_id
-                        && object.kind == Kind::BinaryApi
-                        && object.instance == CLASS_NVENC_SW_SESSION
-                }) {
-                    return status::NOT_SUPPORTED;
-                }
-                // Stock _nv057827rm writes just sessionCount for an empty list.
-                put(params, 0, 0);
-                status::OK
+                self.classes
+                    .nvenc
+                    .session_info(entry.gpu_id, params, self.nested)
             }
-            // 0x2080016d `_nv057828rm` [A]: NV2080_CTRL_CMD_GPU_GET_ENCODER_STATS (12 bytes).
+            // NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO_V2 (flags 0x40048, ROUTE_TO_PHYSICAL): on a
+            // GSP-RM GPU stock CPU-RM sends it to GSP-RM, whose own session list is empty, so the
+            // `ctrl_ext3` count of 0 below stands for it there.
+            ctrl_ext3::CMD_GPU_01AF if !gpu.uses_gsp_rm() => {
+                self.classes.nvenc.session_info_v2(entry.gpu_id, params)
+            }
             // 0x2080017b `_nv057830rm` [A]: NV2080_CTRL_CMD_GPU_GET_FBC_STATS (12 bytes).
-            CMD_GPU_GET_ENCODER_STATS | CMD_GPU_GET_FBC_STATS => {
+            CMD_GPU_GET_FBC_STATS => {
                 if params.len() < 12 {
                     return status::INVALID_PARAM_STRUCT;
                 }
@@ -18397,21 +18540,20 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 status::OK
             }
-            // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}: stock CPU-RM
-            // (`nvencsessionCtrlCmdNvencSwSessionUpdateInfo{,V2}_IMPL`) rejects a
-            // timestampBufferSize (+0x10) above NVA0BC_CTRL_CMD_NVENC_MAX_BUFFER_ENTRIES and
-            // otherwise only updates session statistics, which nvdriver does not keep.
+            // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO{,_V2}
+            // (`nvencsessionCtrlCmdNvencSwSessionUpdateInfo{,V2}_IMPL`): the timestamps are the
+            // legacy control's nested copy and V2's inline array (+0x18).
             ctrl_ext10::CMD_CLS_A0BC_0101 | ctrl_ext10::CMD_CLS_A0BC_0102
                 if object.class == CLASS_NVENC_SW_SESSION =>
             {
-                const NVENC_MAX_BUFFER_ENTRIES: u32 = 60;
-                if params.len() < 32 {
-                    return status::INVALID_PARAM_STRUCT;
-                }
-                if get(params, 16) > NVENC_MAX_BUFFER_ENTRIES {
-                    return status::INVALID_ARGUMENT;
-                }
-                status::OK
+                let timestamps = if method_id == ctrl_ext10::CMD_CLS_A0BC_0102 {
+                    params.get(24..).unwrap_or(&[])
+                } else {
+                    &*self.nested
+                };
+                self.classes
+                    .nvenc
+                    .update_info(object.client, object.handle, params, timestamps)
             }
             // `_nv058100rm` (`0x20800a80`, 16 bytes): `perf+0x8f1f0`, `perf+0x355`, `perf+0x353`.
             ctrl_ext::CMD_INTERNAL_PERF_GET_8F1F0 => {

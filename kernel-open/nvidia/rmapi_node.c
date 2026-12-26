@@ -150,7 +150,7 @@ extern int nv_rs_rmapi_prepare(void *node, u64 owner, u64 file_owner, bool admin
                                u64 *address, size_t *length, int *result);
 extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t top_length,
                                      u64 *address, size_t *length);
-extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
+extern int nv_rs_rmapi_nested_plan(u32 escape, const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
 extern bool nv_rs_rmapi_os_desc_request(u32 escape, const u8 *top, size_t len,
                                         struct nv_rs_os_desc_pin *out);
@@ -546,6 +546,36 @@ static void nv_rs_channel_sample_work_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (any)
         nv_rs_channel_sample_schedule();
+}
+
+/* NVENC session statistics: stock runs each GPU's NVENC callback once a second from its 1 Hz
+ * timer while a stats-buffer session registered it (nvencsession.c :172-181, :400-478); this
+ * work stands for that timer (nv_rs_nvenc_stats_pass, under the RM API lock like stock's work
+ * item) and stops when no callback is registered. Like the channel sample work it rests during
+ * a system suspend; cancelled at node exit. */
+extern bool nv_rs_nvenc_stats_pass(void *node);
+static atomic_t nv_rs_nvenc_stopping = ATOMIC_INIT(0);
+static void nv_rs_nvenc_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_nvenc_work, nv_rs_nvenc_work_fn);
+
+/* Rust side, nv_rs_rmapi_lock held; a pending run keeps its time. */
+void nv_rs_nvenc_schedule(void);
+void nv_rs_nvenc_schedule(void)
+{
+    if (!atomic_read(&nv_rs_nvenc_stopping))
+        queue_delayed_work(system_freezable_wq, &nv_rs_nvenc_work, HZ);
+}
+
+static void nv_rs_nvenc_work_fn(struct work_struct *work)
+{
+    bool again = false;
+
+    nv_rs_rmapi_lock_acquire();
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_nvenc_stopping))
+        again = nv_rs_nvenc_stats_pass(nv_rs_rmapi_state);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (again)
+        nv_rs_nvenc_schedule();
 }
 #endif
 
@@ -12660,6 +12690,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u8 *top = NULL, *params = NULL, *nested = NULL;
     u64 address = 0, owner = context->owner, file_owner = context->owner;
     u64 nested_in = 0, nested_out = 0;
+    int plan = 0;
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index, build_major = 0;
     bool reply_copied = true, params_out;
@@ -12860,8 +12891,11 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             length = 0;
             goto copy_top;
         }
-        if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in, &nested_out,
-                                    &nested_len) == 1 && nested_len) {
+        plan = nv_rs_rmapi_nested_plan(request.command, top, request.size, params, length, &nested_in,
+                                       &nested_out, &nested_len);
+
+        /* 1: copy the caller's buffer in; 2: stock's SKIP_COPYIN | ZERO_BUFFER, a zeroed buffer instead. */
+        if ((plan == 1 || plan == 2) && nested_len) {
             nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
                 if (request.command == 0x2a) {
@@ -12881,7 +12915,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 result = -ENOMEM;
                 goto out;
             }
-            if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
+            if (plan == 2) {
+                memset(nested, 0, nested_len);
+            } else if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
                         context, owner, file_owner, admin, control_node,
@@ -16398,6 +16434,8 @@ void nv_rs_rmapi_node_exit(void)
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
     cancel_delayed_work_sync(&nv_rs_channel_sample_work);
+    atomic_set(&nv_rs_nvenc_stopping, 1);
+    cancel_delayed_work_sync(&nv_rs_nvenc_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
 #ifndef NV_RS_PCI_TEST_EDU

@@ -1280,6 +1280,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`
     /// (`embedded_param_copy.c`). The adapter copies `len` bytes in, passes them to
     /// [`Self::execute_full`] and copies them out when the status is OK.
+    /// [`Self::nested_plan`] for a request of `escape`: only a control (`NV_ESC_RM_CONTROL`, NVOS54) has nested
+    /// buffers. A legacy `NV_ESC_RM_ALLOC` (NVOS21) has the same 0x20-byte size, with `hObjectNew` where a control has
+    /// its command, so it must never get a control's plan (stock's `embeddedParamCopyIn` runs for controls only).
+    pub fn nested_plan_for(escape: u32, top: &[u8], params: &[u8]) -> Option<Nested> {
+        if escape != escape::RM_CONTROL {
+            return None;
+        }
+        Self::nested_plan(top, params)
+    }
+
+    /// A planned nested buffer whose copy stock does not read from the caller (`SKIP_COPYIN | ZERO_BUFFER` in
+    /// `embeddedParamCopyIn`): the adapter zeroes its buffer instead, so an unreadable table cannot fail the request
+    /// before the handler's own checks. `0x2080016e`'s session table (B `embedded_param_copy.c` :200-209).
+    pub fn nested_zero_in(top: &[u8]) -> bool {
+        top.len() == 0x20 && word(top, 8) == crate::rmapi::ctrl_ext3::CMD_GPU_016E
+    }
+
     pub fn nested_plan(top: &[u8], params: &[u8]) -> Option<Nested> {
         if top.len() != 0x20 {
             return None;
@@ -1375,6 +1392,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: list_ptr,
                 output: list_ptr,
                 len: 4 * count as usize,
+            });
+        }
+        if cmd == crate::rmapi::ctrl_ext3::CMD_GPU_016E
+            && params.len() == 16
+            && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+        {
+            // NV2080_CTRL_GPU_GET_NVENC_SW_SESSION_INFO: { u32 sessionInfoTblEntry; u32 pad; NvP64 sessionInfoTbl; }
+            // of 32-byte records. Stock zeroes its copy instead of reading the caller's
+            // (`SKIP_COPYIN | ZERO_BUFFER`); the handler zeroes this one before it writes. Serialized requests get
+            // no embedded copy (`embeddedParamCopyIn`, B `embedded_param_copy.c` :192-196).
+            let count = word(params, 0);
+            let list_ptr = quad(params, 8);
+            let entry = crate::rmapi::nvenc_session::SESSION_INFO_BYTES;
+            let refused = crate::rmapi::abi::embedded_entries_refused(count, list_ptr, entry);
+            return (count != 0 && !refused).then(|| Nested {
+                input: list_ptr,
+                output: list_ptr,
+                len: (entry * count) as usize,
             });
         }
         if cmd == 0x2080_0124 && params.len() == 16 {
