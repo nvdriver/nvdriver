@@ -18,7 +18,8 @@ running on that board, unless a line says otherwise.
     (without `force_pcie_gen=2` the link stays at Gen1 after a cold POST), then one `nvidia-smi -L`;
   - `nvidia_rs_modeset.ko virtual_display=0`, `nvidia_rs_drm.ko modeset=1 fbdev=0`.
 - **Verified:**
-  - Power cycle, one load, login screen in about 10 s. The unload after a desktop session is clean.
+  - Power cycle, one load, login screen in about 10 s; last run with the modules of eabccdc8, the final code of this
+    branch. The unload after a desktop session is clean.
   - FP32 FMA load with the picture on: 5.94 TFLOPS mean over 15 s at 1923 MHz core and 4006 MHz memory, 154 W
     reported, 64 C at the end. Idle: P8, 607/405 MHz, 19 W.
   - 1280x1024 at 60 Hz through an active DisplayPort to VGA adapter (two lanes, HBR). A GNOME 51 session logs in.
@@ -32,6 +33,8 @@ running on that board, unless a line says otherwise.
   `nvidia-drm`; they cannot open our device nodes, and gnome-shell then dies on a null pointer in libmutter-cogl. Set
   `GBM_BACKEND=dri` and `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json` for the session (for
   example in `/run/environment.d/`); Mesa then draws on the CPU.
+- **Known, harmless:** the kernel logs `output_poll_execute hogged CPU for >10000us`. DRM polls the connectors every 10 s,
+  and reading the monitor's EDID over the AUX channel busy-waits.
 - **Traps:**
   - Stock refuses this card after `nvidia_rs` used it in the same power cycle (`RmInitAdapter failed! (0x25:0x65:1636)`).
   - A bulk read of BAR0 `0x620000..0x640000` left PDISP answering `0xbadf1002` and stalled the kernel. Single reads of
