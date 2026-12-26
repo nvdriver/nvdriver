@@ -445,6 +445,18 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* nv_rs_irq_close_lost (hardware_live == false) on an INTx-inhibited owner
+  * must NOT re-enable device INTx right before freeing handlers. */
  reset();
- return tests == 38 ? 0 : 1;
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(nv_rs_irq_fail_closed(irq) == -EIO);
+ assert(!irq->armed && irq->mask_required && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ assert(!nv_rs_irq_close_lost(irq));
+ assert(intx_disabled == 1 && intx_enabled == 0 && requested_handlers == 0 && allocated_vectors == 0);
+ tests++;
+
+ reset();
+ return tests == 39 ? 0 : 1;
 }

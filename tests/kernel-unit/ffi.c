@@ -1042,6 +1042,12 @@ void nv_rs_test_irq_free_raw(void *ptr)
     *s = (struct nv_rs_test_irq_slot){ 0 };
 }
 
+bool nv_rs_test_irq_is_armed(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    return s->armed;
+}
+
 int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
 {
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);

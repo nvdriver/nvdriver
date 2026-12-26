@@ -3432,14 +3432,30 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             Some(PublishedColdIrq::new(pci, irq))
                         }
                         Err(err) => {
-                            // Degraded polled-only fallback: record `NOTE_LEGACY_IRQ_FAIL`,
-                            // keep `PMC_BIT_HUB` masked so no unowned replayable-fault
-                            // interrupt can fire, publish no cold IRQ owner, and continue
-                            // activation with polled PFIFO/PGRAPH servicing (`0x2080_1702` /
-                            // deferred poll) and replayable-fault IRQ service disabled.
-                            mask_pascal_fault_intr(&mut g);
-                            drop(g);
                             nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                            if let Err(mask_status) =
+                                nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_stall(
+                                    &mut g,
+                                    nv_rs_core::gpu::gv100_irq_service::PMC_BIT_HUB,
+                                )
+                            {
+                                // Cannot confirm unowned `PMC_BIT_HUB` is masked: fail closed
+                                // instead of entering degraded polled-only mode.
+                                restore_retained_memory_baselines(lease, pci, &mut g);
+                                drop(g);
+                                return Err(if mask_status == NvStatus(0xf) {
+                                    -19
+                                } else {
+                                    status_errno(mask_status)
+                                });
+                            }
+                            // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded,
+                            // `PMC_BIT_HUB` is verified masked (`0x180 = 0x200` + `0x140` readback)
+                            // so no unowned replayable-fault interrupt can fire, no cold IRQ owner
+                            // is published, and activation continues with polled PFIFO/PGRAPH
+                            // servicing (`0x2080_1702` / deferred poll) and replayable-fault IRQ
+                            // service disabled.
+                            drop(g);
                             None
                         }
                     },

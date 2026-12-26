@@ -864,6 +864,8 @@ static GR_RESET_DEFER_RETRIES: [AtomicU32; MAX_LIVE_GPUS] =
 const MAX_IRQ_REFRESH_RETRIES: u32 = 8;
 #[cfg(not(nv_rs_edu_guest))]
 const IRQ_REFRESH_RETRY_DELAY_MS: u32 = 10;
+#[cfg(not(nv_rs_edu_guest))]
+const IRQ_REFRESH_SLOW_RETRY_DELAY_MS: u32 = 1000;
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -925,9 +927,22 @@ fn increment_irq_refresh_retry(gpu_id: u32) -> Option<u32> {
     if gpu_id == 0 {
         return None;
     }
+    let cap = MAX_IRQ_REFRESH_RETRIES.saturating_add(1);
     for i in 0..MAX_LIVE_GPUS {
         if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
-            return Some(GR_RESET_DEFER_RETRIES[i].fetch_add(1, Ordering::AcqRel) + 1);
+            let mut cur = GR_RESET_DEFER_RETRIES[i].load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(1).min(cap);
+                match GR_RESET_DEFER_RETRIES[i].compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(next),
+                    Err(seen) => cur = seen,
+                }
+            }
         }
     }
     None
@@ -948,11 +963,13 @@ pub(crate) fn reset_irq_refresh_retries(gpu_id: u32) {
 
 /// Retains a pending PGRAPH IRQ servicer rebuild and arranges a wakeup: if a GR reset
 /// is in flight, `notify_gr_reset_complete` wakes the worker on completion; otherwise
-/// schedules a bounded, delayed poll retry so transient PMC mask-verification failures
-/// recover without leaving interrupts permanently disabled or hot-spinning.
+/// schedules delayed poll retries (`IRQ_REFRESH_RETRY_DELAY_MS` for the first
+/// `MAX_IRQ_REFRESH_RETRIES` attempts, then `IRQ_REFRESH_SLOW_RETRY_DELAY_MS` backoff
+/// while the PCI device remains present) so transient failures longer than 80 ms still
+/// recover automatically without hot-spinning.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
-    if gpu_id == 0 || pci.is_null() {
+    if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) {
         return;
     }
     mark_irq_rearm_after_gr_reset(gpu_id, pci);
@@ -963,12 +980,15 @@ pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
         }
         return;
     }
-    if let Some(attempt) = increment_irq_refresh_retry(gpu_id)
-        && attempt <= MAX_IRQ_REFRESH_RETRIES
-    {
+    if let Some(attempt) = increment_irq_refresh_retry(gpu_id) {
+        let delay_ms = if attempt <= MAX_IRQ_REFRESH_RETRIES {
+            IRQ_REFRESH_RETRY_DELAY_MS
+        } else {
+            IRQ_REFRESH_SLOW_RETRY_DELAY_MS
+        };
         // SAFETY: `nv_rs_rmapi_pgraph_rc_request_poll_delayed` only takes the spinlock-guarded
-        // PGRAPH RC queue and queues bounded delayed work on `NV_RS_SYSTEM_DFL_WQ`.
-        unsafe { nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id, IRQ_REFRESH_RETRY_DELAY_MS) };
+        // PGRAPH RC queue and queues delayed work on `NV_RS_SYSTEM_DFL_WQ`.
+        unsafe { nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id, delay_ms) };
     }
 }
 
@@ -29376,6 +29396,7 @@ mod tests {
     unsafe extern "C" {
         fn nv_rs_test_irq_alloc() -> *mut c_void;
         fn nv_rs_test_irq_free_raw(irq: *mut c_void);
+        fn nv_rs_test_irq_is_armed(irq: *mut c_void) -> bool;
         fn fixture_gsp_regs(on: bool);
         fn fixture_gsp_regs_of(pci: *mut c_void);
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
@@ -29789,15 +29810,23 @@ mod tests {
         assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
 
         // When refresh fails with no GR reset in flight, `defer_irq_refresh_retry` must
-        // retain the deferred rebuild flag and schedule bounded delayed polls (stopping
-        // after `MAX_IRQ_REFRESH_RETRIES`) and reset its retry budget once refresh succeeds.
+        // retain the deferred rebuild flag, schedule fast retries (`10 ms`) for the first
+        // `MAX_IRQ_REFRESH_RETRIES` attempts, then step down to slow backoff (`1000 ms`)
+        // while present, and reset back to fast retries once refresh succeeds.
         clear_gr_reset_deferred(eng.gpu_id);
         DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
         for attempt in 1..=(MAX_IRQ_REFRESH_RETRIES + 2) {
             defer_irq_refresh_retry(eng.gpu_id, eng.pci);
             assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
-            let expected_calls = attempt.min(MAX_IRQ_REFRESH_RETRIES) as usize;
-            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), expected_calls));
+            let expected_delay = if attempt <= MAX_IRQ_REFRESH_RETRIES {
+                IRQ_REFRESH_RETRY_DELAY_MS
+            } else {
+                IRQ_REFRESH_SLOW_RETRY_DELAY_MS
+            };
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(v.borrow().len(), attempt as usize);
+                assert_eq!(v.borrow().last().copied(), Some((eng.gpu_id, expected_delay)));
+            });
         }
         assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
         DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
@@ -29811,8 +29840,9 @@ mod tests {
         });
         // Unbound `arm_pgraph_irq_capturing` retries must preserve the delayed retry
         // counter across internal disarm (`disarm_pgraph_irq_inner(false)`) so a
-        // persistent bank-1 mask failure exhausts `MAX_IRQ_REFRESH_RETRIES` instead of
-        // resetting the counter on every attempt, and reset the counter once setup settles.
+        // persistent bank-1 mask failure exhausts the fast retry budget and transitions
+        // to slow backoff (`1000 ms`) instead of staying stuck at attempt 1, then resets
+        // back to fast retries (`10 ms`) once setup settles.
         mock.with(|m| {
             m.plain_regs.insert(0x144, 0x1);
         });
@@ -29824,8 +29854,15 @@ mod tests {
             }
             assert!(!eng.arm_pgraph_irq_capturing(None));
             defer_irq_refresh_retry(eng.gpu_id, eng.pci);
-            let expected_calls = attempt.min(MAX_IRQ_REFRESH_RETRIES) as usize;
-            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), expected_calls));
+            let expected_delay = if attempt <= MAX_IRQ_REFRESH_RETRIES {
+                IRQ_REFRESH_RETRY_DELAY_MS
+            } else {
+                IRQ_REFRESH_SLOW_RETRY_DELAY_MS
+            };
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(v.borrow().len(), attempt as usize);
+                assert_eq!(v.borrow().last().copied(), Some((eng.gpu_id, expected_delay)));
+            });
         }
         mock.with(|m| {
             m.plain_regs.insert(0x144, 0);
@@ -29855,6 +29892,9 @@ mod tests {
 
         let fail_flag = AtomicBool::new(false);
         // SAFETY: `fail_flag` outlives `owner`, which is freed before this test returns.
+        // Note: `alloc_and_arm_flaky_test_irq`'s `mask` callback returns `-5` on first
+        // mask (which does not reach `irq_quiesce`'s fail-closed disarm path; fail-closed
+        // disarm and INTx inhibition are exercised directly in `tests/irq-mock/test.c`).
         let owner = unsafe { alloc_and_arm_flaky_test_irq(&fail_flag) };
 
         let gpu_id = 0x7781u32;
@@ -29870,22 +29910,36 @@ mod tests {
         clear_gr_reset_deferred(gpu_id);
         DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
 
-        // Persistent quiesce failure during polled servicing must schedule bounded delayed
-        // retries up to `MAX_IRQ_REFRESH_RETRIES` instead of silently dropping the poll.
+        // Persistent quiesce failure during polled servicing must schedule fast retries
+        // (`10 ms`) for `MAX_IRQ_REFRESH_RETRIES` attempts, then transition to slow backoff
+        // (`1000 ms`) instead of silently dropping the poll or permanently giving up.
         fail_flag.store(true, Ordering::Release);
         for attempt in 1..=(MAX_IRQ_REFRESH_RETRIES + 2) {
             // SAFETY: serialized under `lock_test_engine_pool`.
             unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
-            let expected_calls = attempt.min(MAX_IRQ_REFRESH_RETRIES) as usize;
-            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), expected_calls));
+            let expected_delay = if attempt <= MAX_IRQ_REFRESH_RETRIES {
+                IRQ_REFRESH_RETRY_DELAY_MS
+            } else {
+                IRQ_REFRESH_SLOW_RETRY_DELAY_MS
+            };
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(v.borrow().len(), attempt as usize);
+                assert_eq!(v.borrow().last().copied(), Some((gpu_id, expected_delay)));
+            });
         }
         assert!(take_irq_rearm_after_gr_reset(gpu_id));
 
-        // Once quiesce succeeds again, servicing completes, rearms `owner`, and resets
-        // the retry budget so a later retry starts from attempt 1.
+        // Re-arm deferred flag as a real delayed poll would see, then clear the fault:
+        // servicing must complete, rearm `owner` (verified directly on the mock IRQ slot),
+        // consume the deferred rearm flag, and reset retries back to fast (`10 ms`).
+        mark_irq_rearm_after_gr_reset(gpu_id, mock.pci());
         fail_flag.store(false, Ordering::Release);
-        // SAFETY: serialized under `lock_test_engine_pool`.
-        unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id) };
+        // SAFETY: serialized under `lock_test_engine_pool`; `owner` is a live mock IRQ slot.
+        unsafe {
+            crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id);
+            assert!(nv_rs_test_irq_is_armed(owner));
+        }
+        assert!(!take_irq_rearm_after_gr_reset(gpu_id));
         DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
         defer_irq_refresh_retry(gpu_id, mock.pci());
         assert!(take_irq_rearm_after_gr_reset(gpu_id));
@@ -30087,22 +30141,35 @@ mod tests {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
                 assert_eq!(effective, 0);
             }
-            // Exhaust the retry budget before refresh: while `eng.irq_handle` is bound,
-            // `refresh_pgraph_irq_servicer` must NOT reset the retry budget (preventing an
-            // infinite retry loop if rearm or post-rearm HUB restore keep failing).
+            // Exhaust the fast retry budget before refresh: while `eng.irq_handle` is bound,
+            // `refresh_pgraph_irq_servicer` must NOT reset the retry budget (so persistent
+            // rearm or post-rearm HUB restore failures stay in slow `1000 ms` backoff rather
+            // than hot-looping at `10 ms`).
             clear_gr_reset_deferred(eng.gpu_id);
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
             for _ in 0..MAX_IRQ_REFRESH_RETRIES {
                 defer_irq_refresh_retry(eng.gpu_id, eng.pci);
             }
-            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), MAX_IRQ_REFRESH_RETRIES as usize));
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(v.borrow().len(), MAX_IRQ_REFRESH_RETRIES as usize);
+                assert_eq!(
+                    v.borrow().last().copied(),
+                    Some((eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS))
+                );
+            });
             // Retry refresh with `only_if_stuck = true`: succeeds while keeping HUB
-            // masked, `pascal_fault_intr_restore_pending = true`, and retries exhausted
-            // until rearm + HUB restore both succeed.
+            // masked, `pascal_fault_intr_restore_pending = true`, and retries in slow
+            // backoff until rearm + HUB restore both succeed.
             assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
             assert!(eng.pascal_fault_intr_restore_pending);
             defer_irq_refresh_retry(eng.gpu_id, eng.pci);
-            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), MAX_IRQ_REFRESH_RETRIES as usize));
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(v.borrow().len(), (MAX_IRQ_REFRESH_RETRIES + 1) as usize);
+                assert_eq!(
+                    v.borrow().last().copied(),
+                    Some((eng.gpu_id, IRQ_REFRESH_SLOW_RETRY_DELAY_MS))
+                );
+            });
             // SAFETY: reads effective `0x140` (HUB remains masked while quiesced).
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
@@ -30133,7 +30200,12 @@ mod tests {
             reset_irq_refresh_retries(eng.gpu_id);
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
             defer_irq_refresh_retry(eng.gpu_id, eng.pci);
-            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), 1));
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().as_slice(),
+                    &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+                );
+            });
             clear_gr_reset_deferred(eng.gpu_id);
             // SAFETY: reads effective `0x140` after rearm + HUB restore.
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };

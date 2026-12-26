@@ -10523,7 +10523,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
                 // The worker has already consumed this poll request and a fail-closed
                 // quiesce failure disarms the C owner with `mask_required` set; schedule
-                // a bounded retry so servicing and rearm recover without an external event.
+                // delayed retries (fast then slow backoff while present) so servicing
+                // and rearm recover automatically without an external event.
                 crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_precheck);
                 return;
             }
