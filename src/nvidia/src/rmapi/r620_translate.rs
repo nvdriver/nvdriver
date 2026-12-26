@@ -80,16 +80,21 @@ pub const GPU_INFO_INDEX_MAX_580: u32 = 0x45;
 /// `0x48` CXL device) all report `0` (`NO`) on discrete PCIe GPUs running R580 GSP-RM.
 pub const GPU_INFO_INDEX_MAX_620: u32 = 0x48;
 /// `NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME` (620.85.02 `ctrl2080gpu.h:79`): seconds since the GPU's
-/// `gpuStatePreInit`, answered by CPU-RM (`subdevice_ctrl_gpu_kernel.c` 603-608). Not in 580.
+/// `gpuStatePreInit`, answered by CPU-RM (`subdevice_ctrl_gpu_kernel.c` 603-608). Not in 580. The
+/// 610.43.03 field report on a CMP 50HX shows stock 610 answers `GPU Uptime` (498 s), so the same
+/// index is answered locally for R610 callers too.
 pub const GPU_INFO_INDEX_GPU_UPTIME: u32 = 0x1c;
 /// `NV2080_CTRL_GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY` (620.85.02 `ctrl2080gpu.h`): CPU-RM's
 /// `memmgrIsFlaSysmemSupported_HAL`, `_NO` (0) except on Blackwell with FLA sysmem forced on by a registry key or
-/// off silicon (`mem_mgr_gb100.c` 31-36). Not in 580.
+/// off silicon (`mem_mgr_gb100.c` 31-36). Not in 580; answered `0` for R610 and R620 callers.
 pub const GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY: u32 = 0x43;
 
-/// Whether an R620 `GPU_GET_INFO_V2` index goes to R580 GSP-RM: one 580 defines. 580 leaves `0x1c` and `0x43`
-/// unassigned, and GSP-RM rejects the whole list with INVALID_ARGUMENT for either (observed with `nvidia-smi -q`'s
-/// lone `0x1c` query); 620's CPU-RM answers both itself.
+/// Whether a `GPU_GET_INFO_V2` index of either the R610 or the R620 size goes to R580 GSP-RM: one
+/// 580 defines. 580 leaves `0x1c` and `0x43` unassigned, and GSP-RM rejects the whole list with
+/// INVALID_ARGUMENT for either (observed with `nvidia-smi -q`'s lone `0x1c` query); 620's CPU-RM
+/// answers both itself, and stock 610 answers `GPU_UPTIME` too (`[O]` CMP 50HX field report). The
+/// R610 size therefore keeps them out of the forwarded list as well, and
+/// [`gpu_info_v2_fill_r620_only`] answers them locally.
 #[inline]
 pub fn gpu_info_index_in_580(index: u32) -> bool {
     index <= GPU_INFO_INDEX_MAX_580
@@ -251,6 +256,8 @@ pub const SIZE_610_PMGR_PWR_MONITOR_GET_STATUS: usize = 79_936;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const SIZE_580_PMGR_PWR_POLICY_GET_CONTROL: usize = 4_432;
 pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
+/// 620.85.02 `0x2080_a61a` (registered by `nvidia-smi -q` on a CMP 50HX).
+pub const SIZE_620_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_876;
 pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
 
 /// `0x208090b0`, of which the open headers have no layout: 1,056 bytes in 595.112.07, recorded
@@ -298,11 +305,30 @@ pub const SIZE_620_PERF_A0F1: usize = 9_216;
 pub const CMD_THERMAL_CHANNEL_GET_INFO: u32 = 0x2080_853a;
 pub const SIZE_580_THERMAL_CHANNEL_INFO: usize = 1_456;
 pub const SIZE_610_THERMAL_CHANNEL_INFO: usize = 15_352;
+/// 620.85.02 `0x2080_853a` (registered by `nvidia-smi -q` on a CMP 50HX): the 0x34 header with
+/// 255 entries of `0x44` B, `0x34 + 255*0x44 = 17,392`. 620 NVML reads a channel's `valid` at
+/// entry `+0x00`, channel type at `+0x01`, S24.8 range at `+0x08`/`+0x0c` (all 580 offsets), a
+/// readable-temperature bit (`0x40`) at `+0x21` (from the 580 channel flags byte's `0x40` at
+/// `+0x22`), scaling at `+0x20`, the provider byte at `+0x35`
+/// and the thermal device index at `+0x34` (580's `+0x24`): the 580 `0x10..0x2c` tail sits at
+/// `+0x20..0x3c` (`+0x10..0x20` are 610/620 fields the 580 reply does not have; `+0x3c..0x44`
+/// 620-only tail).
+pub const SIZE_620_THERMAL_CHANNEL_INFO: usize = 17_392;
 const THERMAL_CHANNEL_HDR_580: usize = 0x30;
 const THERMAL_CHANNEL_HDR_610: usize = 0x34;
 const THERMAL_CHANNEL_COUNT: usize = 32;
 const THERMAL_CHANNEL_ENTRY_580: usize = 0x2c;
 const THERMAL_CHANNEL_ENTRY_610: usize = 0x3c;
+const THERMAL_CHANNEL_ENTRY_620: usize = 0x44;
+/// 620.85.02 `0x2080_853b` (`THERMAL_CHANNEL_GET_STATUS`, read by the 620 NVML temperature getter):
+/// the 580 0x28 header with 255 entries of `0x12c` B (`0x28 + 255*0x12c = 76,540`); the temperature
+/// word stays at entry `+0x04`.
+pub const CMD_THERMAL_CHANNEL_GET_STATUS: u32 = 0x2080_853b;
+pub const SIZE_580_THERMAL_CHANNEL_STATUS: usize = 1_832;
+pub const SIZE_620_THERMAL_CHANNEL_STATUS: usize = 76_540;
+const THERMAL_CHANNEL_STATUS_HDR_580: usize = 0x28;
+const THERMAL_CHANNEL_STATUS_ENTRY_580: usize = 0x38;
+const THERMAL_CHANNEL_STATUS_ENTRY_620: usize = 0x12c;
 
 /// Where the records of a reply start and how far apart they are.
 #[derive(Clone, Copy)]
@@ -455,13 +481,15 @@ pub const SIZE_580_BINAPI_108: usize = 992;
 pub const SIZE_620_BINAPI_108: usize = 1_376;
 
 // `NV_CHANNEL_ALLOC_PARAMS` (`NV_CHANNEL_ALLOC_PARAMS_MESSAGE_ID` `0x906f`, shared by every
-// channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`).
+// channel class), from `src/common/sdk/nvidia/inc/alloc/alloc_channel.h` (`[A]`): 368 bytes in
+// R580, 376 bytes since R610 (610.43.02/610.43.03, 615, 620 all carry `hHandleVASpace`).
 pub const SIZE_580_CHANNEL_ALLOC: usize = 368;
 pub const SIZE_620_CHANNEL_ALLOC: usize = 376;
-/// `hVASpace` — “pointer-based VASpace” in both; R620 added `hHandleVASpace` beside it.
+/// `hVASpace` — “pointer-based VASpace” in both; R610 added `hHandleVASpace` beside it
+/// (so R610+ is 376 bytes; R580 has only `hVASpace`).
 const CHANNEL_VASPACE: usize = 0x1c;
 const CHANNEL_620_HANDLE_VASPACE: usize = 0x20;
-/// `hUserdMemory[NV_MAX_SUBDEVICES]` (`NV_MAX_SUBDEVICES` is 8 in both): +0x20 in R580, +0x24 in R620.
+/// `hUserdMemory[NV_MAX_SUBDEVICES]` (`NV_MAX_SUBDEVICES` is 8 in both): +0x20 in R580, +0x24 in R610+.
 const CHANNEL_580_USERD_HANDLES: usize = 0x20;
 const CHANNEL_620_USERD_HANDLES: usize = 0x24;
 /// `userdOffset[NV_MAX_SUBDEVICES]` (8-aligned): +0x40 in R580, +0x48 in R620.
@@ -497,8 +525,8 @@ pub const fn is_channel_alloc_class(class: u32) -> bool {
     )
 }
 
-/// Copies the `cid` allocated by R580 GSP-RM (`+0x84`) back into the caller's R620
-/// `NV_CHANNEL_ALLOC_PARAMS` buffer (`+0x8c`), leaving all other R620 fields intact.
+/// Copies the `cid` allocated by R580 GSP-RM (`+0x84`) back into the caller's R610+ (610.43.02/
+/// 610.43.03, 620) `NV_CHANNEL_ALLOC_PARAMS` buffer (`+0x8c`), leaving all other fields intact.
 #[inline(never)]
 pub fn channel_alloc_580_cid_to_r620(v580_reply: &[u8], r620_out: &mut [u8]) -> Result<(), u32> {
     if v580_reply.len() < CHANNEL_580_CID + 4 || r620_out.len() < CHANNEL_620_CID + 4 {
@@ -512,13 +540,15 @@ pub fn channel_alloc_580_cid_to_r620(v580_reply: &[u8], r620_out: &mut [u8]) -> 
     Ok(())
 }
 
-/// Translates an R620 (`620.73.04`) `NV_CHANNEL_ALLOC_PARAMS` (376 bytes) into the R580 layout the
-/// whole kernel-side channel path (`gsp_route::channel`, `ga10x_objects::channel_alloc`) reads.
+/// Translates an R610+ (`610.43.02`, `610.43.03`, `620.73.04`) `NV_CHANNEL_ALLOC_PARAMS`
+/// (376 bytes) into the R580 layout the whole kernel-side channel path (`gsp_route::channel`,
+/// `ga10x_objects::channel_alloc`) reads.
 ///
-/// R620 inserted `NvHandle hHandleVASpace` directly after `hVASpace`, which shifts `hUserdMemory[]`
-/// by 4 bytes and every later field (`userdOffset[]`, `engineType`, `cid`, `hObjectEccError`, the
-/// four `NV_MEMORY_DESC_PARAMS` and the CC fields) by 8. Without this, an R620 caller's USERD handle
-/// at +0x24 is read from +0x20 and the channel allocation is refused with `NV_ERR_INVALID_ARGUMENT`.
+/// R610 inserted `NvHandle hHandleVASpace` directly after `hVASpace` (610.43.02/610.43.03
+/// `alloc_channel.h` of open-gpu-kernel-modules, 615/620 keep it), which shifts `hUserdMemory[]` by
+/// 4 bytes and every later field (`userdOffset[]`, `engineType`, `cid`, `hObjectEccError`, the four
+/// `NV_MEMORY_DESC_PARAMS` and the CC fields) by 8. Without this, an R610+ caller's USERD handle at
+/// +0x24 is read from +0x20 and the channel allocation is refused with `NV_ERR_INVALID_ARGUMENT`.
 #[inline(never)]
 pub fn channel_alloc_r620_to_580(r620_in: &[u8], v580_out: &mut [u8]) -> Result<(), u32> {
     // R620's own struct tail (`tpcConfigID` at +0x170) is not a field R580 has, so a truncated
@@ -615,7 +645,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         }
         (
             CMD_PMGR_PWR_POLICY_GET_CONTROL,
-            SIZE_610_PMGR_PWR_POLICY_GET_CONTROL | SIZE_595_PMGR_PWR_POLICY_GET_CONTROL,
+            SIZE_620_PMGR_PWR_POLICY_GET_CONTROL
+            | SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
+            | SIZE_595_PMGR_PWR_POLICY_GET_CONTROL,
         ) => Some(SIZE_580_PMGR_PWR_POLICY_GET_CONTROL),
         (CMD_CLK_DOMAINS_GET_INFO, SIZE_610_CLK_DOMAINS_GET_INFO) => {
             Some(SIZE_580_CLK_DOMAINS_GET_INFO)
@@ -634,8 +666,12 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             CMD_THERMAL_DEVICE_GET_INFO,
             SIZE_610_THERMAL_DEVICE_INFO | SIZE_620_THERMAL_DEVICE_INFO,
         ) => Some(SIZE_580_THERMAL_DEVICE_INFO),
-        (CMD_THERMAL_CHANNEL_GET_INFO, SIZE_610_THERMAL_CHANNEL_INFO) => {
-            Some(SIZE_580_THERMAL_CHANNEL_INFO)
+        (
+            CMD_THERMAL_CHANNEL_GET_INFO,
+            SIZE_620_THERMAL_CHANNEL_INFO | SIZE_610_THERMAL_CHANNEL_INFO,
+        ) => Some(SIZE_580_THERMAL_CHANNEL_INFO),
+        (CMD_THERMAL_CHANNEL_GET_STATUS, SIZE_620_THERMAL_CHANNEL_STATUS) => {
+            Some(SIZE_580_THERMAL_CHANNEL_STATUS)
         }
         (CMD_BINARY_API_108, SIZE_620_BINAPI_108) => Some(SIZE_580_BINAPI_108),
         _ => None,
@@ -841,8 +877,23 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             if r620_in.len() == SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
                 && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
         {
-            // Input `policyMask` stays at +0x10 between 610 and 580; GSP-RM's answer for
-            // the 610 mask is resolved by the 610 reply fallback in gsp_route.
+            // R610 requests keep their previous handling: every policyMask is forwarded
+            // to R580 GSP-RM; the reply decoder maps the observed selections (0x1, 0x4)
+            // by policy index and keeps the original policy 2 mapping for any other mask.
+            copy(&mut v580_out[..0x14], &r620_in[..0x14]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if r620_in.len() == SIZE_620_PMGR_PWR_POLICY_GET_CONTROL
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // Observed 620 selections: 0x1 (module power limit, policy 0) and 0x4
+            // (GPU power limit, policy 2). Reject other masks instead of returning an
+            // incomplete successful reply.
+            let mask = rd32(r620_in, 0x10);
+            if mask != 1 && mask != 1 << 2 {
+                return Err(status::NOT_SUPPORTED.0);
+            }
             copy(&mut v580_out[..0x14], &r620_in[..0x14]);
             Ok(())
         }
@@ -885,10 +936,27 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             Ok(())
         }
         CMD_THERMAL_CHANNEL_GET_INFO
-            if r620_in.len() == SIZE_610_THERMAL_CHANNEL_INFO
-                && v580_out.len() == SIZE_580_THERMAL_CHANNEL_INFO =>
+            if matches!(
+                r620_in.len(),
+                SIZE_620_THERMAL_CHANNEL_INFO | SIZE_610_THERMAL_CHANNEL_INFO
+            ) && v580_out.len() == SIZE_580_THERMAL_CHANNEL_INFO =>
         {
             // Output-only control.
+            Ok(())
+        }
+        CMD_THERMAL_CHANNEL_GET_STATUS
+            if r620_in.len() == SIZE_620_THERMAL_CHANNEL_STATUS
+                && v580_out.len() == SIZE_580_THERMAL_CHANNEL_STATUS =>
+        {
+            // The 620 request carries the 32-byte (256-bit) channel bitmap at +0x04; the 580
+            // request is the 32-channel mask at +0x04 with the selector at +0x00. 580 has no
+            // channel above 31, so reject a bitmap with any upper bit set instead of
+            // silently dropping channels 32..255.
+            if r620_in[0x08..0x24].iter().any(|&b| b != 0) {
+                return Err(status::NOT_SUPPORTED.0);
+            }
+            wr32(v580_out, 0x00, 1);
+            copy(&mut v580_out[0x04..0x08], &r620_in[0x04..0x08]);
             Ok(())
         }
         CMD_NVLINK_GET_PLATFORM_INFO
@@ -1387,13 +1455,32 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
             if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
-                && r620_out.len() == SIZE_610_PMGR_PWR_POLICY_GET_CONTROL =>
+                && matches!(
+                    r620_out.len(),
+                    SIZE_620_PMGR_PWR_POLICY_GET_CONTROL | SIZE_610_PMGR_PWR_POLICY_GET_CONTROL
+                ) =>
         {
-            // 610 NVML reads `Requested Power Limit` (mW) at +0x1a0; the 580 GSP-RM reply
-            // carries it at +0x110 (0x208 is the 580 CPU-RM fallback offset).
+            // The 580 reply lays policy entries out from +0x14 with a 0x7c stride (`type`
+            // word at +0x14, Requested Power Limit mW at +0x18; policy 2 is +0x110).
+            // 610 and 620 NVML read the limit at +0x18 + index*0xc4 (policy 2 = +0x1a0,
+            // policy 0 = +0x18). Only the stock-observed selections are mapped by policy
+            // index: 0x1 (module, policy 0) and 0x4 (GPU, policy 2). R620 requests with any
+            // other mask are already rejected by the encoder; R610 requests forward every
+            // mask, and unverified masks (multi-bit, empty, or any other single bit) keep
+            // the original R610 mapping +0x110 -> +0x1a0.
+            let mask = rd32(v580_in, 0x10);
+            let (src, dst) = match mask {
+                0x1 => (0x18, 0x18),
+                // 0x4 (GPU, policy 2) and every unverified mask (only reachable from an
+                // R610 request, since the R620 encoder rejects them) keep the original
+                // policy 2 mapping.
+                _ => (0x110, 0x1a0),
+            };
             zero(r620_out);
-            copy(&mut r620_out[0x0c..0x10], &v580_in[0x0c..0x10]);
-            wr32(r620_out, 0x1a0, rd32(v580_in, 0x110));
+            // Echo the 580 reply header, including the `policyMask` at +0x10 that NVML
+            // reads back to know which policy limit is populated.
+            copy(&mut r620_out[0x0c..0x14], &v580_in[0x0c..0x14]);
+            wr32(r620_out, dst, rd32(v580_in, src));
             Ok(())
         }
         CMD_CLK_DOMAINS_GET_INFO
@@ -1493,8 +1580,12 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         }
         CMD_THERMAL_CHANNEL_GET_INFO
             if v580_in.len() == SIZE_580_THERMAL_CHANNEL_INFO
-                && r620_out.len() == SIZE_610_THERMAL_CHANNEL_INFO =>
+                && matches!(
+                    r620_out.len(),
+                    SIZE_620_THERMAL_CHANNEL_INFO | SIZE_610_THERMAL_CHANNEL_INFO
+                ) =>
         {
+            let r620 = r620_out.len() == SIZE_620_THERMAL_CHANNEL_INFO;
             zero(r620_out);
             copy(
                 &mut r620_out[..THERMAL_CHANNEL_HDR_580],
@@ -1503,10 +1594,56 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             let mut i = 0usize;
             while i < THERMAL_CHANNEL_COUNT {
                 let s = THERMAL_CHANNEL_HDR_580 + i * THERMAL_CHANNEL_ENTRY_580;
-                let d = THERMAL_CHANNEL_HDR_610 + i * THERMAL_CHANNEL_ENTRY_610;
+                let d = THERMAL_CHANNEL_HDR_610
+                    + i * if r620 {
+                        THERMAL_CHANNEL_ENTRY_620
+                    } else {
+                        THERMAL_CHANNEL_ENTRY_610
+                    };
+                if r620 {
+                    // 620 (and 610) entries: the first 0x10 bytes (valid, channel type and the
+                    // S24.8 range) keep their 580 offsets; 0x10..0x20 are fields the 580 reply
+                    // does not have (0x21 bit 0x40 marks a readable temperature channel), and
+                    // the 580 0x10..0x2c tail (scaling, flags, device/provider at +0x34/+0x35)
+                    // sits at +0x20..0x3c; 0x3c..0x44 is 620-only tail.
+                    copy(&mut r620_out[d..d + 0x10], &v580_in[s..s + 0x10]);
+                    copy(
+                        &mut r620_out[d + 0x20..d + 0x3c],
+                        &v580_in[s + 0x10..s + 0x2c],
+                    );
+                    // 580's readable bit is 0x40 of the channel flags byte (`+0x22`, written
+                    // as `flags << 16` at `+0x20`); `+0x10` is `scaling_supported`, which a
+                    // channel can have without the flags byte (and the flags byte without it).
+                    // The 580 byte at `+0x11` is copied into `+0x21` as well, so the readable
+                    // bit has to be replaced, not OR'd: a `0x40` carried by `580 +0x11` must
+                    // not mark a channel readable whose flags byte (`580 +0x22`) says otherwise.
+                    r620_out[d + 0x21] = (r620_out[d + 0x21] & !0x40) | (v580_in[s + 0x22] & 0x40);
+                } else {
+                    copy(
+                        &mut r620_out[d..d + THERMAL_CHANNEL_ENTRY_580],
+                        &v580_in[s..s + THERMAL_CHANNEL_ENTRY_580],
+                    );
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        CMD_THERMAL_CHANNEL_GET_STATUS
+            if v580_in.len() == SIZE_580_THERMAL_CHANNEL_STATUS
+                && r620_out.len() == SIZE_620_THERMAL_CHANNEL_STATUS =>
+        {
+            zero(r620_out);
+            copy(
+                &mut r620_out[..THERMAL_CHANNEL_STATUS_HDR_580],
+                &v580_in[..THERMAL_CHANNEL_STATUS_HDR_580],
+            );
+            let mut i = 0usize;
+            while i < THERMAL_CHANNEL_COUNT {
+                let s = THERMAL_CHANNEL_STATUS_HDR_580 + i * THERMAL_CHANNEL_STATUS_ENTRY_580;
+                let d = THERMAL_CHANNEL_STATUS_HDR_580 + i * THERMAL_CHANNEL_STATUS_ENTRY_620;
                 copy(
-                    &mut r620_out[d..d + THERMAL_CHANNEL_ENTRY_580],
-                    &v580_in[s..s + THERMAL_CHANNEL_ENTRY_580],
+                    &mut r620_out[d..d + THERMAL_CHANNEL_STATUS_ENTRY_580],
+                    &v580_in[s..s + THERMAL_CHANNEL_STATUS_ENTRY_580],
                 );
                 i += 1;
             }
@@ -1530,14 +1667,14 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
     }
 }
 
-/// Execution plan for translating a 588-byte R620 `0x2080_0102` (`GPU_GET_INFO_V2`) request
-/// into 0, 1, or 2 564-byte R580 RPCs. Uses a 73-bit mask (16 bytes total) so it stays in
+/// Execution plan for translating a 580-byte R610 or 588-byte R620 `0x2080_0102` (`GPU_GET_INFO_V2`)
+/// request into 0, 1, or 2 564-byte R580 RPCs. Uses a 72-bit mask (16 bytes total) so it stays in
 /// registers and never causes LLVM to emit `memcpy`/`memset`.
 #[derive(Clone, Copy)]
 pub struct GpuInfoV2Plan {
-    /// Bit `i` (0..64) is set if R620 entry `i` has `index <= 0x45` and goes to R580 GSP-RM.
+    /// Bit `i` (0..64) is set if entry `i` has an index [`gpu_info_index_in_580`] and goes to GSP-RM.
     pub forwarded_lo: u64,
-    /// Bit `i - 64` (64..73) is set if R620 entry `i` has `index <= 0x45`.
+    /// Bit `i - 64` (64..73) is set if entry `i` goes to GSP-RM.
     pub forwarded_hi: u16,
     pub forwarded_len: u8,
     pub total_count: u8,
@@ -1564,11 +1701,13 @@ impl GpuInfoV2Plan {
 }
 
 /// Validates a 588-byte R620 or 580-byte R610 `0x2080_0102` request and builds a [`GpuInfoV2Plan`].
+/// Both sizes use one 580 rule: entries whose index [`gpu_info_index_in_580`] takes are forwarded,
+/// the rest (`0x1c`, `0x43` and the R610/R620-only `0x46..=0x48`) are answered locally.
 #[inline(never)]
 pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
-    let (max_count, max_index, is_620) = match r620_in.len() {
-        SIZE_620_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_620, GPU_INFO_INDEX_MAX_620, true),
-        SIZE_610_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_610, GPU_INFO_INDEX_MAX_610, false),
+    let (max_count, max_index) = match r620_in.len() {
+        SIZE_620_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_620, GPU_INFO_INDEX_MAX_620),
+        SIZE_610_GPU_GET_INFO_V2 => (GPU_INFO_V2_MAX_610, GPU_INFO_INDEX_MAX_610),
         _ => return Err(status::INVALID_ARGUMENT.0),
     };
     let count = idx::u32(r620_in, 0) as usize;
@@ -1587,12 +1726,7 @@ pub fn gpu_info_v2_plan(r620_in: &[u8]) -> Result<GpuInfoV2Plan, u32> {
         if idx > max_index {
             return Err(status::INVALID_ARGUMENT.0);
         }
-        let forwarded = if is_620 {
-            gpu_info_index_in_580(idx)
-        } else {
-            idx <= GPU_INFO_INDEX_MAX_580
-        };
-        if forwarded {
+        if gpu_info_index_in_580(idx) {
             plan.mark_forwarded(i);
             plan.forwarded_len += 1;
         }
@@ -1656,8 +1790,10 @@ pub fn gpu_info_v2_decode_batch(
     }
 }
 
-/// Answers the entries [`gpu_info_v2_plan`] did not forward, as 620's CPU-RM does: `GPU_UPTIME` is
-/// `uptime_s`, every other (`0x43`, `0x46..=0x48`) `0` (`NO` on a discrete PCIe GPU running R580 GSP-RM).
+/// Answers the entries [`gpu_info_v2_plan`] did not forward (of either the R610 or the R620 size),
+/// as the 6xx CPU-RM does: `GPU_UPTIME` is `uptime_s`, every other (`0x43`, `0x46..=0x48`) `0`
+/// (`NO` on a discrete PCIe GPU running R580 GSP-RM). Stock 610's answer for `0x1c` is taken as
+/// the uptime from the CMP 50HX field report (`GPU Uptime` 498 s).
 #[inline(never)]
 pub fn gpu_info_v2_fill_r620_only(plan: &GpuInfoV2Plan, r620_out: &mut [u8], uptime_s: u32) {
     let count = plan.total_count as usize;
@@ -3119,8 +3255,9 @@ mod tests {
         assert_eq!(rd32(&out, 0x2d0), 225_000);
         assert_eq!(rd32(&out, 0x2d4), 225_000);
 
-        // 0x2080_a61a: policyMask stays 0x4 in the 580 request; the 580 GSP-RM reply
-        // carries Requested Power Limit at +0x110, written to 610 +0x1a0.
+        // 0x2080_a61a: policyMask stays at +0x10 in the 580 request. The 580 reply carries
+        // policy entries at +0x18 + index*0x7c, which 610 reads at +0x18 + index*0xc4:
+        // policy 2 (mask 0x4) +0x110 -> +0x1a0, policy 0 (mask 0x1) +0x18 -> +0x18.
         let mut req = vec![0u8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
         wr32(&mut req, 0x10, 4);
         let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
@@ -3132,7 +3269,41 @@ mod tests {
         let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
         decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
         assert_eq!(rd32(&out, 0x0c), 0xff);
+        assert_eq!(rd32(&out, 0x10), 4);
         assert_eq!(rd32(&out, 0x1a0), 225_000);
+
+        wr32(&mut req, 0x10, 1);
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+        encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, 0x10), 1);
+        wr32(&mut v580, 0x0c, 0xff);
+        wr32(&mut v580, 0x10, 1);
+        wr32(&mut v580, 0x18, 100_000);
+        let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x0c), 0xff);
+        assert_eq!(rd32(&out, 0x10), 1);
+        assert_eq!(rd32(&out, 0x18), 100_000);
+        assert_eq!(rd32(&out, 0x1a0), 0);
+
+        // Any other single-bit mask forwarded from an R610 request keeps the previous
+        // policy 2 mapping +0x110 -> +0x1a0 (the generic index layout is only verified
+        // for masks 0x1 and 0x4).
+        for mask in [2u32, 8, 0x10, 3] {
+            wr32(&mut req, 0x10, mask);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
+            assert_eq!(rd32(&v580, 0x10), mask);
+            wr32(&mut v580, 0x0c, 0xff);
+            wr32(&mut v580, 0x18, 100_000);
+            wr32(&mut v580, 0x110, 225_000);
+            let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+            decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
+            assert_eq!(rd32(&out, 0x0c), 0xff);
+            assert_eq!(rd32(&out, 0x10), mask);
+            assert_eq!(rd32(&out, 0x18), 0);
+            assert_eq!(rd32(&out, 0x1a0), 225_000);
+        }
 
         // 0x2080_a0a8: max clocks from the populated 580 P-state table copy:
         // GPC +0xe90, MCLK +0xed0, NVDCLK +0xf30 -> +0x1838/+0x1878/+0x18d8.
@@ -3162,7 +3333,8 @@ mod tests {
         assert_eq!(rd32(&out, 0x1964), 705_000);
 
         // 0x2080_0102: the 610 request has 72 entries (indices 0x00..=0x47, 580 bytes); the
-        // 580 GSP-RM gets only indices <= 0x45 and answers 0x46/0x47 itself.
+        // 580 GSP-RM gets only the 68 indices gpu_info_index_in_580 takes (0x00..=0x45 but 0x1c
+        // and 0x43) and the rest is answered locally, as for R620 callers.
         assert_eq!(
             target_580_size(CMD_GPU_GET_INFO_V2, SIZE_610_GPU_GET_INFO_V2),
             Some(SIZE_580_GPU_GET_INFO_V2)
@@ -3174,20 +3346,71 @@ mod tests {
         }
         let plan = gpu_info_v2_plan(&r610).unwrap();
         assert_eq!(plan.total_count, 72);
-        assert_eq!(plan.forwarded_len, 70);
+        assert_eq!(plan.forwarded_len, 68);
         let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
-        gpu_info_v2_encode_batch(&plan, 0, 70, &r610, &mut v580);
-        assert_eq!(rd32(&v580, 0), 70);
-        assert_eq!(rd32(&v580, 4 + 69 * 8), 0x45);
-        wr32(&mut v580, 4 + 69 * 8 + 4, 0x1234);
-        gpu_info_v2_decode_batch(&plan, 0, 70, &v580, &mut r610);
+        gpu_info_v2_encode_batch(&plan, 0, 68, &r610, &mut v580);
+        assert_eq!(rd32(&v580, 0), 68);
+        assert_eq!(rd32(&v580, 4 + 67 * 8), 0x45);
+        wr32(&mut v580, 4 + 67 * 8 + 4, 0x1234);
+        gpu_info_v2_decode_batch(&plan, 0, 68, &v580, &mut r610);
         gpu_info_v2_fill_r620_only(&plan, &mut r610, 7);
-        assert_eq!(rd32(&r610, 4 + 69 * 8 + 4), 0x1234);
-        assert_eq!(rd32(&r610, 4 + 70 * 8 + 4), 0);
-        assert_eq!(rd32(&r610, 4 + 71 * 8 + 4), 0);
+        assert_eq!(rd32(&r610, 4 + 0x45 * 8 + 4), 0x1234);
+        assert_eq!(rd32(&r610, 4 + 0x1c * 8 + 4), 7);
+        assert_eq!(rd32(&r610, 4 + 0x43 * 8 + 4), 0);
+        assert_eq!(rd32(&r610, 4 + 0x46 * 8 + 4), 0);
+        assert_eq!(rd32(&r610, 4 + 0x47 * 8 + 4), 0);
+        // 0x1c and 0x43 never reach GSP-RM: 580 rejects the whole list for them.
+        let sent: std::vec::Vec<u32> = (0..0x46u32).filter(|&i| gpu_info_index_in_580(i)).collect();
+        assert_eq!(sent.len(), 68);
+        for (j, &index) in sent.iter().enumerate() {
+            assert_eq!(rd32(&v580, 4 + j * 8), index);
+        }
         // An index CXL (0x48) is not part of the 610 interface.
         wr32(&mut r610, 4 + 71 * 8, 0x48);
         assert!(gpu_info_v2_plan(&r610).is_err());
+    }
+
+    /// The R610 size answers `GPU_UPTIME` and `GPU_FLA_SYSMEM_CAPABILITY` itself, as the R620 size
+    /// does: stock 610.43.03 answers GPU Uptime on a CMP 50HX (field report, 498 s), and 580
+    /// GSP-RM rejects a whole `GPU_GET_INFO_V2` list that names either index.
+    #[test]
+    fn gpu_info_v2_r610_answers_uptime_and_fla_sysmem_without_gsp_rm() {
+        let mut r610 = vec![0u8; SIZE_610_GPU_GET_INFO_V2];
+        wr32(&mut r610, 0, 4);
+        for (i, index) in [
+            GPU_INFO_INDEX_GPU_UPTIME,
+            GPU_INFO_INDEX_GPU_FLA_SYSMEM_CAPABILITY,
+            0x2a,
+            0x46,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            wr32(&mut r610, 4 + i * 8, index);
+            wr32(&mut r610, 4 + i * 8 + 4, 0xdead_0000);
+        }
+        let plan = gpu_info_v2_plan(&r610).unwrap();
+        assert_eq!(plan.forwarded_len, 1);
+        let mut v580 = vec![0u8; SIZE_580_GPU_GET_INFO_V2];
+        gpu_info_v2_encode_batch(&plan, 0, 1, &r610, &mut v580);
+        assert_eq!(rd32(&v580, 0), 1);
+        assert_eq!(rd32(&v580, 4), 0x2a);
+        wr32(&mut v580, 8, 0x1234);
+        gpu_info_v2_decode_batch(&plan, 0, 1, &v580, &mut r610);
+        gpu_info_v2_fill_r620_only(&plan, &mut r610, 498);
+        assert_eq!(rd32(&r610, 8), 498);
+        assert_eq!(rd32(&r610, 16), 0);
+        assert_eq!(rd32(&r610, 24), 0x1234);
+        assert_eq!(rd32(&r610, 32), 0);
+
+        // nvidia-smi -q's lone uptime query (610 size): nothing goes to GSP-RM.
+        let mut lone = vec![0u8; SIZE_610_GPU_GET_INFO_V2];
+        wr32(&mut lone, 0, 1);
+        wr32(&mut lone, 4, GPU_INFO_INDEX_GPU_UPTIME);
+        let plan = gpu_info_v2_plan(&lone).unwrap();
+        assert_eq!(plan.forwarded_len, 0);
+        gpu_info_v2_fill_r620_only(&plan, &mut lone, 498);
+        assert_eq!(rd32(&lone, 8), 498);
     }
 
     #[test]
@@ -3306,6 +3529,200 @@ mod tests {
         assert_eq!(rd32(&v580, 0x30 + 28 * 0x2c + 0xc), 0x7f00);
         assert_eq!(rd32(&r610, 0x34 + 28 * 0x3c + 0xc), 0x7f00);
         assert_eq!(r610[0x34], 1);
+    }
+
+    /// 620.85.02 `0x2080_853a` / `0x2080_853b` (temperature getter of 620 NVML) and `0x2080_a61a`
+    /// (`Requested Power Limit`): live `nvidia-smi -q` ioctl captures and outputs on a CMP 50HX.
+    #[test]
+    fn thermal_channel_and_policy_control_translate_for_r620() {
+        // 620.85.02 sizes from live `nvidia-smi -q` ioctl captures on a CMP 50HX.
+        assert_eq!(
+            THERMAL_CHANNEL_HDR_610 + 255 * THERMAL_CHANNEL_ENTRY_620,
+            SIZE_620_THERMAL_CHANNEL_INFO
+        );
+        assert_eq!(
+            THERMAL_CHANNEL_STATUS_HDR_580 + 255 * THERMAL_CHANNEL_STATUS_ENTRY_620,
+            SIZE_620_THERMAL_CHANNEL_STATUS
+        );
+        assert_eq!(
+            target_580_size(CMD_THERMAL_CHANNEL_GET_INFO, SIZE_620_THERMAL_CHANNEL_INFO),
+            Some(SIZE_580_THERMAL_CHANNEL_INFO)
+        );
+        assert_eq!(
+            target_580_size(
+                CMD_THERMAL_CHANNEL_GET_STATUS,
+                SIZE_620_THERMAL_CHANNEL_STATUS
+            ),
+            Some(SIZE_580_THERMAL_CHANNEL_STATUS)
+        );
+        assert_eq!(
+            target_580_size(
+                CMD_PMGR_PWR_POLICY_GET_CONTROL,
+                SIZE_620_PMGR_PWR_POLICY_GET_CONTROL
+            ),
+            Some(SIZE_580_PMGR_PWR_POLICY_GET_CONTROL)
+        );
+
+        // 0x2080_853a: first 0x10 B at the 580 offsets, 0x10..0x20 new fields (0x21 bit 6 for
+        // a readable channel), 580 0x10..0x2c at 0x20..0x3c, entries at 0x34 + i*0x44.
+        let mut v580 = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
+        wr32(&mut v580, 4, 0x7c3fff);
+        wr32(&mut v580, 0x24, 0xffff_0100);
+        for i in [0usize, 1, 2] {
+            let base = THERMAL_CHANNEL_HDR_580 + i * THERMAL_CHANNEL_ENTRY_580;
+            v580[base] = 1;
+            v580[base + 1] = (i & 1) as u8;
+            wr32(&mut v580, base + 0x0c, 0x9600);
+            wr32(&mut v580, base + 8, 0xffff_d800);
+            wr32(&mut v580, base + 0x10, u32::from(i < 2));
+            wr32(&mut v580, base + 0x14, 0x100);
+            wr32(
+                &mut v580,
+                base + 0x20,
+                if i == 0 {
+                    0xc1_0000
+                } else if i == 1 {
+                    0x1_0000
+                } else {
+                    0
+                },
+            );
+            wr32(&mut v580, base + 0x24, i as u32 | 5 << 8);
+        }
+        let mut r620 = vec![0u8; SIZE_620_THERMAL_CHANNEL_INFO];
+        let mut req580 = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
+        encode_single_req(CMD_THERMAL_CHANNEL_GET_INFO, &r620, &mut req580).unwrap();
+        assert!(req580.iter().all(|&b| b == 0));
+        decode_single_reply(CMD_THERMAL_CHANNEL_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(rd32(&r620, 4), 0x7c3fff);
+        assert_eq!(rd32(&r620, 0x24), 0xffff_0100);
+        let d0 = THERMAL_CHANNEL_HDR_610;
+        assert_eq!(r620[d0], 1);
+        assert_eq!(r620[d0 + 1], 0);
+        assert_eq!(rd32(&r620, d0 + 8), 0xffff_d800);
+        assert_eq!(rd32(&r620, d0 + 0x0c), 0x9600);
+        assert_eq!(r620[d0 + 0x20], 1);
+        assert_eq!(r620[d0 + 0x21], 0x40);
+        assert_eq!(rd32(&r620, d0 + 0x24), 0x100);
+        assert_eq!(rd32(&r620, d0 + 0x30), 0xc1_0000);
+        assert_eq!(rd32(&r620, d0 + 0x34), 5 << 8);
+        // channel 1 has scaling (`+0x10` = 1) but its flags byte (`580 +0x22`) is 0x01:
+        // not readable (the readable bit is the flags byte's 0x40, not scaling).
+        let d1 = THERMAL_CHANNEL_HDR_610 + THERMAL_CHANNEL_ENTRY_620;
+        assert_eq!(r620[d1 + 0x20], 1);
+        assert_eq!(r620[d1 + 0x32], 0x01);
+        assert_eq!(r620[d1 + 0x21] & 0x40, 0);
+        // channel 2 has neither scaling nor the flags byte: no eligibility bit.
+        let d2 = THERMAL_CHANNEL_HDR_610 + 2 * THERMAL_CHANNEL_ENTRY_620;
+        assert_eq!(r620[d2 + 0x21] & 0x40, 0);
+        assert_eq!(rd32(&r620, d2 + 0x34), 2 | 5 << 8);
+        assert!(r620
+            [THERMAL_CHANNEL_HDR_610 + THERMAL_CHANNEL_COUNT * THERMAL_CHANNEL_ENTRY_620..]
+            .iter()
+            .all(|&b| b == 0));
+
+        // The readable bit is taken from the flags byte (`580 +0x22`), never from the byte
+        // at `580 +0x11`, which the tail copy lands at `+0x21`: a `0x40` there with the flags
+        // byte clear must not mark the channel readable, and the flags bit alone must set it.
+        let mut v580_rb = vec![0u8; SIZE_580_THERMAL_CHANNEL_INFO];
+        v580_rb[THERMAL_CHANNEL_HDR_580] = 1;
+        v580_rb[THERMAL_CHANNEL_HDR_580 + 0x11] = 0x41;
+        v580_rb[THERMAL_CHANNEL_HDR_580 + 0x22] = 0x01;
+        let ch1 = THERMAL_CHANNEL_HDR_580 + THERMAL_CHANNEL_ENTRY_580;
+        v580_rb[ch1] = 1;
+        v580_rb[ch1 + 0x22] = 0x40;
+        let mut rb620 = vec![0u8; SIZE_620_THERMAL_CHANNEL_INFO];
+        decode_single_reply(CMD_THERMAL_CHANNEL_GET_INFO, &v580_rb, &mut rb620).unwrap();
+        let rd0 = THERMAL_CHANNEL_HDR_610;
+        // Bit 0x40 replaced by the flags bit (clear); the other copied bits stay.
+        assert_eq!(rb620[rd0 + 0x21], 0x01);
+        let rd1 = THERMAL_CHANNEL_HDR_610 + THERMAL_CHANNEL_ENTRY_620;
+        assert_eq!(rb620[rd1 + 0x21], 0x40);
+
+        // 0x2080_853b: request 32-byte channel bitmap at +0x04 -> 580 32-bit mask + selector;
+        // reply 580 32 entries of 0x38 -> 620 255 entries of 0x12c.
+        let mut req = vec![0u8; SIZE_620_THERMAL_CHANNEL_STATUS];
+        wr32(&mut req, 4, 0x3);
+        let mut v580s = vec![0u8; SIZE_580_THERMAL_CHANNEL_STATUS];
+        encode_single_req(CMD_THERMAL_CHANNEL_GET_STATUS, &req, &mut v580s).unwrap();
+        assert_eq!(rd32(&v580s, 0), 1);
+        assert_eq!(rd32(&v580s, 4), 0x3);
+        wr32(&mut v580s, 0, 1);
+        wr32(&mut v580s, 4, 0x3);
+        for ch in [0usize, 1] {
+            let base = THERMAL_CHANNEL_STATUS_HDR_580 + ch * THERMAL_CHANNEL_STATUS_ENTRY_580;
+            wr32(&mut v580s, base, 1);
+            wr32(&mut v580s, base + 4, (45 + ch as u32) << 8);
+        }
+        let mut out620 = vec![0u8; SIZE_620_THERMAL_CHANNEL_STATUS];
+        decode_single_reply(CMD_THERMAL_CHANNEL_GET_STATUS, &v580s, &mut out620).unwrap();
+        assert_eq!(rd32(&out620, 4), 0x3);
+        for ch in [0usize, 1] {
+            let base = THERMAL_CHANNEL_STATUS_HDR_580 + ch * THERMAL_CHANNEL_STATUS_ENTRY_620;
+            assert_eq!(rd32(&out620, base), 1);
+            assert_eq!(rd32(&out620, base + 4), (45 + ch as u32) << 8);
+        }
+        let beyond = THERMAL_CHANNEL_STATUS_HDR_580 + 32 * THERMAL_CHANNEL_STATUS_ENTRY_620;
+        assert!(out620[beyond..].iter().all(|&b| b == 0));
+
+        // A high-only channel bitmap (channels >= 32) and a mixed low+high bitmap are
+        // refused: 580 has only the 32-bit mask and must not silently drop the upper bits.
+        for (low, high_off, high_word) in [
+            (0u32, 0x08usize, 1u32), // channel 32 only
+            (0, 0x20, 0x8000_0000),  // channel 255 only
+            (0x1, 0x08, 1),          // channel 0 + channel 32
+        ] {
+            let mut req = vec![0u8; SIZE_620_THERMAL_CHANNEL_STATUS];
+            wr32(&mut req, 4, low);
+            wr32(&mut req, high_off, high_word);
+            let mut v580s = vec![0u8; SIZE_580_THERMAL_CHANNEL_STATUS];
+            assert_eq!(
+                encode_single_req(CMD_THERMAL_CHANNEL_GET_STATUS, &req, &mut v580s),
+                Err(status::NOT_SUPPORTED.0)
+            );
+            assert!(v580s.iter().all(|&b| b == 0));
+        }
+
+        // 0x2080_a61a: policyMask at +0x10 in the 620 request. The 580 GSP-RM reply
+        // carries policy entries at +0x18 + index*0x7c; 620 reads them at +0x18 +
+        // index*0xc4: mask 0x1 (module, policy 0) +0x18 -> +0x18, mask 0x4 (GPU,
+        // policy 2) +0x110 -> +0x1a0.
+        let mut req = vec![0u8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+        for (mask, src, dst, limit) in [
+            (0x1u32, 0x18usize, 0x18usize, 100_000u32),
+            (0x4, 0x110, 0x1a0, 225_000),
+        ] {
+            wr32(&mut req, 0x10, mask);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
+            assert_eq!(rd32(&v580, 0x10), mask);
+            wr32(&mut v580, 0x0c, 0xff);
+            wr32(&mut v580, src, limit);
+            let mut out = vec![0xffu8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
+            decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
+            assert_eq!(rd32(&out, 0x0c), 0xff);
+            assert_eq!(rd32(&out, 0x10), mask);
+            assert_eq!(rd32(&out, dst), limit);
+            let other = if dst == 0x18 { 0x1a0 } else { 0x18 };
+            assert_eq!(rd32(&out, other), 0);
+        }
+        // Unsupported R620 masks are still refused.
+        for mask in [0u32, 2, 8, 0x10] {
+            wr32(&mut req, 0x10, mask);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            assert_eq!(
+                encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580),
+                Err(status::NOT_SUPPORTED.0)
+            );
+        }
+        // R610 requests keep their previous handling: every mask is forwarded.
+        let mut req610 = vec![0u8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+        for mask in [0u32, 1, 2, 4, 8, 0x10] {
+            wr32(&mut req610, 0x10, mask);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req610, &mut v580).unwrap();
+            assert_eq!(rd32(&v580, 0x10), mask);
+        }
     }
 
     /// 620.85.02's first `BIF_GET_DATA` check: a `paramSize` above 32 is INVALID_ARGUMENT whatever the feature, the
