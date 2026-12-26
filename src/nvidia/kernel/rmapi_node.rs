@@ -10152,72 +10152,48 @@ pub(crate) fn set_hbm_sched_guard_mask(gpu_id: u32, mask: u32) {
 
 #[inline]
 fn hbm_sched_mask_inner(gpu_id: u32, with_fault: bool) -> u32 {
-    hbm_instability_slot(gpu_id, false)
-        .map(|slot| {
-            let base = slot.sched_pause_mask.load(Ordering::Acquire)
-                | slot.sched_guard_mask.load(Ordering::Acquire);
-            if with_fault {
-                base | slot.sched_fault_mask.load(Ordering::Acquire)
-            } else {
-                base
-            }
-        })
-        .unwrap_or(0)
+    hbm_instability_slot(gpu_id, false).map_or(0, |s| {
+        s.sched_pause_mask.load(Ordering::Acquire)
+            | s.sched_guard_mask.load(Ordering::Acquire)
+            | if with_fault { s.sched_fault_mask.load(Ordering::Acquire) } else { 0 }
+    })
 }
-
-/// Union of bits HBM itself added (`sched_pause_mask`), the HBM guard (`sched_guard_mask`),
-/// and any GV100 power-balancing/PMU fault hold (`sched_fault_mask`).
 #[inline]
 pub(crate) fn hbm_sched_held_mask(gpu_id: u32) -> u32 {
     hbm_sched_mask_inner(gpu_id, true)
 }
-
-/// Runlist bits held by HBM (`sched_pause_mask | sched_guard_mask`), excluding the fault hold.
 #[inline]
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn hbm_sched_non_fault_held_mask(gpu_id: u32) -> u32 {
     hbm_sched_mask_inner(gpu_id, false)
 }
-
-/// Holds every runlist of `gpu_id` disabled after a GV100 power-balancing or PMU fault and
-/// refuses new channel enables until [`clear_sched_fault_hold`]. Returns `true` on transition
-/// from unheld to held. Wired into the runtime tick by a later change.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn hold_sched_for_fault(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, true)
-        .is_some_and(|slot| slot.sched_fault_mask.swap(u32::MAX, Ordering::AcqRel) == 0)
+        .is_some_and(|s| s.sched_fault_mask.swap(u32::MAX, Ordering::AcqRel) == 0)
 }
-
-/// Clears the fault runlist hold on `gpu_id` after the next first open reloads the PMU cleanly.
-/// Returns `true` if a fault hold was active. Wired into first-open bringup by a later change.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn clear_sched_fault_hold(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, false)
-        .is_some_and(|slot| slot.sched_fault_mask.swap(0, Ordering::AcqRel) != 0)
+        .is_some_and(|s| s.sched_fault_mask.swap(0, Ordering::AcqRel) != 0)
 }
-
-/// Whether [`hold_sched_for_fault`] currently holds the runlists of `gpu_id`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, false)
-        .is_some_and(|slot| slot.sched_fault_mask.load(Ordering::Acquire) != 0)
+        .is_some_and(|s| s.sched_fault_mask.load(Ordering::Acquire) != 0)
 }
-
-/// Hands every running channel group on `gpu_id` to the PGRAPH RC worker as `xid` (62 for PMU
-/// halt). Returns `(scheduled, skipped_no_slot)`, or `None` if `nv_rs_rmapi_lock` is busy.
-/// Wired into the runtime tick by a later change.
+/// Hands every running channel group on `gpu_id` to the PGRAPH RC worker as `xid`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)> {
     // SAFETY: the tick holds the GPU register lock, so it acquires the node lock only via trylock.
     let _guard = unsafe { RmapiNodeLockGuard::try_acquire() }?;
-    // SAFETY: the lock just acquired serializes the node and engine pool; the `runtime_gen` read
-    // completes before the mutable borrow of `RMAPI_NODE_PTR`, which ends before `_guard` drops.
-    let (node, runtime_gen) = unsafe {
+    // SAFETY: the lock serializes the node and engine pool; `rt_gen` is read before borrowing node.
+    let (node, rt_gen) = unsafe {
         let rt_gen = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id)?.runtime_gen;
         (RMAPI_NODE_PTR.as_mut()?, rt_gen)
     };
     let (mut taken, mut left) = (0, 0);
-    node.classes.channels.each_running_group(gpu_id, &mut |instance| {
+    node.classes.channels.each_running_group(gpu_id, xid, &mut |inst| {
         // SAFETY: both FFI calls take only scalars and synchronize via their own spinlock.
         unsafe {
             let slot = crate::rmapi_engine::nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
@@ -10226,14 +10202,7 @@ pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)
                 return false;
             }
             crate::rmapi_engine::nv_rs_rmapi_schedule_pgraph_rc_fault(
-                gpu_id,
-                runtime_gen,
-                instance,
-                xid,
-                0,
-                0,
-                0,
-                slot,
+                gpu_id, rt_gen, inst, xid, 0, 0, 0, slot,
             );
         }
         taken += 1;
@@ -10985,6 +10954,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
             (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
                 .requeue_replayable_cancelled(gpu_id, inst_ptr, page_va)
         };
+    }
+}
+
+/// Clears `fault_rc_queued` on terminal RC worker abandonment (caller holds `nv_rs_rmapi_lock`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_abandon_pgraph_fault(gpu_id: u32, runtime_gen: u64, inst_ptr: u64, xid_code: u32) {
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, runtime_gen, inst_ptr, xid_code);
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES` and `RMAPI_NODE_PTR`.
+    unsafe {
+        let live = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some_and(|e| e.runtime_gen == runtime_gen);
+        if runtime_gen != 0 && live && let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            node.classes.channels.clear_fault_rc_queued(gpu_id, inst_ptr, xid_code);
+        }
     }
 }
 

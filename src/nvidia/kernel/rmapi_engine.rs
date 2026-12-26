@@ -28936,57 +28936,45 @@ mod tests {
 
     #[test]
     fn fault_hold_keeps_runlists_off_refuses_enable_and_reopen_clears() {
+        use crate::rmapi_node as rn;
         let mock = MockPraminGuard::install();
         for (gpu, fault) in [(0x6100, false), (0x6200, true)] {
             let mut eng = LiveEngine::new();
             (eng.pci, eng.gpu_id) = (mock.pci(), gpu);
             mock.with(|m| m.sched_disabled = 1);
             if fault {
-                assert!(crate::rmapi_node::hold_sched_for_fault(gpu));
-                assert!(!crate::rmapi_node::hold_sched_for_fault(gpu));
+                assert!(rn::hold_sched_for_fault(gpu) && !rn::hold_sched_for_fault(gpu));
                 assert_eq!(eng.enable(gpu, 0), status::INVALID_STATE);
             } else {
-                crate::rmapi_node::set_hbm_sched_guard_mask(gpu, 1);
+                rn::set_hbm_sched_guard_mask(gpu, 1);
             }
             assert!(eng.clear_sched_disable_mask(1));
-            assert_eq!(mock.with(|m| m.sched_disabled), 1);
-            assert_eq!(crate::rmapi_node::hbm_sched_pause_mask(gpu), 1);
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu)), (1, 1));
             crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
-            assert_eq!(mock.with(|m| m.sched_disabled), u32::from(fault));
-            assert_eq!(crate::rmapi_node::hbm_sched_pause_mask(gpu), 0);
-            assert_eq!(eng.hbm_sched_held() != 0, fault);
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), 0, fault));
             if fault {
-                assert!(crate::rmapi_node::clear_sched_fault_hold(gpu));
-                assert!(!crate::rmapi_node::clear_sched_fault_hold(gpu));
-                assert!(!crate::rmapi_node::sched_fault_held(gpu));
+                assert!(rn::clear_sched_fault_hold(gpu) && !rn::clear_sched_fault_hold(gpu) && !rn::sched_fault_held(gpu));
                 assert_eq!(eng.enable(gpu, 0), status::OK);
-                assert!(crate::rmapi_node::hold_sched_for_fault(gpu));
-                assert_eq!(eng.enable(gpu, 1), status::INVALID_STATE);
-                assert!(crate::rmapi_node::clear_sched_fault_hold(gpu));
+                assert!(rn::hold_sched_for_fault(gpu) && eng.enable(gpu, 1) == status::INVALID_STATE && rn::clear_sched_fault_hold(gpu));
             }
         }
     }
 
     #[test]
     fn fault_recover_running_groups_handles_busy_lock_full_ring_and_xid_62() {
+        use crate::rmapi_node as rn;
         use nv_rs_core::rmapi::channel as ch;
         const GPU: u32 = 0x6300;
-        let _lock = crate::rmapi_node::lock_test_engine_pool();
-        let mock = MockPraminGuard::install();
+        let (_lock, mock, node) = (rn::lock_test_engine_pool(), MockPraminGuard::install(), rn::test_rmapi_node());
         mock.with(|m| m.fecs_golden_ok = true);
-        let node = crate::rmapi_node::test_rmapi_node();
-        let rec = || crate::rmapi_node::recover_running_groups(GPU, 62);
-        let (i1, i1_sib, i2) = {
-            // SAFETY: test holds pool lock and owns `node`; both borrows end before recovery calls.
-            let (pool, table) = unsafe {
-                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
-            };
-            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
-            let plan = test_gv100_bar2_plan();
+        let rec = || rn::recover_running_groups(GPU, 62);
+        let (rt_gen, i1, i1_sib, i2) = {
+            // SAFETY: test holds pool lock and owns `node`; borrows end before recovery calls.
+            let (pool, table) = unsafe { (&mut *rn::test_engine_pool(), &mut (*node.node).classes.channels) };
+            let (golden, plan) = (nv_rs_core::gpu::gr_golden::GoldenRegions::default(), test_gv100_bar2_plan());
             assert_eq!(pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table), Ok(()));
-            let next = Cell::new(0xcbf0_0000);
+            let (next, mut os) = (Cell::new(0xcbf0_0000), nv_rs_core::rmapi::memory::NoOs);
             let internal = |_: u32, _: u32| { next.set(next.get() + 1); Some(next.get()) };
-            let mut os = nv_rs_core::rmapi::memory::NoOs;
             for (group, chans, sched) in [(0x100u32, &[0x101u32, 0x102][..], true), (0x200, &[0x201], true), (0x300, &[0x301], false)] {
                 let mut gp = [0u8; ch::GROUP_PARAMS];
                 gp[12] = 1;
@@ -29005,37 +28993,31 @@ mod tests {
                     assert_eq!(table.channel_alloc(pool, &mut os, &RcResolver, &|_| Some(1), &mut cr), status::OK);
                     assert!(table.set_context_bound(1, chan, true));
                 }
-                if sched {
-                    assert_eq!(table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]), status::OK);
-                }
+                assert!(!sched || table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]) == status::OK);
             }
-            (
-                table.channel(1, 0x101).unwrap().instance.address,
-                table.channel(1, 0x102).unwrap().instance.address,
-                table.channel(1, 0x201).unwrap().instance.address,
-            )
+            let addr = |h| table.channel(1, h).unwrap().instance.address;
+            (pool.by_gpu(GPU).unwrap().runtime_gen, addr(0x101), addr(0x102), addr(0x201))
         };
-        let with_pt =
-            |f: &dyn Fn(&mut LiveEnginePool, &mut ch::Table<crate::rmapi_node::kernel_alloc::KernelAlloc>)| {
-                // SAFETY: test holds pool lock and owns `node`; borrows end when the closure returns.
-                let (p, t) = unsafe {
-                    (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
-                };
-                f(p, t);
-            };
         SCHEDULED_RC.with(|v| v.borrow_mut().clear());
-        crate::rmapi_node::test_locks::TRYLOCK_BUSY.set(true);
+        rn::test_locks::TRYLOCK_BUSY.set(true);
         assert_eq!(rec(), None);
         RC_RING_FULL.with(|f| f.set(true));
         assert_eq!(rec(), Some((0, 2)));
         RC_RING_FULL.with(|f| f.set(false));
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert_eq!((rec(), rec()), (Some((2, 0)), Some((0, 0))));
-        with_pt(&|p, t| assert_eq!(crate::rmapi_node::stop_live_channel(t, p, 1, 0x101), Some(status::OK)));
-        assert_eq!(rec(), Some((0, 0)));
-        with_pt(&|p, t| t.channel_free(p, 1, 0x101));
-        assert_eq!(rec(), Some((1, 0)));
+        // SAFETY: test holds pool lock and owns `node`; borrows end before subsequent `rec()` calls.
+        unsafe {
+            assert_eq!(rn::stop_live_channel(&mut (*node.node).classes.channels, &mut *rn::test_engine_pool(), 1, 0x101), Some(status::OK));
+            for (g, x) in [(0, 62), (rt_gen + 1, 62), (rt_gen, 13)] {
+                rn::nv_rs_rmapi_rc_abandon_pgraph_fault(GPU, g, i1, x);
+            }
+            assert_eq!(rec(), Some((0, 0)));
+            rn::nv_rs_rmapi_rc_abandon_pgraph_fault(GPU, rt_gen, i1, 62);
+        }
+        assert_eq!((rec(), rec()), (Some((1, 0)), Some((0, 0))));
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().clone()), std::vec![(i1, 62, 0, 0, 0), (i2, 62, 0, 0, 0), (i1_sib, 62, 0, 0, 0)]);
-        with_pt(&|p, _| p.clear_test_engine());
+        // SAFETY: test holds pool lock with no remaining borrows of the engine pool.
+        unsafe { (*rn::test_engine_pool()).clear_test_engine() };
     }
 }
