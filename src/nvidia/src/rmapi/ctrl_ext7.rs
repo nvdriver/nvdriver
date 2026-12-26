@@ -858,7 +858,7 @@ fn subdev_0806(params: &mut [u8]) -> NvStatus {
     if params.len() < 40 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let id = u16::from_le_bytes([params[0], params[1]]);
+    let id = crate::le::idx::u16(params, 0);
     if id == 0xffff {
         put_u16(params, 32, 0xfffb);
         put_u16(params, 34, 0xffff);
@@ -1273,7 +1273,7 @@ fn root_0d06(params: &mut [u8]) -> NvStatus {
     if params.len() < 16 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let op = u16::from_le_bytes([params[12], params[13]]);
+    let op = crate::le::idx::u16(params, 12);
     if op >= 8 {
         status::INVALID_ARGUMENT
     } else {

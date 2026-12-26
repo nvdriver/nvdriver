@@ -104,7 +104,7 @@ impl<A: RmAlloc> Default for Table<A> {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
     crate::le::idx::put_u32(bytes, offset, value);
@@ -365,7 +365,7 @@ impl<A: RmAlloc> Table<A> {
         let (record_serial, callback_fn, callback_arg) = match request.class {
             CLASS_OS_EVENT => {
                 // osUserHandleToKernelPtr: the descriptor names an OS event record of the client.
-                let fd = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let fd = crate::le::idx::u64(params, 16);
                 let Some(record) = u32::try_from(fd)
                     .ok()
                     .and_then(|fd| self.record(request.client, fd))
@@ -376,7 +376,7 @@ impl<A: RmAlloc> Table<A> {
                 (record.serial, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
-                let func = u64::from_le_bytes(params[16..24].try_into().unwrap());
+                let func = crate::le::idx::u64(params, 16);
                 if func == 0 {
                     return status::INVALID_ARGUMENT;
                 }

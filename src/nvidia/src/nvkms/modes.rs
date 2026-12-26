@@ -280,7 +280,7 @@ pub fn parse_dtd(
     if dtd.len() < 18 {
         return None;
     }
-    let pclk_10khz = u16::from_le_bytes([dtd[0], dtd[1]]) as u32;
+    let pclk_10khz = crate::le::idx::u16(dtd, 0) as u32;
     if pclk_10khz == 0 {
         return None;
     }
@@ -939,12 +939,11 @@ fn mode_timing_hash(m: &NvkmsModeTiming) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut i = 0;
     while i < fields.len() {
-        let bytes = fields[i].to_le_bytes();
-        let mut b = 0;
-        while b < 4 {
-            h ^= bytes[b] as u64;
+        let mut shift = 0u32;
+        while shift < 32 {
+            h ^= ((fields[i] >> shift) & 0xff) as u64;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            b += 1;
+            shift += 8;
         }
         i += 1;
     }
@@ -984,8 +983,9 @@ fn displayid_detailed_timing(
     if d[3] & 0x70 != 0 {
         return None;
     }
-    let word = |lo, hi| u32::from(u16::from_le_bytes([lo, hi])) + 1;
-    let clock = (u32::from_le_bytes([d[0], d[1], d[2], 0]) + 1) * clock_unit;
+    let word = |lo: u8, hi: u8| (u32::from(lo) | (u32::from(hi) << 8)) + 1;
+    let clock =
+        ((u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16)) + 1) * clock_unit;
     let hdisplay = word(d[4], d[5]);
     let htotal = hdisplay + word(d[6], d[7]);
     let hsync_start = hdisplay + word(d[8], d[9] & 0x7f);
