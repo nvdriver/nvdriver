@@ -264,6 +264,7 @@ static void test_late_closer(void)
     until_drains(slept + 1);
     CHECK(!pthread_create(&t, NULL, patient_close, &gpu_b));
     CHECK(!pthread_join(first, &result) && (long)result == -EBUSY);
+    CHECK(warn_calls == warns_before + 1);
     until_drains(slept + 2);
     CHECK(!patient_done); /* it waits for the task inside */
     nv_rs_gate_exit();
