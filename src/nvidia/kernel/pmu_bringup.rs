@@ -165,7 +165,7 @@ unsafe extern "C" {
         applied_ndiv: u32,
         applied_khz: u32,
     );
-    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool);
+    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool, input_limits_unknown: bool);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -630,6 +630,9 @@ struct Persist {
     /// The VBIOS limits of single power inputs, from `publish_vbios_limits_and_vf`.
     #[cfg(not(nv_rs_edu_guest))]
     input_limits: gv100_pmu_tables::PwrInputLimits,
+    /// The runtime could not read the VBIOS tables (stock divergence SD-186).
+    #[cfg(not(nv_rs_edu_guest))]
+    input_limits_unknown: bool,
     /// The power (mW) of the inputs in `input_limits`, from the last `pmu_power_record`.
     #[cfg(not(nv_rs_edu_guest))]
     input_power_mw: [u32; 4],
@@ -705,6 +708,7 @@ impl Persist {
                 (&raw mut (*place).replies_clean).write(false);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
+                (&raw mut (*place).input_limits_unknown).write(true);
                 (&raw mut (*place).input_power_mw).write([0; 4]);
                 (&raw mut (*place).input_limit_logged).write(false);
                 (&raw mut (*place).power_floor_logged).write(false);
@@ -5810,6 +5814,7 @@ fn publish_vbios_limits_and_vf(
         })
         .unwrap_or((false, None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
+    *field!(io, input_limits_unknown) = !has_tables;
     *field!(io, input_limit_logged) = false;
     let memory_policy = vbios_limits.and_then(|_| {
         crate::rmapi_node::vbios_memory_power_policy(field!(io, pmu_vbios).as_ref()?.bytes())
@@ -7302,7 +7307,8 @@ fn pmu_has_input_limits(io: &mut PmuIo<'_, '_>) -> bool {
 /// Whether nothing watches the input limits of this board (stock divergence SD-186).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
-    field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io)
+    *field!(io, input_limits_unknown)
+        || (field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io))
 }
 
 /// Whether no sensor watches this board's input limits (stock divergence SD-186).
@@ -7325,7 +7331,7 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
         *field!(io, power_floor_logged) = held;
         let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held) };
+        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held, *field!(io, input_limits_unknown)) };
     }
 }
 

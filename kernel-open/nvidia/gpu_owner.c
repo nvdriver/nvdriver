@@ -781,11 +781,13 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
-void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held)
+void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held, bool input_limits_unknown)
 {
     if (held)
-        pr_warn("nvidia_rs: GV100 gpu=0x%08x: no power reading from the PMU, so the driver limits the GPC clock to %u MHz (the power inputs of this board have limits)\n",
-                gpu_id, floor_khz / 1000);
+        pr_warn("nvidia_rs: GV100 gpu=0x%08x: no power reading from the PMU, so the driver limits the GPC clock to %u MHz (%s)\n",
+                gpu_id, floor_khz / 1000,
+                input_limits_unknown ? "the driver could not read the power limits of this board" :
+                                       "the power inputs of this board have limits");
     else
         pr_info("nvidia_rs: GV100 gpu=0x%08x: the driver no longer limits the GPC clock to %u MHz for want of a power reading\n",
                 gpu_id, floor_khz / 1000);

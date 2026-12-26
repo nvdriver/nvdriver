@@ -48,6 +48,7 @@ struct State {
     replies_clean: RefCell<bool>,
     power_pacing: RefCell<pmu_volt::PowerReadPacing>,
     input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
+    input_limits_unknown: RefCell<bool>,
     input_power_mw: RefCell<[u32; 4]>,
     input_limit_logged: RefCell<bool>,
     power_floor_logged: RefCell<bool>,
@@ -299,7 +300,7 @@ fn nv_rs_pci_gpu_id(_: u32) -> u32 {
 
 thread_local! {
     static POWER_LOGS: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
-    static FLOOR_LOGS: RefCell<Vec<(u32, bool)>> = const { RefCell::new(Vec::new()) };
+    static FLOOR_LOGS: RefCell<Vec<(u32, bool, bool)>> = const { RefCell::new(Vec::new()) };
     static SCALE_LOGS: RefCell<Vec<(u32, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static FORBID_SET: Cell<bool> = const { Cell::new(false) };
     static FAN_CONTROL: Cell<bool> = const { Cell::new(true) };
@@ -448,8 +449,8 @@ fn scale_logs() -> Vec<(u32, u32, u32, u32, u32)> {
     SCALE_LOGS.with(|v| v.borrow().clone())
 }
 
-fn nv_rs_power_floor_log(_: u32, floor_khz: u32, held: bool) {
-    FLOOR_LOGS.with(|v| v.borrow_mut().push((floor_khz, held)));
+fn nv_rs_power_floor_log(_: u32, floor_khz: u32, held: bool, input_limits_unknown: bool) {
+    FLOOR_LOGS.with(|v| v.borrow_mut().push((floor_khz, held, input_limits_unknown)));
 }
 
 fn nv_rs_pmu_power_log(_: u32, stage: u32, a: u32, b: u32, c: u32) {
@@ -2655,7 +2656,7 @@ fn the_clock_floor_is_logged_once_when_it_starts_and_once_when_it_ends() {
         (true, 172, Some(true)),
     ] {
         pmu_log_power_floor(&mut io, unwatched, req_gpc);
-        expected.extend(line.map(|held| (555_000, held)));
+        expected.extend(line.map(|held| (555_000, held, false)));
         FLOOR_LOGS.with(|logs| assert_eq!(*logs.borrow(), expected, "{unwatched} {req_gpc}"));
     }
 }
@@ -4225,11 +4226,46 @@ fn a_start_without_a_power_reading_stays_at_the_floor() {
     }
 }
 
+#[test]
+fn a_start_without_vbios_keeps_the_power_floor_without_cpu_power() {
+    for (image, want) in [
+        (None, 74),
+        (Some(PmuVbios(vec![0; 32])), 74),
+        (Some(PmuVbios::with_fan_policy(0)), 172),
+    ] {
+        runtime_case(718_750, |io| {
+            io.registers.fan_source = 0;
+            // The general tick fixture begins with PMU power groups already uploaded.
+            io.state.status_shape.replace(None);
+            io.state.pmu_vbios.replace(image);
+            let _ = publish_vbios_limits_and_vf(io);
+            assert_eq!(startup_gpc_within_power_cap(io, true, 172), 172);
+            assert!(FLOOR_LOGS.take().is_empty());
+
+            let mut run = started(io, 0);
+            assert_eq!(io.registers.gpc_ndiv(), want);
+            assert!(io.state.pmu_vbios.borrow().is_none());
+            assert!(io.state.status_shape.borrow().is_none());
+
+            seconds(io, &mut run, 3);
+            assert_eq!(io.registers.gpc_ndiv(), want);
+            assert!(!io.posts.iter().any(is_power_read));
+            assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= want));
+            let limited = want == 74;
+            let starts = limited.then_some((555_000, true, true)).into_iter().collect::<Vec<_>>();
+            assert_eq!(FLOOR_LOGS.take(), starts);
+            unload(io, &run);
+            let ends = limited.then_some((555_000, false, true)).into_iter().collect::<Vec<_>>();
+            assert_eq!(FLOOR_LOGS.take(), ends);
+        });
+    }
+}
+
 /// The start, the ticks and the teardown share one record of what was logged: each change gives one line, whoever sees it
 /// first.
 #[test]
 fn the_start_logs_its_clock_limit_and_a_reading_or_the_teardown_ends_it() {
-    let (start, end) = ((555_000, true), (555_000, false));
+    let (start, end) = ((555_000, true, false), (555_000, false, false));
     let logs = || FLOOR_LOGS.take();
     let without_a_reading = |io: &mut PmuIo<'_, '_>| {
         watch_an_input(io);
