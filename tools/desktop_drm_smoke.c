@@ -1500,6 +1500,14 @@ static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t d
 /* PCI devices root; a variable only so a test can point it at a temporary tree */
 static const char *pci_devices_root = "/sys/bus/pci/devices";
 
+static int format_sysfs_attr_path(char *path, size_t path_size, const char *root,
+				  const char *dev, const char *attr)
+{
+	int n = snprintf(path, path_size, "%s/%s/%s", root, dev, attr);
+
+	return (n < 0 || (size_t)n >= path_size) ? -1 : 0;
+}
+
 /* NVIDIA display-class PCI functions (vendor 0x10de, class 0x03xxxx); -1 when anything could not be read */
 static int count_nvidia_display_functions(const char *root)
 {
@@ -1514,7 +1522,6 @@ static int count_nvidia_display_functions(const char *root)
 		FILE *f;
 		unsigned long v, c;
 		char *end;
-		int pn;
 
 		errno = 0;
 		e = readdir(d);
@@ -1522,8 +1529,7 @@ static int count_nvidia_display_functions(const char *root)
 			break;
 		if (e->d_name[0] == '.')
 			continue;
-		pn = snprintf(path, sizeof(path), "%s/%s/vendor", root, e->d_name);
-		if (pn < 0 || (size_t)pn >= sizeof(path))
+		if (format_sysfs_attr_path(path, sizeof(path), root, e->d_name, "vendor") < 0)
 			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(vendor, sizeof(vendor), f)) {
@@ -1537,8 +1543,7 @@ static int count_nvidia_display_functions(const char *root)
 			goto bad;
 		if (v != 0x10de)
 			continue;
-		pn = snprintf(path, sizeof(path), "%s/%s/class", root, e->d_name);
-		if (pn < 0 || (size_t)pn >= sizeof(path))
+		if (format_sysfs_attr_path(path, sizeof(path), root, e->d_name, "class") < 0)
 			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(cls, sizeof(cls), f)) {
