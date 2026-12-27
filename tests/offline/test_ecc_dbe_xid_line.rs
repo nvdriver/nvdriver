@@ -120,7 +120,7 @@ fn startup_seeds_preserve_independent_single_bit_and_double_bit_rises() {
     use HbmBackoffReason::{EccDbe, EccSbe};
     for (sec, ded, reason) in [(true, false, EccSbe), (false, true, EccDbe)] {
         for (partition, before_raise, after_raise, first_poll) in
-            [(0, None, 9, 10), (2, Some(0), 1, 1)]
+            [(0, None, 9, 9), (0, None, 9, 10), (2, Some(0), 1, 1)]
         {
             BACKOFF.set(None);
             XID.set((0, 0));
@@ -138,8 +138,9 @@ fn startup_seeds_preserve_independent_single_bit_and_double_bit_rises() {
 
             regs.counts[partition] = Some(first_poll);
             report_hbm_ecc_backoff(&mut regs, history, 0x400, 78);
-            assert_eq!(BACKOFF.take(), Some(reason), "subpartition {partition}");
-            assert_eq!(XID.get(), if ded { (1, 1 << (2 * partition)) } else { (0, 0) });
+            let rose = before_raise.unwrap_or(after_raise) != first_poll;
+            assert_eq!(BACKOFF.take(), rose.then_some(reason), "partition {partition}");
+            assert_eq!(XID.get(), if ded && rose { (1, 1 << (2 * partition)) } else { (0, 0) });
         }
     }
 }
