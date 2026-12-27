@@ -8875,10 +8875,10 @@ impl Ga10xGsp {
         }
     }
 
-    /// `_kgspEncodeSystemInfo` input from this GPU, encoded as NVKV at `ELEM_GMC_DATA`; returns the word count.
+    /// Encode this GPU's NVKV at `ELEM_GMC_DATA` and return its word count and optional host reply timeout.
     /// ACPI method data is not sent (GSP-RM then treats it as invalid; desktop boards without a mux).
     #[inline(never)]
-    fn system_info_gmc(&mut self) -> Result<u64, i32> {
+    fn system_info_gmc(&mut self) -> Result<(u64, Option<u32>), i32> {
         let mut info = PciInfo::default();
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut info) } != 0 {
             return Err(ENODEV);
@@ -8936,7 +8936,7 @@ impl Ga10xGsp {
             - nv_rs_core::gpu::gsp_rpc::GMCAPI_HEADER_BYTES)
             & !7;
         let out = &mut elem[ELEM_GMC_DATA..ELEM_GMC_DATA + limit];
-        gsp_gmc::encode_system_info_with_registry(out, &s, Some(table.as_ref())).map_err(|e| {
+        let words = gsp_gmc::encode_system_info_with_registry(out, &s, Some(table.as_ref())).map_err(|e| {
             let needed = match e {
                 gsp_gmc::SystemInfoError::BufferTooSmall { needed_words } => needed_words,
                 gsp_gmc::SystemInfoError::RegistryNameTooLong => 0,
@@ -8949,7 +8949,15 @@ impl Ga10xGsp {
                 0,
             );
             EINVAL
-        })
+        })?;
+        let (_, global, per_device) = crate::irq::module_registry_options();
+        let reply_us = gsp_gmc::init_reply_override_us(
+            nv_rs_core::profile::current(),
+            global,
+            per_device,
+            info.address(),
+        );
+        Ok((words, reply_us))
     }
 
     /// After Booter Load on 615 (`kgspBootstrap_TU102`, normal boot): `GspStatusQueueInit`, then
@@ -8968,12 +8976,22 @@ impl Ga10xGsp {
 
     /// Waits for the answer to the `GSP_INIT` sent with `seq`: it is in the element scratch then.
     #[inline(never)]
-    fn wait_gsp_init_gmc(&mut self, seq: u32) -> Result<(), i32> {
-        let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
+    fn wait_gsp_init_gmc(&mut self, seq: u32, reply_us: Option<u32>) -> Result<(), i32> {
+        let (end, ms) = if let Some(us) = reply_us {
+            let us = u64::from(us);
+            let tick = crate::clock::LinuxClock.tick_resolution_ns();
+            let end = nv_rs_core::gpu::timeout::os_timer_deadline(us * 1000, tick, now_ns());
+            (end, us / 1000)
+        } else {
+            // stock divergence SD-<pr>: retain the existing boot limit without an OS_TIMER override.
+            (now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000, INIT_DONE_TIMEOUT_MS)
+        };
         loop {
             if self.ada_tpc_ovr.is_active() {
                 self.step_ada_tpc_ovr();
             }
+            // kgspRecvPoll_IMPL samples the timer first. A queued answer or a GPU error wins over expiry.
+            let expired = reply_us.is_some() && now_ns() >= end;
             match self.poll_gmc(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT, seq, end) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
@@ -8984,10 +9002,10 @@ impl Ga10xGsp {
                     return Err(e);
                 }
             }
-            if now_ns() > end {
+            if expired || (reply_us.is_none() && now_ns() > end) {
                 self.error(
                     b"gmc: no GSP_INIT answer (ms)\0",
-                    INIT_DONE_TIMEOUT_MS,
+                    ms,
                     0,
                     0,
                     0,
@@ -9043,7 +9061,10 @@ impl Ga10xGsp {
             0,
         );
         // GSP_INIT
-        let words = self.system_info_gmc()?;
+        let (words, reply_us) = self.system_info_gmc()?;
+        if let Some(us) = reply_us {
+            self.note(b"gmc: GSP_INIT reply override (us)\0", u64::from(us), 0, 0, 0);
+        }
         let size = (words * 8) as u32;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
@@ -9076,7 +9097,7 @@ impl Ga10xGsp {
             0,
             0,
         );
-        self.wait_gsp_init_gmc(seq)?;
+        self.wait_gsp_init_gmc(seq, reply_us)?;
         *answered = true;
         let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
         let (status, len) = gsp_gmc::finish_gmc_response(
@@ -10801,7 +10822,10 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
             let end = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
             gsp.wait_gmc_record(function::FREE, 1, &mut [], fw::MAX_ELEMENT_BYTES, end).map(|_| ())
         });
-        ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
+        ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1, None));
+        ends(gsp, "GSP_INIT with override", &|gsp| {
+            gsp.wait_gsp_init_gmc(1, Some(30_000_000))
+        });
         ends(gsp, "GSP_SUSPEND", &|gsp| {
             assert!(!gsp.suspend_gmc(0));
             Err(ENODEV)

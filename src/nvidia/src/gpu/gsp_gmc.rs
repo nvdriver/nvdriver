@@ -11,6 +11,36 @@ use crate::gpu::ga10x_gsp::{wr16, wr32, wr64, Result};
 use crate::gpu::gsp_hs_falcon::{flcn_off, loader_aperture_target};
 use nv_rs_abi::NvStatus;
 
+/// Explicit OS_TIMER override for `GMCAPI_CMD_GSP_INIT` on 620.73.04 silicon.
+/// `timeoutRegistryOverride` converts milliseconds first. `kgspRecvPoll_IMPL`
+/// adds half the result in NvU32 before calling `timeoutSet`. No vGPU offload.
+pub fn init_reply_override_us(
+    profile: &crate::profile::DriverProfile,
+    global: &[u8],
+    per_device: &[u8],
+    device: crate::gpu::gv100::load::access::PciAddress,
+) -> Option<u32> {
+    use crate::gpu::registry_options::device_dword;
+    use crate::gpu::timeout::{
+        config::registry::{self, Key},
+        OS_DELAY,
+    };
+    if !core::ptr::eq(profile, &crate::profile::v620_73_04::PROFILE) {
+        return None;
+    }
+    let read = |key: Key| device_dword(global, per_device, device, key.name().as_bytes());
+    let internal = read(Key::OverrideInternalTimeoutsMs).unwrap_or(0);
+    let Ok(us) = registry::select_override_us(internal, || {
+        Ok::<_, core::convert::Infallible>(read(Key::DefaultTimeout))
+    });
+    let us = us?;
+    if read(Key::DefaultTimeoutFlags).and_then(registry::timeout_flags) == Some(OS_DELAY) {
+        // stock divergence SD-<pr>: no counted-delay timer in the boot queue.
+        return None;
+    }
+    Some(us.wrapping_add(us / 2))
+}
+
 /// `RM_PAGE_SIZE` / `RM_PAGE_SHIFT` (`rm_page_size.h`).
 pub const RM_PAGE_SIZE: u64 = 4096;
 pub const RM_PAGE_SHIFT: u32 = 12;
@@ -209,6 +239,64 @@ mod tests {
     extern crate std;
     use super::*;
     use crate::gpu::ga10x_gsp::{rd32, rd64};
+
+    #[test]
+    fn gmc_init_registry_timeout() {
+        use crate::gpu::registry_options::parse_pci_address;
+        use crate::profile::v620_73_04;
+        let device = parse_pci_address(b"0000:03:00.0").unwrap();
+        let select = |global: &[u8], local: &[u8]| {
+            init_reply_override_us(&v620_73_04::PROFILE, global, local, device)
+        };
+        // 620.73.04 timeoutRegistryOverride -> kgspRecvPoll_IMPL, silicon, no vGPU.
+        // None means no explicit OS_TIMER override. A forced zero is distinct.
+        let opt = b"RmDefaultTimeout=20000";
+        assert_eq!(select(b"", b""), None);
+        assert_eq!(select(b"RmDefaultTimeout=0", b""), None);
+        assert_eq!(select(opt, b""), Some(30_000_000));
+        assert_eq!(
+            select(opt, b"pci=01:00;RmDefaultTimeout=1"),
+            Some(30_000_000)
+        );
+        assert_eq!(select(opt, b"pci=03:00;RmDefaultTimeout=1"), Some(1500));
+        assert_eq!(select(opt, b"pci=03:00;rmDEFAULTtimeOUT=0"), None);
+        assert_eq!(select(b"RmDefaultTimeout=10000", b""), Some(15_000_000));
+        assert_eq!(
+            select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0x80000000"),
+            Some(0)
+        );
+        assert_eq!(
+            select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0xc1000003"),
+            Some(4500)
+        );
+        assert_eq!(
+            select(opt, b"pci=03:00;RmOverrideInternalTimeoutsMs=0x7f000003"),
+            Some(30_000_000)
+        );
+        // Conversion to us saturates, then the addition of half wraps in NvU32.
+        assert_eq!(
+            select(b"RmDefaultTimeout=4294967", b""),
+            Some(2_147_483_204)
+        );
+        assert_eq!(
+            select(b"RmDefaultTimeout=4294968", b""),
+            Some(2_147_483_646)
+        );
+        assert_eq!(
+            select(b"RmOverrideInternalTimeoutsMs=0xffffffff", b""),
+            Some(2_147_483_646)
+        );
+        assert_eq!(
+            select(opt, b"pci=03:00;RmDefaultTimeoutFlags=4"),
+            Some(30_000_000)
+        );
+        assert_eq!(select(opt, b"pci=03:00;RmDefaultTimeoutFlags=8"), None);
+        for profile in crate::profile::PROFILES {
+            if !core::ptr::eq(profile, &v620_73_04::PROFILE) {
+                assert_eq!(init_reply_override_us(profile, opt, b"", device), None);
+            }
+        }
+    }
 
     #[test]
     fn resume_args_change_only_the_flags_and_the_sr_arguments() {
