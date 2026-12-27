@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -647,37 +648,44 @@ static void assert_seq(const char *const *expected, int n)
         assert(strcmp(seq_log[i], expected[i]) == 0);
 }
 
+static int invoke_failed_init(void)
+{
+    int status = mock_invoke_module_init();
+    assert(mock_init_commit_calls == 0);
+    return status;
+}
+
 static void test_init_validation_and_unwind(void)
 {
     /* Invalid capabilities / align / sizes fail before selftest or alloc. */
     reset_all(); mock_caps = 1;
-    assert(mock_invoke_module_init() == -EINVAL && mock_selftest_calls == 0 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EINVAL && mock_selftest_calls == 0 && mock_live_allocs == 0);
     reset_all(); mock_align = ARCH_KMALLOC_MINALIGN + 8;
-    assert(mock_invoke_module_init() == -EINVAL && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EINVAL && mock_live_allocs == 0);
     reset_all(); mock_dev_size = 1048577;
-    assert(mock_invoke_module_init() == -EINVAL && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EINVAL && mock_live_allocs == 0);
     reset_all(); mock_file_size = 65537;
-    assert(mock_invoke_module_init() == -EINVAL && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EINVAL && mock_live_allocs == 0);
 
     /* Selftest failure stops init; run_selftest=false skips it. */
     reset_all(); mock_selftest_rc = -EIO;
-    assert(mock_invoke_module_init() == -EIO && mock_selftest_calls == 1 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EIO && mock_selftest_calls == 1 && mock_live_allocs == 0);
 
     /* kzalloc OOM */
     reset_all(); mock_alloc_fail_at = 1;
-    assert(mock_invoke_module_init() == -ENOMEM && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -ENOMEM && mock_live_allocs == 0);
 
     /* nv_rs_device_init failure */
     reset_all(); mock_dev_init_rc = -EIO;
-    assert(mock_invoke_module_init() == -EIO && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EIO && mock_live_allocs == 0);
 
     /* cleanup workqueue alloc failure */
     reset_all(); mock_wq_fail = 1;
-    assert(mock_invoke_module_init() == -ENOMEM && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -ENOMEM && mock_live_allocs == 0);
 
     /* event workqueue init failure unwinds cleanup_wq */
     reset_all(); mock_event_wq_rc = -ENOMEM;
-    assert(mock_invoke_module_init() == -ENOMEM && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -ENOMEM && mock_live_allocs == 0);
     {
         const char *exp[] = { "device_init", "cleanup_wq_init", "cleanup_wq_destroy" };
         assert_seq(exp, 3);
@@ -685,7 +693,7 @@ static void test_init_validation_and_unwind(void)
 
     /* software_manager_init failure attempts partial shutdown, warns on non-zero unwind error */
     reset_all(); mock_sw_mgr_init_rc = -EIO; mock_sw_mgr_shutdown_fails = 1;
-    assert(mock_invoke_module_init() == -EIO && mock_pr_warn_calls == 1 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EIO && mock_pr_warn_calls == 1 && mock_live_allocs == 0);
     {
         const char *exp[] = {
             "device_init", "cleanup_wq_init", "event_wq_init",
@@ -696,11 +704,19 @@ static void test_init_validation_and_unwind(void)
 
     /* rmapi_node_init failure drains software manager (retrying on -EBUSY with msleep(20)) */
     reset_all(); mock_rmapi_init_rc = -EIO; mock_sw_mgr_shutdown_fails = 2;
-    assert(mock_invoke_module_init() == -EIO && mock_msleep_calls == 2 && mock_pr_warn_calls == 2 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EIO && mock_msleep_calls == 2 && mock_pr_warn_calls == 2 && mock_live_allocs == 0);
+    {
+        const char *exp[] = {
+            "device_init", "cleanup_wq_init", "event_wq_init", "sw_mgr_init",
+            "sw_mgr_shutdown", "sw_mgr_shutdown", "sw_mgr_shutdown",
+            "event_wq_destroy", "cleanup_wq_destroy"
+        };
+        assert_seq(exp, sizeof(exp) / sizeof(*exp));
+    }
 
     /* uvm / sriov / pci / misc_register failures unwind in exact reverse order and never commit. */
     reset_all(); mock_uvm_init_rc = -EIO;
-    assert(mock_invoke_module_init() == -EIO && mock_init_commit_calls == 0 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EIO && mock_live_allocs == 0);
     {
         const char *exp[] = {
             "device_init", "cleanup_wq_init", "event_wq_init", "sw_mgr_init",
@@ -711,7 +727,7 @@ static void test_init_validation_and_unwind(void)
     }
 
     reset_all(); mock_sriov_init_rc = -EIO;
-    assert(mock_invoke_module_init() == -EIO && mock_init_commit_calls == 0 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EIO && mock_live_allocs == 0);
     {
         const char *exp[] = {
             "device_init", "cleanup_wq_init", "event_wq_init", "sw_mgr_init",
@@ -722,7 +738,7 @@ static void test_init_validation_and_unwind(void)
     }
 
     reset_all(); mock_pci_reg_rc = -EIO;
-    assert(mock_invoke_module_init() == -EIO && mock_init_commit_calls == 0 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EIO && mock_live_allocs == 0);
     {
         const char *exp[] = {
             "device_init", "cleanup_wq_init", "event_wq_init", "sw_mgr_init",
@@ -733,7 +749,7 @@ static void test_init_validation_and_unwind(void)
     }
 
     reset_all(); mock_misc_reg_rc = -EBUSY;
-    assert(mock_invoke_module_init() == -EBUSY && mock_init_commit_calls == 0 && mock_live_allocs == 0);
+    assert(invoke_failed_init() == -EBUSY && mock_live_allocs == 0);
     {
         const char *exp[] = {
             "device_init", "cleanup_wq_init", "event_wq_init", "sw_mgr_init",
@@ -919,6 +935,7 @@ int main(void)
 """
 
 
+@unittest.skipUnless(platform.system() == "Linux", "requires Linux ioctl encoding")
 @unittest.skipUnless(shutil.which("cc"), "requires C compiler")
 class DiagnosticModuleHostTests(unittest.TestCase):
     def test_diagnostic_module_behavior(self) -> None:
