@@ -68,6 +68,20 @@ bounded() { # bounded SECONDS CMD...: run, report and fail if it does not return
     wait "$pid"
 }
 
+# nvdriver registers its PCI driver as "nvidia" when that bus name is free and
+# as "nvidia_rs" otherwise. A directory is nvdriver's only when its "module"
+# link names nvidia_rs; a coexisting stock nvidia GPU keeps its own directory.
+pci_driver_dir() {
+    for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+        [ -d "$d" ] || continue
+        m=$(readlink "$d/module" 2>/dev/null) || continue
+        case "$m" in
+            */module/nvidia_rs) printf '%s\n' "$d"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
 case "${1:-}" in
 swap)
     [ "$#" -eq 1 ] || { echo "usage: $0 swap"; exit 2; }
@@ -78,7 +92,8 @@ swap)
     *) echo "refusing: set NV_RS_CAPTURE_BDF=<domain:bus:dev.fn> (lowercase hex, the one GPU the swap may unbind)"; exit 2 ;;
     esac
     [ -d "/sys/bus/pci/devices/$CAPTURE_BDF" ] || { echo "refusing: PCI device $CAPTURE_BDF does not exist"; exit 2; }
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+    driver=$(pci_driver_dir) || { echo "refusing: nvdriver's PCI driver is not registered"; exit 2; }
+    for d in "$driver"/*:*:*.*; do
         [ -e "$d" ] || continue
         [ "${d##*/}" = "$CAPTURE_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}"; exit 2; }
     done
@@ -87,9 +102,9 @@ swap)
         [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
     done
     sudo systemctl stop nvidia-persistenced 2>/dev/null
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+    for d in "$driver"/*:*:*.*; do
         [ -e "$d" ] || continue
-        bounded 60 sh -c 'printf "%s\n" "$1" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null' _ "${d##*/}" || exit 1
+        bounded 60 sh -c 'printf "%s\n" "$1" | sudo tee "$2/unbind" >/dev/null' _ "${d##*/}" "$driver" || exit 1
     done
     for m in nvidia_rs nvidia_uvm nvidia; do
         [ -e "/sys/module/$m" ] || continue

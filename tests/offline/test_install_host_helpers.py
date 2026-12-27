@@ -68,6 +68,23 @@ stat() {
             self.assertIn('RESULT=="*/nvidia_rs"', line)
             self.assertNotIn("nvidia*", line)
 
+    def test_stale_dev_rule_is_rejected_before_policy_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = Path(tmp) / "old.rules"
+            old.write_text('SUBSYSTEM=="drm", DRIVERS=="nvidia_rs", MODE:="0600"\n')
+            current = Path(tmp) / "current.rules"
+            current.write_text(
+                (ROOT / "packaging/arch/62-nvdriver-dev.rules").read_text())
+            code = (
+                'if nvdriver_dev_rule_stale "$1"; then echo stale; else echo ok; fi\n'
+                'if nvdriver_dev_rule_stale "$2"; then echo stale; else echo ok; fi\n'
+                'if nvdriver_dev_rule_stale "$3"; then echo stale; else echo ok; fi'
+            )
+            self.assertEqual(
+                self.run_policy(code, old, current, Path(tmp) / "missing.rules"),
+                ["stale", "ok", "ok"],
+            )
+
     def test_stock_persistenced_is_not_stopped_in_coexistence(self):
         self.assertEqual(self.run_policy(
             'nvdriver_stop_persistenced 0; echo "$PERSISTENCED_WAS_ACTIVE"'), ["0"])
@@ -297,12 +314,25 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
             root = Path(tmp)
             (root / "drivers/nvidia_rs").mkdir(parents=True)
             (root / "drivers/nvidia").mkdir()
+            (root / "drivers/nvidia_rs/module").symlink_to("../../module/nvidia_rs")
+            (root / "drivers/nvidia/module").symlink_to("../../module/nvidia")
             for bdf, driver in (("0000:01:00.0", "nvidia_rs"), ("0000:02:00.0", "nvidia")):
                 d = root / "devices" / bdf
                 d.mkdir(parents=True)
                 (d / "driver").symlink_to(root / "drivers" / driver)
             code = 'for bdf in 0000:01:00.0 0000:02:00.0 0000:03:00.0; do if nvdriver_verify_target "$1" "$bdf"; then echo bound; else echo not-bound; fi; done'
             self.assertEqual(self.run_policy(code, root), ["bound", "not-bound", "not-bound"])
+
+    def test_target_binding_accepts_nvdriver_named_nvidia(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "drivers/nvidia").mkdir(parents=True)
+            (root / "drivers/nvidia/module").symlink_to("../../module/nvidia_rs")
+            d = root / "devices" / "0000:02:00.0"
+            d.mkdir(parents=True)
+            (d / "driver").symlink_to(root / "drivers/nvidia")
+            code = 'if nvdriver_verify_target "$1" 0000:02:00.0; then echo bound; else echo not-bound; fi'
+            self.assertEqual(self.run_policy(code, root), ["bound"])
 
     def test_ambiguous_live_persistence_fails_before_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:

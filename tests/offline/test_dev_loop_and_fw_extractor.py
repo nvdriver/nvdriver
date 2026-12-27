@@ -211,10 +211,19 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+
+            def bind_fixture(*gpus):
+                driver_dir = root / "sys/bus/pci/drivers/nvidia_rs"
+                driver_dir.mkdir(parents=True, exist_ok=True)
+                if not (driver_dir / "module").is_symlink():
+                    (driver_dir / "module").symlink_to("../../../../module/nvidia_rs")
+                for gpu in gpus:
+                    (driver_dir / gpu).mkdir()
+
             if other_gpu:
-                (root / "sys/bus/pci/drivers/nvidia_rs" / other_gpu).mkdir(parents=True)
+                bind_fixture(other_gpu)
             if selected_bound:
-                (root / "sys/bus/pci/drivers/nvidia_rs" / bdf).mkdir(parents=True)
+                bind_fixture(bdf)
             params = root / "sys/module/nvidia_rs/parameters"
             if not fresh:
                 params.mkdir(parents=True)

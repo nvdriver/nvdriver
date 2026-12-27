@@ -200,8 +200,23 @@ nvdriver_restore_unpublished() {
   NVDRIVER_UDEV_BACKUP=
 }
 
+nvdriver_dev_rule_stale() {
+  [ -e "$1" ] || [ -L "$1" ] || return 1
+  grep -Fq 'DRIVERS=="nvidia_rs"' "$1" 2>/dev/null &&
+    ! grep -Fq 'DRIVERS=="nvidia|nvidia_rs"' "$1" 2>/dev/null
+}
+
 nvdriver_configure_udev() {
-  local aliases="$1" rules="$2" retain="${3:-commit}" backup had_prior=0 digest prior_identity current_identity
+  local aliases="$1" rules="$2" retain="${3:-commit}" backup had_prior=0 digest prior_identity current_identity dev_rule
+  # The normal policy gives the private DRM render node mode 0666. An older
+  # development rule matches only "nvidia_rs", so it would miss nodes from an
+  # nvdriver registered as "nvidia" and leave them world-accessible.
+  for dev_rule in /etc/udev/rules.d/62-nvdriver-dev.rules /run/udev/rules.d/62-nvdriver-dev.rules; do
+    if nvdriver_dev_rule_stale "$dev_rule"; then
+      echo "ABORT: installed development rule $dev_rule matches only nvidia_rs; run: sh tools/dev_mode.sh on" >&2
+      return 1
+    fi
+  done
   # Respect administrator masks and custom symlinks. Never activate rules
   # by replacing a symlink (including /dev/null) with a regular file.
   if sudo test -L "$rules"; then
@@ -290,11 +305,59 @@ nvdriver_effective_pci_target() {
   printf '%s' "$target"
 }
 
+# nvdriver registers its PCI driver as "nvidia" when that bus name is free and
+# as "nvidia_rs" otherwise (kernel-open/nvidia/pci_driver.c). A directory is
+# nvdriver's only when its "module" link names nvidia_rs; a coexisting stock
+# nvidia GPU keeps its own driver directory behind the same "nvidia" name.
+nvdriver_pci_driver_owned() {
+  local target
+  [ -d "$1" ] && target=$(readlink -- "$1/module" 2>/dev/null) || return 1
+  case "$target" in
+    */module/nvidia_rs) return 0 ;;
+  esac
+  return 1
+}
+
+nvdriver_pci_driver_dir() {
+  local dir
+  for dir in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+    if nvdriver_pci_driver_owned "$dir"; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Pin the driver directory through an open descriptor and re-check ownership
+# through that descriptor. Unregistering nvdriver removes this kernfs
+# directory, so a stock nvidia driver registering the same name later is a
+# different directory: writes through /proc/$$/fd/<fd>/<attr> fail once nvdriver
+# is gone instead of reaching the replacement driver's bind/unbind file.
+nvdriver_pci_driver_pin() {
+  local dir="$1" fd target
+  exec {fd}<"$dir" || return 1
+  target=$(readlink -- "/proc/$$/fd/$fd/module" 2>/dev/null) || target=
+  case "$target" in
+    */module/nvidia_rs)
+      NVDRIVER_PCI_FD=$fd
+      return 0 ;;
+  esac
+  exec {fd}<&-
+  return 1
+}
+
+nvdriver_pci_unpin() {
+  local fd=${NVDRIVER_PCI_FD:-}
+  NVDRIVER_PCI_FD=
+  [ -z "$fd" ] || exec {fd}<&-
+}
+
 # Read-only ownership check, not a transfer of PCI ownership.
 nvdriver_verify_target() {
   local pci_root="$1" bdf="$2" driver
   [[ "$bdf" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]] || return 1
   bdf=$(printf %s "$bdf" | tr A-F a-f)
   driver=$(readlink -f -- "$pci_root/devices/$bdf/driver") || return 1
-  [ "$driver" = "$pci_root/drivers/nvidia_rs" ] && [ -d "$driver" ]
+  nvdriver_pci_driver_owned "$driver"
 }

@@ -9,6 +9,13 @@ from test_uninstall_unbind_order import sandbox_works
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _bind_fixture(work: Path) -> None:
+    driver = work / "sys/bus/pci/drivers/nvidia_rs"
+    (driver / "0000:01:00.0").mkdir(parents=True)
+    if not (driver / "module").is_symlink():
+        (driver / "module").symlink_to("../../../../module/nvidia_rs")
+
+
 def _render_boot_loader_580() -> str:
     installer = (ROOT / "tools/install_desktop_boot.sh").read_text()
     renderer = installer.split("\n{\n    cat <<'EOF'\n#!/usr/bin/env bash\n", 1)
@@ -32,7 +39,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             self.assertIn("nv_rs_stock_580_ko ()", loader)
             (work / "loader").write_text(loader)
             (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
-            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            _bind_fixture(work)
             for stock_dir in ("nvidia-580-open", "nvidia-580srv-open", "nvidia-580", "nvidia-580srv"):
                 stock = work / "modules/test-kernel/kernel" / stock_dir
                 stock.mkdir(parents=True)
@@ -79,7 +86,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             fw = work / "firmware/nvidia/580.178.04"
             fw.mkdir(parents=True)
             (fw / "gsp_ga10x.bin").touch()
-            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            _bind_fixture(work)
             (work / "hooks").write_text(
                 "uname() { echo test-kernel; }\n"
                 "modprobe() { :; }\n"
@@ -185,7 +192,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             work = Path(tmp)
             (work / "loader").write_text(_render_boot_loader_580())
             (work / "cmdline").write_text("nv_rs_desktop=stage1\n")
-            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            _bind_fixture(work)
             dkms = work / "modules/test-kernel/updates/dkms"
             dkms.mkdir(parents=True)
             files = [dkms / (name + ".ko.zst") for name in ("nvidia-modeset", "nvidia-drm")]
@@ -259,7 +266,7 @@ class DesktopStockModulesTests(unittest.TestCase):
             fw = work / "firmware/nvidia/580.196.07"
             fw.mkdir(parents=True)
             (fw / "gsp_ga10x.bin").touch()
-            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            _bind_fixture(work)
             (work / "hooks").write_text(
                 "uname() { echo test-kernel; }\n"
                 "modprobe() { :; }\n"

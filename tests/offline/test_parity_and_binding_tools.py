@@ -668,6 +668,7 @@ class RunStage8bTests(unittest.TestCase):
             gpu, module = root / "sys/bus/pci/drivers/nvidia_rs/0000:b3:00.0", root / "sys/module/nvidia_rs"
             for path in (root / "bin", gpu.parent, module.parent, root / "proc/sys/kernel"):
                 path.mkdir(parents=True)
+            (gpu.parent / "module").symlink_to("../../../../module/nvidia_rs")
             (root / "proc/sys/kernel/tainted").write_text("0\n")
             (root / "log").write_text("[   10.5] nvidia_rs 0000:b3:00.0: bringup note 4752001a 00000000\n")  # an older run
             if bad_start:

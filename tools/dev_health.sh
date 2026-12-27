@@ -41,9 +41,15 @@ if [ -e /sys/module/nvidia_rs/initstate ]; then
     fi
 fi
 
-# /sys/module/nvidia is nvidia_rs's own marker module; stock shows up as a PCI driver.
+# nvdriver registers its PCI driver as "nvidia" when that bus name is free and
+# as "nvidia_rs" otherwise. Only a "nvidia" directory whose module link is not
+# nvidia_rs belongs to the stock driver.
 if [ -d /sys/bus/pci/drivers/nvidia ]; then
-    fail "stock nvidia driver is registered; do not mix it with nvidia_rs"
+    nv_pci_module=$(readlink /sys/bus/pci/drivers/nvidia/module 2>/dev/null || true)
+    case "$nv_pci_module" in
+        */module/nvidia_rs) ;;
+        *) fail "stock nvidia driver is registered; do not mix it with nvidia_rs" ;;
+    esac
 fi
 
 sudo -n true 2>/dev/null || fail "passwordless sudo is not available"

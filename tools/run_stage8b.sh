@@ -11,6 +11,20 @@
 #   6. Restores 0000:b3:00.0 to stock nvidia and runs post-run stock CUDA baseline.
 set -eu
 
+# nvdriver registers its PCI driver as "nvidia" when that bus name is free and
+# as "nvidia_rs" otherwise. A directory is nvdriver's only when its "module"
+# link names nvidia_rs; a coexisting stock nvidia GPU keeps its own directory.
+pci_driver_dir() {
+    for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+        [ -d "$d" ] || continue
+        m=$(readlink "$d/module" 2>/dev/null) || continue
+        case "$m" in
+            */module/nvidia_rs) printf '%s\n' "$d"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
 BDF="${BDF:-0000:b3:00.0}"
 OUT_DIR="${OUT_DIR:-target/stage8b}"
 TAG="${1:-latest}"
@@ -45,8 +59,8 @@ sudo python3 tools/gpu_binding.py release "$BDF" >/dev/null
 INSMOD_DONE=0
 teardown_nvidia_rs() {
     rc=0
-    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ]; then
-        if ! echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
+    if drv=$(pci_driver_dir) && [ -e "$drv/$BDF" ]; then
+        if ! echo "$BDF" | sudo tee "$drv/unbind" >/dev/null; then
             rc=1
         fi
     fi
@@ -60,7 +74,7 @@ teardown_nvidia_rs() {
             rc=1
         fi
     fi
-    if [ -e "/sys/bus/pci/drivers/nvidia_rs/$BDF" ] || [ -d /sys/module/nvidia_rs ]; then
+    if { drv=$(pci_driver_dir) && [ -e "$drv/$BDF" ]; } || [ -d /sys/module/nvidia_rs ]; then
         rc=1
     fi
     return "$rc"
@@ -72,8 +86,12 @@ trap cleanup_nvidia_rs EXIT
 sudo insmod kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
 INSMOD_DONE=1
 if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then
-    echo nvidia_rs | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
-    echo "$BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null
+    drv=$(pci_driver_dir) || {
+        echo "ERROR: nvidia_rs's PCI driver directory is not registered"
+        exit 2
+    }
+    echo "${drv##*/}" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
+    echo "$BDF" | sudo tee "$drv/bind" >/dev/null
 fi
 
 set +e

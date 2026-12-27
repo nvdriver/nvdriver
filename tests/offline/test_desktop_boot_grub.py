@@ -139,7 +139,9 @@ class DesktopBootGrubTests(unittest.TestCase):
                                 ("pci_target", "0000:01:00.0"), ("runtime_engines", "Y"), ("gsp_abi", "580"),
                                 ("driver_version", "580.178.04")):
                 (params / name).write_text(value + "\n")
-            (work / "sys/bus/pci/drivers/nvidia_rs/0000:01:00.0").mkdir(parents=True)
+            # nvdriver took the free "nvidia" bus name; its module link still says nvidia_rs.
+            (work / "sys/bus/pci/drivers/nvidia/0000:01:00.0").mkdir(parents=True)
+            (work / "sys/bus/pci/drivers/nvidia/module").symlink_to("../../../../module/nvidia_rs")
             (work / "run").mkdir()
             result = subprocess.run(
                 [shutil.which("bwrap"), "--unshare-all", "--uid", "0", "--gid", "0",

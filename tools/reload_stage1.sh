@@ -603,7 +603,11 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
 }
 
 bind_nvidia_rs() {
-    local driver=/sys/bus/pci/drivers/nvidia_rs
+    local driver
+    if ! driver="$(nv_rs_pci_driver_dir)"; then
+        echo "error: nvidia_rs's PCI driver directory is not registered" >&2
+        return 1
+    fi
     if [ ! -e "${driver}/${PCI_BDF}" ]; then
         if ! echo "${PCI_BDF}" > "${driver}/bind" || [ ! -e "${driver}/${PCI_BDF}" ]; then
             echo "error: failed to bind ${PCI_BDF} to nvidia_rs" >&2
@@ -741,8 +745,9 @@ for mod in nvidia_rs_drm nvidia_rs_modeset nvidia_drm nvidia_modeset nvidia_rs_m
     fi
 done
 
-if [ -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-    if ! echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/unbind; then
+pci_driver="$(nv_rs_pci_driver_dir || true)"
+if [ -n "${pci_driver}" ] && [ -e "${pci_driver}/${PCI_BDF}" ]; then
+    if ! echo "${PCI_BDF}" > "${pci_driver}/unbind"; then
         rollback_teardown "teardown failed (unbind ${PCI_BDF})"
     fi
     UNBOUND_NVIDIA_RS=1

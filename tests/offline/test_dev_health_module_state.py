@@ -11,11 +11,16 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class HealthModuleState(unittest.TestCase):
-    def exercise(self, mode, state, smi_rc=0, nodes=("nvidiactl", "nvidia0"), dev_mode=None):
+    def exercise(self, mode, state, smi_rc=0, nodes=("nvidiactl", "nvidia0"), dev_mode=None,
+                 nvidia_pci_module=None):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             for directory in ("tools", "bin", "proc/sys/kernel", "sys/module", "dev"):
                 (root / directory).mkdir(parents=True)
+            if nvidia_pci_module is not None:
+                driver = root / "sys/bus/pci/drivers/nvidia"
+                driver.mkdir(parents=True)
+                (driver / "module").symlink_to(f"../../module/{nvidia_pci_module}")
             for node in nodes:  # -c follows the link to a real character device.
                 (root / "dev" / node).symlink_to("/dev/null")
             (root / "proc/sys/kernel/tainted").write_text("0\n")
@@ -77,6 +82,13 @@ class HealthModuleState(unittest.TestCase):
                 proc, steps = self.exercise("post", "live", smi_rc=smi_rc, nodes=nodes, dev_mode=dev_mode)
                 self.assertEqual(proc.returncode, int(smi_rc != 0), proc.stdout + proc.stderr)
                 self.assertEqual(steps, expected)
+
+    def test_nvdriver_registered_as_nvidia_is_not_reported_as_stock(self):
+        proc, _ = self.exercise("pre", "live", nvidia_pci_module="nvidia_rs")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        proc, _ = self.exercise("pre", "live", nvidia_pci_module="nvidia")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+        self.assertIn("stock nvidia driver is registered", proc.stdout)
 
     def test_absent_module_allows_pre_but_not_post(self):
         for mode, expected in (("pre", 0), ("post", 1)):

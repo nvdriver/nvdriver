@@ -166,9 +166,24 @@ else
     esac
 fi
 
+# nvdriver registers its PCI driver as "nvidia" when that bus name is free and
+# as "nvidia_rs" otherwise. A directory is nvdriver's only when its "module"
+# link names nvidia_rs; a coexisting stock nvidia GPU keeps its own directory.
+pci_driver_dir() {
+    for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+        [ -d "$d" ] || continue
+        m=$(readlink -- "$d/module" 2>/dev/null) || continue
+        case "$m" in
+            */module/nvidia_rs) printf '%s\n' "$d"; return 0 ;;
+        esac
+    done
+    return 1
+}
+
 # The GPUs on nvidia_rs apart from the selected one, in every PCI domain.
 other_gpus() {
-    for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+    drv=$(pci_driver_dir) || return 0
+    for d in "$drv"/*:*:*.*; do
         [ ! -e "$d" ] || [ "${d##*/}" = "$NV_RS_DEV_RELOAD_BDF" ] || printf ' %s' "${d##*/}"
     done
 }
@@ -631,9 +646,14 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     stop_if_shared "unbind, rmmod or insmod"
-    d=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
-    if [ -e "$d" ]; then
-        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
+    if drv=$(pci_driver_dir); then
+        d="$drv/$NV_RS_DEV_RELOAD_BDF"
+    else
+        drv=
+        d=
+    fi
+    if [ -n "$d" ] && [ -e "$d" ]; then
+        ( echo "${d##*/}" | sudo tee "$drv/unbind" >/dev/null ) 8>&- 9<&- &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done

@@ -14,7 +14,14 @@ BDF=${BDF:-0000:01:00.0}
 PY=${PY:-python3}
 D=$REPO/target/unbind_race
 cd "$REPO" || exit 1
-[ -e /sys/bus/pci/drivers/nvidia_rs/$BDF ] || { echo "nvidia_rs is not bound to $BDF" >&2; exit 1; }
+# nvdriver registers as "nvidia" when that bus name is free, else "nvidia_rs".
+driver=
+for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+    [ -d "$d" ] || continue
+    m=$(readlink "$d/module" 2>/dev/null) || continue
+    case "$m" in */module/nvidia_rs) driver=$d; break ;; esac
+done
+[ -n "$driver" ] && [ -e "$driver/$BDF" ] || { echo "nvidia_rs is not bound to $BDF" >&2; exit 1; }
 rm -rf "$D"; mkdir -p "$REPO/target"; mkdir -m 755 "$D" || exit 1
 now() { date +%s.%N; }
 now > "$D/start"
@@ -39,7 +46,7 @@ done
 sleep 3
 all_running || { echo "a test process exited before the unbind" >&2; touch "$D/stop"; wait $PIDS; cat "$D"/*.out; exit 1; }
 now > "$D/unbind_start"
-( echo $BDF > /sys/bus/pci/drivers/nvidia_rs/unbind; echo $? > "$D/unbind_rc"; now > "$D/unbind_end" ) &
+( echo $BDF > "$driver/unbind"; echo $? > "$D/unbind_rc"; now > "$D/unbind_end" ) &
 i=0
 LIMIT=$(( ${HOLD:-5} + 20 ))
 while [ $i -lt $LIMIT ] && [ ! -e "$D/unbind_end" ]; do sleep 1; i=$((i + 1)); done

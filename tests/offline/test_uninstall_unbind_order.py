@@ -78,14 +78,21 @@ sudo() {
             elif [ "$FUSER_LATE" = 1 ]; then grep -qE '^(plat-)?unbind:' /work/events
             else [ "$FUSER_BUSY" = 1 ]; fi ;;
         tee)
-            local bdf; read -r bdf
-            case "$2" in
+            local bdf path dir attr
+            read -r bdf
+            path=$2
+            attr=${path##*/}
+            case "$path" in
+                /proc/*/fd/*/*) dir=$(readlink -f "${path%/"$attr"}") ;;
+                *) dir=${path%/*} ;;
+            esac
+            case "$dir/$attr" in
                 /sys/bus/pci/drivers/nvidia_rs/unbind|/sys/bus/pci/drivers/nvidia/unbind)
-                    [ -d "${2%/*}" ] || { printf 'unexpected:%s\n' "$*" >> /work/events; return 98; }
+                    [ -d "$dir" ] || { printf 'unexpected:%s\n' "$*" >> /work/events; return 98; }
                     printf 'unbind:%s\n' "$bdf" >> /work/events
                     [ "$FAIL_UNBIND" != 1 ] && [ "$FAIL_UNBIND" != "$bdf" ] ;;
                 /sys/bus/pci/drivers/nvidia_rs/bind|/sys/bus/pci/drivers/nvidia/bind)
-                    [ -d "${2%/*}" ] || { printf 'unexpected:%s\n' "$*" >> /work/events; return 98; }
+                    [ -d "$dir" ] || { printf 'unexpected:%s\n' "$*" >> /work/events; return 98; }
                     printf 'bind:%s\n' "$bdf" >> /work/events
                     [ "$FAIL_BIND" != 1 ] ;;
                 /sys/bus/platform/drivers/nvidia_rs_gv11b/unbind)
@@ -249,12 +256,9 @@ class UninstallUnbindOrder(unittest.TestCase):
             for bdf in devices:
                 (driver / bdf).mkdir()
             # Similar-looking names and a stale symlink must not be unbound.
-            if pci_driver_name == 'nvidia':
-                target = work / 'sys/module' / nvidia_module_target
-                target.mkdir(parents=True, exist_ok=True)
-                (driver / 'module').symlink_to('/sys/module/' + nvidia_module_target)
-            else:
-                (driver / 'module').mkdir()
+            target = work / 'sys/module' / nvidia_module_target
+            target.mkdir(parents=True, exist_ok=True)
+            (driver / 'module').symlink_to('/sys/module/' + nvidia_module_target)
             (driver / 'unbind').touch()
             if dangling:
                 (driver / '0000:03:00.0').symlink_to('/missing-device')

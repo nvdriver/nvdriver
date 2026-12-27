@@ -43,6 +43,22 @@ LOCK_WAIT = 600  # seconds
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
+def is_replacement_dir(directory):
+    """True when a PCI driver directory belongs to nvdriver's nvidia_rs module."""
+    try:
+        return os.readlink(Path(directory) / "module").rstrip("/").endswith("/module/nvidia_rs")
+    except OSError:
+        return False
+
+
+def replacement_driver_dir():
+    """The PCI driver directory of nvdriver: "nvidia" when free, else "nvidia_rs"."""
+    for candidate in (ORIGINAL.parent / "nvidia_rs", ORIGINAL):
+        if candidate.is_dir() and is_replacement_dir(candidate):
+            return candidate
+    return ORIGINAL.parent / "nvidia_rs"
+
+
 def functions():
     found = {}
     for device in sorted(DEVICES.iterdir()):
@@ -54,7 +70,12 @@ def functions():
         except OSError:
             continue
         driver = device / "driver"
-        found[device.name] = driver.resolve().name if driver.exists() else None
+        if driver.exists():
+            resolved = driver.resolve()
+            # nvdriver can register as "nvidia" too: report the module identity, not the bus name.
+            found[device.name] = "nvidia_rs" if is_replacement_dir(resolved) else resolved.name
+        else:
+            found[device.name] = None
     return found
 
 
@@ -270,7 +291,7 @@ def restore_group(bdfs, report):
     for bdf in bdfs:
         if before.get(bdf, "missing") not in (None, "nvidia", "nvidia_rs"):
             raise SystemExit(f"{bdf} is bound to {before.get(bdf, 'missing')}; nothing was changed")
-    replacement = ORIGINAL.parent / "nvidia_rs"
+    replacement = replacement_driver_dir()
     if REPLACEMENT.exists():
         try:
             bound = sorted(dev.name for dev in replacement.iterdir() if BDF_RE.fullmatch(dev.name))
@@ -319,8 +340,9 @@ def restore(bdf, report):
     if REPLACEMENT.exists():
         # Inspect the driver's own bindings, including functions outside the
         # display-class inventory, before any module-wide removal.
+        replacement = replacement_driver_dir()
         try:
-            peers = sorted(dev.name for dev in (ORIGINAL.parent / "nvidia_rs").iterdir()
+            peers = sorted(dev.name for dev in replacement.iterdir()
                            if dev.name != bdf and BDF_RE.fullmatch(dev.name))
         except OSError as error:
             raise SystemExit(f"cannot inspect nvidia_rs bindings: {error}") from error
@@ -332,7 +354,7 @@ def restore(bdf, report):
                 # nvidia_rs; unbind this GPU before unloading", pci_adapter.c), so rmmod fails
                 # with "in use" while the GPU is still bound. Unbind it first.
                 try:
-                    write(ORIGINAL.parent / "nvidia_rs" / "unbind", bdf)
+                    write(replacement / "unbind", bdf)
                 except OSError as error:
                     raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
                 steps.append("unbound from nvidia_rs")

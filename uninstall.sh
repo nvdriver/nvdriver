@@ -19,19 +19,50 @@ REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
 
-nvdriver_pci_driver_dir() {
-  if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-    printf '%s\n' /sys/bus/pci/drivers/nvidia_rs
-  elif [ -d /sys/bus/pci/drivers/nvidia ] &&
-       [ /sys/bus/pci/drivers/nvidia/module -ef /sys/module/nvidia_rs ]; then
-    printf '%s\n' /sys/bus/pci/drivers/nvidia
-  fi
+# nvdriver registers its PCI driver as "nvidia" when that bus name is free and
+# as "nvidia_rs" otherwise. A directory belongs to nvdriver only when its
+# "module" link names nvidia_rs; a coexisting stock nvidia GPU keeps its own
+# directory behind the shared "nvidia" name.
+nvdriver_pci_driver_owned() {
+  local target
+  [ -d "$1" ] && target=$(readlink -- "$1/module" 2>/dev/null) || return 1
+  case "$target" in
+    */module/nvidia_rs) return 0 ;;
+  esac
+  return 1
 }
 
-# The shared "nvidia" PCI driver directory can be re-registered by the stock
-# driver: verify the module target at each sysfs write, not only at selection.
-nvdriver_pci_driver_owned() {
-  [ -n "$1" ] && [ "$(nvdriver_pci_driver_dir)" = "$1" ]
+nvdriver_pci_driver_dir() {
+  local dir
+  for dir in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+    if nvdriver_pci_driver_owned "$dir"; then
+      printf '%s\n' "$dir"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Pin the driver directory through an open descriptor and re-check ownership
+# through that descriptor, so a concurrent stock nvidia registration under the
+# same name cannot receive writes meant for nvdriver.
+nvdriver_pci_driver_pin() {
+  local dir="$1" fd target
+  exec {fd}<"$dir" || return 1
+  target=$(readlink -- "/proc/$$/fd/$fd/module" 2>/dev/null) || target=
+  case "$target" in
+    */module/nvidia_rs)
+      NVDRIVER_PCI_FD=$fd
+      return 0 ;;
+  esac
+  exec {fd}<&-
+  return 1
+}
+
+nvdriver_pci_unpin() {
+  local fd=${NVDRIVER_PCI_FD:-}
+  NVDRIVER_PCI_FD=
+  [ -z "$fd" ] || exec {fd}<&-
 }
 
 stock_rm_live() {
@@ -221,19 +252,18 @@ if [ "$UNLOAD" = "1" ]; then
         fi
         # GSP-RM and the runtime engines hold module references until the GPU
         # is removed; unbinding runs that teardown (docs/GPU_BRINGUP_GUIDE.md).
-        pci_driver_dir=$(nvdriver_pci_driver_dir)
+        pci_driver_dir=$(nvdriver_pci_driver_dir || true)
         unbound=()
-        if [ -n "$pci_driver_dir" ]; then
+        if [ -n "$pci_driver_dir" ] && nvdriver_pci_driver_pin "$pci_driver_dir"; then
           for d in "$pci_driver_dir"/*:*:*.*; do
             [ -e "$d" ] || continue
-            if ! nvdriver_pci_driver_owned "$pci_driver_dir"; then
-              echo "WARN: $pci_driver_dir no longer belongs to nvidia_rs; skipping unbind." >&2
-              break
-            fi
-            if echo "${d##*/}" | sudo tee "$pci_driver_dir/unbind" >/dev/null; then
+            if echo "${d##*/}" | sudo tee "/proc/$$/fd/$NVDRIVER_PCI_FD/unbind" >/dev/null; then
               unbound+=("${d##*/}")
             fi
           done
+          nvdriver_pci_unpin
+        elif [ -n "$pci_driver_dir" ]; then
+          echo "WARN: $pci_driver_dir no longer belongs to nvidia_rs; skipping unbind." >&2
         fi
         unbound_plat=()
         for d in /sys/bus/platform/drivers/nvidia_rs_gv11b/*; do
@@ -252,13 +282,12 @@ if [ "$UNLOAD" = "1" ]; then
           echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
           # The module stays loaded, so it takes back the GPUs this run unbound.
           for bdf in ${unbound[@]+"${unbound[@]}"}; do
-            if [ -n "$pci_driver_dir" ]; then
-              if nvdriver_pci_driver_owned "$pci_driver_dir"; then
-                echo "$bdf" | sudo tee "$pci_driver_dir/bind" >/dev/null ||
-                  echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee $pci_driver_dir/bind" >&2
-              else
-                echo "WARN: $pci_driver_dir no longer belongs to nvidia_rs; not rebinding $bdf." >&2
-              fi
+            if [ -n "$pci_driver_dir" ] && nvdriver_pci_driver_pin "$pci_driver_dir"; then
+              echo "$bdf" | sudo tee "/proc/$$/fd/$NVDRIVER_PCI_FD/bind" >/dev/null ||
+                echo "WARN: $bdf has no driver; verify $pci_driver_dir still belongs to nvidia_rs, then rebind with: echo $bdf | sudo tee $pci_driver_dir/bind" >&2
+              nvdriver_pci_unpin
+            elif [ -n "$pci_driver_dir" ]; then
+              echo "WARN: $pci_driver_dir no longer belongs to nvidia_rs; not rebinding $bdf." >&2
             fi
           done
           for pdev in ${unbound_plat[@]+"${unbound_plat[@]}"}; do

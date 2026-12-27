@@ -28,6 +28,30 @@ NV_RS_PROFILE_RS="${NV_RS_PROFILE_RS:-${NV_RS_PROFILE_DIR}.rs}"
 # Used when no stock nvidia-modeset.ko is installed, as the 580 scripts always did (Stage 2 needs none).
 NV_RS_RELEASE_DEFAULT=580.178.04
 
+# The PCI driver presentation of nvidia_rs: "nvidia" when that bus name is free
+# (userspace looks for it), "nvidia_rs" when a stock nvidia driver owns it. A
+# driver directory is ours only when its module link names nvidia_rs; a
+# coexisting stock nvidia GPU keeps its own directory behind the same name.
+nv_rs_pci_driver_owned() { # nv_rs_pci_driver_owned DIR
+    local target
+    [ -d "$1" ] && target="$(readlink -- "$1/module" 2>/dev/null)" || return 1
+    case "$target" in
+        */module/nvidia_rs) return 0 ;;
+    esac
+    return 1
+}
+
+nv_rs_pci_driver_dir() {
+    local dir
+    for dir in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+        if nv_rs_pci_driver_owned "$dir"; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # A 580 stock module that DKMS built (updates/dkms: Debian, Linux Mint, Ubuntu's nvidia-dkms-580* packages and NVIDIA's
 # own installer), in whatever compression form is installed. Prints nothing and fails when it is not there or is not
 # a 580 release: this tree's name does not state the release, as Ubuntu's kernel/nvidia-580* trees do.

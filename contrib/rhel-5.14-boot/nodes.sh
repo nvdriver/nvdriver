@@ -27,11 +27,22 @@ else
   echo "nvidia-rs: $pt_file unreadable (module not loaded?)" >&2
   exit 1
 fi
+nvdriver_dir() {
+  for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+    [ -d "$d" ] || continue
+    m=$(readlink "$d/module" 2>/dev/null) || continue
+    case "$m" in */module/nvidia_rs) printf '%s\n' "$d"; return 0 ;; esac
+  done
+  return 1
+}
 takeover=
 set -f
 for bdf in $targets; do
   drv=$(readlink -f "/sys/bus/pci/devices/$bdf/driver" 2>/dev/null)
-  [ "${drv##*/}" = nvidia_rs ] || { takeover=1; break; }
+  m=$(readlink "$drv/module" 2>/dev/null || true)
+  case "$m" in */module/nvidia_rs) continue ;; esac
+  takeover=1
+  break
 done
 if [ -n "$takeover" ]; then
   umount -R /sys/module 2>/dev/null || true
@@ -40,7 +51,10 @@ if [ -n "$takeover" ]; then
   done
   modprobe -r nvidia_rs 2>/dev/null || true
   modprobe nvidia_rs
-  for bdf in $targets; do echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true; done
+  driver=$(nvdriver_dir) || driver=
+  for bdf in $targets; do
+    [ -z "$driver" ] || echo "$bdf" > "$driver/bind" 2>/dev/null || true
+  done
 fi
 set +f
 CTL=/dev/nvidia-rs-rmapi-ctl

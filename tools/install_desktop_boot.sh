@@ -352,7 +352,8 @@ fi
 
 cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'
 # nvidia_rs desktop device policy, symlinks, and logind/switcheroo seat tags.
-# Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for DRIVERS=="nvidia_rs".
+# Matches stock 71-nvidia.rules & 30-discrete-gpu.rules for nvdriver's PCI driver
+# name ("nvidia" when free, else "nvidia_rs"), confirmed by its nvidia_rs module.
 # Apply NVreg_DeviceFile{UID,GID,Mode} (when Mode != 0) on device add at priority 72 so udev
 # evaluates all later admin rules (73-..99-*.rules) before touching the node once;
 # covers boot, install-time refresh, reload, and subsequent PCI rebinds.
@@ -367,9 +368,9 @@ ENV{NV_RS_DEVFILE_APPLY}=="1", OWNER="$env{NV_RS_DEVFILE_UID}", GROUP="$env{NV_R
 LABEL="nv_rs_devnode_policy_end"
 KERNEL=="nvidia-rs-uvm", SYMLINK+="nvidia-uvm"
 KERNEL=="nvidia-rs-modeset", SYMLINK+="nvidia-modeset"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
-SUBSYSTEM=="pci", DRIVERS=="nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia|nvidia_rs", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", TAG+="seat", TAG+="master-of-seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia|nvidia_rs", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
+SUBSYSTEM=="pci", DRIVERS=="nvidia|nvidia_rs", PROGRAM="/usr/bin/readlink -f /sys$devpath/driver/module", RESULT=="*/nvidia_rs", TAG+="seat", TAG+="switcheroo-discrete-gpu"
 EOF
 chmod 0644 /etc/udev/rules.d/72-nvidia-rs.rules
 udevadm control --reload-rules
@@ -417,7 +418,7 @@ MOD_DIR="/lib/modules/${KVER}/updates/nvidia-rs"
 EOF
     printf 'PCI_BDF=%q\nFORM=%q\nINSTALL_KVER=%q\n' "${PCI_BDF}" "${NV_RS_FORM}" "${KVER}"
     # the shared rules, copied from tools/desktop_release.sh
-    declare -f nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
+    declare -f nv_rs_pci_driver_owned nv_rs_pci_driver_dir nv_rs_release_args nv_rs_stock_deps nv_rs_load_stock_deps
     if [ "${NV_RS_FORM}" = 580 ]; then
         declare -f nv_rs_stock_580_dkms_ko nv_rs_stock_580_ko nv_rs_stock_580_pair_ko nv_rs_fw_suffixes fw_file_exists \
             nv_rs_gsp_image_present
@@ -547,10 +548,15 @@ else
     done
 fi
 
-if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
-    echo "${PCI_BDF}" > /sys/bus/pci/drivers/nvidia_rs/bind 2>/dev/null || true
+pci_driver="$(nv_rs_pci_driver_dir || true)"
+if [ -z "${pci_driver}" ]; then
+    echo "nvidia-rs-boot: nvidia_rs's PCI driver directory is not registered" >&2
+    exit 1
 fi
-if [ ! -e "/sys/bus/pci/drivers/nvidia_rs/${PCI_BDF}" ]; then
+if [ ! -e "${pci_driver}/${PCI_BDF}" ]; then
+    echo "${PCI_BDF}" > "${pci_driver}/bind" 2>/dev/null || true
+fi
+if [ ! -e "${pci_driver}/${PCI_BDF}" ]; then
     echo "nvidia-rs-boot: failed to bind ${PCI_BDF} to nvidia_rs" >&2
     exit 1
 fi
