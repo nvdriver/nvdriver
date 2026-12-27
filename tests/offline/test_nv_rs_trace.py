@@ -105,7 +105,7 @@ void mock_record_fail(const char *module, const char *func, s64 value, u32 budge
 
 MOCK_DEFINE_TRACE_H = "/* mock trace/define_trace.h */\n"
 
-HARNESS_KERNEL_C = r"""
+HARNESS_KERNEL_C_HEAD = r"""
 #include <assert.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -194,7 +194,9 @@ void mock_record_fail(const char *module, const char *func, s64 value, u32 budge
     last_fail.value = value;
     last_fail.budget_ms = budget_ms;
 }
+"""
 
+EVAL_HELPERS_C = r"""
 static int side_effect_count = 0;
 static int eval_once(int val)
 {
@@ -202,6 +204,17 @@ static int eval_once(int val)
     return val;
 }
 
+static bool eval_bool_once(bool val)
+{
+    side_effect_count++;
+    return val;
+}
+"""
+
+HARNESS_KERNEL_C = (
+    HARNESS_KERNEL_C_HEAD
+    + EVAL_HELPERS_C
+    + r"""
 static void test_macros(void)
 {
     /* NV_RS_FAIL evaluates rc once, warns, traces with budget_ms=0, and yields rc. */
@@ -224,11 +237,12 @@ static void test_macros(void)
     assert(strcmp(last_fail.module, "nvidia_rs_drm") == 0 && last_fail.value == -5 && last_fail.budget_ms == 0);
 
     /* NV_RS_WAIT_TIMEOUT: false does nothing; true traces -110 (-ETIMEDOUT) and budget_ms. */
-    bool exp0 = NV_RS_WAIT_TIMEOUT("nvidia_rs_modeset", false, 500, "vblank head=%u", 1u);
-    assert(!exp0 && warn_calls == 2 && last_fail.calls == 2);
+    side_effect_count = 0;
+    bool exp0 = NV_RS_WAIT_TIMEOUT("nvidia_rs_modeset", eval_bool_once(false), 500, "vblank head=%u", 1u);
+    assert(!exp0 && side_effect_count == 1 && warn_calls == 2 && last_fail.calls == 2);
 
-    bool exp1 = NV_RS_WAIT_TIMEOUT("nvidia_rs_modeset", true, 500, "vblank head=%u", 1u);
-    assert(exp1 && warn_calls == 3 && last_fail.calls == 3);
+    bool exp1 = NV_RS_WAIT_TIMEOUT("nvidia_rs_modeset", eval_bool_once(true), 500, "vblank head=%u", 1u);
+    assert(exp1 && side_effect_count == 2 && warn_calls == 3 && last_fail.calls == 3);
     assert(strcmp(last_fail.module, "nvidia_rs_modeset") == 0);
     assert(last_fail.value == -110 && last_fail.budget_ms == 500);
 }
@@ -257,8 +271,10 @@ int main(void)
     return 0;
 }
 """
+)
 
-HARNESS_NONKERNEL_C = r"""
+HARNESS_NONKERNEL_C = (
+    r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -270,22 +286,53 @@ typedef int64_t s64;
 static int warn_calls = 0;
 #define pr_warn_ratelimited(...) ((void)(warn_calls++))
 #include "nv_rs_trace_emit.h"
-
+"""
+    + EVAL_HELPERS_C
+    + r"""
 int main(void)
 {
     nv_rs_trace_semsurf(NV_RS_SEMSURF_ATTACH, 1, 2, 3, 4, 0);
     nv_rs_trace_kms_flip(NV_RS_FLIP_DONE, 0, 0, 0, 0);
     nv_rs_trace_rm_op(1, 2, 3, 0);
-    assert(NV_RS_FAIL("host", -12, "oom") == -12);
-    assert(NV_RS_CHECK("host", 0) == 0);
-    assert(NV_RS_CHECK("host", -5) == -5);
-    assert(NV_RS_WAIT_TIMEOUT("host", false, 100, "ack") == false);
-    assert(NV_RS_WAIT_TIMEOUT("host", true, 100, "ack") == true);
-    assert(warn_calls == 3);
+
+    side_effect_count = 0;
+    assert(NV_RS_FAIL("host", eval_once(-12), "oom") == -12);
+    assert(side_effect_count == 1 && warn_calls == 1);
+
+    assert(NV_RS_CHECK("host", eval_once(0)) == 0);
+    assert(side_effect_count == 2 && warn_calls == 1);
+
+    assert(NV_RS_CHECK("host", eval_once(-5)) == -5);
+    assert(side_effect_count == 3 && warn_calls == 2);
+
+    assert(NV_RS_WAIT_TIMEOUT("host", eval_bool_once(false), 100, "ack") == false);
+    assert(side_effect_count == 4 && warn_calls == 2);
+
+    assert(NV_RS_WAIT_TIMEOUT("host", eval_bool_once(true), 100, "ack") == true);
+    assert(side_effect_count == 5 && warn_calls == 3);
+
     puts("OK");
     return 0;
 }
 """
+)
+
+
+def _parse_enum_members(src: str, enum_name: str) -> set[str]:
+    match = re.search(rf"\benum\s+{re.escape(enum_name)}\s*\{{([^}}]*)\}}", src, re.S)
+    if match is None:
+        raise AssertionError(f"enum {enum_name} not found")
+    body = re.sub(r"/\*.*?\*/|//[^\n]*", "", match.group(1), flags=re.S)
+    members: set[str] = set()
+    for raw_entry in body.split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        ident = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\b(?:\s*=\s*.+)?$", entry, re.S)
+        if ident is None:
+            raise AssertionError(f"unparseable enum member in {enum_name}: {entry!r}")
+        members.add(ident.group(1))
+    return members
 
 
 def _write_mock_headers(inc_dir: Path) -> None:
@@ -385,14 +432,20 @@ class NvRsTraceTests(unittest.TestCase):
         self.assertEqual(exported, {f"nv_rs_trace_{e}" for e in events})
         self.assertEqual(len(exported), 4)
 
-        semsurf_enums = set(re.findall(r"\b(NV_RS_SEMSURF_[A-Z0-9_]+)\b,", emit_h))
-        flip_enums = set(re.findall(r"\b(NV_RS_FLIP_[A-Z0-9_]+)\b,", emit_h))
+        semsurf_enums = _parse_enum_members(emit_h, "nv_rs_semsurf_kind")
+        flip_enums = _parse_enum_members(emit_h, "nv_rs_flip_kind")
         all_enums = semsurf_enums | flip_enums
         defined_enums = set(re.findall(r"TRACE_DEFINE_ENUM\((\w+)\)", trace_h))
         printed_enums = set(re.findall(r"\{\s*(NV_RS_(?:SEMSURF|FLIP)_[A-Z0-9_]+)\s*,", trace_h))
 
         self.assertEqual(defined_enums, all_enums)
         self.assertEqual(printed_enums, all_enums)
+
+        # Ensure explicit values and omitted trailing commas are parsed as members too.
+        self.assertEqual(
+            _parse_enum_members("enum sample { A, B = 7, C = (1 << 3) };", "sample"),
+            {"A", "B", "C"},
+        )
 
 
 if __name__ == "__main__":
