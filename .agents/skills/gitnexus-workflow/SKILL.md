@@ -27,7 +27,7 @@ gitnexus status
 If no index exists yet (or it is stale after switching branches/commits), build or refresh it without modifying `AGENTS.md`/`GEMINI.md`/`CLAUDE.md`:
 
 ```bash
-gitnexus analyze --index-only
+gitnexus analyze --skip-agents-md
 ```
 
 Use GitNexus (MCP tools when available, or CLI) throughout the task:
@@ -36,7 +36,7 @@ Use GitNexus (MCP tools when available, or CLI) throughout the task:
 - **Blast radius before editing**: `gitnexus impact <symbol>`
 - **Search execution flows**: `gitnexus query "<concept>"`
 - **Trace call paths**: `gitnexus trace <from> <to>`
-- **Verify diff impact before PR**: stage any new files (`git add` or `git add -N`), refresh the index with `gitnexus analyze --index-only`, then compare against the PR merge base: `gitnexus detect_changes --scope compare --base-ref "$(git merge-base origin/master HEAD)"` (or MCP `detect_changes(scope: "compare", base_ref: "<merge-base>")`)
+- **Verify diff impact before PR**: stage any new files (`git add` or `git add -N`), refresh the index with `gitnexus analyze --skip-agents-md`, then compare against the PR merge base: `gitnexus detect_changes --scope compare --base-ref "$(git merge-base origin/master HEAD)"` (or MCP `detect_changes(scope: "compare", base_ref: "<merge-base>")`)
 
 ## 3. Fast Iteration Loop (Defer LTO / `make modules` to the End)
 
