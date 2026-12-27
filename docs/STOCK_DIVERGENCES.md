@@ -140,9 +140,9 @@ Existing entries keep their original numbers.
 
 ### SD-219 — GV100 no-raise startup VOLT, CLK groups and `PERF LOAD` are opt-in
 
-- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d94`), issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`), and on recorded GV100 starts (Quadro GV100 and V100 PCIe) sends `UNIT_CLK` (`0x0d`) BOARDOBJGRP SET classes 1..=5 (`Domain`, `Prog`, `Adc`, `Nafll`, `VfPoint`, with `Adc` before `Nafll`, `Prog` in `_nv020005rm` `0x1a6187..0x1a61ad`, and scratch `max(header, entry)` via `_nv017931rm` `0x942872`/`0x942879`) plus class 6 (`FreqController`) without gating on a startup voltage raise. In class 2 (`Prog`), recorded captures show `25`–`29` non-zero byte differences at entry offsets `+0x0f`, `+0x63`, `+0x67`, and on some boards `+0x5f` (consistent with alignment padding in `_nv052695rm` copies at `_nv020771rm` `0x1a87e2..0x1a87f4` and `_nv020773rm` `0x1abe43..0x1abe56`), which nvdriver zero-fills. Stock also sends `PERF LOAD` (`0x13/0x02`, `_nv050799rm` `0x867605..0x867641`) to compute the voltage/frequency points. `_nv020035rm` configures the class-5 `CLK_VF_POINT` status window (`0x1af59c..0x1af5b2`). At teardown, `_nv015016rm` passes `bLoad=0` to `_nv050799rm` (`0x8746c0..0x8746c5`).
+- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d94`), issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`), and on recorded GV100 starts (Quadro GV100 and V100 PCIe) sends `UNIT_CLK` (`0x0d`) BOARDOBJGRP SET classes 1..=5 (`Domain`, `Prog`, `Adc`, `Nafll`, `VfPoint`, with `Adc` before `Nafll`, `Prog` in `_nv020005rm` `0x1a6187..0x1a61ad`, and scratch `max(header, entry)` via `_nv017931rm` `0x942872`/`0x942879`) plus class 6 (`FreqController`) without gating on a startup voltage raise. In class 2 (`Prog`), recorded captures show `25`–`29` non-zero byte differences at entry offsets `+0x0f`, `+0x63`, `+0x67`, and on some boards `+0x5f` (consistent with alignment padding in `_nv052695rm` copies at `_nv020771rm` `0x1a87e2..0x1a87f4` and `_nv020773rm` `0x1abe43..0x1abe56`), which nvdriver zero-fills. Stock also sends low-queue `PERF LOAD` (`0x13/0x02`, `_nv050799rm` `0x867605..0x867641`) to compute the voltage/frequency points. `_nv020035rm` configures the class-5 `CLK_VF_POINT` status window (`0x1af59c..0x1af5b2`). At teardown, `_nv015016rm` passes `bLoad=0` to `_nv050799rm` (`0x8746c0..0x8746c5`).
 - **nvdriver**: Without a startup voltage raise, `runtime_pmu_volt_load_for_power` runs only when `v100_power_balance=1` (default off; starts that raise voltage still load VOLT groups unconditionally). After the VOLT setup attempt, `runtime_pmu_clk_load_groups` uploads `UNIT_CLK` classes 1..=5 only when `v100_power_balance=1` and omits class 6 (`FreqController`, unused by PMGR power balancing). With the same option enabled, `PERF LOAD` requires clean power/VFE, THERM, VOLT and CLK setup. The five VOLT commands are `VOLT_DEVICE`, `VOLT_RAIL` twice, `VOLT_POLICY` and `VOLT_LOAD`. Without `VOLT_RAIL`, the PMU can halt at `0x204b1`. Only a clean `PERF LOAD` reply allows the class-5 readback, and only a valid curve marks the step complete. Teardown omits the PERF unload RPC after LOAD, including when a failed curve check leaves `perf_loaded=false`.
-- **Why**: Keeps default starts free of optional VOLT, CLK and PERF groundwork RPCs whose silence would hold the outstanding-request guard, block PMGR power reads, and floor clocks (`SD-186`) while clock notice, fault rules and `PMGR LOAD` are staged and verified. Teardown relies on a confirmed PMU stop before releasing its mappings.
+- **Why**: Default starts skip optional VOLT, CLK and PERF groundwork while clock notice, fault rules and PMGR LOAD are staged. Unanswered VOLT or CLK setup can still block power reads (SD-186). PERF LOAD and class-5 status use the high queue so an unretired startup slot cannot pin the monitor ring. SD-187's monitor guard excludes only those two cancellations. Queue, sequence, command memory and any VF window stay reserved until ordinary retirement or confirmed teardown (SD-107).
 - **Stock's likely reason**: guess: stock runs the PMU's VF/AVFS and power-balancing stack during PMU init and treats a VOLT/CLK init failure as fatal to GPU init.
 - **Suspect it when**: With `v100_power_balance=0`, no-raise starts omit stage 27 step 1 (`volt_groups_loaded` stays `None`), and all starts omit stage 27 steps 2 and 3. `clk_groups_loaded` and `perf_loaded` stay false, so the PMU has no uploaded clock groups or evaluated curve for power balancing. After an acknowledged PERF load, no `bLoad=0` appears before PMU detach.
 - **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`runtime_startup_pmu_volt_and_pmgr`, `runtime_pmu_volt_load_for_power`, `runtime_pmu_clk_load_groups`, `runtime_pmu_perf_load`, comment `stock divergence SD-219`), `kernel-open/nvidia/gpu_owner.c` (`v100_power_balance`).
@@ -295,10 +295,8 @@ Existing entries keep their original numbers.
   from the received frame and reads on.
 - **Suspect it when.** After an irregular VF status reply, another request is
   refused with `STATE_IN_USE`.
-- **Status.** Active for GV100 class-5 status readback after a clean
-  `PERF LOAD` (SD-219).
-- **Code.** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_read_vf_status`) and
-  `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
+- **Status.** Active for class-5 status after a clean `PERF LOAD` (SD-219).
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
   `Stock divergences SD-36 and SD-107`).
 
 ### SD-262: on a GP100 the PMU firmware loads FECS and GPCCS and is asked for nothing else
@@ -3117,7 +3115,7 @@ Existing entries keep their original numbers.
   after the clock is set and the readings are published: a query without an answer holds the worker once, for the
   default RM timeout or until 4 s after the start of the tick, whichever ends first. A GR reset or an HSHUB update waits
   only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. After
-  2 s without a new answer the last one is dropped, in hwmon and in the RM node. While any PMU request that timed out
+  2 s without a new answer the last one is dropped, in hwmon and in the RM node. While a timed-out PMU request (except the SD-219 pair)
   has no answer, also one for the voltage or the power, queries are refused with 0x63: they would fill the queue in
   about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after the fan close, or to a board
   without a fan session.
@@ -3312,7 +3310,7 @@ Existing entries keep their original numbers.
   lock) follows at the next one-second step, in which the governor for idle clocks works. If BIT P v2 opens and gives
   no usable input limits, a board whose PMU is not asked for a reading keeps its clock, even if the PMU halts. The clock reason
   is SW Power Cap. An idle GPU has none, also if the cap lowers its clock. Until the failure is known, the last cap
-  stays. No read is sent while any request that timed out has no answer, also one for the voltage or the fan: that
+  stays. No read is sent while a request that timed out (except the SD-219 pair) has no answer, including voltage or fan: that
   counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are
   answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have halted or refused the power
   tables gets no request, and the cap stays until the runtime starts again. A halt that no earlier request has shown is

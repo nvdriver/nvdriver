@@ -719,6 +719,7 @@ enum ClaimLoss {
 
 struct Post {
     seq: u8,
+    element: u32,
     command: [u8; 4],
     heap_bytes: u16,
 }
@@ -1141,6 +1142,7 @@ impl Io for PmuIo<'_, '_> {
             let seq = self.surface[start as usize + 0xb];
             self.posts.push(Post {
                 seq,
+                element: start,
                 command: [
                     self.surface[req + 1],
                     func,
@@ -1239,8 +1241,7 @@ impl Io for PmuIo<'_, '_> {
             clock::NS.set(at_ns);
         }
         self.auto_replied = self.posts.len();
-        let idx = (self.regs[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let at = (LPQ_OFFSET + idx * COMMAND_ELEMENT + REQUEST_OFFSET) as usize;
+        let at = (self.posts.last().unwrap().element + REQUEST_OFFSET) as usize;
         let func = self.surface[at + 2];
         let copy_out = self.surface[at + 0x11];
         if copy_out == 1 && self.surface[at + 0x10] == gv100_pmu_tables::COPY_OUT.class {
@@ -5933,91 +5934,72 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
     });
 }
 
+const PERF_LOAD: [u8; 4] = [0x13, 2, 1, 0];
+const VF_STATUS: [u8; 4] = [0x0d, 0, 5, 1];
+
 #[test]
 fn power_balance_runs_perf_load_and_vf_copy_out_only_after_volt_and_clk() {
-    const PERF_LOAD: [u8; 4] = [0x13, 2, 1, 0];
-    const VF_STATUS: [u8; 4] = [0x0d, 0, 5, 1];
-    let perf_and_vf = |io: &PmuIo<'_, '_>| -> Vec<[u8; 4]> {
-        io.posts.iter().map(|p| p.command).filter(|c| *c == PERF_LOAD || *c == VF_STATUS).collect()
-    };
-    let stage27_perf = || -> Vec<(u32, u32)> {
-        POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 3).map(|l| (l.2, l.3)).collect())
-    };
-    // 1. Success with equal low-voltage points (clamped at 650 mV); halt clears perf_loaded.
-    runtime_case(693_750, |io| {
-        setup_clk_balance(io, 2);
-        // An unclean fuse query after clean SETs must not veto PERF LOAD.
-        io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom())));
-        io.perf_mode = Some(([0x19, 1], Mode::Unclean(2, 0, 0)));
-        POWER_BALANCE.set(true);
-        POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
-        let _ = start_up_to(io, 0);
-        POWER_ACCEPTED.set(None);
-        POWER_BALANCE.set(false);
-        assert!(io.posts.iter().any(|p| p.command == [0x13, 0, 0x19, 1]));
-        assert!(!*io.state.replies_clean.borrow());
-        assert_eq!(perf_and_vf(io), vec![PERF_LOAD, VF_STATUS]);
-        assert!(*io.state.perf_loaded.borrow());
-        assert_eq!(stage27_perf(), vec![(0, 693_750)]);
-        assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
-        assert!(!*io.state.perf_loaded.borrow());
-    });
-    // 2. Default off, or VOLT failed (A1), or CLK failed (A2), or an earlier PERF group SET had
-    //    an unclean/short reply (`replies_clean == false`): no PERF LOAD goes out.
-    for (enabled, fault, perf_fault) in [
-        (false, None, None),
-        (true, Some(([0x0e, 0, 0x14, 0], Mode::Fw(0x56))), None),
-        (true, Some(([0x0e, 3, 0, 0], Mode::Unclean(2, 0, 1))), None),
-        (true, Some(([0x0d, 0, 3, 0], Mode::Unclean(2, 0, 1))), None),
-        (true, None, Some(([0x19, 0], Mode::Unclean(2, 0, 1)))),
-        (true, None, Some(([0x1c, 0], Mode::Unclean(0, 1, 0)))),
+    // Success follows a short fuse reply, with low V/F points equal at the 650 mV clamp.
+    // Admission refusals post neither command; LOAD errors skip VF, and bad VF never validates.
+    for (enabled, fault, perf_fault, curve, count, status) in [
+        (true, None, Some(([0x19, 1], Mode::Unclean(2, 0, 0))), false, 2, Some(0)),
+        (false, None, None, false, 0, None),
+        (true, Some(([0x0e, 0, 0x14, 0], Mode::Fw(0x56))), None, false, 0, None),
+        (true, Some(([0x0e, 3, 0, 0], Mode::Unclean(2, 0, 1))), None, false, 0, None),
+        (true, Some(([0x0d, 0, 3, 0], Mode::Unclean(2, 0, 1))), None, false, 0, None),
+        (true, None, Some(([0x19, 0], Mode::Unclean(2, 0, 1))), false, 0, None),
+        (true, None, Some(([0x1c, 0], Mode::Unclean(0, 1, 0))), false, 0, None),
+        (true, Some((PERF_LOAD, Mode::Fw(0x56))), None, false, 1, None),
+        (true, Some((PERF_LOAD, Mode::Unclean(2, 0, 1))), None, false, 1, Some(0xc0)),
+        (true, Some((PERF_LOAD, Mode::Unclean(0, 1, 0))), None, false, 1, Some(0xc0)),
+        (true, Some((PERF_LOAD, Mode::Silent)), None, false, 1, None),
+        (true, Some((VF_STATUS, Mode::Fw(0x56))), None, false, 2, None),
+        (true, Some((VF_STATUS, Mode::Unclean(2, 0, 1))), None, false, 2, None),
+        (true, Some((VF_STATUS, Mode::Unclean(0, 1, 0))), None, false, 2, None),
+        (true, None, None, true, 2, Some(0x209)),
     ] {
         runtime_case(693_750, |io| {
+            let unretired = matches!(fault, Some((PERF_LOAD, Mode::Silent) | (VF_STATUS, Mode::Unclean(0, 1, 0))));
             setup_clk_balance(io, 2);
-            if let Some((cmd, mode)) = fault {
-                io.cmd_mode = Some((cmd, 1, mode));
-            }
+            if status == Some(0) { io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom()))); }
+            io.cmd_mode = fault.map(|(cmd, mode)| (cmd, 1, mode));
             io.perf_mode = perf_fault;
+            io.bad_vf_curve = curve;
             POWER_BALANCE.set(enabled);
             POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
             let _ = start_up_to(io, 0);
             POWER_ACCEPTED.set(None);
             POWER_BALANCE.set(false);
-            assert!(perf_and_vf(io).is_empty(), "{enabled} {fault:x?} {perf_fault:x?}");
-            assert!(!*io.state.perf_loaded.borrow(), "{enabled} {fault:x?} {perf_fault:x?}");
-            assert!(stage27_perf().is_empty(), "{enabled} {fault:x?} {perf_fault:x?}");
-        });
-    }
-    // 3. PERF LOAD error (clean, private short, irregular, or silent) stops VF copy-out;
-    //    VF copy-out error or bad curve leaves perf_loaded false.
-    for (fault, bad_curve, want_cmds, want_st) in [
-        (Some((PERF_LOAD, Mode::Fw(0x56))), false, vec![PERF_LOAD], None),
-        (Some((PERF_LOAD, Mode::Unclean(2, 0, 1))), false, vec![PERF_LOAD], Some(0xc0)),
-        (Some((PERF_LOAD, Mode::Unclean(0, 1, 0))), false, vec![PERF_LOAD], Some(0xc0)),
-        (Some((PERF_LOAD, Mode::Silent)), false, vec![PERF_LOAD], None),
-        (Some((VF_STATUS, Mode::Fw(0x56))), false, vec![PERF_LOAD, VF_STATUS], None),
-        (Some((VF_STATUS, Mode::Unclean(2, 0, 1))), false, vec![PERF_LOAD, VF_STATUS], None),
-        (None, true, vec![PERF_LOAD, VF_STATUS], Some(0x209)),
-    ] {
-        runtime_case(693_750, |io| {
-            setup_clk_balance(io, 2);
-            io.bad_vf_curve = bad_curve;
-            if let Some((cmd, mode)) = fault {
-                io.cmd_mode = Some((cmd, 1, mode));
+            let sent: Vec<_> = io.posts.iter().map(|p| p.command).filter(|c| [PERF_LOAD, VF_STATUS].contains(c)).collect();
+            assert_eq!(sent, [PERF_LOAD, VF_STATUS][..count], "{enabled} {fault:x?} {perf_fault:x?} {curve}");
+            assert_eq!(*io.state.perf_loaded.borrow(), status == Some(0));
+            let logs: Vec<_> = POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 3).map(|l| (l.2, l.3)).collect());
+            assert_eq!(logs.len(), usize::from(count != 0));
+            if count != 0 {
+                assert!(status.map_or(logs[0].0 != 0, |st| logs[0].0 == st), "{logs:x?}");
             }
-            POWER_BALANCE.set(true);
-            POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
-            let _ = start_up_to(io, 0);
-            POWER_ACCEPTED.set(None);
-            POWER_BALANCE.set(false);
-            assert_eq!(perf_and_vf(io), want_cmds, "{fault:x?} {bad_curve}");
-            assert!(!*io.state.perf_loaded.borrow(), "{fault:x?} {bad_curve}");
-            let logs = stage27_perf();
-            assert_eq!(logs.len(), 1);
-            if let Some(st) = want_st {
-                assert_eq!(logs[0].0, st);
-            } else {
-                assert_ne!(logs[0].0, 0);
+            if status == Some(0) {
+                assert!(io.posts.iter().any(|p| p.command == [0x13, 0, 0x19, 1]));
+                assert!(!*io.state.replies_clean.borrow());
+                assert_eq!(logs, [(0, 693_750)]);
+                assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
+                assert!(!*io.state.perf_loaded.borrow());
+            }
+            if unretired {
+                let held = io.posts.iter().rev().find(|p| p.command == sent[count - 1]).unwrap().element as usize;
+                let bytes = io.surface[held..][..COMMAND_ELEMENT as usize].to_vec();
+                io.state.pmu_vbios.replace(Some(PmuVbios::with_fan()));
+                io.registers.fan_source = 0x0800_0000;
+                fan_on(io);
+                io.state.status_shape.replace(Some((1, 1)));
+                io.copy_out_power = vec![(0, 200_000)];
+                for tick in 1..=u64::from(ELEMENTS) {
+                    clock::NS.set(tick * S);
+                    assert_eq!(pmu_power_read(io), Some(200_000));
+                    assert_eq!(fan_rpm(io), Some(Ok(0x469)));
+                }
+                assert_eq!(io.surface[held..][..COMMAND_ELEMENT as usize], bytes);
+                assert_eq!(io.surface_held(FixedSurface::ClkVfPointStatus), count == 2);
             }
         });
     }

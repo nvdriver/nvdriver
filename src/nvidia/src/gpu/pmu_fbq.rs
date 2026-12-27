@@ -705,6 +705,8 @@ pub struct Transport {
     /// Firmware still owns that reservation until a late reply runs
     /// `_nv028653rm` / `_nv028656rm`.
     cancelled_mask: u64,
+    /// Unretired optional startup commands on the high queue (SD-219).
+    cancelled_startup: u64,
     /// Subset of cancelled sequence ids belonging to live `VOLT_SET_VOLTAGE`
     /// (`0x0e/0x02`) commands (stock divergence SD-36). Bit `i` is set only in
     /// `cancel_published` for a published `0x0e/0x02` request and cleared only
@@ -781,6 +783,7 @@ impl Default for Transport {
             irregular_messages: 0,
             pending: None,
             cancelled_mask: 0,
+            cancelled_startup: 0,
             cancelled_volt_set_mask: 0,
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
@@ -1014,11 +1017,11 @@ impl Transport {
         self.try_acquire_guarded(io, true, Self::has_unretired_voltage_mutation_or_rail_set)
     }
 
-    /// `Ok(NvStatus::OK)` once the PMU has answered every request that timed out: until its late
-    /// reply, such a request may still act. Like [`Self::try_acquire_fixed_surface`], it runs at
+    /// Guards low-queue monitor reads. Isolated startup commands keep all of
+    /// their reservations on the high queue (SD-219). This runs at
     /// most one service pass, and sends nothing.
     pub fn try_settle_timeouts<S: Io>(&mut self, io: &mut S) -> Result<NvStatus, NvStatus> {
-        self.try_acquire_guarded(io, false, |transport| transport.cancelled_mask != 0)
+        self.try_acquire_guarded(io, false, |t| t.cancelled_mask & !t.cancelled_startup != 0)
     }
 
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
@@ -1077,6 +1080,7 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
+        self.cancelled_startup = 0;
         self.cancelled_volt_set_mask = 0;
         self.fixed_surface_owners = u128::MAX;
         self.memory = None;
@@ -1500,6 +1504,15 @@ impl Transport {
         io: &mut S,
         out: &mut [u8; super::pmu_clk_vf_status::RM_WINDOW_BYTES],
     ) -> Result<(), NvStatus> {
+        self.read_gv100_vf_status_on(io, out, Queue::Low)
+    }
+
+    pub fn read_gv100_vf_status_on<S: Io>(
+        &mut self,
+        io: &mut S,
+        out: &mut [u8; super::pmu_clk_vf_status::RM_WINDOW_BYTES],
+        queue: Queue,
+    ) -> Result<(), NvStatus> {
         use super::pmu_clk_vf_status::{
             build_clk_vf_point_get_status_rpc, CLK_VF_POINT_STATUS_OFFSET, HEADER_BYTES,
         };
@@ -1507,7 +1520,7 @@ impl Transport {
         let mut request = build_clk_vf_point_get_status_rpc();
         let outcome = self.execute_with_scratch_outcome(
             io,
-            Queue::Low,
+            queue,
             &mut request,
             HEADER_BYTES,
             Some(FixedSurface::ClkVfPointStatus),
@@ -1652,6 +1665,9 @@ impl Transport {
         // (stock divergence SD-36).
         let live_voltage_set =
             request[1] == pmu_volt::UNIT_VOLT && request[2] == pmu_volt::FUNC_VOLT_SET_VOLTAGE;
+        let isolated_startup = queue == Queue::High
+            && (fixed_surface == Some(FixedSurface::ClkVfPointStatus)
+                || super::pmu_vfe::is_gv100_vfe_load(request));
         if self.voltage_authority_lost
             && Pending::is_mutating_voltage_command(live_voltage_set, fixed_surface)
         {
@@ -1753,7 +1769,7 @@ impl Transport {
         if let Some(pending) = self.pending.take() {
             *reply_copy = pending.reply_copy;
             if !pending.done {
-                self.cancel_published(pending);
+                self.cancel_published(pending, isolated_startup);
             }
         }
         let status = waited?;
@@ -1866,6 +1882,7 @@ impl Transport {
         let offset = self.cancelled_off_at(sequence)?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
+        self.cancelled_startup &= !bit;
         self.clear_fixed_surface_owner(sequence, &FixedSurface::RELEASE_BEFORE_RETIRE);
         Some(Slot::from_element_byte(element, offset))
     }
@@ -1882,7 +1899,7 @@ impl Transport {
     /// `_nv028625rm`: the sequence stays reserved and keeps its command
     /// memory and queue element. The mask bit and the two entries are stored
     /// together or not at all.
-    fn cancel_published(&mut self, pending: Pending) {
+    fn cancel_published(&mut self, pending: Pending, isolated_startup: bool) {
         let (Some(bit), Some(offset)) = (
             Self::cancelled_bit(pending.sequence),
             self.cancelled_off_slot_mut(pending.sequence),
@@ -1898,6 +1915,7 @@ impl Transport {
         };
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
+        self.cancelled_startup |= if isolated_startup { bit } else { 0 };
         if pending.live_voltage_set {
             self.cancelled_volt_set_mask |= bit;
         }
