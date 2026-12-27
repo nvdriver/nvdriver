@@ -5201,7 +5201,18 @@ impl<A: RmAlloc> Table<A> {
         let group_id = self.group(client, group_handle)?.id;
         let allow_shared_gr_reset = runlist != 0
             || !self.has_other_active_group_on_runlist(gpu, runlist, Some((client, group_handle)));
-
+        let gp107 = engine.uses_gp107_ramfc(gpu);
+        if gp107 {
+            // A GP107 group stops through the path that keeps each member's disable
+            // reference and retirement record until the stop is confirmed.
+            if self.rc_stop_group(engine, gpu, client, group_handle, group_id, runlist, true) {
+                if let Some(group) = self.group_mut(client, group_handle) {
+                    group.in_use = false;
+                    group.schedule_pending = false;
+                    group.compute_preemption_restore_pending = false;
+                }
+            }
+        } else {
         // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
         //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
         let mut needs_runlist_removal = false;
@@ -5315,17 +5326,6 @@ impl<A: RmAlloc> Table<A> {
             }
             group.schedule_pending = false;
         }
-
-        let gp107 = engine.uses_gp107_ramfc(gpu);
-        if self.rc_stop_group(engine, gpu, client, group_handle, group_id, runlist, gp107) {
-            if let Some(group) = self.group_mut(client, group_handle) {
-                group.in_use = false;
-                group.schedule_pending = false;
-                group.compute_preemption_restore_pending = false;
-            }
-            if !gp107 {
-                let _ = self.submit_runlist(engine, gpu, runlist);
-            }
         }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.

@@ -6635,10 +6635,6 @@ impl<A: RmAlloc> Table<A> {
         let slot = obj_slot?;
         let removed = self.objects[slot]?;
         self.obj_index.remove(client, handle, slot);
-        if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
-            self.backing_index.remove(k0, k1, slot);
-            self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
-        }
         if !self.dma_refs_disabled && slot < self.dma_refs.len() {
             self.dma_refs[slot] = 0;
         }
@@ -6656,6 +6652,10 @@ impl<A: RmAlloc> Table<A> {
             retained.handle = 0;
             self.obj_index.insert(0, 0, slot);
             return Some(removed);
+        }
+        if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
+            self.backing_index.remove(k0, k1, slot);
+            self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
         }
         self.objects.clear_slot(slot)?;
         self.video_cache_on_remove(removed.gpu, removed.backing);
