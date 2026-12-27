@@ -259,6 +259,8 @@ mod tests {
         write_len: usize,
         access_reads: usize,
         countdown_reads: usize,
+        disabled_reads: usize,
+        total_calls: usize,
         diagnostics: [Option<Diagnostic>; 4],
         diag_len: usize,
     }
@@ -283,6 +285,8 @@ mod tests {
                 write_len: 0,
                 access_reads: 0,
                 countdown_reads: 0,
+                disabled_reads: 0,
+                total_calls: 0,
                 diagnostics: [None; 4],
                 diag_len: 0,
             }
@@ -291,20 +295,25 @@ mod tests {
 
     impl Io for MockIo {
         fn disabled_24c(&mut self) -> Result<u8, NvStatus> {
+            self.total_calls += 1;
+            self.disabled_reads += 1;
             Ok(self.disabled)
         }
 
         fn countdown_248(&mut self) -> Result<u8, NvStatus> {
+            self.total_calls += 1;
             self.countdown_reads += 1;
             Ok(self.countdown)
         }
 
         fn gpu_access_state_908(&mut self) -> Result<u32, NvStatus> {
+            self.total_calls += 1;
             self.access_reads += 1;
             Ok(self.access_908)
         }
 
         fn write_timer(&mut self, offset: u32, value: u32, flags: u64) -> Result<(), NvStatus> {
+            self.total_calls += 1;
             let attempt = self.write_len + 1;
             if self.fail_write_at == Some(attempt) {
                 return Err(NvStatus(0x40));
@@ -315,6 +324,7 @@ mod tests {
         }
 
         fn read_time_flags0(&mut self) -> Result<TimeRead, NvStatus> {
+            self.total_calls += 1;
             let sample = TimeRead {
                 value: self.times[self.time_pos].value,
                 status: self.times[self.time_pos].status,
@@ -324,12 +334,14 @@ mod tests {
         }
 
         fn alarm_pending_flags0(&mut self) -> Result<u8, NvStatus> {
+            self.total_calls += 1;
             let val = self.pendings[self.pending_pos];
             self.pending_pos += 1;
             Ok(val)
         }
 
         fn diagnostic(&mut self, diagnostic: Diagnostic) -> Result<(), NvStatus> {
+            self.total_calls += 1;
             self.diagnostics[self.diag_len] = Some(diagnostic);
             self.diag_len += 1;
             Ok(())
@@ -430,24 +442,32 @@ mod tests {
 
         // Quarantined state rejects all entrypoints without touching io.
         io.fail_write_at = None;
+        let calls_before = io.total_calls;
+        assert_eq!(calls_before, 1);
         assert_eq!(
             program_alarm(&mut io, &mut state, 500, 0).err(),
             Some(NvStatus(0x40))
         );
+        assert_eq!(io.total_calls, calls_before);
         assert_eq!(
             program_countdown(&mut io, &mut state, 500, 0),
             Err(NvStatus(0x40))
         );
+        assert_eq!(io.total_calls, calls_before);
         assert_eq!(
             schedule(&mut io, &mut state, 500).err(),
             Some(NvStatus(0x40))
         );
+        assert_eq!(io.total_calls, calls_before);
         assert_eq!(io.write_len, 0);
+        assert_eq!(io.access_reads, 0);
+        assert_eq!(io.countdown_reads, 0);
+        assert_eq!(io.disabled_reads, 0);
     }
 
     #[test]
     fn schedule_routes_disabled_alarm_and_countdown_with_wrapping_delta_and_error_recording() {
-        // Disabled branch skips countdown_248 and register writes.
+        // Disabled branch reads disabled_24c once and skips countdown_248 and register writes.
         let mut io = MockIo::new();
         io.disabled = 1;
         let mut state = State::from_owner();
@@ -455,8 +475,10 @@ mod tests {
         assert_eq!(r.branch, Branch::Disabled);
         assert_eq!(r.ignored_dispatch_status, None);
         assert_eq!(r.ignored_time_status, None);
+        assert_eq!(io.disabled_reads, 1);
         assert_eq!(io.countdown_reads, 0);
         assert_eq!(io.write_len, 0);
+        assert_eq!(io.total_calls, 1);
 
         // Alarm branch records ignored dispatch and time statuses.
         let mut io = MockIo::new();
