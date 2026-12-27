@@ -363,11 +363,9 @@ pub trait Io {
     ) -> Result<(), NvStatus> {
         let mut element = [0u8; COMMAND_ELEMENT as usize];
         let end = header.len() + request.len();
-        element[..header.len()].copy_from_slice(header);
-        element
-            .get_mut(header.len()..end)
-            .ok_or(INVALID_STATE)?
-            .copy_from_slice(request);
+        crate::le::idx::copy(&mut element[..header.len()], header);
+        let dst = element.get_mut(header.len()..end).ok_or(INVALID_STATE)?;
+        crate::le::idx::copy(dst, request);
         self.surface_write(offset, &element)
     }
     /// KernelBus+4a8 with argument 3 after a command element was written.
@@ -502,9 +500,9 @@ pub fn command_header_with_scratch(
         return None;
     }
     let mut element = [0u8; REQUEST_OFFSET as usize];
-    element[..4].copy_from_slice(&index.to_le_bytes());
-    element[4..6].copy_from_slice(&(heap_bytes as u16).to_le_bytes());
-    element[6..8].copy_from_slice(&heap_offset.to_le_bytes());
+    crate::le::idx::put_u32(&mut element, 0, index);
+    crate::le::idx::put_u16(&mut element, 4, heap_bytes as u16);
+    crate::le::idx::put_u16(&mut element, 6, heap_offset);
     // The 12-byte command: unit, size, control flags, sequence; flags byte of
     // the request; the request's address in command memory.
     element[8] = request[1];
@@ -512,7 +510,7 @@ pub fn command_header_with_scratch(
     element[0xa] = 1;
     element[0xb] = sequence;
     element[0xd] = request[0];
-    element[0x10..0x14].copy_from_slice(&(u32::from(heap_offset) + REQUEST_OFFSET).to_le_bytes());
+    crate::le::idx::put_u32(&mut element, 0x10, u32::from(heap_offset) + REQUEST_OFFSET);
     Some((element, heap_bytes as u16))
 }
 
@@ -526,9 +524,11 @@ pub fn command_element(
 ) -> Option<([u8; COMMAND_ELEMENT as usize], u16)> {
     let (header, heap_bytes) = command_header(index, heap_offset, sequence, request)?;
     let mut element = [0u8; COMMAND_ELEMENT as usize];
-    element[..REQUEST_OFFSET as usize].copy_from_slice(&header);
-    element[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()]
-        .copy_from_slice(request);
+    crate::le::idx::copy(&mut element[..REQUEST_OFFSET as usize], &header);
+    crate::le::idx::copy(
+        &mut element[REQUEST_OFFSET as usize..REQUEST_OFFSET as usize + request.len()],
+        request,
+    );
     Some((element, heap_bytes))
 }
 
@@ -537,8 +537,8 @@ pub fn region_request(region: u32, offset: u32) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];
     request[1] = UNIT_ACR;
     request[2] = ACR_FUNCTION_REGION;
-    request[0x10..0x14].copy_from_slice(&region.to_le_bytes());
-    request[0x14..0x18].copy_from_slice(&offset.to_le_bytes());
+    crate::le::idx::put_u32(&mut request, 0x10, region);
+    crate::le::idx::put_u32(&mut request, 0x14, offset);
     request
 }
 
@@ -547,7 +547,7 @@ pub fn bootstrap_request(falcon: u32, reset: bool) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];
     request[1] = UNIT_ACR;
     request[2] = ACR_FUNCTION_BOOTSTRAP;
-    request[0x10..0x14].copy_from_slice(&falcon.to_le_bytes());
+    crate::le::idx::put_u32(&mut request, 0x10, falcon);
     request[0x14] = u8::from(reset);
     request
 }
@@ -1115,7 +1115,7 @@ impl Transport {
         }
         let mut bytes = [0u8; INIT_MESSAGE_BYTES];
         io.surface_read(MSGQ_OFFSET, &mut bytes)?;
-        self.message[..INIT_MESSAGE_BYTES].copy_from_slice(&bytes);
+        crate::le::idx::copy(&mut self.message[..INIT_MESSAGE_BYTES], &bytes);
         let Some(message) = InitMessage::parse(&bytes) else {
             return Ok(INVALID_STATE);
         };
