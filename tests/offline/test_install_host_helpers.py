@@ -85,6 +85,28 @@ stat() {
                 ["stale", "ok", "ok"],
             )
 
+    def test_effective_dev_rule_precedence_matches_dev_mode_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            etc = Path(tmp) / "etc"
+            run = Path(tmp) / "run"
+            etc.mkdir()
+            run.mkdir()
+            etc_rule = etc / "62-nvdriver-dev.rules"
+            run_rule = run / "62-nvdriver-dev.rules"
+            stale = 'SUBSYSTEM=="drm", DRIVERS=="nvidia_rs", MODE:="0600"\n'
+            current = (ROOT / "packaging/arch/62-nvdriver-dev.rules").read_text()
+            code = 'if nvdriver_check_dev_rules "$1" "$2"; then echo accepted; else echo refused; fi'
+            self.assertEqual(self.run_policy(code, etc, run), ["accepted"])
+            # A stale /run rule is effective until dev_mode.sh on installs /etc.
+            run_rule.write_text(stale)
+            self.assertEqual(self.run_policy(code, etc, run), ["refused"])
+            etc_rule.write_text(current)
+            self.assertEqual(self.run_policy(code, etc, run), ["accepted"])
+            # The same filename in /etc shadows /run, including a stale /etc one.
+            run_rule.write_text(current)
+            etc_rule.write_text(stale)
+            self.assertEqual(self.run_policy(code, etc, run), ["refused"])
+
     def test_stock_persistenced_is_not_stopped_in_coexistence(self):
         self.assertEqual(self.run_policy(
             'nvdriver_stop_persistenced 0; echo "$PERSISTENCED_WAS_ACTIVE"'), ["0"])
@@ -346,8 +368,11 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
 
     def test_installer_checks_before_teardown_and_after_load(self):
         source = (ROOT / 'install.sh').read_text()
-        self.assertLess(source.index('nvdriver_guard_live_persistence '), source.index('nvdriver_configure_udev 0 '))
+        preflight = source.index('nvdriver_check_dev_rules')
+        self.assertLess(source.index('nvdriver_guard_live_persistence '), preflight)
+        self.assertLess(preflight, source.index('nvdriver_configure_udev 0 '))
         self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
+        self.assertIn('if [ "$CONFIGURE_UDEV" = "1" ]; then\n  nvdriver_check_dev_rules\nfi', source)
         early = source.index('nvdriver_configure_udev 0 ')
         self.assertLess(source.index('trap release_policy_lock EXIT', early), source.index('nvdriver_finish_udev commit', early))
         self.assertIn('nvdriver_effective_pci_target "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)

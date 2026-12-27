@@ -206,17 +206,39 @@ nvdriver_dev_rule_stale() {
     ! grep -Fq 'DRIVERS=="nvidia|nvidia_rs"' "$1" 2>/dev/null
 }
 
-nvdriver_configure_udev() {
-  local aliases="$1" rules="$2" retain="${3:-commit}" backup had_prior=0 digest prior_identity current_identity dev_rule
-  # The normal policy gives the private DRM render node mode 0666. An older
-  # development rule matches only "nvidia_rs", so it would miss nodes from an
-  # nvdriver registered as "nvidia" and leave them world-accessible.
-  for dev_rule in /etc/udev/rules.d/62-nvdriver-dev.rules /run/udev/rules.d/62-nvdriver-dev.rules; do
-    if nvdriver_dev_rule_stale "$dev_rule"; then
-      echo "ABORT: installed development rule $dev_rule matches only nvidia_rs; run: sh tools/dev_mode.sh on" >&2
-      return 1
+# udev(7): rules files with identical filenames replace each other; /etc has
+# higher priority than /run. Only the effective file can apply to new nodes.
+nvdriver_dev_rule_effective() {
+  local etc="${1:-/etc/udev/rules.d}" run="${2:-/run/udev/rules.d}" rule
+  for rule in "$etc/62-nvdriver-dev.rules" "$run/62-nvdriver-dev.rules"; do
+    if [ -e "$rule" ] || [ -L "$rule" ]; then
+      printf '%s\n' "$rule"
+      return 0
     fi
   done
+  return 1
+}
+
+# The normal policy gives the private DRM render node mode 0666. An older
+# development rule matches only "nvidia_rs", so it would miss nodes from an
+# nvdriver registered as "nvidia" and leave them world-accessible.
+nvdriver_check_dev_rules() {
+  local etc="${1:-/etc/udev/rules.d}" run="${2:-/run/udev/rules.d}" rule
+  rule=$(nvdriver_dev_rule_effective "$etc" "$run") || return 0
+  if nvdriver_dev_rule_stale "$rule"; then
+    if [ "$rule" = "$run/62-nvdriver-dev.rules" ]; then
+      echo "ABORT: effective development rule $rule matches only nvidia_rs; run: sh tools/dev_mode.sh on (installs /etc/udev/rules.d/62-nvdriver-dev.rules, which overrides /run)" >&2
+    else
+      echo "ABORT: effective development rule $rule matches only nvidia_rs; run: sh tools/dev_mode.sh on" >&2
+    fi
+    return 1
+  fi
+  return 0
+}
+
+nvdriver_configure_udev() {
+  local aliases="$1" rules="$2" retain="${3:-commit}" backup had_prior=0 digest prior_identity current_identity
+  nvdriver_check_dev_rules || return 1
   # Respect administrator masks and custom symlinks. Never activate rules
   # by replacing a symlink (including /dev/null) with a regular file.
   if sudo test -L "$rules"; then
