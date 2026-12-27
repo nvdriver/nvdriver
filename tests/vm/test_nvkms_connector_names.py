@@ -206,7 +206,7 @@ class ConnectorNamesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
             subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
-                           input="\n".join(parts), text=True, check=True)
+                           input="\n".join(parts), text=True, check=True, timeout=60)
             run_probe(probe, "connector_ordinal_and_display_name", cwd=tmp)
 
 
