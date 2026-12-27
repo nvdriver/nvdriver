@@ -1123,7 +1123,7 @@ def render_rust(cases: list[dict], results: list[dict], ranges: dict[str, tuple[
         "pub static VECTORS: &[CeVector] = &[",
     ])
 
-    for c, r in zip(cases, results, strict=True):
+    for c, r in zip(cases, results):  # noqa: B905 (Python 3.9)
         out.append("    CeVector {")
         out.append(
             f"        fn_id: {c['fn_id']}, label: {c['label']!r}, err_kind: {r['err_kind']}, asserted: {str(r['asserted']).lower()},"
