@@ -3564,10 +3564,8 @@ fn fan_group_status_reports_post_ack_receive_error() {
     let out =
         transport.execute_with_scratch_outcome(&mut model, Queue::Low, &mut rpc, 0x70, surface);
     let lost = crate::gpu::stage::GPU_IS_LOST;
-    assert_eq!(
-        out,
-        outcome_of(Err(lost), true, ReplyCopy::CallerFull, false)
-    );
+    let expected = outcome_of(Err(lost), true, ReplyCopy::CallerFull, false);
+    assert_eq!(out, expected);
     let reply = classify_pmu_fan_load_reply(out, transport.has_failed());
     assert_eq!(reply, PmuFanLoadReply::Uncertain(0x8000_0000 | lost.0));
 }
@@ -4497,10 +4495,8 @@ mod fan_session_tests {
                     assert_eq!(session.unload_pmu_fan(&mut transport, &mut io), Err(code));
                 }
                 assert_eq!(session_tuple(&session, &transport, &io), HELD_UNCERTAIN);
-                assert_eq!(
-                    (transport.irregular_messages, transport.cancelled_mask),
-                    (0, 0)
-                );
+                assert_eq!(transport.irregular_messages, 0);
+                assert_eq!(transport.cancelled_mask, 0);
                 assert!(transport.pending.is_none());
             }
         }

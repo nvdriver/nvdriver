@@ -1477,16 +1477,16 @@ impl Transport {
         status
     }
 
-    /// One pass inside `poll_inner`: keep validated Falcon halts, late cancelled
-    /// retirement errors, and IRQ-service errors (including any gated receive
-    /// error that skipped `IRQSCLR` or a failed `IRQSCLR` write) visible; let
-    /// later MSGQ errors yield only to a settled command on the ungated receive
-    /// path.
+    fn pending_settled(&self) -> bool {
+        self.pending.is_some_and(|pending| pending.settled)
+    }
+
+    /// A settled command can suppress only later ungated MSGQ errors.
     fn poll_pass<S: Io>(&mut self, io: &mut S, scratch: &mut [u8]) -> Result<(), NvStatus> {
         self.pass_halt_err = None;
         self.pass_receive_err = false;
         let res = self.pass(io, scratch);
-        let settled = self.pending.is_some_and(|pending| pending.settled);
+        let settled = self.pending_settled();
         if let Some(err) = self.pass_halt_err.take() {
             return Err(res.err().filter(|_| !settled).unwrap_or(err));
         }
@@ -1814,9 +1814,8 @@ impl Transport {
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
         // shorter buffer.
-        let waited = self.poll(io, REPLY_CHECK_LINE, request, &mut timeout, |transport| {
-            transport.pending.is_some_and(|pending| pending.settled)
-        });
+        let settled = Self::pending_settled;
+        let waited = self.poll(io, REPLY_CHECK_LINE, request, &mut timeout, settled);
         // `_nv028625rm` (0x5726f2): phase = 3, DMEM kept. `_nv052441rm`
         // (0xa07258) returns 0x65 without a transport-wide failed flag.
         // An `Err` exit with the reply still outstanding is cancelled the
