@@ -384,6 +384,11 @@ GPU bring-up issue form, or include the result in a field report PR.
   requires `--module-cycle --yes` and root.
 - Exit codes are `0` for success, `1` for an error or an unsuccessful capture,
   `2` for invalid CLI usage, and `130` for an interrupted capture.
+  A worker can fail after recording samples, for example during the greedy
+  completion after measuring token rates. The report keeps those measurements
+  as partial. They cannot make a capture pass on their own. An independent
+  successful test can still count, and a staging cleanup warning alone does
+  not invalidate samples.
 - `run` writes the raw capture to `driver-bench.json` unless you pass `--out`.
   `report` writes the scrubbed `result.json` in `--out-dir` (current directory
   by default).

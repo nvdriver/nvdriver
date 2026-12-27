@@ -759,7 +759,6 @@ fn retry_gv100_irq_drain(
     }
     Err(last_err)
 }
-
 /// Checked `RegisterIo` adapter over a raw PCI handle used by `LiveIrqContext::thread_service`
 /// without borrowing `LiveEngine`.
 struct IrqCheckedIo<'a>(*mut c_void, Option<&'a SmErrors>);
@@ -1068,11 +1067,16 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         if pci.is_null() || active == 0 {
             return -5;
         }
-        let mut irq_io = IrqTopIo(pci);
-        let _ = irq_io.write32(XVE_EOI, 0);
-        let _ = irq_io.write32(PMC_INTR_EN_SET_0, active);
-        irq.armed.store(true, Ordering::SeqCst);
-        0
+        let mut rc = nv_rs_pci_write32_irq(pci, u64::from(XVE_EOI), 0);
+        if rc == 0 {
+            rc = nv_rs_pci_write32_irq(pci, u64::from(PMC_INTR_EN_SET_0), active);
+        }
+        irq.armed.store(rc == 0, Ordering::SeqCst);
+        if rc != 0 {
+            // A complete refresh may already have enabled the stall sources.
+            let _ = StormGuardedServicer::mask_stall(&mut IrqTopIo(pci), active);
+        }
+        rc
     }
 }
 
@@ -15905,6 +15909,20 @@ mod tests {
         assert_eq!(ctx.stuck_mask.load(Ordering::Acquire), 0);
         LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
         eng.disarm_pgraph_irq();
+        drop(mock);
+        let irq = Gv100Irq::new(0);
+        let ctx = &GV100_IRQ;
+        for (fail, prior, active) in [(set_reg, 0, PMC_BIT_PGRAPH), (u64::from(XVE_EOI), 0, PMC_BIT_PGRAPH), (set_reg, both, both), (0, 0, PMC_BIT_PGRAPH)] {
+            ctx.armed.store(false, Ordering::SeqCst);
+            ctx.active_mask.store(active, Ordering::Release);
+            ctx.stuck_mask.store(both ^ active, Ordering::Release);
+            irq.pfifo(|p| p.enabled[0] = prior);
+            FAILED_WRITE.store(fail, Ordering::Relaxed);
+            // SAFETY: the bound fixture pins the callback context and its PCI model.
+            let rc = unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) };
+            let state = (rc, ctx.armed.load(Ordering::Acquire), irq.pfifo(|p| p.enabled[0]));
+            assert_eq!(state, if fail == 0 { (0, true, active) } else { (-19, false, 0) });
+        }
     }
 
     /// The stall service in the interrupt thread and the polled acknowledgements of a GV100 leave bit 31 to the

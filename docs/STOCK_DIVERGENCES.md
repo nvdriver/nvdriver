@@ -3566,7 +3566,8 @@ Existing entries keep their original numbers.
   One stock `_nv032696rm` branch reads `0x400100` and acknowledges bit 6 at `0x65c86a–0x65c89c`.
   Quiesced refresh checks the shared mask, then tries the drain up to six times with 50 µs between attempts.
   A failed shared mask or six failed service attempts leave no stall sources active. A quiet PMC can still permit
-  rearm after the 64-iteration cap. After a partial refresh the IRQ callback rearms only the remaining active sources.
+  rearm after the 64-iteration cap. The IRQ callback rearms only active sources. Refused writes leave stall unarmed and
+  the callback attempts to clear the active stall mask.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
   would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
@@ -3652,6 +3653,12 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a GP104 VBIOS uses a non-32-bit, indexed, or VGA virtual-register descriptor in BIT `V` and `gp104_ram_type` returns `NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`read_strap`), comment `stock divergence SD-3222`.
 - **Status:** open.
+
+### SD-3368: GP104 startup framebuffer probe omits stock JTAG-asserted diagnostic log
+
+- **Stock:** 580.178.04 `_nv029045rm` logs an assertion (`0x8e`) when `0x1373a0` bit 3 is clear (JTAG asserted) during fuse reads and continues reading the fuse.
+- **nvdriver:** `DevinitIo::jtag_asserted` returns `Ok(())` without emitting a diagnostic note because `DevinitIo` wraps only `LockedGpuRegisters` and carries no `Notes` sink. **Why:** Keeps `DevinitIo` lightweight across all devinit/PMU callers while preserving stock's non-fatal fuse-read continuation. **Stock's likely reason:** Stock logs the assertion through its global `NV_PRINTF`/assertion sink to aid bring-up diagnostics while continuing the fuse read. **Suspect it when:** a GP104 with JTAG asserted boots through `gp104_framebuffer_facts` without logging a `0x8e` diagnostic note.
+- **Code:** `src/nvidia/kernel/devinit_bringup.rs` (`DevinitIo::jtag_asserted`), comment `stock divergence SD-3368`. **Status:** open.
 
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
 

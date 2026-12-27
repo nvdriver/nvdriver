@@ -367,6 +367,37 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(data["metrics"]["init_us"]["stats"]["median"], 10)
         self.assertEqual(data["driver"]["persistence_mode"], "enabled")
 
+    def test_failed_llm_worker_keeps_rates_but_cannot_pass_a_capture(self):
+        driver = capture("nvidia", {})["driver"]
+        rates = [{"llm": {"sample": ["pp512_tps", 200]}}, {"llm": {"sample": ["tg128_tps", 20]}}]
+        failed = [{"error": bench.error("llm_failed", "completion", "llm")}]
+        cleanup = [{"llm": {"output_sha256": "a" * 64}},
+                   {"cleanup_error": bench.error(errno.EACCES, "llm_cuda", "cleanup")}]
+        for tail, extra, rc, complete, partial in (
+            (failed, [], 1, 0, 2),
+            (failed, ["--only", "event"], 0, 1, 2),
+            (cleanup, [], 0, 2, 0),
+        ):
+            events = {"identity": [{"identity": driver}], "llm_cuda": rates + tail,
+                      "event": [{"trial": {"empty_stream_event_sync_us": samples([10])[0]}}]}
+            with (self.subTest(tail=tail, extra=extra), tempfile.TemporaryDirectory() as tmp,
+                  patch.object(bench, "driver_identity", return_value=driver.copy()),
+                  patch.object(bench, "preflight", return_value=None),
+                  patch.object(bench, "check_health", return_value=None),
+                  patch.object(bench, "persistence_mode", return_value="unknown"),
+                  patch.object(bench, "execute_worker", side_effect=lambda _, case, reps: events[case]),
+                  redirect_stdout(io.StringIO())):
+                path = Path(tmp) / "capture.json"
+                result = bench.main(["run", "--only", "llm", "--reps", "1", "--offline",
+                                     "--out", str(path), *extra])
+                report = json.loads(path.read_text())
+                self.assertEqual(report["metrics"]["llm_cuda_tg128_tps"]["stats"]["median"], 20)
+                self.assertEqual(result, rc)
+                self.assertIs(report["passed"], rc == 0)
+                table = bench.render_tables(report)
+                self.assertIn(f"{complete} complete / {partial} partial /", table)
+                self.assertEqual(table.count("(worker failed)"), partial)
+
     def test_interrupt_saves_partial_json(self):
         driver = capture("nvidia", {})["driver"]
         event = {"trial": {"init_us": samples([100])[0], "init_first_context_us": samples([300])[0]}}

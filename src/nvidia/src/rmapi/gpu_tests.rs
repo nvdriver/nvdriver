@@ -40991,3 +40991,81 @@ fn perf_boost_validates_cmd_and_duration_like_stock_580() {
     // Direct helper short-buffer guard -> INVALID_PARAM_STRUCT (0x3a).
     assert_eq!(perf_boost(&[0u8; 7]), status::INVALID_PARAM_STRUCT);
 }
+
+#[test]
+fn publish_gp104_fb_geometry_updates_topology_and_preserves_ecc_masks() {
+    use crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
+
+    let gp104_geo = Gp104FramebufferGeometry {
+        bus_width_bits: 256,
+        fbp_count: 4,
+        fbp_mask: 0xf,
+        l2_bytes: 2 * 1024 * 1024,
+        ltc_count: 8,
+        lts_count: 16,
+    };
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    // Starting from None populates fb_geo and total_l2_bytes directly.
+    facts.publish_gp104_fb_geometry(8, gp104_geo);
+    let published = facts.fb_geo.expect("fb_geo populated");
+    assert_eq!(published.bus_width, 256);
+    assert_eq!(published.ram_type, 8);
+    assert_eq!(published.fbp_count, 4);
+    assert_eq!(published.fbp_mask, 0xf);
+    assert_eq!(published.l2_cache_bytes, 2 * 1024 * 1024);
+    assert_eq!(published.ltc_count, 8);
+    assert_eq!(published.lts_count, 16);
+    assert_eq!(published.partition_mask, 0);
+    assert_eq!(published.active_subp_mask, 0);
+    assert_eq!(facts.props.l2_cache.total_l2_bytes, 2 * 1024 * 1024);
+
+    // When publish_fb_geo already decoded partition_mask and active_subp_mask,
+    // publish_gp104_fb_geometry overrides the GP104 geometry/RAM type while preserving both masks.
+    facts.publish_fb_geo(
+        FbGeometry {
+            bus_width: 192,
+            ram_type: 1,
+            fbp_count: 3,
+            fbp_mask: 0x7,
+            partition_mask: 0xf,
+            l2_cache_bytes: 1024 * 1024,
+            ltc_count: 6,
+            lts_count: 12,
+            active_subp_mask: 0xff,
+        },
+        0x3ff,
+    );
+    facts.publish_gp104_fb_geometry(8, gp104_geo);
+    let merged = facts.fb_geo.expect("fb_geo preserved");
+    assert_eq!(merged.bus_width, 256);
+    assert_eq!(merged.ram_type, 8);
+    assert_eq!(merged.fbp_count, 4);
+    assert_eq!(merged.fbp_mask, 0xf);
+    assert_eq!(merged.partition_mask, 0xf);
+    assert_eq!(merged.active_subp_mask, 0xff);
+    assert_eq!(merged.l2_cache_bytes, 2 * 1024 * 1024);
+    assert_eq!(facts.props.l2_cache.total_l2_bytes, 2 * 1024 * 1024);
+    assert_eq!(facts.fb_words, 0x3ff);
+
+    // When full fb_geo decoding failed (fb_geo is None) but fuse-only ECC decoding recorded
+    // a non-contiguous physical mask (e.g. OPT_FBIO=2 -> phys 0, 2, 3 -> subp 0xf3),
+    // publish_gp104_fb_geometry preserves both physical masks instead of publishing zeroes
+    // that would let known_live_ecc_subp_mask infer a contiguous 0x3f mask from bus_width.
+    let mut fuse_only = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    fuse_only.ecc_active_subp_mask = Some(0xf3);
+    fuse_only.publish_gp104_fb_geometry(
+        8,
+        Gp104FramebufferGeometry {
+            bus_width_bits: 192,
+            fbp_count: 3,
+            fbp_mask: 0xd,
+            l2_bytes: 1536 * 1024,
+            ltc_count: 6,
+            lts_count: 12,
+        },
+    );
+    let preserved = fuse_only.fb_geo.expect("fb_geo populated from GP104");
+    assert_eq!(preserved.active_subp_mask, 0xf3);
+    assert_eq!(preserved.partition_mask, 0xd);
+    assert_eq!(fuse_only.known_live_ecc_subp_mask(), Some(0xf3));
+}
