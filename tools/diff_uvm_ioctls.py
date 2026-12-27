@@ -44,17 +44,22 @@ def _run_bounded(cmd: list[str], *, timeout: int, check: bool = False) -> subpro
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
             try:
                 os.killpg(proc.pid, sig)
             except ProcessLookupError:
                 pass
             try:
-                proc.communicate(timeout=grace)
+                proc.wait(timeout=grace)
                 break
             except subprocess.TimeoutExpired:
                 continue
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        if proc.poll() is None:
+            proc.wait()
         raise
     result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     if check and result.returncode != 0:
