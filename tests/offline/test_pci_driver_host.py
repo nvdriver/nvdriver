@@ -569,6 +569,7 @@ static int mock_owner_remove_calls = 0;
 static int mock_owner_unreg_open_calls = 0;
 static bool mock_worker_stop_ok = true;
 static int mock_worker_stop_bounded_calls = 0;
+static struct nv_rs_gpu_owner *mock_worker_stop_bounded_last_owner = NULL;
 static unsigned int mock_worker_stop_bounded_last_ms = 0;
 static int mock_worker_stop_bounded_seq = 0;
 static bool mock_wait_diag_ok = true;
@@ -614,8 +615,8 @@ bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned in
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { (void)o; return 0; }
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int ms)
 {
-    (void)o;
     mock_worker_stop_bounded_calls++;
+    mock_worker_stop_bounded_last_owner = o;
     mock_worker_stop_bounded_last_ms = ms;
     mock_worker_stop_bounded_seq = ++mock_event_seq;
     return mock_worker_stop_ok;
@@ -812,13 +813,16 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_modeset_unreg_calls = 0;
     mock_modeset_unreg_seq = 0;
     mock_worker_stop_bounded_calls = 0;
+    mock_worker_stop_bounded_last_owner = NULL;
     mock_worker_stop_bounded_last_ms = 0;
     mock_worker_stop_bounded_seq = 0;
     mock_clear_master_calls = 0;
     mock_clear_master_seq = 0;
     mock_registered_driver->shutdown(&pdev);
     assert(mock_modeset_unreg_calls == 1);
-    assert(mock_worker_stop_bounded_calls == 1 && mock_worker_stop_bounded_last_ms == 3000u);
+    assert(mock_worker_stop_bounded_calls == 1 &&
+           mock_worker_stop_bounded_last_owner == &mock_owner &&
+           mock_worker_stop_bounded_last_ms == 3000u);
     assert(!pdev.bus_master && mock_clear_master_calls == 1);
     assert(mock_modeset_unreg_seq < mock_worker_stop_bounded_seq);
     assert(mock_worker_stop_bounded_seq < mock_clear_master_seq);
@@ -886,7 +890,9 @@ static void test_aer_recovery(void)
     assert(mock_owner.aer_recovering && !pdev.bus_master);
 
     mock_worker_stop_ok = false;
+    mock_worker_stop_bounded_last_owner = NULL;
     assert(eh->error_detected(&pdev, pci_channel_io_frozen) == PCI_ERS_RESULT_DISCONNECT);
+    assert(mock_worker_stop_bounded_last_owner == &mock_owner);
     mock_worker_stop_ok = true;
 
     mock_owner.diag_locked = true;
