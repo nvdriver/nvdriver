@@ -11999,6 +11999,7 @@ mod tests {
             let mut bound = Bound {
                 classes: &mut node.classes,
                 gpus: &mut node.gpus,
+                nice: &mut node.gpu_nice,
                 os: &mut NoOs,
                 engine: &mut NoEngine,
                 nested: &mut [],
@@ -18070,6 +18071,7 @@ mod tests {
         fn destruct(&mut self, _: &nv_rs_core::rmapi::server::ObjectRef) {}
         fn control(
             &mut self,
+            _: &nv_rs_core::rmapi::server::Caller,
             _: &nv_rs_core::rmapi::server::ObjectRef,
             _: &nv_rs_core::rmapi::control_table::ControlMethod,
             _: &mut [u8],
