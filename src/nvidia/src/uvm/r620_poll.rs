@@ -204,10 +204,15 @@ mod tests {
             NextPoll::Short(SHORT_POLL_US).encode(),
             POLL_SHORT_FLAG | SHORT_POLL_US
         );
-        // High bit in Short payload is masked off during encode.
+        // High bit in Short payload is masked off during encode (re-applied as POLL_SHORT_FLAG).
         assert_eq!(
-            NextPoll::Short(u32::MAX).encode(),
-            POLL_SHORT_FLAG | (u32::MAX & !POLL_SHORT_FLAG)
+            NextPoll::Short(POLL_SHORT_FLAG | 0x42).encode(),
+            POLL_SHORT_FLAG | 0x42
+        );
+        assert_eq!(NextPoll::Short(u32::MAX).encode(), u32::MAX);
+        assert_eq!(
+            NextPoll::decode(NextPoll::Short(u32::MAX).encode()),
+            NextPoll::Short(!POLL_SHORT_FLAG)
         );
 
         assert_eq!(NextPoll::decode(0), NextPoll::Jiffy);
