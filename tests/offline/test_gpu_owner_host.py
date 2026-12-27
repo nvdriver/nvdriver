@@ -1079,7 +1079,7 @@ unsigned int crypto_shash_descsize(struct crypto_shash *tfm) { (void)tfm; return
 int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int len, u8 *out) {
     (void)desc;
     if (M.crypto_digest_err) {
-        memset(out, 0x55, 32);
+        memset(out, 0xa5, 32);
         return M.crypto_digest_err;
     }
     for (unsigned int i = 0; i < 32; i++)
