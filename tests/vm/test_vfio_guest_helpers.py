@@ -232,6 +232,71 @@ class TestVfioGuestHelpers(unittest.TestCase):
             self.assertIn("refusing to unbind 0000:01:00.0", str(ctx.exception))
             self.assertIn("proc", str(ctx.exception))
 
+    def test_system_seat_drm_holders_do_not_block_the_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dev = root / "dev"
+            proc = root / "proc"
+            sysfs = root / "sys"
+            (dev / "dri/by-path").mkdir(parents=True)
+            node0 = dev / "nvidia0"
+            ctl = dev / "nvidiactl"
+            for n in (node0, ctl):
+                n.write_bytes(b"")
+            card0 = dev / "dri/card0"
+            card0.write_bytes(b"")
+            (dev / "dri/by-path/pci-0000:01:00.0-card").symlink_to(card0)
+            g0 = proc / "driver/nvidia/gpus/0000:01:00.0"
+            g0.mkdir(parents=True)
+            (g0 / "information").write_text("Model: GPU0\nDevice Minor: \t 0\n")
+
+            def add_holder(pid: int, comm: str, node: Path) -> None:
+                fd_dir = proc / str(pid) / "fd"
+                fd_dir.mkdir(parents=True)
+                (fd_dir / "7").symlink_to(node)
+                (proc / str(pid) / "comm").write_text(comm + "\n")
+
+            # systemd (pid 1) and systemd-logind hold every DRM card for the life of the boot.
+            add_holder(1, "systemd", card0)
+            add_holder(1278, "systemd-logind", card0)
+            held: set[str] = {str(card0.resolve())}
+
+            def fake_fuser(cmd, **_kwargs):
+                cmd = shlex.split(cmd)
+                busy = [n for n in cmd[2:] if n in held]
+                if busy:
+                    return subprocess.CompletedProcess(cmd, 0, "", f"{busy[0]}: 1 1278")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            def gate():
+                vfio.check_no_active_gpu_clients(
+                    "0000:01:00.0", dev_root=dev, proc_root=proc, sys_root=sysfs
+                )
+
+            with (
+                mock.patch.object(vfio.os, "geteuid", return_value=0),
+                mock.patch.object(vfio, "sh", side_effect=fake_fuser),
+            ):
+                gate()  # seat managers on the DRM card only -> allowed
+
+                # A live client on the same card still refuses.
+                add_holder(4242, "python3", card0)
+                with self.assertRaisesRegex(RuntimeError, "refusing to unbind 0000:01:00.0"):
+                    gate()
+                shutil.rmtree(proc / "4242")
+
+                # A seat manager on /dev/nvidia0 is not a DRM card holder -> refuses.
+                add_holder(2, "systemd", node0)
+                held.add(str(node0.resolve()))
+                with self.assertRaisesRegex(RuntimeError, "refusing to unbind 0000:01:00.0"):
+                    gate()
+                held.discard(str(node0.resolve()))
+
+                # A holder that /proc cannot explain refuses: an invisible holder is never harmless.
+                shutil.rmtree(proc / "1")
+                with self.assertRaisesRegex(RuntimeError, "refusing to unbind 0000:01:00.0"):
+                    gate()
+
     def test_fuser_exit_1_is_clean_only_without_any_output(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             dev = Path(td) / "dev"
