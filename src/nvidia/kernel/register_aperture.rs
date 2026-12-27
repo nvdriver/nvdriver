@@ -77,6 +77,7 @@ impl Drop for RegisterAperture {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
 
