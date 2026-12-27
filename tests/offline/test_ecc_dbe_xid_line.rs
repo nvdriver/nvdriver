@@ -114,3 +114,32 @@ fn seeds_bracket_startup_without_masking_comparable_errors() {
     assert_eq!(XID.get(), (2, 1 | 1 << 2));
     assert_eq!(BACKOFF.get(), Some(HbmBackoffReason::EccDbe));
 }
+
+#[test]
+fn startup_seeds_preserve_independent_single_bit_and_double_bit_rises() {
+    use HbmBackoffReason::{EccDbe, EccSbe};
+    for (sec, ded, reason) in [(true, false, EccSbe), (false, true, EccDbe)] {
+        for (partition, before_raise, after_raise, first_poll) in
+            [(0, None, 9, 10), (2, Some(0), 1, 1)]
+        {
+            BACKOFF.set(None);
+            XID.set((0, 0));
+            TOTAL.set(u64::MAX);
+            let mut regs = LockedGpuRegisters { counts: [Some(0); 3], sec, ded };
+            let mut storage = MaybeUninit::uninit();
+            let history = init_hbm_ecc(&mut storage);
+            for count in [before_raise, Some(after_raise)] {
+                regs.counts[partition] = count;
+                poll_and_publish_ecc(&mut regs, history, true);
+                assert_eq!(TOTAL.get(), u64::from(count.unwrap_or(0)));
+                assert_eq!(BACKOFF.get(), None);
+                assert_eq!(XID.get(), (0, 0));
+            }
+
+            regs.counts[partition] = Some(first_poll);
+            report_hbm_ecc_backoff(&mut regs, history, 0x400, 78);
+            assert_eq!(BACKOFF.take(), Some(reason), "subpartition {partition}");
+            assert_eq!(XID.get(), if ded { (1, 1 << (2 * partition)) } else { (0, 0) });
+        }
+    }
+}
