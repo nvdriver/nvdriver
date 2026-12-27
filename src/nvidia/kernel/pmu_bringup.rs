@@ -3462,6 +3462,7 @@ fn run_runtime_engines(
                                                     nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                         tick_aux.wake_fallback_cap,
                                                     ),
+                                                    false,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
@@ -4915,6 +4916,7 @@ fn run_runtime_engines(
                                                     nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                         tick_aux.wake_fallback_cap,
                                                     ),
+                                                    false,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
