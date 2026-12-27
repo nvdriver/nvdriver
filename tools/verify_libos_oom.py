@@ -7,7 +7,11 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 
 CARGO_TIMEOUT = 300
 COMPILE_TIMEOUT = 120
@@ -34,7 +38,7 @@ def main():
              for name in ('append_oom_report', 'setup_oom_report')]
     code = ((zfb_heap[0] if uses_heap else '') + '\n' + logs[0] + '\nimpl Ga10xGsp {\n'
             + method[0] + '\n' + '\n'.join(m[0] for m in extra if m) + '\n}\n')
-    build = subprocess.run(
+    build = run_process_group(
         ['cargo', 'build', '--offline', '-p', 'nv-rs-core', '--message-format=json'],
         cwd=root,
         text=True,
@@ -57,7 +61,7 @@ def main():
         tmp = Path(tmp)
         (tmp / 'libos_oom_production.inc').write_text(code)
         (tmp / fixture.name).write_bytes(fixture.read_bytes())
-        subprocess.run(
+        run_process_group(
             [os.environ.get('RUSTC', 'rustc'), '--edition=2024', '-Dwarnings',
              *(['--cfg', 'zero_fb_heap'] if uses_heap else []),
              str(tmp / fixture.name), '--extern', 'nv_rs_core=' + str(rlib),
