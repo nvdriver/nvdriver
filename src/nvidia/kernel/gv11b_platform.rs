@@ -269,26 +269,29 @@ fn valid_opt_out<T>(out: *mut T) -> bool {
 
 /// # Safety
 /// If `bytes` is non-null and `len` is non-zero, `bytes` must point to `len`
-/// initialized, readable bytes valid for lifetime `'a`.
+/// initialized, readable bytes within a single allocated object that are not
+/// mutated for the entire lifetime `'a`.
 unsafe fn byte_slice<'a>(bytes: *const u8, len: usize) -> Option<&'a [u8]> {
     if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: Non-null and `0 < len <= isize::MAX` were verified above, and the
-    // caller's `# Safety` contract guarantees `len` readable initialized bytes.
+    // caller's `# Safety` contract guarantees `len` initialized, readable bytes
+    // within a single allocated object that remain immutable for `'a`.
     Some(unsafe { slice::from_raw_parts(bytes, len) })
 }
 
 /// # Safety
 /// If `bytes` is non-null and `len` is non-zero, `bytes` must point to `len`
-/// initialized, exclusively accessible writable bytes valid for lifetime `'a`.
+/// initialized, writable bytes within a single allocated object with exclusive
+/// access for the entire lifetime `'a`.
 unsafe fn byte_slice_mut<'a>(bytes: *mut u8, len: usize) -> Option<&'a mut [u8]> {
     if bytes.is_null() || len == 0 || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: Non-null and `0 < len <= isize::MAX` were verified above, and the
     // caller's `# Safety` contract guarantees exclusive access to `len`
-    // initialized writable bytes.
+    // initialized, writable bytes within a single allocated object for `'a`.
     Some(unsafe { slice::from_raw_parts_mut(bytes, len) })
 }
 
