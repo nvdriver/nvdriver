@@ -80,10 +80,13 @@ KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666"
 EOF
   fi
   cat <<'EOF'
-# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
+# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm. The PCI driver name
+# is "nvidia" when nvdriver owns it (else "nvidia_rs"), so match only those two
+# names, not the nvidia_rs_gv11b platform driver, and confirm the driver's module
+# target: a coexisting stock nvidia GPU keeps its own udev rules.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia|nvidia_rs", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia|nvidia_rs", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia|nvidia_rs", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
 }
 

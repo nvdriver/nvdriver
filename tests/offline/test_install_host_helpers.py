@@ -60,6 +60,13 @@ stat() {
         self.assertIn('MODE="0660"', drm_full[0])
         self.assertIn('MODE="0666"', drm_full[1])
         self.assertIn('TAG+="uaccess"', drm_full[2])
+        for line in drm_full:
+            # Only the two PCI driver names nvdriver can register; the
+            # nvidia_rs_gv11b platform driver must not match, and the module
+            # target still excludes a coexisting stock nvidia GPU.
+            self.assertIn('DRIVERS=="nvidia|nvidia_rs"', line)
+            self.assertIn('RESULT=="*/nvidia_rs"', line)
+            self.assertNotIn("nvidia*", line)
 
     def test_stock_persistenced_is_not_stopped_in_coexistence(self):
         self.assertEqual(self.run_policy(

@@ -361,10 +361,20 @@ echo "== unload =="
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 nvdriver_stop_persistenced "$UNLOAD_STOCK"
 nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
+pci_driver_dir=""
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+  pci_driver_dir=/sys/bus/pci/drivers/nvidia_rs
+elif [ -d /sys/bus/pci/drivers/nvidia ] &&
+     [ /sys/bus/pci/drivers/nvidia/module -ef /sys/module/nvidia_rs ]; then
+  pci_driver_dir=/sys/bus/pci/drivers/nvidia
+fi
+if [ -n "$pci_driver_dir" ]; then
+  for dev in "$pci_driver_dir"/*:*.*; do
     [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    # A shared "nvidia" driver directory can be re-registered by the stock
+    # driver after selection; confirm the module target at each write.
+    [ "$pci_driver_dir/module" -ef /sys/module/nvidia_rs ] || break
+    echo "$(basename "$dev")" | sudo tee "$pci_driver_dir/unbind" >/dev/null 2>&1 || true
   done
 fi
 if [ "$UNLOAD_STOCK" = "1" ]; then
