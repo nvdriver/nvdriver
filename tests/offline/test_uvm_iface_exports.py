@@ -81,7 +81,25 @@ int main(void)
 """
 
 
+def uvm_keep_symbols(makefile: str) -> set[str]:
+    # Collapse recipe continuations and ignore both full-line and shell comments.
+    recipes = "\n".join(line.partition("#")[0] for line in
+                        makefile.replace("\\\n", " ").splitlines() if line.startswith("\t"))
+    keep_lists = re.findall(r"\$\(foreach name,([^,]+),\s*-u nv_rs_\$\(name\)\)", recipes)
+    return {f"nv_rs_{name}" for keep in keep_lists for name in keep.split()
+            if name.startswith("uvm_iface_")}
+
+
 class UvmIfaceExportsTests(unittest.TestCase):
+    def test_only_active_linker_keep_entries_count(self):
+        sample = (
+            "# $(foreach name,uvm_iface_commented,-u nv_rs_$(name))\n"
+            "OTHER := uvm_iface_unrelated\n"
+            "\t$(LD) $(foreach name,uvm_iface_one \\\n"
+            "\tuvm_iface_two,-u nv_rs_$(name)) # uvm_iface_inline_comment\n"
+        )
+        self.assertEqual(uvm_keep_symbols(sample), {"nv_rs_uvm_iface_one", "nv_rs_uvm_iface_two"})
+
     def test_uvm_iface_symbol_parity_across_c_rust_and_makefile(self) -> None:
         c_src = UVM_EXPORTS_C.read_text(encoding="utf-8")
         rust_src = UVM_FFI_RS.read_text(encoding="utf-8")
@@ -95,7 +113,7 @@ class UvmIfaceExportsTests(unittest.TestCase):
                 rust_src,
             )
         )
-        mk_u = {"nv_rs_" + name for name in re.findall(r"\b(uvm_iface_\w+)\b", mk_src)}
+        mk_u = uvm_keep_symbols(mk_src)
 
         self.assertGreaterEqual(len(c_exports), 76)
         self.assertEqual(c_externs, c_exports, "C extern declarations and EXPORT_SYMBOL list diverged")
