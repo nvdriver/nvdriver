@@ -14,7 +14,6 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
         setup = json.loads((ROOT / ".agents/environment.json").read_text())["install"]
         self.assertNotIn("PIP_BREAK_SYSTEM_PACKAGES", setup)
         self.assertIn('SCARF_ANALYTICS=false npm install -g --prefix "$HOME/.local" gitnexus@1.6.3', setup)
-        self.assertIn("python3 -I -c 'import fcntl, json,", setup)
         start = setup.index('PIP_CONFIG_FILE=/dev/null python3 -I -m venv --upgrade "$PWD/target/agent-venv";')
         end = setup.index('; need_gitnexus=0;', start)
         fragment = setup[start:end]
@@ -66,7 +65,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
     def test_node_prerequisite_before_gitnexus_install(self):
         setup = json.loads((ROOT / ".agents/environment.json").read_text())["install"]
         start = setup.index("need_gitnexus=0;")
-        end = setup.index("; gn=", start)
+        end = setup.index('; if [ ! -d "/lib/modules/', start)
         fragment = setup[start:end]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -81,7 +80,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
                 '[ "$SCARF_ANALYTICS" = false ] || exit 99\n'
                 'printf "installed\\n" >> installs\n'
                 'mkdir -p "$HOME/.local/bin"\n'
-                'printf "#!/bin/sh\\n" > "$HOME/.local/bin/gitnexus"\n'
+                'printf "#!/bin/sh\\necho 1.6.3\\n" > "$HOME/.local/bin/gitnexus"\n'
                 'chmod +x "$HOME/.local/bin/gitnexus"\n'
             )
             npm.chmod(0o755)
@@ -98,6 +97,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
             self.assertEqual(run(1).returncode, 0)
             self.assertEqual(run(1).returncode, 0)
             self.assertEqual((root / "installs").read_text().splitlines(), ["installed"])
+            self.assertFalse((root / ".gemini").exists())
 
 
 if __name__ == "__main__":

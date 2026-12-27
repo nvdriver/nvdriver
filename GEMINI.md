@@ -20,4 +20,5 @@ Remote-agent and development-loop rules for Antigravity working in `nvdriver`. A
 
 4. **Always use `gitnexus`.**
    - Use `gitnexus` (via MCP tools if connected, or the `gitnexus` CLI) for codebase exploration, symbol lookup, call-chain tracing, blast-radius analysis (`impact`), and diff verification before making edits and before opening a PR.
+   - To enable the optional MCP integration, run `gemini mcp add --scope user gitnexus "$(command -v gitnexus)" mcp` after setup.
    - Check index freshness with `gitnexus status`. If `.gitnexus/` is absent or stale in a fresh sandbox, build/refresh it with `gitnexus analyze --index-only` (which preserves `AGENTS.md`/`CLAUDE.md` and respects `.gitnexusignore`) and reuse the warm index across iterations. Before running the final `detect_changes`, stage any new files (`git add` or `git add -N`), refresh the index with `gitnexus analyze --index-only`, and compare against the PR merge base (`gitnexus detect_changes --scope compare --base-ref "$(git merge-base origin/master HEAD)"`).
