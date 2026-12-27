@@ -473,10 +473,17 @@ The driver asks for the pack when it starts the card. If it had already started 
 
 With the pack installed, the first open also loads NVIDIA's signed ACR firmware into the card's PMU and starts it, and the driver does not reset the PMU afterwards. CUDA does not run with it either. Reboot before you load NVIDIA's driver again: that worked, and going back without a reboot was not tried.
 
-**To unload the module**, unbind first every card that the driver enabled DMA for. The kernel log has `DMA ownership pins nvidia_rs` for each of them. Before that, close all programs that use any of these cards: unbinding does not wait for them and ends their work. While one of them is bound, `rmmod` fails with `Module nvidia_rs is in use`:
+**To unload the module**, unbind first every card that the driver enabled DMA for. The kernel log has `DMA ownership pins nvidia_rs` for each of them. Before that, close all programs that use any of these cards: unbinding does not wait for them and ends their work. While one of them is bound, `rmmod` fails with `Module nvidia_rs is in use`. `nvdriver` registers as `/sys/bus/pci/drivers/nvidia` when that name is free and as `/sys/bus/pci/drivers/nvidia_rs` otherwise; locate its directory by its module link:
 
 ```sh
-echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind   # repeat with the address of each such card
+drv=$(
+    for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+        case "$(readlink "$d/module" 2>/dev/null)" in
+            */module/nvidia_rs) echo "$d"; break ;;
+        esac
+    done
+)
+echo 0000:01:00.0 | sudo tee "$drv/unbind"   # repeat with the address of each such card
 lsmod | grep '^nvidia_rs_'   # unload these first, if there are any
 sudo rmmod nvidia_rs
 ```
@@ -618,10 +625,21 @@ for f in /sys/bus/pci/devices/0000:01:00.[0-7]; do [ -e "$f/driver" ] && basenam
 ls -d /sys/bus/pci/devices/0000:01:00.*/driver   # must find nothing; otherwise stop here
 ```
 
-Then reset the GPU, which frees the memory, and unload the module:
+Then reset the GPU, which frees the memory, and unload the module. The `release_retained` control belongs to whichever PCI driver directory nvdriver registered (`/sys/bus/pci/drivers/nvidia` when that name was free, otherwise `/sys/bus/pci/drivers/nvidia_rs`); find it through the driver's `module` link:
 
 ```sh
-echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/release_retained
+driver=$(
+    for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+        case "$(readlink "$d/module" 2>/dev/null)" in
+            */module/nvidia_rs) echo "$d"; break ;;
+        esac
+    done
+)
+if [ -z "$driver" ]; then
+    echo "nvidia_rs PCI driver is not registered" >&2
+else
+    echo 0000:01:00.0 | sudo tee "$driver/release_retained"
+fi
 sudo rmmod nvidia_rs
 ```
 

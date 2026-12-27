@@ -2556,6 +2556,8 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     ):
         if bad in serial_log:
             return False
+    if "NV_RS_VFIO_UNBIND_FAIL" in serial_log:
+        return False
     if "NV_RS_VFIO_RMMOD_OK" not in serial_log:
         return False
     # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
@@ -2780,13 +2782,26 @@ echo live > /tmp/sys_module/nvidia_uvm/initstate
 mount --bind /tmp/sys_module /sys/module
 """
         unload_block = """
-for bdf in $GPU_BDF_LIST; do
-    echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>/dev/null || true
+DRV=
+for d in /sys/bus/pci/drivers/nvidia_rs /sys/bus/pci/drivers/nvidia; do
+    m=$(readlink "$d/module" 2>/dev/null || true)
+    case "$m" in */module/nvidia_rs) DRV=$d; break ;; esac
 done
-if rmmod nvidia_rs; then
-    mark "NV_RS_VFIO_RMMOD_OK"
-else
+if [ -z "$DRV" ]; then
+    mark "NV_RS_VFIO_UNBIND_FAIL no private PCI driver directory"
     mark "NV_RS_VFIO_RMMOD_FAIL"
+else
+    for bdf in $GPU_BDF_LIST; do
+        [ -e "$DRV/$bdf" ] || continue
+        if ! echo "$bdf" > "$DRV/unbind"; then
+            mark "NV_RS_VFIO_UNBIND_FAIL $bdf"
+        fi
+    done
+    if rmmod nvidia_rs; then
+        mark "NV_RS_VFIO_RMMOD_OK"
+    else
+        mark "NV_RS_VFIO_RMMOD_FAIL"
+    fi
 fi
 """
 

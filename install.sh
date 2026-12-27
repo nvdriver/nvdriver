@@ -348,12 +348,10 @@ if [ "$CONFIGURE_UDEV" = "1" ]; then
 fi
 nvdriver_guard_live_persistence "$UNLOAD_STOCK" /sys/module
 
-# Read-only preflight for both alias modes: a stale development rule aborts
-# before any GPU is unbound or module unloaded. Policy publication stays in
-# the blocks below/after load.
-if [ "$CONFIGURE_UDEV" = "1" ]; then
-  nvdriver_check_dev_rules
-fi
+# Read-only preflight for both alias modes and CONFIGURE_UDEV=0: a stale
+# development rule aborts before any GPU is unbound or module unloaded.
+# Policy publication stays in the blocks below/after load.
+nvdriver_check_dev_rules
 
 # In coexistence mode, require permission-only rules before teardown. The
 # later legacy configuration block must not repeat this adoption step.

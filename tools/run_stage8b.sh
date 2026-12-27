@@ -85,12 +85,13 @@ cleanup_nvidia_rs() {
 trap cleanup_nvidia_rs EXIT
 sudo insmod kernel-open/nvidia_rs.ko "pci_target=$BDF" runtime_engines=1
 INSMOD_DONE=1
+drv=$(pci_driver_dir) || {
+    echo "ERROR: nvidia_rs's PCI driver directory is not registered"
+    exit 2
+}
+DRIVER_NAME=${drv##*/}
 if [ ! -e "/sys/bus/pci/devices/$BDF/driver" ]; then
-    drv=$(pci_driver_dir) || {
-        echo "ERROR: nvidia_rs's PCI driver directory is not registered"
-        exit 2
-    }
-    echo "${drv##*/}" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
+    echo "$DRIVER_NAME" | sudo tee "/sys/bus/pci/devices/$BDF/driver_override" >/dev/null
     echo "$BDF" | sudo tee "$drv/bind" >/dev/null
 fi
 
@@ -121,8 +122,9 @@ echo "=== KEY DMESG LINES ($DMESG_OUT) ==="
 grep -E '474f000|rt |504d0070|4752001a|504d0071|504d0072|41430040|41430041' "$DMESG_OUT" || true
 
 # Require the driver's own message and reject contradictory unload results.
-if ! awk -v gpu="$BDF" '
-    BEGIN { prefix = "nvidia_rs " gpu ": bringup note 4752001a " }
+# dev_info prefixes the line with the bound PCI driver's name ("nvidia" or "nvidia_rs").
+if ! awk -v gpu="$BDF" -v driver="$DRIVER_NAME" '
+    BEGIN { prefix = driver " " gpu ": bringup note 4752001a " }
     { sub(/^\[[ ]*[0-9]+\.[0-9]+\] /, "") }
     index($0, prefix) == 1 { seen = 1; if ($0 != prefix "00000000") failed = 1 }
     END { exit !(seen && !failed) }' "$DMESG_OUT"; then

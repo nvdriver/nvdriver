@@ -372,7 +372,7 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
         self.assertLess(source.index('nvdriver_guard_live_persistence '), preflight)
         self.assertLess(preflight, source.index('nvdriver_configure_udev 0 '))
         self.assertLess(source.index('nvdriver_configure_udev 0 '), source.index('echo "== unload =="'))
-        self.assertIn('if [ "$CONFIGURE_UDEV" = "1" ]; then\n  nvdriver_check_dev_rules\nfi', source)
+        self.assertNotIn('if [ "$CONFIGURE_UDEV" = "1" ]; then\n  nvdriver_check_dev_rules', source)
         early = source.index('nvdriver_configure_udev 0 ')
         self.assertLess(source.index('trap release_policy_lock EXIT', early), source.index('nvdriver_finish_udev commit', early))
         self.assertIn('nvdriver_effective_pci_target "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)

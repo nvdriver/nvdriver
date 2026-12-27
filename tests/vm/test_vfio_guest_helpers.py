@@ -97,6 +97,9 @@ class TestVfioGuestHelpers(unittest.TestCase):
         # Clean Rust run without GV100 GR bring-up notes passes when RMMOD_OK is present.
         self.assertTrue(vfio.check_clean_unload("NV_RS_VFIO_RMMOD_OK", "rust"))
         self.assertFalse(vfio.check_clean_unload("", "rust"))
+        # A reported unbind failure fails the unload even if rmmod later succeeds.
+        self.assertFalse(vfio.check_clean_unload(
+            "NV_RS_VFIO_UNBIND_FAIL 0000:01:00.0\nNV_RS_VFIO_RMMOD_OK", "rust"))
         # GV100 GR bring-up path requires teardown sentinel `4752001a 00000000`.
         self.assertTrue(
             vfio.check_clean_unload(

@@ -93,6 +93,16 @@ swap)
     esac
     [ -d "/sys/bus/pci/devices/$CAPTURE_BDF" ] || { echo "refusing: PCI device $CAPTURE_BDF does not exist"; exit 2; }
     driver=$(pci_driver_dir) || { echo "refusing: nvdriver's PCI driver is not registered"; exit 2; }
+    # Pin the verified directory: if nvdriver unregisters and stock nvidia takes
+    # the same bus name below, this kernfs directory is gone and the unbind write
+    # fails instead of reaching a stock GPU.
+    exec 9<"$driver" || { echo "refusing: cannot pin $driver"; exit 2; }
+    pinned_module=$(readlink "/proc/$$/fd/9/module" 2>/dev/null || true)
+    case "$pinned_module" in
+        */module/nvidia_rs) ;;
+        *) echo "refusing: $driver does not belong to nvidia_rs"; exit 2 ;;
+    esac
+    [ -e "$driver/$CAPTURE_BDF" ] || { echo "refusing: $CAPTURE_BDF is not bound to nvidia_rs"; exit 2; }
     for d in "$driver"/*:*:*.*; do
         [ -e "$d" ] || continue
         [ "${d##*/}" = "$CAPTURE_BDF" ] || { echo "refusing: nvidia_rs is also bound to ${d##*/}"; exit 2; }
@@ -102,10 +112,9 @@ swap)
         [ -f "$STOCK_SRC/$m" ] || { echo "missing $STOCK_SRC/$m"; exit 2; }
     done
     sudo systemctl stop nvidia-persistenced 2>/dev/null
-    for d in "$driver"/*:*:*.*; do
-        [ -e "$d" ] || continue
-        bounded 60 sh -c 'printf "%s\n" "$1" | sudo tee "$2/unbind" >/dev/null' _ "${d##*/}" "$driver" || exit 1
-    done
+    # Only the approved BDF is unbound, through the pinned directory.
+    bounded 60 sh -c 'printf "%s\n" "$1" | sudo tee "/proc/$2/fd/9/unbind" >/dev/null' _ "$CAPTURE_BDF" "$$" || exit 1
+    exec 9<&-
     for m in nvidia_rs nvidia_uvm nvidia; do
         [ -e "/sys/module/$m" ] || continue
         bounded 90 sudo rmmod "$m" || exit 1

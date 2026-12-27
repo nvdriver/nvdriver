@@ -196,7 +196,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
-                        selected_bound=False, late_gpu=None):
+                        selected_bound=False, late_gpu=None, dev_rule=None):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -207,6 +207,9 @@ class TestDevLoopScripts(unittest.TestCase):
             bin_dir.mkdir()
             (root / "dev").mkdir()
             (root / "run").mkdir()
+            (root / "etc/udev/rules.d").mkdir(parents=True)
+            if dev_rule is not None:
+                (root / "etc/udev/rules.d/62-nvdriver-dev.rules").write_text(dev_rule)
             tmp_dir = root / "tmp"
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
@@ -302,7 +305,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 'fi\n'
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n')
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev", "run"):
+            for name in ("sys", "proc", "dev", "run", "etc"):
                 source = source.replace(f"/{name}/", f"{root}/{name}/")
             if mutate_between_stage:
                 # Simulate a concurrent build overwriting driver.ko right after driver.ko is
@@ -491,6 +494,20 @@ class TestDevLoopScripts(unittest.TestCase):
                              f"temp dir leaked: {list(tmp_dir.iterdir())}")
             log = root / "services.log"
             return proc, log.read_text() if log.exists() else ""
+
+    def test_dev_reload_refuses_stale_dev_rule_before_teardown(self):
+        stale = 'SUBSYSTEM=="drm", DRIVERS=="nvidia_rs", MODE:="0600"\n'
+        proc, calls = self.exercise_reload(dev_rule=stale)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("matches only nvidia_rs", proc.stderr)
+        self.assertIn("tools/dev_mode.sh on", proc.stderr)
+        self.assertNotIn("health:pre", calls)
+        for action in ("--unbind", "sudo:rmmod", "sudo:insmod"):
+            self.assertNotIn(action, proc.stdout + proc.stderr)
+        current = (REPO / "packaging/arch/62-nvdriver-dev.rules").read_text()
+        proc, calls = self.exercise_reload(dev_rule=current)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("health:pre", calls)
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         proc, calls = self.exercise_reload()

@@ -429,6 +429,21 @@ report_removed_bridges() {
     [ -z "$REMOVED_BRIDGES" ] || echo "left unloaded:$REMOVED_BRIDGES (load them again by hand)" >&2
 }
 
+# Dev mode's udev rule must match the renamed PCI driver before DRM nodes are recreated.
+dev_rule=
+for d in /etc/udev/rules.d /run/udev/rules.d; do
+    if [ -e "$d/62-nvdriver-dev.rules" ] || [ -L "$d/62-nvdriver-dev.rules" ]; then
+        dev_rule=$d/62-nvdriver-dev.rules
+        break
+    fi
+done
+if [ -n "$dev_rule" ] &&
+   grep -Fq 'DRIVERS=="nvidia_rs"' "$dev_rule" 2>/dev/null &&
+   ! grep -Fq 'DRIVERS=="nvidia|nvidia_rs"' "$dev_rule" 2>/dev/null; then
+    echo "refusing: $dev_rule matches only nvidia_rs; run: sh tools/dev_mode.sh on before reloading" >&2
+    exit 2
+fi
+
 sh tools/dev_health.sh pre || { echo "health check failed: no reload attempted"; exit 1; }
 
 # Snapshot all replacement and loaded-generation rollback modules into a private per-run

@@ -661,11 +661,13 @@ class GpuBindingTests(unittest.TestCase):
 
 
 class RunStage8bTests(unittest.TestCase):
-    def run_script(self, unload_lines: str, *, bad_start=False) -> tuple[subprocess.CompletedProcess, list[str]]:
+    def run_script(self, unload_lines: str, *, bad_start=False,
+                   driver_name: str = "nvidia_rs") -> tuple[subprocess.CompletedProcess, list[str]]:
         """Run a copy of the script on a false /sys and /proc. The unbind writes `unload_lines` to the kernel log."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            gpu, module = root / "sys/bus/pci/drivers/nvidia_rs/0000:b3:00.0", root / "sys/module/nvidia_rs"
+            driver = root / "sys/bus/pci/drivers" / driver_name
+            gpu, module = driver / "0000:b3:00.0", root / "sys/module/nvidia_rs"
             for path in (root / "bin", gpu.parent, module.parent, root / "proc/sys/kernel"):
                 path.mkdir(parents=True)
             (gpu.parent / "module").symlink_to("../../../../module/nvidia_rs")
@@ -714,6 +716,17 @@ esac
                 self.assertEqual(proc.returncode, 0 if allowed else 2, proc.stdout + proc.stderr)
                 self.assertEqual("python3 tools/gpu_binding.py restore 0000:b3:00.0" in calls, allowed)
                 self.assertEqual("UNSAFE TO REBIND" in proc.stdout, not allowed)
+
+    def test_clean_unload_note_matches_registered_nvidia_driver_name(self) -> None:
+        note = "[   20.5] nvidia 0000:b3:00.0: bringup note 4752001a 00000000"
+        proc, calls = self.run_script(note, driver_name="nvidia")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("python3 tools/gpu_binding.py restore 0000:b3:00.0", calls)
+        # The old fixed-name prefix must not authorize a restore under the nvidia name.
+        wrong = note.replace("] nvidia ", "] nvidia_rs ")
+        proc, _ = self.run_script(wrong, driver_name="nvidia")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("UNSAFE TO REBIND", proc.stdout)
 
     def test_shell_syntax_and_posix_awk_under_system_awk(self) -> None:
         subprocess.run(["sh", "-n", str(ROOT / "tools" / "run_stage8b.sh")], check=True, timeout=60)
