@@ -2531,6 +2531,8 @@ fn poll_legacy_ina3221(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn park_legacy_runtime(
     pci: *mut core::ffi::c_void,
     mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,

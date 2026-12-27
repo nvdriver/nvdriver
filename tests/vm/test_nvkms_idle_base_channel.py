@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
-MOCK = r'''
+MOCK = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -44,6 +44,8 @@ struct nv_rs_kms_ioctl_params { uintptr_t address; u32 size; };
 static int closes;
 /* the real one takes both locks */
 static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; assert(!nv_rs_kms_lock && !nv_rs_modeset_owner_lock); closes++; }
+/* the mock device carries no EVO display class */
+static bool kms_is_evo(const struct nv_rs_kms_device *d) { (void)d; return false; }
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
 					  struct nv_rs_kms_device **out)
 {
@@ -54,8 +56,8 @@ static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, v
 }
 static int valid_rc;
 static int nv_rs_nvkms_validate_idle_base_channel(u64 a, u32 size, u32 h) { (void)a; (void)h; (void)size; return valid_rc; }
-'''
-CASES = r'''
+"""
+CASES = r"""
 static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d->disp_bar0 + 0x10000U + head * 0x1000U); }
 int main(void) {
     static u8 bar[0x10000 + 4 * 0x1000];
@@ -132,21 +134,35 @@ int main(void) {
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[8] == 0 && closes == 0);
     return 0;
 }
-'''
+"""
 
 
 class IdleBaseChannelTests(unittest.TestCase):
     def test_idle_base_channel(self):
-        code = (ROOT / 'nvidia_rs_modeset.c').read_text()
-        start = code.index('static bool nv_rs_modeset_file_is_owner(')
-        end = code.index('static long nv_rs_modeset_declare_dynamic_dpy_interest(')
+        code = (ROOT / "nvidia_rs_modeset.c").read_text()
+        start = code.index("static bool nv_rs_modeset_file_is_owner(")
+        end = code.index("static long nv_rs_modeset_declare_dynamic_dpy_interest(")
         handler = code[start:end]
         with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / 'probe'
-            subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-x', 'c', '-', '-o', str(probe)],
-                           input='\n'.join((MOCK, handler, CASES)), text=True, check=True)
+            probe = Path(tmp) / "probe"
+            subprocess.run(
+                [
+                    "cc",
+                    "-std=c11",
+                    "-Wall",
+                    "-Werror",
+                    "-x",
+                    "c",
+                    "-",
+                    "-o",
+                    str(probe),
+                ],
+                input="\n".join((MOCK, handler, CASES)),
+                text=True,
+                check=True,
+            )
             subprocess.run([probe], cwd=tmp, check=True)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

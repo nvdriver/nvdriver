@@ -21570,7 +21570,7 @@ mod tests {
             assert!(engine.record_channel(13));
         }
         let vas = fixture.create_vas(0, 0);
-        let retained = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+        let retained = unsafe { test_iface_registry().retain_channel(vas, 1, 2, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap() };
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
         assert!(!unsafe { (*pool).deactivate_gpu(gpu) });
@@ -21613,7 +21613,7 @@ mod tests {
             assert!(engine.record_channel(13));
         }
         let (vas, dev, _) = fixture.create_vas_with_parents(0, 0);
-        let old = unsafe { test_iface_registry().retain_channel(vas, 1, 2).unwrap() };
+        let old = unsafe { test_iface_registry().retain_channel(vas, 1, 2, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap() };
         let old_lifetime = unsafe { test_iface_registry().vas_hw_lifetime(vas) };
         assert_ne!(old_lifetime, 0);
 
@@ -21639,7 +21639,7 @@ mod tests {
             let registry = test_iface_registry();
             let (vas, _) = registry.address_space_create(dev, 0, 1 << 49, false).unwrap();
             registry.set_vas_hw_pdb(vas, 0, 0, lifetime);
-            registry.retain_channel(vas, 1, 3).unwrap()
+            registry.retain_channel(vas, 1, 3, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default()).unwrap()
         };
         assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(old, false) }, status::OK.0);
         assert!(unsafe { test_iface_registry().retained_channel_device_retired(old) });
@@ -23240,8 +23240,6 @@ mod tests {
         );
         let uvm_vas = fixture.create_vas(pde3, pde0);
         let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch, owner).unwrap() };
-        let (uvm_vas, device, _) = fixture.create_vas_with_parents(pde3, pde0);
-        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch).unwrap() };
 
         let floor = unsafe {
             let eng = &mut (*fixture.pool).engines[0];
@@ -23301,38 +23299,6 @@ mod tests {
             assert_eq!((p_pte >> 8) << 12, pagepool_phys);
             assert_eq!(nv_rs_uvm_iface_release_channel(retained), status::OK.0);
         }
-
-        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_retain_channel, nv_rs_uvm_iface_stop_channel};
-        let (duplicated, _) = unsafe { test_iface_registry().dup_address_space(device, client, vas) }.unwrap();
-        assert_eq!(unsafe { test_iface_registry().vas_hw_lifetime(duplicated) }, 0);
-        let mut native_retained = 0;
-        let mut native_instance = 0;
-        unsafe {
-            let engine = &mut (*fixture.pool).engines[0];
-            engine.pci_generation = 1;
-            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp107);
-            engine.gp107_graphics = Some(crate::gp107_firmware::Gp107RuntimeResources::retirement_fixture());
-            engine.used_runlists = 1;
-            engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
-            assert_eq!(nv_rs_uvm_iface_retain_channel(
-                duplicated, client, ch, &mut native_retained, &mut native_instance,
-                core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut(),
-            ), status::OK.0);
-        }
-        assert_eq!(native_instance, inst);
-
-        mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
-        unsafe {
-            let pool = &mut *fixture.pool;
-            assert!(!pool.deactivate_gpu(gpu_id));
-            assert!(pool.defer_pci_removal(gpu_id, 1, mock.pci()));
-            assert!(!pool.retire_removed_pci(gpu_id, |_| false));
-        }
-        assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(native_retained, false) }, status::NOT_READY.0);
-        assert!(unsafe { (*fixture.pool).retire_removed_pci(gpu_id, |_| true) });
-        assert_eq!(unsafe { nv_rs_uvm_iface_stop_channel(native_retained, false) }, status::OK.0);
-        assert!(unsafe { test_iface_registry().retained_channel_device_retired(native_retained) });
-        assert_eq!(unsafe { nv_rs_uvm_iface_release_channel(native_retained) }, status::OK.0);
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

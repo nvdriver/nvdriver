@@ -3075,79 +3075,79 @@ impl<A: RmAlloc> Table<A> {
                     return status::NOT_SUPPORTED;
                 }
             } else {
-            let Some(memory) = resolver.memory(request.client, userd_memory) else {
-                cleanup_rm_group(self, engine);
-                return status::OBJECT_NOT_FOUND;
-            };
-            let slot_offset = userd_offset & !0x1ff;
-            let in_bounds = userd_offset
-                .checked_add(fifo::USERD_BYTES as u64)
-                .is_some_and(|end| end <= memory.size);
-            match memory.backing {
-                Backing::Video {
-                    offset: base,
-                    scatter_id: 0,
-                    ..
-                } => {
-                    let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
-                        slot_offset
-                    } else {
-                        userd_offset
-                    };
-                    let Some(addr) = base.checked_add(video_offset) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    if !in_bounds {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ARGUMENT;
-                    }
-                    (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
-                }
-                Backing::System {
-                    pages,
-                    kernel_mapped,
-                    ..
-                } if request.allow_sysmem_userd => {
-                    if !in_bounds {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
-                        Ok(dma) => dma,
-                        Err(status) => {
-                            cleanup_rm_group(self, engine);
-                            return status;
-                        }
-                    };
-                    if page_dma & 0xfff != 0 {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    }
-                    let Some(addr) = page_dma.checked_add(userd_offset & 0xfff) else {
-                        cleanup_rm_group(self, engine);
-                        return status::INVALID_ADDRESS;
-                    };
-                    (
-                        0,
-                        addr,
-                        Aperture::SystemCoherent,
-                        memory.handle,
-                        pages,
-                        Some(SysmemUserd {
-                            pages,
-                            offset: slot_offset,
-                            size: memory.size,
-                            kernel_mapped,
-                        }),
-                    )
-                }
-                _ => {
+                let Some(memory) = resolver.memory(request.client, userd_memory) else {
                     cleanup_rm_group(self, engine);
-                    return status::NOT_SUPPORTED;
+                    return status::OBJECT_NOT_FOUND;
+                };
+                let slot_offset = userd_offset & !0x1ff;
+                let in_bounds = userd_offset
+                    .checked_add(fifo::USERD_BYTES as u64)
+                    .is_some_and(|end| end <= memory.size);
+                match memory.backing {
+                    Backing::Video {
+                        offset: base,
+                        scatter_id: 0,
+                        ..
+                    } => {
+                        let video_offset = if engine.uses_gp107_ramfc(request.gpu) {
+                            slot_offset
+                        } else {
+                            userd_offset
+                        };
+                        let Some(addr) = base.checked_add(video_offset) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ARGUMENT;
+                        }
+                        (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
+                    }
+                    Backing::System {
+                        pages,
+                        kernel_mapped,
+                        ..
+                    } if request.allow_sysmem_userd => {
+                        if !in_bounds {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        }
+                        let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
+                            Ok(dma) => dma,
+                            Err(status) => {
+                                cleanup_rm_group(self, engine);
+                                return status;
+                            }
+                        };
+                        if page_dma & 0xfff != 0 {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        }
+                        let Some(addr) = page_dma.checked_add(userd_offset & 0xfff) else {
+                            cleanup_rm_group(self, engine);
+                            return status::INVALID_ADDRESS;
+                        };
+                        (
+                            0,
+                            addr,
+                            Aperture::SystemCoherent,
+                            memory.handle,
+                            pages,
+                            Some(SysmemUserd {
+                                pages,
+                                offset: slot_offset,
+                                size: memory.size,
+                                kernel_mapped,
+                            }),
+                        )
+                    }
+                    _ => {
+                        cleanup_rm_group(self, engine);
+                        return status::NOT_SUPPORTED;
+                    }
                 }
-            }
-        };
+            };
         if pascal_bar1_userd
             && !self.channels.iter().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
@@ -5213,119 +5213,122 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         } else {
-        // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
-        //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
-        let mut needs_runlist_removal = false;
-        let mut had_bound = false;
-        for idx in 0..self.channels.len() {
-            if let Some(ch) = self.channels[idx].as_mut() {
-                if !ch.retire_pending && ch.client == client && ch.group == group_handle {
-                    let chid = ch.id;
-                    ch.enabled = false;
-                    ch.enable_staged = false;
-                    ch.disables = ch.disables.saturating_add(1);
-                    if ch.on_runlist || ch.runlist_removal_state != 0 {
-                        needs_runlist_removal = true;
+            // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
+            //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
+            let mut needs_runlist_removal = false;
+            let mut had_bound = false;
+            for idx in 0..self.channels.len() {
+                if let Some(ch) = self.channels[idx].as_mut() {
+                    if !ch.retire_pending && ch.client == client && ch.group == group_handle {
+                        let chid = ch.id;
+                        ch.enabled = false;
+                        ch.enable_staged = false;
+                        ch.disables = ch.disables.saturating_add(1);
+                        if ch.on_runlist || ch.runlist_removal_state != 0 {
+                            needs_runlist_removal = true;
+                        }
+                        if ch.bound {
+                            had_bound = true;
+                        }
+                        let _ = engine.disable(gpu, chid);
                     }
-                    if ch.bound {
-                        had_bound = true;
-                    }
-                    let _ = engine.disable(gpu, chid);
                 }
             }
-        }
 
-        // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
-        let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
-        if !preempt_confirmed {
-            preempt_confirmed =
-                engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                    && engine.preempt_group(gpu, group_id, true, None) == status::OK;
-        }
-        engine.bus_flush(gpu);
+            // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
+            let mut preempt_confirmed =
+                engine.preempt_group(gpu, group_id, true, None) == status::OK;
+            if !preempt_confirmed {
+                preempt_confirmed =
+                    engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
+                        && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+            }
+            engine.bus_flush(gpu);
 
-        // 3. Confirm runlist removal before unbinding any channel so hardware never parses
-        //    a live runlist entry referencing an unbound channel. Preserve each member's
-        //    prior `on_runlist` flag if staging fails before submission, and retain
-        //    `runlist_removal_state = 1` if submission fails without confirmation so a
-        //    subsequent close/recovery must still confirm a replacement runlist image.
-        let mut removal_confirmed = preempt_confirmed;
-        if removal_confirmed && needs_runlist_removal {
-            if engine.runlist_wait(gpu, runlist) == status::OK {
-                for idx in 0..self.channels.len() {
-                    if let Some(ch) = self.channels[idx].as_mut() {
-                        if !ch.retire_pending
-                            && ch.client == client
-                            && ch.group == group_handle
-                            && ch.on_runlist
-                        {
-                            ch.on_runlist = false;
-                            ch.runlist_removal_state = 2;
-                        }
-                    }
-                }
-                let (rm_st, _, submit_attempted) =
-                    self.submit_runlist_internal(engine, gpu, runlist);
-                if rm_st == status::OK {
-                    for idx in 0..self.channels.len() {
-                        if let Some(ch) = self.channels[idx].as_mut() {
-                            if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
-                                ch.runlist_removal_state = 0;
-                            }
-                        }
-                    }
-                } else {
-                    removal_confirmed = false;
+            // 3. Confirm runlist removal before unbinding any channel so hardware never parses
+            //    a live runlist entry referencing an unbound channel. Preserve each member's
+            //    prior `on_runlist` flag if staging fails before submission, and retain
+            //    `runlist_removal_state = 1` if submission fails without confirmation so a
+            //    subsequent close/recovery must still confirm a replacement runlist image.
+            let mut removal_confirmed = preempt_confirmed;
+            if removal_confirmed && needs_runlist_removal {
+                if engine.runlist_wait(gpu, runlist) == status::OK {
                     for idx in 0..self.channels.len() {
                         if let Some(ch) = self.channels[idx].as_mut() {
                             if !ch.retire_pending
                                 && ch.client == client
                                 && ch.group == group_handle
-                                && ch.runlist_removal_state == 2
+                                && ch.on_runlist
                             {
-                                if !submit_attempted {
-                                    ch.on_runlist = true;
+                                ch.on_runlist = false;
+                                ch.runlist_removal_state = 2;
+                            }
+                        }
+                    }
+                    let (rm_st, _, submit_attempted) =
+                        self.submit_runlist_internal(engine, gpu, runlist);
+                    if rm_st == status::OK {
+                        for idx in 0..self.channels.len() {
+                            if let Some(ch) = self.channels[idx].as_mut() {
+                                if ch.gpu == gpu && ch.runlist == runlist && !ch.on_runlist {
                                     ch.runlist_removal_state = 0;
-                                } else {
-                                    ch.runlist_removal_state = 1;
+                                }
+                            }
+                        }
+                    } else {
+                        removal_confirmed = false;
+                        for idx in 0..self.channels.len() {
+                            if let Some(ch) = self.channels[idx].as_mut() {
+                                if !ch.retire_pending
+                                    && ch.client == client
+                                    && ch.group == group_handle
+                                    && ch.runlist_removal_state == 2
+                                {
+                                    if !submit_attempted {
+                                        ch.on_runlist = true;
+                                        ch.runlist_removal_state = 0;
+                                    } else {
+                                        ch.runlist_removal_state = 1;
+                                    }
                                 }
                             }
                         }
                     }
+                } else {
+                    removal_confirmed = false;
                 }
-            } else {
+            } else if removal_confirmed
+                && had_bound
+                && engine.runlist_wait(gpu, runlist) != status::OK
+            {
                 removal_confirmed = false;
             }
-        } else if removal_confirmed && had_bound && engine.runlist_wait(gpu, runlist) != status::OK
-        {
-            removal_confirmed = false;
-        }
 
-        // 4. Unbind TSG channels only after preemption and runlist removal are confirmed,
-        //    and clear `ch.bound` only when `engine.unbind` returns `status::OK`.
-        let mut all_unbound = removal_confirmed;
-        if removal_confirmed {
-            engine.runlist_flush(gpu);
-            for idx in 0..self.channels.len() {
-                if let Some(ch) = self.channels[idx].as_mut() {
-                    if !ch.retire_pending && ch.client == client && ch.group == group_handle {
-                        let chid = ch.id;
-                        if !ch.bound || engine.unbind(gpu, chid) == status::OK {
-                            ch.bound = false;
-                        } else {
-                            all_unbound = false;
+            // 4. Unbind TSG channels only after preemption and runlist removal are confirmed,
+            //    and clear `ch.bound` only when `engine.unbind` returns `status::OK`.
+            let mut all_unbound = removal_confirmed;
+            if removal_confirmed {
+                engine.runlist_flush(gpu);
+                for idx in 0..self.channels.len() {
+                    if let Some(ch) = self.channels[idx].as_mut() {
+                        if !ch.retire_pending && ch.client == client && ch.group == group_handle {
+                            let chid = ch.id;
+                            if !ch.bound || engine.unbind(gpu, chid) == status::OK {
+                                ch.bound = false;
+                            } else {
+                                all_unbound = false;
+                            }
                         }
                     }
                 }
             }
-        }
-        engine.bus_flush(gpu);
-        if let Some(group) = self.group_mut(client, group_handle) {
-            if all_unbound {
-                group.in_use = false;
+            engine.bus_flush(gpu);
+            if let Some(group) = self.group_mut(client, group_handle) {
+                if all_unbound {
+                    group.in_use = false;
+                }
+                group.schedule_pending = false;
             }
-            group.schedule_pending = false;
-        }
         }
 
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.

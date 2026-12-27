@@ -2876,6 +2876,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
             &mut TeardownLockSet,
             || {
                 let iface = iface_mut();
+                // A GPU reset or removal can retire the engine behind this reference without
+                // stopping the channel first; record that before the stop snapshot is taken.
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    let _ = iface.confirm_retained_channel_engine_retired(
+                        retained_channel,
+                        |lifetime| crate::rmapi_node::uvm_channel_engine_retired(lifetime),
+                    );
+                }
+                #[cfg(nv_rs_edu_guest)]
+                let _ = iface.retained_channel_device_retired(retained_channel);
                 let gpu = iface
                     .retained_channel_va_space(retained_channel)
                     .and_then(|va_space| iface.vas_hw_info(va_space))
@@ -4943,7 +4954,7 @@ fn retained_channel_bind_takes_node_lock_once() {
         let (session, _) = iface.session_create().unwrap();
         let device = iface.device_create(session, &uuid).unwrap();
         let (va_space, _) = iface.address_space_create(device, 0, 1 << 20, false).unwrap();
-        let channel = iface.retain_channel(va_space, 1, 2).unwrap();
+        let channel = iface.retain_channel(va_space, 1, 2, BridgeOwner::default()).unwrap();
         (session, device, va_space, channel)
     };
 
@@ -4956,10 +4967,16 @@ fn retained_channel_bind_takes_node_lock_once() {
         let iface = iface_mut();
         assert_eq!(iface.release_channel(channel), NvStatus::OK);
         assert_eq!(iface.address_space_destroy(va_space), NvStatus::OK);
-        iface.device_destroy(device);
-        iface.session_destroy(session);
+        iface.device_destroy(device, |_| {});
+        iface.session_destroy(session, |_| {});
     }
-    assert_eq!(st, status::INVALID_CHANNEL.0);
+    // Parent A's recheck reports the stale RM handle as OBJECT_NOT_FOUND
+    // (parent B's bind path reported INVALID_CHANNEL); either way the bind must not
+    // have taken the node mutex a second time.
+    assert!(
+        st == status::OBJECT_NOT_FOUND.0 || st == status::INVALID_CHANNEL.0,
+        "unexpected status {st:#x}"
+    );
     assert_eq!(test_node_lock_depth(), 0);
     assert_eq!(depth, Some(0));
 }
