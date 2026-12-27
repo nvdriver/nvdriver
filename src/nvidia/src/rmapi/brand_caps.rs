@@ -132,6 +132,15 @@ mod tests {
             from_attach(false, pci_id(0x1bb0), 0, [fault, 0, 1 << 16, 0]),
             0
         );
+        // Unreadable Tesla word with bit 0 clear: must still suppress both NVS and Quadro.
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [0xbadf_1200, 0, 1 << 16, 0]),
+            0
+        );
+        assert_eq!(
+            from_attach(false, pci_id(0x1bb0), 0, [0xbadf_1200, 1, 1 << 16, 0]),
+            0
+        );
         // On a vWS device, short-circuiting skips the Tesla fuse read.
         assert_eq!(
             from_attach(true, pci_id(0x1db4), 0, [fault, 0, 1 << 16, 0]),
