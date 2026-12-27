@@ -82,11 +82,26 @@ class VramOvercommit(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 runner._run_beside(cmd, timeout=0.6)
             child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+            def _is_running(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return False
+                try:
+                    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                except (FileNotFoundError, ProcessLookupError):
+                    return False
+                rparen = stat.rfind(")")
+                if rparen != -1:
+                    fields = stat[rparen + 2 :].split()
+                    if fields and fields[0] in ("Z", "X", "x"):
+                        return False
+                return True
+
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                try:
-                    os.kill(child_pid, 0)
-                except ProcessLookupError:
+                if not _is_running(child_pid):
                     break
                 time.sleep(0.05)
             else:
