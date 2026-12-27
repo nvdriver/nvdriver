@@ -3005,6 +3005,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.hmm_clear_pte_calls == 1);
         assert(M.hmm_tlb_inv_calls == 1);
         assert(M.hmm_dma_unmap_calls == 1);
+        assert(M.hmm_pfn_get_calls == 1 && M.hmm_pfn_put_calls == 1);
 
         /* Remap and verify range_taken retires the page */
         M.hmm_pending_ret = true;
@@ -3018,6 +3019,7 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.hmm_clear_pte_calls == 2);
         assert(M.hmm_tlb_inv_calls == 2);
         assert(M.hmm_dma_unmap_calls == 2);
+        assert(M.hmm_pfn_get_calls == 1 && M.hmm_pfn_put_calls == 1);
 
         /* Remap again, then test ending-GPU vid_area_ending timeout -> held, then gpu_quiesced releases */
         M.hmm_pending_ret = true;
@@ -3033,12 +3035,14 @@ TEST_HARNESS_C = textwrap.dedent(
         M.msleep_jiffies_step = 600;
         nv_rs_uvm_vid_area_ending(1);
         assert(M.vid_area_lost_calls == 1);
-        assert(M.hmm_pfn_get_calls >= 1); /* page held because TLB inv failed */
+        assert(M.hmm_pfn_get_calls == 2); /* page held because TLB inv failed */
+        assert(M.hmm_pfn_put_calls == 1);
         M.msleep_jiffies_step = 0;
 
         /* Quiesced drops held page, clears kept/lost, calls lost_trees_stopped + kept_release */
         nv_rs_uvm_hmm_gpu_quiesced(1);
-        assert(M.hmm_pfn_put_calls >= 1);
+        assert(M.hmm_pfn_put_calls == 2);
+        assert(M.hmm_pfn_get_calls == M.hmm_pfn_put_calls);
         assert(M.lost_trees_stopped_calls == 1);
         assert(M.hmm_kept_release_calls == 1);
 
@@ -3163,6 +3167,7 @@ class UvmNodeHostTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._tmpdir = tempfile.TemporaryDirectory(prefix="nv_rs_uvm_node_host_")
+        cls.addClassCleanup(cls._tmpdir.cleanup)
         work = pathlib.Path(cls._tmpdir.name)
         inc = work / "include"
         for rel, content in MOCK_HEADERS.items():
@@ -3199,15 +3204,10 @@ class UvmNodeHostTests(unittest.TestCase):
             timeout=60,
         )
         if res.returncode != 0:
-            cls._tmpdir.cleanup()
             raise AssertionError(
                 f"uvm_node.c host compile failed ({res.returncode}):\n"
                 f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
             )
-
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmpdir.cleanup()
 
     def _run_case(self, name: str) -> None:
         try:
