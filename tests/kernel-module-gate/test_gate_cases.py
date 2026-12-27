@@ -9,11 +9,15 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "tests/kernel-module-gate"
 OUT = ROOT / "target/kernel-module-gate"
 CHECKER = ROOT / "tools/check_kernel_module.py"
+
+sys.path.insert(0, str(ROOT / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 SHN_XINDEX = 0xffff
 SHN_ABS = 0xfff1
 SHT_SYMTAB_SHNDX = 18  # spec Table 3.2
@@ -83,7 +87,17 @@ SUBPROCESS_TIMEOUT = 60
 
 
 def _run(args, *, check=False, **kwargs):
-    return subprocess.run(args, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+    return run_process_group(args, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+
+
+class ProcessGroupRunnerTests(unittest.TestCase):
+    def test_runner_uses_group_cleanup(self):
+        argv = ["unused"]
+        with patch.object(sys.modules[__name__], "run_process_group") as runner:
+            result = _run(argv, check=True, capture_output=True)
+        runner.assert_called_once_with(argv, check=True, timeout=SUBPROCESS_TIMEOUT,
+                                       capture_output=True)
+        self.assertIs(result, runner.return_value)
 
 
 # The checker is not executable in the tree, so call it through the running interpreter. Object-only
