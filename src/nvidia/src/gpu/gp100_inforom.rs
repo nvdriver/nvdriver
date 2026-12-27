@@ -324,7 +324,7 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
             return AreaHeader::ReadError;
         };
         if magic != MAGIC {
-            return if magic != u32::MAX && crate::gpu::bar0_poll::is_pri_fault_word(magic) {
+            return if crate::gpu::inforom_spi::is_prom_pri_fault(magic) {
                 AreaHeader::Malformed
             } else {
                 AreaHeader::NotMagic
@@ -562,11 +562,17 @@ fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
 ) -> ChunkPick {
     let mut best: Option<Chunk> = None;
     let mut saw_current_tag = false;
+    let mut saw_pri_fault = false;
     let mut block = base + BLOCK;
     while block < base + size {
         let Some(h) = prom.header(block) else {
             return ChunkPick::ReadError;
         };
+        if crate::gpu::inforom_spi::is_prom_pri_fault(h.words[0])
+            || crate::gpu::inforom_spi::is_prom_pri_fault(h.words[1])
+        {
+            saw_pri_fault = true;
+        }
         if h.current() && h.tag[0] == tag[0] && h.tag[1] == tag[1] && h.tag[2] == tag[2] {
             saw_current_tag = true;
             if u32::from(h.len) <= BLOCK - BLOCK_HEADER
@@ -601,6 +607,8 @@ fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
         ChunkPick::Found(chunk)
     } else if saw_current_tag {
         ChunkPick::Unusable
+    } else if saw_pri_fault {
+        ChunkPick::ReadError
     } else {
         ChunkPick::NoTagPresent
     }
@@ -1802,5 +1810,41 @@ mod tests {
             ),
             BlockFsObjectRead::Found(64)
         );
+
+        // Transient PRI-fault header word (`0xbadf_5040` / `0xbad0_0000`) inside a valid JFS area
+        // with no intact PBL block -> ReadError (never confirmed Absent); preserves Found when a
+        // valid PBL copy also exists.
+        for pri_fault in [0xbadf_5040u32, 0xbad0_0000u32] {
+            let mut pri_only = Image::new(0x4_1000);
+            let slot1 = 0x4_1000usize + BLOCK as usize;
+            pri_only.bytes[slot1..slot1 + 4].copy_from_slice(&pri_fault.to_le_bytes());
+            let bytes = &pri_only.bytes;
+            assert_eq!(
+                read_pbl_checked_into(
+                    |addr| {
+                        let at = (addr - PROM_BASE) as usize;
+                        Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                    },
+                    &mut buf
+                ),
+                BlockFsObjectRead::ReadError
+            );
+
+            let mut pri_with_valid = Image::new(0x4_1000);
+            pri_with_valid.block(0x02, b"PBL", 0, 1, &pbl);
+            let slot2 = 0x4_1000usize + 2 * BLOCK as usize;
+            pri_with_valid.bytes[slot2..slot2 + 4].copy_from_slice(&pri_fault.to_le_bytes());
+            let bytes = &pri_with_valid.bytes;
+            assert_eq!(
+                read_pbl_checked_into(
+                    |addr| {
+                        let at = (addr - PROM_BASE) as usize;
+                        Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                    },
+                    &mut buf
+                ),
+                BlockFsObjectRead::Found(64)
+            );
+        }
     }
 }

@@ -357,6 +357,13 @@ impl Default for InfoRomScanScratch {
     }
 }
 
+/// Distinguishes GPU PRI bus-fault words (`0xbad0_xxxx` / `0xbadf_xxxx`) from
+/// legitimately erased SPI NOR flash (`0xffff_ffff`) during PROM absence scans.
+#[inline]
+pub(crate) const fn is_prom_pri_fault(w: u32) -> bool {
+    w != u32::MAX && crate::gpu::bar0_poll::is_pri_fault_word(w)
+}
+
 #[inline(never)]
 fn find_prom_dir_base_with_buf<R: RegisterIo>(
     regs: &mut R,
@@ -368,7 +375,7 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
         let w0 = regs
             .read32((NV_PROM_DATA_BASE + off) as u32)
             .map_err(|_| ())?;
-        if w0 != u32::MAX && crate::gpu::bar0_poll::is_pri_fault_word(w0) {
+        if is_prom_pri_fault(w0) {
             saw_corrupt_candidate = true;
         } else if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
             let w1 = regs
