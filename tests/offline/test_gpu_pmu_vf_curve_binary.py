@@ -63,6 +63,10 @@ class GpuPmuVfCurveOracleTests(unittest.TestCase):
                 oracle.main(["--check"])
             self.assertEqual(json.loads(path.read_text()), tampered)
 
+    def test_check_maintainer_compares_the_report_with_stock(self) -> None:
+        self.assertRegex((Path(oracle.__file__).parents[1] / "Makefile").read_text(), r"(?m)^check-maintainer:\n(?:\t.*\n)*"
+                         r'\tcd .*\$\(REA_PYTHON\)"? tools/check_gpu_pmu_vf_curve_binary\.py --check\n')
+
 
 if __name__ == "__main__":
     unittest.main()
