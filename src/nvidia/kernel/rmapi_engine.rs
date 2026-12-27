@@ -15964,7 +15964,8 @@ mod tests {
             delivered
         };
         LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
-        for path in [Path::Poll, Path::ResetReplay, Path::Recovery, Path::EngineMiss, Path::Standalone] {
+        for (path, generation) in [(Path::Poll, 1), (Path::ResetReplay, 1), (Path::Recovery, 1),
+            (Path::EngineMiss, 1), (Path::Standalone, 1), (Path::Recovery, 2), (Path::ResetReplay, 2)] {
             for (sticky, gr_off) in [(0, false), (10_000, false), (10_001, false), (10_001, true)] {
                 let stall = (path != Path::Standalone).then_some(ctx);
                 let irq = Gv100Irq::with_stall(0, stall);
@@ -16020,8 +16021,8 @@ mod tests {
                         nv_rs_test_gr_reset_set_in_flight(path == Path::ResetReplay);
                         let (mut stale, mut retry) = (false, false);
                         let none = core::ptr::null_mut();
-                        let rc = rn::nv_rs_rmapi_rc_recover_pgraph_fault(7, 1, 0x1000, 13, 0, none, none, none, &mut stale, &mut retry);
-                        assert_eq!((rc, stale, retry), (0, true, false));
+                        let rc = rn::nv_rs_rmapi_rc_recover_pgraph_fault(7, generation, 0x1000, 13, 0, none, none, none, &mut stale, &mut retry);
+                        assert_eq!((rc, stale, retry), (0, generation == 1, false));
                         if path == Path::ResetReplay {
                             assert_eq!(counts(), (0, 0));
                             assert!(deliver().is_empty());
