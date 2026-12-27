@@ -19,9 +19,11 @@ use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
     PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_HUB, PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_SET_0,
+    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_SET_0,
     PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
+#[cfg(test)]
+use nv_rs_core::gpu::gv100_irq_service::PMC_BIT_HUB;
 use nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_CHANNEL_INTR;
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -2191,10 +2193,6 @@ pub struct LiveEngine {
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
-    /// Retains Pascal's replayable-fault (`PMC_BIT_HUB = 0x200`) restoration intent
-    /// across `mask_all` / bind / arm / refresh failures until restoration is verified
-    /// or teardown cancels it.
-    pascal_fault_intr_restore_pending: bool,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
@@ -2465,7 +2463,6 @@ impl LiveEngine {
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             irq_armed: false,
-            pascal_fault_intr_restore_pending: false,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
@@ -2834,17 +2831,11 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return true;
         }
-        if self.capture_pascal_replayable_fault_before_mask().is_err() {
-            self.fail_closed_cold_owner_if_present(core::ptr::null_mut());
-            return false;
-        }
-        let had_pascal_fault = self.pascal_fault_intr_restore_pending;
         if !self.disarm_pgraph_irq_inner(false) {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
             return false;
         }
-        self.pascal_fault_intr_restore_pending = had_pascal_fault;
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
             .leaving_pfifo(self.channel_intr_bit());
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
@@ -2939,17 +2930,10 @@ impl LiveEngine {
                 if arm_err != 0 {
                     // SAFETY: `self.pci` is live while `self.active` holds.
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
-                    let keep_pending = self.pascal_fault_intr_restore_pending;
                     let _ = self.disarm_pgraph_irq_inner(false);
-                    // Keep HUB masked on arm failure while preserving restoration intent
-                    // for a subsequent retry once IRQ arming succeeds.
-                    self.pascal_fault_intr_restore_pending = keep_pending;
                     arm_failed = true;
                 } else {
                     self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
-                    if self.irq_armed && !self.restore_pascal_replayable_fault_if_pending() {
-                        arm_failed = true;
-                    }
                 }
             } else {
                 if !already_bound {
@@ -2969,10 +2953,11 @@ impl LiveEngine {
                 arm_failed = true;
             }
         } else {
-            // Do not leave partial `active_mask` bits enabled when arming is skipped.
-            if !self.mask_all_or_fail_close_cold_owner(raw) || !drained {
-                arm_failed = true;
-            }
+            // Do not leave partial `active_mask` bits enabled when arming is skipped,
+            // and never report success or reset retry accounting when no IRQ owner was
+            // bound/armed (e.g., all managed sources quarantined or drain failed).
+            let _ = self.mask_all_or_fail_close_cold_owner(raw);
+            arm_failed = true;
             if !drained {
                 // SAFETY: `self.pci` is live while `self.active` holds.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
@@ -3002,78 +2987,11 @@ impl LiveEngine {
         true
     }
 
-    /// Captures Pascal's replayable-fault route (`PMC_BIT_HUB = 0x200`) into
-    /// `pascal_fault_intr_restore_pending` before an all-bank PMC mask.
-    ///
-    /// Returns `Ok(())` when restoration intent is already pending, when this is
-    /// not a live Pascal device, or when `PMC_INTR_EN_0` read cleanly (latching
-    /// `pascal_fault_intr_restore_pending = true` iff `PMC_BIT_HUB` is set).
-    /// Returns `Err(())` and records `NOTE_IRQ_STORM(-5)` when `PMC_INTR_EN_0`
-    /// cannot be read or returns a PRI-fault word, so callers abort all-bank
-    /// masking and fail closed without fabricating HUB restoration intent.
-    fn capture_pascal_replayable_fault_before_mask(&mut self) -> Result<(), ()> {
-        if self.pascal_fault_intr_restore_pending
-            || !self.arch_mode.is_pascal()
-            || self.pci.is_null()
-            || pci_is_removed(self.pci)
-        {
-            return Ok(());
-        }
-        match self.pci_read32_checked(u64::from(PMC_INTR_EN_0)) {
-            Ok(en) if !is_pri_fault_word(en) => {
-                if (en & PMC_BIT_HUB) != 0 {
-                    self.pascal_fault_intr_restore_pending = true;
-                }
-                Ok(())
-            }
-            _ => {
-                // SAFETY: `self.pci` is live while `self.active` holds.
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
-                Err(())
-            }
-        }
-    }
-
-    /// Re-enables Pascal's replayable-fault route (`PMC_BIT_HUB = 0x200`) whenever
-    /// restoration intent is pending and a live cold IRQ owner is published for
-    /// `self.pci`. Clears `pascal_fault_intr_restore_pending` only once hardware
-    /// readback confirms `PMC_BIT_HUB` is set.
-    pub(crate) fn restore_pascal_replayable_fault_if_pending(&mut self) -> bool {
-        if !self.pascal_fault_intr_restore_pending {
-            return true;
-        }
-        if self.pci.is_null() || pci_is_removed(self.pci) {
-            return false;
-        }
-        if lookup_cold_irq_handle(self.pci).0.is_null() {
-            return false;
-        }
-        let ok = self
-            .pci_write32_checked(u64::from(PMC_INTR_EN_SET_0), PMC_BIT_HUB)
-            .and_then(|()| self.pci_read32_checked(u64::from(PMC_INTR_EN_0)))
-            .is_ok_and(|en| !is_pri_fault_word(en) && (en & PMC_BIT_HUB) == PMC_BIT_HUB);
-        if ok {
-            self.pascal_fault_intr_restore_pending = false;
-            true
-        } else {
-            // SAFETY: `self.pci` is live while `self.active` holds.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
-            false
-        }
-    }
-
-    /// Masks all PMC interrupt sources (including Pascal's `PMC_BIT_HUB`) when
-    /// rearming a quiesced IRQ owner fails or is deferred, preserving Pascal HUB
-    /// restoration intent only when `PMC_INTR_EN_0` confirms HUB was enabled.
-    /// Returns `false` if the enable register is unreadable or all-bank PMC
-    /// masking fails to verify on a live device (caller must fail-closed disarm
-    /// the C IRQ owner).
+    /// Masks all PMC interrupt sources when rearming a quiesced IRQ owner fails
+    /// or is deferred. Returns `false` if all-bank PMC masking fails to verify on
+    /// a live device (caller must fail-closed disarm the C IRQ owner).
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn mask_all_after_rearm_failure(&mut self) -> bool {
-        if self.capture_pascal_replayable_fault_before_mask().is_err() {
-            self.fail_closed_cold_owner_if_present(self.irq_handle);
-            return false;
-        }
         if self.pci.is_null() || pci_is_removed(self.pci) {
             return true;
         }
@@ -3163,23 +3081,14 @@ impl LiveEngine {
     }
 
     /// If `handle` has an uncleared all-bank PMC fail-closed latch on a live GPU,
-    /// optionally captures Pascal's replayable-fault intent (`PMC_BIT_HUB`),
     /// re-verifies all PMC banks are masked via `StormGuardedServicer::mask_all`,
     /// and clears `all_bank_fail_closed` only once masking is confirmed (leaving
     /// `handle` fail-closed and returning `false` otherwise).
-    pub(crate) fn recover_all_bank_fail_closed(
-        &mut self,
-        handle: *mut c_void,
-        preserve_pascal_hub: bool,
-    ) -> bool {
+    pub(crate) fn recover_all_bank_fail_closed(&mut self, handle: *mut c_void) -> bool {
         // SAFETY: `handle` is either null (returns `false`) or the live published owner.
         let latched = unsafe { is_irq_all_bank_fail_closed(handle) };
         if !latched || self.pci.is_null() || pci_is_removed(self.pci) {
             return true;
-        }
-        if preserve_pascal_hub && self.capture_pascal_replayable_fault_before_mask().is_err() {
-            self.fail_closed_cold_owner_if_present(handle);
-            return false;
         }
         if StormGuardedServicer::mask_all(self).is_err() && !pci_is_removed(self.pci) {
             self.fail_closed_cold_owner_if_present(handle);
@@ -3193,10 +3102,10 @@ impl LiveEngine {
     fn disarm_pgraph_irq_inner(&mut self, clear_deferred: bool) -> bool {
         let handle = self.irq_handle;
         // If a prior all-bank mask failure fail-closed `handle`, re-verify all PMC
-        // banks (including Pascal `PMC_BIT_HUB`) and clear `all_bank_fail_closed`
-        // BEFORE calling `nv_rs_irq_quiesce` (which refuses partial `ops.mask`
-        // recovery while `all_bank_fail_closed` stays latched).
-        if !self.recover_all_bank_fail_closed(handle, !clear_deferred) {
+        // banks and clear `all_bank_fail_closed` BEFORE calling `nv_rs_irq_quiesce`
+        // (which refuses partial `ops.mask` recovery while `all_bank_fail_closed`
+        // stays latched).
+        if !self.recover_all_bank_fail_closed(handle) {
             return false;
         }
         let quiesce_ok = if !handle.is_null() {
@@ -3207,10 +3116,10 @@ impl LiveEngine {
         };
         if !quiesce_ok {
             if !handle.is_null() && !self.pci.is_null() && !pci_is_removed(self.pci) {
-                // `live_irq_mask` only clears PFIFO/PGRAPH, not non-managed PMC banks
-                // such as Pascal `PMC_BIT_HUB`: latch `all_bank_fail_closed` on a failed
-                // disarm quiesce so a subsequent `LinuxIrq::close_raw` cannot retire
-                // handlers via stall-only `ops.mask` before all-bank masking is verified.
+                // `live_irq_mask` only clears PFIFO/PGRAPH, not non-managed PMC banks:
+                // latch `all_bank_fail_closed` on a failed disarm quiesce so a
+                // subsequent `LinuxIrq::close_raw` cannot retire handlers via
+                // stall-only `ops.mask` before all-bank masking is verified.
                 self.fail_closed_cold_owner_if_present(handle);
             }
             if let Some(irq_ctx) = self.live_irq_ctx() {
@@ -3225,15 +3134,13 @@ impl LiveEngine {
         } else {
             self.irq_armed
         };
-        // Verify all PMC interrupt enable banks (including Pascal `PMC_BIT_HUB`)
-        // are masked BEFORE clearing `self.irq_handle`, live lookup, or `irq_ctx`.
-        // On mask verification failure, fail-close the C owner (`mask_required = true`
-        // + shared-INTx inhibit) and retain `self.irq_handle` / `self.irq_armed` so
-        // `deactivate()` and `retry_deferred_retirement_with_pci` never skip deferred
-        // teardown while HUB or another PMC bank may remain enabled.
-        let need_mask_verify = was_armed
-            || (self.pascal_fault_intr_restore_pending && (clear_deferred || !handle.is_null()));
-        if need_mask_verify
+        // Verify all PMC interrupt enable banks are masked BEFORE clearing
+        // `self.irq_handle`, live lookup, or `irq_ctx`. On mask verification
+        // failure, fail-close the C owner (`mask_required = true` + shared-INTx
+        // inhibit) and retain `self.irq_handle` / `self.irq_armed` so
+        // `deactivate()` and `retry_deferred_retirement_with_pci` never skip
+        // deferred teardown while any PMC bank may remain enabled.
+        if was_armed
             && !self.pci.is_null()
             && !pci_is_removed(self.pci)
             && StormGuardedServicer::mask_all(self).is_err()
@@ -3256,7 +3163,6 @@ impl LiveEngine {
             clear_gr_reset_deferred(self.gpu_id);
         }
         self.irq_armed = false;
-        self.pascal_fault_intr_restore_pending = false;
         true
     }
 
@@ -3277,16 +3183,9 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
         }
-        if only_if_stuck
-            && !self.pascal_fault_intr_restore_pending
-            && self.irq_servicer.active_mask != 0
-            && self.irq_servicer.stuck_mask == 0
+        if only_if_stuck && self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0
         {
             return true;
-        }
-        if self.capture_pascal_replayable_fault_before_mask().is_err() {
-            self.fail_closed_cold_owner_if_present(self.irq_handle);
-            return false;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
             .leaving_pfifo(self.channel_intr_bit());
@@ -3324,8 +3223,7 @@ impl LiveEngine {
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
             return false;
         }
-        // Keep `pascal_fault_intr_restore_pending` latched while the IRQ owner is still
-        // quiesced; the caller restores `PMC_BIT_HUB` and resets the retry counter only
+        // While a live IRQ handle is bound, the caller resets the retry counter only
         // after `rearm_irq_handle` succeeds (or re-masks all PMC sources and retries if
         // rearm fails). When no live IRQ handle is bound, refresh is the final step.
         #[cfg(not(nv_rs_edu_guest))]
@@ -9929,12 +9827,9 @@ impl LiveEngine {
         self.active = true;
         #[cfg(not(nv_rs_edu_guest))]
         if profile.id.is_pascal() && !pci.is_null() && !lookup_cold_irq_handle(pci).0.is_null() {
-            // Cold PCI registration verified all PMC sources masked (including `PMC_BIT_HUB`)
-            // and kept HUB masked while the cold owner is unbound/disarmed. Seed restoration
-            // intent and immediately invoke the checked bind/arm path (which schedules a
-            // bounded delayed retry on transient failure and keeps `PMC_BIT_HUB` masked
-            // until `nv_rs_irq_bind` and `nv_rs_irq_arm` succeed).
-            self.pascal_fault_intr_restore_pending = true;
+            // Cold PCI registration verified all PMC sources masked (including `PMC_BIT_HUB`).
+            // Immediately bind and arm the storm-guarded `PFIFO | PGRAPH` servicer (keeping
+            // unserviced `PMC_BIT_HUB` masked until HUB interrupt servicing is implemented).
             let _ = self.arm_pgraph_irq();
         }
         self.start_pex_util_counters();
@@ -14418,7 +14313,6 @@ impl LiveEnginePool {
             if engine.irq_handle == owner {
                 register_live_irq_handle(engine.gpu_id, core::ptr::null_mut());
                 clear_gr_reset_deferred(engine.gpu_id);
-                engine.pascal_fault_intr_restore_pending = false;
                 engine.irq_handle = core::ptr::null_mut();
                 engine.irq_armed = false;
                 if let Some(irq_ctx) = engine.live_irq_ctx() {
@@ -16057,7 +15951,6 @@ mod tests {
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
         forward_gsp_irq_regs: bool,
-        fail_hub_set_once: bool,
         fail_sysmem_flush_write_val: Option<u32>,
     }
 
@@ -16139,8 +16032,7 @@ mod tests {
                 gr_busy_forever: false,
                 fail_gr_cur_ctx_read: false,
                 forward_pci_command: false,
-            forward_gsp_irq_regs: false,
-            fail_hub_set_once: false,
+                forward_gsp_irq_regs: false,
                 fail_sysmem_flush_write_val: None,
             }
         }
@@ -16511,25 +16403,12 @@ mod tests {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
         }
-        let (forward_irq, fail_hub_set) = MOCK_PRAMIN.with(|m| {
-            let mut borrow = m.borrow_mut();
-            let Some(p) = borrow.as_mut() else {
-                return (false, false);
-            };
-            if p.fail_hub_set_once && offset == u64::from(PMC_INTR_EN_SET_0) && val == PMC_BIT_HUB
-            {
-                p.fail_hub_set_once = false;
-                return (false, true);
-            }
-            (
+        let forward_irq = MOCK_PRAMIN.with(|m| {
+            m.borrow().as_ref().is_some_and(|p| {
                 p.forward_gsp_irq_regs
-                    && (matches!(offset, 0x100..=0x188) || offset == u64::from(XVE_EOI)),
-                false,
-            )
+                    && (matches!(offset, 0x100..=0x188) || offset == u64::from(XVE_EOI))
+            })
         });
-        if fail_hub_set {
-            return Some(Err(status::INVALID_STATE));
-        }
         if forward_irq {
             // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` by the calling test.
             let rc = unsafe { nv_rs_pci_write32_irq(pci, offset, val) };
@@ -31334,12 +31213,13 @@ mod tests {
             }
 
             let mut effective = 0u32;
-            // SAFETY: `cold_raw` is bound and armed above; inject `0x144` failure during
-            // bound refresh so `nv_rs_rmapi_service_interrupts_for_gpu` latches
+            // SAFETY: `cold_raw` is bound and armed above (only serviced PFIFO|PGRAPH
+            // enabled; unserviced `PMC_BIT_HUB` stays masked). Inject `0x144` failure
+            // during bound refresh so `nv_rs_rmapi_service_interrupts_for_gpu` latches
             // `all_bank_fail_closed` on `cold_raw` and schedules a delayed retry.
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+                assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
                 fixture_gsp_read_fails_once(0x144, -5);
             }
             clear_gr_reset_deferred(gpu_id);
@@ -31371,8 +31251,8 @@ mod tests {
             DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), 2));
 
             // Once hardware recovers, the delayed poll verifies all-bank PMC masking,
-            // clears `all_bank_fail_closed`, quiesces, refreshes, rearms `cold_raw`,
-            // and restores `PMC_BIT_HUB`.
+            // clears `all_bank_fail_closed`, quiesces, refreshes, and rearms `cold_raw`
+            // with only serviced `PFIFO | PGRAPH` enabled (`PMC_BIT_HUB` stays masked).
             // SAFETY: serialized under `lock_test_engine_pool`.
             unsafe {
                 crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id);
@@ -31381,7 +31261,7 @@ mod tests {
                 assert!(nv_rs_test_irq_is_armed(cold_raw));
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
             }
-            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
             assert!(!take_irq_rearm_after_gr_reset(gpu_id));
 
             // Clean up pool slot and published cold IRQ handle.
@@ -31435,7 +31315,7 @@ mod tests {
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
             assert_eq!(effective, 0);
 
-            // 2. Activate GP106 cleanly inside `LIVE_ENGINES` (enabling `PFIFO | PGRAPH | HUB`).
+            // 2. Activate GP106 cleanly inside `LIVE_ENGINES` (enabling only serviced `PFIFO | PGRAPH`).
             {
                 // SAFETY: `with_pascal_cold_irq_fixture` holds `lock_test_engine_pool`.
                 let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
@@ -31467,7 +31347,7 @@ mod tests {
             DELAYED_POLL_CALLS.with(|v| {
                 assert_eq!(v.borrow().as_slice(), &[(gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]);
             });
-            // Recovery poll succeeds, clears latch, rearms, and restores `PMC_BIT_HUB`.
+            // Recovery poll succeeds, clears latch, and rearms `PFIFO | PGRAPH` (keeping HUB masked).
             // SAFETY: serialized under `lock_test_engine_pool`.
             unsafe {
                 crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu_id);
@@ -31475,11 +31355,11 @@ mod tests {
                 assert!(nv_rs_test_irq_is_armed(cold_raw));
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
             }
-            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
             // 4. Failed first `nv_rs_irq_quiesce` inside Pascal `disarm_pgraph_irq` must latch
             //    `all_bank_fail_closed`, preventing a subsequent stall-only `close` from
-            //    retiring handlers while `PMC_BIT_HUB` remains enabled in `0x140`.
+            //    retiring handlers before all-bank masking is verified.
             // SAFETY: inject `0x140` read failure during `live_irq_mask` inside disarm quiesce.
             unsafe { fixture_gsp_read_fails_once(0x140, -5) };
             {
@@ -31585,14 +31465,14 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn pascal_cold_irq_activation_arm_refresh_and_teardown_preserves_replayable_fault() {
+    fn pascal_cold_irq_activation_arm_refresh_and_teardown_keeps_unserviced_hub_masked() {
         use crate::irq::ColdRegistration;
 
-        with_pascal_cold_irq_fixture(|mock, pci, lease| {
-
-            // 1. Cold PCI registration succeeds, Pascal restores `PMC_BIT_HUB (0x200)` in
-            //    `0x160`, and `arm_pgraph_irq` / `refresh_pgraph_irq_servicer` must preserve
-            //    `PMC_BIT_HUB` alongside `PFIFO | PGRAPH` until teardown (`disarm_pgraph_irq`).
+        with_pascal_cold_irq_fixture(|_mock, pci, lease| {
+            // 1. Cold PCI registration succeeds, masks all PMC sources (including any
+            //    early-boot `PMC_BIT_HUB`), and `arm_pgraph_irq` / `refresh_pgraph_irq_servicer`
+            //    enable ONLY the serviced `PFIFO | PGRAPH` bits while keeping unserviced
+            //    `PMC_BIT_HUB` masked across arm, quiesce, rearm, and teardown.
             let cold = {
                 // SAFETY: test owns `lease` exclusively with no register lock held.
                 let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
@@ -31601,7 +31481,8 @@ mod tests {
             };
             set_cold_irq_handle(pci, cold.raw_ptr());
             let mut effective = 0u32;
-            // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` above.
+            // SAFETY: seed `PMC_BIT_HUB` to simulate early-boot HUB enable; `arm_pgraph_irq`
+            // must mask it and never re-enable it until HUB servicing is implemented.
             unsafe {
                 assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
@@ -31615,40 +31496,16 @@ mod tests {
             eng.pci = pci;
             eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
 
-            // Transient pre-mask `PMC_INTR_EN_0` capture failure on initial arm must
-            // return `false`, leave `pascal_fault_intr_restore_pending == false`, leave
-            // `PMC_BIT_HUB` untouched, and schedule a bounded delayed bind/arm retry.
+            // Arm failure (`PMC_INTR_EN_SET_0` ignored): `0x140` stays `0` (HUB masked)
+            // and a bounded retry is scheduled.
             clear_gr_reset_deferred(eng.gpu_id);
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
-            // SAFETY: injects a one-shot `0x140` read failure on the test fixture.
-            unsafe { fixture_gsp_read_fails_once(0x140, -5) };
-            assert!(!eng.arm_pgraph_irq());
-            assert!(!eng.irq_armed);
-            assert!(eng.irq_handle.is_null());
-            assert!(!eng.pascal_fault_intr_restore_pending);
-            // SAFETY: `cold` is live; capture failure must fail-close the cold owner.
-            assert!(unsafe { nv_rs_test_irq_mask_required(cold.raw_ptr()) });
-            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
-            DELAYED_POLL_CALLS.with(|v| {
-                assert_eq!(
-                    v.borrow().as_slice(),
-                    &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
-                );
-                v.borrow_mut().clear();
-            });
-            // SAFETY: confirms `0x140` was left untouched (`PMC_BIT_HUB`) on aborted capture.
-            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
-            assert_eq!(effective, PMC_BIT_HUB);
-
-            // Arm failure (`PMC_INTR_EN_SET_0` ignored): HUB must stay masked (not
-            // re-enabled on failed arm) while restoration intent is retained and a
-            // bounded retry is scheduled.
             // SAFETY: serialized by `lock_test_engine_pool`; `pci` is registered above.
             unsafe { fixture_pmc_en_set_ignored(true) };
             assert!(!eng.arm_pgraph_irq());
             assert!(!eng.irq_armed);
             assert!(eng.irq_handle.is_null());
-            assert!(eng.pascal_fault_intr_restore_pending);
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
             // SAFETY: reads effective `0x140` after failed arm and re-enables SET writes.
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
@@ -31656,32 +31513,17 @@ mod tests {
                 fixture_pmc_en_set_ignored(false);
             }
 
-            // Retry arming with a transient HUB restore write failure: `arm_pgraph_irq`
-            // stays armed for `PFIFO | PGRAPH`, retains `pascal_fault_intr_restore_pending`,
-            // returns `false`, and schedules a bounded delayed retry via `defer_irq_refresh_retry`.
-            clear_gr_reset_deferred(eng.gpu_id);
-            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
-            mock.with(|m| m.fail_hub_set_once = true);
-            assert!(!eng.arm_pgraph_irq());
+            // Clean arm enables ONLY `PFIFO | PGRAPH` (keeping `PMC_BIT_HUB` masked).
+            assert!(eng.arm_pgraph_irq());
             assert!(eng.irq_armed);
-            assert!(eng.pascal_fault_intr_restore_pending);
             assert_eq!(eng.irq_handle, cold.raw_ptr());
-            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
-            DELAYED_POLL_CALLS.with(|v| {
-                assert_eq!(
-                    v.borrow().as_slice(),
-                    &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
-                );
-                v.borrow_mut().clear();
-            });
-            // SAFETY: reads effective `0x140` (`PFIFO | PGRAPH` armed, HUB still pending).
+            // SAFETY: reads effective `0x140` from the shared GSP register fixture.
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
             assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
             // Disarm `mask_all` verification failure inside re-arm (`0x144` fails once)
-            // must fail-close `cold`, retain `irq_handle`/`irq_armed`, preserve
-            // `pascal_fault_intr_restore_pending`, and return `false` so a subsequent
-            // arm (or `deactivate()` retry) completes masking and restores `PMC_BIT_HUB`.
+            // must fail-close `cold`, retain `irq_handle`/`irq_armed`, and return `false`
+            // so a subsequent arm completes cleanly.
             // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` above.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert!(!eng.arm_pgraph_irq());
@@ -31689,44 +31531,29 @@ mod tests {
             assert!(eng.irq_armed);
             // SAFETY: `cold` is live; `disarm_pgraph_irq_inner` must fail-close on mask error.
             assert!(unsafe { nv_rs_test_irq_mask_required(cold.raw_ptr()) });
-            assert!(eng.pascal_fault_intr_restore_pending);
 
-            // Next arm attempt succeeds cleanly: restores `PFIFO | PGRAPH | PMC_BIT_HUB`
-            // and clears `pascal_fault_intr_restore_pending`.
+            // Next arm attempt succeeds cleanly: restores only `PFIFO | PGRAPH`.
             assert!(eng.arm_pgraph_irq());
             assert!(eng.irq_armed);
-            assert!(!eng.pascal_fault_intr_restore_pending);
             assert_eq!(eng.irq_handle, cold.raw_ptr());
             // SAFETY: reads effective `0x140` from the shared GSP register fixture.
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
-            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
-            // RC-recovery quiesce -> refresh failure (bank-1 verification failure after
-            // clearing bank 0) retains `pascal_fault_intr_restore_pending`; next, a
-            // successful refresh leaves `PMC_BIT_HUB` masked with intent still pending
-            // until the caller's `rearm_irq_handle` succeeds. If rearm fails,
-            // `mask_all_after_rearm_failure()` masks all PMC sources (including HUB) and
-            // retains intent until a later rearm + HUB restore succeeds.
+            // Quiescing the Pascal IRQ owner masks ALL enabled hardware sources (`0x140 == 0`
+            // — no unserviced `PMC_BIT_HUB` left enabled while the owner is disarmed).
             // SAFETY: `eng.irq_handle` is bound and live under `cold`.
             unsafe {
                 assert_eq!(nv_rs_irq_quiesce(eng.irq_handle), 0);
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, PMC_BIT_HUB);
-                // Force `0x144` readback failure so `mask_all` wipes HUB and fails.
+                assert_eq!(effective, 0);
+                // Force `0x144` readback failure during bound refresh.
                 fixture_gsp_read_fails_once(0x144, -5);
             }
             let mut batch = FatalFaultBatch::new(eng.gpu_id);
             assert!(!eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert!(eng.pascal_fault_intr_restore_pending);
-            // SAFETY: reads effective `0x140` after failed refresh (HUB wiped by `mask_all`).
-            unsafe {
-                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, 0);
-            }
             // Exhaust the fast retry budget before refresh: while `eng.irq_handle` is bound,
-            // `refresh_pgraph_irq_servicer` must NOT reset the retry budget (so persistent
-            // rearm or post-rearm HUB restore failures stay in slow `1000 ms` backoff rather
-            // than hot-looping at `10 ms`).
+            // `refresh_pgraph_irq_servicer` must NOT reset the retry budget.
             clear_gr_reset_deferred(eng.gpu_id);
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
             for _ in 0..MAX_IRQ_REFRESH_RETRIES {
@@ -31739,11 +31566,7 @@ mod tests {
                     Some((eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS))
                 );
             });
-            // Retry refresh with `only_if_stuck = true`: succeeds while keeping HUB
-            // masked, `pascal_fault_intr_restore_pending = true`, and retries in slow
-            // backoff until rearm + HUB restore both succeed.
-            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
-            assert!(eng.pascal_fault_intr_restore_pending);
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
             defer_irq_refresh_retry(eng.gpu_id, eng.pci);
             DELAYED_POLL_CALLS.with(|v| {
                 assert_eq!(v.borrow().len(), (MAX_IRQ_REFRESH_RETRIES + 1) as usize);
@@ -31752,110 +31575,30 @@ mod tests {
                     Some((eng.gpu_id, IRQ_REFRESH_SLOW_RETRY_DELAY_MS))
                 );
             });
-            // SAFETY: reads effective `0x140` (all sources remain masked while the
-            // IRQ owner is still quiesced prior to `nv_rs_irq_arm`).
+            // SAFETY: post-refresh rearm failure leaves `0x140 == 0`; `mask_all_after_rearm_failure`
+            // fails closed on `0x144` read error, then recovers cleanly and rearms `PFIFO | PGRAPH`.
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
                 assert_eq!(effective, 0);
-                // Simulated post-refresh rearm failure (`0x140` readback error inside
-                // `live_irq_unmask`): owner stays disarmed, `mask_all_after_rearm_failure()`
-                // clears all PMC bits (`0`), and `pascal_fault_intr_restore_pending` stays
-                // true for retry.
                 fixture_gsp_read_fails_once(0x140, -5);
                 assert_eq!(nv_rs_irq_arm(eng.irq_handle), -5);
+                fixture_gsp_read_fails_once(0x144, -5);
             }
+            assert!(!eng.mask_all_after_rearm_failure());
+            // SAFETY: `eng.irq_handle` is live and fail-closed by `mask_all_after_rearm_failure`.
+            assert!(unsafe { nv_rs_irq_is_all_bank_fail_closed(eng.irq_handle) });
             assert!(eng.mask_all_after_rearm_failure());
-            assert!(eng.pascal_fault_intr_restore_pending);
-            // SAFETY: reads effective `0x140` (must be `0` while owner is disarmed),
-            // rearms cleanly (`0x140 == PFIFO | PGRAPH`), then restores HUB.
+            // SAFETY: latch cleared; rearm brings back only `PFIFO | PGRAPH`.
             unsafe {
-                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, 0);
+                assert!(!nv_rs_irq_is_all_bank_fail_closed(eng.irq_handle));
                 assert_eq!(nv_rs_irq_arm(eng.irq_handle), 0);
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
             }
-            // Post-rearm transient HUB restore failure keeps `pending = true`; retry
-            // restores `PMC_BIT_HUB` alongside `PFIFO | PGRAPH` and clears `pending`.
-            mock.with(|m| m.fail_hub_set_once = true);
-            assert!(!eng.restore_pascal_replayable_fault_if_pending());
-            assert!(eng.pascal_fault_intr_restore_pending);
-            assert!(eng.restore_pascal_replayable_fault_if_pending());
-            assert!(!eng.pascal_fault_intr_restore_pending);
-            reset_irq_refresh_retries(eng.gpu_id);
-            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
-            defer_irq_refresh_retry(eng.gpu_id, eng.pci);
-            DELAYED_POLL_CALLS.with(|v| {
-                assert_eq!(
-                    v.borrow().as_slice(),
-                    &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
-                );
-            });
-            clear_gr_reset_deferred(eng.gpu_id);
-            // SAFETY: reads effective `0x140` after rearm + HUB restore.
-            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
-            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
-            // Non-refresh quiesced poll rearm failure (HUB still enabled when `nv_rs_irq_arm`
-            // fails): `mask_all_after_rearm_failure()` must mask HUB too (`0x140 == 0`) and
-            // latch `pascal_fault_intr_restore_pending = true` so subsequent rearm + restore
-            // brings back `PFIFO | PGRAPH | HUB`.
-            // SAFETY: `eng.irq_handle` is bound and live under `cold`.
-            unsafe {
-                assert_eq!(nv_rs_irq_quiesce(eng.irq_handle), 0);
-                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, PMC_BIT_HUB);
-                fixture_pmc_en_set_ignored(true);
-                assert_eq!(nv_rs_irq_arm(eng.irq_handle), -5);
-                // `live_irq_unmask` rollback only masks managed stall bits; HUB is still set
-                // until `mask_all_after_rearm_failure()` masks all PMC sources.
-                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, PMC_BIT_HUB);
-            }
-            // Scenario A (independent, starting with `pending == false`): unreadable `0x140`
-            // must abort all-bank masking, NOT fabricate `pascal_fault_intr_restore_pending`,
-            // and return `false` so the caller fails-closed on the C owner.
-            assert!(!eng.pascal_fault_intr_restore_pending);
-            // SAFETY: injects a single one-shot `0x140` read failure on the test fixture.
-            unsafe { fixture_gsp_read_fails_once(0x140, -5) };
-            assert!(!eng.mask_all_after_rearm_failure());
-            assert!(!eng.pascal_fault_intr_restore_pending);
-            // SAFETY: verifies all-bank masking was aborted (`0x140` still holds HUB) and
-            // invokes `fail_closed_irq_handle` on the live C IRQ handle owned by `cold`.
-            unsafe {
-                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, PMC_BIT_HUB);
-                fail_closed_irq_handle(eng.irq_handle);
-            }
-            // Scenario B (independent): readable `0x140` (HUB set) followed by `0x144`
-            // bank-1 mask verification failure latches `pending = true` and returns `false`
-            // so the caller fails-closed on the C owner (`nv_rs_irq_fail_closed`).
-            // SAFETY: injects a single one-shot `0x144` read failure on the test fixture.
-            unsafe { fixture_gsp_read_fails_once(0x144, -5) };
-            assert!(!eng.mask_all_after_rearm_failure());
-            assert!(eng.pascal_fault_intr_restore_pending);
-            // SAFETY: `eng.irq_handle` is the live C IRQ handle owned by `cold`.
-            unsafe { fail_closed_irq_handle(eng.irq_handle) };
-            // Clean retry of `mask_all_after_rearm_failure()` succeeds and clears `0x140 == 0`.
-            assert!(eng.mask_all_after_rearm_failure());
-            assert!(eng.pascal_fault_intr_restore_pending);
-            // SAFETY: verifies HUB was masked (`0x140 == 0`), then recovers rearm + HUB.
-            unsafe {
-                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, 0);
-                fixture_pmc_en_set_ignored(false);
-                assert_eq!(nv_rs_irq_arm(eng.irq_handle), 0);
-            }
-            assert!(eng.restore_pascal_replayable_fault_if_pending());
-            assert!(!eng.pascal_fault_intr_restore_pending);
-            // SAFETY: reads effective `0x140` after non-refresh recovery.
-            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
-            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
-
-            // Teardown disarms all PMC sources cleanly (`0x140 == 0`) and cancels intent.
+            // Teardown disarms all PMC sources cleanly (`0x140 == 0`).
             assert!(eng.disarm_pgraph_irq());
             assert!(!eng.irq_armed);
-            assert!(!eng.pascal_fault_intr_restore_pending);
             assert!(eng.irq_handle.is_null());
             assert!(lookup_live_irq_handle(eng.gpu_id).is_null());
             // SAFETY: reads effective `0x140` after teardown disarm.
@@ -31865,7 +31608,7 @@ mod tests {
             set_cold_irq_handle(pci, core::ptr::null_mut());
             drop(cold);
 
-            // 2. Cold PCI registration fails: Pascal keeps `PMC_BIT_HUB` masked and publishes
+            // 2. Cold PCI registration fails: Pascal keeps all PMC bits masked and publishes
             //    no cold IRQ owner; `arm_pgraph_irq` must leave `0x140 == 0`.
             // SAFETY: serialized by `lock_test_engine_pool`.
             unsafe { fixture_cold_irq_set(true, -5) };
@@ -31910,8 +31653,8 @@ mod tests {
             eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
 
             // Case 1: Pre-lookup PMC mask failure fail-closes the published cold owner,
-            // preserves Pascal HUB restoration intent, schedules deferred retry, returns false,
-            // and refuses unbound quiesce until a clean retry binds/arms and disarms.
+            // schedules deferred retry, returns false, and refuses unbound quiesce until
+            // a clean retry binds/arms and disarms.
             let cold1 = new_cold();
             // SAFETY: fixture PCI handle is live.
             unsafe {
@@ -31927,19 +31670,17 @@ mod tests {
                 assert!(nv_rs_test_irq_mask_required(cold1.raw_ptr()));
                 assert_eq!(nv_rs_irq_quiesce(cold1.raw_ptr()), -5);
             }
-            assert!(eng.pascal_fault_intr_restore_pending);
             assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
-            // Clean retry recovers binding, clears `mask_required`, and restores HUB.
+            // Clean retry recovers binding, clears `mask_required`, and keeps HUB masked.
             assert!(eng.arm_pgraph_irq());
             // SAFETY: `cold1` is live.
             assert!(!unsafe { nv_rs_test_irq_mask_required(cold1.raw_ptr()) });
-            assert!(!eng.pascal_fault_intr_restore_pending);
             assert!(eng.disarm_pgraph_irq());
             set_cold_irq_handle(pci, core::ptr::null_mut());
             drop(cold1);
 
             // Case 2: Bind failure + unverified post-bind PMC re-mask fail-closes `raw`
-            // while keeping Pascal HUB restoration intent and returning false.
+            // and returns false.
             let cold2 = new_cold();
             // SAFETY: fixture PCI handle is live; skip 1st `0x144` read (initial mask), fail 2nd.
             unsafe {
@@ -31952,19 +31693,20 @@ mod tests {
             assert!(!eng.arm_pgraph_irq());
             // SAFETY: `cold2` is live.
             assert!(unsafe { nv_rs_test_irq_mask_required(cold2.raw_ptr()) });
-            assert!(eng.pascal_fault_intr_restore_pending);
             assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
             assert!(eng.arm_pgraph_irq());
             // SAFETY: `cold2` is live.
             assert!(!unsafe { nv_rs_test_irq_mask_required(cold2.raw_ptr()) });
-            assert!(!eng.pascal_fault_intr_restore_pending);
             assert!(eng.disarm_pgraph_irq());
             set_cold_irq_handle(pci, core::ptr::null_mut());
             drop(cold2);
 
-            // Case 3: Skipped-setup (`active_mask == 0`, both PFIFO & PGRAPH stuck) +
-            // unverified re-mask must fail-close `raw`, return false, NOT reset retry
-            // accounting, and preserve HUB restoration.
+            // Case 3a: Skipped-setup (`active_mask == 0`, both PFIFO & PGRAPH stuck) +
+            // unverified re-mask must fail-close `raw`, return false, and NOT reset retry
+            // accounting.
+            // Case 3b (Round 9): Even when all-bank `mask_all` verifies cleanly while
+            // `active_mask == 0 && drained`, `arm_pgraph_irq` must STILL return false,
+            // NOT reset retry accounting, and schedule a bounded retry without binding.
             let cold3 = new_cold();
             clear_gr_reset_deferred(eng.gpu_id);
             reset_irq_refresh_retries(eng.gpu_id);
@@ -31973,8 +31715,8 @@ mod tests {
             }
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
             // SAFETY: latch both PFIFO and PGRAPH in `0x100` so `thread_service` quarantines
-            // all sources (`active_mask == 0`, skipping partial #3281 bind), skip 1st `0x144`
-            // read (initial mask), and fail 2nd `0x144` read (skipped-setup re-mask).
+            // all sources (`active_mask == 0`), skip 1st `0x144` read (initial mask), and
+            // fail 2nd `0x144` read (skipped-setup re-mask).
             unsafe {
                 assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
                 assert_eq!(
@@ -31987,9 +31729,22 @@ mod tests {
             assert!(!eng.arm_pgraph_irq());
             // SAFETY: `cold3` is live.
             assert!(unsafe { nv_rs_test_irq_mask_required(cold3.raw_ptr()) });
-            assert!(eng.pascal_fault_intr_restore_pending);
             assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
             // Retry budget was NOT reset, so the scheduled retry used slow backoff (`1000 ms`).
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().last().copied(),
+                    Some((eng.gpu_id, IRQ_REFRESH_SLOW_RETRY_DELAY_MS))
+                );
+            });
+            // Case 3b: Now `0x144` succeeds, `drained == true`, and `active_mask == 0`
+            // (both PFIFO and PGRAPH still stuck in `0x100`). Must STILL return false,
+            // leave `irq_handle` null / unarmed, and keep slow retry backoff.
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            assert!(!eng.arm_pgraph_irq());
+            assert!(!eng.irq_armed);
+            assert!(eng.irq_handle.is_null());
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
             DELAYED_POLL_CALLS.with(|v| {
                 assert_eq!(
                     v.borrow().last().copied(),
@@ -32038,9 +31793,9 @@ mod tests {
             assert_eq!(effective, 0);
 
             // Case 5a: Transient BAR0 failure during Pascal `activate_legacy` keeps
-            // `PMC_BIT_HUB` masked (`0x140 == 0`), fail-closes the unbound cold owner,
-            // retains `pascal_fault_intr_restore_pending`, and schedules the bounded
-            // delayed retry; once BAR0 recovers, the retry binds, arms, and enables HUB.
+            // all PMC sources masked (`0x140 == 0`), fail-closes the unbound cold owner,
+            // and schedules the bounded delayed retry; once BAR0 recovers, the retry
+            // binds and arms ONLY `PFIFO | PGRAPH` (keeping `PMC_BIT_HUB` masked).
             let cold5 = new_cold();
             let cold5_raw = cold5.raw_ptr();
             let mut pascal_eng = LiveEngine::new();
@@ -32053,27 +31808,25 @@ mod tests {
                 Ok(())
             );
             assert!(!pascal_eng.irq_armed);
-            assert!(pascal_eng.pascal_fault_intr_restore_pending);
             // SAFETY: `cold5_raw` is fail-closed and `0x140` remains `0` while unbound.
             assert!(unsafe { nv_rs_test_irq_mask_required(cold5_raw) });
             // SAFETY: `0x140` must remain `0` until binding and arming succeed.
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
             assert_eq!(effective, 0);
             assert!(take_irq_rearm_after_gr_reset(0x7789));
-            // Retry after BAR0 recovers completes bind, arm, and HUB restoration.
+            // Retry after BAR0 recovers completes bind and arm of `PFIFO | PGRAPH` only.
             assert!(pascal_eng.arm_pgraph_irq());
             assert!(pascal_eng.irq_armed);
-            assert!(!pascal_eng.pascal_fault_intr_restore_pending);
-            // SAFETY: `PMC_BIT_HUB` is now enabled alongside PFIFO|PGRAPH after arming.
+            // SAFETY: only serviced `PFIFO | PGRAPH` are enabled; `PMC_BIT_HUB` stays masked.
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
-            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
             assert!(pascal_eng.disarm_pgraph_irq());
             clear_gr_reset_deferred(0x7789);
             set_cold_irq_handle(pci, core::ptr::null_mut());
             drop(cold5);
 
-            // Case 5b: Healthy Pascal `activate_legacy` completes bind, arm, and
-            // `PMC_BIT_HUB` unmask automatically without a separate `arm_pgraph_irq` call.
+            // Case 5b: Healthy Pascal `activate_legacy` completes bind and arm of
+            // `PFIFO | PGRAPH` automatically while keeping `PMC_BIT_HUB` masked.
             let cold5b = new_cold();
             let cold5b_raw = cold5b.raw_ptr();
             let mut pascal_eng2 = LiveEngine::new();
@@ -32083,15 +31836,13 @@ mod tests {
                 Ok(())
             );
             assert!(pascal_eng2.irq_armed);
-            assert!(!pascal_eng2.pascal_fault_intr_restore_pending);
             assert!(!take_irq_rearm_after_gr_reset(0x778a));
-            // SAFETY: `PMC_BIT_HUB` is enabled alongside PFIFO|PGRAPH after activation.
+            // SAFETY: only serviced `PFIFO | PGRAPH` are enabled after activation.
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
-            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
-            // Case 6: Quiesced `refresh_pgraph_irq_servicer` failure (`0x140` unreadable while
-            // `live_irq_mask` only masked PFIFO|PGRAPH, leaving HUB set) fail-closes the
-            // quiesced handle (`mask_required == true`) immediately.
+            // Case 6: Quiesced `refresh_pgraph_irq_servicer` failure (`0x140` unreadable)
+            // fail-closes the quiesced handle (`mask_required == true`) immediately.
             // SAFETY: `cold5b_raw` is bound and armed above.
             unsafe {
                 assert_eq!(nv_rs_irq_quiesce(cold5b_raw), 0);
@@ -32250,6 +32001,11 @@ mod tests {
                 crate::pmu_bringup::run_post_unload_on_pci(core::ptr::null_mut(), false),
                 Err(-19)
             );
+            // Case 9c (Round 9): `fifo_bringup::PciFifoRegs` delegates `delay_us` and
+            // `bus_slot_220` to the real shared `McReset` implementation (no `NOT_SUPPORTED` stubs).
+            let (delay_res, bus_res) = crate::fifo_bringup::test_pci_fifo_regs_services(pci);
+            assert_eq!(delay_res, Ok(()));
+            assert!(bus_res.is_ok(), "PciFifoRegs::bus_slot_220 must not stub NOT_SUPPORTED: {bus_res:?}");
         });
     }
 

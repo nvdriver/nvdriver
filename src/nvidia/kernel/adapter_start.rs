@@ -417,13 +417,33 @@ const NOTE_RESTORE_FAILED: u32 = 0x4d43_00fe;
 /// Services of the first-open engine reset _nv043609rm for the unified
 /// first-open stage path. The full reset reaches only the register, delay
 /// and bus methods; the partial-reset callees have no provider here.
-pub(crate) struct McReset<'a>(pub(crate) &'a mut LockedGpuRegisters);
-impl McReset<'_> {
-    fn note(&mut self, value: u32) {
-        unsafe { nv_rs_bringup_note(self.0.pci_token(), NOTE_RESET_DIAGNOSTIC, value) };
+/// Register I/O + PCI token surface shared by `McReset` across live `LockedGpuRegisters`
+/// and deferred post-unload `PciCheckedIo` teardown (`fifo_bringup::PciFifoRegs`).
+pub(crate) trait McResetIo: nv_rs_core::gpu::registers::RegisterIo {
+    fn reset_pci_token(&self) -> *mut core::ffi::c_void;
+}
+
+impl McResetIo for LockedGpuRegisters {
+    fn reset_pci_token(&self) -> *mut core::ffi::c_void {
+        self.pci_token()
     }
 }
-impl nv_rs_core::gpu::registers::RegisterIo for McReset<'_> {
+
+#[cfg(not(nv_rs_edu_guest))]
+impl McResetIo for crate::rmapi_engine::PciCheckedIo {
+    fn reset_pci_token(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+}
+
+pub(crate) struct McReset<'a, R = LockedGpuRegisters>(pub(crate) &'a mut R);
+impl<R: McResetIo> McReset<'_, R> {
+    fn note(&mut self, value: u32) {
+        // SAFETY: `reset_pci_token()` returns the live PCI token owned by the caller.
+        unsafe { nv_rs_bringup_note(self.0.reset_pci_token(), NOTE_RESET_DIAGNOSTIC, value) };
+    }
+}
+impl<R: McResetIo> nv_rs_core::gpu::registers::RegisterIo for McReset<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.0.read32(offset)
     }
@@ -431,7 +451,7 @@ impl nv_rs_core::gpu::registers::RegisterIo for McReset<'_> {
         self.0.write32(offset, value)
     }
 }
-impl bus_stage::Diagnostics for McReset<'_> {
+impl<R: McResetIo> bus_stage::Diagnostics for McReset<'_, R> {
     fn log(&mut self, _module: u32, location: u32) -> Result<(), NvStatus> {
         self.note(location);
         Ok(())
@@ -474,7 +494,7 @@ impl bus_stage::Diagnostics for McReset<'_> {
 /// The function at OBJBUS+220 uses none of these; StateLoad proper does, and
 /// its providers (BAR2 instance block, system-memory flush, GPU+22c8 object)
 /// do not exist yet.
-impl bus_stage::LoadServices for McReset<'_> {
+impl<R: McResetIo> bus_stage::LoadServices for McReset<'_, R> {
     fn nv030976(&mut self, _region: u32) -> Result<ExecutedStatus, NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
@@ -506,8 +526,9 @@ impl bus_stage::LoadServices for McReset<'_> {
         Err(NvStatus::NOT_SUPPORTED)
     }
 }
-impl mc_reset::Services for McReset<'_> {
+impl<R: McResetIo> mc_reset::Services for McReset<'_, R> {
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        // SAFETY: bounded kernel busy-wait helper (`udelay`).
         unsafe { nv_rs_os_busy_us(microseconds) };
         Ok(())
     }
@@ -3500,17 +3521,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
             // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
             // and `XVE_EOI` `0x88704` with GV100) before `activate_legacy_runtime()`
-            // runs. `ColdRegistration::register` verifies all PMC enable banks (including
-            // `PMC_BIT_HUB`) are masked before Linux registers the vector; keep
-            // `PMC_BIT_HUB` masked while the cold owner is unbound/disarmed so no
-            // unhandled shared-INTx interrupt can fire. `LiveEngine::activate_legacy`
-            // seeds `pascal_fault_intr_restore_pending = true` whenever a Pascal cold
-            // IRQ owner is published and immediately invokes `arm_pgraph_irq`
-            // (scheduling a bounded delayed retry on transient failure) so
-            // `PMC_BIT_HUB` is enabled strictly after `nv_rs_irq_bind` and
-            // `nv_rs_irq_arm` succeed. Declared before `_api`
-            // so teardown runs `deactivate_runtime` -> drop `_api` -> clear
-            // `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
+            // runs. `ColdRegistration::register_with_slot` verifies all PMC enable
+            // banks (including `PMC_BIT_HUB`) are masked before Linux registers the
+            // vector; `PMC_BIT_HUB` stays masked until HUB interrupt servicing is
+            // wired and tested so no unserviced hardware source can fire on shared
+            // INTx or remain armed across quiesce. `LiveEngine::activate_legacy`
+            // immediately binds and arms the storm-guarded `PFIFO | PGRAPH` servicer
+            // (scheduling a bounded delayed retry on transient failure). Declared
+            // before `_api` so teardown runs `deactivate_runtime` -> drop `_api` ->
+            // clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
             let _pascal_irq = if profile.id.is_pascal() {
                 // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
                 // table-full reclamation runs without violating the register-lock order.

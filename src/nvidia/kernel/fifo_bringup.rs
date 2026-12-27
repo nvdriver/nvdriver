@@ -301,12 +301,20 @@ impl RegisterIo for PciFifoRegs {
 
 #[cfg(not(nv_rs_edu_guest))]
 impl FifoRegisters for PciFifoRegs {
-    fn delay_us(&mut self, _microseconds: u32) -> Result<(), NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+    fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+        mc_reset::Services::delay_us(&mut McReset(&mut self.0), microseconds)
     }
     fn bus_slot_220(&mut self) -> Result<ExecutedStatus, NvStatus> {
-        Err(NvStatus::NOT_SUPPORTED)
+        mc_reset::Services::bus_slot_220(&mut McReset(&mut self.0))
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+pub(crate) fn test_pci_fifo_regs_services(
+    pci: *mut core::ffi::c_void,
+) -> (Result<(), NvStatus>, Result<ExecutedStatus, NvStatus>) {
+    let mut regs = PciFifoRegs(crate::rmapi_engine::PciCheckedIo(pci));
+    (regs.delay_us(1), regs.bus_slot_220())
 }
 
 /// What the retained software graph supplies.
