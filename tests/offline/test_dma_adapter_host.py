@@ -116,11 +116,11 @@ struct device {
 };
 struct device *get_device(struct device *dev);
 void put_device(struct device *dev);
-void mock_dev_log(const struct device *dev, const char *level);
-#define dev_warn(dev, fmt, ...) mock_dev_log((dev), "warn")
-#define dev_warn_ratelimited(dev, fmt, ...) mock_dev_log((dev), "warn")
-#define dev_err(dev, fmt, ...) mock_dev_log((dev), "err")
-#define dev_info_ratelimited(dev, fmt, ...) mock_dev_log((dev), "info")
+void mock_dev_log(const struct device *dev, const char *level, const char *fmt, ...);
+#define dev_warn(dev, ...) mock_dev_log((dev), "warn", __VA_ARGS__)
+#define dev_warn_ratelimited(dev, ...) dev_warn((dev), __VA_ARGS__)
+#define dev_err(dev, ...) mock_dev_log((dev), "err", __VA_ARGS__)
+#define dev_info_ratelimited(dev, ...) mock_dev_log((dev), "info", __VA_ARGS__)
 #endif
 """,
     "linux/module.h": r"""
@@ -225,9 +225,10 @@ static int mock_err_logs = 0;
 static int mock_info_logs = 0;
 
 #ifdef CONFIG_X86
-static unsigned long mock_clflush_addrs[64];
+/* Zero denotes a barrier; flush entries carry a cache-line address. */
+static unsigned long mock_flush_trace[64];
 #endif
-static int mock_clflush_count = 0;
+static size_t mock_flush_count = 0;
 
 struct device *get_device(struct device *dev)
 {
@@ -244,9 +245,10 @@ void put_device(struct device *dev)
     }
 }
 
-void mock_dev_log(const struct device *dev, const char *level)
+void mock_dev_log(const struct device *dev, const char *level, const char *fmt, ...)
 {
     (void)dev;
+    (void)fmt;
     if (strcmp(level, "warn") == 0)
         mock_warn_logs++;
     else if (strcmp(level, "err") == 0)
@@ -377,16 +379,24 @@ void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr
 
 void dma_rmb(void) { mock_rmb_calls++; }
 void dma_wmb(void) { mock_wmb_calls++; }
-void mb(void) { mock_mb_calls++; }
 
 #ifdef CONFIG_X86
-void clflushopt(volatile void *p)
+static void record_flush_event(unsigned long event)
 {
-    if (mock_clflush_count < 64)
-        mock_clflush_addrs[mock_clflush_count] = (unsigned long)p;
-    mock_clflush_count++;
+    assert(mock_flush_count < sizeof(mock_flush_trace) / sizeof(mock_flush_trace[0]));
+    mock_flush_trace[mock_flush_count++] = event;
 }
+
+void clflushopt(volatile void *p) { record_flush_event((unsigned long)p); }
 #endif
+
+void mb(void)
+{
+    mock_mb_calls++;
+#ifdef CONFIG_X86
+    record_flush_event(0);
+#endif
+}
 
 #include "dma_adapter.c"
 
@@ -419,7 +429,7 @@ static void reset_mocks(void)
     mock_warn_logs = 0;
     mock_err_logs = 0;
     mock_info_logs = 0;
-    mock_clflush_count = 0;
+    mock_flush_count = 0;
 }
 
 static void test_context_create_and_platform_dev(void)
@@ -479,14 +489,14 @@ static void assert_clflush_range(const void *base, u64 offset, u64 bytes)
 {
     unsigned long start = ((unsigned long)base + (unsigned long)offset) & ~63UL;
     unsigned long end = (unsigned long)base + (unsigned long)offset + (unsigned long)bytes;
-    int idx = 0;
+    size_t idx = 0;
 
-    assert(mock_mb_calls == 2);
+    assert(mock_flush_count >= 2 && mock_flush_trace[idx++] == 0);
     for (unsigned long p = start; p < end; p += 64UL, idx++) {
-        assert(idx < mock_clflush_count);
-        assert(mock_clflush_addrs[idx] == p);
+        assert(idx < mock_flush_count);
+        assert(mock_flush_trace[idx] == p);
     }
-    assert(mock_clflush_count == idx);
+    assert(mock_flush_count == idx + 1 && mock_flush_trace[idx] == 0);
 }
 #endif
 
@@ -550,7 +560,7 @@ static void test_pri_error_avoidance_and_data_ops(void)
     assert(nv_rs_dma_write_word(ctx, &b, &m, 64, 0xdeadbeefu) == 0);
     assert(nv_rs_dma_read_word(ctx, &b, &m, 64, &word) == 0 && word == 0xdeadbeefu);
 
-    mock_clflush_count = 0;
+    mock_flush_count = 0;
     mock_mb_calls = 0;
     mock_wmb_calls = 0;
     assert(nv_rs_dma_sync_device(ctx, &b, &m, 10, 120) == 0);
@@ -558,7 +568,7 @@ static void test_pri_error_avoidance_and_data_ops(void)
 #ifdef CONFIG_X86
     assert_clflush_range(cpu_ptr, 10, 120);
 #endif
-    mock_clflush_count = 0;
+    mock_flush_count = 0;
     mock_mb_calls = 0;
     mock_rmb_calls = 0;
     assert(nv_rs_dma_sync_cpu(ctx, &b, &m, 10, 120) == 0);
