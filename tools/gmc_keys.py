@@ -14,6 +14,7 @@ expands it: per command its ID, whether the kernel side handles it (`GMCAPI_KERN
     python3 tools/gmc_keys.py --root DIR     # JSON; tools/driver_profile.py renders it into the profile
 """
 import argparse
+from collections.abc import Sequence
 import json
 import os
 from pathlib import Path
@@ -78,7 +79,7 @@ PROBE_TIMEOUT = 30
 
 
 def _compile_and_run_probe(
-    rm: Path, name: str, probe: str, label: str, extra_flags: list[str] | tuple[str, ...] = ()
+    rm: Path, name: str, probe: str, label: str, extra_flags: Sequence[str] = ()
 ) -> str:
     with tempfile.TemporaryDirectory() as tmp:
         src, exe = Path(tmp) / f"{name}.c", Path(tmp) / name
@@ -200,7 +201,8 @@ def check_seq_groups(root: Path, si_keys) -> list:
     bad = []
     for macro, keys in seq_groups(root):
         got = [(k, ids.get(k)) for k in keys]
-        if any(v is None for _, v in got) or any(b[1] - a[1] != 1 for a, b in zip(got, got[1:], strict=False)):
+        pairs = zip(got, got[1:])  # noqa: B905 (Python 3.9)
+        if any(v is None for _, v in got) or any(b[1] - a[1] != 1 for a, b in pairs):
             bad.append((macro, got))
     return bad
 
