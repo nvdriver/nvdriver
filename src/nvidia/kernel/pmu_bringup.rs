@@ -3472,6 +3472,10 @@ fn run_runtime_engines(
                                                     } => {
                                                         let eff = saved.cur_gpc_ndiv;
                                                         retune_saved = Some(saved);
+                                                        if !saved.gpc_request_confirmed(regs) {
+                                                            retune_failed = true;
+                                                            return None;
+                                                        }
                                                         retune_khz = Some((
                                                             gpc_from_khz,
                                                             gpc_to_khz,
@@ -3521,16 +3525,12 @@ fn run_runtime_engines(
                                                     st.cur_vid_duty = saved.cur_vid_duty;
                                                 }
                                             } else if let Some(saved) = retune_saved {
-                                                p0_state.restore = Some(match p0_state.baseline {
-                                                    Some(base) => saved.with_baseline(base),
-                                                    None => saved,
-                                                });
+                                                p0_state.restore = Some(RuntimeP0State::restore_with_baseline(
+                                                    saved, p0_state.baseline,
+                                                ));
                                             }
                                         } else if retune_failed {
-                                            p0_state.boost_dirty = true;
-                                            if let Some(ref mut st) = p0_state.restore {
-                                                st.sync_after_failed_boost(regs);
-                                            }
+                                            p0_state.boost_failed(regs, retune_saved);
                                         }
                                         // Only after the write succeeded, or when the active
                                         // boost already sits at the cap: never before (#367).
@@ -4503,8 +4503,7 @@ fn run_runtime_engines(
                                                     }
                                                 }
                                             } else if idle_failed {
-                                                p0_state.boost_dirty = true;
-                                                st.sync_after_failed_boost(regs);
+                                                p0_state.boost_failed(regs, None);
                                             }
                                         }
                                         // Retry any unfinished P8 idle voltage reduction without
@@ -4922,24 +4921,8 @@ fn run_runtime_engines(
                                                         ..
                                                     } => {
                                                         let eff_gpc = saved.cur_gpc_ndiv;
-                                                        let gpc_confirmed = nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs)
-                                                            == Some(eff_gpc);
-                                                        if !gpc_confirmed {
-                                                            // Clock write was not confirmed by hardware
-                                                            // readback: retain current rail and retry.
-                                                            p0_state.boost_dirty = true;
-                                                            if let Some(ref mut st) = p0_state.restore {
-                                                                st.sync_after_failed_boost(regs);
-                                                            } else {
-                                                                let mut st = match p0_state.baseline {
-                                                                    Some(base) => {
-                                                                        saved.with_baseline(base)
-                                                                    }
-                                                                    None => saved,
-                                                                };
-                                                                st.sync_after_failed_boost(regs);
-                                                                p0_state.restore = Some(st);
-                                                            }
+                                                        if !saved.gpc_request_confirmed(regs) {
+                                                            p0_state.boost_failed(regs, Some(saved));
                                                         } else {
                                                             tick_aux.applied_gpc_ndiv = eff_gpc;
                                                             p0_state.boost_dirty = false;
@@ -4975,12 +4958,9 @@ fn run_runtime_engines(
                                                                 st.max_gpc_ndiv =
                                                                     st.max_gpc_ndiv.max(eff_gpc);
                                                             } else {
-                                                                p0_state.restore = Some(match p0_state.baseline {
-                                                                    Some(base) => {
-                                                                        saved.with_baseline(base)
-                                                                    }
-                                                                    None => saved,
-                                                                });
+                                                                p0_state.restore = Some(RuntimeP0State::restore_with_baseline(
+                                                                    saved, p0_state.baseline,
+                                                                ));
                                                             }
                                                         }
                                                     }
@@ -4996,10 +4976,7 @@ fn run_runtime_engines(
                                                         }
                                                     }
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::NafllNotReady(_) => {
-                                                        p0_state.boost_dirty = true;
-                                                        if let Some(ref mut st) = p0_state.restore {
-                                                            st.sync_after_failed_boost(regs);
-                                                        }
+                                                        p0_state.boost_failed(regs, None);
                                                     }
                                                 }
                                             }
@@ -5019,10 +4996,7 @@ fn run_runtime_engines(
                                                 } else if hw_gpc != Some(live_gpc) {
                                                     // Live hardware clock is unconfirmed or differs
                                                     // from `live_gpc`: keep current rail and retry clock.
-                                                    p0_state.boost_dirty = true;
-                                                    if let Some(ref mut st) = p0_state.restore {
-                                                        st.sync_after_failed_boost(regs);
-                                                    }
+                                                    p0_state.boost_failed(regs, None);
                                                 } else {
                                                     #[cfg(not(nv_rs_edu_guest))]
                                                     {
@@ -5335,6 +5309,31 @@ struct RuntimeP0State {
 
 #[cfg(not(nv_rs_edu_guest))]
 impl RuntimeP0State {
+    fn restore_with_baseline(
+        saved: nv_rs_core::gpu::gv100_p0_boost::SavedP0State,
+        baseline: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    ) -> nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
+        match baseline {
+            Some(base) => saved.with_baseline(base),
+            None => saved,
+        }
+    }
+
+    /// Keep a first unconfirmed boost under the thermal guard and retry the request on a later tick.
+    fn boost_failed(
+        &mut self,
+        regs: &mut LockedGpuRegisters,
+        attempted: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
+    ) {
+        self.boost_dirty = true;
+        if self.restore.is_none() && let Some(saved) = attempted {
+            self.restore = Some(Self::restore_with_baseline(saved, self.baseline));
+        }
+        if let Some(ref mut saved) = self.restore {
+            saved.sync_after_failed_boost(regs);
+        }
+    }
+
     /// The one deadline of a tick for all its PMU waits, if the start missed its voltage raise (stock divergence
     /// SD-47): the late raise, each voltage step that it then allows, and the power reading.
     fn tick_budget(&self) -> Option<level_guard::Budget> {
@@ -5637,7 +5636,8 @@ fn runtime_startup_p0_boost(
     st: &mut RuntimeP0State,
     p0_boost_khz: &mut Option<(u32, u32, u32)>,
 ) -> nv_rs_core::gpu::gv100_p0_boost::P0GpcRetune {
-    st.clamp_notice.retune_with_cap(
+    let mut unconfirmed = None;
+    let step = st.clamp_notice.retune_with_cap(
         req_gpc,
         startup_volt_supports_req,
         boot_volt_cap,
@@ -5672,12 +5672,12 @@ fn runtime_startup_p0_boost(
                     gpc_to_khz,
                     xbar_to_khz,
                 } => {
+                    if !saved.gpc_request_confirmed(registers) {
+                        unconfirmed = Some(saved);
+                        return None;
+                    }
                     let eff_ndiv = saved.cur_gpc_ndiv;
-                    let saved = match st.baseline {
-                        Some(base) => saved.with_baseline(base),
-                        None => saved,
-                    };
-                    st.restore = Some(saved);
+                    st.restore = Some(RuntimeP0State::restore_with_baseline(saved, st.baseline));
                     st.boost_dirty = false;
                     *p0_boost_khz = Some((gpc_from_khz, gpc_to_khz, xbar_to_khz));
                     Some(eff_ndiv)
@@ -5698,7 +5698,11 @@ fn runtime_startup_p0_boost(
                 }
             }
         },
-    )
+    );
+    if unconfirmed.is_some() {
+        st.boost_failed(registers, unconfirmed);
+    }
+    step
 }
 
 #[cfg(not(nv_rs_edu_guest))]

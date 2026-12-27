@@ -158,7 +158,7 @@ struct Reg {
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
     fail_read: Option<u32>,
-    half_fault: bool,
+    gpc_read_fault: Option<(u16, u8)>,
     temp_reads: usize,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
@@ -175,9 +175,13 @@ struct Reg {
 
 impl RegisterIo for Reg {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        if offset == GPC_REQUEST && self.half_fault && self.gpc_ndiv() == 174 {
-            self.half_fault = false;
-            return Ok(0xbad0_0001);
+        if offset == GPC_REQUEST {
+            if let Some((ndiv, reads)) = self.gpc_read_fault.filter(|&(ndiv, _)| self.gpc_ndiv() == ndiv) {
+                self.gpc_read_fault = (reads > 1).then_some((ndiv, reads - 1));
+                if reads == 1 {
+                    return Ok(0xbad0_0001);
+                }
+            }
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -216,7 +220,7 @@ impl Default for Reg {
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
             fail_read: None,
-            half_fault: false,
+            gpc_read_fault: None,
             temp_reads: 0,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
@@ -4608,14 +4612,53 @@ fn a_partial_thermal_downstep_keeps_the_hot_ceiling_in_the_same_tick() {
         assert_eq!(io.registers.gpc_ndiv(), 190);
         io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
         io.registers.gpc_writes.clear();
-        io.registers.half_fault = true;
+        io.registers.gpc_read_fault = Some((174, 1));
         tick_once(io, &mut run);
-        assert!(!io.registers.half_fault, "{:?}", io.registers.gpc_writes);
+        assert!(io.registers.gpc_read_fault.is_none(), "{:?}", io.registers.gpc_writes);
         assert_eq!(run.p0_state.restore.unwrap().tier, ThermalTier::Hot);
         assert!(io.registers.gpc_ndiv() <= 174, "writes {:?}", io.registers.gpc_writes);
         seconds(io, &mut run, 2);
         assert_eq!(io.registers.gpc_ndiv(), 160);
     });
+}
+
+/// The ramp itself completed. A failed final confirmation must keep the request pending.
+#[test]
+fn an_unconfirmed_gpc_request_at_start_or_retune_is_retried() {
+    for during_start in [true, false] {
+        runtime_case(693_750, |io| {
+            if during_start {
+                // Let the ramp read its final store. Fail the independent confirmation.
+                io.registers.gpc_read_fault = Some((172, 2));
+            }
+            let mut run = started(io, 750_000);
+            let target = if during_start {
+                172
+            } else {
+                io.copy_out_power = vec![(0, 100_000)];
+                seconds(io, &mut run, 3);
+                assert_eq!(run.tick_aux.applied_gpc_ndiv, 172);
+                // Leave the retry to the once-a-second path, without a same-tick power-cap write.
+                ask(|a| (a.gpc_ndiv, a.power_limit_mw) = (166, 0));
+                io.registers.gpc_read_fault = Some((166, 2));
+                for _ in 0..5 {
+                    tick_once(io, &mut run);
+                    if io.registers.gpc_read_fault.is_none() {
+                        break;
+                    }
+                }
+                166
+            };
+            assert!(io.registers.gpc_read_fault.is_none(), "start={during_start}");
+            assert!(run.p0_state.boost_dirty, "start={during_start}");
+            assert_ne!(run.tick_aux.applied_gpc_ndiv, target);
+            assert_eq!(run.p0_state.restore.unwrap().orig_ndiv, [74; 4]);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 2);
+            assert_eq!((run.tick_aux.applied_gpc_ndiv, io.registers.gpc_ndiv(), run.p0_state.boost_dirty),
+                       (target, target, false), "start={during_start}");
+        });
+    }
 }
 
 /// Elevated idle clocks obey the thermal ceiling both on a sensorless board already Hot and when a board

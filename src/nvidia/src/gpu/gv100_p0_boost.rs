@@ -714,12 +714,17 @@ impl SavedP0State {
         }
     }
 
+    pub fn gpc_request_confirmed(&self, regs: &mut impl RegisterIo) -> bool {
+        read_gv100_gpc_nafll_ndiv(regs) == Some(self.cur_gpc_ndiv)
+    }
+
     /// Reconciles cached live boost state after a failed runtime `boost_gv100_p0` call:
     /// marks `cur_vid_duty` unknown so `thermal_tick_gv100_p0` will re-verify and reprogram
     /// `VID0_PWM` on the next readable tick, and refreshes `cur_gpc_ndiv` from hardware in
     /// case a pre-voltage clock reduction already lowered GPC.
     pub fn sync_after_failed_boost<R: RegisterIo>(&mut self, regs: &mut R) {
         self.cur_vid_duty = VID_DUTY_UNKNOWN;
+        self.fabric_pending = true;
         if let Some(live) = read_gv100_gpc_nafll_ndiv(regs) {
             if (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&live) {
                 self.cur_gpc_ndiv = live;
