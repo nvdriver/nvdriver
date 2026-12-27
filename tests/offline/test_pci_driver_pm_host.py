@@ -767,7 +767,12 @@ int pci_save_state(struct pci_dev *pdev) {
     pdev->state_saved = true; /* matches Linux setting before potential failure */
     return M.save_state_ret;
 }
-void pci_restore_state(struct pci_dev *pdev) { (void)pdev; M.restore_state_calls++; }
+void pci_restore_state(struct pci_dev *pdev) {
+    if (!pdev->state_saved)
+        return;
+    M.restore_state_calls++;
+    pdev->state_saved = false;
+}
 int pci_set_power_state(struct pci_dev *pdev, pci_power_t state) {
     M.set_power_state_calls++;
     M.last_power_state = state;
@@ -830,8 +835,9 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci) {
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci) { return pci->suspend_dma_revoked; }
 void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci) { M.pci_advance_gen_calls++; pci->suspend_dma_gen++; }
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev) {
-    (void)pdev;
     M.save_state_master_disabled_calls++;
+    if (M.save_state_master_disabled_ret == 0)
+        pdev->state_saved = true;
     return M.save_state_master_disabled_ret;
 }
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci) { M.pci_pm_resume_enter_calls++; pci->resume_depth++; }
