@@ -960,6 +960,25 @@ pub trait Engine {
         self.dummy_page(gpu)
     }
 
+    /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
+    /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
+    /// clients of one process cannot collide at the same VA in the shared default root.
+    /// `Ok(None)` means the engine has no per-space native root (use the shared default root);
+    /// `Err` means private-root creation failed and must not fall back to the shared root.
+    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Result<Option<u64>, NvStatus> {
+        Ok(None)
+    }
+
+    /// Returns the cached native root page directory of `space_id` without allocating
+    /// one. Default `None` when the engine keeps no per-space native root.
+    fn native_space_pdb_cached(&self, _gpu: u32, _space_id: u64) -> Option<u64> {
+        None
+    }
+
+    /// Releases the cached native root of `space_id` once its last alias and hardware
+    /// reference retired (pre-GSP per-space roots only; default no-op).
+    fn release_native_space_pdb(&mut self, _gpu: u32, _space_id: u64) {}
+
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
     /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).
@@ -1930,6 +1949,9 @@ pub struct SpaceInfo {
     /// The 0x90f1 object; 0 for the default space of the device.
     pub handle: u32,
     pub space: VaSpace,
+    /// Monotonic `SpaceEntry::space_id` of the space (device `default_space_id` for handle 0),
+    /// used to key a per-space native root PDB.
+    pub space_id: u64,
     pub directory: Option<PageDir>,
 }
 
@@ -1979,6 +2001,10 @@ pub trait Resolver {
 pub struct Group {
     pub client: u32,
     pub handle: u32,
+    /// The handle, in the same client, of the group this record is another reference to
+    /// (`RM_DUP_OBJECT`). Such a record has its own notifier and internal children; everything that
+    /// can change is only valid in the record named here.
+    pub copy_of: Option<u32>,
     pub gpu: u32,
     /// `hVASpace` of the request, resolved: `Some` when the group has an address space.
     pub space: Option<u32>,
@@ -2636,6 +2662,11 @@ impl<A: RmAlloc> Table<A> {
             .find(|group| group.client == client && group.handle == handle)
             .copied()
     }
+    /// The handle of the record with the state of the group `handle`, which can be a copy.
+    pub fn group_key(&self, client: u32, handle: u32) -> u32 {
+        let copy = self.group(client, handle).and_then(|group| group.copy_of);
+        copy.unwrap_or(handle)
+    }
     fn group_mut(&mut self, client: u32, handle: u32) -> Option<&mut Group> {
         self.groups
             .iter_mut()
@@ -2787,7 +2818,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .filter(|group| group.gpu == gpu)
+            .filter(|group| group.gpu == gpu && group.copy_of.is_none())
             .count() as u32;
         // A retired channel keeps the id of its freed group; count each such id once.
         for (index, ch) in self.channels.iter().flatten().filter(retired).enumerate() {
@@ -2901,6 +2932,7 @@ impl<A: RmAlloc> Table<A> {
         self.groups[slot_idx] = Some(Group {
             client: request.client,
             handle: request.handle,
+            copy_of: None,
             gpu: request.gpu,
             space,
             error_notifier: word(params, 0),
@@ -2932,6 +2964,9 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let group = slot.take().expect("slot is live");
+        if group.copy_of.is_some() || self.hand_over(group) {
+            return;
+        }
         self.drop_sm_errors((client, handle), u32::MAX);
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
@@ -2945,6 +2980,38 @@ impl<A: RmAlloc> Table<A> {
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
+    }
+
+    /// The handle of the group `gone` was freed, and before it its channels and shares. If another
+    /// handle still refers to the group, its record takes the state over (the reference count of
+    /// `kchangrpapiDestruct_IMPL`).
+    fn hand_over(&mut self, gone: Group) -> bool {
+        let old = (gone.client, gone.handle);
+        let copies = self.groups.iter_mut().flatten();
+        let mut copies =
+            copies.filter(|group| (group.client, group.copy_of) == (old.0, Some(old.1)));
+        let Some(heir) = copies.next() else {
+            return false;
+        };
+        *heir = Group {
+            handle: heir.handle,
+            copy_of: None,
+            error_notifier: heir.error_notifier,
+            context: heir.context,
+            graphics_context: heir.graphics_context,
+            // The legacy shares went with the handle: the next channel without a share makes new ones.
+            legacy: false,
+            legacy_shares: [0; 2],
+            ..gone
+        };
+        let new = heir.handle;
+        copies.for_each(|group| group.copy_of = Some(new));
+        for kept in self.sm_errors.iter_mut().flatten() {
+            if kept.group == old {
+                kept.group.1 = new;
+            }
+        }
+        true
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -2974,6 +3041,10 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(request.client, request.parent) else {
             return status::INVALID_OBJECT_HANDLE;
         };
+        if group.copy_of.is_some() {
+            // stock divergence SD-3312: only the first handle takes shares and channels.
+            return status::NOT_SUPPORTED;
+        }
         let (space_handle, flags, requested) = (
             word(request.params, 0),
             word(request.params, 4),
@@ -3209,6 +3280,10 @@ impl<A: RmAlloc> Table<A> {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
         };
+        if group.copy_of.is_some() {
+            // stock divergence SD-3312, as in `share_alloc`.
+            return status::NOT_SUPPORTED;
+        }
         let notifier = match Self::notifier(
             resolver,
             request.client,
@@ -3349,7 +3424,20 @@ impl<A: RmAlloc> Table<A> {
         let directory = if let Some(dir) = space.directory {
             dir
         } else if !space.space.externally_owned {
-            let Some(pdb) = engine.default_page_dir(request.gpu) else {
+            let native_pdb = if space.space.native_default_root {
+                match engine.native_space_pdb(request.gpu, space.space_id) {
+                    Ok(pdb) => pdb,
+                    Err(st) => {
+                        cleanup_rm_group(self, engine);
+                        return st;
+                    }
+                }
+            } else {
+                None
+            };
+            // Only an engine without per-space native roots may use the shared default
+            // root; a failed private-root creation was returned above, never substituted.
+            let Some(pdb) = native_pdb.or_else(|| engine.default_page_dir(request.gpu)) else {
                 cleanup_rm_group(self, engine);
                 return status::NOT_SUPPORTED;
             };
@@ -3734,6 +3822,48 @@ impl<A: RmAlloc> Table<A> {
         let shares = &self.shares;
         let group = physical.group;
         let dummy = engine.dummy_page(gpu);
+        // Resolve per-space native roots for other context shares before the closures below
+        // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`.
+        let mut native_dirs: DynVec<(u32, PageDir)> = DynVec::new();
+        for share in shares.iter().flatten() {
+            if share.client != physical.client
+                || share.group != group.handle
+                || share.veid == physical.veid
+            {
+                continue;
+            }
+            let Ok(info) = resolver.space(physical.client, share.space) else {
+                continue;
+            };
+            if info.directory.is_some()
+                || !info.space.native_default_root
+                || info.space.externally_owned
+            {
+                continue;
+            }
+            let directory = if share.space == physical.space.handle {
+                physical.directory
+            } else {
+                match engine.native_space_pdb(gpu, info.space_id) {
+                    Ok(Some(pdb)) => PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    },
+                    Ok(None) => continue,
+                    Err(st) => {
+                        engine.instance_end(gpu, instance, Phase::Directory);
+                        return Err(st);
+                    }
+                }
+            };
+            if !native_dirs.iter().any(|&(veid, _)| veid == share.veid)
+                && !native_dirs.try_push((share.veid, directory))
+            {
+                engine.instance_end(gpu, instance, Phase::Directory);
+                return Err(status::NO_MEMORY);
+            }
+        }
         let mut space_of = |veid: u32| {
             if physical.legacy {
                 return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));
@@ -3748,7 +3878,7 @@ impl<A: RmAlloc> Table<A> {
             }
             // Another context share of the group, in its own address space. (Not in
             // the executed cases.)
-            let space = shares
+            let Some((share_space, info)) = shares
                 .iter()
                 .flatten()
                 .find(|share| {
@@ -3756,15 +3886,30 @@ impl<A: RmAlloc> Table<A> {
                         && share.group == group.handle
                         && share.veid == veid
                 })
-                .and_then(|share| resolver.space(physical.client, share.space).ok());
-            let Some(SpaceInfo {
-                directory: Some(directory),
-                space,
-                ..
-            }) = space
+                .and_then(|share| {
+                    resolver
+                        .space(physical.client, share.space)
+                        .ok()
+                        .map(|info| (share.space, info))
+                })
             else {
                 return Ok(None);
             };
+            let directory = if let Some(directory) = info.directory {
+                directory
+            } else if info.space.native_default_root && !info.space.externally_owned {
+                if share_space == physical.space.handle {
+                    physical.directory
+                } else if let Some(&(_, directory)) = native_dirs.iter().find(|&&(v, _)| v == veid)
+                {
+                    directory
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            };
+            let space = info.space;
             let root = (directory.address, directory.sysmem);
             if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);
@@ -5975,7 +6120,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let entry_count = word(params, 40) as usize;
         if entry_count == 0 || entry_count > PROMOTE_MAX_ENTRIES {
             return status::INVALID_ARGUMENT;
@@ -6066,7 +6211,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let ch_index = if let Some(idx) = self
             .channels
             .iter()
@@ -6210,7 +6355,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .find(|group| group.gpu == gpu && group.id == group_id)
+            .find(|group| group.gpu == gpu && group.id == group_id && group.copy_of.is_none())
             .map(|group| (group.client, group.handle));
         let members = || {
             owner
@@ -7195,6 +7340,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: shared_group_handle,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -7533,6 +7679,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8024,6 +8171,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -8276,6 +8424,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8672,6 +8821,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8893,6 +9043,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
