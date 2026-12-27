@@ -8210,7 +8210,11 @@ pub(crate) fn boot(
             retained: None,
         });
     }
-    if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
+    // On AD10x the cold-boot scrubber can launch before fwsec_frts checks WPR2.
+    // Refuse an inherited region before either the scrubber or DMA setup.
+    if (fw::uses_tu_falcons(family) || family == GspFirmwareChipFamily::Ad10x)
+        && (g.rd(0x1f_a828) >> 4) != 0
+    {
         error(
             pci,
             b"WPR2 already up at attach: refusing before DMA setup (lo, hi)\0",
