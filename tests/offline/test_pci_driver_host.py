@@ -451,11 +451,14 @@ void pci_disable_sriov(struct pci_dev *dev)
 static int mock_event_seq = 0;
 static int mock_clear_master_calls = 0;
 static int mock_clear_master_seq = 0;
+static bool mock_pci_command_master_sticky = false;
 static int mock_enable_mem_ret = 0;
 static int mock_disable_dev_calls = 0;
 void pci_clear_master(struct pci_dev *dev)
 {
     dev->bus_master = false;
+    if (!mock_pci_command_master_sticky)
+        dev->pci_command &= (u16)~PCI_COMMAND_MASTER;
     mock_clear_master_calls++;
     mock_clear_master_seq = ++mock_event_seq;
 }
@@ -613,12 +616,17 @@ bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *o)
 void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *o) { assert(o->diag_locked); o->diag_locked = false; }
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned int ms) { (void)o; (void)ms; return mock_wait_diag_ok; }
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { (void)o; return 0; }
+static struct pci_dev *mock_worker_stop_reenable_bm_pdev = NULL;
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int ms)
 {
     mock_worker_stop_bounded_calls++;
     mock_worker_stop_bounded_last_owner = o;
     mock_worker_stop_bounded_last_ms = ms;
     mock_worker_stop_bounded_seq = ++mock_event_seq;
+    if (mock_worker_stop_reenable_bm_pdev) {
+        mock_worker_stop_reenable_bm_pdev->bus_master = true;
+        mock_worker_stop_reenable_bm_pdev->pci_command |= PCI_COMMAND_MASTER;
+    }
     return mock_worker_stop_ok;
 }
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *o, bool v) { o->aer_recovering = v; }
@@ -898,7 +906,12 @@ static void test_aer_recovery(void)
     mock_owner.diag_locked = true;
     mock_revoke_bm_calls = 0;
     mock_mark_skip_calls = 0;
+    pdev.bus_master = true;
+    pdev.pci_command = PCI_COMMAND_MASTER;
+    mock_worker_stop_reenable_bm_pdev = &pdev;
     assert(eh->error_detected(&pdev, pci_channel_io_frozen) == PCI_ERS_RESULT_NEED_RESET);
+    mock_worker_stop_reenable_bm_pdev = NULL;
+    assert(!pdev.bus_master && (pdev.pci_command & PCI_COMMAND_MASTER) == 0);
     assert(mock_revoke_bm_calls == 1 && mock_mark_skip_calls == 1 && mock_lease.suspend_dma_revoked);
     mock_owner.diag_locked = false;
 
@@ -910,18 +923,22 @@ static void test_aer_recovery(void)
     /* 3. slot_reset: permanent quarantine clears Bus Master, checks PCI_COMMAND_MASTER off, and retries retained cleanup */
     mock_quarantine_state = 2u; /* PERMANENT */
     pdev.bus_master = true;
-    pdev.pci_command = 0;
+    pdev.pci_command = PCI_COMMAND_MASTER;
+    mock_pci_command_master_sticky = false;
     mock_clear_master_calls = 0;
     mock_retry_retained_calls = 0;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
-    assert(mock_clear_master_calls == 1 && !pdev.bus_master);
+    assert(mock_clear_master_calls == 1 && !pdev.bus_master && (pdev.pci_command & PCI_COMMAND_MASTER) == 0);
     assert(mock_retry_retained_calls == 1);
 
-    /* If PCI_COMMAND still has MASTER set, refuses without calling retry_retained_cleanup */
+    /* If PCI_COMMAND still has MASTER set after clear, refuses without calling retry_retained_cleanup */
+    pdev.bus_master = true;
     pdev.pci_command = PCI_COMMAND_MASTER;
+    mock_pci_command_master_sticky = true;
     mock_retry_retained_calls = 0;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
     assert(mock_retry_retained_calls == 0);
+    mock_pci_command_master_sticky = false;
     pdev.pci_command = 0;
     mock_quarantine_state = 0u; /* NONE */
 
