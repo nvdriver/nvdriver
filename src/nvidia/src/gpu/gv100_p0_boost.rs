@@ -312,8 +312,8 @@ pub const fn vid_pwm_to_rail_uv(pwm0: u32, pwm1: u32) -> Option<u32> {
 /// [`V100_BOOT_RAIL_UV`] (`0x43 / 0xa0`, `718.75 mV`) boot reference.
 ///
 /// Keeping [`RailCap::Unknown`] distinct from [`RailCap::Nominal`] ensures an unverified
-/// PWM reading that is invalid or still pending never selects nominal P0
-/// fabric/GPC targets.
+/// or invalid PWM reading (bus error, `period == 0`, `duty == 0`, or `duty > period`)
+/// never selects nominal P0 fabric/GPC targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailCap {
     /// Verified live rail at or above [`V100_BOOT_RAIL_UV`]: nominal V100 P0 targets allowed.
@@ -331,10 +331,8 @@ pub enum RailCap {
 /// [`MIN_SAFE_GPC_NDIV`] (`74` = `555.0 MHz`).
 #[inline]
 pub const fn classify_boot_rail_cap(pwm0: u32, pwm1: u32) -> RailCap {
-    match super::pmu_volt::PwmVoltScale::STANDARD
-        .decode_sample(pwm0, pwm1)
-        .settled()
-    {
+    let sample = super::pmu_volt::PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1);
+    match sample.settled() {
         Some(reading) => classify_boot_rail_uv(reading.rail_uv),
         None => RailCap::Unknown,
     }
@@ -417,10 +415,8 @@ pub fn pwm_fallback_gpc_cap(
     boot_volt_cap: u16,
     margin_uv: u32,
 ) -> Option<u16> {
-    let rail_uv = super::pmu_volt::PwmVoltScale::STANDARD
-        .decode_sample(pwm0, pwm1)
-        .settled()?
-        .rail_uv;
+    let sample = super::pmu_volt::PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1);
+    let rail_uv = sample.settled()?.rail_uv;
     let hw_cap = match classify_boot_rail_uv(rail_uv) {
         RailCap::Nominal if rail_uv.saturating_sub(margin_uv) >= V100_BOOT_RAIL_UV => {
             BOOT_VOLT_MAX_GPC_NDIV
@@ -5397,18 +5393,12 @@ mod tests {
             assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, duty), 74);
             assert_eq!(pwm_fallback_gpc_cap(0xa0, duty, 172, 0), Some(74));
         }
-        for (p0, p1) in [(0x360, 0), (0, 0x43), (0xa0, 0x1ff), (u32::MAX, 0x43)] {
+        for (p0, p1) in [(0x360, 0), (0, 0x43), (u32::MAX, 0x43)] {
             assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(p0, p1), 74);
         }
-        assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, 0xbad0_0001), 74);
-        assert_eq!(
-            classify_boot_rail_cap(0xa0, VID_PWM_TRIGGER | 0x43),
-            RailCap::Unknown
-        );
-        assert_eq!(
-            pwm_fallback_gpc_cap(0xa0, VID_PWM_TRIGGER | 0x43, 172, 0),
-            None
-        );
+        for duty in [0x1ff, 0xbad0_0001, VID_PWM_TRIGGER | 0x43] {
+            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, duty), 74);
+        }
         for req in [75u16, 90, 106, 172] {
             let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
             gpu.set_rail(650_000);

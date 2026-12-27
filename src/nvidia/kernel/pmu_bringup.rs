@@ -3094,8 +3094,8 @@ fn run_runtime_engines(
                                 //    VOLT startup BEFORE optional PMGR table upload/polling so a
                                 //    PMGR timeout cannot poison VOLT's shared FBQ transport. If
                                 //    PMU VOLT load or the mandatory pre-SET `VOLT_RAIL`
-                                //    `GET_STATUS` gate fails, falls back safely to the
-                                //    GPC cap for the sampled boot rail.
+                                //    `GET_STATUS` gate fails, falls back safely to the boot-rail
+                                //    GPC cap; an unverified rail uses the clock floor.
                                 let boot_volt_cap = read_startup_boot_volt_cap(io.registers);
                                 // SAFETY: `nv_rs_v100_p0_volt_uv` takes no argument and only reads a
                                 // load-time module parameter.
@@ -3286,12 +3286,9 @@ fn run_runtime_engines(
                                         }
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if transport_has_failed(parts_ptr) {
-                                            if let Some(hw_cap) =
-                                                wake_pwm_fallback_cap(regs, boot_volt_cap, 0)
-                                            {
-                                                tick_aux.wake_fallback_cap =
-                                                    tick_aux.wake_fallback_cap.min(hw_cap);
-                                            }
+                                            let hw_cap = wake_pwm_fallback_cap(regs, boot_volt_cap, 0)
+                                                .unwrap_or(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV);
+                                            tick_aux.wake_fallback_cap = tick_aux.wake_fallback_cap.min(hw_cap);
                                         } else if is_1hz_tick
                                             && tick_aux.wake_fallback_cap != u16::MAX
                                             && volt_raised
@@ -7900,7 +7897,7 @@ fn read_vid0_pwm_pair(regs: &mut LockedGpuRegisters) -> (u32, u32) {
 
 /// Try one PWM pair and up to three 100 µs retries before using a settled rail.
 #[inline(never)]
-fn pmu_read_vid_pwm(regs: &mut LockedGpuRegisters) -> Option<pmu_volt::VidPwmReading> {
+fn pmu_read_vid_pwm(regs: &mut LockedGpuRegisters) -> Option<(u32, u32)> {
     for attempt in 0..4 {
         if attempt != 0 {
             // SAFETY: `nv_rs_os_busy_us` is a kernel microsecond delay helper with a bounded wait.
@@ -7908,16 +7905,17 @@ fn pmu_read_vid_pwm(regs: &mut LockedGpuRegisters) -> Option<pmu_volt::VidPwmRea
         }
         let (pwm0, pwm1) = read_vid0_pwm_pair(regs);
         if let Some(reading) = pmu_volt::PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1).settled() {
-            return Some(reading);
+            return Some((reading.period, reading.rail_uv));
         }
     }
     None
 }
 
+// stock divergence SD-47: Without settled boot PWM, start at the safe clock floor.
 #[inline(never)]
 fn read_startup_boot_volt_cap(regs: &mut LockedGpuRegisters) -> u16 {
     use nv_rs_core::gpu::gv100_p0_boost::{boot_volt_max_gpc_ndiv, classify_boot_rail_uv, RailCap};
-    let cap = pmu_read_vid_pwm(regs).map_or(RailCap::Unknown, |pwm| classify_boot_rail_uv(pwm.rail_uv));
+    let cap = pmu_read_vid_pwm(regs).map_or(RailCap::Unknown, |(_, uv)| classify_boot_rail_uv(uv));
     boot_volt_max_gpc_ndiv(cap)
 }
 
@@ -9189,7 +9187,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     if let Some(err) = first_rail_err(pmu_acquire_voltage_authority(io, gpu_id)) {
         return err;
     }
-    let pwm = if had_held_mutation {
+    let (raw_period, measured_uv) = if had_held_mutation {
         let Some(fresh) = pmu_read_vid_pwm(io.registers) else {
             return (0x80, 0x80);
         };
@@ -9198,8 +9196,8 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         initial_pwm
     };
     let hw_boot_uv = match floor_boot_uv {
-        Some(floor) => pwm.rail_uv.min(floor),
-        None => pwm.rail_uv,
+        Some(floor) => measured_uv.min(floor),
+        None => measured_uv,
     };
 
     // Upload THERM_DEVICE[0] (GPU TSENSE) + THERM_CHANNEL[0..16] before VOLT_LOAD so
@@ -9213,7 +9211,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     let mut dev_hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
     pmu_volt::write_volt_device_grp_hdr(&mut dev_hdr, 0x01);
     let mut dev_ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
-    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, pwm.period, 300_000, 1_000_000, volt_bounds);
+    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, raw_period, 300_000, 1_000_000, volt_bounds);
     if !pmu_stage_volt_group(
         io,
         pmu_volt::SS_OFF_VOLT_DEVICE_SET,

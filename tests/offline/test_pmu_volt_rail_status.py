@@ -297,6 +297,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
     def test_volt_rail_status_callers(self):
         production = extract_production(BRINGUP_RS)
         source = " ".join(BRINGUP_RS.read_text(encoding="utf-8").split())
+        engines = source.split("fn run_runtime_engines(", 1)[1].split("fn ", 1)[0]
+        self.assertIn("let boot_volt_cap = read_startup_boot_volt_cap(io.registers);", engines)
         # The 1 Hz tick tries a failed voltage raise of the start again, only for a clock that needs it. Only a
         # measured raise lifts the cap of the boot rail, and the ceiling of the power limit follows it.
         self.assertIn("if is_1hz_tick && !volt_raised && p0_state.pmu_volt_loaded { let ndiv = ", source)

@@ -785,10 +785,7 @@ pub struct VidPwmReading {
 
 /// Classification of a decoded `(VID0_PWM_0, VID0_PWM_1)` sample.
 ///
-/// Keeping [`VidPwmSample::Pending`] distinct from [`VidPwmSample::Invalid`] preserves
-/// stock `_nv059253rm` semantics: conservative downclock/cap paths can inspect
-/// [`VidPwmSample::reading`] instead of blindly mapping pending to `None`, while
-/// raise-clock verification ([`VerifiedRail`]) strictly requires [`VidPwmSample::Settled`].
+/// Stock `_nv059253rm` reports the latch state. Only settled duty can verify a rail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VidPwmSample {
     /// Valid `(period, duty)` with [`VID_PWM_TRIGGER`] clear (`bDone = 1`).
@@ -810,9 +807,7 @@ impl VidPwmSample {
         }
     }
 
-    /// Returns the decoded reading for both settled and pending samples (`None` only for
-    /// [`Self::Invalid`]), allowing conservative cap/telemetry paths to retain a low-rail
-    /// reading when [`VID_PWM_TRIGGER`] is still set.
+    /// Returns the decoded duty for inspection even when the hardware latch is pending.
     #[inline]
     pub const fn reading(self) -> Option<VidPwmReading> {
         match self {
@@ -1792,19 +1787,21 @@ mod verified_readback_tests {
                         Err(RailVerifyError::PendingPwm),
                     );
 
-                    assert_eq!(
-                        classify_boot_rail_cap(period, duty | VID_PWM_TRIGGER),
-                        RailCap::Unknown
+                    let pending_cap = classify_boot_rail_cap(period, duty | VID_PWM_TRIGGER);
+                    let pending_quiet = pwm_fallback_gpc_cap(
+                        period,
+                        duty | VID_PWM_TRIGGER,
+                        BOOT_VOLT_MAX_GPC_NDIV,
+                        0,
                     );
-                    assert_eq!(
-                        pwm_fallback_gpc_cap(
-                            period,
-                            duty | VID_PWM_TRIGGER,
-                            BOOT_VOLT_MAX_GPC_NDIV,
-                            0
-                        ),
-                        None
+                    let pending_margin = pwm_fallback_gpc_cap(
+                        period,
+                        duty | VID_PWM_TRIGGER,
+                        BOOT_VOLT_MAX_GPC_NDIV,
+                        MAX_VOLT_STEP_UV,
                     );
+                    assert_eq!(pending_cap, RailCap::Unknown);
+                    assert_eq!((pending_quiet, pending_margin), (None, None));
                 }
                 None => {
                     invalid_count += 1;
