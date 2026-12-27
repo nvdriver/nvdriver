@@ -5567,12 +5567,14 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    fn fault_rc_matches(c: &Channel, gpu: u32, instance: u64, xid: u32) -> bool {
+        Self::is_live_rc_channel(c, gpu, instance) && c.fault_rc_queued == Some(xid)
+    }
+
     /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
     pub fn clear_fault_rc_queued(&mut self, gpu: u32, instance_address: u64, xid: u32) -> bool {
         let mut live = self.channels.iter_mut().flatten();
-        let Some(ch) = live.find(|c| {
-            Self::is_live_rc_channel(c, gpu, instance_address) && c.fault_rc_queued == Some(xid)
-        }) else {
+        let Some(ch) = live.find(|c| Self::fault_rc_matches(c, gpu, instance_address, xid)) else {
             return false;
         };
         ch.fault_rc_queued = None;
@@ -5800,7 +5802,45 @@ impl<A: RmAlloc> Table<A> {
             group.schedule_pending = SchedulePending::None;
         }
         self.keep_sm_errors(engine, gpu, instance_address);
-        // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
+        let notified = self.notify_rc_group(
+            engine,
+            os,
+            gpu,
+            (client, group_handle),
+            xid_code,
+            engine_type,
+        );
+        Some((fault_chid, group_id, runlist, notified))
+    }
+
+    /// Completes still-queued fault notifications before the old runtime is invalidated.
+    pub fn notify_retiring_fault_groups(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        xid: u32,
+    ) {
+        for idx in 0..self.channels.len() {
+            if let Some(ch) = self.channels[idx].as_mut()
+                && Self::fault_rc_matches(ch, gpu, ch.instance.address, xid)
+            {
+                let group = (ch.client, ch.group);
+                ch.fault_rc_queued = None;
+                self.notify_rc_group(engine, os, gpu, group, xid, 1);
+            }
+        }
+    }
+
+    fn notify_rc_group(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        (client, group_handle): (u32, u32),
+        xid_code: u32,
+        engine_type: u16,
+    ) -> u32 {
         let xid = XidNotification {
             time: engine.timestamp(gpu),
             code: xid_code,
@@ -5840,7 +5880,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        Some((fault_chid, group_id, runlist, notified))
+        notified
     }
 
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
@@ -7661,35 +7701,50 @@ mod unit_tests {
 
     #[test]
     fn rc_retry_delivers_the_pending_xid_after_dma_unmap() {
-        let (client, group, handle) = (1, 2, 3);
-        let mut table = Table::new();
-        seed_group_and_channel(&mut table, client, group, handle);
-        let mut os = crate::rmapi::channel_tests::TestOs::default();
-        let pages = os.alloc_pages(0, 1, 0x1000, false, 0, -1).unwrap();
-        table.channel_mut(client, handle).unwrap().notifier = Some(Notifier {
-            memory: 4,
-            pages,
-            video: None,
-            size: NOTIFICATION_BYTES,
-            kernel_mapped: false,
-            base: 0,
-        });
-        let mut engine = ScheduleRetryEngine::new(None);
-        os.busy_write = true;
-        assert_eq!(
-            table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1),
-            Some((2, 1, 0, 0))
-        );
-        table.retry_xid_notifications(&mut os);
-        assert!(table.channel(client, handle).unwrap().pending_xid.is_some());
-        assert!(os.stored.is_empty());
+        for xid in [31u32, 62] {
+            let (client, group, handle) = (1, 2, 3);
+            let mut table = Table::new();
+            seed_group_and_channel(&mut table, client, group, handle);
+            let mut os = crate::rmapi::channel_tests::TestOs::default();
+            let pages = os.alloc_pages(0, 1, 0x1000, false, 0, -1).unwrap();
+            table.channel_mut(client, handle).unwrap().notifier = Some(Notifier {
+                memory: 4,
+                pages,
+                video: None,
+                size: NOTIFICATION_BYTES,
+                kernel_mapped: false,
+                base: 0,
+            });
+            let mut engine = ScheduleRetryEngine::new(None);
+            os.busy_write = true;
+            if xid == 62 {
+                table.channel_mut(client, handle).unwrap().fault_rc_queued = Some(xid);
+                table.notify_retiring_fault_groups(&mut engine, &mut os, 0, xid);
+                assert!(table
+                    .channel(client, handle)
+                    .unwrap()
+                    .fault_rc_queued
+                    .is_none());
+            } else {
+                assert_eq!(
+                    table.rc_recover_by_instance(&mut engine, &mut os, 0, 0x4000, 31, 1),
+                    Some((2, 1, 0, 0))
+                );
+            }
+            table.retry_xid_notifications(&mut os);
+            assert!(table.channel(client, handle).unwrap().pending_xid.is_some());
+            assert!(os.stored.is_empty());
 
-        os.busy_write = false;
-        table.retry_xid_notifications(&mut os);
-        assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
-        assert_eq!(os.stored[&(pages, 8)], 31u32.to_le_bytes());
-        assert_eq!(os.stored[&(pages, 12)], 1u16.to_le_bytes());
-        assert_eq!(os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+            os.busy_write = false;
+            table.retry_xid_notifications(&mut os);
+            assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
+            assert_eq!(os.stored[&(pages, 8)], xid.to_le_bytes());
+            assert_eq!(os.stored[&(pages, 12)], 1u16.to_le_bytes());
+            assert_eq!(os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
+            os.stored.clear();
+            table.notify_retiring_fault_groups(&mut engine, &mut os, 0, 62);
+            assert!(os.stored.is_empty());
+        }
     }
 
     #[test]
