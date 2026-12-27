@@ -1332,7 +1332,7 @@ pub const fn validate_query_dpy_static_data(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA` (`cmd = 6`, 37,160 bytes).
+/// Validates `NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA` (`cmd = 6`, 37,160 bytes on 580, 37,168 on 620).
 pub const fn validate_query_dpy_dynamic_data(
     address: u64,
     size: u32,
@@ -1344,7 +1344,7 @@ pub const fn validate_query_dpy_dynamic_data(
     let expected = if abi_620 { 37_168 } else { 37_160 };
     if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
-        || disp_handle == 0
+        || (!abi_620 && disp_handle == 0)
         || dpy_id == 0
     {
         return Err(EINVAL);
@@ -1352,7 +1352,7 @@ pub const fn validate_query_dpy_dynamic_data(
     Ok(())
 }
 
-/// Validates `NVKMS_IOCTL_VALIDATE_MODE_INDEX` (`cmd = 7`, 720 bytes).
+/// Validates `NVKMS_IOCTL_VALIDATE_MODE_INDEX` (`cmd = 7`, 720 bytes on 580, 736 on 620).
 pub const fn validate_mode_index(
     address: u64,
     size: u32,
@@ -1364,7 +1364,7 @@ pub const fn validate_mode_index(
     let expected = if abi_620 { 736 } else { 720 };
     if check_addr_and_size(address, size, expected).is_err()
         || device_handle == 0
-        || disp_handle == 0
+        || (!abi_620 && disp_handle == 0)
         || dpy_id == 0
     {
         return Err(EINVAL);
@@ -2347,6 +2347,29 @@ mod tests {
         );
         assert_eq!(
             validate_query_dpy_dynamic_data(0x1000, 37_156, false, 1, 1, 1),
+            Err(EINVAL)
+        );
+    }
+
+    #[test]
+    fn dpy_queries_only_require_a_disp_handle_on_580() {
+        for (size, validate) in [
+            (
+                37_168,
+                validate_query_dpy_dynamic_data as fn(_, _, _, _, _, _) -> _,
+            ),
+            (736, validate_mode_index),
+        ] {
+            assert_eq!(validate(0x1000, size, true, 1, 0, 1), Ok(()));
+            assert_eq!(validate(0x1000, size, true, 1, 0, 0), Err(EINVAL));
+            assert_eq!(validate(0x1000, size, true, 0, 0, 1), Err(EINVAL));
+        }
+        assert_eq!(
+            validate_query_dpy_dynamic_data(0x1000, 37_160, false, 1, 0, 1),
+            Err(EINVAL)
+        );
+        assert_eq!(
+            validate_mode_index(0x1000, 720, false, 1, 0, 1),
             Err(EINVAL)
         );
     }

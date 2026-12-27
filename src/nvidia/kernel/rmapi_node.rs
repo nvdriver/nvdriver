@@ -10158,7 +10158,7 @@ fn live_ecc_counts_publish_via_leaf_lock_and_sync_to_facts() {
 /// events (FBPA DRAM ECC SBE/DBE, ECC poison Xids, or CE scrub timeout) so GV100's adaptive
 /// HBM2 auto-backoff steps down only the affected GPU and logs the exact trigger reason (#160, #260).
 struct HbmInstabilitySlot {
-    gpu_id: AtomicU32,
+    key: AtomicU32,
     epoch: AtomicU32,
     reason_mask: AtomicU32,
     /// Bits HBM reclocking itself added to `NV_PFIFO_SCHED_DISABLE` (`0x2630`) and is
@@ -10177,7 +10177,7 @@ struct HbmInstabilitySlot {
 impl HbmInstabilitySlot {
     const fn empty() -> Self {
         Self {
-            gpu_id: AtomicU32::new(0),
+            key: AtomicU32::new(0),
             epoch: AtomicU32::new(0),
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
@@ -10212,13 +10212,16 @@ fn lock_hbm_slots() -> HbmSlotGuard {
     HbmSlotGuard
 }
 
+// Zero is a valid PCI key. U32_MAX denotes a missing PCI token, so it never owns a slot.
+fn hbm_instability_key(gpu_id: u32) -> Option<u32> {
+    gpu_id.checked_add(1)
+}
+
 fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
-    if gpu_id == 0 {
-        return None;
-    }
+    let key = hbm_instability_key(gpu_id)?;
     let _guard = lock_hbm_slots();
     for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
+        if slot.key.load(Ordering::Acquire) == key {
             return Some(slot);
         }
     }
@@ -10226,8 +10229,8 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
         return None;
     }
     for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot.gpu_id.load(Ordering::Acquire) == 0 {
-            slot.gpu_id.store(gpu_id, Ordering::Release);
+        if slot.key.load(Ordering::Acquire) == 0 {
+            slot.key.store(key, Ordering::Release);
             return Some(slot);
         }
     }
@@ -10235,12 +10238,12 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
 }
 
 fn reset_hbm_instability_slot(gpu_id: u32) {
-    if gpu_id == 0 {
+    let Some(key) = hbm_instability_key(gpu_id) else {
         return;
-    }
+    };
     let _guard = lock_hbm_slots();
     for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot.gpu_id.load(Ordering::Acquire) == gpu_id {
+        if slot.key.load(Ordering::Acquire) == key {
             // Preserve the slot whenever teardown left the HBM clock unverified or
             // PFIFO scheduler bits unrestored: without a verified restore or hardware
             // reset between removal and re-probe, the next probe must inherit these
@@ -10259,18 +10262,23 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
             slot.sched_pause_mask.store(0, Ordering::Relaxed);
             slot.sched_guard_mask.store(0, Ordering::Relaxed);
             slot.clock_unknown.store(false, Ordering::Relaxed);
-            slot.gpu_id.store(0, Ordering::Release);
+            slot.key.store(0, Ordering::Release);
             return;
         }
     }
 }
 
-/// Reserves a retained per-GPU HBM state slot before pausing PFIFO so a GPU beyond
-/// `HBM_INSTABILITY_SLOTS` never writes `NV_PFIFO_SCHED_DISABLE` without restore storage.
+/// Holds per-GPU back-off and restore state before a startup override or PFIFO pause.
 #[inline]
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, true).is_some()
+}
+
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn has_hbm_instability_slot(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, false).is_some()
 }
 
 #[inline]
@@ -12727,10 +12735,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
 /// Caller holds `nv_rs_rmapi_lock` and `node` is either null or the live RMAPI node.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(node: *mut Node, gpu_id: u32) {
+    // SAFETY: the caller holds the node lock and valid() guards the node access.
     unsafe {
-        if gpu_id == 0 {
-            return;
-        }
         if valid(node) && (&*node).gpus.facts(gpu_id).is_some() {
             return;
         }
@@ -16757,10 +16763,12 @@ unsafe fn execute(
                 }
                 let has_nice_cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
                 let can_unpriv_high = on_can_unpriv_high_interleave(&(&*node).gpu_nice);
+                // `gpu_nice` knows a channel group by its first handle, not by a copy of it.
+                let group = (&*node).classes.channels.group_key(client, object);
                 let eff_level = on_interleave_request(
                     &mut (&mut *node).gpu_nice,
                     client,
-                    object,
+                    group,
                     req_level,
                     has_nice_cap,
                 )
@@ -16838,6 +16846,8 @@ unsafe fn execute(
                 let object = u32::from_le_bytes([top[4], top[5], top[6], top[7]]);
                 let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
                 let st = u32::from_le_bytes([top[28], top[29], top[30], top[31]]);
+                // As above: a copy of a channel group stands for its first handle.
+                let object = (&*node).classes.channels.group_key(client, object);
                 if matches!(cmd, 0xa06c_0107 | 0xa06f_0109) {
                     let p = block(params, params_length);
                     let attempted_lvl = local_interleave_eff
