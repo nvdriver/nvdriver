@@ -883,6 +883,17 @@ mod tests {
             g.run_cpu_shadow(&mut out, limits).err(),
             Some(Error::Unavailable(77))
         );
+        assert_eq!(g.phase(), Phase::Failed);
+        assert_eq!(
+            g.io().events(),
+            &[
+                Some(Event::AllocBuf(0x200)),
+                Some(Event::BeginGroup),
+                Some(Event::Map(20, 1)),
+                Some(Event::Read(1, 0x200)),
+                Some(Event::Unmap(1, 0x10)),
+            ]
+        );
         assert_eq!(g.owners().mapping, Some(1));
         assert_eq!(g.owners().mapping_target, Some((0, false)));
         assert!(g.owners().group.is_some());
