@@ -223,6 +223,7 @@ impl Drop for SystemPlatform {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
 
