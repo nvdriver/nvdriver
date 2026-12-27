@@ -14,13 +14,14 @@ HARNESS = r"""
 typedef uint32_t u32;
 #define HZ 1000
 #define DEFINE_RATELIMIT_STATE(name, interval, burst) \
-    struct { int ticks, limit; } name = { interval, burst }
+    struct { int ticks, limit, last_window; } name = { interval, burst, 0 }
 #define __ratelimit(state) \
-    (sample_allowed && (state)->ticks == 60 * HZ && (state)->limit == 1)
+    ((state)->ticks == 60 * HZ && (state)->limit == 1 && \
+     sample_window > (state)->last_window && ((state)->last_window = sample_window))
 #define pr_info(...) (logged = 2)
 #define pr_info_ratelimited(...) (logged = 1)
 
-static int logs(u32 command, u32 id, u32 st, int sample_allowed)
+static int logs(u32 command, u32 id, u32 st, int sample_window)
 {
     struct { u32 command; } request = { command };
     unsigned char top[64] = { 0 };
@@ -47,12 +48,20 @@ int main(void)
     for (int sample_allowed = 0; sample_allowed <= 1; sample_allowed++)
         for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
             int expected = cases[i].logged == 2 && !sample_allowed ? 0 : cases[i].logged;
-            if (logs(cases[i].command, cases[i].id, cases[i].st, sample_allowed) != expected) {
+            int sample_window = sample_allowed ? i + 1 : 0;
+            if (logs(cases[i].command, cases[i].id, cases[i].st, sample_window) != expected) {
                 printf("command %%#x id %%#x status %%#x: expected logged=%%d\n",
                        cases[i].command, cases[i].id, cases[i].st, expected);
                 failed = 1;
             }
         }
+    int next_window = sizeof(cases) / sizeof(cases[0]) + 1;
+    if (logs(0x2b, 0xc639, 0x56, next_window) != 2 ||
+        logs(0x2a, 0x2080a61d, 0x56, next_window) != 0 ||
+        logs(0x2a, 0x2080a61d, 0x56, next_window + 1) != 2) {
+        puts("sample budget must persist across calls and reset in the next window");
+        failed = 1;
+    }
     return failed;
 }
 """
