@@ -7,11 +7,13 @@ struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
 struct ctx {int mask_error,unmask_error,top_result,masks,unmasks,temporary_arms,tops,threads;};
 static int mask(void*x){struct ctx*c=x;c->masks++;return c->mask_error;}
-static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);return c->unmask_error;}
+static struct nv_rs_irq *temporary_owner;
+static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);assert(!temporary_owner || !temporary_owner->top_lock.locked);return c->unmask_error;}
 static int unmask_temporary(void *x)
 {
     struct ctx *c = x;
 
+    assert(temporary_owner && temporary_owner->top_lock.locked);
     c->temporary_arms++;
     return c->unmask_error;
 }
@@ -179,6 +181,7 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  c.mask_error = 0;
  assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
  int original = c.unmasks;
+ temporary_owner = irq;
  assert(!nv_rs_irq_arm_with(irq, unmask, unmask_temporary));
  assert(c.temporary_arms == 1 && c.unmasks == original);
  assert(!nv_rs_irq_quiesce(irq));
@@ -188,9 +191,10 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  masks = c.masks;
  c.unmask_error = -EIO;
  assert(nv_rs_irq_arm_with(irq, unmask, unmask_temporary) == -EIO);
- assert(c.temporary_arms == 2 && c.masks == masks + 1 && disables == 6);
+ assert(c.temporary_arms == 2 && c.masks == masks + 1 && disables == 6 && !irq->top_lock.locked);
  c.unmask_error = 0;
  assert(!nv_rs_irq_arm(irq) && c.unmasks == original + 2);
+ temporary_owner = NULL;
  assert(!nv_rs_irq_close(irq));
  tests++;
 
