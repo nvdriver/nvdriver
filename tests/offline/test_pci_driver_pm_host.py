@@ -607,6 +607,7 @@ struct mock_state {
     bool sleep_restore_last_powered;
     int sleep_discard_calls;
     bool ga10x_asleep;
+    bool ga10x_saved_image;
     int fail_user_mappings_calls;
 
     /* RMAPI / modeset mocks */
@@ -810,9 +811,10 @@ int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
     return 0;
 }
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable) {
-    (void)pci;
     M.pci_bus_master_calls++;
     M.pci_bus_master_last = enable;
+    if (enable && pci->suspend_dma_revoked)
+        return -EACCES;
     return M.pci_bus_master_ret;
 }
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci) {
@@ -888,16 +890,22 @@ const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner) {
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner) {
     (void)owner;
     M.runtime_stop_calls++;
+    if (M.runtime_stop_ret == 0)
+        M.runtime_active = false;
     return M.runtime_stop_ret;
 }
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms) {
     (void)owner; (void)timeout_ms;
     M.runtime_stop_bounded_calls++;
+    if (M.runtime_stop_bounded_ok)
+        M.runtime_active = false;
     return M.runtime_stop_bounded_ok;
 }
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner) {
     (void)owner;
     M.runtime_start_calls++;
+    if (M.runtime_start_ret == 0)
+        M.runtime_active = true;
     return M.runtime_start_ret;
 }
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering) {
@@ -973,9 +981,15 @@ bool nv_rs_dmabuf_any_live(void) { return M.dmabuf_live; }
 int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action, bool runtime_was_active, u32 *out_gpu_id) {
     (void)storage; (void)action; (void)runtime_was_active;
     *out_gpu_id = 0x00000100u;
+    if (M.suspend_begin_decision == 1)
+        M.is_suspended = true;
     return M.suspend_begin_decision;
 }
-void nv_rs_gpu_pm_suspend_rollback(void *storage) { (void)storage; M.suspend_rollback_calls++; }
+void nv_rs_gpu_pm_suspend_rollback(void *storage) {
+    (void)storage;
+    M.suspend_rollback_calls++;
+    M.is_suspended = false;
+}
 int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags, u32 *out_gpu_id) {
     (void)storage;
     *out_flags = M.resume_begin_flags;
@@ -983,7 +997,12 @@ int nv_rs_gpu_pm_resume_begin(void *storage, u32 *out_flags, u32 *out_gpu_id) {
     return M.resume_begin_decision;
 }
 void nv_rs_gpu_pm_system_slept(void *storage) { (void)storage; M.system_slept_calls++; }
-void nv_rs_gpu_pm_resume_finish(void *storage) { (void)storage; M.resume_finish_calls++; }
+void nv_rs_gpu_pm_resume_finish(void *storage) {
+    (void)storage;
+    M.resume_finish_calls++;
+    M.is_suspended = false;
+    M.is_runtime_suspended = false;
+}
 void nv_rs_gpu_pm_resume_fail(void *storage) { (void)storage; M.resume_fail_calls++; }
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.is_runtime_suspended; }
@@ -991,6 +1010,8 @@ bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return
 bool nv_rs_gpu_is_diagnostic_only(const void *storage) { (void)storage; return M.diagnostic_only; }
 int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active, const bool *worker_parked) {
     (void)storage; (void)runtime_was_active; (void)worker_parked;
+    if (M.runtime_suspend_decision == 1)
+        M.is_runtime_suspended = true;
     return M.runtime_suspend_decision;
 }
 int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags) {
@@ -998,7 +1019,11 @@ int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags) {
     *out_flags = M.runtime_resume_flags;
     return M.runtime_resume_begin_decision;
 }
-void nv_rs_gpu_pm_runtime_resume_finish(void *storage) { (void)storage; M.runtime_resume_finish_calls++; }
+void nv_rs_gpu_pm_runtime_resume_finish(void *storage) {
+    (void)storage;
+    M.runtime_resume_finish_calls++;
+    M.is_runtime_suspended = false;
+}
 int nv_rs_gpu_pm_verify_alive(void *storage) {
     (void)storage;
     M.verify_alive_calls++;
@@ -1035,21 +1060,26 @@ int nv_rs_ga10x_sleep_save(u32 gpu_id, bool hibernate) {
     (void)gpu_id;
     M.sleep_save_calls++;
     M.sleep_save_last_hibernate = hibernate;
-    if (M.sleep_save_ret == 0)
+    if (M.sleep_save_ret == 0) {
         M.ga10x_asleep = true;
+        M.ga10x_saved_image = true;
+    }
     return M.sleep_save_ret;
 }
 int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered) {
     (void)gpu_id;
     M.sleep_restore_calls++;
     M.sleep_restore_last_powered = powered;
-    if (M.sleep_restore_ret == 0)
-        M.ga10x_asleep = false;
+    M.ga10x_asleep = false; /* mirrors sleep_copy::wake calling sleep_powered_on() first */
+    if (!M.ga10x_saved_image)
+        return -EINVAL;
+    M.ga10x_saved_image = false;
     return M.sleep_restore_ret;
 }
 void nv_rs_ga10x_sleep_discard(u32 gpu_id) {
     (void)gpu_id;
     M.sleep_discard_calls++;
+    M.ga10x_saved_image = false;
 }
 bool nv_rs_ga10x_asleep(u32 gpu_id) { (void)gpu_id; return M.ga10x_asleep; }
 
@@ -1186,8 +1216,10 @@ static void test_system_suspend_resume_and_errors(void)
     assert(pdev.enabled == false);
     assert(pdev.current_state == PCI_D3hot);
     assert(M.diag_unlock_calls == 1);
+    assert(M.is_suspended == true && M.runtime_active == false);
 
     assert(pm->resume(&pdev.dev) == 0);
+    assert(M.perf_boosts_calls == 0); /* stayed_on must be false on normal S3 resume */
     assert(M.system_slept_calls == 1);
     assert(pdev.current_state == PCI_D0);
     assert(pdev.enabled == true);
@@ -1197,6 +1229,7 @@ static void test_system_suspend_resume_and_errors(void)
     assert(M.pci_pm_resume_enter_calls == 1 && M.pci_pm_resume_leave_calls == 1);
     assert(M.runtime_start_calls == 1);
     assert(M.resume_finish_calls == 1);
+    assert(M.is_suspended == false && M.runtime_active == true);
     assert(M.pm_rt_set_active_calls == 1);
     assert(M.modeset_resume_calls == 1);
     assert(M.gate_open_calls == 1);
@@ -1375,16 +1408,22 @@ static void test_sleep_save_vram_and_hibernate(void)
     assert(M.ga10x_asleep == true);
     pm->complete(&pdev.dev);
     assert(M.sleep_discard_calls == 1);
+    assert(M.ga10x_asleep == true && M.ga10x_saved_image == false);
     assert(M.fail_user_mappings_calls == 1);
     assert(M.queue_dwork_calls == 1 && M.queued_dwork != NULL);
 
-    /* Power returns and restart worker runs: powers on and restores GPU. */
+    /* Power returns and restart worker runs: sleep_restore sees discarded image (-EINVAL)
+     * and falls back to teardown (nv_rs_pm_do_suspend) + runtime restart (nv_rs_pm_do_resume). */
     M.enable_mem_ret = 0;
     struct delayed_work *dw = M.queued_dwork;
     M.queued_dwork = NULL;
     dw->work.func(&dw->work);
     assert(M.ga10x_asleep == false);
     assert(M.sleep_restore_calls == 1);
+    assert(M.runtime_stop_calls == 1);
+    assert(M.runtime_start_calls == 1);
+    assert(M.resume_finish_calls == 1);
+    assert(M.modeset_resume_calls == 1);
     assert(M.queued_dwork == NULL);
 
     /* Failed sleep_restore falls back to nv_rs_pm_do_suspend + nv_rs_pm_do_resume. */
