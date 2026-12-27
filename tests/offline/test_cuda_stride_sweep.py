@@ -45,7 +45,10 @@ class StrideSweepTests(unittest.TestCase):
         if "FAKE_VIRTUAL_MS_STEP" in clean:
             clean["LD_PRELOAD"] = str(self.fake)     # the fake's clock_gettime replaces the tool's
         kwargs.setdefault("stdout", subprocess.PIPE)
-        return subprocess.run(command, stderr=subprocess.PIPE, text=True, timeout=timeout, env=clean, **kwargs)
+        check = kwargs.pop("check", False)
+        return subprocess.run(
+            command, stderr=subprocess.PIPE, text=True, check=check, timeout=timeout, env=clean, **kwargs
+        )
 
     @staticmethod
     def parse(text):
