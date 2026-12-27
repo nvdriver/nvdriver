@@ -21,6 +21,7 @@ Container layout, little endian:
 the entry's tag in its tagged bundle; bundle and tag are zero for descriptors
 selected directly.
 """
+
 import argparse
 import hashlib
 import json
@@ -44,14 +45,40 @@ DEFAULT_OBJECT = next(
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 MAGIC = b"NVRSFW01"
 # Tagged bundles selected for GV100 by the recovered ACR and SEC2 getters.
-BUNDLES = (0x11430c8, 0x1141ea0, 0x1141350, 0x1141058, 0x1140830, 0x11407a0, 0x11401d8)
+BUNDLES = (0x11430C8, 0x1141EA0, 0x1141350, 0x1141058, 0x1140830, 0x11407A0, 0x11401D8)
 # Descriptors selected directly: netlist, LSF signatures and metadata for FECS
 # and GPCCS, their bootloaders and the remaining GV100 candidates on record.
-DIRECT = (0x1148528, 0x1148cd8, 0x1148e10, 0x1149410, 0x1149e90, 0x114a568, 0x1149308,
-          0x114a460, 0x114a478, 0x114c6f8, 0x114cad0, 0x114fb18, 0x11508b0, 0x11509a0,
-          0x1150b50, 0x1150c40, 0x1150d30, 0x1150ef8, 0x1150fb8, 0x11510a8, 0x1151528,
-          0x1151618, 0x1151b28, 0x1151be8, 0x1151ca8, 0x1151e28, 0x1152368, 0x1152608,
-          0x11545e8)
+DIRECT = (
+    0x1148528,
+    0x1148CD8,
+    0x1148E10,
+    0x1149410,
+    0x1149E90,
+    0x114A568,
+    0x1149308,
+    0x114A460,
+    0x114A478,
+    0x114C6F8,
+    0x114CAD0,
+    0x114FB18,
+    0x11508B0,
+    0x11509A0,
+    0x1150B50,
+    0x1150C40,
+    0x1150D30,
+    0x1150EF8,
+    0x1150FB8,
+    0x11510A8,
+    0x1151528,
+    0x1151618,
+    0x1151B28,
+    0x1151BE8,
+    0x1151CA8,
+    0x1151E28,
+    0x1152368,
+    0x1152608,
+    0x11545E8,
+)
 # Images the original loads on a GV100 that the first 59 records lacked
 # (reports/gv100-acr-bootstrap-analysis.json). They follow the earlier records
 # so those keep their order, descriptors, bundles and tags.
@@ -62,7 +89,7 @@ DIRECT = (0x1148528, 0x1148cd8, 0x1148e10, 0x1149410, 0x1149e90, 0x114a568, 0x11
 #              _nv018167rm); the traced V100 reads 7 and uses 0x1146eb0
 #   0x1143718  PMU LS image (0x23) and its descriptor (0x12)
 #   0x1140490  SEC2 LS image (0x23), descriptor (0x12) and signature (0x27)
-LATER_BUNDLES = (0x1146eb0, 0x1143718, 0x1140490, 0x1146be8)
+LATER_BUNDLES = (0x1146EB0, 0x1143718, 0x1140490, 0x1146BE8)
 #   0x1147220  OBJBSP+0x288: NVDEC LS image
 # The three records the WPR image builder reads besides the images
 # (tools/check_gpu_wpr_blob_binary.py): the Falcon fields +0x490 and +0x4b0 the
@@ -70,17 +97,17 @@ LATER_BUNDLES = (0x1146eb0, 0x1143718, 0x1140490, 0x1146be8)
 #   0x11471f0  OBJBSP+0x2c8: NVDEC LS image descriptor (364 bytes)
 #   0x1147610  OBJBSP+0x2e8: NVDEC LS signature
 #   0x114b138  PMU LS signature
-LATER_DIRECT = (0x1147220, 0x11471f0, 0x1147610, 0x114b138)
+LATER_DIRECT = (0x1147220, 0x11471F0, 0x1147610, 0x114B138)
 # The header of the boot loader the PMU launcher _nv052043rm uses for the ACR
 # unload image (tools/check_gpu_acr_unload_binary.py): tag 0x12 of the bundle
 # 0x11432e0 that the PMU function at +370 (_nv052066rm) returns. Its code
 # record, tag 0x23, is descriptor 0x114fb18, already selected directly above.
 #   0x114fb00  entry and size of the PMU HS boot loader (24 bytes)
-UNLOAD_DIRECT = (0x114fb00,)
+UNLOAD_DIRECT = (0x114FB00,)
 # GV100 OBJMSENC (NVENC0..2) non-LS Falcon firmware (OBJMSENC+0x218 / +0x230):
 #   0x114acd0  _nv046337rm: NVENC ucode image (110,336 B decoded / 59,630 B stored)
 #   0x114ae08  _nv046327rm: NVENC segment header (236 B decoded / 79 B stored)
-MSENC_DIRECT = (0x114acd0, 0x114ae08)
+MSENC_DIRECT = (0x114ACD0, 0x114AE08)
 # GV100 MINION (NVLink 2.0) Falcon firmware bundle (_nv037963rm -> _nv005900rm bit 3):
 #   0x114f3e0  tag 0x23: MINION ucode image (8,448 B decoded / 4,306 B stored)
 #   0x114f3f8  tag 0x18: MINION 11-word layout header (44 B decoded / 29 B stored)
@@ -94,66 +121,80 @@ MINION_BUNDLES = (0x1143968,)
 #   GP10x (gp10x.fw): _nv016888rm (0x1143150 ACR HS + sigs), _nv052065rm (0x1143308 PMU HS bl),
 #                     _nv052098rm (0x1143768 PMU LS)
 LEGACY_FAMILY_BUNDLES = {
-    "gm20x": (0x11432b8, 0x1143200, 0x1143248, 0x1143330, 0x11437b8, 0x1143790),
-    "gp100": (0x1143290, 0x11431b8, 0x1143308, 0x1143740),
-    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
+    "gm20x": (0x11432B8, 0x1143200, 0x1143248, 0x1143330, 0x11437B8, 0x1143790),
+    "gp100": (0x1143290, 0x11431B8, 0x1143308, 0x1143740),
+    "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432E0),  # GP104 Devinit PMU loader
     # ACR load, SEC2 boot loader, ACR unload image and signatures, PMU boot loader.
-    "gp104-runtime": (0x1143150, 0x11401d8, 0x11413c0, 0x11410e8, 0x11432e0),
+    "gp104-runtime": (0x1143150, 0x11401D8, 0x11413C0, 0x11410E8, 0x11432E0),
 }
 
 # Direct descriptors used by the GP104 protected-region image writer.
 GP104_WPR_DESCRIPTORS = (
-    0x11484f8,  # Graphics netlist
-    0x11492f0, 0x11493f8, 0x1148cc0,  # FECS boot loader, metadata, signature
-    0x114a478, 0x114a568, 0x1149e60,  # GPCCS
-    0x1147148, 0x1147118, 0x1147160, 0x1147130, 0x11475e0,  # Both NVDEC images and shared signature
-    0x114f698, 0x114f680, 0x114b120,  # PMU image, layout, signature
-    0x1153af0, 0x1153b08, 0x1153b20,  # SEC2
+    0x11484F8,  # Graphics netlist
+    0x11492F0,
+    0x11493F8,
+    0x1148CC0,  # FECS boot loader, metadata, signature
+    0x114A478,
+    0x114A568,
+    0x1149E60,  # GPCCS
+    0x1147148,
+    0x1147118,
+    0x1147160,
+    0x1147130,
+    0x11475E0,  # Both NVDEC images and shared signature
+    0x114F698,
+    0x114F680,
+    0x114B120,  # PMU image, layout, signature
+    0x1153AF0,
+    0x1153B08,
+    0x1153B20,  # SEC2
 )
+
 # GP107 chip selector 0x21 binds _nv052098rm to the PMU image getter.
 # _nv028614rm assigns the tagged layout and image and the direct LSF signature
 # to the Falcon's +0x498, +0x488 and +0x4b0 slots, respectively.
 GP107_PMU_BUNDLE = 0x1143768
 GP107_PMU_RECORDS = (
-    (0x12, 0x114f680, 0x3ac, 0x2a7, 0xb),
-    (0x23, 0x114f698, 0x49500, 0x1ec50, 0xb),
-    (0, 0x114b120, 0xc0, 0xc0, 2),
+    (0x12, 0x114F680, 0x3AC, 0x2A7, 0xB),
+    (0x23, 0x114F698, 0x49500, 0x1EC50, 0xB),
+    (0, 0x114B120, 0xC0, 0xC0, 2),
 )
 # GP107 SEC2 Falcon prepare selects bundle 0x11404c8. Its version-2
 # signature names PMU firmware version 2; the older Linux firmware sig-1
 # names PMU version 4. Keep the signed pair from the same NVIDIA driver build.
-GP107_SEC2_BUNDLE = 0x11404c8
+GP107_SEC2_BUNDLE = 0x11404C8
 GP107_SEC2_RECORDS = (
-    (0x23, 0x1153af0, 0x36100, 0x159d1, 0xb),
-    (0x12, 0x1153b08, 0x290, 0x142, 0xb),
-    (0x27, 0x1153b20, 0xc0, 0xc0, 2),
+    (0x23, 0x1153AF0, 0x36100, 0x159D1, 0xB),
+    (0x12, 0x1153B08, 0x290, 0x142, 0xB),
+    (0x27, 0x1153B20, 0xC0, 0xC0, 2),
 )
 # The GP107 WPR manager also registers NVDEC (Falcon 4) and DPU (Falcon 1).
 # The DPU image and loader share a bundle, whereas both signatures are
 # separate records. The signature selection comes from NVIDIA's WPR nodes.
 GP107_DPU_BUNDLE = 0x1146300
 GP107_DPU_RECORDS = (
-    (0x23, 0x114c278, 0x11d00, 0x8e7a, 0xb),
-    (0x12, 0x114c290, 0x294, 0x159, 0xb),
-    (0, 0x1147a60, 0xc0, 0xc0, 2),
+    (0x23, 0x114C278, 0x11D00, 0x8E7A, 0xB),
+    (0x12, 0x114C290, 0x294, 0x159, 0xB),
+    (0, 0x1147A60, 0xC0, 0xC0, 2),
 )
 GP107_NVDEC_RECORDS = (
-    (0, 0x11471c0, 0x38300, 0x19a7a, 0xb),
-    (0, 0x1147190, 0x16c, 0xac, 0xb),
-    (0, 0x11475f8, 0xc0, 0xc0, 2),
+    (0, 0x11471C0, 0x38300, 0x19A7A, 0xB),
+    (0, 0x1147190, 0x16C, 0xAC, 0xB),
+    (0, 0x11475F8, 0xC0, 0xC0, 2),
 )
 # GP107 OBJACR+0x1f0 selects _nv016888rm. Its production and debug
 # signatures and patch words are part of the exact same tagged bundle.
 GP107_HS_ACR_BUNDLE = 0x1143150
 GP107_HS_ACR_RECORDS = (
-    (0x23, 0x114fcb0, 0x4300, 0x1d94, 0xb),
-    (0x18, 0x114fcc8, 0x24, 0x1b, 0xb),
-    (0x3d, 0x114fce0, 0x10, 0x10, 0xa),
-    (0x39, 0x114fcf8, 0x10, 0x10, 0xa),
-    (0x3b, 0x114fd10, 0x4, 0x4, 0xa),
-    (0x3a, 0x114fd28, 0x4, 0x4, 0xa),
+    (0x23, 0x114FCB0, 0x4300, 0x1D94, 0xB),
+    (0x18, 0x114FCC8, 0x24, 0x1B, 0xB),
+    (0x3D, 0x114FCE0, 0x10, 0x10, 0xA),
+    (0x39, 0x114FCF8, 0x10, 0x10, 0xA),
+    (0x3B, 0x114FD10, 0x4, 0x4, 0xA),
+    (0x3A, 0x114FD28, 0x4, 0x4, 0xA),
 )
 PACK_DIRECTORY = Path("nvidia-rs/580.178.04")
+
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,7 +228,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _parse_elf_regions(source: bytes):
-    e_shoff, = struct.unpack_from("<Q", source, 40)
+    (e_shoff,) = struct.unpack_from("<Q", source, 40)
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", source, 58)
 
     def _sh(idx):
@@ -198,13 +239,13 @@ def _parse_elf_regions(source: bytes):
     for idx in range(e_shnum):
         s = _sh(idx)
         end = source.index(b"\0", shstr_off + s[0])
-        secs[source[shstr_off + s[0]:end].decode()] = (idx, s)
+        secs[source[shstr_off + s[0] : end].decode()] = (idx, s)
     _, symtab = secs[".symtab"]
     sym_off, sym_ent = symtab[4], symtab[9]
     regions = {}
-    for name, base in ((".data", 0x00f7e890), (".rodata", 0x0111d660)):
+    for name, base in ((".data", 0x00F7E890), (".rodata", 0x0111D660)):
         idx, s = secs[name]
-        regions[idx] = (base, source[s[4]:s[4] + s[5]])
+        regions[idx] = (base, source[s[4] : s[4] + s[5]])
     pointers = {}
     for rname, tname in ((".rela.data", ".data"), (".rela.rodata", ".rodata")):
         _, rs = secs[rname]
@@ -212,7 +253,7 @@ def _parse_elf_regions(source: bytes):
         tbase = regions[tidx][0]
         for off in range(rs[4], rs[4] + rs[5], rs[9]):
             r_off, r_info, r_add = struct.unpack_from("<QQq", source, off)
-            if (r_info & 0xffffffff) == 1:
+            if (r_info & 0xFFFFFFFF) == 1:
                 r_sym = r_info >> 32
                 _, _, _, st_shndx, st_val, _ = struct.unpack_from(
                     "<IBBHQQ", source, sym_off + r_sym * sym_ent
@@ -231,61 +272,122 @@ def pack_container(recs):
             pay.append(0)
         rec["offset"] = hdr + len(pay)
         pay += rec["stored"]
-        tbl += struct.pack("<8I", rec["descriptor"], rec["bundle"], rec["tag"],
-                           rec["decoded_size"], rec["stored_bytes"], rec["flags"],
-                           rec["offset"], 0)
+        tbl += struct.pack(
+            "<8I",
+            rec["descriptor"],
+            rec["bundle"],
+            rec["tag"],
+            rec["decoded_size"],
+            rec["stored_bytes"],
+            rec["flags"],
+            rec["offset"],
+            0,
+        )
         tbl += hashlib.sha256(rec["stored"]).digest()
-    return (MAGIC + struct.pack("<II", 1, len(recs)) + bytes.fromhex(DIGEST)
-            + bytes(tbl) + bytes(pay))
+    return (
+        MAGIC
+        + struct.pack("<II", 1, len(recs))
+        + bytes.fromhex(DIGEST)
+        + bytes(tbl)
+        + bytes(pay)
+    )
 
 
 def record_manifest(records):
     return [
-        {key: (f"{value:#x}" if key in ("descriptor", "bundle", "tag", "flags") else value)
-         for key, value in record.items() if key != "stored"}
+        {
+            key: (
+                f"{value:#x}"
+                if key in ("descriptor", "bundle", "tag", "flags")
+                else value
+            )
+            for key, value in record.items()
+            if key != "stored"
+        }
         | {"stored_sha256": hashlib.sha256(record["stored"]).hexdigest()}
         for record in records
     ]
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawTextHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
     parser.add_argument("--rm-object", type=Path, default=DEFAULT_OBJECT)
-    parser.add_argument("--family", choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
-                        default="gv100",
-                        help="target firmware family to extract (default: gv100; 'all' extracts all firmware packs)")
-    parser.add_argument("--out", type=Path,
-                        default=ROOT / "target/firmware/nvidia-rs/580.178.04/gv100.fw")
-    parser.add_argument("--manifest", type=Path,
-                        default=ROOT / "reports/gv100-firmware-pack.json")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--family", choices=("gv100", "gm20x", "gp100", "gp10x", "all"),
-                           default="gv100",
-                           help="target firmware family (default: gv100; all includes GP107 packs)")
-    selection.add_argument("--gp107-pmu", dest="family", action="store_const", const="gp107-pmu",
-                           help="extract the GP107 light-secure controller firmware")
-    selection.add_argument("--gp107-acr", dest="family", action="store_const", const="gp107-acr",
-                           help="extract the GP107 high-secure ACR load firmware")
-    selection.add_argument("--gp107-nvenc", dest="family", action="store_const", const="gp107-nvenc",
-                           help="extract the GP107 encoder image and layout")
+    selection.add_argument(
+        "--family",
+        choices=("gv100", *LEGACY_FAMILY_BUNDLES, "all"),
+        default="gv100",
+        help="target firmware family (default: gv100; 'all' extracts all firmware packs)",
+    )
+    selection.add_argument(
+        "--gp107-pmu",
+        dest="family",
+        action="store_const",
+        const="gp107-pmu",
+        help="extract the GP107 light-secure controller firmware",
+    )
+    selection.add_argument(
+        "--gp107-acr",
+        dest="family",
+        action="store_const",
+        const="gp107-acr",
+        help="extract the GP107 high-secure ACR load firmware",
+    )
+    selection.add_argument(
+        "--gp107-nvenc",
+        dest="family",
+        action="store_const",
+        const="gp107-nvenc",
+        help="extract the GP107 encoder image and layout",
+    )
     parser.add_argument("--out", type=Path)
     parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--check", action="store_true",
-                        help="fail if the existing container or manifest would change")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="fail if the existing container or manifest would change",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
     arguments = parse_args(argv)
+    gp107_only = arguments.family in ("gp107-pmu", "gp107-acr", "gp107-nvenc")
+    default_name = arguments.family if gp107_only else "gv100"
+    if arguments.out is None:
+        arguments.out = ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.fw"
+    if arguments.manifest is None:
+        arguments.manifest = (
+            ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.json"
+            if gp107_only
+            else ROOT / "reports/gv100-firmware-pack.json"
+        )
     legacy_outputs = {
         family: arguments.out.parent / f"{family}.fw"
         for family in LEGACY_FAMILY_BUNDLES
         if arguments.family in (family, "all")
     }
-    outputs = dict(legacy_outputs)
-    if arguments.family in ("gv100", "all"):
-        outputs.update(gv100=arguments.out, manifest=arguments.manifest)
+    gp107_outputs = {}
+    if arguments.family == "all":
+        for name in ("gp107-acr", "gp107-pmu", "gp107-nvenc"):
+            gp107_outputs[name] = (
+                arguments.out.parent / f"{name}.fw",
+                arguments.out.parent / f"{name}.json",
+            )
+    outputs = {}
+    if gp107_only:
+        outputs[arguments.family] = arguments.out
+        outputs[f"{arguments.family}-manifest"] = arguments.manifest
+    else:
+        outputs.update(legacy_outputs)
+        if arguments.family in ("gv100", "all"):
+            outputs["gv100"] = arguments.out
+            outputs["gv100-manifest"] = arguments.manifest
+        for name, (out_path, manifest_path) in gp107_outputs.items():
+            outputs[f"{name}-fw"] = out_path
+            outputs[f"{name}-manifest"] = manifest_path
     destinations = {}
     for name, path in outputs.items():
         # os.replace replaces the final symlink itself. A directory link
@@ -295,49 +397,33 @@ def main(argv=None) -> int:
             raise SystemExit(f"output path conflict: {name} ({path}) is a directory")
         destination = path.resolve()
         for previous, other in destinations.items():
-            if destination == other or destination in other.parents or other in destination.parents:
-                raise SystemExit(f"output path conflict: {name} ({path}) and {previous} ({other})")
+            if (
+                destination == other
+                or destination in other.parents
+                or other in destination.parents
+            ):
+                raise SystemExit(
+                    f"output path conflict: {name} ({path}) and {previous} ({other})"
+                )
         destinations[name] = destination
 
-    if not arguments.rm_object.is_file():
-        raise SystemExit(
-            f"kernel object not found: {arguments.rm_object}\n"
-            "Pass --rm-object /path/to/580.178.04/nvidia/nv-kernel.o_binary"
-        )
-    if not arguments.check:
-        source_path = arguments.rm_object.resolve()
-        for name, destination in destinations.items():
-            if (source_path in destination.parents or destination in source_path.parents
-                    or (destination.exists() and destination.samefile(source_path))):
-                raise SystemExit(f"output path conflict: {name} ({destination}) and RM source ({source_path})")
-    source = arguments.rm_object.read_bytes()
-    gp107_only = arguments.family in ("gp107-pmu", "gp107-acr", "gp107-nvenc")
-    default_name = arguments.family if gp107_only else "gv100"
-    if arguments.out is None:
-        arguments.out = ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.fw"
-    if arguments.manifest is None:
-        arguments.manifest = (
-            ROOT / "target/firmware" / PACK_DIRECTORY / f"{default_name}.json"
-            if gp107_only else ROOT / "reports/gv100-firmware-pack.json"
-        )
-    destinations = [arguments.out, arguments.manifest]
-    if arguments.family == "all":
-        destinations.extend(arguments.out.parent / f"{family}.fw"
-                            for family in (*LEGACY_FAMILY_BUNDLES, "gp107-acr", "gp107-pmu", "gp107-nvenc"))
-        destinations.extend(arguments.out.parent / f"{family}.json"
-                            for family in ("gp107-acr", "gp107-pmu", "gp107-nvenc"))
-    elif arguments.family in LEGACY_FAMILY_BUNDLES:
-        destinations = [arguments.out.parent / f"{arguments.family}.fw"]
-    resolved_destinations = {path.resolve() for path in destinations}
-    if len(resolved_destinations) != len(destinations):
-        raise SystemExit("firmware container and manifest output paths must be distinct")
-    if any(parent in resolved_destinations for path in resolved_destinations for parent in path.parents):
-        raise SystemExit("firmware output paths must not contain one another")
+    source_path = arguments.rm_object.resolve()
+    for name, destination in destinations.items():
+        if (
+            source_path in destination.parents
+            or destination in source_path.parents
+            or (
+                not arguments.check
+                and source_path.exists()
+                and destination.exists()
+                and destination.samefile(source_path)
+            )
+        ):
+            raise SystemExit(
+                f"output path conflict: {name} ({destination}) and RM source ({source_path})"
+            )
     # Status 3 identifies a source-object failure rather than a pack output failure.
     try:
-        source_path = arguments.rm_object.resolve()
-        if source_path in resolved_destinations:
-            raise SystemExit("firmware outputs must not replace the source object")
         if not source_path.is_file():
             print(
                 f"kernel object not found: {arguments.rm_object}\n"
@@ -350,15 +436,20 @@ def main(argv=None) -> int:
         print(f"cannot read kernel object: {error}", file=sys.stderr)
         return 3
     if hashlib.sha256(source).hexdigest() != DIGEST:
-        print("the kernel object is not the 580.178.04 build this list was recovered from", file=sys.stderr)
+        print(
+            "the kernel object is not the 580.178.04 build this list was recovered from",
+            file=sys.stderr,
+        )
         return 3
     regions, pointers = _parse_elf_regions(source)
 
     def read(address, length):
         for base, data in regions.values():
             if base <= address and address + length <= base + len(data):
-                return bytes(data[address - base:address - base + length])
-        raise SystemExit(f"{address:#x}+{length:#x} is outside the object's data sections")
+                return bytes(data[address - base : address - base + length])
+        raise SystemExit(
+            f"{address:#x}+{length:#x} is outside the object's data sections"
+        )
 
     def word(address):
         return struct.unpack("<I", read(address, 4))[0]
@@ -376,30 +467,40 @@ def main(argv=None) -> int:
         # The original pads primary outputs to 256 bytes; only the prefix is produced here.
         if len(decoded) > decoded_size:
             raise SystemExit(f"descriptor {offset:#x} decodes past its declared size")
-        return {"descriptor": offset, "bundle": bundle, "tag": tag, "decoded_size": decoded_size,
-                "stored_bytes": stored_bytes, "flags": flags, "stored": stored,
-                "consumed": consumed, "produced": len(decoded),
-                "decoded_sha256": hashlib.sha256(decoded).hexdigest()}
+        return {
+            "descriptor": offset,
+            "bundle": bundle,
+            "tag": tag,
+            "decoded_size": decoded_size,
+            "stored_bytes": stored_bytes,
+            "flags": flags,
+            "stored": stored,
+            "consumed": consumed,
+            "produced": len(decoded),
+            "decoded_sha256": hashlib.sha256(decoded).hexdigest(),
+        }
 
     def gp107_bundle_records(bundle, tag_count):
         if word(bundle) != tag_count:
-            raise SystemExit(f"GP107 bundle {bundle:#x} has an unexpected number of tags")
+            raise SystemExit(
+                f"GP107 bundle {bundle:#x} has an unexpected number of tags"
+            )
         records = []
         for index in range(tag_count):
             entry = bundle + 8 + 16 * index
             records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
         return records
 
-
     def checked_gp107_records(records, expected):
         fields = ("tag", "descriptor", "decoded_size", "stored_bytes", "flags")
         actual = tuple(tuple(record[field] for field in fields) for record in records)
         if actual != expected:
-            raise SystemExit("GP107 firmware records differ from the selected descriptors")
+            raise SystemExit(
+                "GP107 firmware records differ from the selected descriptors"
+            )
         if any(record["produced"] != record["decoded_size"] for record in records):
             raise SystemExit("GP107 firmware has an unexpected decoded size")
         return records
-
 
     def gp107_pmu_records():
         records = gp107_bundle_records(GP107_PMU_BUNDLE, 2)
@@ -409,9 +510,12 @@ def main(argv=None) -> int:
         records.append(descriptor(GP107_DPU_RECORDS[-1][1]))
         records.extend(descriptor(offset) for _, offset, *_ in GP107_NVDEC_RECORDS)
         return checked_gp107_records(
-            records, GP107_PMU_RECORDS + GP107_SEC2_RECORDS + GP107_DPU_RECORDS + GP107_NVDEC_RECORDS,
+            records,
+            GP107_PMU_RECORDS
+            + GP107_SEC2_RECORDS
+            + GP107_DPU_RECORDS
+            + GP107_NVDEC_RECORDS,
         )
-
 
     def build_gp107_pack(name, records, out_path, manifest_path):
         blob = pack_container(records)
@@ -424,29 +528,40 @@ def main(argv=None) -> int:
         }
         manifest_text = json.dumps(gp107_manifest, indent=1) + "\n"
         if arguments.check:
-            if (not out_path.is_file() or out_path.read_bytes() != blob
-                    or not manifest_path.is_file() or manifest_path.read_text() != manifest_text):
+            if (
+                not out_path.is_file()
+                or out_path.read_bytes() != blob
+                or not manifest_path.is_file()
+                or manifest_path.read_text() != manifest_text
+            ):
                 raise SystemExit(f"the {name} firmware container or manifest is stale")
         else:
             _atomic_write_bytes(out_path, blob)
             _atomic_write_bytes(manifest_path, manifest_text.encode("utf-8"))
-        print(f"{name}.fw: {len(records)} records, {len(blob)} bytes, "
-              f"sha256 {gp107_manifest['container_sha256']}")
+        print(
+            f"{name}.fw: {len(records)} records, {len(blob)} bytes, "
+            f"sha256 {gp107_manifest['container_sha256']}"
+        )
 
     gp107_records = {
         "gp107-acr": lambda: checked_gp107_records(
-            gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6), GP107_HS_ACR_RECORDS,
+            gp107_bundle_records(GP107_HS_ACR_BUNDLE, 6),
+            GP107_HS_ACR_RECORDS,
         ),
         "gp107-pmu": gp107_pmu_records,
         # OBJMSENC image and layout getters _nv046336rm and _nv046326rm.
         "gp107-nvenc": lambda: checked_gp107_records(
-            [descriptor(0x114aca0), descriptor(0x114add8)],
-            ((0, 0x114aca0, 110336, 59606, 11), (0, 0x114add8, 236, 79, 11)),
+            [descriptor(0x114ACA0), descriptor(0x114ADD8)],
+            ((0, 0x114ACA0, 110336, 59606, 11), (0, 0x114ADD8, 236, 79, 11)),
         ),
     }
     if gp107_only:
-        build_gp107_pack(arguments.family, gp107_records[arguments.family](),
-                         arguments.out, arguments.manifest)
+        build_gp107_pack(
+            arguments.family,
+            gp107_records[arguments.family](),
+            arguments.out,
+            arguments.manifest,
+        )
         return 0
 
     records = []
@@ -465,7 +580,9 @@ def main(argv=None) -> int:
         for index in range(word(bundle)):
             entry = bundle + 8 + 16 * index
             if pointers[entry + 8] in seen:
-                raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
+                raise SystemExit(
+                    f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}"
+                )
             records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
             seen[records[-1]["descriptor"]] = records[-1]
     for offset in LATER_DIRECT:
@@ -488,12 +605,16 @@ def main(argv=None) -> int:
         for index in range(word(bundle)):
             entry = bundle + 8 + 16 * index
             if pointers[entry + 8] in seen:
-                raise SystemExit(f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}")
+                raise SystemExit(
+                    f"bundle {bundle:#x} repeats descriptor {pointers[entry + 8]:#x}"
+                )
             records.append(descriptor(pointers[entry + 8], bundle, word(entry)))
             seen[records[-1]["descriptor"]] = records[-1]
-    if [pointers[0x11432e0 + 8 + 16 * index + 8] for index in range(word(0x11432e0))] != [
-            0x114fb00, 0x114fb18] or [word(0x11432e0 + 8 + 16 * index) for index in range(2)] != [
-                0x12, 0x23]:
+    if [
+        pointers[0x11432E0 + 8 + 16 * index + 8] for index in range(word(0x11432E0))
+    ] != [0x114FB00, 0x114FB18] or [
+        word(0x11432E0 + 8 + 16 * index) for index in range(2)
+    ] != [0x12, 0x23]:
         raise SystemExit("bundle 0x11432e0 is not the PMU boot loader pair")
 
     container = pack_container(records)
@@ -503,30 +624,33 @@ def main(argv=None) -> int:
         "container_bytes": len(container),
         "container_sha256": hashlib.sha256(container).hexdigest(),
         "previous_container": {
-            "records": 59, "bytes": 93476,
+            "records": 59,
+            "bytes": 93476,
             "sha256": "d0cc11446bf4c2422a47845216535f001fa51b868f541d54d9fbd3fbf28cb4e6",
             "note": "Container before the NVDEC HS (both bundles), NVDEC LS, PMU LS and SEC2 LS records were "
-                    "appended. Its 59 records are the first 59 of this one with the same "
-                    "descriptor, bundle, tag, sizes, flags and stored hashes; only their payload "
-                    "offsets moved because the record table grew.",
+            "appended. Its 59 records are the first 59 of this one with the same "
+            "descriptor, bundle, tag, sizes, flags and stored hashes; only their payload "
+            "offsets moved because the record table grew.",
         },
         "container_of_77_records": {
-            "records": 77, "bytes": 407461,
+            "records": 77,
+            "bytes": 407461,
             "sha256": "e4609de4e540648ac2c008d953229f952c9fdae984fb4dc11a76e0e5afa8d8f3",
             "note": "Container before the NVDEC LS descriptor, the NVDEC LS signature and the PMU LS "
-                    "signature were appended for the WPR image builder. Its 77 records are the "
-                    "first 77 of this one, unchanged except for their payload offsets.",
+            "signature were appended for the WPR image builder. Its 77 records are the "
+            "first 77 of this one, unchanged except for their payload offsets.",
         },
         "container_of_80_records": {
-            "records": 80, "bytes": 408216,
+            "records": 80,
+            "bytes": 408216,
             "sha256": "949c532bc7579b7c1b2c57741f34019fea48967b4456f2a3a6aae0b6b5dd741a",
             "note": "Container before the header of the PMU HS boot loader (descriptor 0x114fb00) "
-                    "was appended for the ACR unload. Its 80 records are the first 80 of this one, "
-                    "unchanged except for their payload offsets.",
+            "was appended for the ACR unload. Its 80 records are the first 80 of this one, "
+            "unchanged except for their payload offsets.",
         },
         "scope": "Stored bytes of the selected packed firmware descriptors, copied unchanged from "
-                 "the original kernel object's read-only data. Payloads remain packed and their "
-                 "authenticity is established only by the GPU.",
+        "the original kernel object's read-only data. Payloads remain packed and their "
+        "authenticity is established only by the GPU.",
         "records": record_manifest(records),
     }
     manifest_text = json.dumps(manifest, indent=1) + "\n"
@@ -548,33 +672,36 @@ def main(argv=None) -> int:
         blob = pack_container(fam_records)
         if arguments.check:
             if not out_path.exists() or out_path.read_bytes() != blob:
-                raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")
+                raise SystemExit(
+                    f"the {family_name}.fw firmware container is missing or stale: {out_path}"
+                )
         else:
             _atomic_write_bytes(out_path, blob)
-        print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
-              f"sha256 {hashlib.sha256(blob).hexdigest()}")
+        print(
+            f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
+            f"sha256 {hashlib.sha256(blob).hexdigest()}"
+        )
 
     if arguments.family in ("gv100", "all"):
         if arguments.check:
-            if (not arguments.out.exists() or arguments.out.read_bytes() != container
-                    or not arguments.manifest.exists()
-                    or arguments.manifest.read_text() != manifest_text):
+            if (
+                not arguments.out.exists()
+                or arguments.out.read_bytes() != container
+                or not arguments.manifest.exists()
+                or arguments.manifest.read_text() != manifest_text
+            ):
                 raise SystemExit("the firmware container or manifest is stale")
         else:
             _atomic_write_bytes(arguments.out, container)
             _atomic_write_bytes(arguments.manifest, manifest_text.encode("utf-8"))
-        print(f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}")
+        print(
+            f"{len(records)} records, {len(container)} bytes, sha256 {manifest['container_sha256']}"
+        )
 
     for family, path in legacy_outputs.items():
         build_legacy_pack(family, path)
-    if arguments.family == "all":
-        for fam in ("gm20x", "gp100", "gp10x"):
-            build_legacy_pack(fam)
-        for name, load_records in gp107_records.items():
-            build_gp107_pack(name, load_records(), arguments.out.parent / f"{name}.fw",
-                             arguments.out.parent / f"{name}.json")
-    elif arguments.family in LEGACY_FAMILY_BUNDLES:
-        build_legacy_pack(arguments.family)
+    for name, (out_path, manifest_path) in gp107_outputs.items():
+        build_gp107_pack(name, gp107_records[name](), out_path, manifest_path)
     return 0
 
 
