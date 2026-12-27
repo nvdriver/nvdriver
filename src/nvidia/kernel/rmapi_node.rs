@@ -10293,7 +10293,6 @@ pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
 }
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) const FAULT_SWEEP_XID: u32 = 62;
-/// Startup has the GPU register lock. Refuse release if a prior runtime is still live or retained.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn with_retired_fault_runtime(gpu_id: u32, release: impl FnOnce() -> bool) -> bool {
     // SAFETY: trylock cannot wait on a node owner using these GPU registers.

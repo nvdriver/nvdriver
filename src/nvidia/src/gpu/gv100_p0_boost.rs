@@ -1215,6 +1215,7 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
 #[inline(never)]
 pub fn lower_gv100_p0_for_fault<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
+    permit: impl FnOnce(&mut R) -> bool,
     mut delay: D,
 ) -> Option<u16> {
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
@@ -1223,10 +1224,11 @@ pub fn lower_gv100_p0_for_fault<R: RegisterIo, D: FnMut(u32)>(
     let from = read_gv100_gpc_nafll_ndiv(regs)
         .filter(|n| (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(n))?;
     let floor = MIN_SAFE_GPC_NDIV;
-    let arrived = from <= floor || {
-        lower_fabric(regs, floor, &mut delay);
-        ramp_single_gpc(regs, from, floor, &mut delay).1
-    };
+    let arrived = from <= floor
+        || permit(regs) && {
+            lower_fabric(regs, floor, &mut delay);
+            ramp_single_gpc(regs, from, floor, &mut delay).1
+        };
     (arrived && nafll_locked(regs, NAFLL_GPC))
         .then(|| read_gv100_gpc_nafll_ndiv(regs))?
         .filter(|n| (MIN_IDLE_GPC_NDIV..=floor).contains(n))

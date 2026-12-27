@@ -3218,16 +3218,7 @@ fn run_runtime_engines(
                                         runtime_take_messages(&mut pio, this_gpu_id);
                                         if tick_aux.fault_at_ns != 0 {
                                             runtime_fault_stop(&mut pio, this_gpu_id, tick_aux, &mut p0_state);
-                                            clear_pmu_volt_if_transport_failed(
-                                                parts_ptr,
-                                                &mut p0_state.pmu_volt_loaded,
-                                                &mut tick_aux.pending_idle_volt_uv,
-                                                &mut tick_aux.pending_idle_volt_ndiv,
-                                                &mut tick_aux.pending_volt_drop_uv,
-                                            );
-                                            if transport_has_failed(parts_ptr) {
-                                                tick_aux.live_volt_uv = None;
-                                            }
+                                            p0_state.pmu_volt_loaded &= !transport_has_failed(parts_ptr);
                                             set_parts_budget(parts_ptr, None);
                                             return;
                                         }
@@ -5233,15 +5224,9 @@ struct TickAux {
     fault_quiet: bool,
 }
 
-/// Register-only fault stop, PMU message drain, and Xid 62 sweep (stock divergence SD-3224).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_fault_stop(
-    io: &mut PmuIo<'_, '_>,
-    gpu_id: u32,
-    tick_aux: &mut TickAux,
-    p0_state: &mut RuntimeP0State,
-) {
+fn runtime_fault_stop(io: &mut PmuIo<'_, '_>, gpu_id: u32, tick_aux: &mut TickAux, p0_state: &mut RuntimeP0State) {
     use crate::rmapi_node as rm;
     use nv_rs_core::gpu::{fault_stop, gv100_p0_boost as p0};
     // The C recovery queue refuses GPU ID zero, and a paused GPU needs a retained hold.
@@ -5249,23 +5234,24 @@ fn runtime_fault_stop(
         return;
     }
     let first = rm::hold_sched_for_fault(gpu_id);
-    // SAFETY: a busy wait has no memory-safety precondition.
-    let lowered = p0::lower_gv100_p0_for_fault(io, |us| unsafe { nv_rs_os_busy_us(us) });
-    if let Some(cur) = lowered {
-        tick_aux.applied_gpc_ndiv = cur;
-        if let Some(ref mut st) = p0_state.restore {
-            st.cur_gpc_ndiv = cur;
+    let permit = |io: &mut PmuIo<'_, '_>| {
+        p0_state.baseline.is_some() && io.registers.reserve_gv100_recovery_slot() && {
+            p0_state.baseline = io.registers.retained_gv100_p0().or(p0_state.baseline);
+            // A fabric write can succeed before the GPC ramp fails.
+            p0_state.touched = true;
+            true
         }
-    }
+    };
+    // SAFETY: a busy wait has no memory-safety precondition.
+    let lowered = p0::lower_gv100_p0_for_fault(io, permit, |us| unsafe { nv_rs_os_busy_us(us) });
     let stopped = fault_stop::stop_runlists(io, &mut tick_aux.fault_pending_preempts);
     if stopped.due != 0 || !stopped.pause.paused || !tick_aux.fault_quiet {
         let end = crate::clock::LinuxClock.monotonic_ns().saturating_add(250_000_000);
-        let q = fault_stop::wait_quiet(io, end, || crate::clock::LinuxClock.monotonic_ns(), |io| {
+        tick_aux.fault_quiet = fault_stop::wait_quiet(io, end, || crate::clock::LinuxClock.monotonic_ns(), |io| {
             runtime_take_messages(io, gpu_id);
             // SAFETY: delays only the calling thread.
             unsafe { nv_rs_os_busy_us(1_000) };
-        });
-        tick_aux.fault_quiet = q.at_ns.is_some();
+        }).at_ns.is_some();
     }
     let rc = rm::recover_running_groups(gpu_id, rm::FAULT_SWEEP_XID).unwrap_or((u32::MAX, u32::MAX));
     if first || stopped.due != 0 || !stopped.pause.paused || rc != (0, 0) {
@@ -5280,31 +5266,29 @@ fn runtime_fault_stop(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_clear_sched_fault_hold(
-    io: &mut PmuIo<'_, '_>, gpu_id: u32, ce_ready: bool,
-    result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
-) -> bool {
+fn runtime_clear_sched_fault_hold(io: &mut PmuIo<'_, '_>, gpu_id: u32, ce_ready: bool,
+    result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> bool {
     use crate::rmapi_node as rm;
     use nv_rs_core::gpu::{bar0_poll::is_pri_fault_word, registers::RegisterIo as R};
     if !ce_ready || !rm::sched_fault_held(gpu_id) {
         return ce_ready;
     }
-    let ready = *field!(io, kernel_state) == pmu_irq_service::STATE_INIT_DONE
+    let released = *field!(io, kernel_state) == pmu_irq_service::STATE_INIT_DONE
         && field!(io, transport).is_ready()
-        && !field!(io, transport).has_failed();
-    let released = ready && rm::with_retired_fault_runtime(gpu_id, || {
-        let read = |io: &mut PmuIo<'_, '_>| R::read32(io, 0x2630).ok().filter(|v| !is_pri_fault_word(*v));
-        let Some(cur) = read(io) else { return false };
-        let want = cur & rm::hbm_sched_non_fault_held_mask(gpu_id);
-        if want != cur && (R::write32(io, 0x2630, want).is_err() || read(io) != Some(want)) {
-            let _ = R::write32(io, 0x2630, cur);
-            return false;
-        }
-        let _ = rm::clear_sched_fault_hold(gpu_id);
-        // SAFETY: logger consumes only scalar values.
-        unsafe { nv_rs_pmu_power_log(gpu_id, 28, want, 0, 1) };
-        true
-    });
+        && !field!(io, transport).has_failed()
+        && rm::with_retired_fault_runtime(gpu_id, || {
+            let read = |io: &mut PmuIo<'_, '_>| R::read32(io, 0x2630).ok().filter(|v| !is_pri_fault_word(*v));
+            let Some(cur) = read(io) else { return false };
+            let want = cur & rm::hbm_sched_non_fault_held_mask(gpu_id);
+            if want != cur && (R::write32(io, 0x2630, want).is_err() || read(io) != Some(want)) {
+                let _ = R::write32(io, 0x2630, cur);
+                return false;
+            }
+            let _ = rm::clear_sched_fault_hold(gpu_id);
+            // SAFETY: logger consumes only scalar values.
+            unsafe { nv_rs_pmu_power_log(gpu_id, 28, want, 0, 1) };
+            true
+        });
     if !released {
         *result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
     }

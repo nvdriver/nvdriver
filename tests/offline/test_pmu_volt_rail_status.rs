@@ -172,10 +172,10 @@ struct Reg {
     gpc_writes: Vec<(u16, u32)>,
     hbm_celsius: Cell<Option<u8>>,
     fault_writes: Vec<(u32, u32)>,
-    pgraph_busy_looks: u32,
     sched_fault: u8,
 }
 
+thread_local! { static FAULT_CLOCKS: Cell<(u16, Option<u16>)> = const { Cell::new((74, None)) }; }
 impl RegisterIo for Reg {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         if offset == GPC_REQUEST && self.half_fault && self.gpc_ndiv() == 174 {
@@ -184,9 +184,7 @@ impl RegisterIo for Reg {
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
         if offset == nv_rs_core::gpu::ctxsw_dump::NV_PGRAPH_STATUS {
-            let busy = self.pgraph_busy_looks > 0;
-            self.pgraph_busy_looks = self.pgraph_busy_looks.saturating_sub(1);
-            return Ok(u32::from(busy));
+            return Ok(self.clocks.insert(offset, 0).unwrap_or(0));
         }
         if offset == 0x2630 && self.sched_fault == 7 && self.clocks[&offset] == 2 { return Err(pmu_fbq::INVALID_STATE); }
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -207,6 +205,7 @@ impl RegisterIo for Reg {
         }
         if offset == 0x2630 && self.sched_fault == 6 { return Ok(()); }
         if offset == GPC_REQUEST {
+            if FAULT_CLOCKS.get().1 == Some((value >> 4) as u16 & 0x1ff) { return Err(pmu_fbq::INVALID_STATE); }
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
         }
         if matches!(offset, 0x2630 | nv_rs_core::fifo::preempt::PREEMPT) {
@@ -242,7 +241,6 @@ impl Default for Reg {
             gpc_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
             fault_writes: Vec::new(),
-            pgraph_busy_looks: 0,
             sched_fault: 0,
         }
     }
@@ -263,7 +261,7 @@ impl Reg {
         ]);
         for base in [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC] {
             self.clocks.insert(base, gv100_p0_boost::NAFLL_LOCKED_MASK);
-            self.clocks.insert(base + NAFLL_OFF_SW_FREQ_REQ, 74 << 4);
+            self.clocks.insert(base + NAFLL_OFF_SW_FREQ_REQ, u32::from(FAULT_CLOCKS.get().0) << 4);
         }
     }
 
@@ -301,7 +299,7 @@ impl Reg {
 
     fn reserve_gv100_recovery_slot(&mut self) -> bool {
         self.recovery_reserves += 1;
-        true
+        FAULT_CLOCKS.get().1 != Some(0)
     }
 
     fn release_clean_gv100_recovery_slot(&mut self) {
@@ -632,7 +630,7 @@ mod rmapi_node {
     pub fn sched_fault_held(_: u32) -> bool { FAULT_HELD.get() }
     pub fn hbm_sched_non_fault_held_mask(_: u32) -> u32 { HBM_HELD.get() }
     pub const FAULT_SWEEP_XID: u32 = 62;
-    pub fn recover_running_groups(_: u32, _: u32) -> Option<(u32, u32)> { Some((0, 0)) }
+    pub fn recover_running_groups(_: u32, xid: u32) -> Option<(u32, u32)> { assert_eq!(xid, FAULT_SWEEP_XID); Some((1, 0)) }
     pub fn update_live_telemetry(
         _: u32,
         _: u32,
@@ -3646,7 +3644,7 @@ fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, boo
             vid_pwm1: io.registers.pwm1.get(),
             ldiv0: 0x8710_0404,
             ldiv1: 0x8710_0404,
-            orig_ndiv: [74; 4],
+            orig_ndiv: [FAULT_CLOCKS.get().0; 4],
             max_gpc_ndiv: 0,
             cur_gpc_ndiv: 0,
             cur_vid_duty: 0,
@@ -3870,7 +3868,7 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
     let (pwm0, pwm1) = read_vid0_pwm_pair(&mut io.registers);
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
     let (mut p0_state, volt_raised, live_volt_uv) = start_up_to(io, target_uv);
-    let ndiv = 172;
+    let ndiv = ASKED.get().gpc_ndiv;
     let start_ndiv = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), ndiv);
     let supported = rail_supports_ndiv(volt_raised, live_volt_uv, start_ndiv);
     let regs = &mut io.registers;
@@ -6002,43 +6000,53 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
 #[test]
 fn fault_tick_lowers_gpc_without_volt_pauses_preempts_and_clears_on_reopen() {
     use crate::bar1_bringup::RuntimeHoldError::Startup;
-    let pre = nv_rs_core::fifo::preempt::PREEMPT;
-    runtime_case(750_000, |io| {
-        let mut run = started(io, 800_000);
-        let ptop = [0x8006_183eu32, 0x8000_0003, 0x0040_0205, 0x8848_243e, 0x8000_003b, 0x001c_805d];
-        io.registers.clocks.extend(ptop.into_iter().chain(std::iter::repeat(0)).take(64).enumerate().map(|(i, v)| (0x2_2700 + i as u32 * 4, v)));
-        io.registers.clocks.extend([(0x2630, 0), (pre, 0)]);
-        let xbar_request = NAFLL_XBAR + gv100_p0_boost::NAFLL_OFF_SW_FREQ_REQ;
-        io.registers.clocks.insert(xbar_request, 40 << 4);
-        let (posts_before, rail_before) = (io.posts.len(), io.registers.rail_uv());
-        run.tick_aux.fault_at_ns = 1;
-        rmapi_node::SLOT_AVAILABLE.set(false);
-        tick_once(io, &mut run);
-        assert!(io.registers.fault_writes.is_empty() && !rmapi_node::FAULT_HELD.get());
-        rmapi_node::SLOT_AVAILABLE.set(true);
-        tick_once(io, &mut run);
-        assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv(), io.posts.len()), (74, rail_before, posts_before));
-        assert_eq!(io.registers.fault_writes, [(0x2630, 0b101), (pre, 0b100), (pre, 0b001)]);
-        assert_eq!((io.registers.clocks[&xbar_request] >> 4) & 0x1ff, 40);
-        io.registers.clocks.insert(0x2630, 0b001);
-        io.registers.pgraph_busy_looks = 1;
-        io.registers.fault_writes.clear();
-        tick_once(io, &mut run);
-        assert_eq!((io.registers.fault_writes.as_slice(), io.registers.pgraph_busy_looks), (&[(0x2630, 0b101), (pre, 0b100)][..], 0));
-        for (held, ce, kind, expect) in [
-            (false, true, 0, true), (true, false, 0, false), (true, true, 3, false),
-            (true, true, 5, false), (true, true, 6, false), (true, true, 7, false),
-            (true, true, 0, true), (true, true, 2, true), (true, true, 4, true),
-        ] {
-            (rmapi_node::FAULT_HELD.set(held), *io.state.kernel_state.borrow_mut() = if kind == 3 { 0 } else { irq::STATE_INIT_DONE });
-            let (cur, hbm) = (match kind { 4 => 2, 5 => 0xbadf_1100, _ => 0x1fff }, if kind == 2 { 0 } else { 2 });
-            io.registers.clocks.insert(0x2630, cur);
-            rmapi_node::HBM_HELD.set(hbm);
-            io.registers.sched_fault = kind;
-            let mut res = if ce { Ok(()) } else { Err(Startup(-12)) };
-            let want_res = if !ce { Err(Startup(-12)) } else if expect { Ok(()) } else { Err(Startup(-5)) };
-            assert_eq!((runtime_clear_sched_fault_hold(io, 1, ce, &mut res), res, rmapi_node::sched_fault_held(1)), (expect, want_res, held && !expect));
-            assert_eq!(io.registers.clocks[&0x2630], if held && expect { hbm } else { cur });
-        }
-    });
+    use nv_rs_core::{fifo::preempt::PREEMPT as pre, gpu::ctxsw_dump::NV_PGRAPH_STATUS};
+    for (boot, req, refusal, expected_clocks) in [(74, 172, None, [40, 74, 74, 74]),
+        (120, 172, Some(0), [120; 4]), (120, 0, None, [74; 4]),
+        (120, 0, Some(88), [74, 74, 74, 104]), (120, 0, Some(104), [74, 74, 74, 120])] {
+        runtime_case(750_000, |io| {
+            FAULT_CLOCKS.set((boot, refusal));
+            ASKED.set(Asked { gpc_ndiv: req, ..DEFAULTS });
+            let mut run = started_as_asked(io, if boot == 74 { 800_000 } else { 0 }, None);
+            let ptop = [0x8006_183eu32, 0x8000_0003, 0x0040_0205, 0x8848_243e, 0x8000_003b, 0x001c_805d];
+            io.registers.clocks.extend(ptop.into_iter().chain(std::iter::repeat(0)).take(64).enumerate().map(|(i, v)| (0x2_2700 + i as u32 * 4, v)));
+            io.registers.clocks.extend([(0x2630, 0), (pre, 0)]);
+            if boot == 74 { io.registers.clocks.insert(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, 40 << 4); }
+            let (posts_before, rail_before) = (io.posts.len(), io.registers.rail_uv());
+            run.tick_aux.fault_at_ns = 1;
+            rmapi_node::FAULT_HELD.set(false);
+            rmapi_node::SLOT_AVAILABLE.set(false);
+            tick_once(io, &mut run);
+            assert!(io.registers.fault_writes.is_empty() && !rmapi_node::FAULT_HELD.get());
+            rmapi_node::SLOT_AVAILABLE.set(true);
+            tick_once(io, &mut run);
+            let clocks = |r: &mut Reg| gv100_p0_boost::snapshot_gv100_p0_baseline(r).unwrap().orig_ndiv;
+            assert_eq!((clocks(&mut io.registers), io.registers.rail_uv(), io.posts.len()), (expected_clocks, rail_before, posts_before));
+            assert!(POWER_LOGS.with(|v| v.borrow().iter().any(|&(stage, _, _, rc)| stage == 28 && rc == 1)));
+            assert_eq!(io.registers.fault_writes, [(0x2630, 0b101), (pre, 0b100), (pre, 0b001)]);
+            if boot == 74 {
+                io.registers.clocks.extend([(0x2630, 1), (NV_PGRAPH_STATUS, 1)]);
+                io.registers.fault_writes.clear();
+                tick_once(io, &mut run);
+                assert_eq!((io.registers.fault_writes.as_slice(), io.registers.clocks[&NV_PGRAPH_STATUS]), (&[(0x2630, 0b101), (pre, 0b100)][..], 0));
+                for (held, ce, kind, expect) in [
+                    (false, true, 0, true), (true, false, 0, false), (true, true, 3, false),
+                    (true, true, 5, false), (true, true, 6, false), (true, true, 7, false),
+                    (true, true, 0, true), (true, true, 2, true), (true, true, 4, true),
+                ] {
+                    (rmapi_node::FAULT_HELD.set(held), *io.state.kernel_state.borrow_mut() = if kind == 3 { 0 } else { irq::STATE_INIT_DONE });
+                    let (cur, hbm) = (match kind { 4 => 2, 5 => 0xbadf_1100, _ => 0x1fff }, if kind == 2 { 0 } else { 2 });
+                    io.registers.clocks.insert(0x2630, cur);
+                    rmapi_node::HBM_HELD.set(hbm);
+                    io.registers.sched_fault = kind;
+                    let mut res = if ce { Ok(()) } else { Err(Startup(-12)) };
+                    let want_res = if !ce { Err(Startup(-12)) } else if expect { Ok(()) } else { Err(Startup(-5)) };
+                    assert_eq!((runtime_clear_sched_fault_hold(io, 1, ce, &mut res), res, rmapi_node::sched_fault_held(1)), (expect, want_res, held && !expect));
+                    assert_eq!(io.registers.clocks[&0x2630], if held && expect { hbm } else { cur });
+                }
+            }
+            unload(io, &run);
+            assert_eq!(clocks(&mut io.registers), [boot; 4]);
+        });
+    }
 }
