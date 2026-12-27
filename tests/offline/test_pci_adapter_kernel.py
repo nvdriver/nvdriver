@@ -1083,6 +1083,26 @@ static void reset_mmio_counts(void)
     M.memcpy_fromio_calls = 0;
 }
 
+static void assert_pte64_writes(int expected_count)
+{
+#ifdef CONFIG_64BIT
+    assert(M.writeq_relaxed_calls == expected_count && M.writeq_calls == 0 &&
+           M.writel_calls == 0 && M.writel_relaxed_calls == 0);
+#else
+    assert(M.writel_relaxed_calls == expected_count * 2 && M.writel_calls == 0 &&
+           M.writeq_calls == 0 && M.writeq_relaxed_calls == 0);
+#endif
+}
+
+static void assert_wc_read64(int expected_count)
+{
+#ifdef CONFIG_64BIT
+    assert(M.readq_calls == expected_count && M.readl_calls == 0);
+#else
+    assert(M.readl_calls == expected_count * 2 && M.readq_calls == 0);
+#endif
+}
+
 static void test_bar_mmio_and_config_access(void)
 {
     struct pci_dev pdev;
@@ -1104,7 +1124,7 @@ static void test_bar_mmio_and_config_access(void)
 
     reset_mmio_counts();
     assert(nv_rs_pci_bar0_write_vram_ptes(p, 0x200, 0x10000ULL, 0x1000ULL, 0x3ULL, 2) == 0);
-    assert(M.writeq_relaxed_calls == 2 && M.writel_calls == 0 && M.writel_relaxed_calls == 0);
+    assert_pte64_writes(2);
     assert(nv_rs_pci_bar0_read64(p, 0x200, &v64) == 0 && v64 == ((0x10000ULL >> 4) | 0x3ULL));
     assert(nv_rs_pci_bar0_read64(p, 0x208, &v64) == 0 && v64 == ((0x11000ULL >> 4) | 0x3ULL));
 
@@ -1117,7 +1137,7 @@ static void test_bar_mmio_and_config_access(void)
     assert(nv_rs_pci_bar2_read32(p, 0x20, &v32) == 0 && v32 == 0xdeadbeefu);
     nv_rs_pci_bar2_unmap(p);
 
-    /* BAR1 WC 64-bit kernel paths (CONFIG_64BIT=1) */
+    /* BAR1 WC 64-bit kernel paths (CONFIG_64BIT when native 64-bit) */
     u64 bar1_sz = 0;
     assert(nv_rs_pci_bar1_bytes(p, &bar1_sz) == 0 && bar1_sz == sizeof(g_bar1_mem));
     memset(g_bar1_mem, 0xaa, sizeof(g_bar1_mem));
@@ -1131,20 +1151,20 @@ static void test_bar_mmio_and_config_access(void)
     u64 rvals[2] = { 0, 0 };
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_write64_batch(p, 0x40, wvals, 2) == 0);
-    assert(M.writeq_relaxed_calls == 2 && M.writel_calls == 0 && M.writel_relaxed_calls == 0);
+    assert_pte64_writes(2);
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read64(p, 0x40, &v64) == 0 && v64 == wvals[0]);
-    assert(M.readq_calls == 1 && M.readl_calls == 0);
+    assert_wc_read64(1);
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read_block(p, 0x40, rvals, 2) == 0);
-    assert(M.memcpy_fromio_calls == 1 && M.readl_calls == 0);
+    assert(M.memcpy_fromio_calls == 1 && M.readl_calls == 0 && M.readq_calls == 0);
     assert(rvals[0] == wvals[0] && rvals[1] == wvals[1]);
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_zero64_batch(p, 0x40, 2) == 0);
-    assert(M.writeq_relaxed_calls == 2 && M.writel_calls == 0 && M.writel_relaxed_calls == 0);
+    assert_pte64_writes(2);
     reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read64(p, 0x48, &v64) == 0 && v64 == 0ULL);
-    assert(M.readq_calls == 1 && M.readl_calls == 0);
+    assert_wc_read64(1);
     nv_rs_pci_bar1_wc_unmap(p);
 
     /* function_present & read_config32 validation */
