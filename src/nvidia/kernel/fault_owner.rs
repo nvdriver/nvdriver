@@ -699,7 +699,7 @@ mod tests {
                 Err(pair) => pair,
             };
         let mut owner = OwnerGuard(owner);
-        assert!(matches!(err, Error::Backing(_)));
+        assert_eq!(err, Error::Backing(fault_ring::Error::Invalid));
         assert_eq!(owner.close_unpublished(), Ok(()));
         // SAFETY: Confirms zero leaked DMA and CPU storage allocations.
         unsafe {
@@ -749,7 +749,10 @@ mod tests {
                 )
             } {
                 Ok(owner) => owner,
-                Err((err, _)) => panic!("prepare_default failed: {err:?}"),
+                Err((err, owner)) => {
+                    let _guard = OwnerGuard(owner);
+                    panic!("prepare_default failed: {err:?}");
+                }
             },
         );
         assert!(owner.default_size_progress().is_some());
