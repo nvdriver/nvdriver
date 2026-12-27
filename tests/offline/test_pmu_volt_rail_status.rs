@@ -5024,6 +5024,8 @@ fn runtime_ask_checks_pwm_bracket_and_refuses_straddles() {
             );
         }
         assert_eq!((io.posts.len(), io.voltage_gets), (4, 2));
+        io.registers.pwm0.set(160); io.registers.pwm1.set(73); io.live_uv = 753_000; // 756,250 uV
+        assert_eq!(runtime_pmu_volt_ask(io, 0, None, 755_000, true), (None, Some(756_250), true));
         assert!(io.set_rpcs.is_empty());
     });
     // One quantum of disagreement, trigger still pending, and a duty
