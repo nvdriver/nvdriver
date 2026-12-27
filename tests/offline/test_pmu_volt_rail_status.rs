@@ -6003,7 +6003,7 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
             let (req, uv) = compute_startup_gpc_and_volt(0, None, override_uv, auto_volt, cap, bounds);
             let (mut p0, raised, live) = start_up_to(&mut io2, uv);
             assert_eq!(io2.set_rpcs.as_slice(), if silent { &[675_000][..] } else { &[] });
-            assert!(!raised);
+            assert_eq!((raised, cap), (false, 74));
             let _ = runtime_startup_p0_boost(&mut io2.registers, req, rail_supports_ndiv(raised, live, req), cap, &mut p0, &mut None);
             assert!([NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].iter().all(|b| ((io2.registers.clocks[&(b + NAFLL_OFF_SW_FREQ_REQ)] >> 4) as u16 & 0x1ff) <= 74));
         }
@@ -6043,14 +6043,14 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
 
 #[test]
 fn halted_pmu_tick_lowers_pending_pwm_and_keeps_the_cap() {
-    for (duty, cap) in [(0x8000_0038, 74), (0x8000_003b, 74), (0x3b, 124)] {
+    for (duty, cap, halt) in [(0x8000_0038, 74, true), (0x8000_003b, 74, true), (0x3b, 124, true), (0x8000_003b, 74, false)] {
         runtime_case(718_750, |io| {
             let mut run = started(io, 750_000);
             ask(|asked| asked.power_limit_mw = 0);
             assert_eq!((run.volt_raised, io.registers.gpc_ndiv()), (true, 172));
-            io.state.transport.borrow_mut().mark_falcon_halted();
+            if halt { io.state.transport.borrow_mut().mark_falcon_halted(); } else { io.state.transport.borrow_mut().mark_failed(); }
             let posts = io.set_rpcs.len();
-            for sample in [duty, 0x48] {
+            for (sample, cap) in [(duty, cap), (0x48, cap), (0x8000_003b, 74), (0x48, 74)] {
                 io.registers.pwm1.set(sample);
                 seconds(io, &mut run, 5);
                 assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (cap, posts), "duty {sample:#x}");
