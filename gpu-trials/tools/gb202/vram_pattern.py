@@ -195,11 +195,11 @@ def fill(n, mib):
     nbytes = mib * MIB
     pats = patterns(n)
     ptrs = [cu.alloc(nbytes) for _ in range(n)]
-    for ptr, p in zip(ptrs, pats):
+    for ptr, p in zip(ptrs, pats, strict=True):
         cu.call("cuMemcpyHtoD_v2", ptr, p * (nbytes // 8), nbytes)
     cu.call("cuCtxSynchronize")
     buf = ctypes.create_string_buffer(nbytes)
-    for i, (ptr, p) in enumerate(zip(ptrs, pats)):
+    for i, (ptr, p) in enumerate(zip(ptrs, pats, strict=True)):
         got = count_hits(cu.read(ptr, buf), [p])
         if got != nbytes // 8:
             print(json.dumps({"error": "fill_readback", "buffer": i, "hits": got, "want": nbytes // 8}))
@@ -225,7 +225,8 @@ def scan(n, mib):
 
 def fill_child(n, mib):
     r = subprocess.run([sys.executable, os.path.abspath(__file__), "fill", str(n), str(mib)],
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       universal_newlines=True, check=False, timeout=120)
     sys.stdout.write(r.stdout)
     return r.returncode
 
