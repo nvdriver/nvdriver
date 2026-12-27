@@ -3285,7 +3285,11 @@ fn run_runtime_engines(
                                             }
                                         }
                                         #[cfg(not(nv_rs_edu_guest))]
-                                        if transport_has_failed(parts_ptr) {
+                                        let pmu_failed = transport_has_failed(parts_ptr);
+                                        #[cfg(nv_rs_edu_guest)]
+                                        let pmu_failed = false;
+                                        #[cfg(not(nv_rs_edu_guest))]
+                                        if pmu_failed {
                                             // stock divergence SD-47: Active retunes only lower this cap.
                                             let hw_cap = wake_pwm_fallback_cap(regs, boot_volt_cap, 0)
                                                 .unwrap_or(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV);
@@ -3455,7 +3459,7 @@ fn run_runtime_engines(
                                                     nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                         tick_aux.wake_fallback_cap,
                                                     ),
-                                                    false,
+                                                    pmu_failed, // stock divergence SD-200
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {

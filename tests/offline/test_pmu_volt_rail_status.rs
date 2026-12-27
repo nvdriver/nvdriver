@@ -6029,7 +6029,6 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
         unload(io, &run1);
         let retained = io.registers.retained_gv100_pmu_volt().unwrap();
         assert_eq!(io.registers.rail_uv(), 650_000);
-
         for (auto_volt, ask_ndiv, silent) in [
             (true, 172, true), (true, 172, false), (false, 172, false),
             (true, 75, false), (true, 106, false),
@@ -6087,13 +6086,33 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
 
 #[test]
 fn halted_pmu_tick_lowers_pending_pwm_and_keeps_the_cap() {
-    for (duty, cap, halt) in [(0x8000_0038, 74, true), (0x8000_003b, 74, true), (0x3b, 124, true), (0x8000_003b, 74, false)] {
+    runtime_case(718_750, |io| {
+        let mut run = started(io, 750_000);
+        seconds(io, &mut run, 1);
+        io.copy_out_power = vec![(0, 400_000)];
+        io.registers.fail_read = Some(VID0_PWM_0);
+        io.registers.p0_register_writes.clear();
+        for _ in 0..7 { tick_once(io, &mut run); }
+        assert!(io.registers.p0_register_writes.is_empty());
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+    for (duty, cap, halt) in [(0x8000_0038, 74, true), (0x8000_003b, 74, true), (0x3b, 124, true), (0x8000_003b, 74, false), (0x48, 74, true)] {
         runtime_case(718_750, |io| {
             let mut run = started(io, 750_000);
             ask(|asked| asked.power_limit_mw = 0);
             assert_eq!((run.volt_raised, io.registers.gpc_ndiv()), (true, 172));
             if halt { io.state.transport.borrow_mut().mark_falcon_halted(); } else { io.state.transport.borrow_mut().mark_failed(); }
             let posts = io.set_rpcs.len();
+            if duty == 0x48 {
+                io.registers.fail_read = Some(VID0_PWM_0);
+                io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 0);
+                io.registers.clocks.insert(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, 60 << 4);
+                io.registers.p0_register_writes.clear(); tick_once(io, &mut run);
+                assert!(!io.registers.p0_register_writes.contains(&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)));
+                assert_eq!([NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].map(|base| (io.registers.clocks[&(base + NAFLL_OFF_SW_FREQ_REQ)] >> 4) & 0x1ff), [60, 74, 74, 74]);
+                assert_eq!(io.set_rpcs.len(), posts);
+                return;
+            }
             for (sample, cap) in [(duty, cap), (0x48, cap), (0x8000_003b, 74), (0x48, 74)] {
                 io.registers.pwm1.set(sample);
                 seconds(io, &mut run, 5);

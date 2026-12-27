@@ -406,9 +406,10 @@ pub const fn unconfirmed_rail_margin_uv(volt_confirmed: bool, pmu_failed: bool) 
 /// GPC NDIV ceiling for a clock raise the PMU did not confirm, from the live `VID0_PWM` reading
 /// less `margin_uv` ([`unconfirmed_rail_margin_uv`]). `None` when the rail can't be verified.
 ///
-/// With a margin, any rail that may drop below [`V100_BOOT_RAIL_UV`] gets [`MIN_SAFE_GPC_NDIV`]
-/// (555 MHz): the caller then stays on P8 fabric clocks ([`fallback_fabric_cap`]), which
-/// `boost_gv100_p0` would size from the reading alone.
+/// The 650 mV rail caps at [`MIN_SAFE_GPC_NDIV`] (555 MHz). With a margin,
+/// any rail that may drop below [`V100_BOOT_RAIL_UV`] gets the same cap: the caller then stays on
+/// P8 fabric clocks ([`fallback_fabric_cap`]), which `boost_gv100_p0` would size from the reading
+/// alone.
 pub fn pwm_fallback_gpc_cap(
     pwm0: u32,
     pwm1: u32,
@@ -418,12 +419,12 @@ pub fn pwm_fallback_gpc_cap(
     let sample = super::pmu_volt::PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1);
     let rail_uv = sample.settled()?.rail_uv;
     let hw_cap = match classify_boot_rail_uv(rail_uv) {
+        RailCap::Unknown => return None,
         RailCap::Nominal if rail_uv.saturating_sub(margin_uv) >= V100_BOOT_RAIL_UV => {
             BOOT_VOLT_MAX_GPC_NDIV
         }
         RailCap::Derated(cap) if margin_uv == 0 => cap,
         RailCap::Nominal | RailCap::Derated(_) => MIN_SAFE_GPC_NDIV,
-        RailCap::Unknown => return None,
     }
     .min(boot_volt_cap);
     (hw_cap >= MIN_SAFE_GPC_NDIV).then_some(hw_cap)
@@ -1876,6 +1877,16 @@ mod tests {
                 .insert(requested, 0x3020_000c | (u32::from(ndiv) << 4));
         }
 
+        mock.regs.extend([(VID0_PWM_0, 160), (VID0_PWM_1, 67)]);
+        let healthy = |enabled| {
+            let mut device = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+            device.0.regs.clone_from(&mock.regs);
+            (
+                boost_gv100_p0_capped(&mut device, 172, u16::MAX, enabled, |_| {}),
+                device.1,
+            )
+        };
+        assert_eq!(healthy(true), healthy(false));
         for (enabled, pwm_fault, bad_register, rejected_write, expected) in [
             (false, VID0_PWM_0, None, None, start),
             (false, VID0_PWM_1, None, None, start),
@@ -1913,7 +1924,11 @@ mod tests {
             }
 
             let mut device = Written(device, Vec::new(), rejected_write.unwrap_or(0));
-            let status = boost_gv100_p0_capped(&mut device, 172, u16::MAX, enabled, |_| {});
+            let status = if enabled {
+                boost_gv100_p0_capped(&mut device, 172, u16::MAX, true, |_| {})
+            } else {
+                boost_gv100_p0(&mut device, 172, |_| {})
+            };
             assert!(matches!(status, P0BoostStatus::NafllNotReady(_)));
             if bad_register.is_none() {
                 assert_eq!(status, P0BoostStatus::NafllNotReady(pwm_fault));
@@ -3418,6 +3433,21 @@ mod tests {
             Some(MIN_SAFE_GPC_NDIV)
         );
 
+        let caps = (124..=172).step_by(6).chain(core::iter::repeat(172));
+        for (duty, cap) in (0x3b..=0x48).zip(caps) {
+            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, duty), cap);
+        }
+        for duty in [0x38u32, 0x37, 0x2d] {
+            assert_eq!(classify_boot_rail_cap(0xa0, duty), RailCap::Derated(74));
+            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, duty), 74);
+            assert_eq!(pwm_fallback_gpc_cap(0xa0, duty, 172, 0), Some(74));
+        }
+        for (p0, p1) in [(0x360, 0), (0, 0x43), (u32::MAX, 0x43)] {
+            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(p0, p1), 74);
+        }
+        for duty in [0x1ff, 0xbad0_0001, VID_PWM_TRIGGER | 0x43] {
+            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, duty), 74);
+        }
         // Hardware mock where `VID0_PWM_0/1` are Level-3 PRIV-locked (writes silently dropped),
         // matching live GV100 silicon.
         struct PrivLockedVidGv100 {
@@ -5506,38 +5536,5 @@ mod tests {
             sample_gv100_thermal_tier(&mut gpu.0, &mut saved, false),
             ThermalTier::Hot
         );
-    }
-
-    #[test]
-    fn low_and_unknown_boot_rails_floor_at_min_safe_while_healthy_bins_stay_unchanged() {
-        let caps = [
-            124, 130, 136, 142, 148, 154, 160, 166, 172, 172, 172, 172, 172, 172,
-        ];
-        for (i, cap) in caps.into_iter().enumerate() {
-            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, 0x3b + i as u32), cap);
-        }
-        for duty in [0x38u32, 0x37, 0x2d] {
-            assert_eq!(classify_boot_rail_cap(0xa0, duty), RailCap::Derated(74));
-            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, duty), 74);
-            assert_eq!(pwm_fallback_gpc_cap(0xa0, duty, 172, 0), Some(74));
-        }
-        for (p0, p1) in [(0x360, 0), (0, 0x43), (u32::MAX, 0x43)] {
-            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(p0, p1), 74);
-        }
-        for duty in [0x1ff, 0xbad0_0001, VID_PWM_TRIGGER | 0x43] {
-            assert_eq!(boot_volt_max_gpc_ndiv_for_pwm(0xa0, duty), 74);
-        }
-        for req in [75u16, 90, 106, 172] {
-            let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
-            gpu.set_rail(650_000);
-            let (t, _) = clamp_p0_gpc_ndiv_for_volt_cap(req, false, 74);
-            assert!(matches!(
-                boost_gv100_p0(&mut gpu, t, |_| {}),
-                P0BoostStatus::Boosted { .. }
-            ));
-            assert!(NAFLLS
-                .iter()
-                .all(|b| (rd(&mut gpu, b + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff <= 74));
-        }
     }
 }
