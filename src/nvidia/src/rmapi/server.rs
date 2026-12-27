@@ -176,6 +176,7 @@ pub trait Objects {
     fn destruct(&mut self, object: &ObjectRef);
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
@@ -230,7 +231,7 @@ impl Objects for NoObjects {
         status::NOT_SUPPORTED
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -3558,7 +3559,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if object.internal_class != CLIENT_CLASS_ID {
-            return objects.control(&object, &method, params);
+            return objects.control(caller, &object, &method, params);
         }
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => {
@@ -3696,7 +3697,13 @@ mod dependant_order_tests {
             status::OK
         }
         fn destruct(&mut self, _: &ObjectRef) {}
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::NOT_SUPPORTED
         }
         fn depends_on(&self, candidate: &ObjectRef, _: &ObjectRef) -> bool {

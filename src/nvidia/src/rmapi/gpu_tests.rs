@@ -19276,6 +19276,9 @@ impl Gp100Subdevice {
     }
 
     fn with_gpu_id(boot0: u32, pci: u32, gpu_id: u32) -> Self {
+        Self::with_caller(boot0, pci, gpu_id, caller(0, true, 1))
+    }
+    fn with_caller(boot0: u32, pci: u32, gpu_id: u32, who: Caller) -> Self {
         const BAD: u32 = 0xbadf_5040;
         let mut node = Box::new(Node::new());
         let mut gpu = v100(0);
@@ -19288,7 +19291,6 @@ impl Gp100Subdevice {
         values[0] = 0xa;
         values[1] = 1;
         node.gpu_attach_registers(0, &values).unwrap();
-        let who = caller(0, true, 1);
         let client = root(&mut node, &who);
         let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
         assert_eq!(rc, 0);
@@ -21035,6 +21037,22 @@ fn powergating_parameter_list_matches_stock() {
                     "{boot0:#x} {cmd:#x} {count:#x} {list:#x}"
                 );
             }
+        }
+    }
+    let mut kernel = caller(0, true, 1);
+    kernel.owner = super::server::KERNEL_MODESET_OWNER;
+    let mut sub =
+        Gp100Subdevice::with_caller(0x1300_00a1, 0x15f8_10de, Gp100Subdevice::GPU_ID, kernel);
+    for cmd in [
+        CMD_MC_QUERY_POWERGATING_PARAMETER,
+        CMD_MC_SET_POWERGATING_PARAMETER,
+    ] {
+        for (count, list, expected) in [(0, LIST, INV), (1, 0, INV), (87_382, LIST, NS)] {
+            assert_eq!(
+                ask(&mut sub, cmd, count, list),
+                expected,
+                "{cmd:#x} {count}"
+            );
         }
     }
 }

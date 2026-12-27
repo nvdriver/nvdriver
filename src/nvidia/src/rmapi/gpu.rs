@@ -79,7 +79,7 @@ use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::providers::kernel_rc::{self, Requests, Watchdog};
 use crate::rmapi::providers::tmr;
 use crate::rmapi::rusd;
-use crate::rmapi::server::{ObjectRef, Objects, Scope};
+use crate::rmapi::server::{Caller, ObjectRef, Objects, Scope};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::GpuTable;
@@ -4668,15 +4668,21 @@ const POWERGATING_PARAMETER_BYTES: u32 = 12;
 ///   A NULL list or a zero count is then INVALID_ARGUMENT (`0x1f`).
 /// - A list that passes reaches `_nv043115rm` / `_nv043147rm` (Lpwr slots `+0x1b8` / `+0x1c0`, monolithic RM only),
 ///   which answer from the power-gating controller at `Lpwr+0x11c0`: stock divergence SD-166.
-fn powergating_parameter_list(architecture: u32, params: &[u8]) -> NvStatus {
+fn powergating_parameter_list(architecture: u32, params: &[u8], kernel: bool) -> NvStatus {
     if !matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
         return status::NOT_SUPPORTED;
     }
     let count = get(params, 0);
     let list = quad(params, 8);
-    // The copy refuses a count without a list and the reverse; the handler then refuses the empty list.
-    if crate::rmapi::abi::embedded_entries_refused(count, list, POWERGATING_PARAMETER_BYTES)
-        || count == 0
+    // The handler requires both fields; only the userspace copy limits the list size.
+    if count == 0
+        || list == 0
+        || (!kernel
+            && crate::rmapi::abi::embedded_entries_refused(
+                count,
+                list,
+                POWERGATING_PARAMETER_BYTES,
+            ))
     {
         return status::INVALID_ARGUMENT;
     }
@@ -15751,6 +15757,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
@@ -17572,7 +17579,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x20801341 `_nv057683rm` [A]: sets MemorySystem+0x8c49 byte and returns NV_OK.
             CMD_FB_SET_MEMSYS_8C49 => status::OK,
             CMD_MC_QUERY_POWERGATING_PARAMETER | CMD_MC_SET_POWERGATING_PARAMETER => {
-                powergating_parameter_list(gpu.arch()[0], params)
+                powergating_parameter_list(gpu.arch()[0], params, caller.is_kernel())
             }
             // 0x2080170c `_nv058217rm` [A]: calls OBJGMMU+0x200 and returns NV_OK.
             CMD_MC_SET_GMMU_200 => status::OK,

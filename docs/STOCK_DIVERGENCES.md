@@ -4537,7 +4537,7 @@ Existing entries keep their original numbers.
   query without one gives OK with the list unchanged.
 - **nvdriver:** gives NOT_SUPPORTED, with the parameters unchanged, to every list that stock's copy and handler
   accept. It refuses a NULL list, a zero count and a list the copy refuses with INVALID_ARGUMENT, as stock does, but
-  only after the handle lookup. It also applies the copy's 1 MiB limit to kernel callers. A serialized request with
+  only after the handle lookup. The copy's 1 MiB limit applies only to userspace callers. A serialized request with
   valid handles and the expected parameter size gets LIB_RM_VERSION_MISMATCH before the list check.
 - **Why:** nvdriver has no model of the power-gating controller. Its supported-engine mask starts as `0x1ffff7` in
   `_nv021616rm` and loses bits through Lpwr and PMU state that is not settled
@@ -4546,8 +4546,7 @@ Existing entries keep their original numbers.
   and it sends that only after `0x20801704` succeeds, which stock 580 does not export.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** a tool on Maxwell, Pascal or Volta reports that ELPG, MSCG or another power-gating feature
-  cannot be queried or changed, or a kernel client gets INVALID_ARGUMENT from one of these two controls for a list of
-  more than 87381 entries.
+  cannot be queried or changed.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`powergating_parameter_list`, comment `stock divergence SD-166`).
 - **Status:** open.
 
