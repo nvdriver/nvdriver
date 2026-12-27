@@ -111,7 +111,7 @@ struct nv_rs_os_desc_pin {
 extern size_t nv_rs_rmapi_state_size(void);
 extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
-extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu, u32 minor);
+extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_minor(void *node, u32 domain, u8 bus, u8 slot);
 extern int nv_rs_rmapi_gpu_uuid(void *node, u32 gpu_id, u8 *out_uuid);
@@ -995,7 +995,6 @@ struct nv_rs_rmapi_dma_retirement {
     struct list_head maps;
     struct list_head external;
     struct device *dev;
-    enum dma_data_direction dir; /* Direction used to map, sync, and unmap this record. */
 };
 
 static LIST_HEAD(nv_rs_rmapi_dma_retirements);
@@ -1004,6 +1003,7 @@ static LIST_HEAD(nv_rs_rmapi_external_dma);
 struct nv_rs_rmapi_dma_map {
     struct list_head retirement;
     struct device *dev;
+    enum dma_data_direction dir; /* Direction used to map, sync, and unmap this record. */
     struct nv_rs_rmapi_alloc *alloc;
     /* The token of the record this map belongs to: it is how the part of `charge` the record had reserved for this map
      * finds its way back when the map goes before using it (nv_rs_alloc_reg_return_map_charge). A token rather than
@@ -7475,49 +7475,6 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
 		rc = nv_rs_rmapi_atomic_range_status_locked(alloc, offset, length);
 	mutex_unlock(&nv_rs_rmapi_alloc_lock);
 	return rc;
-    (void)gpu_id;
-    if (length == 0)
-        return NV_RS_STATUS_INVALID_ARGUMENT;
-    mutex_lock(&nv_rs_rmapi_alloc_lock);
-    alloc = nv_rs_rmapi_alloc_find(token);
-    if (!alloc || alloc->external_dma || !alloc->writable) {
-        rc = NV_RS_STATUS_INVALID_ARGUMENT;
-    } else {
-        total = alloc->count << PAGE_SHIFT;
-        if (offset > total || length > total - offset) {
-            rc = NV_RS_STATUS_INVALID_ARGUMENT;
-        } else {
-            u64 start_pg = offset >> PAGE_SHIFT;
-            u64 end_pg = (offset + length - 1) >> PAGE_SHIFT;
-            u32 pend = nv_rs_rmapi_has_pending_dma_unmap_locked(alloc, start_pg,
-                                                                end_pg - start_pg + 1);
-
-            if (pend) {
-                rc = pend;
-            } else {
-                struct nv_rs_dma_check_ctx check_ctx = {
-                    .alloc = alloc,
-                    .offset = offset,
-                    .length = length,
-                    .needs_sync = false,
-                };
-
-                nv_rs_dma_reg_for_each_alloc(alloc, nv_rs_dma_check_needs_sync, &check_ctx);
-                if (!check_ctx.needs_sync) {
-                    int alias_rc = nv_rs_rmapi_has_bounced_alias_locked(alloc, offset, length);
-
-                    if (alias_rc < 0)
-                        rc = NV_RS_STATUS_NO_MEMORY;
-                    else if (alias_rc > 0)
-                        check_ctx.needs_sync = true;
-                }
-                if (!rc && check_ctx.needs_sync)
-                    rc = NV_RS_STATUS_NOT_SUPPORTED;
-            }
-        }
-    }
-    mutex_unlock(&nv_rs_rmapi_alloc_lock);
-    return rc;
 }
 
 /* Shared locked helper validating that `[offset, offset + length)` on `alloc` has no
@@ -12754,23 +12711,12 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     if (minor >= NV_RS_RMAPI_MAX_GPUS || (minor >= 0 && nv_rs_rmapi_gpu_nodes[minor].live)) {
         nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
         minor = -ENOSPC;
-    mutex_lock(&nv_rs_rmapi_lock);
-    for (minor = 0; minor < NV_RS_RMAPI_MAX_GPUS; minor++) {
-        if (!nv_rs_rmapi_gpu_nodes[minor].minor_reserved)
-            break;
     }
-    if (minor == NV_RS_RMAPI_MAX_GPUS) {
-        mutex_unlock(&nv_rs_rmapi_lock);
-        return -ENOSPC;
-    }
-    result = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu, (u32)minor);
-    node = &nv_rs_rmapi_gpu_nodes[minor];
-    if (!result)
-        node->minor_reserved = true;
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (result)
-        return result;
+    if (minor < 0)
+        return minor;
     /* Registered outside the lock: an open may arrive at once and takes the lock. */
+    node = &nv_rs_rmapi_gpu_nodes[minor];
     memset(&node->misc, 0, sizeof(node->misc));
     snprintf(node->name, sizeof(node->name), "nvidia-rs-rmapi-gpu%d", minor);
     node->misc.minor = MISC_DYNAMIC_MINOR;
@@ -13130,8 +13076,6 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
 #endif
-    if (owner) {
-        stop_err = nv_rs_gpu_owner_runtime_stop(owner);
     dma_quiesced = true;
     if (nv_rs_gpu_owner_is_gp107(owner)) {
         bool fenced;
@@ -13145,7 +13089,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
                                           ((u32)bus << 8) | (u32)slot);
         dma_quiesced = fenced && retired;
     } else if (owner) {
-        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+        stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         if (stop_err && dev)
             dev_warn(dev, "runtime worker teardown reported error during remove (%d)\n",
                      stop_err);

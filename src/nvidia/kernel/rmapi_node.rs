@@ -4298,7 +4298,6 @@ mod test_locks {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
         1
-        DEPTH.set(DEPTH.get() + 1);
     }
 
     #[unsafe(no_mangle)]
@@ -4326,6 +4325,8 @@ pub(crate) fn test_after_next_node_lock(hook: fn()) {
 #[cfg(all(test, not(nv_rs_edu_guest)))]
 pub(crate) fn test_node_locks() -> u32 {
     test_locks::LOCKS.get()
+}
+
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) fn test_node_lock_depth() -> usize {
     test_locks::DEPTH.get()
@@ -4482,7 +4483,6 @@ pub(crate) unsafe fn uvm_hw_retire_abandoned_pd_migrations(
 #[cfg(not(nv_rs_edu_guest))]
 /// The caller holds the RM API and node locks across the retained-channel bind.
 pub(crate) unsafe fn uvm_bind_channel_resources(
-    _node_guard: &RmapiNodeLockGuard,
     client: u32,
     channel: u32,
     resources: &[(u32, u64)],
@@ -4493,7 +4493,6 @@ pub(crate) unsafe fn uvm_bind_channel_resources(
 
     unsafe {
         // The caller (`nv_rs_uvm_iface_bind_channel_resources`) holds `nv_rs_rmapi_lock`.
-        let gpu_id = match channel_gpu_id(client, channel) {
         let gpu_id = match channel_gpu_id(client, channel, None) {
             Ok(gpu_id) => gpu_id,
             Err(st) => return st,
@@ -6037,7 +6036,7 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
 /// `node` was initialized; the caller holds the node mutex and provides an unused minor;
 /// `gpu` is readable.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiGpu, minor: u32) -> i32 {
+pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiGpu) -> i32 {
     unsafe {
         if !valid(node) || gpu.is_null() {
             return EINVAL;
@@ -6045,6 +6044,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
         let (node, gpu) = (&mut *node, &*gpu);
         if gpu.slot > 31 || gpu.function > 7 || gpu.irq > u32::from(u16::MAX) {
             return EINVAL;
+        }
+        let mut minor = 0u32;
+        while (0..node.gpus.len())
+            .filter_map(|index| node.gpus.card(index))
+            .any(|card| card.info.minor_number == minor)
+        {
+            minor += 1;
         }
         let card = CardInfo {
             valid: 0,
@@ -6106,7 +6112,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 // reads the build version (0x101) before any 0xd2 negotiation and fails
                 // with 803 on 620.73.04.
                 prefer_pre_gsp_auto_version(gpu.boot0);
-                0
+                minor as i32
             }
             Err(error) => error,
         }

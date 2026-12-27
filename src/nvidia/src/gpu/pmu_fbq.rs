@@ -423,7 +423,6 @@ impl Transport {
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
-            region_sent: false,
             check_irq_after_retirement: false,
             registering_region: None,
             acknowledged_region: None,
@@ -488,6 +487,8 @@ impl Transport {
             return None;
         }
         self.cancelled_off.get(usize::from(sequence)).copied()
+    }
+
     pub(super) fn handle_halt<S: Io>(&mut self, io: &mut S) -> Result<(), NvStatus> {
         // A fatal Falcon halt invalidates the queue even when the last
         // request retired before the same interrupt pass reported HALT.
@@ -935,6 +936,7 @@ impl Transport {
         // memory stay reserved until the late reply retires them.
         if let Some(pending) = self.pending.take().filter(|pending| !pending.done) {
             self.cancel_published(pending);
+        }
         let retired = self.pending.is_some_and(|pending| pending.done);
         // A fully read reply needs only the queue-head check and heap
         // release. Retrying those operations never touches a caller buffer.

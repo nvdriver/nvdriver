@@ -2689,6 +2689,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 gpu.pma_limit = limit;
             }
         }
+    }
     /// Physical address and system-memory aperture registered for this UVM VA space.
     pub fn vas_page_directory(&self, va_space: u64) -> Option<(u64, bool)> {
         let slot = self

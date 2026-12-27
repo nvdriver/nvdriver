@@ -9220,7 +9220,6 @@ impl<A: RmAlloc> Resolver for View<'_, A> {
                     // limit is 40 bits for both selectors.
                     space: device_default_space(self.gpus, &device),
                     identity: 0,
-                    space: VaSpace::DEVICE_DEFAULT,
                     directory: None,
                 }),
                 _ => Err(status::INVALID_STATE),

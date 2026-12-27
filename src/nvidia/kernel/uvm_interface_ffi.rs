@@ -53,7 +53,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_os_sleep_us(us: u32);
-    fn nv_rs_rmapi_node_unlock();
     fn nv_rs_uvm_fault_poll_stop();
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -515,6 +514,16 @@ impl NodeTryGuard {
             }
             None
         }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for NodeTryGuard {
+    fn drop(&mut self) {
+        unsafe { nv_rs_rmapi_node_unlock() };
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct NodeLockGuard;
 
@@ -527,7 +536,6 @@ impl NodeLockGuard {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-impl Drop for NodeTryGuard {
 impl Drop for NodeLockGuard {
     fn drop(&mut self) {
         unsafe { nv_rs_rmapi_node_unlock() };
@@ -926,6 +934,8 @@ unsafe fn register_live_gpu_inner(
         // and below the internal VRAM pool.
         iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
     }
+}
+
 /// Called after the GP107 owner has blocked restart, joined the worker and
 /// verified PCI DMA quiescence. No runtime engine lookup is needed afterward.
 #[unsafe(no_mangle)]
@@ -2845,15 +2855,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             Err(st) => return st.0,
         };
         #[cfg(not(nv_rs_edu_guest))]
-        let node_guard = crate::rmapi_node::RmapiNodeLockGuard::acquire();
-        let iface = iface_mut();
-        #[cfg(not(nv_rs_edu_guest))]
-        if iface.retained_channel_device_retired(retained_channel) {
-            return nv_rs_core::uvm::status::INVALID_STATE.0;
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        let channel = iface.retained_channel_info(retained_channel);
-        #[cfg(not(nv_rs_edu_guest))]
         let pde3 = match channel {
             Some((vas, ..)) => match channel_resource_mapping_root(iface, vas, count) {
                 Ok(pde3) => pde3,
@@ -2869,12 +2870,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                 *slot = (*resource_ids.add(i), *resource_vas.add(i));
             }
             let st = crate::rmapi_node::uvm_bind_channel_resources(
-                &node_guard,
-                user_client,
-                user_channel,
-                &res_pairs[..n],
-                iface.vas_hw_lifetime(va_space),
-                pde3,
+                user_client, user_channel, &res_pairs[..n], iface.vas_hw_lifetime(va_space), pde3,
             );
             if st != NvStatus::OK {
                 return st.0;
@@ -2920,32 +2916,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_stop_channel(
             },
             || iface_mut().stop_channel(retained_channel, immediate).0,
         )
-        // The node lock serializes PRAMIN access. Acquire it after the RM
-        // API lock, which modeset also takes before entering the node.
-        let _guard = LockGuard::acquire();
-        #[cfg(not(nv_rs_edu_guest))]
-        let _node_guard = NodeLockGuard::acquire();
-        let iface = iface_mut();
-        #[cfg(not(nv_rs_edu_guest))]
-        let retired = iface.confirm_retained_channel_engine_retired(retained_channel, |lifetime| {
-            crate::rmapi_node::uvm_channel_engine_retired(lifetime)
-        });
-        #[cfg(nv_rs_edu_guest)]
-        let retired = iface.retained_channel_device_retired(retained_channel);
-        if retired {
-            return iface.stop_channel(retained_channel, immediate).0;
-        }
-        #[cfg(not(nv_rs_edu_guest))]
-        if let Some((_va_space, user_client, user_channel)) =
-            iface.retained_channel_info(retained_channel)
-        {
-            if crate::rmapi_node::stop_channel_context(user_client, user_channel, immediate)
-                == nv_rs_core::uvm::channel_stop::ChannelStop::Unconfirmed
-            {
-                return nv_rs_core::rmapi::status::NOT_READY.0;
-            }
-        }
-        iface.stop_channel(retained_channel, immediate).0
     }
 }
 

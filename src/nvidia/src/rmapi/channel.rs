@@ -3071,14 +3071,10 @@ impl<A: RmAlloc> Table<A> {
                     };
                     (base, userd, Aperture::Video, 0, 0, None)
                 } else {
-                    (slot_off, slot_off)
-                };
-                (base, userd, Aperture::Video, 0, 0, None)
+                    cleanup_rm_group(self, engine);
+                    return status::NOT_SUPPORTED;
+                }
             } else {
-                cleanup_rm_group(self, engine);
-                return status::NOT_SUPPORTED;
-            }
-        } else {
             let Some(memory) = resolver.memory(request.client, userd_memory) else {
                 cleanup_rm_group(self, engine);
                 return status::OBJECT_NOT_FOUND;
@@ -3146,76 +3142,8 @@ impl<A: RmAlloc> Table<A> {
                     cleanup_rm_group(self, engine);
                     return status::NOT_SUPPORTED;
                 }
-            } else {
-                let Some(memory) = resolver.memory(request.client, userd_memory) else {
-                    cleanup_rm_group(self, engine);
-                    return status::OBJECT_NOT_FOUND;
-                };
-                let slot_offset = userd_offset & !0x1ff;
-                let in_bounds = userd_offset
-                    .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= memory.size);
-                match memory.backing {
-                    Backing::Video {
-                        offset: base,
-                        scatter_id: 0,
-                        ..
-                    } => {
-                        let Some(addr) = base.checked_add(userd_offset) else {
-                            cleanup_rm_group(self, engine);
-                            return status::INVALID_ADDRESS;
-                        };
-                        if !in_bounds {
-                            cleanup_rm_group(self, engine);
-                            return status::INVALID_ARGUMENT;
-                        }
-                        (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
-                    }
-                    Backing::System {
-                        pages,
-                        kernel_mapped,
-                        ..
-                    } if request.allow_sysmem_userd => {
-                        if !in_bounds {
-                            cleanup_rm_group(self, engine);
-                            return status::INVALID_ARGUMENT;
-                        }
-                        let page_dma = match os.page_dma(request.gpu, pages, slot_offset >> 12) {
-                            Ok(dma) => dma,
-                            Err(status) => {
-                                cleanup_rm_group(self, engine);
-                                return status;
-                            }
-                        };
-                        if page_dma & 0xfff != 0 {
-                            cleanup_rm_group(self, engine);
-                            return status::INVALID_ADDRESS;
-                        }
-                        let Some(addr) = page_dma.checked_add(slot_offset & 0xfff) else {
-                            cleanup_rm_group(self, engine);
-                            return status::INVALID_ADDRESS;
-                        };
-                        (
-                            0,
-                            addr,
-                            Aperture::SystemCoherent,
-                            memory.handle,
-                            pages,
-                            Some(SysmemUserd {
-                                pages,
-                                offset: slot_offset,
-                                size: memory.size,
-                                kernel_mapped,
-                            }),
-                        )
-                    }
-                    _ => {
-                        cleanup_rm_group(self, engine);
-                        // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
-                        return status::NOT_SUPPORTED;
-                    }
-                }
-            };
+            }
+        };
         if pascal_bar1_userd
             && !self.channels.iter().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
@@ -3322,6 +3250,7 @@ impl<A: RmAlloc> Table<A> {
             userd_memory,
             internal_userd: userd_memory == 0,
             pascal_bar1_userd,
+            system_roots: None,
             userd_base: base,
             userd,
             userd_aperture,
@@ -5245,19 +5174,21 @@ impl<A: RmAlloc> Table<A> {
     ) -> Option<(u32, u32, u32, u32)> {
         let mut found: Option<(u32, u32, u32, u32)> = None;
         for ch in self.channels.iter().flatten() {
-            if Self::is_live_rc_channel(ch, gpu, instance_address) {
-            if ch.gpu == gpu && ch.instance.address == instance_address {
-                if ch.retire_pending {
-                    let chid = ch.id;
-                    let group_id = ch.retire_group.unwrap_or(ch.group_id);
-                    let runlist = ch.runlist;
-                    // Legacy reaping has no disable and preempt check. Leave
-                    // its instance pinned while the engine fault is still set.
-                    if engine.uses_gp107_ramfc(gpu) {
-                        self.reap_retired_channels(engine, gpu, runlist);
-                    }
-                    return Some((chid, group_id, runlist, 0));
+            if ch.gpu != gpu || ch.instance.address != instance_address {
+                continue;
+            }
+            if ch.retire_pending {
+                let chid = ch.id;
+                let group_id = ch.retire_group.unwrap_or(ch.group_id);
+                let runlist = ch.runlist;
+                // Legacy reaping has no disable and preempt check. Leave
+                // its instance pinned while the engine fault is still set.
+                if engine.uses_gp107_ramfc(gpu) {
+                    self.reap_retired_channels(engine, gpu, runlist);
                 }
+                return Some((chid, group_id, runlist, 0));
+            }
+            if Self::is_live_rc_channel(ch, gpu, instance_address) {
                 found = Some((ch.client, ch.group, ch.id, ch.runlist));
                 break;
             }
@@ -6069,17 +6000,15 @@ impl<A: RmAlloc> Table<A> {
             preempt_confirmed &= disable_confirmed;
             if !gp107 && !preempt_confirmed {
                 removal_confirmed = false;
-            } else if on_runlist || removal_unconfirmed {
+            } else if on_runlist || removal_pending || removal_unconfirmed {
                 if engine.runlist_wait(gpu, runlist) == status::OK {
                     if on_runlist {
                         if let Some(channel) = self.channels[index].as_mut() {
                             channel.on_runlist = false;
                             channel.runlist_removal_state = 2;
                         }
-            } else if on_runlist || removal_pending {
-                if engine.runlist_wait(gpu, runlist) == status::OK {
+                    }
                     if let Some(channel) = self.channels[index].as_mut() {
-                        channel.on_runlist = false;
                         channel.removal_pending = gp107;
                     }
                     let (rm_st, _, submit_attempted) =
@@ -6092,7 +6021,10 @@ impl<A: RmAlloc> Table<A> {
                                 }
                             }
                         }
-                        self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist);
+                        if let Some(channel) = self.channels[index].as_mut() {
+                            channel.removal_pending = false;
+                        }
+                        removed_from_runlist = true;
                     } else {
                         removal_confirmed = false;
                         if let Some(channel) = self.channels[index].as_mut() {
@@ -6103,12 +6035,8 @@ impl<A: RmAlloc> Table<A> {
                                 } else {
                                     channel.runlist_removal_state = 1;
                                 }
-                        if let Some(channel) = self.channels[index].as_mut() {
-                            channel.removal_pending = false;
+                            }
                         }
-                        removed_from_runlist = true;
-                    } else {
-                        removal_confirmed = false;
                         if !gp107 && !submit_attempted {
                             if let Some(channel) = self.channels[index].as_mut() {
                                 channel.on_runlist = true;
