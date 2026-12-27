@@ -195,7 +195,7 @@ def compare_buffers(expected: bytes, observed: bytes) -> Tuple[int, Optional[int
         return 0, None
     mismatches = 0
     first = None
-    for i, (a, b) in enumerate(zip(expected, observed, strict=True)):
+    for i, (a, b) in enumerate(zip(expected, observed)):  # noqa: B905 (Python 3.9)
         if a != b:
             if first is None:
                 first = i
@@ -487,7 +487,7 @@ def evaluate_gate(
     ded_delta = 0
     ecc_continuity_lost = False
     if telemetry_ok:
-        for prev, cur in zip(all_samples, all_samples[1:], strict=False):
+        for prev, cur in zip(all_samples, all_samples[1:]):  # noqa: B905 (Python 3.9)
             assert prev.sec_total is not None and cur.sec_total is not None
             assert prev.ded_total is not None and cur.ded_total is not None
             if cur.sec_total < prev.sec_total or cur.ded_total < prev.ded_total:
