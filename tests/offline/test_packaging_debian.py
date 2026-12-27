@@ -12,7 +12,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from _process_group import run_process_group
+if __package__:
+    from ._process_group import run_process_group
+else:
+    from _process_group import run_process_group
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEB_DIR = REPO_ROOT / "packaging/debian"
@@ -24,6 +27,12 @@ def _run(cmd: list[str], *, check: bool = False, **kwargs: object) -> subprocess
 
 
 class ProcessGroupRunnerTests(unittest.TestCase):
+    def test_import_as_package(self):
+        subprocess.run(
+            [sys.executable, "-c", "import tests.offline.test_packaging_debian"],
+            cwd=REPO_ROOT, check=True, timeout=SUBPROCESS_TIMEOUT,
+        )
+
     def test_runner_uses_group_cleanup(self):
         argv = ["unused"]
         with patch.object(sys.modules[__name__], "run_process_group") as runner:
