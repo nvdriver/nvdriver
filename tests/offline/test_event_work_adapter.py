@@ -129,10 +129,16 @@ typedef struct {
     int wake_count;
 } wait_queue_head_t;
 #define DECLARE_WAIT_QUEUE_HEAD(name) wait_queue_head_t name = { 0 }
-void mock_wait_event_check(wait_queue_head_t *wq, int cond);
+void mock_wait_event_step(wait_queue_head_t *wq, int cond);
 void mock_wake_up_all(wait_queue_head_t *wq);
 int mock_warn_on(int cond);
-#define wait_event(wq, cond) mock_wait_event_check(&(wq), (cond) ? 1 : 0)
+#define wait_event(wq, cond) \
+    do { \
+        while (!(cond)) { \
+            mock_wait_event_step(&(wq), 0); \
+        } \
+        mock_wait_event_step(&(wq), 1); \
+    } while (0)
 #define wake_up_all(wq) mock_wake_up_all((wq))
 #define WARN_ON(cond) mock_warn_on((cond) ? 1 : 0)
 #endif
@@ -279,11 +285,22 @@ struct work_struct *current_work(void)
     return mock_cur_work;
 }
 
-void mock_wait_event_check(wait_queue_head_t *wq, int cond)
+static int mock_wait_false_polls = 0;
+static struct nv_rs_event_work *mock_wait_release_owner = NULL;
+
+void mock_wait_event_step(wait_queue_head_t *wq, int cond)
 {
     assert(wq != NULL);
     mock_wait_event_calls++;
     mock_last_wait_cond = cond;
+    if (!cond) {
+        mock_wait_false_polls++;
+        assert(mock_wait_false_polls <= 2);
+        assert(mock_wait_release_owner != NULL);
+        struct nv_rs_event_work *owner = mock_wait_release_owner;
+        mock_wait_release_owner = NULL;
+        assert(nv_rs_event_work_close(owner) == 0);
+    }
 }
 
 void mock_wake_up_all(wait_queue_head_t *wq)
@@ -352,6 +369,8 @@ static void reset_mocks(void)
     mock_wq_alloc_calls = 0;
     mock_wq_destroy_calls = 0;
     mock_wait_event_calls = 0;
+    mock_wait_false_polls = 0;
+    mock_wait_release_owner = NULL;
     mock_last_wait_cond = -1;
     mock_wake_calls = 0;
     mock_warn_calls = 0;
@@ -471,10 +490,13 @@ static void test_enqueue_ordering_errors_and_stopping(void)
     assert(mock_live_allocs == 2);
     assert(mock_lock_depth == 0);
 
-    /* Distinct enqueues preserve FIFO order without coalescing. */
+    /* Distinct enqueues preserve asymmetric FIFO order (wa, wa, wb -> [10, 10, 20])
+     * without coalescing, including enqueues from IRQ context (mock_process_ctx == 0). */
     assert(nv_rs_event_work_enqueue(wa) == 0);
+    mock_process_ctx = 0;
+    assert(nv_rs_event_work_enqueue(wa) == 0);
+    mock_process_ctx = 1;
     assert(nv_rs_event_work_enqueue(wb) == 0);
-    assert(nv_rs_event_work_enqueue(wa) == 0);
     assert(mock_live_allocs == 5);
 
     /* During close(wa), flush runs callbacks; callback checks:
@@ -485,7 +507,7 @@ static void test_enqueue_ordering_errors_and_stopping(void)
     a.try_close_other = 1;
     assert(nv_rs_event_work_close(wa) == 0);
     assert(a.calls == 2 && b.calls == 1);
-    assert(order_len == 3 && order_log[0] == 10 && order_log[1] == 20 && order_log[2] == 10);
+    assert(order_len == 3 && order_log[0] == 10 && order_log[1] == 10 && order_log[2] == 20);
     assert(a.enqueue_rc == -EBUSY);
     assert(a.close_self_rc == -EDEADLK);
     assert(a.close_other_rc == -EDEADLK);
@@ -527,6 +549,7 @@ static void test_close_guards_and_pending_leak_retention(void)
     assert(nv_rs_event_work_enqueue(w) == 0);
     mock_flush_skip_drain = 1;
     assert(nv_rs_event_work_close(w) == -EBUSY);
+    assert(mock_flush_calls == 1);
     assert(mock_warn_calls == 1);
     assert(mock_wake_calls == 0);
     assert(mock_live_allocs == 2); /* owner + queued message both retained */
@@ -538,6 +561,7 @@ static void test_close_guards_and_pending_leak_retention(void)
     /* Once the work drains, a retry close frees owner and wakes control_wait. */
     mock_flush_skip_drain = 0;
     assert(nv_rs_event_work_close(w) == 0);
+    assert(mock_flush_calls == 2);
     assert(ctx.calls == 1);
     assert(mock_wake_calls == 1);
     assert(mock_live_allocs == 0);
@@ -547,12 +571,34 @@ static void test_close_guards_and_pending_leak_retention(void)
     assert(mock_live_allocs == 0 && mock_lock_depth == 0);
 }
 
+static void test_destroy_waits_for_live_control(void)
+{
+    reset_mocks();
+    assert(nv_rs_event_workqueue_init() == 0);
+
+    struct cb_ctx ctx = { .id = 40 };
+    struct nv_rs_event_work *w = NULL;
+    assert(nv_rs_event_work_create(record_cb, &ctx, &w) == 0);
+
+    /* With a live control, wait_event first observes controls != 0, then proceeds
+     * once the control closes and drops controls to 0. */
+    mock_wait_release_owner = w;
+    nv_rs_event_workqueue_destroy();
+    assert(mock_wait_false_polls == 1);
+    assert(mock_wait_event_calls == 2);
+    assert(mock_last_wait_cond == 1);
+    assert(mock_wake_calls == 1);
+    assert(mock_wq_destroy_calls == 1);
+    assert(mock_live_allocs == 0 && mock_lock_depth == 0);
+}
+
 int main(void)
 {
     test_workqueue_init_and_destroy();
     test_create_validation_and_oom();
     test_enqueue_ordering_errors_and_stopping();
     test_close_guards_and_pending_leak_retention();
+    test_destroy_waits_for_live_control();
     puts("event_work_adapter host tests: ok");
     return 0;
 }
