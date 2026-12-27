@@ -5946,11 +5946,16 @@ fn power_balance_runs_perf_load_and_vf_copy_out_only_after_volt_and_clk() {
     // 1. Success with equal low-voltage points (clamped at 650 mV); halt clears perf_loaded.
     runtime_case(693_750, |io| {
         setup_clk_balance(io, 2);
+        // An unclean fuse query after clean SETs must not veto PERF LOAD.
+        io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom())));
+        io.perf_mode = Some(([0x19, 1], Mode::Unclean(2, 0, 0)));
         POWER_BALANCE.set(true);
         POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
         let _ = start_up_to(io, 0);
         POWER_ACCEPTED.set(None);
         POWER_BALANCE.set(false);
+        assert!(io.posts.iter().any(|p| p.command == [0x13, 0, 0x19, 1]));
+        assert!(!*io.state.replies_clean.borrow());
         assert_eq!(perf_and_vf(io), vec![PERF_LOAD, VF_STATUS]);
         assert!(*io.state.perf_loaded.borrow());
         assert_eq!(stage27_perf(), vec![(0, 693_750)]);
@@ -6016,4 +6021,14 @@ fn power_balance_runs_perf_load_and_vf_copy_out_only_after_volt_and_clk() {
             }
         });
     }
+}
+
+#[test]
+fn vf_status_header_write_failure_does_not_post() {
+    runtime_case(693_750, |io| {
+        setup_clk_balance(io, 2);
+        io.surface.truncate(nv_rs_core::gpu::pmu_clk_vf_status::CLK_VF_POINT_STATUS_OFFSET);
+        assert_eq!(pmu_read_vf_status(io, 0), (0x206, 0));
+        assert!(io.posts.is_empty());
+    });
 }
