@@ -3847,6 +3847,31 @@ pub(crate) fn pre_for_file(
             return Some(0);
         }
     }
+    // `NV_CONFIDENTIAL_COMPUTE` (`0xcb33`) is made under the client, so it has no per-GPU mirror here: a control on it
+    // goes to GSP-RM through the session's forwarder unless answered first. The CPU-RM answers this one.
+    if cmd == nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106
+        && node.server.client_owner(client) == Some(owner)
+        && node
+            .classes
+            .find(client, object)
+            .is_some_and(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::ConfidentialCompute)
+    {
+        // the control prologue first, as for the controls forwarded below (`validate`, and the server's serialized
+        // refusal)
+        let admitted = if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+            Err(nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0)
+        } else {
+            validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, None)
+        };
+        let st = match admitted {
+            Ok(()) => cc_vidmem_size(node, client, params),
+            Err(st) => Some(st),
+        };
+        if let Some(st) = st {
+            wr(top, 28, st);
+            return Some(0);
+        }
+    }
     let m_slot = find_slot(client, object)?;
     let m = table()[m_slot];
     // the caller must own the client (nvdriver's server answers otherwise)
@@ -4198,6 +4223,37 @@ pub(crate) fn pre_for_file(
                     return Some(0);
                 }
             }
+        }
+        // NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS / _GET_NVLINK_STATUS (flags 0x10118 / 0x10108, no ROUTE_TO_PHYSICAL):
+        // stock's CPU-RM answers both from its KernelNvlink (`common_nvlinkapi.c` 580.178.04 :234, :726); GSP-RM, which
+        // has none, answers with every link mask zero. With `ga10x_nvlink=status` and NVLink discovered at boot, the
+        // kernel side answers as stock does, STATUS after GSP-RM's link and clock info (stock divergence SD-301);
+        // otherwise the control goes to GSP-RM as before.
+        nv_rs_core::gpu::nvlink_gsp_ctrl::CMD_GET_NVLINK_CAPS
+            if m.class == 0x2080
+                && g.nvlink.present
+                && nv_rs_core::gpu::nvlink_gsp_ctrl::CapsLayout::for_len(params.len()).is_some() =>
+        {
+            let state = g.nvlink;
+            let _ = nv_rs_core::gpu::nvlink_gsp_ctrl::encode_caps(&state, params);
+            wr(top, 28, 0);
+            return Some(0);
+        }
+        nv_rs_core::gpu::nvlink_gsp_ctrl::CMD_GET_NVLINK_STATUS
+            if m.class == 0x2080
+                && g.nvlink.present
+                && nv_rs_core::gpu::nvlink_gsp_ctrl::StatusLayout::for_len(params.len()).is_some() =>
+        {
+            let st = g.nvlink_status(params).err().unwrap_or(0);
+            trace(
+                b"kernel-side: NVLink status after GSP-RM's link and clock info (object, size, status)\0",
+                object,
+                params.len() as u32,
+                st,
+                0,
+            );
+            wr(top, 28, st);
+            return Some(0);
         }
         // NV2080_CTRL_CMD_GPU_GET_SIMULATION_INFO (4 B): `subdeviceCtrlCmdGpuGetSimulationInfo_IMPL`
         // (`ogkm-620.73.04/.../subdevice_ctrl_gpu_kernel.c:1393-1413`, flags 0x40b): always NONE (0) on silicon.
@@ -6266,18 +6322,25 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
 }
 
 /// The `FB_GET_INFO_V2` indices the host answers without GSP-RM; [`patch_fb_info_v2_heap`] writes their values.
-/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12 and `HEAP_FREE` 0x16 always, the BAR1 availability
-/// 0x1d/0x1f where [`bar1_stats`] has it, and `HEAP_RECLAIMABLE` 0x44 under a driver profile: 615.71.09 and later
-/// answer it on the CPU (`kern_mem_sys_ctrl.c:507`), 580.178.04 ends at 0x3b.
+/// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `VISTA_RESERVED_HEAP_SIZE` 0x15, `HEAP_FREE` 0x16 and
+/// `SUSPEND_RESUME_RSVD_SIZE` 0x29 always, the BAR1 availability 0x1d/0x1f where [`bar1_stats`] has it, and
+/// `HEAP_RECLAIMABLE` 0x44 under a driver profile: 615.71.09 and later answer it on the CPU
+/// (`kern_mem_sys_ctrl.c:507`), 580.178.04 ends at 0x3b.
 fn fb_info_host_indices(g: &Ga10xGpu) -> impl Fn(u32) -> bool + use<> {
     let (bar1, gmc) = (bar1_stats(g).is_some(), g.gmc());
     move |idx| match idx {
-        0x09 | 0x12 | 0x16 => true,
+        0x09 | 0x12 | 0x15 | 0x16 | 0x29 => true,
         0x1d | 0x1f => bar1,
         0x44 => gmc,
         _ => false,
     }
 }
+
+/// `NV2080_CTRL_FB_INFO_INDEX_SUSPEND_RESUME_RSVD_SIZE` (0x29) of a GSP client, in bytes.
+const FB_INFO_SUSPEND_RESUME_RSVD_GSP_CLIENT: u32 = 512 << 20;
+
+/// `NV2080_CTRL_FB_INFO_INDEX_VISTA_RESERVED_HEAP_SIZE` (0x15) of a stock CPU-RM with PMA, in KiB.
+const FB_INFO_PMA_UVM_RESERVE_KIB: u32 = 1 << 10;
 
 /// Overrides client-VRAM indices (`RAM_SIZE` 0x07 and `TOTAL_RAM_SIZE` 0x08 when capped,
 /// `HEAP_SIZE` 0x09, `LARGEST_FREE_REGION_SIZE_KB` 0x12, `HEAP_FREE` 0x16) in a `0x2080_1303`
@@ -6309,6 +6372,15 @@ fn patch_fb_info_v2_heap(
             0x09 => needs_heap = true,
             0x12 | 0x16 => needs_free = true,
             0x1d | 0x1f => needs_bar1 = true,
+            // the stock CPU-RM's answer (`memmgrGetRsvdSizeForSr_GM107`, 580.178.04 and 620.85.02
+            // `mem_mgr_gm107.c`): 512 MiB on a GSP client whatever the FB size. GSP-RM, not a GSP client itself,
+            // answers 256 MiB below 31 GiB of FB.
+            0x29 => wr(params, 8 + i * 8, FB_INFO_SUSPEND_RESUME_RSVD_GSP_CLIENT),
+            // outside a MIG partition (as for the heap indices here) the stock CPU-RM with PMA answers only the UVM
+            // reserve, in KiB (`kern_mem_sys_ctrl.c` VISTA_RESERVED_HEAP_SIZE ->
+            // `memmgrCalcReservedFbSpaceForUVM_GM107`: 1 MiB). GSP-RM, which runs without PMA, answers its own
+            // reserved heap.
+            0x15 => wr(params, 8 + i * 8, FB_INFO_PMA_UVM_RESERVE_KIB),
             0x44 => {
                 // SAFETY: reads two counters
                 let pages = unsafe { nv_rs_rmapi_reclaimable_pool_pages() };
@@ -6330,6 +6402,32 @@ fn patch_fb_info_v2_heap(
         bar1_stats(g).map(|b| b.bytes()),
     );
     Ok(())
+}
+
+/// `NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_VIDMEM_SIZE` (`0xcb330106`, 24 bytes: `hSubDevice` +0, `protectedMemSizeInKb`
+/// +8, `unprotectedMemSizeInKb` +16), which the stock CPU-RM answers (flags 0x8, no ROUTE_TO_PHYSICAL; GSP-RM refuses
+/// it with INVALID_STATE): `confComputeApiCtrlCmdGpuGetVidmemSize_IMPL` (620.85.02 `conf_compute_api.c:415`) looks
+/// `hSubDevice` up in the caller's client (`subdeviceGetByHandle`: OBJECT_NOT_FOUND for no object,
+/// INVALID_OBJECT_HANDLE for one that is not a subdevice) and reports its GPU's PMA in KiB: no region is protected
+/// without confidential computing (`pmaGetTotalProtectedMemory` 0), so the unprotected size is `pmaGetTotalMemory`,
+/// [`heap_info`]'s `HEAP_SIZE`. No MIG on these GPUs. `None` for a subdevice of a GPU this route does not drive.
+fn cc_vidmem_size(node: &mut Node, client: u32, params: &mut [u8]) -> Option<u32> {
+    if params.len() < 24 {
+        return None;
+    }
+    let sub = match node.classes.find(client, rd(params, 0)) {
+        None => return Some(ST_OBJECT_NOT_FOUND),
+        Some(e) if e.kind != nv_rs_core::rmapi::gpu::Kind::Subdevice => return Some(ST_INVALID_OBJECT_HANDLE),
+        Some(e) => e.gpu_id,
+    };
+    let heap = match heap_info(ga10x::get(sub)?, node, sub, false) {
+        Ok(heap) => heap,
+        Err(st) => return Some(st),
+    };
+    wr64(params, 8, 0);
+    // the client heap, which is smaller than stock's PMA by the larger kernel-side area (stock divergence SD-177)
+    wr64(params, 16, heap.size >> 10);
+    Some(0)
 }
 
 /// A GA10x GPU's client heap as the stock CPU-RM's PMA reports it, in bytes.
@@ -8754,18 +8852,20 @@ fn post_alloc(
                     .filter(|e| ga10x::is_ga10x(e.gpu_id))
                     .map(|_| ST_INVALID_STATE);
             };
-            let g = ga10x::get(par.gpu)?;
+            let set = ga10x::get(par.gpu)?.ctx_sizes();
             if !has_mirror_slots(1) {
                 return Some(ST_NO_MEMORY);
             }
             // Context buffers of a GR or media object may outgrow the kernel-side area (#2489): lend it client-heap
-            // video memory first, room for two GR context sets.
+            // video memory first, room for two GR context sets. No reference to the GPU is held across it: lending
+            // allocates client memory, which reaches the GPU itself.
             if is_gsp_gr_class(class)
                 || matches!(class, 0x902d | 0xa040 | 0xa140)
                 || is_gsp_media_class(class)
             {
-                crate::rmapi_node::spill_top_up(node, g, par.gpu, g.ctx_sizes());
+                crate::rmapi_node::spill_top_up(node, par.gpu, set);
             }
+            let g = ga10x::get(par.gpu)?;
             let len = params.len().min(0x400);
             let p = scratch(len);
             // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends a 376-byte
@@ -16110,6 +16210,84 @@ mod tests {
         assert_eq!(buf, [0, 7, 0, 0]);
     }
 
+    /// The escape path: the caller's own `NV_CONFIDENTIAL_COMPUTE` object (made under the client, so not mirrored) gets
+    /// the CPU-RM's answer after the control prologue, which refuses serialized parameters and a wrong size.
+    #[test]
+    fn conf_compute_vidmem_size_is_answered_on_the_escape_after_the_prologue() {
+        use nv_rs_core::rmapi::gpu::Kind;
+        with_dyn_bar1_test_gpu(|_g, node| {
+            let user = client_of(node, 77);
+            let owner = node.server.client_owner(user).unwrap();
+            insert_test_entry(&mut node.classes, user, 1, 0x2000, Kind::Subdevice, 0);
+            insert_test_entry(&mut node.classes, user, 0, 0x3000, Kind::ConfidentialCompute, 0);
+            let mut run = |flags: u32, size: usize| {
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, user);
+                wr(&mut top, 4, 0x3000);
+                wr(&mut top, 8, nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106);
+                wr(&mut top, 12, flags);
+                wr(&mut top, 24, size as u32);
+                let mut params = std::vec![0xa5u8; size];
+                if size >= 4 {
+                    wr(&mut params, 0, 0x2000);
+                }
+                let r = pre(node, &mut nv_rs_core::rmapi::channel::NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
+                (r, rd(&top, 28), params)
+            };
+            let (r, st, params) = run(0, 24);
+            assert_eq!((r, st), (Some(0), 0));
+            assert_eq!(params[16..24], (1u64 << 20).to_le_bytes());
+            let serialized = nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED;
+            let (r, st, params) = run(serialized, 24);
+            assert_eq!((r, st), (Some(0), nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0));
+            assert!(params[4..].iter().all(|&b| b == 0xa5));
+            let (r, st, _) = run(0, 16);
+            assert_eq!((r, st), (Some(0), ST_INVALID_ARGUMENT));
+            // another file's client: not answered here
+            let other = client_of(node, 78);
+            insert_test_entry(&mut node.classes, other, 0, 0x3000, Kind::ConfidentialCompute, 0);
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, other);
+            wr(&mut top, 4, 0x3000);
+            wr(&mut top, 8, nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106);
+            wr(&mut top, 24, 24);
+            let mut params = [0u8; 24];
+            assert_eq!(pre(node, &mut nv_rs_core::rmapi::channel::NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []), None);
+        });
+    }
+
+    #[test]
+    fn conf_compute_vidmem_size_reports_the_subdevices_heap_unprotected() {
+        use nv_rs_core::rmapi::gpu::Kind;
+        with_dyn_bar1_test_gpu(|g, node| {
+            let client = 0xc1d0_0007u32;
+            insert_test_entry(&mut node.classes, client, 1, 0x2000, Kind::Subdevice, 0);
+            insert_test_entry(&mut node.classes, client, 1, 0x2001, Kind::Device, 0);
+            let heap = heap_info(g, node, 1, false).map_err(|_| ()).expect("heap");
+            // stock: protectedMemSizeInKb 0, unprotectedMemSizeInKb pmaGetTotalMemory >> 10, hSubDevice untouched
+            let mut params = [0xa5u8; 24];
+            wr(&mut params, 0, 0x2000);
+            assert_eq!(cc_vidmem_size(node, client, &mut params), Some(0));
+            assert_eq!(rd(&params, 0), 0x2000);
+            assert_eq!(&params[8..16], &[0u8; 8]);
+            assert_eq!(params[16..24], (heap.size >> 10).to_le_bytes());
+            assert_eq!(heap.size >> 10, 1 << 20);
+            // a handle with no object, and one that is not a subdevice: subdeviceGetByHandle's answers, nothing written
+            for (h, st) in [(0x2002, ST_OBJECT_NOT_FOUND), (0x2001, ST_INVALID_OBJECT_HANDLE)] {
+                let mut params = [0xa5u8; 24];
+                wr(&mut params, 0, h);
+                assert_eq!(cc_vidmem_size(node, client, &mut params), Some(st));
+                assert!(params[4..].iter().all(|&b| b == 0xa5));
+            }
+            // a subdevice of a GPU this route does not drive: not answered here, nothing written
+            insert_test_entry(&mut node.classes, client, 9, 0x2003, Kind::Subdevice, 0);
+            let mut params = [0xa5u8; 24];
+            wr(&mut params, 0, 0x2003);
+            assert_eq!(cc_vidmem_size(node, client, &mut params), None);
+            assert!(params[4..].iter().all(|&b| b == 0xa5));
+        });
+    }
+
     /// RUSD's `bar1MemoryInfo` and `pmaMemoryInfo` follow the window and the heap after each escape, with the stock
     /// sequence numbers, agree with `FB_GET_INFO`, and are written only while the buffer is linked.
     #[test]
@@ -17058,7 +17236,7 @@ mod tests {
 
     #[test]
     fn route_caches_key_isolate_and_purge_per_gpu() {
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         purge_route_caches_gpu(0xb00);
         purge_route_caches_gpu(0xc00);
 
@@ -17123,7 +17301,7 @@ mod tests {
 
     #[test]
     fn cuda_limit_reconcile_distinguishes_rejected_vs_ambiguous() {
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let gpu = 0xd00;
         let owner = 0x7777;
         let client = 0xc1d0_0001;
@@ -17169,7 +17347,7 @@ mod tests {
 
     #[test]
     fn cuda_limit_teardown_disables_active_and_desynced_devices_once() {
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let gpu = 0xd01;
         let other_gpu = 0xd02;
         let owner = 0x7778;
@@ -22320,8 +22498,9 @@ mod tests {
     #[test]
     fn a_quarantined_gpu_keeps_the_mappings_whose_unmap_was_not_confirmed() {
         use crate::gsp_bringup::{
-            mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
+            mark_native_quarantine_for_test, reset_native_quarantine_for_test,
         };
+        use crate::gsp_quarantine::test_quarantine_lock;
         let _guard = test_quarantine_lock();
         let (gpu, other) = (0xd31, 0xd32);
         for (space_pdb, space_id) in [(0x10_0000, 5), (0, 0)] {
@@ -23252,7 +23431,7 @@ mod tests {
     fn purge_deferred_kcbs_scoped_preserves_unauthorized_gpu_overflow() {
         use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
 
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let gpu_a = 0x51a0u32;
         let gpu_b = 0x51b0u32;
         let client = 0xc1d0_5100u32;
@@ -23833,6 +24012,101 @@ mod tests {
         (handled, rd(&top, 28))
     }
 
+    /// `ga10x_nvlink=status` with NVLink discovered on a GA102 (580 GSP-RM, no bridge): CAPS is answered without
+    /// GSP-RM in the caller's layout; STATUS sends GSP-RM one `GET_LINK_AND_CLOCK_INFO` for the enabled links on the
+    /// internal client and answers from it, as stock 620.85.02 did on an RTX 3090. Without the state both go to
+    /// GSP-RM as before (stock divergence SD-301).
+    #[test]
+    fn nvlink_caps_and_status_are_answered_on_the_kernel_side_with_nvlink_state() {
+        use nv_rs_core::gpu::nvlink_gsp::{DeviceInfo, Layout, LinkMask};
+        use nv_rs_core::gpu::nvlink_gsp_ctrl::KernelNvlinkLite;
+        let (gpu, owner, client, subdev) = (0x0000_0b00u32, 0x7792u64, 0xc1e0_0f03u32, 0x2080_0f03u32);
+        let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        // GSP-RM's link and clock info for links 0-3: INIT, sublinks OFF, 25.78125 GHz, refclk 156.25 MHz
+        let mut lc = std::vec![0u8; 3616];
+        wr(&mut lc, 24, 156_250);
+        for i in 0..4 {
+            let o = 32 + 56 * i;
+            lc[o + 3] = 4;
+            wr(&mut lc, o + 8, 7);
+            wr(&mut lc, o + 12, 7);
+            wr(&mut lc, o + 20, 25_781_250);
+            lc[o + 36] = 1;
+            wr(&mut lc, o + 40, 25_781);
+        }
+        let lc_reply = control_reply(0x2080_0a93, 0, &lc);
+        let forwarded = control_reply(0x2080_3001, 0, &[0u8; 48]);
+        let replies = [
+            (fw::function::GSP_RM_CONTROL, &lc_reply[..]),
+            (fw::function::GSP_RM_CONTROL, &forwarded[..]),
+        ];
+        let dev = DeviceInfo {
+            ioctrl_mask: 1,
+            discovered: LinkMask([0xf, 0]),
+            ip_ver_nvlink: 6,
+            max_supported_links: 12,
+            ..DeviceInfo::default()
+        };
+        let (caps, status, sent, absent_caps, writes) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let r = ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = ga10x::get(gpu).unwrap();
+                g.test_set_ga102();
+                g.nvlink = KernelNvlinkLite::after_discovery(Layout::R580, &dev, 0x2204_10de);
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let mut node = Node::new();
+                let mut caps = [0u8; 64];
+                let r = control_through_pre(&mut node, (client, owner), subdev, 0x2080_3001, &mut caps, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                let mut status = std::vec![0u8; 27_704];
+                let r = control_through_pre(&mut node, (client, owner), subdev, 0x2080_3002, &mut status, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                // without the state, a 620 caller's CAPS goes to 580 GSP-RM as 48 bytes and its answer comes back
+                ga10x::get(gpu).unwrap().nvlink = KernelNvlinkLite::ABSENT;
+                let mut absent_caps = [0xa5u8; 64];
+                let r =
+                    control_through_pre(&mut node, (client, owner), subdev, 0x2080_3001, &mut absent_caps, &mut []);
+                assert_eq!(r, (Some(0), 0));
+                drop_client(gpu, client);
+                (caps, status, absent_caps)
+            });
+            let p = gsp.test_cmdq_payload(0, h + 32);
+            let sent = (rd(&p, 8), rd(&p, 16), p[h], p[h + 8], p[h + 16], p[h + 28]);
+            let q = gsp.test_cmdq_payload(1, h);
+            assert_eq!((rd(&q, 8), rd(&q, 16)), (0x2080_3001, 48));
+            (r.0, r.1, sent, r.2, gsp.test_cmdq_writes())
+        });
+        // CAPS: 0x159f, NVLink 3.1, links 0-3 discovered and enabled, two mask words
+        assert_eq!(&caps[..16], &[0x9f, 0x15, 0, 0, 6, 6, 6, 6, 0xf, 0, 0, 0, 0xf, 0, 0, 0]);
+        assert_eq!((caps[0x10], caps[0x18], caps[0x28], caps[0x30]), (2, 0xf, 2, 0xf));
+        // STATUS asked GET_LINK_AND_CLOCK_INFO about links 0-3 (linkMask, links.lenMasks, links.masks[0],
+        // bSublinkStateInst) on GSP-RM's internal client
+        assert_eq!(sent, (0x2080_0a93, 3616, 0xf, 1, 0xf, 1));
+        assert_eq!(writes, 2);
+        assert_eq!((status[0], status[8], status[0x10]), (0xf, 2, 0xf));
+        for i in 0..4 {
+            let o = 0x28 + 0xd8 * i;
+            assert_eq!(&status[o..o + 2], &[0x80, 0x11]);
+            assert_eq!(rd(&status, o + 8), 0, "INIT");
+            assert_eq!((status[o + 0x0c], status[o + 0x0d], status[o + 0x0f]), (7, 7, 6));
+            assert_eq!((rd(&status, o + 0x14), rd(&status, o + 0x1c), rd(&status, o + 0x34)), (25_781_250, 156_250, 25_781));
+            assert_eq!((status[o + 0x38], status[o + 0x3a], status[o + 0x3b]), (0, 0xff, i as u8));
+            assert_eq!((rd(&status, o + 0x98), rd(&status, o + 0xa0), rd(&status, o + 0xa8)), (1, 0x0b, 0x2204_10de));
+            assert_eq!(rd(&status, o + 0xd0), i as u32, "nvlpwIdx");
+        }
+        assert_eq!(rd(&status, 0x6c28), 0xf, "enabledNvlpwMask");
+        // GSP-RM's answer, every mask zero, in the 620 layout
+        assert_eq!(absent_caps, [0u8; 64]);
+    }
+
     /// `HEAP_RECLAIMABLE` (0x44) of `FB_GET_INFO` under a driver profile is the size of the shrinkable page pools,
     /// answered without a GSP-RM control: alone, in `cuMemGetInfo`'s request (with the cached 0x10) and through v1.
     /// 580.178.04 has no such index and leaves it to GSP-RM.
@@ -23877,6 +24151,11 @@ mod tests {
                 let mut alone = list(&[0x44]);
                 assert_eq!(ask(0x2080_1303, &mut alone, &mut []), (Some(0), 0));
                 assert_eq!(rd(&alone, 8), POOL_KIB);
+                // the suspend/resume reserve is the stock CPU-RM's 512 MiB of a GSP client, also without GSP-RM
+                // and so is the reserved heap, the 1 MiB UVM reserve of a stock CPU-RM with PMA
+                let mut sr = list(&[0x29, 0x44, 0x15]);
+                assert_eq!(ask(0x2080_1303, &mut sr, &mut []), (Some(0), 0));
+                assert_eq!([8, 16, 24].map(|at| rd(&sr, at)), [512 << 20, POOL_KIB, 0x400]);
                 let mut cuda = list(&[0x16, 0x44, 0x09, 0x10]);
                 assert_eq!(ask(0x2080_1303, &mut cuda, &mut []), (Some(0), 0));
                 assert_eq!(

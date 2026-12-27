@@ -12,8 +12,16 @@
 
 /* Minimal no-op adapters for the first-open stage fixture. */
 u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
+int nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    return pci ? 0 : -EINVAL;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
+{
+    if (!pci || gen < 1 || gen > 5)
+        return -EINVAL;
+    return 0;
+}
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
     (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
@@ -317,6 +325,10 @@ static fixture_irq_regs_fn irq_regs;
 void fixture_irq_regs(fixture_irq_regs_fn model) { irq_regs = model; }
 bool nv_rs_ga10x_events_enabled(void) { return irq_regs != NULL; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
+static const char *ga10x_nvlink = "off";
+const char *nv_rs_ga10x_nvlink(void) { return ga10x_nvlink; }
+void fixture_set_ga10x_nvlink(const char *value);
+void fixture_set_ga10x_nvlink(const char *value) { ga10x_nvlink = value; }
 static pthread_mutex_t uvm_kchan_lock[8] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
@@ -1186,10 +1198,10 @@ int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *ctx)
 int nv_rs_irq_quiesce(void *irq) { (void)irq; if (!irq_regs) abort(); return irq_ops->mask(irq_ctx); }
 u32 fixture_irq_top(void) { return irq_ops->top(irq_ctx, 0); }
 void fixture_irq_thread(void) { irq_ops->thread(irq_ctx, 0); }
-int nv_rs_irq_arm(void *irq)
+int nv_rs_irq_arm_with(void *irq, int (*bound)(void *), int (*unmask)(void *))
 {
     if (irq_regs)
-        return irq_ops->unmask(irq_ctx);
+        return (unmask && bound == irq_ops->unmask ? unmask : irq_ops->unmask)(irq_ctx);
     if (!fixture_gp102_irq_on) {
         fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
         abort();
@@ -1205,6 +1217,7 @@ int nv_rs_irq_arm(void *irq)
     }
     return 0;
 }
+int nv_rs_irq_arm(void *irq) { return nv_rs_irq_arm_with(irq, NULL, NULL); }
 int nv_rs_irq_close(void *irq)
 {
     if (!fixture_gp102_irq_on) {
