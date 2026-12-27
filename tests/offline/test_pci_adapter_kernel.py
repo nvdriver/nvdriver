@@ -70,6 +70,20 @@ typedef uint64_t resource_size_t;
 typedef unsigned int gfp_t;
 
 #define __iomem
+#if defined(__LP64__) || defined(_LP64) || defined(__x86_64__) || defined(__aarch64__)
+#ifndef CONFIG_64BIT
+#define CONFIG_64BIT 1
+#endif
+#endif
+#if defined(__x86_64__)
+#ifndef CONFIG_X86_64
+#define CONFIG_X86_64 1
+#endif
+#elif defined(__aarch64__)
+#ifndef CONFIG_ARM64
+#define CONFIG_ARM64 1
+#endif
+#endif
 #define GFP_KERNEL 0u
 #define SZ_2M (2ULL << 20)
 #define U16_MAX ((u16)0xffffu)
@@ -199,11 +213,22 @@ static inline void list_del_init(struct list_head *e) {
 MOCK_MUTEX_H = """\
 #ifndef _MOCK_LINUX_MUTEX_H
 #define _MOCK_LINUX_MUTEX_H
+#include <assert.h>
+extern int mock_active_mutex_locks;
 struct mutex { int locked; };
 #define DEFINE_MUTEX(n) struct mutex n = { 0 }
 static inline void mutex_init(struct mutex *m) { m->locked = 0; }
-static inline void mutex_lock(struct mutex *m) { m->locked++; }
-static inline void mutex_unlock(struct mutex *m) { m->locked--; }
+static inline void mutex_lock(struct mutex *m) {
+    assert(m->locked == 0);
+    m->locked = 1;
+    mock_active_mutex_locks++;
+}
+static inline void mutex_unlock(struct mutex *m) {
+    assert(m->locked == 1);
+    assert(mock_active_mutex_locks > 0);
+    m->locked = 0;
+    mock_active_mutex_locks--;
+}
 #endif
 """
 
@@ -538,6 +563,8 @@ static u8 g_bar1_mem[0x4000] __attribute__((aligned(64)));
 static u8 g_bar2_mem[0x4000] __attribute__((aligned(64)));
 static struct resource g_parent_res = { .start = 0x10000000ULL, .end = 0xffffffffULL, .flags = IORESOURCE_MEM };
 
+int mock_active_mutex_locks = 0;
+
 static struct {
     int enable_mem_ret;
     int request_region_ret;
@@ -552,6 +579,7 @@ static struct {
     int pm_rt_put_noidle_calls;
     int pm_rt_put_autosuspend_calls;
     int pm_rt_set_suspended_calls;
+    int pm_rt_outstanding;
     bool pm_rt_fail_once_with_eacces;
     struct nv_rs_pci *pm_rt_reschedule_target;
     int schedule_work_calls;
@@ -775,13 +803,34 @@ int pm_runtime_resume_and_get(struct device *dev) {
             nv_rs_pci_pm_runtime_err_schedule(M.pm_rt_reschedule_target, NULL);
         return -EACCES;
     }
+    if (M.pm_rt_resume_get_ret == 0)
+        M.pm_rt_outstanding++;
     return M.pm_rt_resume_get_ret;
 }
-void pm_runtime_get_noresume(struct device *dev) { (void)dev; M.pm_rt_get_noresume_calls++; }
-void pm_runtime_put_noidle(struct device *dev) { (void)dev; M.pm_rt_put_noidle_calls++; }
+void pm_runtime_get_noresume(struct device *dev) {
+    (void)dev;
+    M.pm_rt_get_noresume_calls++;
+    M.pm_rt_outstanding++;
+}
+void pm_runtime_put_noidle(struct device *dev) {
+    (void)dev;
+    assert(M.pm_rt_outstanding > 0);
+    M.pm_rt_outstanding--;
+    M.pm_rt_put_noidle_calls++;
+}
 void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; }
-int pm_runtime_put_autosuspend(struct device *dev) { (void)dev; M.pm_rt_put_autosuspend_calls++; return 0; }
-int pm_runtime_get_if_active(struct device *dev) { (void)dev; return 1; }
+int pm_runtime_put_autosuspend(struct device *dev) {
+    (void)dev;
+    assert(M.pm_rt_outstanding > 0);
+    M.pm_rt_outstanding--;
+    M.pm_rt_put_autosuspend_calls++;
+    return 0;
+}
+int pm_runtime_get_if_active(struct device *dev) {
+    (void)dev;
+    M.pm_rt_outstanding++;
+    return 1;
+}
 
 bool schedule_work(struct work_struct *w) { M.schedule_work_calls++; w->queued = true; return true; }
 bool flush_work(struct work_struct *w) {
@@ -926,6 +975,8 @@ static void test_pm_holds_and_runtime_err_recovery(void)
     nv_rs_pci_mark_removed(p);
     assert(M.cancel_work_calls == 1);
     nv_rs_pci_put(p);
+    assert(M.pm_rt_outstanding == 0);
+    assert(mock_active_mutex_locks == 0);
 }
 
 static void test_dma_bus_master_suspend_gen_and_flr(void)
@@ -1024,6 +1075,8 @@ static void test_bar_mmio_and_config_access(void)
     /* BAR2 map/read/write/unmap on 64-bit BAR0 (resource index 4) */
     assert(nv_rs_pci_bar2_map(p, 0x1000) == 0);
     assert(nv_rs_pci_bar2_write32(p, 0x20, 0xdeadbeefu) == 0);
+    assert(*(u32 *)(g_bar2_mem + 0x20) == 0xdeadbeefu);
+    assert(*(u32 *)(g_bar1_mem + 0x20) == 0u);
     u32 v32 = 0;
     assert(nv_rs_pci_bar2_read32(p, 0x20, &v32) == 0 && v32 == 0xdeadbeefu);
     nv_rs_pci_bar2_unmap(p);
@@ -1063,9 +1116,13 @@ static void test_bar_mmio_and_config_access(void)
 int main(void)
 {
     test_bar_index_open_and_ro();
+    assert(mock_active_mutex_locks == 0);
     test_pm_holds_and_runtime_err_recovery();
+    assert(mock_active_mutex_locks == 0);
     test_dma_bus_master_suspend_gen_and_flr();
+    assert(mock_active_mutex_locks == 0);
     test_bar_mmio_and_config_access();
+    assert(mock_active_mutex_locks == 0);
     printf("pci_adapter_kernel: PASS\n");
     return 0;
 }
@@ -1116,14 +1173,13 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 cc_cmd()
                 + [
                     "-std=gnu11",
+                    "-UNDEBUG",
                     "-Wall",
                     "-Wextra",
                     "-Werror",
                     "-Wno-sign-compare",
                     "-Wno-unused-parameter",
                     "-DCONFIG_PM=1",
-                    "-DCONFIG_64BIT=1",
-                    "-DCONFIG_X86_64=1",
                     f"-I{root / 'inc'}",
                     f"-I{NVIDIA_INC}",
                     f"-I{COMMON_INC}",
