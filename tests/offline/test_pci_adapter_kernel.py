@@ -292,15 +292,13 @@ MOCK_IO_H = """\
 #ifndef _MOCK_LINUX_IO_H
 #define _MOCK_LINUX_IO_H
 #include <linux/types.h>
-static inline u32 readl(const volatile void __iomem *addr) { return *(const volatile u32 *)addr; }
-static inline void writel(u32 val, volatile void __iomem *addr) { *(volatile u32 *)addr = val; }
-static inline void writel_relaxed(u32 val, volatile void __iomem *addr) { *(volatile u32 *)addr = val; }
-static inline u64 readq(const volatile void __iomem *addr) { return *(const volatile u64 *)addr; }
-static inline void writeq(u64 val, volatile void __iomem *addr) { *(volatile u64 *)addr = val; }
-static inline void writeq_relaxed(u64 val, volatile void __iomem *addr) { *(volatile u64 *)addr = val; }
-static inline void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count) {
-    memcpy(dst, (const void *)src, count);
-}
+u32 readl(const volatile void __iomem *addr);
+void writel(u32 val, volatile void __iomem *addr);
+void writel_relaxed(u32 val, volatile void __iomem *addr);
+u64 readq(const volatile void __iomem *addr);
+void writeq(u64 val, volatile void __iomem *addr);
+void writeq_relaxed(u64 val, volatile void __iomem *addr);
+void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count);
 static inline void memset_io(volatile void __iomem *dst, int c, size_t count) {
     memset((void *)dst, c, count);
 }
@@ -587,7 +585,16 @@ static struct {
     int cancel_work_calls;
     int flr_probe_ret;
     int flr_exec_ret;
+    int flr_exec_calls;
+    bool flr_saw_witness_bit;
     bool flr_clears_scratch30;
+    int readl_calls;
+    int writel_calls;
+    int writel_relaxed_calls;
+    int readq_calls;
+    int writeq_calls;
+    int writeq_relaxed_calls;
+    int memcpy_fromio_calls;
     int gsp_after_reset_ret;
     int gsp_after_reset_calls;
     int wait_pending_tx_ok;
@@ -762,8 +769,21 @@ int pci_save_state(struct pci_dev *p) {
 void pci_restore_state(struct pci_dev *p) { (void)p; }
 int pci_set_power_state(struct pci_dev *p, int state) { p->current_state = state; return 0; }
 int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p; return M.wait_pending_tx_ok; }
+u32 readl(const volatile void __iomem *addr) { M.readl_calls++; return *(const volatile u32 *)addr; }
+void writel(u32 val, volatile void __iomem *addr) { M.writel_calls++; *(volatile u32 *)addr = val; }
+void writel_relaxed(u32 val, volatile void __iomem *addr) { M.writel_relaxed_calls++; *(volatile u32 *)addr = val; }
+u64 readq(const volatile void __iomem *addr) { M.readq_calls++; return *(const volatile u64 *)addr; }
+void writeq(u64 val, volatile void __iomem *addr) { M.writeq_calls++; *(volatile u64 *)addr = val; }
+void writeq_relaxed(u64 val, volatile void __iomem *addr) { M.writeq_relaxed_calls++; *(volatile u64 *)addr = val; }
+void memcpy_fromio(void *dst, const volatile void __iomem *src, size_t count) {
+    M.memcpy_fromio_calls++;
+    memcpy(dst, (const void *)src, count);
+}
+
 int pcie_reset_flr(struct pci_dev *p, bool probe) {
     if (probe) return M.flr_probe_ret;
+    M.flr_exec_calls++;
+    M.flr_saw_witness_bit = ((*(u32 *)(g_bar0_mem + 0x1478) & 1u) != 0);
     if (M.flr_exec_ret) return M.flr_exec_ret;
     if (M.flr_clears_scratch30)
         *(u32 *)(g_bar0_mem + 0x1478) &= ~1u;
@@ -1044,9 +1064,23 @@ static void test_dma_bus_master_suspend_gen_and_flr(void)
     /* Scratch30 bit0 survives FLR -> finish_witness clears it back to 0! */
     *(u32 *)(g_bar0_mem + 0x1478) = 0x10u;
     M.flr_clears_scratch30 = false;
+    M.flr_exec_calls = 0;
+    M.flr_saw_witness_bit = false;
     assert(nv_rs_pci_flr_unbound(&pdev) == 0);
+    assert(M.flr_exec_calls == 1 && M.flr_saw_witness_bit);
     assert(*(u32 *)(g_bar0_mem + 0x1478) == 0x10u);
     assert(M.gsp_after_reset_calls == 2);
+}
+
+static void reset_mmio_counts(void)
+{
+    M.readl_calls = 0;
+    M.writel_calls = 0;
+    M.writel_relaxed_calls = 0;
+    M.readq_calls = 0;
+    M.writeq_calls = 0;
+    M.writeq_relaxed_calls = 0;
+    M.memcpy_fromio_calls = 0;
 }
 
 static void test_bar_mmio_and_config_access(void)
@@ -1068,7 +1102,9 @@ static void test_bar_mmio_and_config_access(void)
     assert(nv_rs_pci_bar0_fill32(p, 0x100, 0, 2) == 0);
     assert(nv_rs_pci_bar0_is_zero64(p, 0x100, 1, &all_zero) == 0 && all_zero);
 
+    reset_mmio_counts();
     assert(nv_rs_pci_bar0_write_vram_ptes(p, 0x200, 0x10000ULL, 0x1000ULL, 0x3ULL, 2) == 0);
+    assert(M.writeq_relaxed_calls == 2 && M.writel_calls == 0 && M.writel_relaxed_calls == 0);
     assert(nv_rs_pci_bar0_read64(p, 0x200, &v64) == 0 && v64 == ((0x10000ULL >> 4) | 0x3ULL));
     assert(nv_rs_pci_bar0_read64(p, 0x208, &v64) == 0 && v64 == ((0x11000ULL >> 4) | 0x3ULL));
 
@@ -1093,12 +1129,22 @@ static void test_bar_mmio_and_config_access(void)
     assert(nv_rs_pci_bar1_wc_map(p, 0, 0x2000) == 0);
     u64 wvals[2] = { 0x0102030405060708ULL, 0xfedcba9876543210ULL };
     u64 rvals[2] = { 0, 0 };
+    reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_write64_batch(p, 0x40, wvals, 2) == 0);
+    assert(M.writeq_relaxed_calls == 2 && M.writel_calls == 0 && M.writel_relaxed_calls == 0);
+    reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read64(p, 0x40, &v64) == 0 && v64 == wvals[0]);
+    assert(M.readq_calls == 1 && M.readl_calls == 0);
+    reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read_block(p, 0x40, rvals, 2) == 0);
+    assert(M.memcpy_fromio_calls == 1 && M.readl_calls == 0);
     assert(rvals[0] == wvals[0] && rvals[1] == wvals[1]);
+    reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_zero64_batch(p, 0x40, 2) == 0);
+    assert(M.writeq_relaxed_calls == 2 && M.writel_calls == 0 && M.writel_relaxed_calls == 0);
+    reset_mmio_counts();
     assert(nv_rs_pci_bar1_wc_read64(p, 0x48, &v64) == 0 && v64 == 0ULL);
+    assert(M.readq_calls == 1 && M.readl_calls == 0);
     nv_rs_pci_bar1_wc_unmap(p);
 
     /* function_present & read_config32 validation */
