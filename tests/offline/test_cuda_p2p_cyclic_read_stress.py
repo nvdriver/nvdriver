@@ -62,8 +62,22 @@ static void emit_summary(void) {
 void *__real_dlopen(const char *filename, int flags);
 int __real_dlclose(void *handle);
 void *__real_dlsym(void *handle, const char *symbol);
+void *__real_malloc(size_t size);
 
 static int g_fake_handle = 1;
+static int g_after_devcount = 0;
+static int g_host_malloc_calls = 0;
+
+void *__wrap_malloc(size_t size) {
+    const char *fail_at = getenv("FAIL_HOST_MALLOC");
+    if (fail_at && g_after_devcount) {
+        g_host_malloc_calls++;
+        if (g_host_malloc_calls == atoi(fail_at)) {
+            return NULL;
+        }
+    }
+    return __real_malloc(size);
+}
 
 void *__wrap_dlopen(const char *filename, int flags) {
     if (filename && strstr(filename, "libcuda")) {
@@ -103,7 +117,13 @@ CUresult cuInit(unsigned int flags) {
 }
 
 CUresult cuDeviceGetCount(int *count) {
-    *count = 2;
+    if (getenv("FAIL_DEVCOUNT")) {
+        *count = 0;
+        return 101;
+    }
+    const char *override = getenv("DEVCOUNT_VAL");
+    *count = override ? atoi(override) : 2;
+    g_after_devcount = 1;
     return 0;
 }
 
@@ -294,6 +314,7 @@ class CudaP2pCyclicReadStressTests(unittest.TestCase):
                 "-Wl,--wrap=dlopen",
                 "-Wl,--wrap=dlclose",
                 "-Wl,--wrap=dlsym",
+                "-Wl,--wrap=malloc",
                 str(SOURCE),
                 str(stub_c),
                 "-ldl",
@@ -306,7 +327,14 @@ class CudaP2pCyclicReadStressTests(unittest.TestCase):
 
     def _run(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ)
-        for k in ("FAIL_INIT", "MISSING_SYM", "FAIL_TEARDOWN"):
+        for k in (
+            "FAIL_INIT",
+            "MISSING_SYM",
+            "FAIL_TEARDOWN",
+            "FAIL_DEVCOUNT",
+            "DEVCOUNT_VAL",
+            "FAIL_HOST_MALLOC",
+        ):
             env.pop(k, None)
         if extra_env:
             env.update(extra_env)
@@ -374,6 +402,28 @@ class CudaP2pCyclicReadStressTests(unittest.TestCase):
         summary_sym = _parse_summary(res_sym.stderr)
         self.assertEqual(summary_sym["dlopen"], 1)
         self.assertEqual(summary_sym["dlclose"], 1)
+
+        res_cnt_err = self._run({"FAIL_DEVCOUNT": "1"})
+        self.assertEqual(res_cnt_err.returncode, 1)
+        self.assertEqual(json.loads(res_cnt_err.stdout)["rc"], 101)
+        summary_cnt_err = _parse_summary(res_cnt_err.stderr)
+        self.assertEqual(summary_cnt_err["dlopen"], 1)
+        self.assertEqual(summary_cnt_err["dlclose"], 1)
+
+        res_cnt_one = self._run({"DEVCOUNT_VAL": "1"})
+        self.assertEqual(res_cnt_one.returncode, 1)
+        self.assertEqual(json.loads(res_cnt_one.stdout)["device_count"], 1)
+        summary_cnt_one = _parse_summary(res_cnt_one.stderr)
+        self.assertEqual(summary_cnt_one["dlopen"], 1)
+        self.assertEqual(summary_cnt_one["dlclose"], 1)
+
+        for fail_idx in ("1", "2"):
+            with self.subTest(fail_host_malloc=fail_idx):
+                res_oom = self._run({"FAIL_HOST_MALLOC": fail_idx})
+                self.assertEqual(res_oom.returncode, 2)
+                summary_oom = _parse_summary(res_oom.stderr)
+                self.assertEqual(summary_oom["dlopen"], 1)
+                self.assertEqual(summary_oom["dlclose"], 1)
 
 
 if __name__ == "__main__":
