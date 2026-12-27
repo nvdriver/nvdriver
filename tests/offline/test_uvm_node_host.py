@@ -442,6 +442,7 @@ MOCK_HEADERS: dict[str, str] = {
             int active_spinlocks;
             int active_rwsem_readers;
             int active_rwsem_writers;
+            int active_mmap_read_locks;
             int rmapi_node_locked;
             int rm_api_locked;
             int hmm_locked;
@@ -954,6 +955,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.active_spinlocks == 0);
         assert(M.active_rwsem_readers == 0);
         assert(M.active_rwsem_writers == 0);
+        assert(M.active_mmap_read_locks == 0);
         assert(M.rmapi_node_locked == 0);
         assert(M.rm_api_locked == 0);
         assert(M.hmm_locked == 0);
@@ -1372,16 +1374,23 @@ MOCK_SUPPORT_C = textwrap.dedent(
         atomic_set(&mm->mm_users, atomic_read(&mm->mm_users) - 1);
         M.total_mm_users--;
     }
-    void mmap_read_lock(struct mm_struct *mm) { mm->mmap_read_locks++; }
+    void mmap_read_lock(struct mm_struct *mm)
+    {
+        mm->mmap_read_locks++;
+        M.active_mmap_read_locks++;
+    }
     bool mmap_read_trylock(struct mm_struct *mm)
     {
         mm->mmap_read_locks++;
+        M.active_mmap_read_locks++;
         return true;
     }
     void mmap_read_unlock(struct mm_struct *mm)
     {
         assert(mm->mmap_read_locks > 0);
+        assert(M.active_mmap_read_locks > 0);
         mm->mmap_read_locks--;
+        M.active_mmap_read_locks--;
     }
     void address_space_init_once(struct address_space *mapping) { (void)mapping; }
     pgprot_t vm_get_page_prot(vm_flags_t vm_flags)
@@ -3043,6 +3052,7 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_uvm_hmm_gpu_quiesced(1);
         assert(M.hmm_pfn_put_calls == 2);
         assert(M.hmm_pfn_get_calls == M.hmm_pfn_put_calls);
+        assert(M.hmm_dma_unmap_calls == M.hmm_dma_map_calls);
         assert(M.lost_trees_stopped_calls == 1);
         assert(M.hmm_kept_release_calls == 1);
 
@@ -3211,7 +3221,7 @@ class UvmNodeHostTests(unittest.TestCase):
 
     def _run_case(self, name: str) -> None:
         try:
-            run_probe(
+            res = run_probe(
                 self._binary,
                 name,
                 input=f"{name}\n",
@@ -3223,6 +3233,11 @@ class UvmNodeHostTests(unittest.TestCase):
             self.fail(
                 f"uvm_node host test '{name}' failed ({exc.returncode}):\n"
                 f"STDOUT:\n{exc.stdout}\nSTDERR:\n{exc.stderr}"
+            )
+        if "runtime error:" in (res.stderr or ""):
+            self.fail(
+                f"uvm_node host test '{name}' reported sanitizer error:\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
             )
 
     def test_fault_poll_and_worker(self) -> None:
