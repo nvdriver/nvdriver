@@ -381,6 +381,8 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
                     return Ok(Some((off, sz)));
                 }
                 saw_corrupt_candidate = true;
+            } else {
+                saw_corrupt_candidate = true;
             }
         }
         off += 256;
@@ -884,5 +886,27 @@ mod tests {
         assert!(scratch.prom_scan_ok);
         assert!(scratch.info.valid);
         assert_eq!(scratch.info.rom_offset, 512);
+
+        // Size-invalid `ROM` candidate (`sz = 0` / `sz = 512`) without backup -> `prom_scan_ok == false`.
+        for bad_sz in [0u16, 512u16] {
+            let mut bad_size = PromMem {
+                rom: [0xffu8; 1024],
+                default_word: u32::MAX,
+            };
+            bad_size.rom[256..259].copy_from_slice(b"ROM");
+            bad_size.rom[259] = 1;
+            bad_size.rom[260] = 0;
+            bad_size.rom[261..263].copy_from_slice(&bad_sz.to_le_bytes());
+            scan_inforom_from_prom_with_scratch(&mut bad_size, &mut scratch);
+            assert!(!scratch.prom_scan_ok);
+            assert!(!scratch.info.valid);
+
+            // Adding a later valid `ROM` directory still succeeds.
+            bad_size.rom[512..512 + good_dir.len()].copy_from_slice(&good_dir);
+            scan_inforom_from_prom_with_scratch(&mut bad_size, &mut scratch);
+            assert!(scratch.prom_scan_ok);
+            assert!(scratch.info.valid);
+            assert_eq!(scratch.info.rom_offset, 512);
+        }
     }
 }

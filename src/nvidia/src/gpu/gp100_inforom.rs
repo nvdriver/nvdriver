@@ -314,36 +314,56 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         &self.block[BLOCK_HEADER as usize..]
     }
 
-    /// Reads and validates one area header. `None` means a PROM read failed; `Some(None)` means
-    /// this candidate is malformed. A scan must stop on read failure but continue past invalid
-    /// headers, while a caller-located area rejects either result.
-    fn area_header_size(&mut self, base: u32, expected_size: Option<u32>) -> Option<Option<u32>> {
+    /// Reads and validates one area header, distinguishing a PROM read error, a non-JFS block,
+    /// a recognizable `JFFS` header with invalid version/geometry, and a valid area.
+    fn area_header_checked(&mut self, base: u32, expected_size: Option<u32>) -> AreaHeader {
         if expected_size.is_some_and(|size| !area_bounds_valid(base, size)) {
-            return Some(None);
+            return AreaHeader::Malformed;
         }
-        if self.word(base)? != MAGIC || self.word(base + 4)? != 2 {
-            return Some(None);
+        let Some(magic) = self.word(base) else {
+            return AreaHeader::ReadError;
+        };
+        if magic != MAGIC {
+            return AreaHeader::NotMagic;
         }
-        let size = self.word(base + 8)?;
+        let Some(version) = self.word(base + 4) else {
+            return AreaHeader::ReadError;
+        };
+        if version != 2 {
+            return AreaHeader::Malformed;
+        }
+        let Some(size) = self.word(base + 8) else {
+            return AreaHeader::ReadError;
+        };
         if !area_bounds_valid(base, size) || expected_size.is_some_and(|expected| expected != size)
         {
-            return Some(None);
+            return AreaHeader::Malformed;
         }
-        Some(Some(size))
+        AreaHeader::Valid(size)
     }
 
     /// Looks for the area header on a block boundary, distinguishing a clean scan that found no
-    /// area (`Ok(None)`) from a PROM read error (`Err(())`).
+    /// JFS header (`Ok(None)`) from a PROM read error or recognizable malformed `JFFS` header
+    /// without any valid backup (`Err(())`).
     fn find_area_checked(&mut self) -> Result<Option<(u32, u32)>, ()> {
         let mut off = 0u32;
+        let mut saw_malformed = false;
         while off + BLOCK <= PROM_WINDOW {
-            match self.area_header_size(off, None) {
-                None => return Err(()),
-                Some(Some(size)) => return Ok(Some((off, size))),
-                Some(None) => off += BLOCK,
+            match self.area_header_checked(off, None) {
+                AreaHeader::ReadError => return Err(()),
+                AreaHeader::Valid(size) => return Ok(Some((off, size))),
+                AreaHeader::Malformed => {
+                    saw_malformed = true;
+                    off += BLOCK;
+                }
+                AreaHeader::NotMagic => off += BLOCK,
             }
         }
-        Ok(None)
+        if saw_malformed {
+            Err(())
+        } else {
+            Ok(None)
+        }
     }
 
     /// Looks for the area header on a block boundary.
@@ -353,9 +373,18 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
 
     /// Validates a caller located area without scanning the PROM window.
     fn validate_area(&mut self, base: u32, expected_size: u32) -> Option<(u32, u32)> {
-        self.area_header_size(base, Some(expected_size))??;
-        Some((base, expected_size))
+        match self.area_header_checked(base, Some(expected_size)) {
+            AreaHeader::Valid(size) => Some((base, size)),
+            AreaHeader::NotMagic | AreaHeader::Malformed | AreaHeader::ReadError => None,
+        }
     }
+}
+
+enum AreaHeader {
+    Valid(u32),
+    NotMagic,
+    Malformed,
+    ReadError,
 }
 
 /// The shared geometry rule for scanned and caller-located areas.
@@ -1722,6 +1751,43 @@ mod tests {
         let newer_blk_at = 0x4_1000usize + 2 * BLOCK as usize;
         fallback.bytes[newer_blk_at + 20] ^= 0xff; // corrupt seq 2, keep seq 1 intact
         let bytes = &fallback.bytes;
+        assert_eq!(
+            read_pbl_checked_into(
+                |addr| {
+                    let at = (addr - PROM_BASE) as usize;
+                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::Found(64)
+        );
+
+        // Malformed JFFS header (size 0) with no valid backup -> ReadError, not Absent.
+        let mut malformed_only = std::vec![0xffu8; PROM_WINDOW as usize];
+        let bad_off = 0x4_0000usize;
+        malformed_only[bad_off..bad_off + 4].copy_from_slice(&MAGIC.to_le_bytes());
+        malformed_only[bad_off + 4..bad_off + 8].copy_from_slice(&2u32.to_le_bytes());
+        malformed_only[bad_off + 8..bad_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            read_pbl_checked_into(
+                |addr| {
+                    let at = (addr - PROM_BASE) as usize;
+                    Some(u32::from_le_bytes(
+                        malformed_only[at..at + 4].try_into().unwrap(),
+                    ))
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::ReadError
+        );
+
+        // Malformed JFFS header followed by a valid backup JFS area -> succeeds via backup.
+        let mut malformed_with_backup = Image::new(0x4_2000);
+        malformed_with_backup.block(0x02, b"PBL", 0, 1, &pbl);
+        malformed_with_backup.bytes[bad_off..bad_off + 4].copy_from_slice(&MAGIC.to_le_bytes());
+        malformed_with_backup.bytes[bad_off + 4..bad_off + 8].copy_from_slice(&2u32.to_le_bytes());
+        malformed_with_backup.bytes[bad_off + 8..bad_off + 12].copy_from_slice(&0u32.to_le_bytes());
+        let bytes = &malformed_with_backup.bytes;
         assert_eq!(
             read_pbl_checked_into(
                 |addr| {
