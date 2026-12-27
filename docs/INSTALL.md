@@ -483,7 +483,11 @@ drv=$(
         esac
     done
 )
-echo 0000:01:00.0 | sudo tee "$drv/unbind"   # repeat with the address of each such card
+if [ -z "$drv" ]; then
+    echo "nvidia_rs PCI driver is not registered" >&2
+else
+    echo 0000:01:00.0 | sudo tee "$drv/unbind"   # repeat with the address of each such card
+fi
 lsmod | grep '^nvidia_rs_'   # unload these first, if there are any
 sudo rmmod nvidia_rs
 ```
