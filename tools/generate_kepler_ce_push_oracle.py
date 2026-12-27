@@ -1048,6 +1048,8 @@ def _fmt_hex_words(words: list[int]) -> list[str]:
 
 
 def render_rust(cases: list[dict], results: list[dict], ranges: dict[str, tuple[int, int]], uvm_dir: Path) -> str:
+    if len(cases) != len(results):
+        raise ValueError(f"cases/results length mismatch: {len(cases)} != {len(results)}")
     out: list[str] = [
         HEADER_LINE,
         "//",
@@ -1123,7 +1125,7 @@ def render_rust(cases: list[dict], results: list[dict], ranges: dict[str, tuple[
         "pub static VECTORS: &[CeVector] = &[",
     ])
 
-    for c, r in zip(cases, results):  # noqa: B905 (Python 3.9)
+    for c, r in zip(cases, results):  # noqa: B905 (Python 3.9; length checked above)
         out.append("    CeVector {")
         out.append(
             f"        fn_id: {c['fn_id']}, label: {c['label']!r}, err_kind: {r['err_kind']}, asserted: {str(r['asserted']).lower()},"
