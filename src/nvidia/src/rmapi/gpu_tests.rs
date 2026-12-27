@@ -6786,6 +6786,22 @@ fn nvml_complete_parity_controls() {
         super::client::get_proc_accounting_info(&OneGpu, &request[..47]),
         status::INVALID_ARGUMENT
     );
+    // Its 615/620 V2 (0x00000b06, 64 bytes) answers the same way.
+    let mut proc_v2 = [0xa5u8; 64];
+    proc_v2[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2),
+        status::OBJECT_NOT_FOUND
+    );
+    proc_v2[0..4].copy_from_slice(&0x0000_0200u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        super::client::get_proc_accounting_info_v2(&OneGpu, &proc_v2[..48]),
+        status::INVALID_ARGUMENT
+    );
 
     // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
     let mut pids = [0xa5u8; 16012];
@@ -9832,9 +9848,13 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_01a3, 320),
         (0x2080_121b, 10_264),
         (0x2080_1361, 8_208),
+        (0x2080_3001, 64),
         (0x2080_3002, 27_704),
         (0x2080_3083, 40),
         (0x2080_852e, 1_432),
+        (0x2080_9029, 908),
+        (0x2080_901b, 2_108),
+        (0x2080_d01c, 2_108),
         (0x2080_a612, 54_352),
         (0x2080_a618, 20_512),
         (0x2081_0108, 1_376),
@@ -11252,6 +11272,33 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     assert_eq!(word(&p3d0f_sentinel, 0), 0);
 
+    // 1b. 0x0000_0b06 (NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2, 64 bytes, not in the 580 table): the
+    //     attached GPU's process has no accounting entry -> OBJECT_NOT_FOUND, nothing written; an unknown GPU id ->
+    //     INVALID_ARGUMENT.
+    let mut ids = std::vec![0u8; 128];
+    assert_eq!(run_ctrl(&mut node, client, 0x0000_0201, &mut ids), 0);
+    let mut acct = std::vec![0xa5u8; 64];
+    acct[0..4].copy_from_slice(&ids[0..4]);
+    acct[4..8].copy_from_slice(&1234u32.to_le_bytes());
+    let sent = acct.clone();
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct),
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert_eq!(acct, sent);
+    acct[0..4].copy_from_slice(&0xdead_0000u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct),
+        status::INVALID_ARGUMENT.0
+    );
+    // At another size it is the unknown method it is to 580.178.04.
+    let mut acct48 = std::vec![0u8; 48];
+    acct48[0..4].copy_from_slice(&ids[0..4]);
+    assert_eq!(
+        run_ctrl(&mut node, client, 0x0000_0b06, &mut acct48),
+        status::NOT_SUPPORTED.0
+    );
+
     // 2. 0x2080_0110 (NV2080_CTRL_CMD_GPU_GET_NAME_STRING): 68 B (R620) & 132 B (580).
     let mut name620 = std::vec![0u8; 68];
     assert_eq!(
@@ -11344,6 +11391,26 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     let mut p_852e = std::vec![0u8; 1_432];
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
+    // 0x2080_9029 (CLK client domains info): 908 B (R620) answers with the records at +0x0c.
+    let mut p_9029 = std::vec![0u8; 908];
+    assert_eq!(run_ctrl(&mut node, subdev, 0x2080_9029, &mut p_9029), 0);
+    assert_eq!(word(&p_9029, 4), 3);
+    assert_eq!(word(&p_9029, 8), 1);
+    assert_eq!(word(&p_9029, 0x10), 0x01);
+    assert_eq!(word(&p_9029, 0x2c), 0x10);
+    // 0x2080_901b / 0x2080_d01c (clock-domain GET/SET_CONTROL): GV100 refuses both with INVALID_STATE at the 580
+    // (1,980 B) and the R620 (2,108 B) size alike, with nothing written.
+    for cmd in [0x2080_901bu32, 0x2080_d01c] {
+        for len in [1_980usize, 2_108] {
+            let mut p = std::vec![0xa5u8; len];
+            assert_eq!(
+                run_ctrl(&mut node, subdev, cmd, &mut p),
+                0x40,
+                "{cmd:#x} {len}"
+            );
+            assert!(p.iter().all(|&b| b == 0xa5));
+        }
+    }
 
     // 0x2080_01a3 (GET_GPU_FABRIC_PROBE_INFO): 320 B (R620) returns NV_OK with state=0 (UNSUPPORTED)
     // under both R580 and Gmc ABIs; 0x2080_3083 (40 B) returns NV_OK; 0x2080_1361 (8,208 B)
@@ -11395,6 +11462,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
+    // A positive temperature: without the R620-size guard, `0x2080_853b` would reach the native
+    // handler and answer OK here, so the refusal assertions below would fail on a guard regression.
+    node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 42;
     let who = caller(0, true, 1);
     let client = root(&mut node, &who);
     let block = device_block(client);
@@ -11441,6 +11511,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_853a, 15_352),
         (0x2080_8536, 24_532),
         (0x2080_a0f1, 9_216),
+        (0x2080_853a, 17_392),
+        (0x2080_853b, 76_540),
+        (0x2080_a61a, 13_876),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,
@@ -19517,6 +19590,38 @@ fn gv100_board_power_samples_answer_an_empty_ring_before_the_first_reading() {
         pascal.control(CMD_PMGR_A60B, &mut reply),
         status::NOT_SUPPORTED.0
     );
+
+    // Physical GP104 (Tesla P4) returns NOT_SUPPORTED while no board-power sample
+    // has been recorded, and serves the ring once live telemetry populates it.
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    reply.fill(0x5a);
+    assert_eq!(
+        gp104.control(CMD_PMGR_A60B, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
+    let log = gp104.node.gpus.power_log_mut(gp104.gpu_id).unwrap();
+    log.note(0x9_1000_0000, 24_620);
+    assert_eq!(gp104.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(word(&reply, 0), 0x5a5a_5a5a);
+    assert_eq!(word(&reply, 4), 16);
+    assert_eq!(
+        (idx::u64(&reply, 8), word(&reply, 16), word(&reply, 20)),
+        (0x9_1000_0000, 1, 24_620)
+    );
+    assert!(reply[24..].iter().all(|&byte| byte == 0));
+
+    // Virtual GPUs never expose physical board-power samples even if a log is populated.
+    gp104
+        .node
+        .gpus
+        .facts_mut(gp104.gpu_id)
+        .unwrap()
+        .props
+        .is_virtual = true;
+    assert_eq!(
+        gp104.control(CMD_PMGR_A60B, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 /// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
@@ -21879,6 +21984,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             therm_channel_mask: 1,
             indices: [0xff; 4],
             hotspot_offset_fxp: 0xff00,
+            no_thermal_pwr_policy: true,
             entries,
         }
     };
@@ -23482,6 +23588,167 @@ mod pr10_tests {
                 "leaked pages {token:#x}: freed {:?}",
                 os.freed_pages
             );
+        }
+    }
+
+    /// `NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR` (620.85.02 `memdescFillMemdescForPhysAttr`), as nvidia-modeset's
+    /// EVO4 surface descriptors ask it: the GPU address of `memOffset`, aperture, cache attributes and the
+    /// contiguous bytes, for contiguous video memory and discontiguous system memory; only under the GMCAPI tables.
+    #[test]
+    fn surface_phys_attr_answers_vidmem_and_sysmem_under_gmc() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1087)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(87, true, 1);
+        let mut os = TestOs {
+            gtt: true,
+            ..Default::default()
+        };
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&(2u32 << 27).to_le_bytes()); // PHYSICALITY_CONTIGUOUS
+        vid_p[64..72].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        let st = alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            dev,
+            0x4087,
+            memory::CLASS_VIDEO,
+            &mut vid_p,
+        );
+        assert_eq!(st, 0);
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes()); // LOCATION_PCI
+        sys_p[64..72].copy_from_slice(&0x3000u64.to_le_bytes());
+        let st = alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            dev,
+            0x3e87,
+            memory::CLASS_SYSTEM,
+            &mut sys_p,
+        );
+        assert_eq!(st, 0);
+
+        let mut ask = |node: &mut Node, object: u32, offset: u64| -> (u32, Vec<u8>) {
+            let mut top = [0u8; 32];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&object.to_le_bytes());
+            top[8..12].copy_from_slice(&memory::CMD_MEM_SURFACE_PHYS_ATTR.to_le_bytes());
+            top[16..24].copy_from_slice(&0x7ffe_3000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&48u32.to_le_bytes());
+            let mut params = std::vec![0xa5u8; 48];
+            params[0..8].copy_from_slice(&offset.to_le_bytes());
+            params[32..36].copy_from_slice(&0u32.to_le_bytes()); // mmuContext
+            let st = run_escape(
+                node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut top,
+                &mut params,
+            );
+            (st, params)
+        };
+        let u64_at = |p: &[u8], at: usize| u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+
+        // 580.178.04 exports no such control: the native path refuses it there.
+        let (st, _) = ask(&mut node, 0x4087, 0);
+        assert_eq!(st, status::NOT_SUPPORTED.0);
+
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        let vid = node.classes.memory.find(cl, 0x4087).unwrap();
+        let memory::Backing::Video {
+            offset: vid_base,
+            pte_kind,
+            scatter_id: 0,
+            ..
+        } = vid.backing
+        else {
+            panic!("contiguous video memory expected: {:?}", vid.backing);
+        };
+        let sys_cache = match node.classes.memory.find(cl, 0x3e87).unwrap().backing {
+            memory::Backing::System {
+                contiguous: false,
+                gpu_cacheable,
+                ..
+            } => {
+                if gpu_cacheable {
+                    1
+                } else {
+                    2
+                }
+            }
+            other => panic!("discontiguous system memory expected: {other:?}"),
+        };
+        let vid_at = ask(&mut node, 0x4087, 0x1234);
+        let sys_at = ask(&mut node, 0x3e87, 0x1010);
+        let sys_end = ask(&mut node, 0x3e87, 0x2fff);
+        let vid_past = ask(&mut node, 0x4087, 0x2_0000);
+        let sys_past = ask(&mut node, 0x3e87, 0x3000);
+        // Stock exports it privileged (flags 0x4): the addresses are not for an unprivileged caller.
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&cl.to_le_bytes());
+        top[4..8].copy_from_slice(&0x4087u32.to_le_bytes());
+        top[8..12].copy_from_slice(&memory::CMD_MEM_SURFACE_PHYS_ATTR.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7ffe_3000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&48u32.to_le_bytes());
+        let mut params = [0u8; 48];
+        let denied = run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            caller(87, false, 1),
+            escape::RM_CONTROL,
+            &mut top,
+            &mut params,
+        );
+        crate::rmapi::abi::set_thread_override(None);
+
+        assert_eq!(denied, status::INSUFFICIENT_PERMISSIONS.0);
+        assert_eq!(params, [0u8; 48]);
+        let (st, p) = vid_at;
+        assert_eq!(st, 0);
+        assert_eq!(u64_at(&p, 0), vid_base + 0x1234);
+        assert_eq!(word(&p, 8), u32::from(pte_kind));
+        assert_eq!((word(&p, 12), word(&p, 16)), (0, 0)); // no compression
+        assert_eq!(word(&p, 20), 0); // APERTURE_VIDMEM
+        assert_eq!((word(&p, 24), word(&p, 28)), (1, 2)); // GPU cached, P2P uncached
+        assert_eq!(word(&p, 32), 0); // mmuContext untouched
+        assert_eq!(u64_at(&p, 40), 0x2_0000 - 0x1234);
+
+        // TestOs: page i of system memory is at DMA address 0x1_0000_0000 + i * 8192.
+        let (st, p) = sys_at;
+        assert_eq!(st, 0);
+        assert_eq!(u64_at(&p, 0), 0x1_0000_2010);
+        assert_eq!(word(&p, 20), 1); // APERTURE_SYSMEM
+        assert_eq!((word(&p, 24), word(&p, 28)), (sys_cache, 2));
+        // discontiguous: only to the end of the 4 KiB page
+        assert_eq!(u64_at(&p, 40), 0xff0);
+        let (st, p) = sys_end;
+        assert_eq!(st, 0);
+        assert_eq!(u64_at(&p, 0), 0x1_0000_4fff);
+        assert_eq!(u64_at(&p, 40), 1);
+
+        // SD-287: an offset past the end is refused and nothing is written.
+        for ((st, p), offset) in [(vid_past, 0x2_0000u64), (sys_past, 0x3000)] {
+            assert_eq!(st, status::INVALID_OFFSET.0);
+            let mut sent = [0xa5u8; 48];
+            sent[0..8].copy_from_slice(&offset.to_le_bytes());
+            sent[32..36].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(p, sent);
         }
     }
 
@@ -40619,6 +40886,14 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
         assert_eq!(&info[base + 24..base + 28], &[0xff, 0xff, 0xa5, 0xa5]);
     }
     assert!(info[64..].iter().all(|&byte| byte == 0xa5));
+    // A 620 caller's block (908 B): the same answer with the records 4 bytes further on and the
+    // client-path byte at +0x08 set (this handler answers 0x2080_9030).
+    let mut info620 =
+        std::vec![0xa5; crate::rmapi::r620_translate::SIZE_620_CLK_CLIENT_DOMAINS_INFO];
+    assert_eq!(sub.control(CMD_CLK_9029, &mut info620), status::OK.0);
+    assert_eq!(&info620[..8], &info[..8]);
+    assert_eq!(&info620[8..12], &[1, 0, 0, 0]);
+    assert_eq!(&info620[12..], &info[8..]);
 
     for mask in [0, 1, 2, 3] {
         let mut control = std::vec![0xa5; CONTROL_BYTES];
@@ -40648,6 +40923,99 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     assert_eq!(
         other.control(CMD_CLK_9029, &mut info),
         status::INVALID_STATE.0
+    );
+}
+
+/// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that
+/// `r595_fan_control_reply_matches_the_stock_capture` holds.
+#[test]
+fn fan_control_reports_the_settings_of_a_gv100_cooler() {
+    use crate::gpu::fan_cooler::{LiveFanCoolerControl, LiveFanCoolerIdentity, LiveFanCoolerInfo};
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8530;
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    // Bytes that stock leaves alone keep the client's 0xa5.
+    let request = |wanted: &[(usize, u8)]| {
+        let mut params = std::vec![0xa5u8; 912];
+        params[4..13].fill(0);
+        for &(at, value) in wanted {
+            params[at] = value;
+        }
+        params
+    };
+    let mut ask = |cooler, wanted: &[(usize, u8)]| {
+        sub.facts().live_fan_cooler_identity = cooler;
+        let mut params = request(wanted);
+        (sub.control(CMD_THERM_8530, &mut params), params)
+    };
+    let cooler = |cooler_slot, control| {
+        Some(LiveFanCoolerIdentity {
+            cooler_slot,
+            cooler_type: 2,
+            info: LiveFanCoolerInfo {
+                control,
+                ..LiveFanCoolerInfo::DEFAULT
+            },
+        })
+    };
+    let control = LiveFanCoolerControl {
+        rpm: [1100, 3770],
+        pwm: [0x3333, 0x1_0000],
+        max_fan_pwm: 0xffff,
+        tach_gain: 0xb85,
+    };
+    // No fan, one without known settings, and slots past the 16 records: nothing is written.
+    let unknown = LiveFanCoolerInfo::DEFAULT.control;
+    for refused in [
+        None,
+        cooler(0, unknown),
+        cooler(16, control),
+        cooler(32, control),
+    ] {
+        let wanted = &[(8, 1)];
+        assert_eq!(ask(refused, wanted), (0x56, request(wanted)), "{refused:?}");
+    }
+
+    // The mask at +4 wins over the one at +8. The byte at +12 changes nothing here.
+    for slot in [0u8, 3, 15] {
+        let bit = 1u32 << slot;
+        let [low, high, ..] = bit.to_le_bytes();
+        for wanted in [
+            &[(4, low), (5, high)][..],
+            &[(8, low), (9, high), (12, 1)],
+            &[(4, low), (5, high), (8, 0xff)],
+        ] {
+            let (status, reply) = ask(cooler(slot, control), wanted);
+            let mut expected = request(wanted);
+            expected[0] = 0xff;
+            expected[4..8].copy_from_slice(&bit.to_le_bytes());
+            let row = &mut expected[16 + 56 * usize::from(slot)..][..56];
+            let words = [
+                1100, 3770, 0, 0, 0x3333, 0x1_0000, 0, 0, 0xffff, 0xb85, 0, 0, 0,
+            ];
+            for (at, word) in (4..).step_by(4).zip(words) {
+                // An override is one byte.
+                let len = if [0x0c, 0x1c, 0x30].contains(&at) {
+                    1
+                } else {
+                    4
+                };
+                row[at..at + len].copy_from_slice(&u32::to_le_bytes(word)[..len]);
+            }
+            row[0] = 2;
+            assert_eq!((status, reply), (0, expected), "{slot} {wanted:?}");
+        }
+    }
+    // Another cooler: only the mask of +8 is copied to +4 before the refusal (`0x4639cf`).
+    for (wanted, mask) in [(&[(4, 2)], 2), (&[(4, 3)], 3), (&[(8, 2)], 2)] {
+        let mut expected = request(wanted);
+        expected[4] = mask;
+        let reply = ask(cooler(0, control), wanted);
+        assert_eq!(reply, (0x1f, expected), "{wanted:?}");
+    }
+    let (status, reply) = ask(cooler(0, control), &[]);
+    assert_eq!(
+        (status, &reply[..5], reply[16]),
+        (0, &[0xff, 0xa5, 0xa5, 0xa5, 0][..], 0xa5)
     );
 }
 
@@ -40775,4 +41143,154 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
     }
     // not run offline: GP100 keeps the refusal
     assert_eq!(ask(GP100, 9), refused);
+}
+
+#[test]
+fn perf_boost_validates_cmd_and_duration_like_stock_580() {
+    use super::channel_tests::RecordingEngine;
+
+    const GP104_P4: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+    let (mut node, call, client, _, subdevice) = pre_gsp_caps_node(GP104_P4.0, GP104_P4.1);
+    let mut engine = RecordingEngine::default();
+    let mut run = |flags: u32, duration: u32| -> u32 {
+        let mut params = [0u8; 8];
+        params[0..4].copy_from_slice(&flags.to_le_bytes());
+        params[4..8].copy_from_slice(&duration.to_le_bytes());
+        let before = params;
+        let st = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            [client, subdevice],
+            CMD_PERF_BOOST,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params, before, "0x2080200a does not mutate params");
+        st
+    };
+
+    // CLEAR (cmd == 0): accepted even with out-of-range duration because _nv058095rm
+    // branches to _nv000124rm before checking duration.
+    for (flags, duration) in [(0, 0), (0x10, 0), (0x50, 3601), (0xffff_ff00, u32::MAX - 1)] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "CLEAR {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX (cmd == 2): duration in 0..=3600 or INFINITE (u32::MAX) is accepted.
+    for (flags, duration) in [
+        (2, 0),
+        (2, 3600),
+        (2, u32::MAX),
+        (0x12, 60),
+        (0xffff_ff02, 1),
+    ] {
+        assert_eq!(
+            run(flags, duration),
+            status::OK.0,
+            "BOOST {flags:#x} {duration}"
+        );
+    }
+
+    // BOOST_TO_MAX with duration in 3601..=u32::MAX-1 -> INVALID_ARGUMENT (0x1f).
+    for (flags, duration) in [(2, 3601), (2, u32::MAX - 1), (0x12, 3601)] {
+        assert_eq!(
+            run(flags, duration),
+            status::INVALID_ARGUMENT.0,
+            "bad duration {flags:#x} {duration}"
+        );
+    }
+
+    // Unsupported cmd values (1 = BOOST_1LEVEL_UP, 3) -> INVALID_ARGUMENT (0x1f).
+    for flags in [1, 3, 0x11, 0x13, 0xffff_ff01] {
+        assert_eq!(
+            run(flags, 10),
+            status::INVALID_ARGUMENT.0,
+            "bad cmd {flags:#x}"
+        );
+    }
+
+    // Direct helper short-buffer guard -> INVALID_PARAM_STRUCT (0x3a).
+    assert_eq!(perf_boost(&[0u8; 7]), status::INVALID_PARAM_STRUCT);
+}
+
+#[test]
+fn publish_gp104_fb_geometry_updates_topology_and_preserves_ecc_masks() {
+    use crate::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
+
+    let gp104_geo = Gp104FramebufferGeometry {
+        bus_width_bits: 256,
+        fbp_count: 4,
+        fbp_mask: 0xf,
+        l2_bytes: 2 * 1024 * 1024,
+        ltc_count: 8,
+        lts_count: 16,
+    };
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    // Starting from None populates fb_geo and total_l2_bytes directly.
+    facts.publish_gp104_fb_geometry(8, gp104_geo);
+    let published = facts.fb_geo.expect("fb_geo populated");
+    assert_eq!(published.bus_width, 256);
+    assert_eq!(published.ram_type, 8);
+    assert_eq!(published.fbp_count, 4);
+    assert_eq!(published.fbp_mask, 0xf);
+    assert_eq!(published.l2_cache_bytes, 2 * 1024 * 1024);
+    assert_eq!(published.ltc_count, 8);
+    assert_eq!(published.lts_count, 16);
+    assert_eq!(published.partition_mask, 0);
+    assert_eq!(published.active_subp_mask, 0);
+    assert_eq!(facts.props.l2_cache.total_l2_bytes, 2 * 1024 * 1024);
+
+    // When publish_fb_geo already decoded partition_mask and active_subp_mask,
+    // publish_gp104_fb_geometry overrides the GP104 geometry/RAM type while preserving both masks.
+    facts.publish_fb_geo(
+        FbGeometry {
+            bus_width: 192,
+            ram_type: 1,
+            fbp_count: 3,
+            fbp_mask: 0x7,
+            partition_mask: 0xf,
+            l2_cache_bytes: 1024 * 1024,
+            ltc_count: 6,
+            lts_count: 12,
+            active_subp_mask: 0xff,
+        },
+        0x3ff,
+    );
+    facts.publish_gp104_fb_geometry(8, gp104_geo);
+    let merged = facts.fb_geo.expect("fb_geo preserved");
+    assert_eq!(merged.bus_width, 256);
+    assert_eq!(merged.ram_type, 8);
+    assert_eq!(merged.fbp_count, 4);
+    assert_eq!(merged.fbp_mask, 0xf);
+    assert_eq!(merged.partition_mask, 0xf);
+    assert_eq!(merged.active_subp_mask, 0xff);
+    assert_eq!(merged.l2_cache_bytes, 2 * 1024 * 1024);
+    assert_eq!(facts.props.l2_cache.total_l2_bytes, 2 * 1024 * 1024);
+    assert_eq!(facts.fb_words, 0x3ff);
+
+    // When full fb_geo decoding failed (fb_geo is None) but fuse-only ECC decoding recorded
+    // a non-contiguous physical mask (e.g. OPT_FBIO=2 -> phys 0, 2, 3 -> subp 0xf3),
+    // publish_gp104_fb_geometry preserves both physical masks instead of publishing zeroes
+    // that would let known_live_ecc_subp_mask infer a contiguous 0x3f mask from bus_width.
+    let mut fuse_only = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
+    fuse_only.ecc_active_subp_mask = Some(0xf3);
+    fuse_only.publish_gp104_fb_geometry(
+        8,
+        Gp104FramebufferGeometry {
+            bus_width_bits: 192,
+            fbp_count: 3,
+            fbp_mask: 0xd,
+            l2_bytes: 1536 * 1024,
+            ltc_count: 6,
+            lts_count: 12,
+        },
+    );
+    let preserved = fuse_only.fb_geo.expect("fb_geo populated from GP104");
+    assert_eq!(preserved.active_subp_mask, 0xf3);
+    assert_eq!(preserved.partition_mask, 0xd);
+    assert_eq!(fuse_only.known_live_ecc_subp_mask(), Some(0xf3));
 }

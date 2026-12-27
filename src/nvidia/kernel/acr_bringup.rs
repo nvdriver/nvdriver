@@ -1611,6 +1611,7 @@ pub(crate) unsafe fn init_composed_in_place(composed: *mut wpr_blob::Composed) {
         (&raw mut (*composed).request.alignment).write(0);
         (&raw mut (*composed).request.attributes).write([0, 0]);
         for index in 0..wpr_blob::MAX_CLIENTS {
+            // hygiene-allow: prevents LLVM from lowering field-by-field None loop to memset on Composed
             (&raw mut (*composed).clients[index]).write(black_box(None));
         }
     }
@@ -1636,7 +1637,7 @@ fn compose<'a>(
     used.pmu_hwcfg = guard.read(acr_load::PMU_BASE + FALCON_HWCFG)?;
     used.sec2_hwcfg = guard.read(acr_load::SEC2_BASE + FALCON_HWCFG)?;
     let buffers = prepared.buffers;
-    // Every allocation is exclusively owned until the level ends; zeroed
+    // SAFETY: Every allocation is exclusively owned until the level ends; zeroed
     // storage is a valid workspace (see its definition). The description is
     // written field by field: a value of its size must not be moved.
     let (workspace, image, scratch, composed) = unsafe {

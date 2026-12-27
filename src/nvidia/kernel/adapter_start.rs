@@ -71,7 +71,7 @@ unsafe extern "C" {
         func: *mut u8,
     ) -> bool;
     fn nv_rs_pci_upstream_max_gen(pci: *mut core::ffi::c_void) -> u32;
-    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> u32;
+    fn nv_rs_pci_upstream_get_target_gen(pci: *mut core::ffi::c_void) -> i32;
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
@@ -2028,8 +2028,9 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
     let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
     if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
         let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-        let n =
-            unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+        let buf_ptr = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `buf` is valid writable storage for 256 bytes and return value is clamped.
+        let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf_ptr, 256) }.min(256);
         if n > 0 {
             let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
             return nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf(
@@ -3094,6 +3095,24 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
     unsafe { crate::rmapi_node::update_live_ecc(pci, &ecc) };
 }
 
+#[cfg(any(not(nv_rs_edu_guest), test))]
+fn probe_gp104_fb_for_startup<F>(
+    runtime: bool,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    probed_vram_present: bool,
+    probe: F,
+) -> Result<Option<crate::devinit_bringup::Gp104FramebufferFacts>, i32>
+where
+    F: FnOnce() -> Result<crate::devinit_bringup::Gp104FramebufferFacts, i32>,
+{
+    if runtime && chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 && probed_vram_present
+    {
+        probe().map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 #[inline(never)]
 pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -3291,6 +3310,11 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
         None
     };
     let probed_vram_bytes = posted_vram.or_else(|| {
+        // Devinit sets up the memory of a P100. While `0x2240c` does not say that it ran, a size
+        // in `0x100ce0` is no reason to use that memory.
+        if profile.id == ChipId::Gp100 {
+            return nv_rs_core::gpu::vbios_devinit::gp104_posted_vram_bytes(&mut guard);
+        }
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
     });
     // Capacity admission precedes every dependent hardware setup (PCIe and HBM
@@ -3354,6 +3378,19 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     );
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
+    #[cfg(not(nv_rs_edu_guest))]
+    let gp104_fb = match probe_gp104_fb_for_startup(
+        runtime,
+        profile.id,
+        probed_vram_bytes.is_some(),
+        || crate::devinit_bringup::gp104_framebuffer_facts(&mut guard),
+    ) {
+        Ok(facts) => facts,
+        Err(errno) => {
+            restore_retained_memory_baselines(lease, pci, &mut guard);
+            return Err(errno);
+        }
+    };
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
     let _ = apply_opt_in_pcie_gen_override(
         pci,
@@ -3663,6 +3700,7 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
+                gp104_fb,
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
@@ -4210,20 +4248,26 @@ fn apply_opt_in_gddr5x_timings(
     };
     let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
-    let map_len =
-        unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }.min(256);
+    let map_ptr = map_buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: `map_buf` provides 256 writable bytes and returned length is clamped.
+    let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_ptr, 256) }.min(256);
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target =
-        if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
-            let map_slice =
-                unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
-            effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
-        } else {
-            Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
-        };
+    let has_bdf = if map_len > 0 {
+        // SAFETY: `pci` is a live device handle and `dom/bus/dev/func` are valid out-pointers.
+        unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
+    } else {
+        false
+    };
+    let target = if has_bdf {
+        // SAFETY: `nv_rs_gddr5x_timing_map_copy` initialized the first `map_len` bytes.
+        let map_slice = unsafe { core::slice::from_raw_parts(map_ptr, map_len) };
+        effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
+    } else {
+        Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
+    };
     if target == Gddr5xTimingProfile::Stock {
         return Gddr5xApplyOutcome::Unchanged;
     }
@@ -4503,6 +4547,7 @@ pub const fn verify_boot0_alive(expected_boot0: u32, observed_boot0: u32) -> Res
 /// `storage` is a live `KernelGpu` owned by the PCI driver.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::KernelGpu) -> i32 {
+    // SAFETY: Caller guarantees `storage` points to a live `KernelGpu` for the PM callback.
     unsafe {
         let lease = match GpuLease::acquire_pinned(storage) {
             Ok(lease) => lease,
@@ -5004,6 +5049,36 @@ mod pm_verify_tests {
         }
     }
 
+    /// A P100 that reads a memory size, but not as initialized, is refused before the start writes a
+    /// register.
+    #[test]
+    fn a_gp100_with_a_memory_size_but_without_devinit_does_not_start() {
+        use nv_rs_core::gpu::legacy_hal::chip::profile_for_chip;
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let start = |posted| {
+            let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, posted, 0x1300_0000);
+            let before = gpu.writes();
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &gpu.lease(),
+                profile_for_chip(ChipId::Gp100),
+                1,
+                true,
+                None,
+            );
+            (result, gpu.writes() - before)
+        };
+
+        for posted in [0, u32::MAX, 0xbadf_5040] {
+            assert_eq!(start(posted), (Err(-5), 0), "{posted:#x}");
+        }
+        // Control: an initialized card gets as far as the activation, which this fixture has no RM
+        // node for.
+        let (control, writes) = start(2);
+        assert_eq!(control, Err(-19));
+        assert_ne!(writes, 0);
+    }
+
     /// A fixture GPU at bus 0x7a and `slot` that `gp100_cold_post` started, with its latch.
     fn started_p100(slot: u32) -> (GpuFixture, nv_rs_core::gpu::gp100_cold_post::DeviceLatch) {
         use nv_rs_core::gpu::gp100_cold_post::{DeviceLatch, Latch};
@@ -5095,7 +5170,7 @@ mod pm_verify_tests {
         start: impl FnOnce(&GpuFixture) -> Result<(), i32>,
     ) -> (Result<(), i32>, u32) {
         let _pool = crate::rmapi_node::lock_test_engine_pool();
-        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 0, 0x1300_0000, device);
+        let gpu = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1300_0000, device);
         let before = gpu.writes();
         let result = start(&gpu);
         (result, gpu.writes() - before)
@@ -5966,5 +6041,56 @@ mod pm_verify_tests {
             Ok(true)
         );
         assert_eq!(called, 2);
+    }
+
+    #[test]
+    fn gp104_fb_startup_probe_propagates_errors_and_skips_ineligible_paths() {
+        use super::probe_gp104_fb_for_startup;
+        use crate::devinit_bringup::Gp104FramebufferFacts;
+        use nv_rs_core::gpu::gp104_framebuffer::Gp104FramebufferGeometry;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        let sample = Gp104FramebufferFacts {
+            ram_type: 8,
+            geometry: Gp104FramebufferGeometry {
+                bus_width_bits: 256,
+                fbp_count: 4,
+                fbp_mask: 0xf,
+                l2_bytes: 2 * 1024 * 1024,
+                ltc_count: 8,
+                lts_count: 16,
+            },
+        };
+        let mut called = false;
+        assert_eq!(
+            probe_gp104_fb_for_startup(false, ChipId::Gp104, true, || {
+                called = true;
+                Ok(sample)
+            }),
+            Ok(None)
+        );
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp106, true, || {
+                called = true;
+                Ok(sample)
+            }),
+            Ok(None)
+        );
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp104, false, || {
+                called = true;
+                Ok(sample)
+            }),
+            Ok(None)
+        );
+        assert!(!called);
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp104, true, || Ok(sample)),
+            Ok(Some(sample))
+        );
+        assert_eq!(
+            probe_gp104_fb_for_startup(true, ChipId::Gp104, true, || Err(-5)),
+            Err(-5)
+        );
     }
 }

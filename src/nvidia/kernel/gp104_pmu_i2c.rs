@@ -10,7 +10,6 @@
 //! region on runtime park exit.
 use core::{
     ffi::c_void,
-    hint::black_box,
     mem,
     ptr::NonNull,
     sync::atomic::{fence, Ordering},
