@@ -1186,10 +1186,10 @@ int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *ctx)
 int nv_rs_irq_quiesce(void *irq) { (void)irq; if (!irq_regs) abort(); return irq_ops->mask(irq_ctx); }
 u32 fixture_irq_top(void) { return irq_ops->top(irq_ctx, 0); }
 void fixture_irq_thread(void) { irq_ops->thread(irq_ctx, 0); }
-int nv_rs_irq_arm(void *irq)
+int nv_rs_irq_arm_with(void *irq, int (*bound)(void *), int (*unmask)(void *))
 {
     if (irq_regs)
-        return irq_ops->unmask(irq_ctx);
+        return (unmask && bound == irq_ops->unmask ? unmask : irq_ops->unmask)(irq_ctx);
     if (!fixture_gp102_irq_on) {
         fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
         abort();
@@ -1205,6 +1205,7 @@ int nv_rs_irq_arm(void *irq)
     }
     return 0;
 }
+int nv_rs_irq_arm(void *irq) { return nv_rs_irq_arm_with(irq, NULL, NULL); }
 int nv_rs_irq_close(void *irq)
 {
     if (!fixture_gp102_irq_on) {

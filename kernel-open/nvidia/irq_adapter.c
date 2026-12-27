@@ -330,7 +330,8 @@ void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress)
 }
 #endif
 
-int nv_rs_irq_arm(struct nv_rs_irq *owner)
+int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
+                       int (*unmask)(void *))
 {
     unsigned int i;
     int error = 0;
@@ -346,7 +347,7 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
     /* IRQ handlers must be armed before a source can interrupt on unmask. */
     smp_store_release(&owner->armed, true);
     NV_RS_IRQ_NOTE_ARM(owner);
-    error = owner->ops.unmask(owner->context);
+    error = (unmask && bound == owner->ops.unmask ? unmask : owner->ops.unmask)(owner->context);
     if (error) {
         int mask_error = owner->ops.mask(owner->context);
         if (mask_error && !nv_rs_pci_is_removed(owner->pci)) {
@@ -362,6 +363,10 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
 done:
     mutex_unlock(&owner->transition);
     return error;
+}
+int nv_rs_irq_arm(struct nv_rs_irq *owner)
+{
+    return nv_rs_irq_arm_with(owner, NULL, NULL);
 }
 static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
 {
