@@ -108,8 +108,8 @@ pub enum Step {
     Push,
     /// `cancel_delayed_work_sync` of the fault poller: waits for a pass in progress.
     StopPoller,
-    /// `nv_rs_irq_quiesce` / `nv_rs_irq_close`: disables the IRQ and calls `synchronize_irq`, waiting for
-    /// `r620_irq_top` and `nv_rs_irq_thread` to drain (managed plan S7).
+    /// `nv_rs_irq_quiesce` / `nv_rs_irq_close`: disables the IRQ, calls `synchronize_irq` and flushes the
+    /// bottom-half work, waiting for `r620_irq_top` and `nv_rs_irq_bh_work` to drain (managed plan S7).
     QuiesceFaultIrq,
     /// `cancel_delayed_work_sync(&nv_rs_uvm_r620_nr_work)`: waits for an in-flight NR service pass (managed plan S7).
     StopNrWork,
