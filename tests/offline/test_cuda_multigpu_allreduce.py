@@ -107,6 +107,9 @@ CUresult cuCtxSetCurrent(CUcontext ctx) {
     (void)ctx;
     g_ctx_set_calls++;
     g_last_ctx_failed = 0;
+    /* Once the first context is destroyed, the only switch left is GPU 1 teardown. */
+    int teardown_fail = env_int("FAIL_TEARDOWN_CTX");
+    if (teardown_fail && g_ctx_destroys == 1) return teardown_fail;
     /* After each phase finishes its 2 launches + 2 syncs (2 ctx switches),
      * the next ctx switch is the readback loop for GPU 0 (3rd ctx switch after launches). */
     int target_phase = env_int("FAIL_READBACK_CTX_PHASE");
@@ -148,6 +151,8 @@ CUresult cuModuleLoadData(CUmodule *mod, const void *img) {
 CUresult cuModuleUnload(CUmodule mod) {
     (void)mod;
     g_mod_unloads++;
+    int fail = env_int("FAIL_MODULE_UNLOAD");
+    if (fail && g_mod_unloads == 1) return fail;
     return 0;
 }
 CUresult cuModuleGetFunction(CUfunction *fn, CUmodule mod, const char *name) {
@@ -338,13 +343,15 @@ class CudaMultigpuAllreduceTests(unittest.TestCase):
                     self.assertEqual(a, b, f"leaked {key}: {counters}")
 
     def test_teardown_failures_fail_passed_and_finish_cleanup(self):
-        for env_key, code in (
-            ("FAIL_ALLREDUCE_FREE", 700),
-            ("FAIL_PEER_DISABLE", 704),
-            ("FAIL_CTX_DESTROY", 700),
+        for failures, code in (
+            ({"FAIL_ALLREDUCE_FREE": "700"}, 700),
+            ({"FAIL_PEER_DISABLE": "704"}, 704),
+            ({"FAIL_CTX_DESTROY": "700"}, 700),
+            ({"FAIL_MODULE_UNLOAD": "205"}, 205),
+            ({"FAIL_MODULE_UNLOAD": "205", "FAIL_CTX_DESTROY": "700"}, 205),
         ):
-            with self.subTest(env_key=env_key):
-                res, report = self._run_probe({env_key: str(code)})
+            with self.subTest(failures=failures):
+                res, report = self._run_probe(failures)
                 self.assertEqual(res.returncode, 1)
                 self.assertFalse(report["passed"])
                 self.assertEqual(report["rc_teardown"], code)
@@ -352,6 +359,15 @@ class CudaMultigpuAllreduceTests(unittest.TestCase):
                 for key in ("allocs", "mods", "ctxs", "peers"):
                     a, b = counters[key].split("/")
                     self.assertEqual(a, b, f"leaked {key}: {counters}")
+
+    def test_teardown_context_failure_still_destroys_both_contexts(self):
+        res, report = self._run_probe({"FAIL_TEARDOWN_CTX": "201"})
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["rc_teardown"], 201)
+        counters = self._parse_counters(res.stderr)
+        self.assertEqual(counters["mods"], "2/1")
+        self.assertEqual(counters["ctxs"], "2/2")
 
 
 if __name__ == "__main__":
