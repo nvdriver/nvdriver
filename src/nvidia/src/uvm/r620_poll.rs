@@ -298,6 +298,12 @@ mod tests {
         assert_eq!(sum[0], s.empty_passes);
         assert_eq!(sum[1], s.short_polls | (2u64 << 32));
         assert_eq!(sum[2], 1u64 | (1u64 << 32));
+        let split = PollStats {
+            found_after_short: 3,
+            found_after_jiffy: 5,
+            ..PollStats::EMPTY
+        };
+        assert_eq!(split.summary()[2], 3u64 | (5u64 << 32));
         assert_eq!(sum[3], 500u64 | (25u64 << 32));
 
         // 5. Summary saturates 32-bit fields at u32::MAX.
