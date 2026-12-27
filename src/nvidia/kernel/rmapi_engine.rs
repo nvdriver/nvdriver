@@ -16,7 +16,7 @@ use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
 use nv_rs_core::gpu::gv100_irq_service::{gv100_trapped_class, serve_gv100_sw_method};
 use nv_rs_core::gpu::gv100_irq_service::{
-    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
+    clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, is_mmu_nack, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
     PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
     PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_SET_0, PPBDMA_INTR_0_DEVICE,
@@ -97,6 +97,7 @@ unsafe extern "C" {
         entries: u32,
     );
     fn nv_rs_uvm_fault_poll_start();
+    fn nv_rs_uvm_fault_poll_cancels();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> u64;
@@ -113,6 +114,7 @@ unsafe extern "C" {
         ex_mask: u32,
         detail: u32,
         warp_esr: u32,
+        restarts: u64,
         reservation_epoch: u64,
     );
     #[cfg(not(nv_rs_edu_guest))]
@@ -181,10 +183,11 @@ pub(crate) struct FatalFaultBatch {
     reserved: u8,
     detail_valid_mask: u8,
     detail_fatal_mask: u8,
+    mmu_nack_chip: bool,
 }
 
 impl FatalFaultBatch {
-    pub(crate) const fn new(gpu_id: u32) -> Self {
+    pub(crate) fn new(gpu_id: u32) -> Self {
         Self {
             faults: [const { core::mem::MaybeUninit::uninit() }; MAX_FATAL_FAULTS_PER_SERVICE],
             reservation_epoch: 0,
@@ -193,6 +196,7 @@ impl FatalFaultBatch {
             reserved: 0,
             detail_valid_mask: 0,
             detail_fatal_mask: 0,
+            mmu_nack_chip: false,
         }
     }
 
@@ -234,6 +238,7 @@ impl FatalFaultBatch {
     }
 
     pub(crate) fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+        self.mmu_nack_chip |= summary.mmu_nack_chip;
         let inst_ptr = summary.faulting_inst_ptr().unwrap_or(0);
         let count = usize::from(self.count).min(MAX_FATAL_FAULTS_PER_SERVICE);
         for i in 0..count {
@@ -260,19 +265,29 @@ impl FatalFaultBatch {
                 if fatal {
                     self.detail_fatal_mask |= bit;
                 }
-                if slot.warp_esr == 0 && summary.warp_esr != 0 {
-                    slot.warp_esr = summary.warp_esr;
+                // As `nv_rs_pgraph_rc_merge_slot`: MMU_NACK stays only if nothing else is there.
+                // The 0 of an error without a warp ESR counts as another error.
+                let next = summary.requested_warp_esr();
+                let nack = |warp_esr| self.mmu_nack_chip && is_mmu_nack(warp_esr);
+                if nack(slot.warp_esr) || (slot.warp_esr == 0 && !nack(next)) {
+                    slot.warp_esr = next;
                 }
                 return;
             }
         }
         if count < MAX_FATAL_FAULTS_PER_SERVICE {
+            // The word of an Xid 32 is the bitmap of the PBDMAs, and that of PBDMA 5 is no MMU_NACK.
+            let warp_esr = if xid_code == XID_PBDMA_ERROR {
+                summary.warp_esr
+            } else {
+                summary.requested_warp_esr()
+            };
             self.faults[count].write(FatalPgraphFault {
                 inst_ptr,
                 xid_code,
                 ex_mask: summary.exception,
                 detail: summary.gpc_detail,
-                warp_esr: summary.warp_esr,
+                warp_esr,
             });
             let bit = 1u8 << count;
             if summary.gpc_detail_valid {
@@ -342,7 +357,8 @@ impl FatalFaultSink for FatalFaultBatch {
 
 /// Submits every fatal PGRAPH fault captured in `batch` to the deferred RC worker,
 /// consuming epoch-scoped queue-owned reservations and releasing any unused ones.
-/// Callers must invoke this ONLY after dropping any `&mut LiveEngine` borrow.
+/// Callers must invoke this ONLY after dropping any `&mut LiveEngine` borrow, and before the interrupt
+/// thread or the recovery that filled `batch` ends ([`nv_rs_core::rmapi::channel::restarts`]).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn schedule_pgraph_rc_batch(
     gpu_id: u32,
@@ -353,6 +369,7 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
         batch.release_unused_reservations();
         return;
     }
+    let restarts = nv_rs_core::rmapi::channel::restarts();
     for idx in 0..batch.len() {
         if let Some(fault) = batch.get(idx) {
             let res_epoch =
@@ -362,6 +379,7 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
                 } else {
                     0
                 };
+            // SAFETY: the queue of the recoveries takes the values by copy, from any context.
             unsafe {
                 nv_rs_rmapi_schedule_pgraph_rc_fault(
                     gpu_id,
@@ -371,6 +389,7 @@ pub(crate) unsafe fn schedule_pgraph_rc_batch(
                     fault.ex_mask,
                     fault.detail,
                     fault.warp_esr,
+                    restarts,
                     res_epoch,
                 );
             }
@@ -1116,6 +1135,13 @@ const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 /// An SM error was dropped: the table of the GPU was full, or the recovery had no memory for it. The
 /// value is the SM number.
 const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
+/// MMU faults of a channel that starts again were dropped without an Xid 31: they asked for a page that the
+/// stopped run no longer needs. The value is their number.
+const NOTE_MMU_FAULT_DROPPED: u32 = 0x4952_0006;
+/// The queue had no room for the report of an MMU fault of a channel that starts again, or on Maxwell and
+/// Pascal also of one that ends. Three notes: the high and the low word of its address, and its information
+/// word (GV100: word 7 of the packet).
+const NOTE_MMU_FAULT_UNQUEUED: u32 = 0x4952_0007;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
@@ -1782,6 +1808,15 @@ pub struct LiveEngine {
     /// Lazily-allocated GV100 MMU v2 root page directory (`PDE3`) for the RM-managed
     /// default VA space (used by `libnvcuvid.so.1` / `libnvidia-encode.so.1` channels).
     pub rm_default_pdb: u64,
+    /// Per-VA-space native root page directories (`(space_id, pdb_phys)`) allocated lazily for
+    /// explicit `Constructed::New` spaces on pre-GSP GPUs. Stock keeps one root per VA space;
+    /// P0-3 isolates clients at equal VAs instead of sharing `rm_default_pdb`.
+    pub native_space_pdbs: KernelVec<(u64, u64)>,
+    /// Native space roots whose global-context map failed and whose partial tree could not
+    /// be retired yet (`(space_id, pdb_phys)`). They are not usable page directories: a
+    /// retry of `ensure_native_space_pdb` completes the retirement, recycles the root and
+    /// rebuilds it before returning a root to the caller.
+    pub native_space_pdb_quarantine: KernelVec<(u64, u64)>,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
     /// True if the most recent failed default-space map wrote at least one PTE before failing
@@ -2063,6 +2098,8 @@ impl LiveEngine {
             retired_pages: RetiredPages::EMPTY,
             dummy_page: 0,
             rm_default_pdb: 0,
+            native_space_pdbs: KernelVec::new(),
+            native_space_pdb_quarantine: KernelVec::new(),
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -2259,6 +2296,8 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -2346,6 +2385,29 @@ impl LiveEngine {
         }
     }
 
+    /// Runs `with` on the packets of the fault ring that are not read yet, if there is a ring.
+    fn with_unread_faults(&mut self, with: impl FnOnce(&mut ReplayableFaultRing, &mut [[u32; 8]])) {
+        if self.fault_ring.enabled && !self.fault_ring_cpu.is_null() && self.fault_ring_entries > 0
+        {
+            // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries`
+            // 32-byte hardware fault packets owned by this engine until
+            // `disable_replayable_fault_buffer`. The callers run under `nv_rs_rmapi_node_lock`,
+            // serialized with `service_replayable_faults`.
+            let entries = unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.fault_ring_cpu.cast::<[u32; 8]>(),
+                    self.fault_ring_entries as usize,
+                )
+            };
+            with(&mut self.fault_ring, entries);
+        }
+    }
+
+    /// Whether a cancelled MMU fault of a channel that `is_member` accepts still waits for its recovery.
+    pub(crate) fn has_cancelled_fault(&self, is_member: &dyn Fn(u64) -> bool) -> bool {
+        self.fault_ring.enabled && self.fault_ring.has_cancelled(is_member)
+    }
+
     /// Services pending GV100 replayable MMU faults from the hardware ring.
     /// Caller must serialize with `nv_rs_uvm_lock`.
     #[inline(never)]
@@ -2359,9 +2421,13 @@ impl LiveEngine {
             || !self.fault_ring.enabled
             || self.fault_ring_cpu.is_null()
             || self.fault_ring_entries == 0
-            || uvm_owns_fault_intr(self.gpu_id)
         {
             return None;
+        }
+        // The ring is stock's. A cancel that completed before the take still reaches RC recovery: until then
+        // the MMU_NACK of its channel waits, so nothing else stops that channel.
+        if uvm_owns_fault_intr(self.gpu_id) {
+            return self.fault_ring.take_ready_cancelled(deliver_cancelled);
         }
         // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries` 32-byte
         // hardware fault packets owned by this active engine until `disable_replayable_fault_buffer`.
@@ -3299,8 +3365,556 @@ impl LiveEngine {
         Some(self.rm_default_pdb)
     }
 
+    /// Lazily allocates the root page directory (`PDE3`) for one explicit native VA space
+    /// (`space_id != 0`) on a pre-GSP GPU. Stock keeps one root per VA space, so two spaces
+    /// cannot collide at the same VA (S-VULKAN / S-EGL P0-3: 0x51 NO_MEMORY in default root).
+    ///
+    /// `Ok(None)`: not a native per-space root request (space 0, inactive engine, no GPU).
+    /// `Err`: allocation failed; a caller must not fall back to the shared default root.
+    #[inline(never)]
+    pub fn ensure_native_space_pdb(&mut self, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        if space_id == 0 || !self.active || self.pci.is_null() {
+            return Ok(None);
+        }
+        if let Some(&(_, pdb)) = self
+            .native_space_pdbs
+            .iter()
+            .find(|&&(id, _)| id == space_id)
+        {
+            return Ok(Some(pdb));
+        }
+        // A previous build of this space failed after its global-context map and could not
+        // retire the partial tree: finish that retirement and recycle the root before a
+        // new root is built. The quarantined root is never returned as a ready directory.
+        if self
+            .native_space_pdb_quarantine
+            .iter()
+            .any(|&(id, _)| id == space_id)
+        {
+            match self.settle_quarantined_native_space_pdb(space_id) {
+                Ok(()) => {}
+                Err(()) => return Err(status::NO_MEMORY),
+            }
+        }
+        // Reserve the cache slot before touching the arena so a push failure can never
+        // orphan an allocated root (and a reserve failure allocates nothing).
+        if !self
+            .native_space_pdbs
+            .reserve_total(self.native_space_pdbs.len().saturating_add(1))
+            || !self
+                .native_space_pdb_quarantine
+                .reserve_total(self.native_space_pdb_quarantine.len().saturating_add(1))
+            || !self
+                .free_blocks
+                .reserve_total(self.free_blocks.len().saturating_add(1))
+        {
+            return Err(status::NO_MEMORY);
+        }
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        let saved_cursor = self.vram_cursor;
+        // MMU-v2 roots are 4 KiB arena blocks: reuse a released block from `free_blocks`
+        // before advancing the bump cursor, so repeated create/map/unmap/free cycles do not
+        // exhaust the arena. Maxwell's 16 KiB MMU-v1 root has no 4 KiB reuse list.
+        let (root, reused) = if root_bytes == 0x1000 {
+            match self.free_blocks.pop() {
+                Some(block) => (block, true),
+                None => match self.alloc_vram(root_bytes, 0x1000) {
+                    Some(block) => (block, false),
+                    None => return Err(status::NO_MEMORY),
+                },
+            }
+        } else {
+            match self.alloc_vram(root_bytes, 0x1000) {
+                Some(block) => (block, false),
+                None => return Err(status::NO_MEMORY),
+            }
+        };
+        if self.pramin_zero_checked(root, root_bytes).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            if reused {
+                self.release_block(root);
+            } else {
+                self.vram_cursor = saved_cursor;
+            }
+            return Err(status::NO_MEMORY);
+        }
+        // The saved golden GR context (used by a native channel without a private MAIN
+        // clone) reads the three global GR buffers at their global VAs; map them into
+        // this space root as well, or the first GR work faults (Xid 31, VA limit).
+        let maps_globals =
+            self.uses_mmu_v2() && (self.bundle_cb_phys != 0 || self.pagepool_phys != 0 || self.attrib_cb_phys != 0);
+        if maps_globals {
+            if let Err(st) = self.uvm_map_global_ctx_in_pde3(root) {
+                // Retire whatever tree the failed mapper left linked to `root` before the
+                // root page itself is recycled; never rewind `vram_cursor` here because the
+                // mapper can already have returned intermediate page tables to
+                // `free_pt_4k`/`free_pt_8k` or quarantined them. If retirement cannot be
+                // confirmed, quarantine the root: it stays owned but is not a ready
+                // directory, and a retry finishes its retirement and rebuilds it.
+                if self.retire_native_space_pdb_tree(root) {
+                    self.release_block(root);
+                } else {
+                    let _ = self.native_space_pdb_quarantine.push((space_id, root));
+                }
+                return Err(st);
+            }
+        }
+        if self.native_space_pdbs.push((space_id, root)).is_none() {
+            // `reserve_total` above guarantees room; handle defensively without losing ownership.
+            if maps_globals {
+                if self.retire_native_space_pdb_tree(root) {
+                    self.release_block(root);
+                }
+            } else if reused {
+                self.release_block(root);
+            } else {
+                self.vram_cursor = saved_cursor;
+            }
+            return Err(status::NO_MEMORY);
+        }
+        Ok(Some(root))
+    }
+
+    /// Drops the cached root of native VA space `space_id` after its last alias and hardware
+    /// reference retired. The whole MMU-v2 page-table tree (global-context mappings included)
+    /// is unlinked and its bus flush + TLB invalidation confirmed before any table page or the
+    /// root page is recycled; when retirement cannot be confirmed the cache entry and root are
+    /// kept so a later release retries.
+    #[inline(never)]
+    pub fn release_cached_native_space_pdb(&mut self, space_id: u64) {
+        if space_id == 0 {
+            return;
+        }
+        let _ = self.settle_quarantined_native_space_pdb(space_id);
+        let Some(pos) = self
+            .native_space_pdbs
+            .as_slice()
+            .iter()
+            .position(|&(id, _)| id == space_id)
+        else {
+            return;
+        };
+        let (_, root) = self.native_space_pdbs.as_slice()[pos];
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        // Reserve the free-list slot before retirement: a failed reservation leaves the
+        // tree linked, so the cache hit in `ensure_native_space_pdb` cannot hand out a
+        // root whose tree was already unlinked.
+        if root_bytes == 0x1000
+            && (!self.free_blocks.reserve_total(self.free_blocks.len().saturating_add(1))
+                || !self.retire_native_space_pdb_tree(root))
+        {
+            return;
+        }
+        let last = self.native_space_pdbs.len() - 1;
+        if pos != last {
+            let tail = self.native_space_pdbs.as_slice()[last];
+            self.native_space_pdbs.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.native_space_pdbs.pop();
+        if root_bytes == 0x1000 {
+            self.release_block(root);
+        }
+    }
+
+    /// Finishes the retirement of a quarantined native space root (`space_id`): once the
+    /// tree unlink and TLB invalidation are confirmed the root page is recycled and the
+    /// quarantine entry removed. Returns `Err(())` while retirement stays unconfirmed.
+    #[inline(never)]
+    fn settle_quarantined_native_space_pdb(&mut self, space_id: u64) -> Result<(), ()> {
+        let Some(pos) = self
+            .native_space_pdb_quarantine
+            .as_slice()
+            .iter()
+            .position(|&(id, _)| id == space_id)
+        else {
+            return Ok(());
+        };
+        let (_, root) = self.native_space_pdb_quarantine.as_slice()[pos];
+        let root_bytes = if self.arch_mode.is_maxwell() {
+            0x4000
+        } else {
+            0x1000
+        };
+        if root_bytes == 0x1000
+            && (!self.free_blocks.reserve_total(self.free_blocks.len().saturating_add(1))
+                || !self.recover_quarantined_native_root_pte_restores(root)
+                || !self.retire_native_space_pdb_tree(root))
+        {
+            return Err(());
+        }
+        let last = self.native_space_pdb_quarantine.len() - 1;
+        if pos != last {
+            let tail = self.native_space_pdb_quarantine.as_slice()[last];
+            self.native_space_pdb_quarantine.as_mut_slice()[pos] = tail;
+        }
+        let _ = self.native_space_pdb_quarantine.pop();
+        if root_bytes == 0x1000 {
+            self.release_block(root);
+        }
+        Ok(())
+    }
+
+    /// Clears failed PTE restores that belong to a quarantined native-space root and confirms
+    /// the invalidation before the root's tree is retired. A quarantined root was never
+    /// handed out, so a PTE whose rollback failed is cleared to zero and its record moved to
+    /// `AwaitingInvalidation`; the confirmed bus flush + TLB invalidation then drops it. A
+    /// record that targets the root page itself is left blocking, and live roots never reach
+    /// this path, keeping the `retire_native_space_pdb_tree` guard for them.
+    #[inline(never)]
+    fn recover_quarantined_native_root_pte_restores(&mut self, root: u64) -> bool {
+        if self.failed_pte_restores.as_slice().iter().any(|r| r.pte_addr == root) {
+            return false;
+        }
+        let mut pending = false;
+        for index in 0..self.failed_pte_restores.len() {
+            let restore = self.failed_pte_restores.as_slice()[index];
+            if restore.pdb != root {
+                continue;
+            }
+            pending = true;
+            if restore.state == PteRecoveryState::AwaitingInvalidation {
+                continue;
+            }
+            let addr = if restore.pte_addr != 0 {
+                restore.pte_addr
+            } else {
+                match self.unmap_leaf_checked(restore.pdb, restore.pde0, restore.va) {
+                    Ok((0, _, _)) => 0,
+                    Ok((table, first, _)) => table + first * 8,
+                    Err(_) => return false,
+                }
+            };
+            if addr != 0 && self.pramin_write64_checked(addr, 0).is_err() {
+                return false;
+            }
+            let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
+            slot.pte_addr = addr;
+            slot.state = PteRecoveryState::AwaitingInvalidation;
+        }
+        if !pending {
+            return true;
+        }
+        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(root).is_err() {
+            return false;
+        }
+        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        !self
+            .failed_pte_restores
+            .as_slice()
+            .iter()
+            .any(|r| r.pdb == root || r.pte_addr == root)
+    }
+
+    /// Reads one intermediate MMU-v2 directory entry of the 4 KiB walk: `Ok(None)` for an
+    /// empty slot, `Ok(Some(child))` for a valid vidmem table link, `Err` for an all-ones
+    /// read sentinel or an unsupported aperture/format.
+    #[inline(never)]
+    fn read_v2_child_entry_checked(&self, entry_addr: u64) -> Result<Option<u64>, NvStatus> {
+        let entry = self.pramin_read64_checked(entry_addr)?;
+        if Self::mmu_entry_half_all_ones(entry) {
+            return Err(status::INVALID_STATE);
+        }
+        match entry & 0x7 {
+            0x0 if entry == 0 => Ok(None),
+            0x2 => Ok(Some((entry >> 8) << 12)),
+            _ => Err(status::NOT_SUPPORTED),
+        }
+    }
+
+    /// Reads one PDE0 slot of the MMU-v2 tree for retirement: the low half must be zero
+    /// (4 KiB-only mappings) and the high half is either empty or a valid 4 KiB leaf link.
+    #[inline(never)]
+    fn read_v2_pde0_slot_checked(&self, slot_addr: u64) -> Result<Option<u64>, NvStatus> {
+        let low = self.pramin_read64_checked(slot_addr)?;
+        if Self::mmu_entry_half_all_ones(low) {
+            return Err(status::INVALID_STATE);
+        }
+        if low != 0 {
+            // A 64 KiB big-page child cannot be walked and retired by this path.
+            return Err(status::NOT_SUPPORTED);
+        }
+        self.read_v2_child_entry_checked(slot_addr + 8)
+    }
+
+    /// Verifies a 4 KiB leaf PTE table is readable for retirement: mapped PTE values are
+    /// allowed (global-context mappings stay populated), but a full/half all-ones read
+    /// sentinel is not trusted.
+    #[inline(never)]
+    fn v2_leaf_table_readable_checked(&self, pte4k: u64) -> Result<(), NvStatus> {
+        for idx in 0..512u64 {
+            let val = self.pramin_read64_checked(pte4k + idx * 8)?;
+            if Self::mmu_entry_half_all_ones(val) {
+                return Err(status::INVALID_STATE);
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts the page-table pages reachable from `root` (`need_4k` 4 KiB pages, `need_8k`
+    /// 8 KiB PDE0 pages) and validates every link format without mutating anything.
+    #[inline(never)]
+    fn scan_native_space_pdb_tree(&self, root: u64) -> Result<(usize, usize), NvStatus> {
+        let mut need_4k = 0usize;
+        let mut need_8k = 0usize;
+        for i3 in 0..4u64 {
+            let Some(pde2) = self.read_v2_child_entry_checked(root + i3 * 8)? else {
+                continue;
+            };
+            need_4k = need_4k.saturating_add(1);
+            for i2 in 0..512u64 {
+                let Some(pde1) = self.read_v2_child_entry_checked(pde2 + i2 * 8)? else {
+                    continue;
+                };
+                need_4k = need_4k.saturating_add(1);
+                for i1 in 0..512u64 {
+                    let Some(pde0) = self.read_v2_child_entry_checked(pde1 + i1 * 8)? else {
+                        continue;
+                    };
+                    need_8k = need_8k.saturating_add(1);
+                    for i0 in 0..256u64 {
+                        let Some(pte4k) = self.read_v2_pde0_slot_checked(pde0 + i0 * 16)? else {
+                            continue;
+                        };
+                        self.v2_leaf_table_readable_checked(pte4k)?;
+                        need_4k = need_4k.saturating_add(1);
+                    }
+                }
+            }
+        }
+        Ok((need_4k, need_8k))
+    }
+
+    /// Unlinks every intermediate link of the MMU-v2 tree under `root` (leaf-most first,
+    /// ending with the four PDE3 slots), quarantining each detached child page so its
+    /// ownership survives until a confirmed bus flush + TLB invalidation returns it to the
+    /// `free_pt_4k`/`free_pt_8k` pools. `unresolved_pt_detaches` must have been reserved for
+    /// `need_4k + need_8k` new entries. Returns `false` on the first unconfirmed write; any
+    /// link whose clear write may have stored is still recorded with `parent_cleared = false`
+    /// so a later retry clears and retires it.
+    #[inline(never)]
+    fn unlink_native_space_pdb_tree(&mut self, root: u64) -> bool {
+        let mut detach = |this: &mut Self,
+                          pde3_index: u8,
+                          slot: u64,
+                          child: u64,
+                          bytes: u64,
+                          cleared: bool| {
+            this.record_unresolved_pt_detach(
+                root,
+                pde3_index,
+                slot,
+                child,
+                bytes,
+                cleared,
+                true,
+                true,
+            );
+        };
+        for i3 in 0..4u64 {
+            let pde2 = match self.read_v2_child_entry_checked(root + i3 * 8) {
+                Ok(Some(pde2)) => pde2,
+                Ok(None) => continue,
+                Err(_) => return false,
+            };
+            for i2 in 0..512u64 {
+                let pde1 = match self.read_v2_child_entry_checked(pde2 + i2 * 8) {
+                    Ok(Some(pde1)) => pde1,
+                    Ok(None) => continue,
+                    Err(_) => return false,
+                };
+                for i1 in 0..512u64 {
+                    let pde0 = match self.read_v2_child_entry_checked(pde1 + i1 * 8) {
+                        Ok(Some(pde0)) => pde0,
+                        Ok(None) => continue,
+                        Err(_) => return false,
+                    };
+                    for i0 in 0..256u64 {
+                        let slot_start = pde0 + i0 * 16;
+                        let slot = slot_start + 8;
+                        let pte4k = match self.read_v2_pde0_slot_checked(slot_start) {
+                            Ok(Some(pte4k)) => pte4k,
+                            Ok(None) => continue,
+                            Err(_) => return false,
+                        };
+                        match self.pramin_write64_checked(slot, 0) {
+                            Ok(()) => detach(self, i3 as u8, slot, pte4k, 0x1000, true),
+                            Err((_, may_have_stored)) => {
+                                if may_have_stored {
+                                    detach(self, i3 as u8, slot, pte4k, 0x1000, false);
+                                }
+                                return false;
+                            }
+                        }
+                    }
+                    let slot = pde1 + i1 * 8;
+                    match self.pramin_write64_checked(slot, 0) {
+                        Ok(()) => detach(self, i3 as u8, slot, pde0, 0x2000, true),
+                        Err((_, may_have_stored)) => {
+                            if may_have_stored {
+                                detach(self, i3 as u8, slot, pde0, 0x2000, false);
+                            }
+                            return false;
+                        }
+                    }
+                }
+                let slot = pde2 + i2 * 8;
+                match self.pramin_write64_checked(slot, 0) {
+                    Ok(()) => detach(self, i3 as u8, slot, pde1, 0x1000, true),
+                    Err((_, may_have_stored)) => {
+                        if may_have_stored {
+                            detach(self, i3 as u8, slot, pde1, 0x1000, false);
+                        }
+                        return false;
+                    }
+                }
+            }
+            let slot = root + i3 * 8;
+            match self.pramin_write64_checked(slot, 0) {
+                Ok(()) => detach(self, i3 as u8, slot, pde2, 0x1000, true),
+                Err((_, may_have_stored)) => {
+                    if may_have_stored {
+                        detach(self, i3 as u8, slot, pde2, 0x1000, false);
+                    }
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Retires the complete MMU-v2 page-table tree of native space root `root` (global
+    /// context mappings included): validates the tree, pre-reserves the free-pool and
+    /// quarantine capacity, unlinks every intermediate link (quarantining detached pages),
+    /// then confirms a checked bus flush + TLB invalidation before any page returns to
+    /// `free_pt_4k`/`free_pt_8k`. Returns `false` without releasing any page when the tree
+    /// has unresolved migration/quarantine/restore state or when unlink/invalidation is
+    /// unconfirmed; the caller must then keep the root and its cache entry so a later
+    /// release retries the remaining retirement.
+    #[inline(never)]
+    pub fn retire_native_space_pdb_tree(&mut self, root: u64) -> bool {
+        if !self.active || self.pci.is_null() || root == 0 || !self.uses_mmu_v2() {
+            return false;
+        }
+        if self.pdb_has_unresolved_migration(root)
+            || self
+                .failed_pte_restores
+                .as_slice()
+                .iter()
+                .any(|r| r.pdb == root || r.pte_addr == root)
+            || (self.prepared_map_pdb == root && !self.prepared_map_links.is_empty())
+        {
+            return false;
+        }
+        let root_end = root.saturating_add(0x1000);
+        let is_root_detach = |entry: &UnresolvedPtDetach| {
+            entry.pde3 == root
+                || (entry.parent_entry_phys >= root && entry.parent_entry_phys < root_end)
+        };
+        // A previous unlink attempt may have failed after a slot clear write that may or may
+        // not have stored. Clear those slots now (or accept an already-zero slot) so every
+        // pending root detach is parent-cleared before it is reclaimed below.
+        let pending = self.unresolved_pt_detaches.len();
+        for idx in 0..pending {
+            let entry = self.unresolved_pt_detaches.as_slice()[idx];
+            if !is_root_detach(&entry) || entry.parent_cleared {
+                continue;
+            }
+            let expected = ((entry.child_phys >> 12) << 8) | 2;
+            let cleared = match self.pramin_read64_checked(entry.parent_entry_phys) {
+                Ok(0) => true,
+                Ok(v) if v == expected => {
+                    self.pramin_write64_checked(entry.parent_entry_phys, 0).is_ok()
+                }
+                _ => false,
+            };
+            if !cleared {
+                return false;
+            }
+            let slot = &mut self.unresolved_pt_detaches.as_mut_slice()[idx];
+            slot.parent_cleared = true;
+            slot.detach_started = true;
+        }
+        let Ok((need_4k, need_8k)) = self.scan_native_space_pdb_tree(root) else {
+            return false;
+        };
+        // `on_full_invalidation_confirmed` reclaims every parent-cleared quarantine record
+        // once the global flush lands, so reserve free-pool capacity for those too.
+        let mut existing_4k = 0usize;
+        let mut existing_8k = 0usize;
+        for entry in self.unresolved_pt_detaches.as_slice() {
+            if !entry.parent_cleared {
+                continue;
+            }
+            match entry.child_bytes {
+                0x1000 => existing_4k = existing_4k.saturating_add(1),
+                0x2000 => existing_8k = existing_8k.saturating_add(1),
+                _ => {}
+            }
+        }
+        let Some(links) = need_4k.checked_add(need_8k) else {
+            return false;
+        };
+        let Some(link_cap) = self.unresolved_pt_detaches.len().checked_add(links) else {
+            return false;
+        };
+        let Some(cap_4k) = self
+            .free_pt_4k
+            .len()
+            .checked_add(need_4k)
+            .and_then(|n| n.checked_add(existing_4k))
+        else {
+            return false;
+        };
+        let Some(cap_8k) = self
+            .free_pt_8k
+            .len()
+            .checked_add(need_8k)
+            .and_then(|n| n.checked_add(existing_8k))
+        else {
+            return false;
+        };
+        if !self.free_pt_4k.reserve_total(cap_4k)
+            || !self.free_pt_8k.reserve_total(cap_8k)
+            || !self.unresolved_pt_detaches.reserve_total(link_cap)
+        {
+            return false;
+        }
+        if !self.unlink_native_space_pdb_tree(root) {
+            return false;
+        }
+        if self.flush_bus_checked().is_err() || self.flush_tlb_checked(root).is_err() {
+            return false;
+        }
+        // Confirmed global invalidation: reclaims the `parent_cleared` quarantine records
+        // just pushed (and any earlier parent-cleared records) into the free pools.
+        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        let still_pending = self
+            .unresolved_pt_detaches
+            .as_slice()
+            .iter()
+            .any(is_root_detach);
+        !still_pending
+    }
+
     fn is_default_pdb(&self, pde3: u64) -> bool {
-        self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb
+        (self.rm_default_pdb != 0 && pde3 == self.rm_default_pdb)
+            || self
+                .native_space_pdbs
+                .iter()
+                .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
+            || self
+                .native_space_pdb_quarantine
+                .iter()
+                .any(|&(_, pdb)| pde3 != 0 && pdb == pde3)
     }
 
     fn pt_floor(&self, is_default_root: bool) -> u64 {
@@ -6650,6 +7264,8 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -8360,6 +8976,8 @@ impl LiveEngine {
             self.bar1_identity_bytes = 0;
         }
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         if !self.runtime_bar1_reserved && !self.has_retirement_work() {
@@ -9091,6 +9709,8 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pdb_quarantine.clear_and_free();
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -9753,6 +10373,7 @@ impl LiveEngine {
                 if epoch == 0 {
                     continue;
                 }
+                // SAFETY: the queue of the recoveries takes the values by copy, from any context.
                 unsafe {
                     nv_rs_rmapi_schedule_pgraph_rc_fault(
                         self.gpu_id,
@@ -9762,6 +10383,7 @@ impl LiveEngine {
                         va_hi,
                         va_lo,
                         info,
+                        nv_rs_core::rmapi::channel::restarts(),
                         epoch,
                     );
                 }
@@ -9789,7 +10411,14 @@ impl LiveEngine {
                     .read_pri_register(0x2800 + unit * 0x10)
                     .is_some_and(|inst| u64::from(inst & 0x0fff_ffff) << 12 == instance)
         });
-        let own = own.fold(0, |mask, unit| mask | 1 << unit);
+        let own = own.fold(0, |mask, unit| {
+            for word in [8, 4, 0xc] {
+                let value = self.read_pci_checked(u64::from(0x2800 + unit * 0x10 + word));
+                // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_UNQUEUED, value.unwrap_or(u32::MAX)) };
+            }
+            mask | 1 << unit
+        });
         if own != 0 {
             let _ = self.write_pascal_register(0x259c, own);
         }
@@ -9892,6 +10521,7 @@ impl LiveEngine {
                     let clear_res = clear_pgraph_exceptions_into(self, false, &mut summary);
                     #[cfg(not(nv_rs_edu_guest))]
                     if let Some(xid) = summary.fatal_xid_code() {
+                        // SAFETY: the queue of the recoveries takes the values by copy, from any context.
                         unsafe {
                             nv_rs_rmapi_schedule_pgraph_rc_fault(
                                 self.gpu_id,
@@ -9900,7 +10530,8 @@ impl LiveEngine {
                                 xid,
                                 summary.exception,
                                 summary.gpc_detail,
-                                summary.warp_esr,
+                                summary.requested_warp_esr(),
+                                nv_rs_core::rmapi::channel::restarts(),
                                 res_epoch,
                             );
                         }
@@ -10486,6 +11117,24 @@ impl Engine for LiveEngine {
         self.ensure_rm_default_pdb()
     }
 
+    fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        self.ensure_native_space_pdb(space_id)
+    }
+
+    fn native_space_pdb_cached(&self, _gpu: u32, space_id: u64) -> Option<u64> {
+        // A quarantined root is still owned by this engine until its retirement is
+        // confirmed, so the caller must keep it out of reuse and retry the release.
+        self.native_space_pdbs
+            .iter()
+            .chain(self.native_space_pdb_quarantine.iter())
+            .find(|&&(id, _)| id == space_id)
+            .map(|&(_, pdb)| pdb)
+    }
+
+    fn release_native_space_pdb(&mut self, _gpu: u32, space_id: u64) {
+        self.release_cached_native_space_pdb(space_id);
+    }
+
     fn map_default_sysmem(
         &mut self,
         _gpu: u32,
@@ -10786,21 +11435,9 @@ impl Engine for LiveEngine {
         // instance block before it can be recycled to a successor channel; each entry keeps
         // its `page_va` with `inst_ptr = 0` so the fault is still reported as unattributable.
         self.fault_ring.invalidate_cancelled_inst(instance.address);
-        if self.fault_ring.enabled && !self.fault_ring_cpu.is_null() && self.fault_ring_entries > 0
-        {
-            // SAFETY: `fault_ring_cpu` is a live coherent allocation of `fault_ring_entries`
-            // 32-byte hardware fault packets owned by this engine until
-            // `disable_replayable_fault_buffer`, and `instance_free` runs under
-            // `nv_rs_rmapi_node_lock` serialized with `service_replayable_faults`.
-            let entries = unsafe {
-                core::slice::from_raw_parts_mut(
-                    self.fault_ring_cpu.cast::<[u32; 8]>(),
-                    self.fault_ring_entries as usize,
-                )
-            };
-            self.fault_ring
-                .invalidate_unread_ring_inst(entries, instance.address);
-        }
+        self.with_unread_faults(|ring, entries| {
+            ring.invalidate_unread_ring_inst(entries, instance.address);
+        });
         if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
             self.drop_pascal_mmu_faults_of(instance.address);
         }
@@ -11326,6 +11963,35 @@ impl Engine for LiveEngine {
         self.live_irq_ctx().map_or(0, |irq| irq.sm_errors.start(instance))
     }
 
+    fn end_mmu_faults(&mut self, _gpu: u32, instance: u64) {
+        self.fault_ring.invalidate_cancelled_inst(instance);
+        let mut dropped = 0;
+        // Stock serves such a packet: stock divergence SD-3462. The packets in a ring that stock has are stock's.
+        if !uvm_owns_fault_intr(self.gpu_id) {
+            let pci = self.pci;
+            self.with_unread_faults(|ring, entries| {
+                dropped = ring.end_unread_ring_inst(entries, instance, |packet| {
+                    for word in [3, 2, 7] {
+                        // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+                        unsafe { nv_rs_bringup_note(pci, NOTE_MMU_FAULT_UNQUEUED, packet[word]) };
+                    }
+                });
+            });
+        }
+        // Queued now, a fault gets a number from before the start.
+        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
+            && !self.pci.is_null()
+            && self.queue_pascal_mmu_faults() != 0
+        {
+            // The queue is full.
+            self.drop_pascal_mmu_faults_of(instance);
+        }
+        if dropped != 0 {
+            // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_MMU_FAULT_DROPPED, dropped) };
+        }
+    }
+
     fn take_sm_errors(
         &mut self,
         _gpu: u32,
@@ -11775,8 +12441,23 @@ impl LiveEnginePool {
         UVM_FAULT_INTR_OWNERS.set(gpu_id, own)?;
         if self.by_gpu(gpu_id).is_some_and(|eng| eng.fault_ring.enabled) {
             serviced_fault_ring(!own);
+            self.keep_fault_worker();
         }
         Ok(())
+    }
+
+    /// Whether a cancelled MMU fault of any ring still waits for its delivery to RC recovery.
+    pub(crate) fn has_ready_cancelled(&self) -> bool {
+        self.engines.iter().any(|e| e.active && e.fault_ring.enabled && e.fault_ring.has_ready_cancelled())
+    }
+
+    /// The fault worker has to deliver the cancels that completed before stock took a ring, of any GPU, also once
+    /// nvidia_rs services no ring. It leaves stock's rings alone, and drops this reason when none waits.
+    fn keep_fault_worker(&self) {
+        if self.has_ready_cancelled() {
+            // SAFETY: only queues the fault worker.
+            unsafe { nv_rs_uvm_fault_poll_cancels() };
+        }
     }
 
     pub fn requeue_replayable_cancelled(
@@ -14063,6 +14744,12 @@ impl Engine for LiveEnginePool {
         self.by_gpu_mut(gpu).map_or(0, |e| e.start_sm_errors(gpu, instance))
     }
 
+    fn end_mmu_faults(&mut self, gpu: u32, instance: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.end_mmu_faults(gpu, instance);
+        }
+    }
+
     fn take_sm_errors(
         &mut self,
         gpu: u32,
@@ -14465,6 +15152,32 @@ impl Engine for LiveEnginePool {
 
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
+    }
+
+    fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.ensure_native_space_pdb(space_id),
+            None => Ok(None),
+        }
+    }
+
+    fn native_space_pdb_cached(&self, gpu: u32, space_id: u64) -> Option<u64> {
+        self.engines
+            .iter()
+            .find(|e| e.gpu_id == gpu)
+            .and_then(|e| {
+                e.native_space_pdbs
+                    .iter()
+                    .chain(e.native_space_pdb_quarantine.iter())
+                    .find(|&&(id, _)| id == space_id)
+                    .map(|&(_, pdb)| pdb)
+            })
+    }
+
+    fn release_native_space_pdb(&mut self, gpu: u32, space_id: u64) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.release_cached_native_space_pdb(space_id);
+        }
     }
 
     fn map_default_sysmem(
@@ -14906,7 +15619,19 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_uvm_fault_poll_stop() {}
+    extern "C" fn nv_rs_uvm_fault_poll_stop() {
+    }
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_fault_poll_start() {
+    }
+
+    /// The worker's reason of its own, which a stop of the legacy rings leaves.
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_uvm_fault_poll_cancels() {
+        CANCELS_WANT_WORKER.set(true);
+    }
+
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, _mark_poll_retry: bool) -> u64 {
@@ -14933,14 +15658,19 @@ mod tests {
         ex_mask: u32,
         detail: u32,
         warp_esr: u32,
+        restarts: u64,
         _reservation_epoch: u64,
     ) {
+        SCHEDULED_RESTARTS.set(restarts);
         SCHEDULED_RC.with(|v| v.borrow_mut().push((inst_ptr, xid_code, ex_mask, detail, warp_esr)));
     }
 
     std::thread_local! {
         /// RC faults the engine queued, as `(inst_ptr, xid, ex_mask, detail, warp_esr)`.
         static SCHEDULED_RC: RefCell<Vec<(u64, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+        /// The count of channel starts of the last one.
+        static SCHEDULED_RESTARTS: Cell<u64> = const { Cell::new(0) };
+        static CANCELS_WANT_WORKER: Cell<bool> = const { Cell::new(false) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
@@ -14951,7 +15681,9 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, _inst_ptr: u64) {}
+    extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, inst_ptr: u64) {
+        SCHEDULED_RC.with(|v| v.borrow_mut().retain(|fault| fault.0 != inst_ptr));
+    }
 
     static LIVE_PCI_IRQ: AtomicBool = AtomicBool::new(false);
 
@@ -15041,6 +15773,9 @@ mod tests {
     }
 
     unsafe extern "C" {
+        fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+        fn nv_rs_test_gr_reset_calls() -> u32;
+        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
         fn fixture_clock_advance(ns: u64);
         fn fixture_clock_stop_host_time(stop: bool);
     }
@@ -15096,6 +15831,8 @@ mod tests {
         fail_ccsr_command: Option<(u64, u32)>,
         /// Plain registers that keep what is written to them (a write updates `plain_regs`).
         latching_regs: Vec<u64>,
+        /// The graphics engine waits to save group 0 until it is reset.
+        gr_stuck_until_reset: bool,
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         bar1_block: u32,
@@ -15176,6 +15913,7 @@ mod tests {
                 fail_reg_writes: Vec::new(),
                 fail_ccsr_command: None,
                 latching_regs: Vec::new(),
+                gr_stuck_until_reset: false,
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 bar1_block: 0,
@@ -15265,6 +16003,11 @@ mod tests {
                 && crate::clock::LinuxClock.monotonic_ns() < until_ns
             {
                 return Ok(v);
+            }
+            if offset == 0x2640 && self.gr_stuck_until_reset {
+                // SAFETY: host test fixture; the function returns a counter.
+                self.gr_stuck_until_reset = unsafe { nv_rs_test_gr_reset_calls() } == 0;
+                return Ok(if self.gr_stuck_until_reset { 0x9001_d000 } else { 0 });
             }
             if let Some(&v) = self.plain_regs.get(&offset) {
                 return Ok(v);
@@ -16021,7 +16764,7 @@ mod tests {
                         nv_rs_test_gr_reset_set_in_flight(path == Path::ResetReplay);
                         let (mut stale, mut retry) = (false, false);
                         let none = core::ptr::null_mut();
-                        let rc = rn::nv_rs_rmapi_rc_recover_pgraph_fault(7, generation, 0x1000, 13, 0, none, none, none, &mut stale, &mut retry);
+                        let rc = rn::nv_rs_rmapi_rc_recover_pgraph_fault(7, generation, 0x1000, 13, 0, 0, none, none, none, &mut stale, &mut retry);
                         assert_eq!((rc, stale, retry), (0, generation == 1, false));
                         if path == Path::ResetReplay {
                             assert_eq!(counts(), (0, 0));
@@ -17440,6 +18183,7 @@ mod tests {
         fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
             Ok(nv_rs_core::rmapi::channel::SpaceInfo {
                 handle,
+                space_id: 0,
                 space: nv_rs_core::rmapi::vaspace::VaSpace {
                     externally_owned: true,
                     ..nv_rs_core::rmapi::vaspace::VaSpace::DEVICE_DEFAULT
@@ -18762,6 +19506,568 @@ mod tests {
             (floor + 0x4000, floor + 0x3000, floor + 0x1000, floor)
         );
         assert_eq!(eng.alloc_vram_pt_for_root(0x1000, true), None);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn native_space_pdbs_are_allocated_per_space_and_cached() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut engine = LiveEngine::new();
+        engine.active = true;
+        engine.pci = mock.pci();
+        engine.arch_mode = EngineArchMode::VoltaGv100;
+        engine.vram_floor = floor;
+        engine.vram_cursor = cursor;
+        let default_pdb = engine.ensure_rm_default_pdb().unwrap();
+        assert_eq!(
+            engine.ensure_native_space_pdb(0),
+            Ok(None),
+            "space_id 0 is not per-space"
+        );
+        let pdb_a = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        let pdb_b = engine.ensure_native_space_pdb(12).unwrap().unwrap();
+        assert_ne!(pdb_a, 0);
+        assert_ne!(pdb_b, 0);
+        assert_ne!(pdb_a, pdb_b, "distinct native spaces need distinct roots");
+        assert_ne!(pdb_a, default_pdb);
+        assert_ne!(pdb_b, default_pdb);
+        assert_eq!(
+            engine.ensure_native_space_pdb(11),
+            Ok(Some(pdb_a)),
+            "cached root"
+        );
+        assert_eq!(engine.ensure_native_space_pdb(12), Ok(Some(pdb_b)));
+        assert_eq!(engine.native_space_pdbs.len(), 2);
+        // A per-space native root is a default-style root for page-table placement: under a
+        // clamped GP100 window it may allocate down to `vram_floor` instead of reserving the
+        // 16 MiB explicit-PDB headroom (which would fail with the 12 MiB arena).
+        assert!(engine.is_default_pdb(pdb_a));
+        assert!(engine.is_default_pdb(default_pdb));
+        assert!(!engine.is_default_pdb(0));
+        // Releasing the last alias drops the cache entry and returns the root page to the
+        // reusable block list; the next map reuses that released page before advancing the
+        // arena cursor.
+        let cursor_before_release = engine.vram_cursor;
+        engine.release_cached_native_space_pdb(11);
+        assert_eq!(engine.native_space_pdbs.len(), 1);
+        assert!(
+            engine.free_blocks.as_slice().contains(&pdb_a),
+            "released MMU-v2 root must be reusable"
+        );
+        let pdb_a2 = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_ne!(pdb_a2, 0);
+        assert_eq!(pdb_a2, pdb_a, "released root page is reused, not re-bumped");
+        assert_eq!(engine.vram_cursor, cursor_before_release);
+        assert_eq!(engine.native_space_pdbs.len(), 2);
+        // Deactivate/clear drops the cache; the space gets a freshly allocated root.
+        engine.clear_and_free();
+        engine.rm_default_pdb = 0;
+        assert!(engine.native_space_pdbs.is_empty());
+        let pdb_a3 = engine.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_ne!(pdb_a3, 0);
+        assert_eq!(engine.native_space_pdbs.len(), 1);
+        engine.clear_and_free();
+    }
+
+    fn v2_native_test_engine(mock: &MockPraminGuard) -> LiveEngine {
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        eng
+    }
+
+    /// Reads the MMU-v2 chain `root -> pde2 -> pde1 -> pde0 -> pte4k` of `va` from the mock:
+    /// `(pde2, pde1, pde0, leaf_slot, pte4k)`.
+    fn v2_tree_of(mock: &MockPraminGuard, root: u64, va: u64) -> (u64, u64, u64, u64, u64) {
+        let i3 = (va >> 47) & 0x3;
+        let i2 = (va >> 38) & 0x1ff;
+        let i1 = (va >> 29) & 0x1ff;
+        let i0 = (va >> 21) & 0xff;
+        mock.with(|m| {
+            let pde2 = (m.read64(root + i3 * 8) >> 8) << 12;
+            let pde1 = (m.read64(pde2 + i2 * 8) >> 8) << 12;
+            let pde0 = (m.read64(pde1 + i1 * 8) >> 8) << 12;
+            let slot = pde0 + i0 * 16 + 8;
+            let pte4k = (m.read64(slot) >> 8) << 12;
+            (pde2, pde1, pde0, slot, pte4k)
+        })
+    }
+
+    fn sorted_pool(pool: &KernelVec<u64>) -> Vec<u64> {
+        let mut pages = pool.as_slice().to_vec();
+        pages.sort_unstable();
+        pages
+    }
+
+    #[test]
+    fn retire_native_space_pdb_tree_unlinks_tree_and_recycles_table_pages() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+        let va = 0x2000_0000u64;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, va, 0x40_0000, 0x2000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, pde1, pde0, leaf_slot, pte4k) = v2_tree_of(&mock, root, va);
+        assert_ne!(pte4k, 0);
+
+        let cursor_before = eng.vram_cursor;
+        assert!(eng.retire_native_space_pdb_tree(root));
+        assert_eq!(mock.with(|m| m.read64(root)), 0);
+        assert_eq!(mock.with(|m| m.read64(pde2)), 0);
+        assert_eq!(mock.with(|m| m.read64(pde1)), 0);
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), 0);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        let mut expected_4k = vec![pde2, pde1, pte4k];
+        expected_4k.sort_unstable();
+        assert_eq!(sorted_pool(&eng.free_pt_4k), expected_4k);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        // Retirement stops at the tree: the caller still owns and releases the root page.
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(11, root)]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+
+        eng.release_cached_native_space_pdb(11);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&root));
+        assert_eq!(eng.vram_cursor, cursor_before);
+
+        // Repeated create/map/release cycles reuse the released root and table pages instead
+        // of advancing the bump arena.
+        for _ in 0..4 {
+            let reused_root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+            assert_eq!(reused_root, root);
+            assert_eq!(eng.vram_cursor, cursor_before);
+            assert_eq!(
+                eng.map_vram_in_pdb_full(reused_root, va, 0x40_0000, 0x1000, 0, false, false, false),
+                status::OK
+            );
+            eng.release_cached_native_space_pdb(11);
+            assert!(eng.native_space_pdbs.is_empty());
+            assert_eq!(eng.free_pt_4k.len(), 3);
+            assert_eq!(eng.free_pt_8k.len(), 1);
+            assert_eq!(eng.vram_cursor, cursor_before);
+        }
+        // Space 0 and an unknown space are no-ops.
+        eng.release_cached_native_space_pdb(0);
+        eng.release_cached_native_space_pdb(9999);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn release_cached_native_space_pdb_keeps_root_until_retirement_is_confirmed() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, 0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, pde1, pde0, _leaf_slot, pte4k) = v2_tree_of(&mock, root, 0);
+        let cursor_before = eng.vram_cursor;
+
+        mock.with(|m| m.fail_tlb_flush = true);
+        eng.release_cached_native_space_pdb(11);
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(11, root)]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert!(!eng.unresolved_pt_detaches.is_empty());
+        assert!(eng.unresolved_pt_detaches.as_slice().iter().all(|e| e.parent_cleared));
+        assert_eq!(mock.with(|m| m.read64(root)), 0);
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.release_cached_native_space_pdb(11);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&root));
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        let mut expected_4k = vec![pde2, pde1, pte4k];
+        expected_4k.sort_unstable();
+        assert_eq!(sorted_pool(&eng.free_pt_4k), expected_4k);
+        assert_eq!(eng.free_pt_8k.as_slice(), &[pde0]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn retire_native_space_pdb_tree_refuses_unsettled_or_invalid_trees() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(11).unwrap().unwrap();
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, 0, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, pde1, pde0, leaf_slot, _pte4k) = v2_tree_of(&mock, root, 0);
+        let e3 = mock.with(|m| m.read64(root));
+        let e2 = mock.with(|m| m.read64(pde2));
+        let e1 = mock.with(|m| m.read64(pde1));
+        let e0 = mock.with(|m| m.read64(leaf_slot));
+        let intact = |m: &MockPraminGuard| {
+            assert_eq!(m.with(|x| x.read64(root)), e3);
+            assert_eq!(m.with(|x| x.read64(pde2)), e2);
+            assert_eq!(m.with(|x| x.read64(pde1)), e1);
+            assert_eq!(m.with(|x| x.read64(leaf_slot)), e0);
+        };
+
+        assert!(!eng.retire_native_space_pdb_tree(0));
+        eng.active = false;
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.active = true;
+        let pci = eng.pci;
+        eng.pci = core::ptr::null_mut();
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.pci = pci;
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        assert!(eng.unresolved_pd_migrations.reserve_one());
+        eng.record_unresolved_pd_migration(UnresolvedPdMigration {
+            va_space: 1,
+            old: video_root(root),
+            new: video_root(root + 0x10_0000),
+            copy_pde3_src: None,
+            recovery_pde3: root,
+            restore_new_pde3: None,
+            abandoned: false,
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.unresolved_pd_migrations.clear_len();
+        let _ = eng.failed_pte_restores.push(FailedPteRestore {
+            pdb: root,
+            pde0: 0,
+            va: 0,
+            pte_addr: pde0,
+            state: PteRecoveryState::MapRollback,
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.failed_pte_restores.clear_len();
+        let _ = eng.failed_pte_restores.push(FailedPteRestore {
+            pdb: 0,
+            pde0: 0,
+            va: 0,
+            pte_addr: root,
+            state: PteRecoveryState::MapRollback,
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.failed_pte_restores.clear_len();
+        // An all-ones read sentinel in the root slot fails validation.
+        mock.with(|m| {
+            m.ones_read_phys = Some(root);
+            m.ones_read_skip = 0;
+            m.ones_read_remaining = 1;
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        mock.with(|m| {
+            m.ones_read_phys = None;
+            m.ones_read_remaining = 0;
+        });
+        // A 64 KiB big-page child in a PDE0 slot is not walkable by retirement.
+        mock.with(|m| m.write64(pde0, 0x1234));
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        mock.with(|m| m.write64(pde0, 0));
+        // An unsupported child link format fails the scan.
+        mock.with(|m| m.write64(pde1, 1));
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        mock.with(|m| m.write64(pde1, e1));
+        // A pending root detach whose slot holds neither 0 nor the expected child entry.
+        assert!(eng.unresolved_pt_detaches.reserve_one());
+        eng.record_unresolved_pt_detach(root, 0, root, root + 0x5000, 0x1000, false, true, true);
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        eng.unresolved_pt_detaches.clear_len();
+        intact(&mock);
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(11, root)]);
+
+        // A failed unlink write quarantines the link as not parent-cleared and releases
+        // nothing; the retry clears that slot, unlinks the rest and recycles every page.
+        mock.with(|m| {
+            m.fail_write_phys = Some(leaf_slot);
+            m.fail_write_remaining = None;
+        });
+        assert!(!eng.retire_native_space_pdb_tree(root));
+        assert!(eng.free_pt_4k.is_empty());
+        assert!(eng.free_pt_8k.is_empty());
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), e0);
+        assert_eq!(eng.unresolved_pt_detaches.len(), 1);
+        assert!(!eng.unresolved_pt_detaches.as_slice()[0].parent_cleared);
+        assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].child_phys, (e0 >> 8) << 12);
+        mock.with(|m| m.fail_write_phys = None);
+        assert!(eng.retire_native_space_pdb_tree(root));
+        assert_eq!(mock.with(|m| m.read64(root)), 0);
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), 0);
+        assert!(eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.len(), 3);
+        assert_eq!(eng.free_pt_8k.len(), 1);
+
+        eng.clear_and_free();
+
+        // A root with prepared (uncommitted) map links is refused and keeps its links.
+        let mut eng = v2_native_test_engine(&mock);
+        let root_b = eng.ensure_native_space_pdb(12).unwrap().unwrap();
+        assert_eq!(eng.begin_prepared_v2_tables(root_b, 0x2000_0000, 0x1000), status::OK);
+        assert!(!eng.retire_native_space_pdb_tree(root_b));
+        assert_ne!(mock.with(|m| m.read64(root_b)), 0);
+        eng.finish_prepared_v2_tables(root_b, false);
+        assert!(eng.retire_native_space_pdb_tree(root_b));
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_native_root_release_drops_entry_without_mmu_v2_retirement() {
+        let mock = MockPraminGuard::install();
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let reusable = cursor + 0x1000;
+        eng.free_blocks.push(reusable).unwrap();
+        let root = eng.ensure_native_space_pdb(21).unwrap().unwrap();
+        assert_ne!(root, reusable, "Maxwell's 16 KiB root does not come from the 4 KiB reuse list");
+        assert_eq!(eng.free_blocks.as_slice(), &[reusable]);
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(21, root)]);
+        let cursor_before = eng.vram_cursor;
+        eng.release_cached_native_space_pdb(21);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.free_blocks.as_slice(), &[reusable]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+        assert_eq!(eng.vram_cursor, cursor_before);
+        eng.release_cached_native_space_pdb(21);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn ensure_native_space_pdb_reuses_free_block_and_rolls_back_failures() {
+        let mock = MockPraminGuard::install();
+
+        // A reused block whose zeroing fails goes back to the reuse list.
+        let mut eng = v2_native_test_engine(&mock);
+        let block = eng.vram_cursor;
+        eng.free_blocks.push(block).unwrap();
+        let cursor_before = eng.vram_cursor;
+        mock.with(|m| {
+            m.fail_write_phys = Some(block);
+            m.fail_write_remaining = None;
+        });
+        assert_eq!(eng.ensure_native_space_pdb(11), Err(status::NO_MEMORY));
+        assert_eq!(eng.free_blocks.as_slice(), &[block]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        assert!(eng.native_space_pdbs.is_empty());
+
+        // A reused block whose bus flush fails also goes back.
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_bus_flush_after = Some(m.bus_flushes);
+        });
+        assert_eq!(eng.ensure_native_space_pdb(11), Err(status::NO_MEMORY));
+        assert_eq!(eng.free_blocks.as_slice(), &[block]);
+        assert_eq!(eng.vram_cursor, cursor_before);
+        assert!(eng.native_space_pdbs.is_empty());
+
+        // A fresh root whose bus flush fails rewinds the bump cursor instead.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        let cursor_fresh = eng.vram_cursor;
+        mock.with(|m| m.fail_bus_flush_after = Some(m.bus_flushes));
+        assert_eq!(eng.ensure_native_space_pdb(12), Err(status::NO_MEMORY));
+        assert_eq!(eng.vram_cursor, cursor_fresh);
+        assert!(eng.free_blocks.is_empty());
+        assert!(eng.native_space_pdbs.is_empty());
+
+        // A failed global-context map retires the (empty) tree and recycles the root page.
+        mock.with(|m| m.fail_bus_flush_after = None);
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        assert_eq!(eng.ensure_native_space_pdb(13), Err(status::NO_MEMORY));
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.vram_cursor, 0x1000_0000);
+        assert_eq!(eng.free_blocks.as_slice(), &[0x1000_0000]);
+
+        // When that retirement is unconfirmed the root stays owned in quarantine, never in
+        // the ready cache: a later release confirms and recycles it.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x1000_0000;
+        eng.vram_cursor = 0x1000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert_eq!(eng.ensure_native_space_pdb(14), Err(status::NO_MEMORY));
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x1000_0000)]);
+        // The quarantined root is still owned (so it cannot be reused while its
+        // retirement is unconfirmed) but is never reported as a ready directory.
+        assert_eq!(eng.native_space_pdb_cached(0, 14), Some(0x1000_0000));
+        assert!(eng.free_blocks.is_empty());
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.release_cached_native_space_pdb(14);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_cached(0, 14), None);
+        assert_eq!(eng.free_blocks.as_slice(), &[0x1000_0000]);
+
+        // Retrying `ensure_native_space_pdb` on a quarantined root never returns the failed
+        // root as ready: while retirement is unconfirmed the retry fails and keeps it in
+        // quarantine; once confirmed the retry retires it, rebuilds the root (with the
+        // global-context mappings) and returns the rebuilt directory.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.ensure_native_space_pdb(14).is_err());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x2000_0000)]);
+        assert_eq!(eng.ensure_native_space_pdb(14), Err(status::NO_MEMORY));
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(14, 0x2000_0000)]);
+        mock.with(|m| m.fail_tlb_flush = false);
+        let rebuilt = eng.ensure_native_space_pdb(14).unwrap().unwrap();
+        assert_ne!(rebuilt, 0);
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(14, rebuilt)]);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert_eq!(eng.native_space_pdb_cached(0, 14), Some(rebuilt));
+        // The rebuilt root carries the global-context mapping the failed build missed:
+        // check the leaf PTE itself, not only the table chain.
+        let (pde2, pde1, pde0, _, leaf_table) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(pde2, 0);
+        assert_ne!(pde1, 0);
+        assert_ne!(pde0, 0);
+        assert_ne!(leaf_table, 0);
+        let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+            eng.bundle_cb_phys,
+            true,
+            nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        eng.clear_and_free();
+
+        // A failed global-context PTE write whose rollback also fails leaves a
+        // `MapRollback` restore for the quarantined root. Retrying while that PTE cannot
+        // be cleared keeps the root quarantined; once MMIO recovers the retry clears the
+        // restore, confirms the invalidation, retires the tree and rebuilds the root.
+        eng.clear_and_free();
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        let pte4k = 0x2000_1000 - 0x6000;
+        let pte_addr = pte4k + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        // Skip the two zeroing dwords of the leaf table; fail the PTE write and its rollback.
+        mock.with(|m| {
+            m.fail_write_phys = Some(pte_addr);
+            m.fail_write_remaining = None;
+            m.skip_fail_write_hits = 2;
+        });
+        assert!(eng.ensure_native_space_pdb(15).is_err());
+        assert!(eng.native_space_pdbs.is_empty());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(15, 0x2000_0000)]);
+        assert_eq!(eng.failed_pte_restores.len(), 1);
+        assert_eq!(eng.failed_pte_restores.as_slice()[0].state, PteRecoveryState::MapRollback);
+        assert_eq!(
+            eng.ensure_native_space_pdb(15),
+            Err(status::NO_MEMORY),
+            "a failed restore that cannot be cleared keeps the root quarantined"
+        );
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(15, 0x2000_0000)]);
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.skip_fail_write_hits = 0;
+        });
+        let rebuilt = eng.ensure_native_space_pdb(15).unwrap().unwrap();
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.failed_pte_restores.is_empty());
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(15, rebuilt)]);
+        assert_eq!(eng.native_space_pdb_cached(0, 15), Some(rebuilt));
+        let (pde2, pde1, pde0, _, leaf_table) = v2_tree_of(&mock, rebuilt, GOLDEN_BUNDLE_CB_VA);
+        assert_ne!(pde2, 0);
+        assert_ne!(pde1, 0);
+        assert_ne!(pde0, 0);
+        assert_ne!(leaf_table, 0);
+        let leaf_slot = leaf_table + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8;
+        let expected_pte = nv_rs_core::uvm::mmu_v2::make_pte_4k(
+            eng.bundle_cb_phys,
+            true,
+            nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
+        eng.clear_and_free();
+    }
+
+    /// A root whose reuse-list slot cannot be reserved stays owned in the ready cache or the
+    /// quarantine instead of being dropped, and a later release retries and recycles it.
+    #[test]
+    fn native_root_release_keeps_ownership_when_free_list_cannot_grow() {
+        let mock = MockPraminGuard::install();
+        let mut eng = v2_native_test_engine(&mock);
+        let root = eng.ensure_native_space_pdb(16).unwrap().unwrap();
+        let va = 0x2000_0000u64;
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, va, 0x40_0000, 0x1000, 0, false, false, false),
+            status::OK
+        );
+        let (pde2, _, _, leaf_slot, _) = v2_tree_of(&mock, root, va);
+        assert_ne!(mock.with(|m| m.read64(pde2)), 0);
+        // Drop the reserved free-list capacity so the release must grow it, then fail
+        // every allocation: the reservation fails before retirement, so the tree stays
+        // linked, the entry stays in the ready cache and the root is not lost.
+        eng.free_blocks.clear_and_free();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.release_cached_native_space_pdb(16);
+        }
+        assert_eq!(eng.native_space_pdbs.as_slice(), &[(16, root)]);
+        assert!(!eng.free_blocks.as_slice().contains(&root));
+        assert_ne!(
+            mock.with(|m| m.read64(root + ((va >> 47) & 0x3) * 8)),
+            0,
+            "a failed free-list reservation must leave the root tree linked"
+        );
+        assert_ne!(mock.with(|m| m.read64(pde2)), 0);
+        assert_ne!(mock.with(|m| m.read64(leaf_slot)), 0);
+        // The retry recycles the root into the reuse list and retires the tree.
+        eng.release_cached_native_space_pdb(16);
+        assert!(eng.native_space_pdbs.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&root));
+        assert_eq!(mock.with(|m| m.read64(root + ((va >> 47) & 0x3) * 8)), 0);
+        assert_eq!(mock.with(|m| m.read64(leaf_slot)), 0);
+        eng.clear_and_free();
+
+        // Same for a quarantined root: while the free list cannot grow the entry stays in
+        // quarantine, and the next settlement recycles it.
+        let mut eng = v2_native_test_engine(&mock);
+        eng.vram_floor = 0x0100_0000;
+        eng.vram_cursor = 0x2000_1000;
+        eng.bundle_cb_phys = 0x40_0000;
+        mock.with(|m| m.fail_tlb_flush = true);
+        assert!(eng.ensure_native_space_pdb(17).is_err());
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(17, 0x2000_0000)]);
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.free_blocks.clear_and_free();
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            eng.release_cached_native_space_pdb(17);
+        }
+        assert_eq!(eng.native_space_pdb_quarantine.as_slice(), &[(17, 0x2000_0000)]);
+        assert!(eng.free_blocks.is_empty());
+        eng.release_cached_native_space_pdb(17);
+        assert!(eng.native_space_pdb_quarantine.is_empty());
+        assert!(eng.free_blocks.as_slice().contains(&0x2000_0000));
         eng.clear_and_free();
     }
 
@@ -28478,17 +29784,9 @@ mod tests {
         assert_eq!(pool.read_ptimer_checked(0x100), Err(status::NOT_SUPPORTED));
     }
 
-    unsafe extern "C" {
-        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
-    }
     #[test]
     fn shared_gr0_resets_only_when_physically_stuck_on_faulting_context() {
         use nv_rs_core::rmapi::channel::Engine;
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_calls() -> u32;
-        }
-
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
         eng.active = true;
@@ -28885,6 +30183,213 @@ mod tests {
             _fault: &CoalescedFault,
         ) -> nv_rs_core::uvm::replayable_faults::FaultMapResult {
             nv_rs_core::uvm::replayable_faults::FaultMapResult::Cancel
+        }
+    }
+
+    /// The request (Xid, warp ESR) for a graphics error of TPC 0 on the chip `boot0`, from the interrupt
+    /// thread or the poll. `regs` are set on top of a GPC error of the channel `0x8000_0100`.
+    fn graphics_request(boot0: u32, regs: &[(u64, u32)], thread: bool) -> Option<(u32, u32)> {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.read_seq.insert(0x40_0100, [0x0020_0000].into());
+            m.plain_regs.extend([(0, boot0), (u64::from(PMC_INTR_0), 0), (0x40_0100, 0)]);
+            m.plain_regs.extend([(0x40_0108, 1 << 24), (0x40_0118, 1), (0x40_9b00, 0x8000_0100)]);
+            m.plain_regs.extend(regs.iter().copied());
+        });
+        if thread {
+            let irq = LiveIrqContext::new();
+            irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(PMC_BIT_PGRAPH));
+            irq.armed.store(true, Ordering::Release);
+            let mut batch = FatalFaultBatch::new(0x100);
+            irq.thread_service(&mut batch);
+            assert_eq!(batch.len(), 1);
+            batch.get(0).map(|f| (f.xid_code, f.warp_esr))
+        } else {
+            SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.service_interrupts();
+            eng.clear_and_free();
+            let queued = SCHEDULED_RC.with(|v| v.borrow().clone());
+            assert_eq!(queued.len(), 1);
+            queued.first().map(|f| (f.1, f.4))
+        }
+    }
+
+    /// TPC 0 of a V100 whose SM 0 shows an MMU_NACK, with `tpc_ex`, the words of the second SM and of the
+    /// global ESR of the first, and the answer of TPC+0x64c.
+    fn nack_regs(tpc_ex: u32, other_warp: u32, global: u32, word: u32) -> [(u64, u32); 5] {
+        [(0x50_4508, tpc_ex), (0x50_464c, word), (0x50_4730, 0x20), (0x50_47b0, other_warp), (0x50_4734, global)]
+    }
+
+    /// A V100 answers TPC+0x64c with a PRI fault word. Next to nothing but the MMU_NACK of an SM it is no
+    /// ECC error, so that the request is the one that the recovery of the MMU fault drops. Another error of
+    /// the TPC keeps the Xid 48 that it had, and so does a word that is a value. The interrupt thread and
+    /// the poll ask for the same.
+    #[test]
+    fn the_nack_of_a_v100_sm_is_no_ecc_error() {
+        for (tpc_ex, other_warp, global, word, expected) in [
+            (2, 0, 0, 0xbadf_5040, (13, 0x20)),
+            (2, 0x20, 4, 0xbadf_5040, (13, 0x20)),
+            (2, 0xe, 0, 0xbadf_5040, (48, 0xe)),
+            (2, 0, 0x100, 0xbadf_5040, (48, 0)),
+            (2, 0, 0x20, 0xbadf_5040, (48, 0)),
+            (6, 0, 0, 0xbadf_5040, (48, 0)),
+            (2, 0, 0, 0x40, (48, 0)),
+        ] {
+            for thread in [true, false] {
+                let fault = graphics_request(0x1400_00a1, &nack_regs(tpc_ex, other_warp, global, word), thread);
+                assert_eq!(fault, Some(expected), "{tpc_ex} {other_warp:x} {global:x} {word:x}, thread: {thread}");
+            }
+        }
+    }
+
+    /// "Multiple warp errors" of an SM without a warp error does not belong to the MMU_NACK of the other SM:
+    /// the Xid 48 stays.
+    #[test]
+    fn multiple_warp_errors_of_the_other_sm_keep_the_ecc_error() {
+        for (other_warp, expected) in [(0x20, (13, 0x20)), (0, (48, 0))] {
+            let mut regs = nack_regs(2, other_warp, 0, 0xbadf_5040).to_vec();
+            regs.push((0x50_47b4, 4));
+            for thread in [true, false] {
+                let fault = graphics_request(0x1400_00a1, &regs, thread);
+                assert_eq!(fault, Some(expected), "{other_warp:x}, thread: {thread}");
+            }
+        }
+    }
+
+    /// The word of TPC+0x64c is left out only if each word of the scan could be read and shows nothing
+    /// else. With a word that fails, or is all ones or a PRI fault word, the V100 keeps its Xid 48.
+    #[test]
+    fn an_unread_word_next_to_an_mmu_nack_keeps_the_ecc_error() {
+        // The second SM, the two global ESRs, the other ECC words of the TPC, the next TPC.
+        for reg in [0x50_47b0, 0x50_4734, 0x50_47b4, 0x50_4358, 0x50_436c, 0x50_4614, 0x50_4624, 0x50_4638, 0x50_4d08] {
+            for value in [u32::MAX, 0xbadf_0000] {
+                // A PRI fault word in the word of a TPC is a set of units and ends the TPC.
+                if reg == 0x50_4d08 && value != u32::MAX {
+                    continue;
+                }
+                let mut regs = nack_regs(2, 0, 0, 0xbadf_5040).to_vec();
+                regs.push((reg, value));
+                for thread in [true, false] {
+                    let fault = graphics_request(0x1400_00a1, &regs, thread);
+                    assert_eq!(fault.map(|f| f.0), Some(48), "{reg:x} {value:x}, thread: {thread}");
+                }
+            }
+        }
+        // A PRI fault word without an ECC bit was never an ECC error, whatever the next TPC answers.
+        let mut regs = nack_regs(2, 0, 0, 0xbad0_0100).to_vec();
+        regs.push((0x50_4d08, u32::MAX));
+        for thread in [true, false] {
+            assert_eq!(graphics_request(0x1400_00a1, &regs, thread), Some((13, 0x20)), "thread: {thread}");
+        }
+    }
+
+    /// A GPC of a V100 can have fewer TPCs than the seven of the scan, and each register of an absent
+    /// one answers 0xbadf1300 (#1740). The TPCs that GPC+0x2c90 names are read, as by stock
+    /// (`_nv032471rm`), so an MMU_NACK there gets no Xid 48 from the absent one. A word that is a PRI
+    /// fault word, all ones or names no TPC leaves the seven, and so the Xid 48 of before.
+    #[test]
+    fn an_absent_tpc_next_to_an_mmu_nack_is_not_read() {
+        const OFFSETS: [u64; 11] = [0x508, 0x358, 0x36c, 0x614, 0x624, 0x638, 0x64c, 0x730, 0x734, 0x7b0, 0x7b4];
+        for gpc in [0, 1] {
+            let base = 0x50_0000 + gpc * 0x8000;
+            for (word, xid) in [(0x1_0000, 13), (0, 48), (0xbad0_0100, 48), (u32::MAX, 48)] {
+                let mut regs = vec![(0x40_0118, 1 << gpc), (base + 0x2c90, word)];
+                regs.extend(nack_regs(2, 0, 0, 0xbadf_5040).map(|(reg, value)| (reg + gpc * 0x8000, value)));
+                regs.extend(OFFSETS.map(|offset| (base + 0x7000 + offset, 0xbadf_1300)));
+                for thread in [true, false] {
+                    let fault = graphics_request(0x1400_00a1, &regs, thread);
+                    assert_eq!(fault.map(|f| f.0), Some(xid), "GPC {gpc}, {word:x}, thread: {thread}");
+                    if xid == 13 {
+                        assert_eq!(fault.map(|f| f.1), Some(0x20), "GPC {gpc}, thread: {thread}");
+                    }
+                }
+            }
+        }
+        // Each PRI fault word has the bits of TPC 4 and TPC 6. In a GPC with seven TPCs it must not
+        // be taken for a list: TPC 0 would go unread.
+        let mut regs = nack_regs(2, 0, 0, 0xbadf_5040).to_vec();
+        regs.push((0x50_2c90, 0xbad0_0100));
+        assert_eq!(graphics_request(0x1400_00a1, &regs, true), Some((13, 0x20)));
+        // Another chip does not read the word: one that names TPC 1 only hides nothing there.
+        let mut regs = nack_regs(2, 0, 0, 0).to_vec();
+        regs.push((0x50_2c90, 0x2_0000));
+        assert_eq!(graphics_request(0x1170_00a2, &regs, true), Some((13, 0x20)));
+    }
+
+    /// 0x20 is MMU_NACK only on a GV100. A GM107 or GP107 asks with it as with each other warp error,
+    /// also next to another error.
+    #[test]
+    fn warp_error_0x20_of_an_older_chip_is_an_error_of_its_own() {
+        const GM107: u32 = 0x1170_00a2;
+        const GP107: u32 = 0x1370_00a1;
+        for (boot0, regs) in [
+            (GM107, nack_regs(2, 0, 0x100, 0)),
+            (GM107, nack_regs(2, 0xe, 0, 0)),
+            (GP107, [(0x50_4508, 2), (0x50_4648, 0x20), (0x50_4650, 0x100), (0x50_464c, 0), (0x50_4730, 0)]),
+        ] {
+            assert_eq!(graphics_request(boot0, &regs, true), Some((13, 0x20)), "{boot0:x} {regs:x?}");
+        }
+    }
+
+    /// Two errors of one channel in one batch: an MMU_NACK stays the warp ESR of the request only if
+    /// the other error is one too. 0 is a shader `trap`, or a unit without a warp ESR.
+    #[test]
+    fn an_mmu_nack_gives_way_to_the_other_error_of_a_batch() {
+        let error = |warp_esr| PgraphExceptionSummary {
+            mmu_nack_chip: true,
+            exception: 1 << 24,
+            warp_esr,
+            sm_global_esr_fatal: if warp_esr == 0 { 0x20 } else { 0 },
+            current_ctx: 0x8000_0100,
+            ..PgraphExceptionSummary::default()
+        };
+        for (first, second, kept) in [
+            (0x20, 0x20, 0x20),
+            (0x20, 0xe, 0xe),
+            (0xe, 0x20, 0xe),
+            (0x20, 0, 0),
+            (0, 0x20, 0),
+            (0, 0xe, 0xe),
+            (0xe, 0xf, 0xe),
+        ] {
+            let mut batch = FatalFaultBatch::new(1);
+            batch.record(error(first), 13);
+            batch.record(error(second), 13);
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.get(0).unwrap().warp_esr, kept, "{first:x} {second:x}");
+        }
+        // Without MMU_NACK the first warp error stays, as each other one.
+        for (first, second, kept) in [(0x20, 0xe, 0x20), (0x20, 0, 0x20), (0, 0x20, 0x20), (0xe, 0x20, 0xe)] {
+            let mut batch = FatalFaultBatch::new(1);
+            for warp_esr in [first, second] {
+                batch.record(PgraphExceptionSummary { mmu_nack_chip: false, ..error(warp_esr) }, 13);
+            }
+            assert_eq!(batch.get(0).unwrap().warp_esr, kept, "{first:x} {second:x}");
+        }
+    }
+
+    /// For an Xid 32 the words of a summary are PBDMA words: `warp_esr` is the bitmap of the PBDMAs, and
+    /// that of PBDMA 5 looks like an MMU_NACK. `exception` is `INTR_0`, not `PGRAPH_EXCEPTION`.
+    #[test]
+    fn a_batch_keeps_the_bitmap_of_a_pbdma_error() {
+        let error = |pbdma: u32| PgraphExceptionSummary {
+            exception: 8,
+            gpc_detail: 0,
+            warp_esr: 1 << pbdma,
+            current_ctx: 0x8000_0100,
+            ..PgraphExceptionSummary::default()
+        };
+        for (pbdmas, bitmap) in [(&[5][..], 0x20), (&[5, 1], 0x22), (&[1, 5], 0x22), (&[5, 5], 0x20)] {
+            let mut batch = FatalFaultBatch::new(1);
+            for &pbdma in pbdmas {
+                batch.record(error(pbdma), XID_PBDMA_ERROR);
+            }
+            let fault = batch.get(0).unwrap();
+            assert_eq!((batch.len(), fault.ex_mask, fault.warp_esr), (1, 8, bitmap), "{pbdmas:?}");
         }
     }
 
@@ -29464,6 +30969,7 @@ mod tests {
         fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
             Ok(nv_rs_core::rmapi::channel::SpaceInfo {
                 handle,
+                space_id: 0,
                 space: nv_rs_core::rmapi::vaspace::VaSpace {
                     externally_owned: true,
                     ..nv_rs_core::rmapi::vaspace::VaSpace::DEVICE_DEFAULT
@@ -29492,12 +30998,749 @@ mod tests {
         }
     }
 
+    /// A group of client 1 on the graphics engine with the channel `group + 1`, which runs.
+    fn rc_channel<A: nv_rs_core::rmapi::slab::RmAlloc>(
+        pool: &mut LiveEnginePool,
+        table: &mut nv_rs_core::rmapi::channel::Table<A>,
+        gpu: u32,
+        group: u32,
+    ) {
+        use nv_rs_core::rmapi::channel as ch;
+        let next = Cell::new(0xcaf0_0000 + (group << 8));
+        let internal = |_: u32, _: u32| {
+            next.set(next.get() + 1);
+            Some(next.get())
+        };
+        let mut params = [0u8; ch::GROUP_PARAMS];
+        params[12] = 1; // NV2080_ENGINE_TYPE_GR0
+        let request = ch::GroupRequest {
+            client: 1,
+            handle: group,
+            gpu,
+            va_mode: 0,
+            params: &params,
+            internal: &internal,
+        };
+        assert_eq!(table.group_alloc(pool, &RcResolver, &request), status::OK);
+        let mut params = [0u8; ch::CHANNEL_PARAMS];
+        params[0x10..0x14].copy_from_slice(&0x400u32.to_le_bytes());
+        params[0x20] = 9;
+        params[0x40..0x48].copy_from_slice(&u64::from(group * 8).to_le_bytes());
+        let mut request = ch::ChannelRequest {
+            class: ch::CLASS_CHANNEL,
+            client: 1,
+            handle: group + 1,
+            parent: group,
+            parent_is_group: true,
+            va_mode: 0,
+            gpu,
+            admin: false,
+            allow_sysmem_userd: false,
+            owner: ch::IsolationId(1),
+            userd_owner: ch::UserdFileOwner(1),
+            params: &mut params,
+            internal: &internal,
+        };
+        let mut os = nv_rs_core::rmapi::memory::NoOs;
+        assert_eq!(
+            table.channel_alloc(pool, &mut os, &RcResolver, &|_| Some(1), &mut request),
+            status::OK
+        );
+        assert!(table.set_context_bound(1, group + 1, true));
+        assert_eq!(table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]), status::OK);
+    }
+
+    /// The cancel of an MMU fault makes the SM raise MMU_NACK (warp ESR 0x20). The interrupt can queue
+    /// that before the recovery of the MMU fault masks it. The request that holds nothing else is
+    /// dropped if that recovery is done, and waits (stale and retry) if it is still to come. Each other
+    /// one stops the channel.
+    #[test]
+    fn an_mmu_nack_does_not_stop_the_channel_of_its_mmu_fault_again() {
+        const GPU: u32 = 0x0b00;
+        const MMU: u32 = nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
+        const SM: u32 = nv_rs_core::gpu::rc_recovery::xid::GR_EXCEPTION;
+        const ECC: u32 = nv_rs_core::gpu::rc_recovery::xid::DOUBLE_BIT_ECC;
+        /// The channels with a cancelled MMU fault in the queue at the start.
+        type Cancelled = &'static [u32];
+        /// (Xid, warp ESR, whether it stops the channel) of each request for channel 0x101, in order.
+        type Requests = &'static [(u32, u32, bool)];
+        let cases: [(&str, Cancelled, Requests); 10] = [
+            ("the MMU fault first", &[], &[(MMU, 0, true), (SM, 0x20, false)]),
+            ("a register with other bits, as before Volta", &[], &[(MMU, 0, true), (SM, 0x0100_0020, true)]),
+            ("the MMU fault waits in the queue", &[0x101], &[(SM, 0x20, false), (MMU, 0, true)]),
+            ("behind the one of another channel", &[0x201, 0x101], &[(SM, 0x20, false)]),
+            ("only another channel has an MMU fault", &[0x201], &[(SM, 0x20, true)]),
+            ("no MMU fault", &[], &[(SM, 0x20, true)]),
+            ("then another warp error", &[], &[(MMU, 0, true), (SM, 0xe, true)]),
+            ("then a trap", &[], &[(MMU, 0, true), (SM, 0, true)]),
+            ("then an ECC error", &[], &[(MMU, 0, true), (ECC, 0x20, true)]),
+            ("a trap before the MMU fault", &[0x101], &[(SM, 0, true), (MMU, 0, true)]),
+        ];
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (case, cancelled, requests) in cases {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            rc_channel(pool, table, GPU, 0x100);
+            rc_channel(pool, table, GPU, 0x200);
+            let inst_of = |channel: u32| table.channel(1, channel).unwrap().instance.address;
+            let inst = inst_of(0x101);
+            let engine = pool.by_gpu_mut(GPU).unwrap();
+            let runtime_gen = engine.runtime_gen;
+            // The ring puts each one in front.
+            engine.fault_ring.enabled = true;
+            for &channel in cancelled.iter().rev() {
+                assert!(pool.requeue_replayable_cancelled(GPU, inst_of(channel), 0x7000));
+            }
+            mock.with(|m| m.plain_regs.insert(0x2640, 0));
+            for &(xid, esr, stops) in requests {
+                let (mut chid, mut stale, mut retry) = (u32::MAX, false, true);
+                let none = core::ptr::null_mut::<u32>();
+                // SAFETY: as above.
+                let was_on = unsafe { (*node.node).classes.channels.channel(1, 0x101) }.unwrap().enabled;
+                // SAFETY: host test fixture, then the entry of the worker of each fault with
+                // writable out pointers; the borrows above are not used until it returns.
+                unsafe {
+                    nv_rs_test_gr_reset_arm(true, 0);
+                    if xid == MMU {
+                        crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                            GPU, inst, xid, true, &mut chid, none, none, &mut stale, &mut retry,
+                        );
+                    } else {
+                        crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                            GPU, runtime_gen, inst, xid, esr, 0, &mut chid, none, none, &mut stale, &mut retry,
+                        );
+                    }
+                    nv_rs_test_gr_reset_arm(false, 0);
+                }
+                let waits = !stops && was_on && cancelled.contains(&0x101);
+                assert_eq!((stale, chid != u32::MAX, retry), (!stops, stops, waits), "{case}: Xid {xid}");
+                // SAFETY: as above.
+                let table = unsafe { &(*node.node).classes.channels };
+                assert_eq!(table.channel(1, 0x101).unwrap().enabled, was_on && !stops, "{case}");
+                assert!(table.channel(1, 0x201).unwrap().enabled, "{case}");
+            }
+            // SAFETY: as above.
+            unsafe {
+                let pool = &mut *crate::rmapi_node::test_engine_pool();
+                pool.by_gpu_mut(GPU).unwrap().fault_ring = ReplayableFaultRing::new();
+                pool.clear_test_engine();
+            }
+        }
+    }
+
+    /// The recovery of an MMU fault turns the channel off first, and then the disable, the preempt, the
+    /// removal from the runlist or the unbind can fail. The MMU_NACK then stops the channel again, also
+    /// one that waited because it came before the recovery. It is dropped once a recovery confirmed the
+    /// stop, also if only the second preempt confirms that, after the reset of the graphics engine.
+    #[test]
+    fn an_mmu_nack_is_dropped_only_for_a_confirmed_stop() {
+        const GPU: u32 = 0x0b00;
+        /// What keeps the recovery from the confirmation: writes of this register fail.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Fails {
+            Disable,
+            Preempt,
+            RunlistRemoval,
+            Unbind,
+            /// The first preempt times out. The graphics engine is free after a reset.
+            FirstPreempt,
+        }
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let steps = [Fails::Disable, Fails::Preempt, Fails::RunlistRemoval, Fails::Unbind, Fails::FirstPreempt];
+        for (fails, nack_first) in steps.into_iter().flat_map(|step| [(step, false), (step, true)]) {
+            let case = format!("{fails:?}, MMU_NACK first: {nack_first}");
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            rc_channel(pool, table, GPU, 0x100);
+            rc_channel(pool, table, GPU, 0x200);
+            let channel = table.channel(1, 0x101).unwrap();
+            let (inst, ccsr) = (channel.instance.address, CCSR_BASE + 8 * u64::from(channel.id));
+            let engine = pool.by_gpu_mut(GPU).unwrap();
+            let runtime_gen = engine.runtime_gen;
+            engine.fault_ring.enabled = true;
+            if nack_first {
+                assert!(pool.requeue_replayable_cancelled(GPU, inst, 0x7000));
+            }
+            mock.with(|m| {
+                m.plain_regs.insert(0x2640, 0);
+                match fails {
+                    Fails::Disable => m.fail_reg_writes.push(ccsr + 4),
+                    Fails::Preempt => m.fail_reg_writes.push(TSG_PREEMPT_REG),
+                    Fails::RunlistRemoval => m.fail_reg_writes.push(RUNLIST_SUBMIT_REG),
+                    Fails::Unbind => m.fail_reg_writes.push(ccsr),
+                    Fails::FirstPreempt => {
+                        m.gr_stuck_until_reset = true;
+                        m.plain_regs.insert(0x40_9b00, 0x8000_0000 | (inst >> 12) as u32);
+                    }
+                }
+                m.reg_writes.clear();
+            });
+            // The entry of the worker of each fault.
+            const STOPPED: (bool, bool) = (false, false);
+            const DROPPED: (bool, bool) = (true, false);
+            const WAITS: (bool, bool) = (true, true);
+            let restarts = nv_rs_core::rmapi::channel::restarts();
+            let recover = |mmu_fault: bool| {
+                let (mut chid, mut stale, mut retry) = (u32::MAX, false, true);
+                let none = core::ptr::null_mut::<u32>();
+                // SAFETY: host test fixture, then the entries with writable out pointers; no borrow of
+                // the node or the pool is live.
+                unsafe {
+                    if mmu_fault {
+                        crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                            GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
+                        );
+                    } else {
+                        crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                            GPU, runtime_gen, inst, 13, 0x20, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                        );
+                    }
+                }
+                assert_eq!(stale, chid == u32::MAX, "{case}");
+                (stale, retry)
+            };
+            // SAFETY: as above, for the time of one expression.
+            let in_use = || unsafe { &(*node.node).classes.channels }.group(1, 0x100).unwrap().in_use;
+
+            SCHEDULED_RC.take();
+            // SAFETY: host test fixture.
+            unsafe { nv_rs_test_gr_reset_arm(true, 0) };
+            if nack_first {
+                assert_eq!(recover(false), WAITS, "{case}");
+                // The worker of the MMU faults takes the fault out of the queue.
+                // SAFETY: as above.
+                let ring = unsafe { &mut (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU).unwrap().fault_ring };
+                *ring = ReplayableFaultRing::new();
+            }
+            assert_eq!(recover(true), STOPPED, "{case}");
+            let confirmed = fails == Fails::FirstPreempt;
+            assert_eq!(in_use(), !confirmed, "{case}");
+            assert_eq!(SCHEDULED_RC.take(), [], "{case}");
+            if confirmed {
+                let preempts = mock.with(|m| m.reg_writes.iter().filter(|write| write.0 == TSG_PREEMPT_REG).count());
+                // SAFETY: host test fixture.
+                assert_eq!((preempts, unsafe { nv_rs_test_gr_reset_calls() }), (2, 1), "{case}");
+                // A request that waited and a late one.
+                assert_eq!(recover(false), DROPPED, "{case}");
+            } else {
+                assert!(recover(false) == STOPPED && in_use(), "{case}");
+                mock.with(|m| m.fail_reg_writes.clear());
+                assert!(recover(false) == STOPPED && !in_use(), "{case}");
+                assert_eq!(SCHEDULED_RC.take(), [], "{case}");
+            }
+            // One that comes after a confirmed stop, whichever recovery confirmed it.
+            assert_eq!(recover(false), DROPPED, "{case}");
+            // SAFETY: as above.
+            unsafe {
+                nv_rs_test_gr_reset_arm(false, 0);
+                assert!((*node.node).classes.channels.channel(1, 0x201).unwrap().enabled, "{case}");
+                (*crate::rmapi_node::test_engine_pool()).clear_test_engine();
+            }
+        }
+    }
+
+    /// Stock's `nvidia-uvm.ko` can take the fault ring over, or another GPU can shut down, while a cancelled
+    /// fault still waits for its recovery. The fault worker still delivers it, also if it was the last ring, and
+    /// leaves the ring alone. The MMU_NACK waits before and is dropped after, so the channel gets one Xid 31.
+    #[test]
+    fn a_cancelled_fault_is_recovered_after_the_ring_was_taken_over() {
+        const GPU: u32 = 0x0b00;
+        const OTHER: u32 = 0x0c00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (taken, other_ring, nack_first) in
+            [(true, false, true), (true, false, false), (true, true, true), (false, true, true)]
+        {
+            let case = format!("taken {taken}, another ring {other_ring}, MMU_NACK first {nack_first}");
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node. Each borrow ends with its statement.
+            let pool = || unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+            // SAFETY: as above.
+            let table = || unsafe { &mut (*node.node).classes.channels };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool().activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table()),
+                Ok(())
+            );
+            rc_channel(pool(), table(), GPU, 0x100);
+            let inst = table().channel(1, 0x101).unwrap().instance.address;
+            let runtime_gen = pool().by_gpu(GPU).unwrap().runtime_gen;
+            // The packet of the next fault is stock's after the take.
+            let mut ring = [[0u32; 8]; 8];
+            ring[0] = fatal_replayable_fault_packet(inst, 0x9000);
+            let serviced = SERVICED_FAULT_RINGS.swap(1 + u32::from(other_ring), Ordering::Relaxed);
+            CANCELS_WANT_WORKER.set(false);
+            install_replayable_fault_ring(pool().by_gpu_mut(GPU).unwrap(), GPU, mock.pci(), &mut ring);
+            assert!(pool().requeue_replayable_cancelled(GPU, inst, 0x7000));
+            let other = &mut pool().engines[1];
+            (other.active, other.gpu_id, other.fault_ring.enabled) = (true, OTHER, other_ring);
+            mock.with(|m| m.plain_regs.insert(0x2640, 0));
+            let restarts = nv_rs_core::rmapi::channel::restarts();
+            // The worker of the queue: (stale, retry), both while the MMU_NACK waits.
+            let nack = || {
+                let (mut chid, mut stale, mut retry) = (u32::MAX, false, true);
+                let none = core::ptr::null_mut::<u32>();
+                // SAFETY: host test fixture; the entry gets writable out pointers.
+                unsafe {
+                    crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                        GPU, runtime_gen, inst, 13, 0x20, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                    );
+                }
+                (stale, retry)
+            };
+            assert!(!nack_first || nack() == (true, true), "{case}");
+            if taken {
+                assert_eq!(pool().set_fault_intr_owner(GPU, true), Ok(()));
+            } else {
+                pool().deactivate_gpu(OTHER);
+            }
+            assert!(nack_first || nack() == (true, true), "{case}");
+            // A shutdown of another GPU stops no ring of this one.
+            assert_eq!(CANCELS_WANT_WORKER.get(), taken, "{case}");
+            assert!(table().channel(1, 0x101).unwrap().enabled, "{case}");
+            // SAFETY: as above. The question of the fault worker, before and after the delivery.
+            let asked = || unsafe { crate::rmapi_node::nv_rs_rmapi_has_ready_cancelled() };
+            assert!(asked(), "{case}");
+            let (summary, gpu) = pool().service_all_replayable_faults(&mut RejectAllFaults).expect(&case);
+            let fault = summary.first_cancelled.unwrap();
+            assert_eq!((gpu, fault.inst_ptr, fault.page_va), (GPU, inst, 0x7000), "{case}");
+            assert!(!asked(), "{case}");
+            if taken {
+                assert!(pool().service_all_replayable_faults(&mut RejectAllFaults).is_none(), "{case}");
+                assert_eq!(ring[0], fatal_replayable_fault_packet(inst, 0x9000), "{case}: the packet is stock's");
+            }
+            let (mut chid, mut retry) = (u32::MAX, true);
+            let none = core::ptr::null_mut::<u32>();
+            let mut stale = true;
+            // SAFETY: as in `nack`.
+            unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                    GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
+                );
+            }
+            assert!(chid != u32::MAX && !stale && !retry, "{case}");
+            // The cancel of a second page of the same run: no second Xid 31, and one start is enough after it.
+            let disables = table().channel(1, 0x101).unwrap().disables;
+            chid = u32::MAX;
+            // SAFETY: as in `nack`.
+            unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                    GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
+                );
+            }
+            assert!(chid == u32::MAX && stale && !retry, "{case}: second page");
+            assert_eq!(table().channel(1, 0x101).unwrap().disables, disables, "{case}: second page");
+            assert!(!table().channel(1, 0x101).unwrap().enabled, "{case}");
+            assert_eq!(nack(), (true, false), "{case}");
+            // The program starts the channel again while the request still waits.
+            let channel = table().channels.iter_mut().flatten().find(|ch| ch.handle == 0x101).unwrap();
+            channel.number_start();
+            channel.set_enabled(true);
+            assert_eq!(nack(), (true, false), "{case}, started again");
+            assert!(table().channel(1, 0x101).unwrap().enabled, "{case}, started again");
+            assert_eq!(pool().set_fault_intr_owner(GPU, false), Ok(()));
+            SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
+            pool().by_gpu_mut(GPU).unwrap().fault_ring = ReplayableFaultRing::new();
+            pool().by_gpu_mut(GPU).unwrap().fault_ring_cpu = core::ptr::null_mut();
+            pool().engines[1] = LiveEngine::new();
+            pool().engines[1].irq_ctx_slot = 1;
+            pool().clear_test_engine();
+        }
+    }
+
+    /// Stock took the ring of GPU A while a cancel of A waits. Then the last ring goes too: stock takes that of GPU B,
+    /// or B shuts down. The worker still runs, so that the cancel of A is delivered.
+    #[test]
+    fn a_waiting_cancel_keeps_the_fault_worker_after_the_last_ring() {
+        const A: u32 = 0x0b00;
+        const B: u32 = 0x0c00;
+        for second_take in [true, false] {
+            let mock = MockPraminGuard::install();
+            let (mut ra, mut rb) = ([[0u32; 8]; 8], [[0u32; 8]; 8]);
+            let mut pool = LiveEnginePool::new();
+            install_replayable_fault_ring(&mut pool.engines[0], A, mock.pci(), &mut ra);
+            install_replayable_fault_ring(&mut pool.engines[1], B, mock.pci(), &mut rb);
+            let serviced = SERVICED_FAULT_RINGS.swap(2, Ordering::Relaxed);
+            CANCELS_WANT_WORKER.set(false);
+            assert!(pool.requeue_replayable_cancelled(A, 0x7_fc12_0000, 0x7000));
+            assert_eq!(pool.set_fault_intr_owner(A, true), Ok(()));
+            assert!(CANCELS_WANT_WORKER.get());
+            if second_take {
+                assert_eq!(pool.set_fault_intr_owner(B, true), Ok(()));
+            } else {
+                pool.engines[1].pci = core::ptr::null_mut();
+                pool.deactivate_gpu(B);
+            }
+            let runs = CANCELS_WANT_WORKER.get();
+            let ready = pool.engines[0].fault_ring.has_ready_cancelled();
+            assert_eq!(pool.set_fault_intr_owner(A, false), Ok(()));
+            assert_eq!(pool.set_fault_intr_owner(B, false), Ok(()));
+            SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
+            assert!(ready && runs, "taken {second_take}: ready {ready}, the worker runs {runs}");
+        }
+    }
+
+    /// Two taken GPUs, several cancels each: each is handed out once, a requeued one again, the rest stays.
+    #[test]
+    fn each_waiting_cancel_of_a_taken_ring_is_delivered_once() {
+        const A: u32 = 0x0b00;
+        const B: u32 = 0x0c00;
+        let mock = MockPraminGuard::install();
+        let (mut ra, mut rb) = ([[0u32; 8]; 8], [[0u32; 8]; 8]);
+        let mut pool = LiveEnginePool::new();
+        install_replayable_fault_ring(&mut pool.engines[0], A, mock.pci(), &mut ra);
+        install_replayable_fault_ring(&mut pool.engines[1], B, mock.pci(), &mut rb);
+        let serviced = SERVICED_FAULT_RINGS.swap(2, Ordering::Relaxed);
+        for i in 1..=3u64 {
+            assert!(pool.requeue_replayable_cancelled(A, i << 12, 0x7000));
+            assert!(pool.requeue_replayable_cancelled(B, i << 12, 0x7000));
+        }
+        for gpu in [A, B] {
+            assert_eq!(pool.set_fault_intr_owner(gpu, true), Ok(()));
+        }
+        let mut seen = Vec::new();
+        for pass in 0..5 {
+            let (s, g) = pool.service_all_replayable_faults(&mut RejectAllFaults).unwrap();
+            let f = s.first_cancelled.unwrap();
+            if pass == 1 {
+                assert!(pool.requeue_replayable_cancelled(g, f.inst_ptr, f.page_va));
+            } else {
+                seen.push((g, f.inst_ptr));
+            }
+        }
+        // Two are left at the give-back.
+        for gpu in [A, B] {
+            assert_eq!(pool.set_fault_intr_owner(gpu, false), Ok(()));
+        }
+        while let Some((s, g)) = pool.service_all_replayable_faults(&mut RejectAllFaults) {
+            let Some(f) = s.first_cancelled else { break };
+            seen.push((g, f.inst_ptr));
+        }
+        SERVICED_FAULT_RINGS.store(serviced, Ordering::Relaxed);
+        seen.sort_unstable();
+        let want: Vec<_> = [A, B].into_iter().flat_map(|g| (1..=3u64).map(move |i| (g, i << 12))).collect();
+        assert_eq!(seen, want);
+    }
+
+    /// An MMU_NACK stops the channel if no recovery of an MMU fault does: the GPU does not confirm the
+    /// cancel, so that no Xid 31 comes, or the error came after the channel was started again, also if the pass of
+    /// the interrupt that finds it began before that start. One from before the start is dropped.
+    #[test]
+    fn an_mmu_nack_stops_a_channel_that_no_mmu_fault_stops() {
+        const GPU: u32 = 0x0b00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (confirmed, begun_before, old) in
+            [(false, true, false), (true, false, false), (true, true, false), (true, true, true)]
+        {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            rc_channel(pool, table, GPU, 0x100);
+            let inst = table.channel(1, 0x101).unwrap().instance.address;
+            let engine = pool.by_gpu_mut(GPU).unwrap();
+            let runtime_gen = engine.runtime_gen;
+            let mut ring = [[0u32; 8]; 8];
+            ring[0] = fatal_replayable_fault_packet(inst, 0x7000);
+            install_replayable_fault_ring(engine, GPU, mock.pci(), &mut ring);
+            mock.with(|m| {
+                m.plain_regs.insert(0x2640, 0);
+                m.plain_regs.insert(0x10_0e44, 1);
+                if !confirmed {
+                    // The invalidate that carries the cancel gets no answer.
+                    m.plain_regs.insert(0x10_0c80, 0x00ff_0000);
+                }
+            });
+            let delivered = (0..3).any(|_| {
+                pool.service_all_replayable_faults(&mut RejectAllFaults)
+                    .is_some_and(|(summary, _)| summary.first_cancelled.is_some())
+            });
+            assert_eq!(delivered, confirmed);
+            let (mut chid, mut stale, mut retry) = (u32::MAX, false, true);
+            // The pass of the interrupt begins, reads the registers of the error, and queues it.
+            let mut batch = FatalFaultBatch::new(GPU);
+            let queue = |batch: &mut FatalFaultBatch| {
+                batch.record(PgraphExceptionSummary { warp_esr: 0x20, ..PgraphExceptionSummary::default() }, 13);
+                // SAFETY: the queue of the test takes the values by copy.
+                unsafe { schedule_pgraph_rc_batch(GPU, runtime_gen, batch) };
+            };
+            // The recovery waits for that pass to end, so the error is in the queue before.
+            if old {
+                queue(&mut batch);
+            }
+            let none = core::ptr::null_mut::<u32>();
+            // SAFETY: host test fixture, then the entries of the workers with writable out pointers;
+            // the borrows above are not used until they return.
+            unsafe {
+                if confirmed {
+                    crate::rmapi_node::nv_rs_rmapi_rc_recover_fault(
+                        GPU, inst, 31, true, &mut chid, none, none, &mut stale, &mut retry,
+                    );
+                    let table = &mut (*node.node).classes.channels;
+                    let mut live = table.channels.iter_mut().flatten();
+                    let channel = live.find(|ch| ch.handle == 0x101).unwrap();
+                    assert!(!channel.enabled && channel.stop_confirmed);
+                    channel.number_start();
+                    channel.set_enabled(true);
+                }
+                if !begun_before {
+                    batch = FatalFaultBatch::new(GPU);
+                }
+                if !old {
+                    queue(&mut batch);
+                }
+                SCHEDULED_RC.take();
+                let restarts = SCHEDULED_RESTARTS.get();
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU, runtime_gen, inst, 13, 0x20, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                );
+                assert_eq!((stale, retry), (old, false), "confirmed {confirmed}, begun before {begun_before}, old {old}");
+                assert_eq!((*node.node).classes.channels.channel(1, 0x101).unwrap().enabled, old);
+                let pool = &mut *crate::rmapi_node::test_engine_pool();
+                let engine = pool.by_gpu_mut(GPU).unwrap();
+                engine.fault_ring = ReplayableFaultRing::new();
+                engine.fault_ring_cpu = core::ptr::null_mut();
+                engine.fault_ring_entries = 0;
+                pool.clear_test_engine();
+            }
+        }
+    }
+
+    /// Another error stops the channel while an MMU fault of it waits: with its cancel done, in the ring, or (on
+    /// Maxwell and Pascal) in the queue. The program starts the channel again before that fault is recovered. The
+    /// fault is reported and does not stop the new run. A fault of the new run stops it.
+    #[test]
+    fn an_mmu_fault_from_before_a_new_start_does_not_stop_the_channel() {
+        const GPU: u32 = 0x0b00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let mock = MockPraminGuard::install();
+        mock.with(|m| m.fecs_golden_ok = true);
+        let node = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the test holds the pool lock and owns the node. Each borrow ends with its statement.
+        let pool = || unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        // SAFETY: as above.
+        let table = || unsafe { &mut (*node.node).classes.channels };
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let plan = test_gv100_bar2_plan();
+        assert_eq!(
+            pool().activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table()),
+            Ok(())
+        );
+        rc_channel(pool(), table(), GPU, 0x100);
+        rc_channel(pool(), table(), GPU, 0x200);
+        let inst_of = |channel: u32| table().channel(1, channel).unwrap().instance.address;
+        let (inst, other) = (inst_of(0x101), inst_of(0x201));
+        let runtime_gen = pool().by_gpu(GPU).unwrap().runtime_gen;
+        let on = |channel: u32| table().channel(1, channel).unwrap().enabled;
+        let mut ring = [[0u32; 8]; 8];
+        ring[0] = fatal_replayable_fault_packet(inst, 0x9000);
+        // This one can be served: it is a page that is not mapped yet.
+        ring[1] = fatal_replayable_fault_packet(inst, 0xa000);
+        ring[1][7] &= !0x1f;
+        install_replayable_fault_ring(pool().by_gpu_mut(GPU).unwrap(), GPU, mock.pci(), &mut ring);
+        assert!(pool().requeue_replayable_cancelled(GPU, other, 0x6000));
+        assert!(pool().requeue_replayable_cancelled(GPU, inst, 0x7000));
+        mock.with(|m| {
+            m.plain_regs.insert(0x2640, 0);
+            m.plain_regs.insert(0x10_0e44, 2);
+        });
+        // Whether the last request was the second MMU fault of a run that the first one stopped.
+        let second = Cell::new(false);
+        // The worker of the errors that the interrupt found: whether it stopped the channel.
+        let recover_of = |inst: u64, xid: u32, word: u32, restarts: u64| {
+            let (mut chid, mut stale, mut retry) = (u32::MAX, false, false);
+            let none = core::ptr::null_mut::<u32>();
+            // SAFETY: host test fixture; the entry gets writable out pointers.
+            let notified = unsafe {
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU, runtime_gen, inst, xid, word, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                )
+            };
+            second.set(stale && notified == 1);
+            assert_eq!((stale, retry), (chid == u32::MAX, false));
+            !stale
+        };
+        let recover = |xid, word, restarts| recover_of(inst, xid, word, restarts);
+        let old = nv_rs_core::rmapi::channel::restarts();
+        assert!(recover(13, 0xe, old) && !on(0x101));
+        NOTES.take();
+        assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x100, &[1, 0, 0]), status::OK);
+        assert!(on(0x101));
+        assert_eq!(NOTES.take(), [(NOTE_MMU_FAULT_DROPPED, 1)], "the page that is not mapped yet");
+
+        assert!(!recover(31, 0x640, old) && !second.get(), "queued before the start");
+        let mut seen = Vec::new();
+        while let Some((summary, _)) = pool().service_all_replayable_faults(&mut RejectAllFaults) {
+            let Some(fault) = summary.first_cancelled else { break };
+            seen.push((fault.inst_ptr, fault.page_va));
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, [(0, 0x7000), (0, 0x9000), (other, 0x6000)]);
+        let engine = pool().by_gpu_mut(GPU).unwrap();
+        assert_eq!(engine.fault_ring.total_cancels, 0, "a cancel would hit the faults of other channels");
+        assert!(on(0x101));
+
+        ring[2] = fatal_replayable_fault_packet(inst, 0xb000);
+        mock.with(|m| m.plain_regs.insert(0x10_0e44, 3));
+        let (summary, _) = pool().service_all_replayable_faults(&mut RejectAllFaults).unwrap();
+        let fault = summary.first_cancelled.unwrap();
+        assert_eq!((fault.inst_ptr, fault.page_va), (inst, 0xb000));
+        let new = nv_rs_core::rmapi::channel::restarts();
+        assert!(new > old && on(0x101) && recover(31, 0x640, new) && !on(0x101));
+        // Another channel starts between two faults of that run: the second one gets no second Xid 31.
+        assert!(recover_of(other, 13, 0xe, new));
+        assert_eq!(table().schedule(pool(), &RcResolver, 1, 0x200, &[1, 0, 0]), status::OK);
+        let later = nv_rs_core::rmapi::channel::restarts();
+        assert!(later > new && on(0x201) && !on(0x101));
+        assert!(!recover(31, 0x640, later) && second.get());
+
+        // Maxwell and Pascal: the number goes with the fault. One that is still in its register is queued before the
+        // start, or dropped if the queue is full.
+        for (passes, full) in [false, true].into_iter().enumerate() {
+            let mut pascal = pascal_engine_with_mmu_fault(&mock, &[]);
+            RC_RING_FULL.set(full);
+            SCHEDULED_RESTARTS.set(0);
+            NOTES.take();
+            pascal.end_mmu_faults(pascal.gpu_id, 0x1234_5000);
+            RC_RING_FULL.set(false);
+            let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|fault| (fault.0, fault.1)).collect();
+            assert_eq!(queued, if full { vec![] } else { vec![(0x1234_5000, 31)] });
+            assert_eq!(SCHEDULED_RESTARTS.get(), if full { 0 } else { later });
+            assert_eq!(mock_writes_to(0x259c), vec![1 << 3; passes + 1]);
+            let lost = [0, 0xdead_0000, 0x80].map(|word| (NOTE_MMU_FAULT_UNQUEUED, word));
+            assert_eq!(NOTES.take(), lost[..if full { 3 } else { 0 }]);
+        }
+        // The fault ring with a full queue: two packets of one page.
+        for page in 0..16 {
+            assert!(pool().requeue_replayable_cancelled(GPU, other, 0x10_0000 + page * 0x1000));
+        }
+        ring[3] = fatal_replayable_fault_packet(inst, 0xc000);
+        ring[4] = ring[3];
+        let word = ring[3][7];
+        let engine = pool().by_gpu_mut(GPU).unwrap();
+        nv_rs_core::rmapi::channel::Engine::end_mmu_faults(engine, GPU, inst);
+        assert_eq!(NOTES.take(), [0, 0xc000, word].map(|word| (NOTE_MMU_FAULT_UNQUEUED, word)));
+        assert_eq!(core::hint::black_box(&ring)[3][0] >> 12, 0, "scrubbed");
+        engine.fault_ring = ReplayableFaultRing::new();
+        engine.fault_ring_cpu = core::ptr::null_mut();
+        engine.fault_ring_entries = 0;
+        pool().clear_test_engine();
+    }
+
+    /// A waiting MMU_NACK is asked again and again. It stops waiting when the GPU, its runtime, the
+    /// channel or the fault ring goes. Only without the ring does it stop the channel: no Xid 31 comes.
+    /// On a chip before Volta it neither waits nor is it dropped.
+    #[test]
+    fn an_mmu_nack_stops_waiting_when_its_cancel_cannot_come() {
+        const GPU: u32 = 0x0b00;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum End {
+            Gpu,
+            Runtime,
+            Channel,
+            Ring,
+            OtherChip,
+        }
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for end in [End::Gpu, End::Runtime, End::Channel, End::Ring, End::OtherChip] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            rc_channel(pool, table, GPU, 0x100);
+            let inst = table.channel(1, 0x101).unwrap().instance.address;
+            let engine = pool.by_gpu_mut(GPU).unwrap();
+            let runtime_gen = engine.runtime_gen;
+            engine.fault_ring.enabled = true;
+            assert!(pool.requeue_replayable_cancelled(GPU, inst, 0x7000));
+            mock.with(|m| m.plain_regs.insert(0x2640, 0));
+            let restarts = nv_rs_core::rmapi::channel::restarts();
+            let nack = || {
+                let (mut chid, mut stale, mut retry) = (u32::MAX, false, false);
+                let none = core::ptr::null_mut::<u32>();
+                // SAFETY: host test fixture; the entry gets writable out pointers.
+                unsafe {
+                    crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                        GPU, runtime_gen, inst, 13, 0x20, restarts, &mut chid, none, none, &mut stale, &mut retry,
+                    );
+                }
+                (stale, retry)
+            };
+            for _ in 0..5 {
+                assert_eq!(nack(), (true, true), "{end:?}");
+            }
+            match end {
+                End::Gpu => assert!(pool.deactivate_gpu(GPU)),
+                End::Runtime => pool.by_gpu_mut(GPU).unwrap().runtime_gen += 1,
+                End::Channel => {
+                    let mut live = table.channels.iter_mut().flatten();
+                    live.find(|ch| ch.handle == 0x101).unwrap().retire_pending = true;
+                }
+                End::Ring => pool.by_gpu_mut(GPU).unwrap().fault_ring = ReplayableFaultRing::new(),
+                End::OtherChip => {
+                    pool.by_gpu_mut(GPU).unwrap().arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+                }
+            }
+            let stops = matches!(end, End::Ring | End::OtherChip);
+            assert_eq!(nack(), (!stops, false), "{end:?}");
+            let on = table.channels.iter().flatten().find(|ch| ch.handle == 0x101).unwrap().enabled;
+            // A shutdown of the GPU leaves the record alone here.
+            assert_eq!(on, !stops, "{end:?}");
+            if let Some(engine) = pool.by_gpu_mut(GPU) {
+                engine.fault_ring = ReplayableFaultRing::new();
+                engine.arch_mode = EngineArchMode::VoltaGv100;
+            }
+            pool.clear_test_engine();
+        }
+    }
+
     /// The deferred recovery of an Xid 8 record, as the C ring's worker calls it. The interrupt
     /// recorded the FECS context: channel 0x101 of group A, which is healthy unless the graphics
     /// engine stays in a switch that waits for A.
     #[test]
     fn ctxsw_timeout_recovery_tears_down_only_a_group_that_graphics_is_stuck_on() {
-        use nv_rs_core::rmapi::channel as ch;
         const GPU: u32 = 0x0b00;
         const GR: u64 = 0x2640;
         const CE: u64 = 0x2640 + 8 * 5;
@@ -29521,9 +31764,6 @@ mod tests {
             ("graphics stuck before the save of A", &[], SWITCH_A, 0, true),
             ("graphics stuck loading A", &[], LOAD_A, 0, true),
         ];
-        unsafe extern "C" {
-            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-        }
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         for (case, first, later, copy, torn_down) in cases {
             let mock = MockPraminGuard::install();
@@ -29539,49 +31779,8 @@ mod tests {
                 pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
                 Ok(())
             );
-            let next = Cell::new(0xcaf0_0000);
-            let internal = |_: u32, _: u32| {
-                next.set(next.get() + 1);
-                Some(next.get())
-            };
             for (id, group) in [(0, 0x100u32), (1, 0x200)] {
-                let mut params = [0u8; ch::GROUP_PARAMS];
-                params[12] = 1; // NV2080_ENGINE_TYPE_GR0
-                let request = ch::GroupRequest {
-                    client: 1,
-                    handle: group,
-                    gpu: GPU,
-                    va_mode: 0,
-                    params: &params,
-                    internal: &internal,
-                };
-                assert_eq!(table.group_alloc(pool, &RcResolver, &request), status::OK);
-                let mut params = [0u8; ch::CHANNEL_PARAMS];
-                params[0x10..0x14].copy_from_slice(&0x400u32.to_le_bytes());
-                params[0x20] = 9;
-                params[0x40..0x48].copy_from_slice(&u64::from(group * 8).to_le_bytes());
-                let mut request = ch::ChannelRequest {
-                    class: ch::CLASS_CHANNEL,
-                    client: 1,
-                    handle: group + 1,
-                    parent: group,
-                    parent_is_group: true,
-                    va_mode: 0,
-                    gpu: GPU,
-                    admin: false,
-                    allow_sysmem_userd: false,
-                    owner: ch::IsolationId(1),
-                    userd_owner: ch::UserdFileOwner(1),
-                    params: &mut params,
-                    internal: &internal,
-                };
-                let mut os = nv_rs_core::rmapi::memory::NoOs;
-                assert_eq!(
-                    table.channel_alloc(pool, &mut os, &RcResolver, &|_| Some(1), &mut request),
-                    status::OK
-                );
-                assert!(table.set_context_bound(1, group + 1, true));
-                assert_eq!(table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]), status::OK);
+                rc_channel(pool, table, GPU, group);
                 assert_eq!(table.group(1, group).unwrap().id, id);
             }
             let inst = table.channel(1, 0x101).unwrap().instance.address;
@@ -29603,6 +31802,7 @@ mod tests {
                     runtime_gen,
                     inst,
                     XID_FIFO_CTXSW_TIMEOUT,
+                    0,
                     0,
                     &mut chid,
                     &mut tsg,
@@ -29630,7 +31830,7 @@ mod tests {
             // SAFETY: as above, without the optional outputs.
             let table = unsafe {
                 crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
-                    GPU, runtime_gen, inst, XID, INFO, none, none, none, no_flag, no_flag,
+                    GPU, runtime_gen, inst, XID, INFO, 0, none, none, none, no_flag, no_flag,
                 );
                 &(*node.node).classes.channels
             };
