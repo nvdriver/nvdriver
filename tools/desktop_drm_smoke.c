@@ -1514,6 +1514,7 @@ static int count_nvidia_display_functions(const char *root)
 		FILE *f;
 		unsigned long v, c;
 		char *end;
+		int pn;
 
 		errno = 0;
 		e = readdir(d);
@@ -1521,7 +1522,9 @@ static int count_nvidia_display_functions(const char *root)
 			break;
 		if (e->d_name[0] == '.')
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/vendor", root, e->d_name);
+		pn = snprintf(path, sizeof(path), "%s/%s/vendor", root, e->d_name);
+		if (pn < 0 || (size_t)pn >= sizeof(path))
+			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(vendor, sizeof(vendor), f)) {
 			if (f)
@@ -1534,7 +1537,9 @@ static int count_nvidia_display_functions(const char *root)
 			goto bad;
 		if (v != 0x10de)
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/class", root, e->d_name);
+		pn = snprintf(path, sizeof(path), "%s/%s/class", root, e->d_name);
+		if (pn < 0 || (size_t)pn >= sizeof(path))
+			goto bad;
 		f = fopen(path, "r");
 		if (!f || !fgets(cls, sizeof(cls), f)) {
 			if (f)
@@ -2012,12 +2017,12 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 				MS_FAIL(41);
 		}
 		{
-			uint32_t stop[4], i;
+			uint32_t stop[4], j;
 
 			memcpy(stop, idle + 20, sizeof(stop));
 			/* Nothing is queued here, so a head still busy after 2 s is a wedged channel. */
-			for (i = 0; i < 4; i++)
-				if (stop[i] != 0)
+			for (j = 0; j < 4; j++)
+				if (stop[j] != 0)
 					MS_FAIL(41);
 		}
 
