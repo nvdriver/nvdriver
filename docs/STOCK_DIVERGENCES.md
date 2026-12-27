@@ -531,6 +531,19 @@ Existing entries keep their original numbers.
   SD-286`.
 - **Status:** open.
 
+### SD-287: GET_SURFACE_PHYS_ATTR refuses a `memOffset` past the end of the memory
+
+- **Stock:** `memCtrlCmdGetSurfacePhysAttrLvm_IMPL` -> `memdescFillMemdescForPhysAttr` (620.85.02 `mem_ctrl.c:278`,
+  `mem_desc.c`) checks no range: `memdescGetPhysAddr(pMemDesc, AT_GPU, memOffset)` on a contiguous descriptor answers
+  base + offset and `contigSegmentSize` wraps below zero; on a discontiguous one it indexes past the page array.
+- **nvdriver:** `memOffset >= Memory::Length` answers `NV_ERR_INVALID_OFFSET` (0x37) and writes nothing.
+- **Why:** the address would be another allocation's, or a read out of bounds; no caller relies on it (nvidia-modeset
+  620.85.02 passes `memOffset = 0`).
+- **Stock's likely reason:** its callers are trusted kernel clients that ask for offset 0.
+- **Suspect it when:** a client gets 0x37 from `0x0041_0103` where stock answered (garbage) with NV_OK.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`surface_phys_attr`), comment `stock divergence SD-287`.
+- **Status:** open.
+
 ### SD-43 — Final post-Phase-3 `LDIV_0/1` and settled `VID0_PWM_0/1` readback in `restore_gv100_p0`
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`SHA256 5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`: `_nv050280rm` `0x894ed0`, `_nv050287rm` `0x8f1d80`, `_nv014808rm` `0x894980`, `_nv059253rm` `0xa8a130`). In the inspected RM change/voltage paths, stock delegates runtime clock and voltage transitions to its P-state sequencer and PMU RPCs and does not perform a post-NAFLL-ramp BAR0 re-read of `LDIV_0`/`LDIV_1` (`0x1371d0`/`0x1371d8`) and settled `VID0_PWM_0`/`VID0_PWM_1` (`0x20340`/`0x20344`, `bDone = (~VID0_PWM_1) >> 31`) to gate release of a retained open-loop teardown baseline (uninspected firmware/teardown paths are not claimed absent).
@@ -1042,30 +1055,31 @@ Existing entries keep their original numbers.
   `freePmaMemory` at `0xe07b30`, else `0x20801301` index `0x16` at `0xe07a31`, KiB << 10, plus the usage at
   `0xe07a4f`). On an idle RTX 3090 stock reports a budget of 0x5e46e0000 [O].
 - **nvdriver:** `plan_internal_vram_split` places the kernel pool at the bottom of GSP-RM's heap when the BAR1 and
-  client-space checks allow it, otherwise at the top. `HEAP_FREE` and `freePmaMemory` are the client heap
-  (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`). On the measured RTX 3090
-  (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so `HEAP_SIZE` is the client
-  heap too), bottom placement would leave less than 128 MiB of BAR1 for clients. The pool at the top is
-  126 MiB (0x7e00000 [HW]: 40 GR context
-  sets of 0x1ad000 = 66.9 MiB, `heap / 512` = 47.3 MiB for page tables, GR global buffers (0x8f5000 logged plus the
-  two access maps), 12 KiB BAR1 tables, 128 KiB display and scrubber, 2 MiB rounding) plus 896 KiB above it that the
-  2 MiB-aligned top leaves unused, 0x7ee0000 in all, against stock's 0x30000 + 0x5e40000 (94.4 MiB; the
-  RTX 3090's FB stats report a CPU-RM reserved heap of 0x5e40000 [O], matching the formula with a 512 KiB access
-  map). The client heap is 0x5e1bc0000, and the idle budget was 0x5e176f000 (0x451000 held by clients), 0x2f71000 below stock's. Of that, 0x2070000 is the larger carve, 0x451000 what our clients held, and the
-  remaining 0xab0000 is by how much stock's GSP-RM heap less its own idle PMA use is larger than our GSP-RM heap
-  (stock runs its own 620 GSP-RM; its region table and idle PMA use have not been recorded).
+  client-space checks allow it, otherwise at the top. Its headroom on a GPU whose stock reserved heap is modeled
+  (Ampere and Ada, `fb_heap_gmc::stock_extra_context`, with GSP-RM's user register access map) is that reserved heap
+  (`fb_heap_gmc::reserved_heap` for GSP-RM's heap); elsewhere, and for a desktop with the whole heap behind BAR1, it is
+  sized for a number of GR context sets plus `heap / 512` of page tables. On top of it the pool holds what only it
+  holds: the GR global buffers, BAR1 page tables, display instance memory and a margin. `HEAP_FREE` and
+  `freePmaMemory` are the client heap (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`).
+  On the measured RTX 3090 (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so
+  `HEAP_SIZE` is the client heap too), bottom placement would leave less than 128 MiB of BAR1 for clients, so the pool
+  is at the top: 106 MiB, the modeled reserved heap 0x5e40000 (the stock value [O]) plus 0x9f5000 of GR global
+  buffers and their access maps, 12 KiB of BAR1 tables and 128 KiB of display and scrubber, rounded to 2 MiB. Before,
+  sized for 40 context sets of 0x1ad000 plus `heap / 512`, it was 126 MiB, and the idle Vulkan budget was 0x2f71000
+  below stock's: 0x2070000 of larger carve, 0x451000 held by our clients and 0xab0000 by which stock's 620 GSP-RM heap
+  less its idle PMA use is larger than our 580 GSP-RM heap. The carve is now 0x6a00000 against stock's 0x30000 +
+  0x5e40000. Contexts past what the pool holds take client-heap chunks (SD-102), which then count as used.
 - **Why:** the area holds the kernel side's page tables, instance blocks, USERD and context buffers in one bitmap
   allocator sized before any client exists; the context headroom is a fixed number of sets (SD-102 lends client-heap
   chunks when it is not enough). The memory is really withheld from clients, so reporting stock's larger free value
   would promise allocations the client heap cannot make.
 - **Stock's likely reason:** not applicable (stock sizes one reserved heap by formula and grows nothing from PMA).
-- **Suspect it when:** the Vulkan device-local budget, CUDA's free memory or `HEAP_FREE` of a GA10x GPU is tens of MiB
-  below stock's at idle, or nvidia-smi's "Reserved" is higher than stock's (485 MiB against 431 MiB on the RTX 3090 [O]). The area can
-  shrink to stock's reserved heap by sizing the context headroom as `memmgrGetMaxContextSize` does and leaving the rest
-  to SD-102's chunks, which then count as used as stock's PMA allocations do; that needs a desktop and dEQP run on a
-  256 MiB BAR1 card first.
-- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`), `src/nvidia/kernel/gsp_route.rs`
-  (`heap_info`), comments `stock divergence SD-177`.
+- **Suspect it when:** the Vulkan device-local budget, CUDA's free memory or `HEAP_FREE` of a GA10x GPU is more than
+  about 12 MiB plus the GSP-RM heap difference below stock's at idle, nvidia-smi's "Reserved" is higher than stock's
+  by more than that, or a context-heavy workload lends chunks (SD-102) sooner than before.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`), `src/nvidia/src/gpu/fb_heap_gmc.rs`
+  (`stock_extra_context`, `reserved_heap`), `src/nvidia/kernel/ga10x.rs` (`stock_reserved_heap`),
+  `src/nvidia/kernel/gsp_route.rs` (`heap_info`), comments `stock divergence SD-177`.
 - **Status:** open.
 
 ## UVM
@@ -1273,35 +1287,56 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`detach_tables_under_2m`, comment `stock divergence SD-176`).
 - **Status**: Open.
 
-### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
+### SD-114: an evicted device page that a GPU may still translate, or whose copy fails, is not replaced
 - **Stock:** at a VA space's end and at GPU removal, `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`,
-  open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until
-  each one has moved (`uvm_hmm_pmm_gpu_evict_pfn`: `migrate_device_range`, the copy, a zeroed page if the copy
-  fails). Its GPU mappings are always torn down first, so every page moves in the end.
+  open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until each
+  one has moved (`uvm_hmm_pmm_gpu_evict_pfn`, `uvm_hmm.c:235-275` in 580.178.04: `migrate_device_range`, the copy, and a
+  zeroed page installed if the copy fails, "This could result in data loss in the application"). Its GPU mappings are
+  always torn down first, so every page moves in the end.
 - **nvidia_rs:** the same eviction runs at the VA space's end (`nv_rs_uvm_hmm_evict`) and at GA10x end, at removal and
-  before a suspend's teardown, while the GPU can still copy (`nv_rs_uvm_hmm_gpu_evict`), with a zeroed page when the
-  copy fails. Two differences remain. A device page whose address some block still has a PTE, a held page or a stale
-  page at (a GPU PTE clear or TLB invalidate that was not confirmed) is skipped, and the others are retried up to
-  `NV_RS_UVM_HMM_EVICT_TRIES` times rather than without end. A page left at the VA space's end stays in video memory,
-  unlinked, until a CPU access migrates it back or its GPU goes. A page left when its GPU goes stays device-private on a
-  retired range (`nv_rs_hmm_devmem_dead`), and its next CPU access gets a zeroed page without a copy. The video memory
-  roots under such pages stay reserved in the RM allocator while the GPU's stop is not confirmed (its DMA quarantined
-  after `ga10x::end`), so no later allocation is placed where the GPU may still write; once it is confirmed they go
-  back with the next release of empty roots. Every device page pins the module while it exists
-  (`rmmod` reports it in use), so a page an eviction left or such a copy still reads never reaches unloaded code; a CPU
-  access to a page such a copy still reads fails with SIGBUS until the stop is confirmed, rather than faulting again.
+  before a suspend's teardown, while the GPU can still copy (`nv_rs_uvm_hmm_gpu_evict`). Only a copied page is
+  installed: a page whose copy fails keeps its data in video memory and is tried again (after a copy the channel
+  refused, with no ready channel, the eviction pass copies no further page and the next pass tries them again; a copy
+  that failed on its own leaves only its page, and the pass goes on), and a page of a GPU that went is not evicted. A
+  CPU access to such a page then fails with SIGBUS (`nv_rs_hmm_devmem_migrate_to_ram`), so no zeroed page ever stands in
+  for data that a prefetch or migration had moved to the GPU. Two further differences remain. A device page whose
+  address some block still has a PTE, a held page or a stale page at (a GPU PTE clear or TLB invalidate that was not
+  confirmed) is skipped, and the others are retried up to `NV_RS_UVM_HMM_EVICT_TRIES` times rather than without end. A
+  page left at the VA space's end stays in video memory, unlinked, until a CPU access migrates it back; when its GPU
+  goes it is not evicted (no block holds it), and its data is lost. A page left when its GPU goes stays device-private
+  on a retired range (`nv_rs_hmm_devmem_dead`), and its next CPU access fails with SIGBUS. The video memory roots under
+  such pages stay reserved in the RM allocator while the GPU's stop is not confirmed (its DMA quarantined after
+  `ga10x::end`), so no later allocation is placed where the GPU may still write; once it is confirmed they go back with
+  the next release of empty roots. Every device page pins the module while it exists (`rmmod` reports it in use), so a
+  page an eviction left or such a copy still reads never reaches unloaded code; a CPU access to a page such a copy still
+  reads fails with SIGBUS until the stop is confirmed, rather than faulting again.
 - **Why:** moving such a page makes the kernel invalidate its CPU mapping, and that invalidation waits until the GPU's
   TLB invalidate is confirmed or its DMA is confirmed stopped (`nv_rs_uvm_hmm_invalidate`). The eviction holds
   `nv_rs_uvm_lock`, and at GPU removal the RM API node lock, which that confirmation (`nv_rs_uvm_hmm_gpu_quiesced`)
   needs. Stock has no such page: it unmaps under its own locks and never keeps a translation it could not retire.
-- **Stock's likely reason:** the data of a device page exists only in that GPU's memory.
-- **Suspect it when:** after a GPU fault or a TLB invalidate failure with HMM migration on (`uvm_hmm_migration=1`), a
-  process reads zeros where its data was, or the log has "device pages could not go back to system memory" or "goes
-  with ... device pages not moved back".
+- **Stock's likely reason:** Guess: the data of a device page exists only in that GPU's memory, and a zeroed page lets
+  the device-private pages go so that the GPU can be unregistered. Here a page left on a retired range holds its video
+  memory root until its mapping goes, which the retired range already allows; an explicit fault is chosen over zeros
+  that a process would read as its data.
+- **Suspect it when:** after a GPU fault, a copy failure or a TLB invalidate failure with HMM migration on
+  (`uvm_hmm_migration=1`), a process gets SIGBUS on memory it had prefetched or migrated to a GPU, or the log has
+  "device pages could not go back to system memory" or "goes with ... device pages not moved back". The first is logged
+  at a VA space's end (`nv_rs_uvm_hmm_evict`), the second at a GPU's removal and before a suspend's teardown
+  (`nv_rs_uvm_hmm_gpu_evict`). Neither is an exact count of failed copies: it counts the pages the last pass took and
+  did not move, including those it did not try once the channel refused a copy, and is 1 with no page scanned when the
+  pass could not allocate its arrays; and it leaves out a page whose address is busy (an unconfirmed GPU PTE clear or
+  TLB invalidate, which logs its own mapping error without a page count) and, at a GPU's removal, a page no block holds
+  any more (its VA space ended without it), so the log can stay silent about them. There is no check before a suspend or
+  a removal: the eviction runs inside the teardown, which goes on whatever it leaves. A page left at a VA space's end
+  goes back to system memory when a CPU access copies it while its GPU is there; once its GPU is removed it is not
+  evicted, its next CPU access fails with SIGBUS, and its data is lost. A page left at a GPU's removal fails the same
+  way and keeps its video memory root and module reference until the process unmaps it or exits; a new boot of the GPU
+  brings its fault service back, not those pages.
 - **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_evict`, `nv_rs_uvm_hmm_gpu_evict`,
   `nv_rs_uvm_hmm_page_busy`, `NV_RS_UVM_HMM_EVICT_TRIES`, comment `stock divergence SD-114`);
-  `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_devmem_migrate_to_ram`); `src/nvidia/kernel/rmapi_node.rs`
-  (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
+  `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_devmem_migrate_to_ram`, `nv_rs_hmm_devmem_evict_page`,
+  `nv_rs_hmm_devmem_evict`); test `tests/kernel-module-gate/test_hmm_adapter_copy_failure.py`;
+  `src/nvidia/kernel/rmapi_node.rs` (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
 - **Status:** open.
 
 ### SD-269: a GPU that stops confirming TLB invalidates during its end keeps HMM pages it may still write
@@ -1335,7 +1370,7 @@ Existing entries keep their original numbers.
   `vid_area_ending`, `get_hmm`); `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_hmm_gpu_flushable`).
 - **Status:** open.
 
-### SD-172: `UVM_MIGRATE` over pageable memory runs after the ioctl's locks, and not to a GPU yet
+### SD-172: `UVM_MIGRATE` over pageable memory runs after the ioctl's locks, a page at a time
 - **Stock:** `uvm_api_migrate` (`uvm_migrate.c:839-1066`, open-gpu-kernel-modules 615.71.09) holds the VA space's
   mm (`mmap_lock`) and the VA space lock for the whole call. A range that no VA range covers is
   `UVM_API_RANGE_TYPE_CDMM` (`uvm_policy.c:60-104`) and goes through `uvm_hmm_migrate_ranges` (`uvm_hmm.c:3464-3510`):
@@ -1345,38 +1380,144 @@ Existing entries keep their original numbers.
   dropped.
 - **nvdriver:** the checks under the RM API node lock and `nv_rs_uvm_lock` are stock's; the rest runs after both are
   dropped, with the mm retained (`nv_rs_uvm_hmm_migrate_api`). Three differences:
-  1. With `uvm_hmm_migration=1` and a GPU destination, the pages are not moved: the call checks each VMA as the CPU
-     side does (`nv_rs_hmm_vma_eligible_range`: a PROT_NONE, userfaultfd-armed or `/dev/nvidia-uvm` VMA gives
-     `NV_ERR_INVALID_ADDRESS`), populates nothing (a page already in the GPU's memory stays there) and returns
-     `NV_OK`; each page moves at its first GPU fault (HMM H4c), from whichever GPU faults on it. The semaphore of an
-     asynchronous call is released then, so it signals that the request was accepted, not that the pages are resident
-     on the GPU. A page that `uvm_hmm_must_use_sysmem` keeps in system memory (not anonymous, for example a readable
-     file-backed mapping; COW-shared after `fork()`; `VM_IO`, `VM_PFNMAP`, `VM_MIXEDMAP`, hugetlb or DAX) passes the
-     check and stays in system memory at that fault, where the GPU maps it remotely, as stock's own fault path does.
-     With migration off, or for a VA space initialized with `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`, the
-     destination is the CPU, as stock's with `pageable.migrations_enabled` false (`uvm_migrate.c:984-987`,
-     `:992-995`); such a VA space's GPU faults also leave its pages in system memory (`uvm_hmm_must_use_sysmem`).
+  1. With `uvm_hmm_migration=1` and a GPU destination (HMM H4f-2), the VMAs of the whole span are checked first, as
+     the CPU side does (`nv_rs_hmm_vma_eligible_range`: a PROT_NONE, userfaultfd-armed or `/dev/nvidia-uvm` VMA gives
+     `NV_ERR_INVALID_ADDRESS`); then each 4 KiB page moves on its own (`nv_rs_uvm_hmm_migrate_gpu_page`), where stock
+     moves up to a 2 MiB block per `migrate_vma_setup`. Each page's device page is pre-allocated, then the
+     `mmap_lock` taken again, the VMA checked again, and the page migrated and mapped on the destination GPU as a GPU
+     fault's (HMM H4c, `nv_rs_uvm_hmm_migrate`), read-write and atomic when the VMA is writable, else read-only (stock
+     maps the destination `UVM_PROT_READ_WRITE_ATOMIC` for an unmapped page, `uvm_migrate.c:93-100`). A page that
+     does not move is made resident on the CPU (`nv_rs_hmm_make_resident_cpu` for that page), as stock's
+     `hmm_make_resident_cpu` fallbacks (`uvm_hmm.c:3343-3351`, `:3401-3411`), but without a GPU mapping: the GPU maps
+     it at its first fault there. A page in another GPU's memory is not moved directly but comes back to the CPU this
+     way too, and that copy runs on the channel of the GPU that holds it, as for a CPU access to the page: if it
+     times out, that GPU loses its pageable fault service (below), also when the destination's channel is healthy.
+     A page that moved but whose GPU PTE could not be written (its table missing) ends
+     the call with `NV_ERR_NO_MEMORY`, the page in video memory, as stock's `block_migrate_add_mappings` failure
+     (`uvm_migrate.c:152-197`); one whose PTE was written but whose TLB invalidate was not confirmed ends it with
+     `NV_ERR_RC_ERROR`, as stock's when its mapping's push fails, the PTE retired once an invalidate is confirmed, as
+     a fault's; so does one held by an earlier invalidation whose TLB invalidate was not confirmed, the page in video
+     memory unmapped; so does one that moved after its tree or the GPU's pageable fault service went under the
+     call's locks, without a PTE. One whose block an invalidation entered meanwhile moves unmapped and counts as
+     migrated, as stock's invalidation unmaps it once the migration releases the block lock. A page whose copy fails
+     ends the call
+     with `NV_ERR_RC_ERROR`, or `NV_ERR_TIMEOUT` when it timed out, the page in system memory and the semaphore of an
+     asynchronous call not released; a timeout also withdraws the GPU's pageable fault service (its channel takes no
+     further push until the GPU's next boot builds it again and publishes its fault buffer).
+     The channel is the GPU's one UVM kernel channel, which its replayable fault service pushes on too, so a
+     prefetch's timed-out copy ends that GPU's pageable fault service for every VA space, and nothing restores it
+     before that boot. Stock has no push timeout: it waits for the push as long as it takes, a warning printed each
+     time `uvm_spin_loop` returns `NV_ERR_TIMEOUT_RETRY` (`wait_for_entry_with_spin`, `uvm_tracker.c:301-322`;
+     `uvm_common.c:249-279`), and a channel error there is global: `uvm_channel_check_errors`
+     (`uvm_channel.c:2091-2125`) sets the fatal error of the whole module (`uvm_global_set_fatal_error_impl`,
+     `uvm_global.c:420-438`), which every later wait reports and every open and mmap of `/dev/nvidia-uvm` refuses
+     (`uvm.c:143-149`, `:758-767`) until the module is reloaded (its reset, `uvm_global_reset_fatal_error`, is
+     called only by `uvm_channel_test.c`). nvidia_rs narrows that to the one GPU's pageable fault service, with the
+     GPU's next boot as its recovery; stock has no separate channel for prefetch copies either, and none is added
+     here. That boot restores the service, not the data: the copy back of every VA space's device pages on that GPU
+     needs the same channel, so a CPU access to one fails with SIGBUS from the timeout on, the eviction before the
+     GPU's teardown cannot move them, and restarting the GPU discards every process's data migrated to it (SD-114).
+     Stock loses that data too, on every GPU (lines of the 580.178.04 sources): its own prefetch copies on the same
+     channel pool (`uvm_hmm_migrate_ranges`, `uvm_hmm.c:3446`), and once a channel error has set the module's fatal
+     error every CPU fault on a device page fails before any copy is tried (`devmem_fault_entry`, the `migrate_to_ram`
+     of `uvm_pmm_gpu.c:3204`/`:3219`, reaches `uvm_va_space_cpu_fault`, which returns `VM_FAULT_SIGBUS` for
+     `uvm_global_get_status() != NV_OK`, `uvm_va_space.c:2537-2543`, `:2729-2738`), while the eviction at GPU
+     unregistration fills a page whose copy back fails with zeros (`uvm_hmm_pmm_gpu_evict_pfn`, `uvm_hmm.c:257-262`); a
+     copy that never completes leaves stock's CPU faults on those pages waiting on the channel without end. Neither has
+     a way back to the data, and stock recovers no channel, so none is added here.
+     Another call that finds
+     the service withdrawn so, before its next page or under the locks before a copy (`HMM_TARGET_WITHDRAWN` from
+     `nv_rs_uvm_hmm_migrated_check`: the fault buffer still published, the channel not ready), ends with
+     `NV_ERR_RC_ERROR` as well and does not release its semaphore: its pages not reached have no fault service left
+     to move them, so the call does not report them as accepted. That holds wherever the withdrawal is seen: a call
+     whose destination GPU's service was withdrawn before the ioctl took its target still gets that GPU as its target
+     (`hmm_migrate_tree` tells a withdrawn service from a missing target, which reports `NV_OK`; it does so whatever
+     the tree's state, a quarantined one or one that refuses new maps included) and fails at its first
+     check; when that withdrawal took the system's last pageable fault service, and with it the VA space's pageable
+     access, the ioctl itself returns `NV_ERR_RC_ERROR` for a destination on that GPU
+     (`Backend::pageable_service_withdrawn`, only while the module configuration allows HMM:
+     `Environment::pageable_configured`), where any other refusal of pageable access, `uvm_disable_hmm=1` included,
+     stays `NV_ERR_INVALID_ADDRESS`;
+     and a withdrawal after the last page's check is caught by one more check under the lock the semaphore release runs
+     under, also when the last page was made resident on the CPU at its last try. That check is ordered against the
+     withdrawals made under `nv_rs_uvm_lock` (another pageable `UVM_MIGRATE`'s copy); a CPU fault's copy back of a
+     device page (`migrate_to_ram`, under the RM API node lock) can still withdraw the service between it and the
+     release, so a released semaphore means the request was accepted, not that a fault service is still there for the
+     pages it left behind. The CPU fallback covers more pages
+     than stock's:
+     - a page that `uvm_hmm_must_use_sysmem` keeps in system memory (not anonymous, for example a readable
+       file-backed mapping; COW-shared after `fork()`; `VM_IO`, `VM_PFNMAP`, `VM_MIXEDMAP`, hugetlb or DAX), as
+       stock's;
+     - a system page the destination GPU maps already (H3), and a page another GPU's or file's mapping of which could
+       not be confirmed gone: stock unmaps them and moves the page;
+     - a page whose migration found the RM API node lock or `nv_rs_uvm_lock` busy 100 times, each after the
+       `mmap_lock` went and 1 ms passed: stock waits for its locks. The HMM block mutex
+       (`nv_rs_uvm_hmm_block_mutex`) is not tried: the ioctl waits for it, as stock for its block lock.
+     Other pages stay where they are, nothing populated, each moving at its first GPU fault (the H4f-1 behaviour):
+     - a page without a device page for it (no device memory set up for the GPU, none free, or the RM API lock busy
+       for a new 2 MiB root on the last try): stock's `uvm_va_block_populate_pages_gpu` fails the call instead; a
+       page on the destination GPU already stays there;
+     - the pages not reached once the GPU VA space's page tree went since the ioctl's checks, was unregistered (a tree
+       whose teardown invalidate failed stays until a later one succeeds, and takes no new mapping), was quarantined
+       (its directory unbound by RM, say: it refuses maps until a rebind, as for a fault), or was replaced by a new
+       registration (a tree of another creation generation, even at the same root address), or once the GPU
+       stopped servicing pageable faults otherwise than by a broken channel (its fault buffer unpublished, the GPU
+       gone; `nv_rs_uvm_hmm_migrated_check`, before each page and again under the locks
+       before it is copied): the call stops there with `NV_OK`, the pages before it moved, none after it made resident
+       on the CPU; stock's VA space lock keeps the GPU VA space for the whole call;
+     - the pages not reached once the entry gate is closing for system sleep (SD-39): the call stops with `NV_OK`
+       rather than hold the closer past its 12 s. A fatal signal ends it with `NV_ERR_BUSY_RETRY`, and the VA space's
+       mm file closing with `NV_ERR_INVALID_ADDRESS`; stock checks neither, and moves up to 2 MiB per step.
+     A VA space initialized before any GPU serviced pageable faults has no MMU notifier from `UVM_INITIALIZE`: the
+     ioctl registers it before the `mmap_lock`, as the fault worker does (`nv_rs_uvm_mm_notifier_ensure`, one caller
+     at a time per VA space, the others taking its outcome); if that fails, the VA space stops advertising pageable
+     access and the call fails with `NV_ERR_NO_MEMORY`, its semaphore not released: its pages would have no fault
+     service left to move them. A registration a pending signal
+     interrupted (`-EINTR`) refuses nothing: the call fails with `NV_ERR_BUSY_RETRY`, and the next call or GPU fault
+     registers again. Another call of the same VA space already past its checks fails the same way
+     (`NV_ERR_NO_MEMORY`, no release) when the refusal comes before its final check. Stock registers in
+     `UVM_INITIALIZE` and fails that ioctl instead.
+     The semaphore of an asynchronous call is released after the last page, as stock's after its migration. With
+     migration off, or for a VA space initialized with `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`, the destination
+     is the CPU, as stock's with `pageable.migrations_enabled` false (`uvm_migrate.c:984-987`, `:992-995`); such a VA
+     space's GPU faults also leave its pages in system memory (`uvm_hmm_must_use_sysmem`). That is stock's default:
+     `uvm_disable_sam_migration` is true (`uvm_va_space.c:50`, 615.71.09 to 621.73.03), and `uvm_hmm_migration` is
+     off by default. Observed on the 615.71.09 stock driver (`nvdiag` 26 and 27, `/proc/self/pagemap` after each
+     step): by default 16 MiB of `mmap()` memory stays in system memory after GPU writes, a prefetch to the GPU and a
+     prefetch of untouched memory to the GPU (all 4096 pages); with `uvm_disable_sam_migration=0` all 4096 pages are
+     device-private after each of them, and in system memory again after a prefetch to the CPU. No `AccessedBy` GPU is
+     mapped after the migration (`uvm_va_block_add_mappings_after_migration`): nvidia_rs keeps no HMM policy.
   2. The CPU side populates each VMA as `uvm_populate_pageable_vma` does (`handle_mm_fault`, then
      `get_user_pages_remote`), so a failed page gives that function's status (for example `NV_ERR_NO_MEMORY`) where
      stock's `hmm_range_fault` gives `NV_ERR_INVALID_ADDRESS`.
-  3. Between the checks and the work no UVM lock is held. A semaphore pool freed meanwhile makes the release fail
+  3. Between the checks and the work, and between one page and the next, no UVM lock is held. A semaphore pool freed meanwhile makes the release fail
      with `NV_ERR_INVALID_ADDRESS`, also when the file has allocated another pool at the same address since: the
      release writes only to the pool allocation the checks found (`nv_rs_uvm_file_semaphore_serial`). A VA range
      created over the span meanwhile no longer stops the population (a VMA of `/dev/nvidia-uvm` does: it fails with
-     `NV_ERR_INVALID_ADDRESS`).
+     `NV_ERR_INVALID_ADDRESS`). A VMA unmapped between pages ends the call with that page's status
+     (`NV_ERR_INVALID_ADDRESS`), the pages before it moved.
 - **Why:** the RM API node lock and `nv_rs_uvm_lock` are taken under the `mmap_lock` elsewhere (`mmap`, `munmap`'s
-  `.close`), and a device page's `migrate_to_ram` needs the RM API node lock; the population has to run without them.
-  The GPU destination needs the H4c migration without a fault to answer (HMM H4f-2).
+  `.close`), and a device page's `migrate_to_ram` needs the RM API node lock; the population has to run without them,
+  and the migration only tries them under the `mmap_lock`, as the fault worker's does. The H4c migration it reuses
+  moves one page per call and pre-allocates its device page without the `mmap_lock`.
 - **Stock's likely reason:** its VA space lock is a rwsem below the `mmap_lock` (`uvm_va_space_mm.h`'s lock order).
-- **Suspect it when:** `cudaMemPrefetchAsync` of `malloc()` memory to a GPU leaves the first kernel slow with
-  `uvm_hmm_migration=1`, or a waiter on its semaphore expects the pages on the GPU already; a prefetch to the CPU
+- **Suspect it when:** `cudaMemPrefetchAsync` of `malloc()` memory to a GPU is slow (a page at a time) or leaves
+  pages in system memory under contention with `uvm_hmm_migration=1`, or a waiter on its semaphore expects pages on
+  the GPU that stayed in system memory (success, or a released semaphore, does not prove GPU residency); a prefetch
+  returns `NV_OK` early around a system sleep or a GPU VA space's removal or replacement, or `NV_ERR_RC_ERROR` after a
+  TLB invalidate that timed out; a prefetch to the CPU
   returns `NV_ERR_NO_MEMORY` where stock returns `NV_ERR_INVALID_ADDRESS`; a prefetch races a `cudaFree` of its
   semaphore's pool or a mapping over the same span.
-- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_migrate_api`, comment `stock divergence SD-172`);
-  `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_make_resident_cpu`, `nv_rs_hmm_vma_eligible_range`);
-  `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_semaphore_serial`, `nv_rs_uvm_file_semaphore_release`);
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_migrate_api`, `nv_rs_uvm_hmm_migrate_gpu_range`,
+  `nv_rs_uvm_hmm_migrate_stop`, `nv_rs_uvm_hmm_migrate_gpu_page`, `nv_rs_uvm_mm_notifier_ensure`,
+  `NV_RS_UVM_HMM_MIGRATE_TRIES`, comment `stock divergence SD-172`); `kernel-open/nvidia/entry_gate.c`
+  (`nv_rs_gate_closing`);
+  `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_make_resident_cpu`, `nv_rs_hmm_vma_eligible_range`); test
+  `tests/kernel-module-gate/test_uvm_hmm_migrate_gpu.py`;
+  `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_hmm_migrate_target`, `nv_rs_uvm_hmm_migrated_prepare`,
+  `nv_rs_uvm_hmm_migrated_map`, `nv_rs_uvm_hmm_migrated_check`, `nv_rs_uvm_file_semaphore_serial`, `nv_rs_uvm_file_semaphore_release`);
   `src/nvidia/src/uvm/va_space.rs` (`VaSpace::migrate`).
-- **Status:** open (1 until HMM H4f-2).
+- **Status:** open (the per-page migration and its CPU fallbacks).
 
 ### SD-173: a push on the UVM kernel channel is waited for 4 s, not until it completes
 
@@ -1839,6 +1980,64 @@ Existing entries keep their original numbers.
 - **Code:** `read_gv100_nvlink_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs`; `encode_status_gv100_with_pci` in `src/nvidia/src/gpu/nvlink.rs`.
 - **Status:** open.
 
+### SD-300: `ga10x_nvlink=probe` asks GSP-RM about NVLink without KernelNvlink's StateLoad
+
+- **Stock:** CPU-RM sends the four read-only internal controls as parts of KernelNvlink, on GSP-RM's internal client
+  (`knvlinkExecGspRmRpc`, `kernel_nvlink.c` 580.178.04 :2635). `GET_NVLINK_DEVICE_INFO` (`0x20800a87`) and
+  `GET_IOCTRL_DEVICE_INFO` (`0x20800a8e`) at construction (`knvlinkIsPresent_IMPL`, `kernel_nvlinkstate.c` :257-279);
+  `ARE_LINKS_TRAINED` (`0x20800a90`) for the links its StateLoad enabled, after SYNC, ENABLE_LINKS and the bridge
+  filter (`knvlinkDetectNvswitchProxy_IMPL`, `kernel_nvlink.c` :1360-1380); `GET_LINK_AND_CLOCK_INFO`
+  (`0x20800a93`) only from `GET_NVLINK_STATUS`, for the enabled links and after its own core-library discovery,
+  which can itself bring links to SAFE (`common_nvlinkapi.c` :863-934).
+- **nvdriver:** the GA10x path has no KernelNvlink and sends no NVLink control at all (the default). With
+  `ga10x_nvlink=probe` it sends the four once after GSP-RM is up, `0x20800a90` and `0x20800a93` for every link
+  `0x20800a87` discovered (580 layout: `0x20800a90` for the links below 32, as stock's `KNVLINK_GET_MASK(..., 32)`),
+  with nothing before them, logs the answers and keeps nothing. A failed discovery (`0x20800a87` or any
+  `0x20800a8e`) ends it, as stock then treats KernelNvlink as absent; a refused `0x20800a90` or `0x20800a93` is
+  logged and the next query is still sent.
+- **Why:** to see what GSP-RM reports on a GSP-route GPU when the CPU side has sent it nothing, before any of the
+  StateLoad, training and peer setup steps are written. The probe needs only controls whose stock use is a query.
+- **Stock's likely reason:** guess: stock asks for the state of links it has set up itself, and has no use for a view
+  before that.
+- **Suspect it when:** a GPU booted with `ga10x_nvlink=probe` logs an Xid, a GSP-RM error or a transport error right
+  after the `nvlink probe:` lines (the GSP-RM handlers are closed; that they only read is inferred from their stock
+  use and their headers, not read from the firmware), or a link's state differs between two boots with and without
+  the probe.
+- **Code:** `src/nvidia/src/gpu/nvlink_gsp.rs` (`run_probe`, comment `stock divergence SD-300`),
+  `src/nvidia/kernel/ga10x.rs` (`nvlink_probe`).
+- **Status:** open (opt-in, default off). Not run on hardware.
+
+### SD-301: `ga10x_nvlink=status` answers NVLink CAPS and STATUS from discovery alone
+
+- **Stock:** CPU-RM answers `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS` (`0x20803001`) and `_GET_NVLINK_STATUS`
+  (`0x20803002`) itself, from KernelNvlink (`common_nvlinkapi.c` 580.178.04 :234-347 and :726-985, 620.85.02 :739-998;
+  flags 0x10118 and 0x10108, no ROUTE_TO_PHYSICAL). KernelNvlink exists when GSP-RM answers `GET_NVLINK_DEVICE_INFO`
+  and every IOCTRL's `GET_IOCTRL_DEVICE_INFO` (`knvlinkIsPresent_IMPL`, `kernel_nvlinkstate.c` :257-279). Its StateLoad
+  (:347-560) then SYNCs link masks and VBIOS info with GSP-RM (`0x20803039`) and removes the links the VBIOS, the
+  registry or a hypervisor disabled (`_knvlinkFilterDiscoveredLinks`, :76-104), enables the rest (:511-515), and finds
+  the bridged links through the core library (`knvlinkFilterBridgeLinks_TU102`). STATUS runs the core library's link
+  discovery for the enabled links before it asks GSP-RM `GET_LINK_AND_CLOCK_INFO` (`0x20800a93`, :863-934), and fills
+  each link's far end from what the core library found.
+- **nvdriver:** with `ga10x_nvlink=status`, on GA102-GA107, the boot sends only the two discovery controls and keeps
+  what stock's StateLoad would leave when no link is VBIOS- or registry-disabled: enabled = discovered, bridge-sensable
+  = discovered, no bridged link, L2 off (Linux). CAPS is answered from that without GSP-RM; STATUS sends one
+  `0x20800a93` for the enabled links and reports no far end (not connected, remote link 0xff, remote type NONE). On
+  580 GSP-RM, whose answer has no `nvlpwIdx`/`enabledNvlpwMask`, a 595/620 caller gets each link's index and the
+  enabled links (what stock 620 answered on an RTX 3090 [O]). Without `status`, or when discovery fails, both controls
+  go to GSP-RM as before, which answers every mask zero.
+- **Why:** NVML and `nvidia-smi nvlink` read CAPS bit SUPPORTED and STATUS; GSP-RM's zero answers make them report "Device
+  does not have or support Nvlink" where stock reports four inactive links. The SYNC control writes GSP-RM state and
+  belongs to the StateLoad and training work that is not written yet.
+- **Stock's likely reason:** the SYNC carries the VBIOS and hypervisor link disables to the CPU side; the core-library
+  discovery is what finds a bridge's far end.
+- **Suspect it when:** a GA102 board without NVLink fingers (RTX 3080, 3080 Ti) or a VM with links disabled by the
+  hypervisor shows NVLink links with `status` that stock does not show; a GPU with a bridge reports its links not
+  connected or INIT where stock reports SAFE or ACTIVE with a far end; or CUDA peer setup on such a GPU differs.
+- **Code:** `src/nvidia/src/gpu/nvlink_gsp_ctrl.rs` (`discover`, `encode_caps`, `encode_status`),
+  `src/nvidia/kernel/ga10x.rs` (`nvlink_discover`, `nvlink_status`), `src/nvidia/kernel/gsp_route.rs` (the
+  `0x20803001`/`0x20803002` arms), comments `stock divergence SD-301`.
+- **Status:** open (opt-in, default off). Not run on hardware.
+
 ## Channel preemption
 
 ### SD-3343: GV100 serves only some software methods of the graphics classes, without waiting for the engine
@@ -1975,6 +2174,8 @@ Existing entries keep their original numbers.
   procfs interface nvidia-sleep.sh uses, which nvdriver does not have.
   Once this wait ran out for one GPU, every GPU that closes the gate later in the same attempt refuses too, before it
   is touched. Any other failure of a device that suspends in parallel does not stop them, as in stock.
+  A pageable `UVM_MIGRATE` to a GPU, which moves a page at a time (SD-172), stops at its next page once the gate is
+  closing (`nv_rs_gate_closing`), so it does not hold the closer for longer than one page.
   Opening the control or the UVM node does not wait: the control node is a misc device, and so is the UVM node unless
   it stands in for stock's `nvidia-uvm` (`uvm_sysfs_compat`). A sleeper would hold the kernel's `misc_mtx`, and these
   opens set up host memory only. Stock's nodes have their own major numbers.
@@ -2369,8 +2570,8 @@ Existing entries keep their original numbers.
 - **Status:** open.
 
 ### SD-15: SET_FLIPLOCK_GROUP is refused
-- **Stock:** 580 `SetFlipLockGroup` (`nvkms.c:4753-4840`) validates the request (devices, disps, active heads, modeset ownership) and `nvSetFlipLockGroup` enables hardware fliplock across the requested heads.
-- **nvdriver:** returns `-EINVAL` for every request, with a one-time warning. Stock's own failures are also `-EINVAL`, so only a valid request differs.
+- **Stock:** 580 command 60 validates ownership and active heads, checks channel idleness, and replaces overlapping requests. A request can succeed before a matching hardware lock group exists. The Linux wrapper maps a false dispatch result to `-EPERM`. See the [binary analysis and oracle](../analysis/closed-driver-580/fliplock.md).
+- **nvdriver:** returns `-EINVAL` for every request, with a one-time warning for a non-null address and size 328. Both success and rejection differ from stock.
 - **Why:** nothing in `nvidia_rs_modeset` drives fliplock yet. 620 changed the layout (328 -> 72 bytes), so 620 clients are refused before the handler.
 - **Stock's likely reason:** guess: fliplock keeps multi-head flips from tearing across CRTCs that share a swap group.
 - **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips; dmesg shows "SET_FLIPLOCK_GROUP ... refused" (580 client) or "620 NVKMS cmd 58 (size 72) ... not ported" (620 client; logged once per command).
@@ -2974,7 +3175,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
   kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
   above the BAR1 window when there is a free chunk there, else anywhere in the heap)
-  until two context sets would be placed. After such an object or a free (`spill_after_free`) it gives an empty chunk back
+  until two context sets would be placed. After such an object, a free or a file's close, whose clients are freed
+  (`spill_after_free`), it gives an empty chunk back
   once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
   (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
   `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps
@@ -3647,6 +3849,12 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a GP104 VBIOS uses a non-32-bit, indexed, or VGA virtual-register descriptor in BIT `V` and `gp104_ram_type` returns `NOT_SUPPORTED`.
 - **Code:** `src/nvidia/src/gpu/rom_bit/gp104_ram.rs` (`read_strap`), comment `stock divergence SD-3222`.
 - **Status:** open.
+
+### SD-3368: GP104 startup framebuffer probe omits stock JTAG-asserted diagnostic log
+
+- **Stock:** 580.178.04 `_nv029045rm` logs an assertion (`0x8e`) when `0x1373a0` bit 3 is clear (JTAG asserted) during fuse reads and continues reading the fuse.
+- **nvdriver:** `DevinitIo::jtag_asserted` returns `Ok(())` without emitting a diagnostic note because `DevinitIo` wraps only `LockedGpuRegisters` and carries no `Notes` sink. **Why:** Keeps `DevinitIo` lightweight across all devinit/PMU callers while preserving stock's non-fatal fuse-read continuation. **Stock's likely reason:** Stock logs the assertion through its global `NV_PRINTF`/assertion sink to aid bring-up diagnostics while continuing the fuse read. **Suspect it when:** a GP104 with JTAG asserted boots through `gp104_framebuffer_facts` without logging a `0x8e` diagnostic note.
+- **Code:** `src/nvidia/kernel/devinit_bringup.rs` (`DevinitIo::jtag_asserted`), comment `stock divergence SD-3368`. **Status:** open.
 
 ### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
 
@@ -4730,8 +4938,10 @@ Existing entries keep their original numbers.
   DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. A GV100 posts the event
   from the HOST engine's non-stall interrupt (`0x2100` bit 31), as stock does. Its GR and copy engine interrupts wake
   these listeners too, which stock does not do on a GV100. More than 10,000 interrupts in a row, within a second, that
-  leave PFIFO pending mask it until the next arm, with an error in the log. That is for the whole GPU: one channel that
-  sends the method again before each read-back can stop these events for all programs. On the other GPUs that interrupt
+  leave PFIFO pending mask it until an owner reopen, with an error in the log. A temporary rearm preserves the mask
+  and the count. On success it schedules delivery of saved events even if all non-stall sources are masked. That mask
+  is for the whole GPU: one channel that sends the method again before each read-back can stop these events for all
+  programs. On the other GPUs that interrupt
   is not serviced. A GP102 wakes these listeners from its GR and copy engine interrupts only; on the rest only `0x20800308`
   wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
 - **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.

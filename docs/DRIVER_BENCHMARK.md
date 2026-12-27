@@ -310,7 +310,12 @@ The capture includes the model SHA-256, build and backend, GPU compute
 capability, artifact verification status, and the model load time and CUDA
 model buffer size where llama.cpp reports them. `pp512` measures processing
 a 512-token prompt and `tg128` measures generating 128 tokens. The SHA-256
-of a fixed greedy completion checks text agreement.
+of a fixed greedy completion checks text agreement. The hash excludes
+transcript turn headers and the echoed prompt from `llama-cli` output
+files, or the exact end-of-generation suffix from completion stdout. A
+remaining answer consisting only of `[end of text]` is invalid; the literal
+is preserved as part of other answer text. Older hashes can include the
+framing and may differ for identical answers.
 
 The LLM test is an end-to-end indicator, not a driver micro-benchmark.
 The default workload uses a pinned third-party llama.cpp build and model.

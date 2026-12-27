@@ -1286,6 +1286,65 @@ class LlamaBenchTest(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 llm.parse_llama_bench(json.dumps(rows), 2)
 
+    def test_measure_extracts_only_greedy_output(self):
+        # b13304 cli-context.cpp writes both turns. completion.cpp prints two
+        # final newlines in addition to the optional end-of-generation marker.
+        log = ("load_tensors: offloaded 29/29 layers to GPU\n"
+               "load_tensors:        CUDA0 model buffer size =  1062.00 MiB\n"
+               "llama_perf_context_print:        load time =     250.50 ms")
+        frame = f"User:\n{llm.PROMPT}\n\nAssistant:\n"
+        file_help = "--single-turn\n--output-file FNAME"
+        cases = (
+            ("llama-cli", file_help, frame + "Assistant: answer\n\n", "Assistant: answer", None),
+            ("llama-cli", file_help, "Assistant:\nanswer\n\n", "answer", None),
+            ("llama-cli", file_help, "Assistant:\nanswer [end of text]\n\n\n", "answer [end of text]", None),
+            ("llama-cli", file_help, frame + "[end of text]\n\n", None, "no greedy output"),
+            ("llama-cli", file_help, frame + "\n\n", None, "no greedy output"),
+            ("llama-cli", file_help, f"User:\n{llm.PROMPT}\n\n", None, "no assistant turn"),
+            ("llama-cli", file_help, None, None, "did not write its output file"),
+            ("llama-cli", "--no-conversation", "answer\n", "answer", None),
+            ("llama-cli", "--single-turn", "answer\n", "answer", None),
+            ("llama-cli", "--no-conversation", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-cli", "--no-conversation", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-completion", "", "answer [end of text]\n\n", "answer [end of text]", None),
+            ("llama-completion", "", "[end of text]\n\n", None, "no greedy output"),
+            ("llama-completion", "", "[end of text] [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "\n\n", None, "no greedy output"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "test.gguf"
+            model.touch()
+            for binary, help_text, raw, expected, failure in cases:
+                with self.subTest(binary=binary, help_text=help_text, failure=failure):
+                    runtime = llm.Runtime(Path("llama-bench"), Path(binary), (), llm.TAG, "release")
+                    events = []
+
+                    def command(argv, *, env, gpu):
+                        if "--version" in argv:
+                            return "version: b13304", ""
+                        if argv[0] == runtime.bench:
+                            return json.dumps(self.BENCH_ROWS), log
+                        if "--help" in argv:
+                            return help_text, ""
+                        if "--output-file" in argv:
+                            if raw is not None:
+                                Path(argv[argv.index("--output-file") + 1]).write_text(raw)
+                            return "terminal UI", log
+                        return raw, log
+
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            llm.measure(runtime, "cuda", {"ordinal": 0, "free_bytes": 1 << 40},
+                                        model, 0, {"repetitions": 2}, command, events.append)
+                        self.assertFalse(any("output_sha256" in event for event in events))
+                        self.assertEqual(sum("sample" in event for event in events), 4)
+                    else:
+                        llm.measure(runtime, "cuda", {"ordinal": 0, "free_bytes": 1 << 40},
+                                    model, 0, {"repetitions": 2}, command, events.append)
+                        self.assertIn({"output_sha256": hashlib.sha256(expected.encode()).hexdigest()}, events)
+
     def test_offline_missing_artifact_names_its_url(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(llm, "urlopen") as request:
             with self.assertRaises(llm.Skip) as exc:
