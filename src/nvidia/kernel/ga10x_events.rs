@@ -2836,6 +2836,13 @@ impl Gv100 {
             self.mask.fetch_and(!retry, Ordering::AcqRel);
             self.stuck.fetch_or(retry, Ordering::AcqRel);
         }
+        core::sync::atomic::fence(Ordering::SeqCst); // `on` is visible before `pending` is read
+        if rc == 0 && self.pending.load(Ordering::Relaxed) != 0 {
+            // The interrupt thread gave up on this event because a recovery held the RM API lock and turned the interrupt
+            // off. Its bit in the GPU is acknowledged, so it would wait for another interrupt or another run of the work.
+            // SAFETY: only schedules a work item.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
         rc
     }
 

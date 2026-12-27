@@ -15787,6 +15787,48 @@ mod tests {
         assert_eq!(irq.acknowledged(), Some(0x8000_0000));
     }
 
+    /// A recovery holds the RM API lock and turns the interrupt off while the thread wants to post an event. The next
+    /// arm hands the event to the delayed work, which posts it. Without a waiting event it does not start that work.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_event_that_waits_during_a_recovery_is_posted_after_the_arm() {
+        let irq = Gv100Irq::new(0x8000_0000);
+        let counts = || {
+            let (mut calls, mut slots, mut later) = (0, 0, 0);
+            // SAFETY: the fixture fills the three words.
+            unsafe { fixture_gp102_engine_events_counts(&mut calls, &mut slots, &mut later) };
+            (calls, later)
+        };
+        // SAFETY: calls into the fixture: the list of listeners is not ready, and the lock of the node is taken.
+        unsafe {
+            fixture_gp102_engine_events_set(-16);
+            nv_rs_rmapi_nonstall_fast_invalidate();
+        }
+        assert_eq!(irq.top().0, WAKE_THREAD);
+        // SAFETY: `new` bound the interrupt.
+        unsafe {
+            assert_eq!(nv_rs_irq_quiesce(Gv100Irq::OWNER), 0);
+            fixture_irq_thread();
+        }
+        assert_eq!(counts(), (0, 0));
+        // An arm that fails leaves the event for the next one.
+        FAILED_WRITE.store(0x164, Ordering::Relaxed);
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_irq_arm(Gv100Irq::OWNER) }, -19);
+        FAILED_WRITE.store(0, Ordering::Relaxed);
+        assert_eq!(counts(), (0, 0));
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_irq_arm(Gv100Irq::OWNER) }, 0);
+        assert_eq!(counts(), (0, 1));
+        let mut posted = Vec::new();
+        crate::ga10x_events::retry(|gpu, slots| posted.push((gpu, slots)), &mut []);
+        assert_eq!(posted, [(7, 1 << 28)]);
+        irq.reopen();
+        assert_eq!(counts(), (0, 1));
+        // SAFETY: a call into the fixture.
+        unsafe { fixture_gp102_engine_events_set(0) };
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn gv100_checked_stall_refresh_preserves_sibling_or_leaves_both_masked() {
