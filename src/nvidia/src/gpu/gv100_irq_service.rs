@@ -1205,7 +1205,7 @@ fn drop_failed_pbdma_method(
 pub const fn storm_retry_backoff_step(raw: u32) -> (u32, bool) {
     let (w, b) = (raw as u16, (raw >> 16) as u16);
     let (nw, nb, due) = match (b, w) {
-        (0, _) => (4, 4, false),
+        (0, _) => (3, 4, false),
         (_, 2..) => (w - 1, b, false),
         _ if b >= 30 => (60, 60, true),
         _ => (b * 2, b * 2, true),
@@ -4673,7 +4673,7 @@ mod tests {
         let mut raw = 0;
         for tick in 1..=125 {
             let (next, due) = storm_retry_backoff_step(raw);
-            assert_eq!(due, [5, 13, 29, 61, 121].contains(&tick));
+            assert_eq!(due, [4, 12, 28, 60, 120].contains(&tick));
             raw = next;
         }
         let (f, g) = (PMC_BIT_PFIFO, PMC_BIT_PGRAPH);

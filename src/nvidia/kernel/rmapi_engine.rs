@@ -29199,7 +29199,7 @@ mod tests {
         ctx.sync_from_engine(pci, GPU, 1, part);
         step(5, &mut io); assert_eq!((io.1, io.2, polls().len()), (0, 0, 0));
         register_live_irq_handle(GPU, pci);
-        step(4, &mut io); assert_eq!(io.1, 0);
+        step(3, &mut io); assert_eq!(io.1, 0);
         step(1, &mut io); assert!(io.1 > 0 && io.2 == 0 && polls().is_empty());
         io.0 = 0; step(7, &mut io); assert!(polls().is_empty());
         step(1, &mut io);
