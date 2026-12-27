@@ -432,7 +432,7 @@ mod tests {
                 owner: gpu_owner,
                 address: NonZeroU64::new(BUS_ADDR).unwrap(),
                 role: Role::BusClockFacts,
-                writable: false, // read-only bus region fails validation
+                writable: true,
                 bytes: &mut bus_buf,
             },
             Region {
@@ -477,6 +477,7 @@ mod tests {
         }
 
         // 3. Read-only bus region fails validate_region with INVALID
+        regions[4].writable = false;
         let mut ro_bus = base_inputs(1, false);
         ro_bus.clock.tables[17] = None;
         {
