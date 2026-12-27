@@ -5452,10 +5452,7 @@ fn rollback_authority_requires_the_settled_standard_period_before_any_set() {
                 io.rail_set_mode = None;
                 io.pwm_on_message = Some((period, duty));
                 assert_without_bar2_or_posts(
-                    io,
-                    |io| runtime_pmu_volt_restore_to(io, boot, 750_000, false),
-                    Err(boot),
-                    1,
+                    io, |io| runtime_pmu_volt_restore_to(io, boot, 750_000, false), Err(boot), 1,
                 );
                 assert!(io.set_rpcs.is_empty());
             });
