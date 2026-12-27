@@ -8378,6 +8378,7 @@ fn publish_fan_to_rm(
     // Stock returns what its query returned. Our own codes have no RM meaning, and a reply that
     // is not clean may carry 0 (stock divergence SD-187).
     let error = |code: u32| match code & 0x7fff_ffff {
+        _ if code == pmu_fbq::GENERIC.0 => pmu_fbq::GENERIC,
         0x63 => pmu_fbq::TIMEOUT, // Still no answer to an earlier query.
         code @ 1..0x80 => NvStatus(code),
         _ => pmu_fbq::INVALID_STATE,
@@ -8389,8 +8390,8 @@ fn publish_fan_to_rm(
 }
 
 /// Asks the PMU for the state of the cooler, keeps the answer in the fan session and shows it
-/// in hwmon and to NVML. Without a session there is nothing to ask. Runs once a second, where
-/// stock asks when a client does; its timer poller is off on a GV100 (stock divergence SD-187).
+/// in hwmon and NVML. Without a session there is nothing to ask. Runs once a second, where stock asks
+/// when a client does; its timer poller is off on a GV100 (stock divergence SD-187).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {

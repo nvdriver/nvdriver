@@ -1835,7 +1835,7 @@ fn fan_rpm(io: &mut PmuIo<'_, '_>) -> Option<Result<u32, u32>> {
     let active = live_fan::GENERATION.get().is_some() && fan.as_ref().is_some_and(|fan| fan.report.is_some());
     let want = rpm.filter(|_| active).map(|rpm| match rpm {
         Ok(rpm) => Ok((rpm, 4000, 0x46a)),
-        Err(0x1f) => Err(NvStatus(0x1f)),
+        Err(code @ (0x1f | 0xffff)) => Err(NvStatus(code)),
         Err(0x63 | 0x8000_0065) => Err(NvStatus(0x65)),
         Err(0x40 | 0x84 | 0x85 | 0x8000_0000) => Err(NvStatus(0x40)),
         Err(other) => panic!("{other:#x}"),
@@ -1923,6 +1923,7 @@ fn the_fan_close_clears_the_speed_in_hwmon() {
 fn a_fan_status_answer_that_is_not_clean_gives_no_speed() {
     for (mode, kind, status) in [
         (Mode::Fw(2), 2, 0x1f),
+        (Mode::Fw(0xff), 2, 0xffff),
         (Mode::Unclean(2, 0, 0), 2, 0x8000_0000),
         // A row that the PMU did not write, and one of another type.
         (Mode::Ack, 0, 0x85),
