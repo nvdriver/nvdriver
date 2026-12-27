@@ -279,7 +279,12 @@ mod tests {
             .with_image(|img| img == expected.image())
             .expect("with_image");
         assert!(matches);
-        assert_eq!(gv_a.with_legacy_hal(|_| 42u32), Ok(42));
+        let expected_hal =
+            LegacyHal::gv100(NonZeroU64::new(ns.get() + 0x100).unwrap()).expect("expected hal");
+        assert_eq!(
+            gv_a.with_legacy_hal(|hal| (hal.logical_base(), hal.index())),
+            Ok((expected_hal.logical_base(), expected_hal.index()))
+        );
         assert_eq!(gv_a.method_value(0x68), Ok(0x2f));
         assert_eq!(gv_a.method_value(0x70), Ok(0));
         assert_eq!(gv_a.method_value(0x10), Err(nv_rs_abi::NvStatus::NOT_SUPPORTED));
