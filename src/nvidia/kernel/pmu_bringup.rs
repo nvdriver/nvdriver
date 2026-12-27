@@ -8375,12 +8375,11 @@ fn publish_fan_to_rm(
     let (Some(report), Some(generation)) = (fan.report, generation) else {
         return;
     };
-    // Stock returns what its query returned. Our own codes have no RM meaning, and a reply that
-    // is not clean may carry 0 (stock divergence SD-187).
-    let error = |code: u32| match code & 0x7fff_ffff {
-        _ if code == pmu_fbq::GENERIC.0 => pmu_fbq::GENERIC,
-        0x63 => pmu_fbq::TIMEOUT, // Still no answer to an earlier query.
-        code @ 1..0x80 => NvStatus(code),
+    // Preserve clean RM statuses. Translate pending requests and uncertain timeouts without
+    // trusting the error codes from other uncertain replies (stock divergence SD-187).
+    let error = |code: u32| match code {
+        0x63 | 0x8000_0065 => pmu_fbq::TIMEOUT,
+        1..0x80 | 0xffff => NvStatus(code),
         _ => pmu_fbq::INVALID_STATE,
     };
     let sample = status.map(|cooler| report.status(&cooler)).map_err(error);
