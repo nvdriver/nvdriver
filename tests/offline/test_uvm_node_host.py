@@ -256,11 +256,18 @@ MOCK_HEADERS: dict[str, str] = {
         #define ATOMIC_INIT(i) { (i) }
         static inline int atomic_read(const atomic_t *v) { return READ_ONCE(v->counter); }
         static inline void atomic_set(atomic_t *v, int i) { WRITE_ONCE(v->counter, i); }
+        static inline void atomic_andnot(int i, atomic_t *v) {
+            WRITE_ONCE(v->counter, READ_ONCE(v->counter) & ~i);
+        }
         static inline s64 atomic64_read(const atomic64_t *v) { return READ_ONCE(v->counter); }
         static inline void atomic64_set(atomic64_t *v, s64 i) { WRITE_ONCE(v->counter, i); }
 
         struct mutex { int locked; const char *name; };
         #define DEFINE_MUTEX(x) struct mutex x = { 0, #x }
+        static inline void mutex_init(struct mutex *m) {
+            m->locked = 0;
+            m->name = "init";
+        }
         struct spinlock { int locked; };
         typedef struct spinlock spinlock_t;
         struct rw_semaphore { int readers; int writers; };
@@ -831,6 +838,10 @@ MOCK_HEADERS: dict[str, str] = {
         }
 
         #define wait_event(wq, cond) do { assert(cond); (void)(wq); } while (0)
+        static inline int fatal_signal_pending(struct task_struct *p) {
+            (void)p;
+            return 0;
+        }
 
         #endif
         """
@@ -862,6 +873,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/rwsem.h": '#include "mock_state.h"\n',
     "linux/sched.h": '#include "mock_state.h"\n',
     "linux/sched/mm.h": '#include "mock_state.h"\n',
+    "linux/sched/signal.h": '#include "mock_state.h"\n',
     "linux/sched/task.h": '#include "mock_state.h"\n',
     "linux/seq_file.h": '#include "mock_state.h"\n',
     "linux/spinlock.h": '#include "mock_state.h"\n',
@@ -1109,6 +1121,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.gate_depth--;
         M.gate_exit_calls++;
     }
+    bool nv_rs_gate_closing(void) { return false; }
 
     /* ---- Heap & Pages ---- */
     void *kzalloc(size_t size, gfp_t gfp)
@@ -1816,13 +1829,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
                                      bool mmu_already_cancelled, u32 *ch_out, u32 *tsg_out,
-                                     u32 *diag_out, bool *retry_out)
+                                     u32 *diag_out, bool *stale_out, bool *retry_out)
     {
         (void)gpu_id; (void)inst_ptr; (void)xid_code; (void)mmu_already_cancelled;
         M.rc_recover_calls++;
         *ch_out = 7;
         *tsg_out = 2;
         diag_out[0] = 1;
+        *stale_out = false;
         *retry_out = M.rc_recover_retry;
         return 1;
     }
@@ -1942,14 +1956,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_hmm_register_mm(struct mm_struct *mm)
     {
         (void)mm;
-        assert(M.active_mutex_locks == 0 && M.rmapi_node_locked == 0);
+        assert(M.active_mutex_locks == 1 && M.rmapi_node_locked == 0);
         M.hmm_register_mm_calls++;
         return M.hmm_register_mm_rc;
     }
     int nv_rs_hmm_register_mm_try(struct mm_struct *mm)
     {
         (void)mm;
-        assert(M.active_mutex_locks == 0 && M.rmapi_node_locked == 0);
+        assert(M.active_mutex_locks == 1 && M.rmapi_node_locked == 0);
         M.hmm_register_mm_calls++;
         return M.hmm_register_mm_try_rc;
     }
@@ -2095,6 +2109,27 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     void nv_rs_uvm_hmm_requeue_resolving(void) {}
     bool nv_rs_uvm_hmm_pending(void) { return M.hmm_pending_ret; }
+    bool nv_rs_rmapi_has_ready_cancelled(void) { return false; }
+    void nv_rs_uvm_hmm_migrated_prepare(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address)
+    {
+        (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
+    }
+    u32 nv_rs_uvm_hmm_migrated_map(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address, u64 vid,
+                                   bool writable, struct nv_rs_hmm_pte_slot *slot)
+    {
+        (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address; (void)vid; (void)writable; (void)slot;
+        return 0;
+    }
+    u32 nv_rs_uvm_hmm_migrated_check(void *file, u32 gpu_id, u64 va_space, u64 tree_gen, u64 address)
+    {
+        (void)file; (void)gpu_id; (void)va_space; (void)tree_gen; (void)address;
+        return 0;
+    }
+    bool nv_rs_uvm_hmm_migrate_target(void *file, u32 *gpu_id, u64 *va_space, u64 *tree_gen)
+    {
+        (void)file; (void)gpu_id; (void)va_space; (void)tree_gen;
+        return false;
+    }
 
     /* HMM H4 devmem/migration stubs */
     int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out)
