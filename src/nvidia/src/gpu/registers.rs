@@ -13,6 +13,10 @@ const GENERIC: NvStatus = NvStatus(0xffff);
 pub trait RegisterIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
+    /// Device ID retained by the PCI owner, when available without register I/O.
+    fn pci_device_id(&self) -> Option<u16> {
+        None
+    }
     /// Makes a command-queue update visible to the device before the producer
     /// head register is rung. Hosts backed by non-coherent DMA must override
     /// this; register-only mocks use the no-op default.

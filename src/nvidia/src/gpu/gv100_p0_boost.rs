@@ -922,6 +922,18 @@ impl BoardClockCal {
         targets
     }
 
+    #[inline]
+    const fn rail_gpc_cap(self, rail_uv: u32) -> Option<u16> {
+        match classify_boot_rail_uv(rail_uv) {
+            RailCap::Unknown => None,
+            RailCap::Derated(cap) => Some(cap),
+            RailCap::Nominal => Some(match self.profile.max_gpc_ndiv_for_rail_uv(rail_uv) {
+                Some(cap) => cap,
+                None => BOOT_VOLT_MAX_GPC_NDIV,
+            }),
+        }
+    }
+
     /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets for a caller-selected pre-quantized
     /// `requested` GPC NDIV backed by live rail voltage `uv`, converting the effective capped
     /// master NDIV `g` to its 1x grid level `floor(7500 * g / 1000)` MHz before frequency-domain
@@ -953,13 +965,8 @@ impl BoardClockCal {
         let Some(rail_uv) = uv else {
             return None;
         };
-        let cap = match classify_boot_rail_uv(rail_uv) {
-            RailCap::Unknown => return None,
-            RailCap::Derated(cap) => cap,
-            RailCap::Nominal => match self.profile.max_gpc_ndiv_for_rail_uv(rail_uv) {
-                Some(cap) => cap,
-                None => BOOT_VOLT_MAX_GPC_NDIV,
-            },
+        let Some(cap) = self.rail_gpc_cap(rail_uv) else {
+            return None;
         };
         let capped = if requested < cap { requested } else { cap };
         let g = if capped < MAX_SAFE_GPC_NDIV {
@@ -998,10 +1005,29 @@ fn p0_targets(target_gpc: u16, rail_cap: u16) -> [u16; 4] {
     [xbar, nvd, sys, gpc]
 }
 
+/// Above the boot ceiling, qualify the live rail against our fixed-clock curve
+/// on Quadro GV100 and Tesla V100 PCIe 16 GB (stock divergence SD-200).
+fn p0_live_rail_cap(regs: &impl RegisterIo, pwm0: u32, pwm1: u32, target_ndiv: u16) -> RailCap {
+    if target_ndiv <= BOOT_VOLT_MAX_GPC_NDIV
+        || !matches!(regs.pci_device_id(), Some(0x1dba | 0x1db4))
+    {
+        return classify_boot_rail_cap(pwm0, pwm1);
+    }
+    let Some(reading) = pmu_volt::PwmVoltScale::STANDARD
+        .decode_sample(pwm0, pwm1)
+        .settled()
+    else {
+        return RailCap::Unknown;
+    };
+    BoardClockCal::STANDARD
+        .rail_gpc_cap(reading.rail_uv)
+        .map_or(RailCap::Unknown, RailCap::Derated)
+}
+
 fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
     let pwm0 = rd(regs, VID0_PWM_0);
     let pwm1 = rd(regs, VID0_PWM_1);
-    match classify_boot_rail_cap(pwm0, pwm1) {
+    match p0_live_rail_cap(regs, pwm0, pwm1, target_ndiv) {
         RailCap::Nominal => true,
         RailCap::Derated(cap) => target_ndiv <= cap,
         RailCap::Unknown => false,
@@ -1296,7 +1322,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
     let live_pwm0 = rd(regs, VID0_PWM_0);
     let live_pwm1 = rd(regs, VID0_PWM_1);
-    let live_cap = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
+    let live_cap = match p0_live_rail_cap(regs, live_pwm0, live_pwm1, target_gpc_ndiv) {
         RailCap::Nominal => u16::MAX,
         RailCap::Derated(cap) => cap,
         RailCap::Unknown => {
@@ -1817,6 +1843,7 @@ mod tests {
     struct MockGv100 {
         regs: BTreeMap<u32, u32>,
         fail_read: Option<u32>,
+        device_id: Option<u16>,
     }
 
     impl MockGv100 {
@@ -1836,6 +1863,7 @@ mod tests {
             Self {
                 regs,
                 fail_read: None,
+                device_id: None,
             }
         }
     }
@@ -1999,6 +2027,10 @@ mod tests {
     /// A GV100 on which only the PMU moves the rail: `VID0_PWM_0/1` are PRIV-locked.
     struct Locked(MockGv100);
     impl RegisterIo for Locked {
+        fn pci_device_id(&self) -> Option<u16> {
+            self.0.device_id
+        }
+
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             self.0.read32(offset)
         }
@@ -4088,6 +4120,10 @@ mod tests {
     /// The writes so far, and a register that refuses them.
     struct Written(MockGv100, Vec<(u32, u32)>, u32);
     impl RegisterIo for Written {
+        fn pci_device_id(&self) -> Option<u16> {
+            self.0.device_id
+        }
+
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             self.0.read32(offset)
         }
@@ -5047,6 +5083,56 @@ mod tests {
         let res = thermal_tick_gv100_p0(&mut regs, &mut saved, |_| {});
         assert!(res.is_some());
         assert_eq!(saved.tier, ThermalTier::Full);
+    }
+
+    #[test]
+    fn p0_step_three_caps_to_the_rail_after_an_ignored_vid_write() {
+        for (device, rail_uv, target, expected) in [
+            (0x1dba, 718_750, 190, 172),
+            (0x1db4, 737_500, 190, 172),
+            (0x1db4, 831_250, 190, 189),
+            (0x1dba, 837_500, 190, 190),
+            (0x1dba, 687_500, 190, 142),
+            (0x1db4, 718_750, 172, 172),
+            (0x1db6, 718_750, 190, 190),
+        ] {
+            let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+            gpu.0.device_id = Some(device);
+            gpu.set_rail(rail_uv);
+            let P0BoostStatus::Boosted { saved, .. } = boost_gv100_p0(&mut gpu, target, |_| {})
+            else {
+                panic!("expected a bounded boost");
+            };
+            assert_eq!(saved.cur_gpc_ndiv, expected, "{device:x}, {rail_uv}");
+            assert_eq!(
+                requested(&mut gpu.0),
+                p0_targets(expected, u16::MAX).map(u32::from)
+            );
+        }
+    }
+
+    #[test]
+    fn p0_fabric_retry_checks_live_rail_even_with_cached_duty() {
+        for (duty, supported) in [(0x46, false), (0x56 | VID_PWM_TRIGGER, false), (0x56, true)] {
+            let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+            gpu.0.device_id = Some(0x1dba);
+            let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 190, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            let xbar = NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ;
+            gpu.0.regs.insert(xbar, 0x3020_04ac);
+            gpu.0.regs.insert(VID0_PWM_1, duty);
+            saved.fabric_pending = true;
+            gpu.1.clear();
+            let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(
+                gpu.1.iter().any(|&(addr, _)| addr == xbar),
+                supported,
+                "{duty:#x}"
+            );
+            assert_eq!(saved.fabric_pending, !supported);
+        }
     }
 
     #[test]

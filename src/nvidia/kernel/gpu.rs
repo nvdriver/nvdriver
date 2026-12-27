@@ -1178,7 +1178,6 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
-    #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn device_id(&self) -> Result<u16, i32> {
         self.registers.gpu.device()
     }
@@ -1793,6 +1792,10 @@ impl Drop for LockedGpuRegisters {
     }
 }
 impl nv_rs_core::gpu::registers::RegisterIo for LockedGpuRegisters {
+    fn pci_device_id(&self) -> Option<u16> {
+        self.device_id().ok()
+    }
+
     fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
         self.read(offset).map_err(|_| nv_rs_abi::NvStatus(0xffff))
     }

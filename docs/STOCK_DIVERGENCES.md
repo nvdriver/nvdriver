@@ -588,7 +588,10 @@ Existing entries keep their original numbers.
   makes it go away. Until this change XBAR, SYS and NVD ran at 1380, 1410 and 1350 MHz at every GPC clock. By their
   curves 1410 MHz SYS needs 812.5 to 843.75 mV on these three cards, and owners of other V100 PCIe cards reported wrong
   data with those clocks (#689, #1838, #2124). A card that draws more power than under stock at the same clock points
-  here too.
+  here too. Above 1290 MHz, PCI IDs `10de:1dba` (Quadro GV100) and `10de:1db4` (Tesla V100 PCIe 16 GB) require a
+  settled live PWM reading. This device-ID check also covers the TITAN V JHH Special Edition subsystem
+  (`10de:12eb` under `1dba`). The `Standard` open-loop curve caps the GPC target before fabric scaling.
+  Callers that use the separate workstation profile select it independently.
 - **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`fabric_ndiv_for_gpc`, `vid_duty_for_ndiv`) and
   `src/nvidia/src/gpu/pmu_volt.rs` (`target_volt_uv_for_ndiv`); comment `stock divergence SD-200` at `P0_XBAR_NDIV` and
   at the two voltage functions.
