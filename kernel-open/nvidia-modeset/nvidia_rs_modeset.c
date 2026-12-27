@@ -10543,6 +10543,18 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		return -EIO;
 	}
 
+	/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0,
+	 * nor allow primary_dma_addr + fb_offset to wrap modulo 2^64.
+	 * Video memory offset 0 is a valid address. */
+	if (have_surface && dev->caps.window_channel_class >= 0xc97eU &&
+	    !(commit->primary_mem && commit->primary_mem->is_vidmem) &&
+	    (commit->primary_dma_addr == 0ULL ||
+	     commit->primary_dma_addr > U64_MAX - (u64)commit->fb_offset)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u flip not programmed: invalid sysmem address\n",
+				    head);
+		return -EIO;
+	}
+
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
 	 * split from a Window update that times out with -EBUSY. */
 	if ((will_flip || win_off) &&
@@ -10974,11 +10986,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
 
-		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0.
-		 * Video memory offset 0 is a valid address. */
-		if (dev->caps.window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL)
-			goto out_cursor_imm;
-
 		if (is_bl) {
 			storage = surf.log2_gobs_y & 0xfU;
 		} else {
@@ -11056,7 +11063,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
-out_cursor_imm:
 	if (commit->cursor_mem && dev->cursor_ready[head] &&
 	    dev->caps.cursor_channel_class != 0)
 		kms_hw_cursor_imm_move(dev, head, commit->cursor_x, commit->cursor_y);

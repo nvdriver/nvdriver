@@ -60,6 +60,9 @@ typedef int32_t s32;
 typedef uint64_t u64;
 
 #define __iomem
+#ifndef U64_MAX
+#define U64_MAX (~0ULL)
+#endif
 #define BIT(n) (1U << (n))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
