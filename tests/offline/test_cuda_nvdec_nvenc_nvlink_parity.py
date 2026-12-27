@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools" / "cuda_nvdec_nvenc_nvlink_parity.c"
 
 STUB_C = r"""
+#define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -95,14 +96,17 @@ static int g_ctl_open = 0, g_ctl_close = 0;
 static int g_cuvid_create_calls = 0, g_cuvid_lock_destroy_calls = 0;
 static int g_ctx_destroyed = 0;
 static int g_cuda_closed_after_ctx = 0;
+static int g_closed_cuda = 0, g_closed_cuvid = 0, g_closed_nvenc = 0;
+static int g_used_after_close = 0;
 
 static void emit_summary(void) {
     fprintf(stderr,
             "STUB_SUMMARY cuda=%d/%d cuvid=%d/%d nvenc=%d/%d ctl=%d/%d "
-            "cuvid_create=%d cuvid_lock_destroy=%d cuda_closed_after_ctx=%d\n",
+            "cuvid_create=%d cuvid_lock_destroy=%d cuda_closed_after_ctx=%d used_after_close=%d\n",
             g_open_cuda, g_close_cuda, g_open_cuvid, g_close_cuvid,
             g_open_nvenc, g_close_nvenc, g_ctl_open, g_ctl_close,
-            g_cuvid_create_calls, g_cuvid_lock_destroy_calls, g_cuda_closed_after_ctx);
+            g_cuvid_create_calls, g_cuvid_lock_destroy_calls, g_cuda_closed_after_ctx,
+            g_used_after_close);
 }
 
 void *__real_dlopen(const char *filename, int flags);
@@ -120,14 +124,17 @@ void *__wrap_dlopen(const char *filename, int flags) {
     }
     if (filename && strstr(filename, "libcuda")) {
         g_open_cuda++;
+        g_closed_cuda = 0;
         return &g_h_cuda;
     }
     if (filename && strstr(filename, "libnvcuvid")) {
         g_open_cuvid++;
+        g_closed_cuvid = 0;
         return &g_h_cuvid;
     }
     if (filename && strstr(filename, "libnvidia-encode")) {
         g_open_nvenc++;
+        g_closed_nvenc = 0;
         return &g_h_nvenc;
     }
     return __real_dlopen(filename, flags);
@@ -136,15 +143,18 @@ void *__wrap_dlopen(const char *filename, int flags) {
 int __wrap_dlclose(void *handle) {
     if (handle == &g_h_cuda) {
         g_close_cuda++;
+        g_closed_cuda = 1;
         if (g_ctx_destroyed) g_cuda_closed_after_ctx = 1;
         return 0;
     }
     if (handle == &g_h_cuvid) {
         g_close_cuvid++;
+        g_closed_cuvid = 1;
         return 0;
     }
     if (handle == &g_h_nvenc) {
         g_close_nvenc++;
+        g_closed_nvenc = 1;
         return 0;
     }
     return __real_dlclose(handle);
@@ -152,11 +162,17 @@ int __wrap_dlclose(void *handle) {
 
 void *__wrap_dlsym(void *handle, const char *symbol) {
     if (handle == &g_h_cuda) {
+        if (g_closed_cuda) g_used_after_close++;
         const char *missing = getenv("MISSING_CUDA_SYM");
         if (missing && strcmp(missing, symbol) == 0) return NULL;
         return __real_dlsym(RTLD_DEFAULT, symbol);
     }
-    if (handle == &g_h_cuvid || handle == &g_h_nvenc) {
+    if (handle == &g_h_cuvid) {
+        if (g_closed_cuvid) g_used_after_close++;
+        return __real_dlsym(RTLD_DEFAULT, symbol);
+    }
+    if (handle == &g_h_nvenc) {
+        if (g_closed_nvenc) g_used_after_close++;
         return __real_dlsym(RTLD_DEFAULT, symbol);
     }
     return __real_dlsym(handle, symbol);
@@ -221,29 +237,42 @@ int __wrap_ioctl(int fd, unsigned long req, ...) {
 /* CUDA mocks */
 CUresult cuInit(unsigned int flags) {
     (void)flags;
+    if (g_closed_cuda) g_used_after_close++;
     return getenv("FAIL_CUDA_INIT") ? 100 : 0;
 }
-CUresult cuDeviceGet(CUdevice *dev, int ordinal) { *dev = ordinal; return 0; }
+CUresult cuDeviceGet(CUdevice *dev, int ordinal) {
+    if (g_closed_cuda) g_used_after_close++;
+    *dev = ordinal;
+    return 0;
+}
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     (void)dev;
+    if (g_closed_cuda) g_used_after_close++;
     snprintf(name, (size_t)len, "Mock V100");
     return 0;
 }
 CUresult cuCtxCreate_v2(CUcontext *ctx, unsigned int flags, CUdevice dev) {
     (void)flags; (void)dev;
+    if (g_closed_cuda) g_used_after_close++;
     *ctx = (void *)(uintptr_t)0x1000u;
     return 0;
 }
 CUresult cuCtxDestroy_v2(CUcontext ctx) {
     (void)ctx;
+    if (g_closed_cuda) g_used_after_close++;
     g_ctx_destroyed = 1;
     return getenv("FAIL_CTX_DESTROY") ? 709 : 0;
 }
 
 /* CUVID mocks */
-CUresult cuvidGetDecoderCaps(void *caps) { (void)caps; return 0; }
+CUresult cuvidGetDecoderCaps(void *caps) {
+    (void)caps;
+    if (g_closed_cuvid) g_used_after_close++;
+    return 0;
+}
 CUresult cuvidCtxLockCreate(CUvideoctxlock *lock, CUcontext ctx) {
     (void)ctx;
+    if (g_closed_cuvid) g_used_after_close++;
     if (getenv("NULL_CUVID_LOCK")) {
         *lock = NULL;
         return 0;
@@ -253,33 +282,39 @@ CUresult cuvidCtxLockCreate(CUvideoctxlock *lock, CUcontext ctx) {
 }
 CUresult cuvidCtxLockDestroy(CUvideoctxlock lock) {
     (void)lock;
+    if (g_closed_cuvid) g_used_after_close++;
     g_cuvid_lock_destroy_calls++;
     return 0;
 }
 CUresult cuvidCreateDecoder(CUvideodecoder *dec, void *dci) {
     (void)dci;
+    if (g_closed_cuvid) g_used_after_close++;
     g_cuvid_create_calls++;
     *dec = (void *)(uintptr_t)0x3000u;
     return 0;
 }
 CUresult cuvidDestroyDecoder(CUvideodecoder dec) {
     (void)dec;
+    if (g_closed_cuvid) g_used_after_close++;
     return getenv("FAIL_CUVID_DESTROY") ? 701 : 0;
 }
 
 /* NVENC mocks */
 static NVENCSTATUS mock_open_session(void *params, void **enc) {
     (void)params;
+    if (g_closed_nvenc) g_used_after_close++;
     *enc = (void *)(uintptr_t)0x4000u;
     return 0;
 }
 static NVENCSTATUS mock_guid_count(void *enc, uint32_t *cnt) {
     (void)enc;
+    if (g_closed_nvenc) g_used_after_close++;
     *cnt = 1;
     return 0;
 }
 static NVENCSTATUS mock_guids(void *enc, NV_GUID *guids, uint32_t sz, uint32_t *out) {
     (void)enc;
+    if (g_closed_nvenc) g_used_after_close++;
     if (sz < 1) return 8;
     guids[0] = MOCK_GUID_H264;
     *out = 1;
@@ -287,15 +322,22 @@ static NVENCSTATUS mock_guids(void *enc, NV_GUID *guids, uint32_t sz, uint32_t *
 }
 static NVENCSTATUS mock_caps(void *enc, NV_GUID guid, void *cp, int *val) {
     (void)enc; (void)guid; (void)cp;
+    if (g_closed_nvenc) g_used_after_close++;
     *val = 4096;
     return 0;
 }
 static NVENCSTATUS mock_destroy(void *enc) {
     (void)enc;
+    if (g_closed_nvenc) g_used_after_close++;
     return getenv("FAIL_NVENC_DESTROY") ? 12u : 0u;
 }
-NVENCSTATUS NvEncodeAPIGetMaxSupportedVersion(uint32_t *ver) { *ver = (12u << 4) | 2u; return 0; }
+NVENCSTATUS NvEncodeAPIGetMaxSupportedVersion(uint32_t *ver) {
+    if (g_closed_nvenc) g_used_after_close++;
+    *ver = (12u << 4) | 2u;
+    return 0;
+}
 NVENCSTATUS NvEncodeAPICreateInstance(NV_ENCODE_API_FUNCTION_LIST_LOCAL *fl) {
+    if (g_closed_nvenc) g_used_after_close++;
     fl->fn[1] = (void *)mock_guid_count;
     fl->fn[4] = (void *)mock_guids;
     fl->fn[7] = (void *)mock_caps;
@@ -386,17 +428,22 @@ class CudaNvdecNvencNvlinkParityTests(unittest.TestCase):
         self.assertEqual(summary["nvenc"], "1/1")
         self.assertEqual(summary["ctl"], "1/1")
         self.assertEqual(summary["cuda_closed_after_ctx"], "1")
+        self.assertEqual(summary["used_after_close"], "0")
 
     def test_early_exits_dlclose_libcuda(self) -> None:
         res_sym = self._run({"MISSING_CUDA_SYM": "cuCtxDestroy_v2"})
         self.assertEqual(res_sym.returncode, 1)
         self.assertEqual(json.loads(res_sym.stdout)["error"], "missing_cuda_symbols")
-        self.assertEqual(_parse_summary(res_sym.stderr)["cuda"], "1/1")
+        summary_sym = _parse_summary(res_sym.stderr)
+        self.assertEqual(summary_sym["cuda"], "1/1")
+        self.assertEqual(summary_sym["used_after_close"], "0")
 
         res_init = self._run({"FAIL_CUDA_INIT": "1"})
         self.assertEqual(res_init.returncode, 1)
         self.assertEqual(json.loads(res_init.stdout)["error"], "cuda_init_failed")
-        self.assertEqual(_parse_summary(res_init.stderr)["cuda"], "1/1")
+        summary_init = _parse_summary(res_init.stderr)
+        self.assertEqual(summary_init["cuda"], "1/1")
+        self.assertEqual(summary_init["used_after_close"], "0")
 
     def test_null_cuvid_lock_skips_decoder_and_fails_closed(self) -> None:
         res = self._run({"NULL_CUVID_LOCK": "1"})
@@ -411,18 +458,29 @@ class CudaNvdecNvencNvlinkParityTests(unittest.TestCase):
         self.assertEqual(summary["cuvid"], "1/1")
         self.assertEqual(summary["nvenc"], "1/1")
         self.assertEqual(summary["cuda"], "1/1")
+        self.assertEqual(summary["used_after_close"], "0")
 
     def test_teardown_failures_fail_passed_and_still_close_handles(self) -> None:
         for env_var in ("FAIL_CUVID_DESTROY", "FAIL_NVENC_DESTROY", "FAIL_RM_FREE", "FAIL_CTX_DESTROY"):
             with self.subTest(env_var=env_var):
                 res = self._run({env_var: "1"})
                 self.assertEqual(res.returncode, 1)
-                self.assertFalse(json.loads(res.stdout)["passed"])
+                report = json.loads(res.stdout)
+                self.assertFalse(report["passed"])
+                expected = {
+                    "FAIL_CTX_DESTROY": (report["ctx_destroy_rc"], 709),
+                    "FAIL_RM_FREE": (report["rm_free_rc"], 0x25),
+                    "FAIL_CUVID_DESTROY": (report["nvdec"]["destroy_rc"], 701),
+                    "FAIL_NVENC_DESTROY": (report["nvenc"]["destroy_rc"], 12),
+                }
+                actual, want = expected[env_var]
+                self.assertEqual(actual, want)
                 summary = _parse_summary(res.stderr)
                 self.assertEqual(summary["cuda"], "1/1")
                 self.assertEqual(summary["cuvid"], "1/1")
                 self.assertEqual(summary["nvenc"], "1/1")
                 self.assertEqual(summary["ctl"], "1/1")
+                self.assertEqual(summary["used_after_close"], "0")
 
 
 if __name__ == "__main__":
