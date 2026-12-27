@@ -2580,10 +2580,19 @@ impl LiveEngine {
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
             .leaving_pfifo(self.channel_intr_bit());
-        let _ = StormGuardedServicer::mask_all(self);
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
-        let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
+        if StormGuardedServicer::mask_all(self).is_err()
+            || servicer
+                .service_with_sink(self, &mut outcome, batch, false)
+                .is_err()
+        {
+            (servicer.stuck_mask, servicer.active_mask) =
+                (servicer.stuck_mask | servicer.active_mask, 0);
+        }
+        if servicer.stuck_mask != 0 || servicer.active_mask == 0 {
+            let _ = StormGuardedServicer::mask_stall(self, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        }
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -15771,6 +15780,49 @@ mod tests {
         assert_eq!(irq.acknowledged(), Some(0x8000_0000));
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_checked_stall_refresh_preserves_sibling_or_leaves_both_masked() {
+        let (mock, mut eng) = (MockPraminGuard::install(), LiveEngine::new());
+        let slot = MAX_LIVE_GPUS - 1;
+        let ctx = &LIVE_IRQ_CONTEXTS[slot];
+        (eng.active, eng.gpu_id, eng.pci, eng.irq_ctx_slot) = (true, 0x51a0, mock.pci(), slot as u8);
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        let mut batch = FatalFaultBatch::new(eng.gpu_id);
+        let (both, set_reg) = (PMC_BIT_PFIFO | PMC_BIT_PGRAPH, u64::from(PMC_INTR_EN_SET_0));
+        LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
+        for (pmc, fail, gr) in [
+            (PMC_BIT_PFIFO, None, 0),
+            (0, Some(0x184), 0),
+            (0, Some(set_reg), 0),
+            (PMC_BIT_PGRAPH, None, 0xbadf_130a),
+            (0, None, u32::MAX),
+        ] {
+            mock.with(|m| {
+                m.reg_writes.clear();
+                m.fail_reg_writes.clear();
+                m.plain_regs.insert(u64::from(PMC_INTR_0), pmc);
+                m.plain_regs.insert(0x2100, PFIFO_INTR_0_CHANNEL_INTR | u32::from(pmc == PMC_BIT_PFIFO));
+                m.plain_regs.insert(0x40_0100, gr);
+                m.fail_reg_writes.extend(fail);
+            });
+            eng.refresh_pgraph_irq_servicer(false, &mut batch);
+            let stuck = if fail.is_some() { both } else { pmc };
+            assert_eq!((ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire)), (both & !stuck, stuck));
+            assert_eq!(ctx.pfifo_left.load(Ordering::Acquire), PFIFO_INTR_0_CHANNEL_INTR);
+            assert_eq!(mock_writes_to(0x184).len(), 1);
+            assert!(mock_writes_to(0x2100).iter().all(|value| value & PFIFO_INTR_0_CHANNEL_INTR == 0));
+            assert!(mock_writes_to(0x40_0100).is_empty() && mock_writes_to(0x40_0500).is_empty());
+            assert_eq!(!mock_writes_to(set_reg).is_empty(), fail == Some(set_reg) || stuck == 0);
+            if fail.is_some() {
+                // SAFETY: The static context has no active sources and cannot issue MMIO.
+                assert_eq!(unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) }, -5);
+            }
+        }
+        LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+        eng.disarm_pgraph_irq();
+    }
+
     /// The stall service in the interrupt thread and the polled acknowledgements of a GV100 leave bit 31 to the
     /// non-stall interrupt. Stock's stall service (`_nv028265rm`, `0x2100` all ones, `0x2140` = `0x7fffffff`) does
     /// not write it.
@@ -18147,7 +18199,7 @@ mod tests {
         for (path, word) in TRAP_PATHS.into_iter().flat_map(|p| [(p, u32::MAX), (p, 0xbadf_1100)]) {
             let run = |trap, bad: (u64, u32)| {
                 let (wrote, noted) = trapped_sw_method(path, trap, &[bad]);
-                assert_eq!(noted, path == TrapPath::InterruptThread, "{path:?} {trap:x?} {bad:x?}");
+                assert_eq!(noted, path == TrapPath::InterruptThread && bad.0 != 0x40_0100, "{path:?} {trap:x?} {bad:x?}");
                 wrote
             };
             let compute = (0xc3c0, 0x0238, 0);
