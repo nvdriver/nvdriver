@@ -5464,9 +5464,8 @@ fn rollback_authority_requires_the_settled_standard_period_before_any_set() {
 
 #[test]
 fn startup_and_runtime_set_require_an_authorized_rollback_profile() {
-    for (standard, load_period, live_period) in [
-        (true, 160, 160), (false, 160, 160), (true, 80, 160), (true, 160, 80),
-    ] {
+    let profiles = [(true, 160, 160), (false, 160, 160), (true, 80, 160), (true, 160, 80)];
+    for (standard, load_period, live_period) in profiles {
         let may_set = standard && load_period == 160 && live_period == 160;
         runtime_case(700_000, |io| {
             io.state.vbios_standard_pwm.replace(standard);
@@ -5474,9 +5473,7 @@ fn startup_and_runtime_set_require_an_authorized_rollback_profile() {
             io.set_synced_uv(700_000);
             io.pwm_period_on_volt_load = (load_period != live_period).then_some(live_period);
             let started = runtime_pmu_volt_init_and_scale(io, 750_000, None);
-            assert!(started.loaded && io.pwm_period_on_volt_load.is_none());
-            assert_eq!(started.raised, may_set);
-            assert_eq!(io.set_rpcs.is_empty(), !started.raised);
+            assert_eq!((started.loaded, io.pwm_period_on_volt_load, started.raised, io.set_rpcs.is_empty()), (true, None, may_set, !may_set));
         });
         runtime_case(700_000, |io| {
             io.state.vbios_standard_pwm.replace(standard);
@@ -5485,8 +5482,11 @@ fn startup_and_runtime_set_require_an_authorized_rollback_profile() {
             assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
             io.registers.pwm0.set(live_period);
             io.set_synced_uv(700_000);
-            for (uv, up) in [(750_000, true), (650_000, false)] { runtime_pmu_volt_ask(io, 0, None, uv, up); }
-            assert_eq!(io.set_rpcs.is_empty(), !may_set, "{standard} {load_period} {live_period}");
+            for (target, raise_only) in [(750_000, true), (650_000, false)] {
+                let before = io.set_rpcs.len();
+                runtime_pmu_volt_ask(io, 0, None, target, raise_only);
+                assert_eq!(io.set_rpcs.len() > before, may_set, "{standard} {load_period} {live_period} -> {target}");
+            }
         });
     }
 }
