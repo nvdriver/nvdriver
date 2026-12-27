@@ -1153,6 +1153,21 @@ pub(crate) fn recheck_parked_stall(pci: *mut c_void) {
     }
 }
 
+/// Sets the owned non-stall bits again. The PGRAPH servicer of the LiveEngine masks both PMC banks
+/// (`mask_all`) on its own path, and these events have an IRQ owner that it does not re-run.
+pub(crate) fn reassert_nonstall(pci: *mut c_void) {
+    let lock = EventsLock::acquire();
+    let Some(idx) = find_idx_locked(&lock, pci) else {
+        return;
+    };
+    // SAFETY: `lock` is held and `idx < MAX_GP102`.
+    let e = unsafe { entry_mut(&lock, idx) };
+    // `on` is false while this owner's own handler runs; its unmask writes the bits then.
+    if e.on && !e.lost && e.nonstall != 0 {
+        Io::new(e.pci).wr(ns::PMC_INTR_EN_SET_NONSTALL, e.nonstall);
+    }
+}
+
 /// Deferred retry called under `nv_rs_rmapi_lock` from `ga10x_events::retry`.
 ///
 /// Because the caller (`nv_rs_gpu_events_retry`) already holds `nv_rs_rmapi_lock`, `post_now`
@@ -1226,7 +1241,7 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     unsafe extern "C" {
@@ -1324,6 +1339,24 @@ mod tests {
         io.wr(ns::PTOP_DEVICE_INFO + 20, enum_intr(22));
         io.wr(ns::PTOP_DEVICE_INFO + 24, 0);
         assert!(!io.failed);
+    }
+
+    /// The non-stall enable word of the fake BAR0, after `write` when one is given.
+    pub(crate) fn nonstall_enables(pci: *mut c_void, write: Option<u32>) -> u32 {
+        let mut io = Io::new(pci);
+        if let Some(value) = write {
+            io.wr(ns::PMC_INTR_EN_SET_NONSTALL, value);
+        }
+        io.rd(ns::PMC_INTR_EN_SET_NONSTALL)
+    }
+
+    /// Runs `check` with the events of a fresh GP102 started, with the adapter and its non-stall bits.
+    pub(crate) fn with_started_events(check: impl FnOnce(*mut c_void, u32)) {
+        let f = TestFixture::new(7, mode::NONSTALL, 0, 0, 0);
+        program_valid_ptop(f.pci);
+        start(f.pci, &mut |op| op());
+        check(f.pci, (1 << 12) | (1 << 22));
+        assert_eq!(stop(f.pci, false, &mut |op| op()), Ok(()));
     }
 
     #[test]

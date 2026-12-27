@@ -2452,6 +2452,8 @@ impl LiveEngine {
         } else {
             servicer.thread_service(self).is_ok()
         };
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gp102_events::reassert_nonstall(self.pci);
         self.irq_servicer = servicer;
         if servicer.active_mask != 0 && (servicer.stuck_mask == 0 || masked && drained) {
             let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
@@ -2585,6 +2587,8 @@ impl LiveEngine {
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
+        #[cfg(not(nv_rs_edu_guest))]
+        crate::gp102_events::reassert_nonstall(self.pci);
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -14948,16 +14952,41 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
+        static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, _inst_ptr: u64) {}
 
-    static LIVE_PCI_IRQ: AtomicBool = AtomicBool::new(false);
+    /// #2037: recovery runs the PGRAPH servicer again, which masks both PMC banks; the GP102 non-stall
+    /// events must be enabled afterwards or each fence wait of GL, Vulkan and CUDA runs into its timeout.
+    #[test]
+    fn pgraph_servicer_leaves_gp102_nonstall_events_enabled() {
+        use crate::gp102_events::tests::{nonstall_enables, with_started_events};
+        with_started_events(|pci, mask| {
+            let _mmio = MockPraminGuard::install_for(pci);
+            let mut eng = LiveEngine::new();
+            eng.pci = pci;
+            eng.active = true;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+            LIVE_PCI_IRQ.set(true);
+            for refresh in [false, true] {
+                // the events own a fake BAR0 without a set/clear pair: model the clear of `mask_all`
+                nonstall_enables(pci, Some(0));
+                if refresh {
+                    eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(0));
+                } else {
+                    eng.arm_pgraph_irq();
+                }
+                assert_eq!(nonstall_enables(pci, None), mask, "refresh={refresh}");
+            }
+            LIVE_PCI_IRQ.set(false);
+        });
+    }
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        LIVE_PCI_IRQ.load(Ordering::Relaxed)
+        LIVE_PCI_IRQ.get()
     }
 
     #[unsafe(no_mangle)]
@@ -15857,14 +15886,14 @@ mod tests {
             irq.pfifo(|p| p.pending = 0x8000_0001);
             eng.clear_pfifo_pbdma_intrs();
             assert_eq!(irq.pfifo(|p| p.pending), left);
-            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
+            LIVE_PCI_IRQ.set(true);
             // The service at the start of the interrupt, which later interrupts take over, and after a storm.
             irq.pfifo(|p| p.pending = 0x8000_0001);
             eng.arm_pgraph_irq();
             assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
             irq.pfifo(|p| p.pending = 0x8000_0001);
             eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(7));
-            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+            LIVE_PCI_IRQ.set(false);
             assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
             irq.pfifo(|p| p.pending = 0x8000_0001);
             let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, None);
@@ -15963,7 +15992,7 @@ mod tests {
             for _ in 0..2 { events::retry(|gpu, slots| delivered.push((gpu, slots)), &mut []); }
             delivered
         };
-        LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
+        LIVE_PCI_IRQ.set(true);
         for (path, generation) in [(Path::Poll, 1), (Path::ResetReplay, 1), (Path::Recovery, 1),
             (Path::EngineMiss, 1), (Path::Standalone, 1), (Path::Recovery, 2), (Path::ResetReplay, 2)] {
             for (sticky, gr_off) in [(0, false), (10_000, false), (10_001, false), (10_001, true)] {
@@ -16066,7 +16095,7 @@ mod tests {
                 eng.pci = core::ptr::null_mut();
             }
         }
-        LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+        LIVE_PCI_IRQ.set(false);
     }
     struct MockPraminGuard(*mut c_void);
 
