@@ -6,10 +6,16 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+from build_parity_ledger import strip_rust_comments  # noqa: E402
+from check_drm_ioctl_abi import strip_c_comments  # noqa: E402
+
 UVM_EXPORTS_C = REPO_ROOT / "kernel-open/nvidia/uvm_iface_exports.c"
 UVM_FFI_RS = REPO_ROOT / "src/nvidia/kernel/uvm_interface_ffi.rs"
 NVIDIA_MAKEFILE = REPO_ROOT / "src/nvidia/Makefile"
@@ -91,6 +97,25 @@ def uvm_keep_symbols(makefile: str) -> set[str]:
 
 
 class UvmIfaceExportsTests(unittest.TestCase):
+    def test_commented_declaration_or_export_breaks_parity(self):
+        read_text = Path.read_text
+        mutations = (
+            (UVM_EXPORTS_C, "EXPORT_SYMBOL(nv_rs_uvm_iface_register_gpu);", "// {}"),
+            (UVM_EXPORTS_C, "extern u32 nv_rs_uvm_iface_register_gpu", "/* {} */"),
+            (UVM_FFI_RS, 'pub unsafe extern "C" fn nv_rs_uvm_iface_register_gpu(', "/* /* nested */ {} */"),
+        )
+        for path, target, comment in mutations:
+            with self.subTest(target=target):
+                original = read_text(path, encoding="utf-8")
+                line = next(line for line in original.splitlines() if line.startswith(target))
+                mutated = original.replace(line, comment.format(line), 1)
+
+                def read_mutated(file, **kwargs):
+                    return mutated if file == path else read_text(file, **kwargs)
+
+                with patch.object(Path, "read_text", read_mutated), self.assertRaisesRegex(AssertionError, "diverged"):
+                    self.test_uvm_iface_symbol_parity_across_c_rust_and_makefile()
+
     def test_only_active_linker_keep_entries_count(self):
         sample = (
             "# $(foreach name,uvm_iface_commented,-u nv_rs_$(name))\n"
@@ -101,8 +126,8 @@ class UvmIfaceExportsTests(unittest.TestCase):
         self.assertEqual(uvm_keep_symbols(sample), {"nv_rs_uvm_iface_one", "nv_rs_uvm_iface_two"})
 
     def test_uvm_iface_symbol_parity_across_c_rust_and_makefile(self) -> None:
-        c_src = UVM_EXPORTS_C.read_text(encoding="utf-8")
-        rust_src = UVM_FFI_RS.read_text(encoding="utf-8")
+        c_src = strip_c_comments(UVM_EXPORTS_C.read_text(encoding="utf-8"))
+        rust_src = strip_rust_comments(UVM_FFI_RS.read_text(encoding="utf-8"), block_comment_gap=" ")
         mk_src = NVIDIA_MAKEFILE.read_text(encoding="utf-8")
 
         c_externs = set(re.findall(r"extern\s+[^(]+\b(nv_rs_uvm_iface_\w+)\s*\(", c_src))
