@@ -30,7 +30,7 @@ struct nv_rs_irq {
     struct nv_rs_irq_ops ops;
     void *context;
     unsigned int count, mode;
-    bool armed, lines_enabled, mask_required, all_bank_fail_closed, intx_inhibited, pinned_module;
+    bool armed, lines_enabled, mask_required, all_bank_fail_closed, intx_inhibited, pinned_module, closing;
     struct nv_rs_irq_vector vectors[];
 };
 #ifndef NV_RS_IRQ_HOST_FIXTURE
@@ -290,7 +290,9 @@ int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, voi
     if (!owner || !valid_callbacks(ops, context))
         return -EINVAL;
     mutex_lock(&owner->transition);
-    if (owner->context)
+    if (owner->closing)
+        error = -ENODEV;
+    else if (owner->context)
         error = -EBUSY;
     else if (nv_rs_pci_is_removed(owner->pci))
         error = -ENODEV;
@@ -410,6 +412,7 @@ int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
     int error = 0;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
+    if (owner->closing) { error = -ENODEV; goto done; }
     if (owner->armed) { error = -EBUSY; goto done; }
     if (!owner->context) { error = -EOPNOTSUPP; goto done; }
     if (nv_rs_pci_is_removed(owner->pci)) { error = -ENODEV; goto done; }
@@ -470,12 +473,13 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
 {
     return nv_rs_irq_arm_with(owner, NULL, NULL);
 }
-static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
+static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live, bool for_close)
 {
     int error = 0;
     bool was_armed, need_mask, was_lines_enabled;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
+    if (owner->closing) { error = -ENODEV; goto done; }
     was_armed = owner->armed;
     need_mask = was_armed || owner->mask_required;
     was_lines_enabled = owner->lines_enabled;
@@ -574,18 +578,24 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
     irq_restore_intx_if_inhibited(owner);
     error = 0;
 done:
+    if (!error && for_close)
+        owner->closing = true;
     mutex_unlock(&owner->transition);
     return error;
 }
 int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
-    return irq_quiesce(owner, true);
+    return irq_quiesce(owner, true, false);
 }
 int nv_rs_irq_fail_closed(struct nv_rs_irq *owner)
 {
     int error;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
+    if (owner->closing) {
+        mutex_unlock(&owner->transition);
+        return -ENODEV;
+    }
     if (!nv_rs_pci_is_removed(owner->pci))
         owner->all_bank_fail_closed = true;
     error = irq_fail_closed_disarm(owner, -EIO, -ENODEV);
@@ -635,10 +645,14 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)
     int error;
     bool pinned_module;
     if (!owner) return -EINVAL;
-    error = irq_quiesce(owner, hardware_live);
+    error = irq_quiesce(owner, hardware_live, true);
     if (error) {
         bool forced_teardown = false;
         mutex_lock(&owner->transition);
+        if (owner->closing) {
+            mutex_unlock(&owner->transition);
+            return -ENODEV;
+        }
         if (!owner->pinned_module) {
             if (try_module_get(THIS_MODULE)) {
                 owner->pinned_module = true;
@@ -648,6 +662,7 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)
                  * outlive module text. For shared INTx, disable INTx at the
                  * PCI device command register without touching the shared line. */
                 irq_inhibit_intx_and_disarm(owner);
+                owner->closing = true;
                 forced_teardown = true;
             }
         }

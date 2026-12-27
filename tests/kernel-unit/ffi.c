@@ -949,7 +949,6 @@ u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle) { return (u32)handle; }
 long nv_rs_test_pid_refs(void) { return test_pid_refs; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
-void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 static _Thread_local bool fail_next_uvm_procfs_add;
 static _Thread_local bool skip_uvm_procfs_add;
@@ -1250,6 +1249,7 @@ struct nv_rs_test_irq_slot {
     bool armed;
     bool mask_required;
     bool all_bank_fail_closed;
+    bool closing;
     struct nv_rs_irq_ops ops;
     void *context;
 };
@@ -1317,6 +1317,8 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
         test_irq_bind_fail_once = 0;
         return err;
     }
+    if (s->closing)
+        return -ENODEV;
     if (s->context)
         return -EBUSY;
     int err = ops->mask(context);
@@ -1367,6 +1369,8 @@ int nv_rs_irq_arm_with(void *ptr, int (*bound)(void *), int (*unmask)(void *))
         return 0;
     }
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->closing)
+        return -ENODEV;
     if (s->armed)
         return -EBUSY;
     if (!s->context)
@@ -1412,6 +1416,8 @@ int nv_rs_irq_quiesce(void *ptr)
         return irq_ops->mask(irq_ctx);
     }
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->closing)
+        return -ENODEV;
     bool was_armed = s->armed;
     bool need_mask = was_armed || s->mask_required;
     if (need_mask) {
@@ -1481,6 +1487,8 @@ int nv_rs_irq_fail_closed(void *ptr)
         return -EIO;
     }
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->closing)
+        return -ENODEV;
     s->armed = false;
     s->mask_required = true;
     s->all_bank_fail_closed = true;
@@ -1523,6 +1531,7 @@ int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))
     if (err)
         return err;
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    s->closing = true;
     if (retire)
         retire(ptr);
     *s = (struct nv_rs_test_irq_slot){ 0 };

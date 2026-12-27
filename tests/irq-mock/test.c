@@ -26,10 +26,18 @@ static unsigned int retire_calls;
 
 static void retire(void *owner)
 {
-    assert(owner == expected_retired);
+    struct nv_rs_irq *o = owner;
+    assert(o == expected_retired);
+    assert(o->closing);
     assert(requested_handlers == 0);
     assert(allocated_vectors == 1 && module_refs == 1);
     assert(expected_retired->pci->refs == 2);
+    /* Once handler teardown begins, concurrent arm/quiesce/bind/fail_closed must be fenced. */
+    assert(nv_rs_irq_arm(o) == -ENODEV);
+    assert(nv_rs_irq_arm_with(o, unmask, unmask_temporary) == -ENODEV);
+    assert(nv_rs_irq_quiesce(o) == -ENODEV);
+    assert(nv_rs_irq_bind(o, &ops, o->context ? o->context : (void *)1) == -ENODEV);
+    assert(nv_rs_irq_fail_closed(o) == -ENODEV);
     retire_calls++;
 }
 
@@ -572,6 +580,28 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* Test 45: failed close keeps !closing so retry/rearm still work; once close
+  * begins freeing handlers, closing=true fences arm/quiesce/bind/fail_closed
+  * inside retire without invoking unmask or enabling vectors. */
  reset();
- return tests == 44 ? 0 : 1;
+ choose_mode = PCI_IRQ_MSI;
+ vector_result = 1;
+ c.mask_error = 0;
+ c.unmask_error = 0;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ c.mask_error = -EIO;
+ expected_retired = irq;
+ retire_calls = 0;
+ assert(nv_rs_irq_close_notify(irq, retire) == -EIO);
+ assert(!irq->closing && retire_calls == 0 && requested_handlers == 1);
+ c.mask_error = 0;
+ int unmasks_before_close = c.unmasks;
+ int enables_before_close = enables;
+ assert(!nv_rs_irq_close_notify(irq, retire));
+ assert(retire_calls == 1 && c.unmasks == unmasks_before_close && enables == enables_before_close);
+ tests++;
+
+ reset();
+ return tests == 45 ? 0 : 1;
 }
