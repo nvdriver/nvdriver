@@ -55,9 +55,9 @@ On `ga10x_gsp=1`, the [firmware selector](../kernel-open/nvidia/ga10x_adapter.c)
 defaults to `ga10x_gsp_rm=580`. Installing newer firmware leaves that default
 unchanged. With `ga10x_gsp_rm=auto`, the next module load selects the newest
 compiled-in [profile](DRIVER_PROFILES.md#selecting-a-profile) with both
-`gsp_ga10x.bin` and `ucodes_ga10x.bin` installed. Keep `580` on GA106 and
-GA107; these GPUs do not boot the GMCAPI profiles on this path. The `gsp_abi`
-parameter applies to the separate `gsp_bringup` path.
+`gsp_ga10x.bin` and `ucodes_ga10x.bin` installed. GMCAPI profiles (including
+R620) boot only on AD10x and GB20x. Keep `580` on every GA10x GPU. The
+`gsp_abi` parameter applies to the separate `gsp_bringup` path.
 
 On GA10x, installing only R620 firmware leaves the R580 image missing. If
 first open reports `matching release image missing` (`-ENOENT`), check the
