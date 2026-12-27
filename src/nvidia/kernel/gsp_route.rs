@@ -4952,7 +4952,6 @@ pub(crate) fn pre_for_file(
                 );
                 return Some(0);
             }
-            let can_unpriv_high = crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice);
             let eff_level = crate::rmapi_node::on_interleave_request(
                 &mut node.gpu_nice,
                 client,
@@ -4961,6 +4960,7 @@ pub(crate) fn pre_for_file(
                 has_nice_cap,
             )
             .unwrap_or(req_level);
+            let can_unpriv_high = crate::rmapi_node::on_can_unpriv_high_interleave(&node.gpu_nice);
             if !nv_rs_core::gpu_nice::interleave_level_permitted(
                 table_nice,
                 req_level,

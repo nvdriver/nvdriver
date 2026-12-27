@@ -3950,13 +3950,16 @@ pub fn forward_escape(
                     nv_rs_core::gpu_nice::interleave_invalid_level_status(table_nice)
                 } else {
                     #[cfg(not(nv_rs_edu_guest))]
+                    // SAFETY: Called under `nv_rs_rmapi_lock` with no active `&mut Node` borrow;
+                    // `nv_rs_os_capable_*` query current task credentials and `on_gsp_*` access
+                    // `RMAPI_NODE_PTR` exclusively under that lock.
                     let (has_nice_cap, can_unpriv_high, eff_level) = unsafe {
                         let cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
-                        let unpriv_ok = crate::rmapi_node::on_gsp_can_unpriv_high_interleave();
                         let eff = crate::rmapi_node::on_gsp_interleave_request(
                             client, object, req_level, cap,
                         )
                         .unwrap_or(req_level);
+                        let unpriv_ok = crate::rmapi_node::on_gsp_can_unpriv_high_interleave();
                         (cap, unpriv_ok, eff)
                     };
                     #[cfg(nv_rs_edu_guest)]

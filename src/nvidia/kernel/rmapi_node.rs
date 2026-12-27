@@ -18965,9 +18965,14 @@ unsafe fn execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // Lazily sync current process Linux nice on RM ioctls so renice takes effect immediately
-            // even before the periodic 250ms scanner runs.
-            if matches!(escape, 0x2a | 0x2b) {
+            // Lazily sync current process Linux nice on RM_ALLOC (`0x2b`) and interleave
+            // RM_CONTROL (`0x2a` cmds `0xa06c_0107` / `0xa06f_0109`). Other hot-path `0x2a`
+            // RM_CONTROL ioctls skip 6x task/RCU/task_lock FFI queries here; external `renice`
+            // is polled every 250 ms outside `nv_rs_rmapi_lock` by `nv_rs_gpu_nice_work_fn`.
+            let is_interleave_ctrl = escape == nv_rs_core::rmapi::escape::RM_CONTROL
+                && top.len() >= 12
+                && matches!(nv_rs_core::le::idx::u32(top, 8), 0xa06c_0107 | 0xa06f_0109);
+            if escape == 0x2b || is_interleave_ctrl {
                 let pid = nv_rs_current_tgid();
                 let start_time = nv_rs_current_start_time();
                 let uid = nv_rs_current_uid();
@@ -19217,7 +19222,6 @@ unsafe fn execute(
                     return 0;
                 }
                 let has_nice_cap = nv_rs_os_capable_admin() || nv_rs_os_capable_nice();
-                let can_unpriv_high = on_can_unpriv_high_interleave(&(&*node).gpu_nice);
                 // `gpu_nice` knows a channel group by its first handle, not by a copy of it.
                 let group = (&*node).classes.channels.group_key(client, object);
                 let eff_level = on_interleave_request(
@@ -19228,6 +19232,7 @@ unsafe fn execute(
                     has_nice_cap,
                 )
                 .unwrap_or(req_level);
+                let can_unpriv_high = on_can_unpriv_high_interleave(&(&*node).gpu_nice);
                 if !nv_rs_core::gpu_nice::interleave_level_permitted(
                     nv_rs_core::gpu_nice::interleave_table_requires_nice(cmd),
                     req_level,
@@ -20880,6 +20885,23 @@ pub unsafe extern "C" fn nv_rs_gpu_nice_has_tracked(node: *mut Node) -> bool {
         }
         let tbl = &(&*node).gpu_nice;
         tbl.active_tsg_count() > 0 || tbl.active_pid_count() > 0
+    }
+}
+
+/// Returns `true` when any active TSG has pending scheduling/preempt work, free-pending
+/// verification, or backoff ticks, or any active channel has pending preemption-mode
+/// synchronization.
+///
+/// # Safety
+/// `node` was initialized; caller holds `nv_rs_rmapi_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_nice_has_pending_work(node: *mut Node) -> bool {
+    // SAFETY: caller guarantees `node` is initialized and `nv_rs_rmapi_lock` is held.
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        (&*node).gpu_nice.has_pending_work()
     }
 }
 
