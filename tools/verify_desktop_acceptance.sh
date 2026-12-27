@@ -335,6 +335,18 @@ else
     echo "SKIP: ${PROBE} not built (mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-gl-vk-probe tools/ioctl_capture/desktop_gl_vk_probe.c -ldl)"
 fi
 
+# Opt in from the logged-in session with CHECK_GLX=1. A working EGL
+# render node and an Xwayland process do not establish direct GLX.
+run_glx_probe() {
+    local renderer
+    renderer="$(timeout -k 2 15 python3 "$REPO_ROOT/tools/probe_desktop_glx.py")" || return $?
+    printf 'GLX renderer=%s\n' "$renderer" >&2
+    grep -qE -- "$EXPECTED_GPU_PATTERN" <<<"$renderer"
+}
+if [ "${CHECK_GLX:-0}" = 1 ]; then
+    check_one_card --gpu "glx_render" run_glx_probe
+fi
+
 echo "=== 4b. OpenGL ES depth+stencil (S8Z24) clear & readback ==="
 NV_EGL_VENDOR_JSON="$(nvidia_egl_vendor_json)"
 check_one_card --gpu "gl_depth_stencil_clear" env -u PYTHONOPTIMIZE ${NV_EGL_VENDOR_JSON:+__EGL_VENDOR_LIBRARY_FILENAMES="${NV_EGL_VENDOR_JSON}"} EXPECTED_GPU_PATTERN="${EXPECTED_GPU_PATTERN}" timeout -k 2 15 python3 -c '

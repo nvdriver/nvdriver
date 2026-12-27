@@ -861,6 +861,8 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
+pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
@@ -1309,6 +1311,8 @@ pub struct StormGuardedServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// Bits of [`PFIFO_INTR_0`] that this service leaves alone, because another interrupt acknowledges them.
+    pub pfifo_left: u32,
 }
 
 impl StormGuardedServicer {
@@ -1317,7 +1321,15 @@ impl StormGuardedServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            pfifo_left: 0,
         }
+    }
+
+    /// The same service without `pfifo_left`. On a GV100 the non-stall interrupt acknowledges
+    /// [`PFIFO_INTR_0_CHANNEL_INTR`] and posts its event. Stock's stall service (`_nv028265rm`) leaves that bit only
+    /// because `0x2140` does not enable it.
+    pub const fn leaving_pfifo(self, pfifo_left: u32) -> Self {
+        Self { pfifo_left, ..self }
     }
 
     /// Masks all PMC stall and non-stall interrupts, flushes the write, and verifies the
@@ -1551,6 +1563,7 @@ impl StormGuardedServicer {
                 let Some(fifo) = read_non_pri_fault(io, PFIFO_INTR_0)? else {
                     break;
                 };
+                let fifo = fifo & !self.pfifo_left;
                 if fifo == 0 {
                     break;
                 }

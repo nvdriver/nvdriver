@@ -22,6 +22,7 @@ use nv_rs_core::gpu::gv100_irq_service::{
     PMC_BIT_HUB, PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_SET_0,
     PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
+use nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_CHANNEL_INTR;
 use nv_rs_core::gpu::legacy_hal::{
     self,
     chip::{ChipId, ChipProfile as LegacyChipProfile},
@@ -635,6 +636,7 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
+    pfifo_left: AtomicU32,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
 }
@@ -653,6 +655,7 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
+            pfifo_left: AtomicU32::new(0),
             sm_errors: SmErrors::new(),
         }
     }
@@ -732,6 +735,7 @@ impl LiveIrqContext {
         self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
+        self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
     }
 
@@ -745,6 +749,7 @@ impl LiveIrqContext {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
             total_serviced: self.total_serviced.load(Ordering::Acquire),
+            pfifo_left: self.pfifo_left.load(Ordering::Acquire),
         }
     }
 
@@ -2760,21 +2765,11 @@ impl LiveEngine {
             return false;
         }
         self.pascal_fault_intr_restore_pending = had_pascal_fault;
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            .leaving_pfifo(self.channel_intr_bit());
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
             return false;
         }
-        let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
-        if raw.is_null() || r#gen == 0 {
-            #[cfg(not(nv_rs_edu_guest))]
-            reset_irq_refresh_retries(self.gpu_id);
-            return true;
-        }
-        let Some(irq_ctx) = self.live_irq_ctx() else {
-            #[cfg(not(nv_rs_edu_guest))]
-            reset_irq_refresh_retries(self.gpu_id);
-            return true;
-        };
         let drained = {
             let mut outcome = ServiceOutcome::default();
             if let Some(batch) = follow_up {
@@ -2790,6 +2785,17 @@ impl LiveEngine {
             }
         };
         self.irq_servicer = servicer;
+        let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
+        if raw.is_null() || r#gen == 0 {
+            #[cfg(not(nv_rs_edu_guest))]
+            reset_irq_refresh_retries(self.gpu_id);
+            return true;
+        }
+        let Some(irq_ctx) = self.live_irq_ctx() else {
+            #[cfg(not(nv_rs_edu_guest))]
+            reset_irq_refresh_retries(self.gpu_id);
+            return true;
+        };
         let mut arm_failed = false;
         if self.irq_servicer.active_mask != 0
             && (self.irq_servicer.stuck_mask == 0 || drained)
@@ -3181,7 +3187,8 @@ impl LiveEngine {
             self.fail_closed_cold_owner_if_present(self.irq_handle);
             return false;
         }
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
+            .leaving_pfifo(self.channel_intr_bit());
         if !self.mask_all_or_fail_close_cold_owner(self.irq_handle) {
             return false;
         }
@@ -7086,6 +7093,12 @@ impl LiveEngine {
         if disabled != status::OK { disabled } else { preempted }
     }
 
+    /// The bit of `0x2100` that only the non-stall interrupt acknowledges (`ga10x_events.rs`). Acknowledged
+    /// anywhere else, its event is lost and a program that waits for it is not woken.
+    fn channel_intr_bit(&self) -> u32 {
+        if matches!(self.arch_mode, EngineArchMode::VoltaGv100) { PFIFO_INTR_0_CHANNEL_INTR } else { 0 }
+    }
+
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
     /// MMU fault (`0x100e60`/`0x259c`) interrupt bits so subsequent runlists and unload
     /// see a clean PFIFO state.
@@ -7141,7 +7154,7 @@ impl LiveEngine {
         if capture_mmu_faults {
             self.queue_pascal_mmu_faults();
         }
-        let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr };
+        let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr } & !self.channel_intr_bit();
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
         }
@@ -10355,7 +10368,7 @@ impl LiveEngine {
             if (fifo & 1) != 0 {
                 let _ = self.rd32(0x252c);
             }
-            let fifo_w1c = fifo & !0x4000_0000;
+            let fifo_w1c = fifo & !0x4000_0000 & !self.channel_intr_bit();
             if fifo_w1c != 0 {
                 self.wr32(0x2100, fifo_w1c);
             }
@@ -15717,8 +15730,6 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
-        /// Controls whether host tests report `nv_rs_live_pci_irq()` as enabled.
-        static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         /// Delayed PGRAPH RC poll requests recorded by host tests, as `(gpu_id, delay_ms)`.
         static DELAYED_POLL_CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     }
@@ -15726,9 +15737,12 @@ mod tests {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(_gpu_id: u32, _inst_ptr: u64) {}
 
+    /// Controls whether host tests report `nv_rs_live_pci_irq()` as enabled.
+    static LIVE_PCI_IRQ: AtomicBool = AtomicBool::new(false);
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        LIVE_PCI_IRQ.get()
+        LIVE_PCI_IRQ.load(Ordering::Acquire)
     }
 
     #[unsafe(no_mangle)]
@@ -15870,6 +15884,8 @@ mod tests {
         bar1_bytes: Option<u64>,
         bar1_bytes_queries: usize,
         bar1_block: u32,
+        /// `0x2100` as hardware has it, for the tests of the interrupt.
+        pfifo: Option<PfifoIntr>,
         bar2_block: u32,
         bar2_unbind_stalled: bool,
         bar2_bind_status: u32,
@@ -15952,6 +15968,7 @@ mod tests {
                 bar1_bytes: None,
                 bar1_bytes_queries: 0,
                 bar1_block: 0,
+                pfifo: None,
                 bar2_block: 0,
                 bar2_unbind_stalled: false,
                 bar2_bind_status: 0,
@@ -16032,6 +16049,9 @@ mod tests {
 
         fn pci_read32(&mut self, offset: u64) -> Result<u32, NvStatus> {
             if let Some(v) = self.read_seq.get_mut(&offset).and_then(|q| q.pop_front()) {
+                return Ok(v);
+            }
+            if let Some(v) = self.pfifo.as_mut().and_then(|p| p.read(offset)) {
                 return Ok(v);
             }
             if let Some(&(until_ns, v)) = self.busy_until.get(&offset)
@@ -16177,6 +16197,9 @@ mod tests {
         fn pci_write32(&mut self, offset: u64, val: u32) -> Result<(), NvStatus> {
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
+            if self.pfifo.as_mut().is_some_and(|p| p.write(offset, val)) {
+                return Ok(());
+            }
             if self.fail_reg_writes.contains(&offset)
                 || self.fail_ccsr_command.is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
             {
@@ -16408,6 +16431,313 @@ mod tests {
             });
         }
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
+    }
+
+    /// PFIFO's interrupt word and the PMC trees above it. Bit 31 goes to the non-stall tree (`0x2528` = `0x80000000`),
+    /// the others to the stall tree (`0x2140` = `0x7fffffff`): what stock writes on a GV100.
+    #[derive(Default)]
+    struct PfifoIntr {
+        pending: u32,
+        /// Bits that an acknowledgement does not clear.
+        stays: u32,
+        enabled: [u32; 2],
+    }
+
+    impl PfifoIntr {
+        fn read(&mut self, offset: u64) -> Option<u32> {
+            Some(match offset {
+                0x100 => u32::from(self.pending & 0x7fff_ffff != 0) << 8,
+                0x104 => u32::from(self.pending & 0x8000_0000 != 0) << 8,
+                0x140 | 0x144 => self.enabled[(offset as usize - 0x140) / 4],
+                0x2100 => self.pending,
+                _ => return None,
+            })
+        }
+
+        fn write(&mut self, offset: u64, val: u32) -> bool {
+            match offset {
+                0x160 | 0x164 => self.enabled[(offset as usize - 0x160) / 4] |= val,
+                0x180 | 0x184 => self.enabled[(offset as usize - 0x180) / 4] &= !val,
+                0x2100 => self.pending = self.pending & !val | self.stays,
+                _ => return false,
+            }
+            true
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe extern "C" {
+        fn fixture_irq_regs(model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>);
+        fn fixture_irq_top() -> u32;
+        fn fixture_irq_thread();
+        fn fixture_gp102_engine_events_set(rc: i32);
+        fn fixture_gp102_engine_events_counts(posts: *mut u32, last_mask: *mut u32, later: *mut u32);
+        /// For each listener: its slots in the high half, the GPU in the low half, and its file.
+        #[allow(clashing_extern_declarations)]
+        fn nv_rs_rmapi_nonstall_fast_sync(of: *const [u64; 2], n: u32, gpus: *const c_void, m: u32, waiters: bool, full: bool);
+        fn nv_rs_rmapi_nonstall_fast_invalidate();
+        fn nv_rs_test_fast_nonstall_posted_count(owner: u64) -> u32;
+        fn nv_rs_test_fast_nonstall_reset();
+    }
+
+    /// Events posted to file 1 when `0x2100` was last written.
+    #[cfg(not(nv_rs_edu_guest))]
+    static POSTS_AT_ACK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    /// A GV100 whose interrupt is bound and armed as `arm_pgraph_irq` does it with `live_pci_irq` on. The test is the
+    /// interrupt.
+    #[cfg(not(nv_rs_edu_guest))]
+    struct Gv100Irq(MockPraminGuard);
+
+    #[cfg(not(nv_rs_edu_guest))]
+    static GV100_IRQ: LiveIrqContext = LiveIrqContext::new(0);
+
+    /// The register whose write by the interrupt fails, as after a removal of the GPU.
+    #[cfg(not(nv_rs_edu_guest))]
+    static FAILED_WRITE: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Gv100Irq {
+        const OWNER: *mut c_void = 0x51 as *mut c_void;
+
+        fn new(pending: u32) -> Self {
+            unsafe extern "C" fn regs(pci: *mut c_void, offset: u64, v: *mut u32, write: bool) -> i32 {
+                // SAFETY: the fixture passes a valid word.
+                let v = unsafe { &mut *v };
+                if write && offset == FAILED_WRITE.load(Ordering::Relaxed) { return -19 }
+                // SAFETY: reads a counter of the fixture.
+                if write && offset == 0x2100 { POSTS_AT_ACK.store(unsafe { nv_rs_test_fast_nonstall_posted_count(1) }, Ordering::Relaxed) }
+                if write { mock_pci_write32(pci, offset, *v).unwrap().unwrap() } else { *v = mock_pci_read32(pci, offset).unwrap().unwrap() }
+                0
+            }
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.pfifo = Some(PfifoIntr { pending, ..Default::default() });
+                // The chip, and GR of a V100 in `NV_PTOP_DEVICE_INFO`: PMC bit 12.
+                m.plain_regs.extend([(0, 0x1400_00a1), (0x2_2700, 0x8006_183e), (0x2_2704, 0x8000_0003), (0x2_2708, 0x40_0205)]);
+            });
+            Self::set_service(mock.pci(), PFIFO_INTR_0_CHANNEL_INTR);
+            let ctx = core::ptr::from_ref(&GV100_IRQ).cast_mut().cast();
+            // Files 1 and 2 wait for the HOST engine, file 3 for GR0.
+            let files = [[1 << 60 | 7, 1], [1 << 32 | 7, 3], [1 << 60 | 7, 2]];
+            // SAFETY: the unit tests run one at a time, and `drop` takes the model and the files away. The context
+            // belongs to the callbacks.
+            unsafe {
+                fixture_irq_regs(Some(regs));
+                nv_rs_rmapi_nonstall_fast_sync(files.as_ptr(), 3, core::ptr::null(), 0, false, false);
+                assert_eq!(crate::ga10x_events::gv100_chain(Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx), 0);
+                assert_eq!(nv_rs_irq_arm(Self::OWNER), 0);
+            }
+            Self(mock)
+        }
+
+        /// The stall service of the interrupt thread, with the bits of `0x2100` that it leaves.
+        fn set_service(pci: *mut c_void, left: u32) {
+            let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).leaving_pfifo(left);
+            GV100_IRQ.sync_from_engine(pci, 7, 1, servicer);
+        }
+
+        /// A later open: the engine finds its interrupt bound and only arms it.
+        fn reopen(&self) {
+            // SAFETY: `new` bound the interrupt.
+            unsafe { assert_eq!((nv_rs_irq_quiesce(Self::OWNER), nv_rs_irq_arm(Self::OWNER)), (0, 0)) };
+        }
+
+        /// The top half: what it returns, and the events posted so far to files 1 to 3.
+        fn top(&self) -> (u32, [u32; 3]) {
+            // SAFETY: `new` bound the interrupt.
+            let ret = unsafe { fixture_irq_top() };
+            // SAFETY: reads a counter of the fixture.
+            (ret, [1, 2, 3].map(|file| unsafe { nv_rs_test_fast_nonstall_posted_count(file) }))
+        }
+
+        fn pfifo<R>(&self, f: impl FnOnce(&mut PfifoIntr) -> R) -> R {
+            self.0.with(|m| f(m.pfifo.as_mut().unwrap()))
+        }
+
+        /// The last write of `0x2100`, if there was one since the last call.
+        fn acknowledged(&self) -> Option<u32> {
+            self.0.with(|m| m.reg_writes.drain(..).rfind(|w| w.0 == 0x2100).map(|w| w.1))
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Drop for Gv100Irq {
+        fn drop(&mut self) {
+            FAILED_WRITE.store(0, Ordering::Relaxed);
+            crate::ga10x_events::gv100_owner_closed(Self::OWNER);
+            // SAFETY: as in `new`.
+            unsafe {
+                fixture_irq_regs(None);
+                nv_rs_test_fast_nonstall_reset();
+            }
+        }
+    }
+
+    /// Stock 580.178.04's GV100 code, run offline (`_nv037734rm`, `0x104` = `0x100`, `0x2100` = `0x80000000`): writes
+    /// `0x80000000` to `0x2100`, then notifies the HOST engine and no other.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_interrupt_method_of_a_channel_posts_the_host_event() {
+        let irq = Gv100Irq::new(0x8000_0000);
+        assert_eq!(irq.pfifo(|p| p.enabled), [0x1100, 0x1100]);
+        assert_eq!(irq.top(), (crate::irq::HANDLED, [1, 1, 0]));
+        assert_eq!(POSTS_AT_ACK.load(Ordering::Relaxed), 0, "acknowledged before the post");
+        assert_eq!(irq.0.with(|m| m.reg_writes.last().copied()), Some((0x8_8704, 0)));
+        assert_eq!(irq.acknowledged(), Some(0x8000_0000));
+        assert_eq!(irq.top(), (NONE, [1, 1, 0]));
+        // A word that is no answer of PFIFO is no event and is not written back.
+        irq.pfifo(|p| p.pending = 0x8000_0000);
+        for word in [0xbadf_1100, u32::MAX] {
+            irq.0.with(|m| m.read_seq.insert(0x2100, [word].into()));
+            assert_eq!((irq.top(), irq.acknowledged()), ((crate::irq::HANDLED, [1, 1, 0]), None), "{word:#x}");
+        }
+        assert_eq!(irq.top(), (crate::irq::HANDLED, [2, 2, 0]));
+        // While the list of listeners is not ready, the interrupt thread has to post.
+        irq.pfifo(|p| p.pending = 0x8000_0000);
+        // SAFETY: a call into the fixture.
+        unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+        assert_eq!(irq.top(), (WAKE_THREAD, [2, 2, 0]));
+        // It gives the RM node the HOST engine's slot (28), once, and leaves nothing for a retry.
+        let handed_over = || {
+            let (mut calls, mut slots, mut later) = (0, 0, 0);
+            // SAFETY: `new` bound the interrupt, and the fixture fills the three words.
+            unsafe {
+                fixture_irq_thread();
+                fixture_gp102_engine_events_counts(&mut calls, &mut slots, &mut later);
+            }
+            (calls, slots, later)
+        };
+        // SAFETY: a call into the fixture: the node answers that it posted one event.
+        unsafe { fixture_gp102_engine_events_set(1) };
+        assert_eq!([handed_over(), handed_over()], [(1, 1 << 28, 0); 2]);
+        // SAFETY: as above.
+        unsafe { fixture_gp102_engine_events_set(0) };
+        // Only bit 31 is written back: the other bits belong to the stall service.
+        irq.pfifo(|p| p.pending = 0x8000_0100);
+        irq.top();
+        assert_eq!(irq.acknowledged(), Some(0x8000_0000));
+    }
+
+    /// The stall service in the interrupt thread and the polled acknowledgements of a GV100 leave bit 31 to the
+    /// non-stall interrupt. Stock's stall service (`_nv028265rm`, `0x2100` all ones, `0x2140` = `0x7fffffff`) does
+    /// not write it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_stall_service_does_not_take_the_event_of_a_channel() {
+        let irq = Gv100Irq::new(1);
+        // The method runs between the two halves. A chip whose service leaves no bit keeps it for all bits. The
+        // chip id is not read: it does not have to answer.
+        for boot0 in [0x1400_00a1, u32::MAX, 0xbadf_1100] {
+            irq.0.with(|m| m.plain_regs.insert(0, boot0));
+            for (service, written, left) in [(0, 0x8000_0001, 0), (0x8000_0000, 1, 0x8000_0000)] {
+                Gv100Irq::set_service(irq.0.pci(), service);
+                irq.pfifo(|p| p.pending = 1);
+                assert_eq!(irq.top(), (WAKE_THREAD, [0; 3]));
+                irq.pfifo(|p| p.pending |= 0x8000_0000);
+                // SAFETY: `new` bound the interrupt.
+                unsafe { fixture_irq_thread() };
+                let state = (irq.acknowledged(), irq.pfifo(|p| p.pending));
+                assert_eq!(state, (Some(written), left), "{boot0:#x} {service:#x}");
+            }
+        }
+        irq.0.with(|m| m.plain_regs.insert(0, 0x1400_00a1));
+        assert_eq!(irq.top(), (crate::irq::HANDLED, [1, 1, 0]));
+        // The polled acknowledgements: of a channel stop, and of a fault recovery.
+        let mut eng = LiveEngine::new();
+        (eng.pci, eng.active) = (irq.0.pci(), true);
+        for (arch, left) in [(EngineArchMode::Pascal(ChipId::Gp100), 0), (EngineArchMode::VoltaGv100, 0x8000_0000)] {
+            eng.arch_mode = arch;
+            irq.pfifo(|p| p.pending = 0x8000_0001);
+            eng.clear_pfifo_pbdma_intrs();
+            assert_eq!(irq.pfifo(|p| p.pending), left);
+            LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
+            // The service at the start of the interrupt, which later interrupts take over, and after a storm.
+            irq.pfifo(|p| p.pending = 0x8000_0001);
+            eng.arm_pgraph_irq();
+            assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
+            irq.pfifo(|p| p.pending = 0x8000_0001);
+            eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(7));
+            LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+            assert_eq!((irq.pfifo(|p| p.pending), eng.irq_servicer.pfifo_left), (left, left));
+            irq.pfifo(|p| p.pending = 0x8000_0001);
+            let _ = eng.rc_clear_engine_faults(0, false, false, 0, &|_| false, None);
+            assert_eq!(irq.pfifo(|p| p.pending), left);
+        }
+        // A channel stop that times out, while another program waits.
+        let _ = eng.rc_recover_preempt_timeout_local(7, false, None);
+        assert_eq!(irq.pfifo(|p| p.pending), 0x8000_0000);
+        assert_eq!(irq.top().1, [2, 2, 0]);
+        eng.pci = core::ptr::null_mut();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_pfifo_that_stays_pending_is_masked_until_the_next_arm() {
+        let clock = crate::ga10x_gsp::TestClockGuard::set(5);
+        let irq = Gv100Irq::new(0x8000_0000);
+        let before = ga10x_errors().0;
+        let state = |irq: &Gv100Irq| (irq.pfifo(|p| p.enabled[1]), ga10x_errors().0 - before);
+        let line = |irq: &Gv100Irq, stays| irq.pfifo(|p| (p.stays, p.pending) = (stays, 0x8000_0000));
+        // A clear read-back does not count, and starts the count again.
+        for _ in 0..20_000 { line(&irq, 0); irq.top(); }
+        assert_eq!(state(&irq), (0x1100, 0));
+        // Nor does an interrupt that finds bit 31 clear already.
+        irq.pfifo(|p| p.pending = 0);
+        for _ in 0..20_000 {
+            irq.0.with(|m| m.read_seq.insert(0x104, [0x100].into()));
+            assert_eq!(irq.top().0, crate::irq::HANDLED);
+        }
+        assert_eq!(state(&irq), (0x1100, 0));
+        line(&irq, 0x8000_0000);
+        for second in 0..2 {
+            clock.advance_to(5 + second * 1_000_000_000);
+            for _ in 0..10_000 {
+                assert_eq!(irq.top().0, crate::irq::HANDLED);
+            }
+            assert_eq!(state(&irq), (0x1100, 0));
+        }
+        // One interrupt that ends with bit 31 clear, or finds it clear, starts the count again.
+        for pending in [0x8000_0000, 0] {
+            irq.pfifo(|p| (p.stays, p.pending) = (0, pending));
+            irq.0.with(|m| m.read_seq.insert(0x104, [0x100].into()));
+            irq.top();
+            line(&irq, 0x8000_0000);
+            for _ in 0..10_000 { irq.top(); }
+            assert_eq!(state(&irq), (0x1100, 0));
+        }
+        // A word that is no answer of PFIFO counts.
+        irq.0.with(|m| m.read_seq.insert(0x2100, [0xbadf_1100].into()));
+        // A mask that fails is no mask: no line in the log, and the next interrupt masks.
+        FAILED_WRITE.store(0x184, Ordering::Relaxed);
+        irq.top();
+        assert_eq!(state(&irq), (0x1100, 0));
+        FAILED_WRITE.store(0, Ordering::Relaxed);
+        assert_eq!(irq.top().0, crate::irq::HANDLED);
+        // Only PFIFO is off, with one line in the log, and a later interrupt does not look at it.
+        assert_eq!(state(&irq), (0x1000, 1));
+        assert_eq!((irq.top().0, state(&irq)), (NONE, (0x1000, 1)));
+        // An open that cannot enable the interrupts fails, and PFIFO stays masked.
+        for reg in [0x8_8704, 0x164] {
+            FAILED_WRITE.store(reg, Ordering::Relaxed);
+            // SAFETY: `new` bound the interrupt.
+            assert_eq!(unsafe { (nv_rs_irq_quiesce(Gv100Irq::OWNER), nv_rs_irq_arm(Gv100Irq::OWNER)) }, (0, -19));
+            FAILED_WRITE.store(0, Ordering::Relaxed);
+            assert_eq!((irq.top().0, state(&irq)), (NONE, (0, 1)));
+        }
+        // The next open, in the same second: PFIFO is on again and counts from 0.
+        irq.reopen();
+        assert_eq!(state(&irq), (0x1100, 1));
+        irq.top();
+        assert_eq!(state(&irq), (0x1100, 1));
+        // Also when no other source is left: GR is off after an interrupt that `0x400120` does not show.
+        irq.0.with(|m| m.read_seq.insert(0x104, [0x1000].into()));
+        irq.top();
+        assert_eq!(state(&irq), (0x100, 1));
+        for _ in 0..10_000 { irq.top(); }
+        assert_eq!(state(&irq), (0, 2));
+        irq.reopen();
+        assert_eq!(state(&irq), (0x100, 2));
     }
 
     struct MockPraminGuard(*mut c_void);
@@ -30139,20 +30469,19 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    struct LivePciIrqGuard;
+    struct LivePciIrqGuard(bool);
 
     #[cfg(not(nv_rs_edu_guest))]
     impl LivePciIrqGuard {
         fn enable() -> Self {
-            LIVE_PCI_IRQ.set(true);
-            Self
+            Self(LIVE_PCI_IRQ.swap(true, Ordering::AcqRel))
         }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     impl Drop for LivePciIrqGuard {
         fn drop(&mut self) {
-            LIVE_PCI_IRQ.set(false);
+            LIVE_PCI_IRQ.store(self.0, Ordering::Release);
         }
     }
 
