@@ -696,6 +696,18 @@ impl LiveIrqContext {
         res
     }
 
+    fn enable_managed_stall_locked(pci: *mut c_void, req: u32) -> Result<(), NvStatus> {
+        let mut top_io = IrqTopIo(pci);
+        top_io
+            .write32(XVE_EOI, 0)
+            .and_then(|()| top_io.write32(PMC_INTR_EN_SET_0, req))
+            .and_then(|()| match top_io.read32(PMC_INTR_EN_0) {
+                Ok(en) if !is_pri_fault_word(en) && (en & req) == req => Ok(()),
+                Ok(_) => Err(status::TIMEOUT),
+                Err(e) => Err(e),
+            })
+    }
+
     fn enable_managed_stall_under_top_lock(
         &self,
         pci: *mut c_void,
@@ -708,18 +720,52 @@ impl LiveIrqContext {
         // SAFETY: `owner_ptr` is either null (no-op) or the live `nv_rs_irq` owner kept
         // alive until `nv_rs_irq_close_notify` quiesces callbacks and invokes `retire`.
         let flags = unsafe { nv_rs_irq_top_lock(owner_ptr) };
-        let mut top_io = IrqTopIo(pci);
-        let res = top_io
-            .write32(XVE_EOI, 0)
-            .and_then(|()| top_io.write32(PMC_INTR_EN_SET_0, req))
-            .and_then(|()| match top_io.read32(PMC_INTR_EN_0) {
-                Ok(en) if !is_pri_fault_word(en) && (en & req) == req => Ok(()),
-                Ok(_) => Err(status::TIMEOUT),
-                Err(e) => Err(e),
-            });
+        let res = Self::enable_managed_stall_locked(pci, req);
         // SAFETY: Matches `nv_rs_irq_top_lock(owner_ptr)` above.
         unsafe { nv_rs_irq_top_unlock(owner_ptr, flags) };
         res
+    }
+
+    /// Enables healthy managed stall sources.
+    ///
+    /// When `top_lock_held` is true, the caller (`nv_rs_irq_arm_with` ->
+    /// `gv100_unmask_preserving_pfifo`) already holds BOTH `owner->transition`
+    /// (after quiesce/`synchronize_irq`) and `owner->top_lock`, so neither
+    /// `state_lock` nor `nv_rs_irq_top_lock` may be acquired here (acquiring
+    /// `state_lock` would invert `state_lock -> top_lock`, and acquiring
+    /// `top_lock` would recursively deadlock on the non-recursive spinlock).
+    fn unmask_inner(&self, top_lock_held: bool) -> i32 {
+        let _state = if top_lock_held {
+            None
+        } else {
+            Some(self.lock_state())
+        };
+        let pci = self.pci.load(Ordering::Acquire);
+        // Allow re-enabling healthy sources even when another source is quarantined
+        // (`stuck_mask != 0`) so post-sync rollback in `irq_adapter.c::irq_quiesce`
+        // restores still-healthy sources consistently with first-mask recovery.
+        let healthy = self.healthy_active_mask();
+        if pci.is_null() || healthy == 0 || (top_lock_held && pci_is_removed(pci)) {
+            return -5;
+        }
+        self.armed.store(true, Ordering::SeqCst);
+        let res = if top_lock_held {
+            Self::enable_managed_stall_locked(pci, healthy)
+        } else {
+            self.enable_managed_stall_under_top_lock(pci, healthy)
+        };
+        if res.is_err() {
+            if top_lock_held {
+                if !pci_is_removed(pci) {
+                    let _ = StormGuardedServicer::mask_stall(&mut IrqTopIo(pci), healthy);
+                }
+            } else {
+                let _ = self.mask_stall_under_top_lock(pci, healthy);
+            }
+            self.armed.store(false, Ordering::SeqCst);
+            return -5;
+        }
+        0
     }
 
     fn sync_from_engine(
@@ -1181,7 +1227,8 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
     if handle.is_null() {
         return 0;
     }
-    unsafe { nv_rs_irq_arm(handle) }
+    // SAFETY: the caller holds the live IRQ owner through its temporary arm.
+    unsafe { crate::ga10x_events::rearm_preserving_gv100_nonstall(handle) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1363,25 +1410,35 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
     }
     // SAFETY: `ctx` points to a `'static` entry in `LIVE_IRQ_CONTEXTS`.
     let irq = unsafe { &*ctx.cast::<LiveIrqContext>() };
-    let _state = irq.lock_state();
-    let pci = irq.pci.load(Ordering::Acquire);
-    // Allow re-enabling healthy sources even when another source is quarantined
-    // (`stuck_mask != 0`) so post-sync rollback in `irq_adapter.c::irq_quiesce`
-    // restores still-healthy sources consistently with first-mask recovery.
-    let healthy = irq.healthy_active_mask();
-    if pci.is_null() || healthy == 0 {
-        return -5;
+    irq.unmask_inner(false)
+}
+
+/// Invokes a chained inner `unmask` callback from `nv_rs_irq_arm_with` while
+/// `owner->transition` and `owner->top_lock` are already held.
+///
+/// When the chained inner callback is `live_irq_unmask`, routes directly to
+/// `LiveIrqContext::unmask_inner(true)` to avoid both recursive `owner->top_lock`
+/// acquisition and `top_lock -> state_lock` lock-order inversion.
+///
+/// # Safety
+/// Caller must hold `owner->transition` (with the owner quiescent) and
+/// `owner->top_lock`, and `ctx` must be the valid callback context paired with
+/// `unmask_fn`.
+pub(crate) unsafe fn unmask_chained_under_top_lock(
+    unmask_fn: unsafe extern "C" fn(*mut c_void) -> i32,
+    ctx: *mut c_void,
+) -> i32 {
+    if core::ptr::fn_addr_eq(unmask_fn, live_irq_unmask as unsafe extern "C" fn(*mut c_void) -> i32) {
+        if ctx.is_null() {
+            return -22;
+        }
+        // SAFETY: `ctx` points to a `'static` entry in `LIVE_IRQ_CONTEXTS`.
+        let irq = unsafe { &*ctx.cast::<LiveIrqContext>() };
+        irq.unmask_inner(true)
+    } else {
+        // SAFETY: Caller guarantees `unmask_fn` and `ctx` are a valid chained callback pair.
+        unsafe { unmask_fn(ctx) }
     }
-    irq.armed.store(true, Ordering::SeqCst);
-    if irq
-        .enable_managed_stall_under_top_lock(pci, healthy)
-        .is_err()
-    {
-        let _ = irq.mask_stall_under_top_lock(pci, healthy);
-        irq.armed.store(false, Ordering::SeqCst);
-        return -5;
-    }
-    0
 }
 
 unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
@@ -16553,6 +16610,9 @@ mod tests {
         const OWNER: *mut c_void = 0x51 as *mut c_void;
 
         fn new(pending: u32) -> Self {
+            Self::with_stall(pending, Some(&GV100_IRQ))
+        }
+        fn with_stall(pending: u32, stall: Option<&'static LiveIrqContext>) -> Self {
             unsafe extern "C" fn regs(pci: *mut c_void, offset: u64, v: *mut u32, write: bool) -> i32 {
                 // SAFETY: the fixture passes a valid word.
                 let v = unsafe { &mut *v };
@@ -16568,8 +16628,6 @@ mod tests {
                 // The chip, and GR of a V100 in `NV_PTOP_DEVICE_INFO`: PMC bit 12.
                 m.plain_regs.extend([(0, 0x1400_00a1), (0x2_2700, 0x8006_183e), (0x2_2704, 0x8000_0003), (0x2_2708, 0x40_0205)]);
             });
-            Self::set_service(mock.pci(), PFIFO_INTR_0_CHANNEL_INTR);
-            let ctx = core::ptr::from_ref(&GV100_IRQ).cast_mut().cast();
             // Files 1 and 2 wait for the HOST engine, file 3 for GR0.
             let files = [[1 << 60 | 7, 1], [1 << 32 | 7, 3], [1 << 60 | 7, 2]];
             // SAFETY: the unit tests run one at a time, and `drop` takes the model and the files away. The context
@@ -16577,16 +16635,25 @@ mod tests {
             unsafe {
                 fixture_irq_regs(Some(regs));
                 nv_rs_rmapi_nonstall_fast_sync(files.as_ptr(), 3, core::ptr::null(), 0, false, false);
-                assert_eq!(crate::ga10x_events::gv100_chain(Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx), 0);
-                assert_eq!(nv_rs_irq_arm(Self::OWNER), 0);
+                if let Some(stall) = stall {
+                    Self::set_stall_service(stall, mock.pci(), PFIFO_INTR_0_CHANNEL_INTR);
+                    let ctx = core::ptr::from_ref(stall).cast_mut().cast();
+                    assert_eq!(crate::ga10x_events::gv100_chain(Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx), 0);
+                    assert_eq!(nv_rs_irq_arm(Self::OWNER), 0);
+                } else {
+                    assert_eq!(crate::ga10x_events::gv100_alone(Self::OWNER, mock.pci(), 7), 0);
+                }
             }
             Self(mock)
         }
 
         /// The stall service of the interrupt thread, with the bits of `0x2100` that it leaves.
         fn set_service(pci: *mut c_void, left: u32) {
+            Self::set_stall_service(&GV100_IRQ, pci, left);
+        }
+        fn set_stall_service(stall: &LiveIrqContext, pci: *mut c_void, left: u32) {
             let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).leaving_pfifo(left);
-            GV100_IRQ.sync_from_engine(pci, 7, 1, servicer);
+            stall.sync_from_engine(pci, 7, 1, servicer);
         }
 
         /// A later open: the engine finds its interrupt bound and only arms it.
@@ -16669,6 +16736,49 @@ mod tests {
         irq.pfifo(|p| p.pending = 0x8000_0100);
         irq.top();
         assert_eq!(irq.acknowledged(), Some(0x8000_0000));
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn counts() -> (u32, u32) {
+        let (mut posts, mut slots, mut later) = (0, 0, 0);
+        // SAFETY: the fixture writes the three live output words.
+        unsafe { fixture_gp102_engine_events_counts(&mut posts, &mut slots, &mut later) };
+        (posts, later)
+    }
+    /// A recovery holds the RM API lock and turns the interrupt off while the thread wants to post an event. The next
+    /// arm hands the event to the delayed work, which posts it. Without a waiting event it does not start that work.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_event_that_waits_during_a_recovery_is_posted_after_the_arm() {
+        let irq = Gv100Irq::new(0x8000_0000);
+        // SAFETY: calls into the fixture: the list of listeners is not ready, and the lock of the node is taken.
+        unsafe {
+            fixture_gp102_engine_events_set(-16);
+            nv_rs_rmapi_nonstall_fast_invalidate();
+        }
+        assert_eq!(irq.top().0, WAKE_THREAD);
+        // SAFETY: `new` bound the interrupt.
+        unsafe {
+            assert_eq!(nv_rs_irq_quiesce(Gv100Irq::OWNER), 0);
+            fixture_irq_thread();
+        }
+        assert_eq!(counts(), (0, 0));
+        // An arm that fails leaves the event for the next one.
+        FAILED_WRITE.store(0x164, Ordering::Relaxed);
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_irq_arm(Gv100Irq::OWNER) }, -19);
+        FAILED_WRITE.store(0, Ordering::Relaxed);
+        assert_eq!(counts(), (0, 0));
+        // SAFETY: as above.
+        assert_eq!(unsafe { nv_rs_irq_arm(Gv100Irq::OWNER) }, 0);
+        assert_eq!(counts(), (0, 1));
+        let mut posted = Vec::new();
+        crate::ga10x_events::retry(|gpu, slots| posted.push((gpu, slots)), &mut []);
+        assert_eq!(posted, [(7, 1 << 28)]);
+        irq.reopen();
+        assert_eq!(counts(), (0, 1));
+        // SAFETY: a call into the fixture.
+        unsafe { fixture_gp102_engine_events_set(0) };
     }
 
     /// The stall service in the interrupt thread and the polled acknowledgements of a GV100 leave bit 31 to the
@@ -16792,6 +16902,128 @@ mod tests {
         assert_eq!(state(&irq), (0x100, 2));
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_temporary_rearm_preserves_nonstall_and_schedules_saved_host() {
+        use crate::{ga10x_events as events, rmapi_node as rn};
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Path { Poll, ResetReplay, Recovery, EngineMiss, Standalone }
+        let _lock = rn::lock_test_engine_pool();
+        let _node = rn::test_rmapi_node();
+        let _clock = crate::ga10x_gsp::TestClockGuard::set(5);
+        let ctx = &LIVE_IRQ_CONTEXTS[0];
+        let channel = PFIFO_INTR_0_CHANNEL_INTR;
+        let host = 1 << 28;
+        let deliver = || {
+            let mut delivered = Vec::new();
+            for _ in 0..2 { events::retry(|gpu, slots| delivered.push((gpu, slots)), &mut []); }
+            delivered
+        };
+        LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
+        for (path, generation) in [(Path::Poll, 1), (Path::ResetReplay, 1), (Path::Recovery, 1),
+            (Path::EngineMiss, 1), (Path::Standalone, 1), (Path::Recovery, 2), (Path::ResetReplay, 2)] {
+            for (sticky, gr_off) in [(0, false), (10_000, false), (10_001, false), (10_001, true)] {
+                let stall = (path != Path::Standalone).then_some(ctx);
+                let irq = Gv100Irq::with_stall(0, stall);
+                let pci = irq.0.pci();
+                let mask = || irq.pfifo(|p| p.enabled[1]);
+                {
+                    // SAFETY: the test owns the engine pool and drops the borrow before dispatch.
+                    let eng = unsafe { (*rn::test_engine_pool()).test_engine() };
+                    eng.active = true;
+                    eng.gpu_id = if path == Path::EngineMiss { 8 } else { 7 };
+                    eng.pci = pci;
+                    eng.runtime_gen = 2;
+                    eng.arch_mode = EngineArchMode::VoltaGv100;
+                    eng.irq_handle = Gv100Irq::OWNER;
+                    eng.irq_ctx_slot = if stall.is_some() { 0 } else { u8::MAX };
+                    eng.irq_servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).leaving_pfifo(channel);
+                    if let Some(stall) = stall { stall.sync_from_engine(pci, 7, 2, eng.irq_servicer); }
+                }
+                register_live_irq_handle(7, Gv100Irq::OWNER);
+                // SAFETY: resets the posting counters for this fixture row.
+                unsafe { fixture_gp102_engine_events_set(1) };
+                if gr_off {
+                    irq.0.with(|m| m.read_seq.insert(0x104, [0x1000].into()));
+                    irq.top();
+                    assert_eq!(mask(), PMC_BIT_PFIFO);
+                }
+                if sticky != 0 {
+                    irq.pfifo(|p| (p.pending, p.stays) = (channel, channel));
+                    for _ in 1..sticky { irq.top(); }
+                    // SAFETY: the fixture owns the listeners. Save the last HOST event for the thread.
+                    unsafe { nv_rs_rmapi_nonstall_fast_invalidate() };
+                    assert_eq!(irq.top().0, WAKE_THREAD);
+                    assert_eq!(irq.acknowledged(), Some(channel));
+                }
+                let before = mask();
+                assert_eq!(before, (if gr_off { 0 } else { 0x1000 }) | if sticky == 10_001 { 0 } else { PMC_BIT_PFIFO });
+                if path == Path::Poll && sticky == 10_001 {
+                    if before == 0 { ctx.active_mask.store(0, Ordering::Release); }
+                    else { FAILED_WRITE.store(0x164, Ordering::Relaxed); }
+                    // SAFETY: the mock owner and PCI context are pinned throughout quiesce and rearm.
+                    unsafe {
+                        assert_eq!(nv_rs_irq_quiesce(Gv100Irq::OWNER), 0);
+                        assert_eq!(rearm_irq_handle(Gv100Irq::OWNER), if before == 0 { -5 } else { -19 });
+                    }
+                    assert_eq!(counts(), (0, 0));
+                    assert!(deliver().is_empty());
+                    FAILED_WRITE.store(0, Ordering::Relaxed);
+                    ctx.active_mask.store(PMC_BIT_PFIFO | PMC_BIT_PGRAPH, Ordering::Release);
+                }
+                // SAFETY: the test owns the node, engine pool, live IRQ owner and reset flag.
+                unsafe {
+                    if matches!(path, Path::Recovery | Path::ResetReplay | Path::EngineMiss) {
+                        nv_rs_test_gr_reset_set_in_flight(path == Path::ResetReplay);
+                        let (mut stale, mut retry) = (false, false);
+                        let none = core::ptr::null_mut();
+                        let rc = rn::nv_rs_rmapi_rc_recover_pgraph_fault(7, generation, 0x1000, 13, 0, none, none, none, &mut stale, &mut retry);
+                        assert_eq!((rc, stale, retry), (0, generation == 1, false));
+                        if path == Path::ResetReplay {
+                            assert_eq!(counts(), (0, 0));
+                            assert!(deliver().is_empty());
+                            assert_eq!(irq.pfifo(|p| p.enabled), [0, 0]);
+                            assert!(GR_RESET_DEFER_FLAGS.iter().any(|f| f.load(Ordering::Acquire) & GR_RESET_DEFER_IRQ_REARM != 0));
+                            nv_rs_test_gr_reset_set_in_flight(false);
+                            notify_gr_reset_complete(pci);
+                            rn::nv_rs_rmapi_service_interrupts_for_gpu(7);
+                            assert!(!take_irq_rearm_after_gr_reset(7));
+                        }
+                    } else {
+                        rn::nv_rs_rmapi_service_interrupts_for_gpu(7);
+                    }
+                }
+                assert_eq!(mask(), before, "{path:?} {sticky}");
+                assert_eq!(counts(), (0, u32::from(sticky != 0)), "{path:?} {sticky}");
+                if sticky != 0 {
+                    assert_eq!(irq.acknowledged(), None);
+                    assert_eq!(deliver(), [(7, host)]);
+                    if sticky == 10_000 {
+                        irq.top();
+                        assert_eq!(mask() & PMC_BIT_PFIFO, 0);
+                        assert_eq!(deliver(), [(7, host)]);
+                    }
+                    irq.reopen();
+                    assert!(deliver().is_empty());
+                    assert_ne!(mask() & PMC_BIT_PFIFO, 0);
+                    irq.top();
+                    assert_ne!(mask() & PMC_BIT_PFIFO, 0, "owner reset the budget");
+                    assert_eq!(deliver(), [(7, host)]);
+                } else {
+                    assert!(deliver().is_empty());
+                    irq.pfifo(|p| p.pending = channel);
+                    assert_eq!(irq.top(), (crate::irq::HANDLED, [1, 1, 0]));
+                }
+                // SAFETY: callbacks finished and the test still has exclusive use of the engine pool.
+                let eng = unsafe { (*rn::test_engine_pool()).test_engine() };
+                eng.gpu_id = 7;
+                eng.disarm_pgraph_irq();
+                eng.active = false;
+                eng.pci = core::ptr::null_mut();
+            }
+        }
+        LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
+    }
     struct MockPraminGuard(*mut c_void);
 
     impl MockPraminGuard {
@@ -26826,7 +27058,7 @@ mod tests {
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
         let (pde3, pde0) = unsafe {
@@ -29341,12 +29573,14 @@ mod tests {
         assert_eq!(pool.read_ptimer_checked(0x100), Err(status::NOT_SUPPORTED));
     }
 
+    unsafe extern "C" {
+        fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
+    }
     #[test]
     fn shared_gr0_resets_only_when_physically_stuck_on_faulting_context() {
         use nv_rs_core::rmapi::channel::Engine;
         unsafe extern "C" {
             fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
-            fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
             fn nv_rs_test_gr_reset_calls() -> u32;
         }
 

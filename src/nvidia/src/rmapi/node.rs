@@ -3191,6 +3191,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Err((_, touched, false)) = outcome {
             self.record_unconfirmed_dma_map(os, engine, pin, touched, dma_sparse);
         } else {
+            if outcome.is_ok() {
+                // Neither a pin nor a record tells eviction of these entries (stock divergence SD-243).
+                let (gpu, backing) = self.classes.unconfirmed_dma_map_backing(pin.slot);
+                self.classes.memory.keep_in_place(gpu, backing);
+            }
             self.release_mem_mapper_map_pin(os, engine, pin);
         }
         super::mem_mapper::classify_mm_map_result(

@@ -46,6 +46,8 @@ void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress);
 void nv_rs_irq_stats_dump(void);
 #endif
 int nv_rs_irq_arm(struct nv_rs_irq *irq);
+/* The matching one-shot unmask runs with the top-half lock held and must not sleep. */
+int nv_rs_irq_arm_with(struct nv_rs_irq *irq, int (*bound)(void *), int (*unmask)(void *));
 int nv_rs_irq_quiesce(struct nv_rs_irq *irq);
 /* Fail-closed disarm after a caller-side PMC mask failure (inhibits INTx and latches mask_required). */
 int nv_rs_irq_fail_closed(struct nv_rs_irq *irq);

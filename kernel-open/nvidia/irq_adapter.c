@@ -377,7 +377,7 @@ static void irq_restore_armed_lines(struct nv_rs_irq *owner, bool was_lines_enab
 }
 
 /*
- * Unified fail-closed disarm helper shared by nv_rs_irq_arm rollback paths and
+ * Unified fail-closed disarm helper shared by nv_rs_irq_arm_with rollback paths and
  * irq_quiesce unrecoverable mask/rollback paths:
  * - For INTx (when not yet inhibited), inhibits device INTx via pci_intx(pdev, 0)
  *   without touching shared Linux IRQ lines, then disarms and synchronizes.
@@ -403,7 +403,8 @@ static int irq_fail_closed_disarm(struct nv_rs_irq *owner, int fail_error,
     return fail_error;
 }
 
-int nv_rs_irq_arm(struct nv_rs_irq *owner)
+int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
+                       int (*unmask)(void *))
 {
     unsigned int i;
     int error = 0;
@@ -420,7 +421,16 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
     /* IRQ handlers must be armed before a source can interrupt on unmask. */
     smp_store_release(&owner->armed, true);
     NV_RS_IRQ_NOTE_ARM(owner);
-    error = owner->ops.unmask(owner->context);
+    if (unmask && bound == owner->ops.unmask) {
+        unsigned long flags;
+
+        /* Serialize the temporary enable with top-half quarantine and mask publication. */
+        spin_lock_irqsave(&owner->top_lock, flags);
+        error = unmask(owner->context);
+        spin_unlock_irqrestore(&owner->top_lock, flags);
+    } else {
+        error = owner->ops.unmask(owner->context);
+    }
     if (!error) {
         owner->mask_required = false;
         irq_restore_intx_if_inhibited(owner);
@@ -455,6 +465,10 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
 done:
     mutex_unlock(&owner->transition);
     return error;
+}
+int nv_rs_irq_arm(struct nv_rs_irq *owner)
+{
+    return nv_rs_irq_arm_with(owner, NULL, NULL);
 }
 static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
 {

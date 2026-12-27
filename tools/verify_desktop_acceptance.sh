@@ -242,9 +242,11 @@ driver_health_ok() {
 
 run_vaapi_probe() {
     local render_node="$1" out
-    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}" 2>&1)" || return $?
+    out="$(LIBVA_DRIVER_NAME=nvidia NVD_BACKEND=direct timeout -k 2 15 vainfo --display drm --device "${render_node}")" || return $?
     printf '%s\n' "${out}" >&2
-    grep -qE 'VAProfileH264|VAProfileHEVC|VAProfileAV1' <<<"${out}"
+    # vainfo lists one profile/entrypoint pair per row. An encoder alone
+    # cannot establish decode support, nor can a VLD row for another codec.
+    grep -qxE '[[:space:]]*VAProfile(H264|HEVC|AV1Profile)[[:alnum:]_]+[[:space:]]*:[[:space:]]*VAEntrypointVLD[[:space:]]*' <<<"${out}"
 }
 
 run_hda_eld_probe() {

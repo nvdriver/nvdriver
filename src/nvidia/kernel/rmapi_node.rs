@@ -6313,7 +6313,7 @@ mod recovery_tests {
         const GPU_GSP: u32 = 91;
         const GPU_ENG: u32 = 92;
 
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         crate::gsp_bringup::reset_native_quarantine_for_test();
         let mut engines = LiveEnginePool::new();
 
@@ -6343,7 +6343,7 @@ mod recovery_tests {
         let profile = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(
             nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107,
         );
-        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        let _qguard = crate::gsp_quarantine::test_quarantine_lock();
         crate::gsp_bringup::reset_native_quarantine_for_test();
         let mut engines = LiveEnginePool::new();
         assert_eq!(
@@ -7639,7 +7639,7 @@ pub(crate) unsafe fn update_live_telemetry(
         };
         let power_mw = hw_power_mw.filter(|mw| (100..=450_000).contains(mw));
         f.live_power_mw = power_mw.unwrap_or(0);
-        let gv100_power_mw = power_mw.filter(|_| f.is_gv100());
+        let sampled_power_mw = power_mw.filter(|_| f.is_physical());
         #[cfg(test)]
         let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
         #[cfg(not(test))]
@@ -7686,7 +7686,7 @@ pub(crate) unsafe fn update_live_telemetry(
         {
             log.note(gpc_khz, mclk_khz, || now);
         }
-        if let (Some(time), Some(mw)) = (now, gv100_power_mw)
+        if let (Some(time), Some(mw)) = (now, sampled_power_mw)
             && let Some(log) = node.gpus.power_log_mut(gpu_id)
         {
             log.note(time, mw);
@@ -7869,6 +7869,27 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u32(&powers, 4), 16);
         assert_eq!(idx::u64(&powers, 8), 0x7_6000_0000);
         assert_eq!(idx::u32(&powers, 20), 42_000);
+
+        let gp104 = add_test_gpu(node, 7, 0x1bb3, 0x1340_00a1);
+        nv_rs_test_pci_gpu_id_set(gp104);
+        fixture_mmio_set(0x9400, 0x8000_0000);
+        update_live_telemetry(pci, 0, None, Some(24_620), None, true);
+        fixture_mmio_set(0x9400, 0x9000_0000);
+        update_live_telemetry(pci, 0, None, Some(0), None, true);
+        fixture_mmio_set(0x9400, 0x21);
+        update_live_telemetry(pci, 0, None, Some(25_100), None, true);
+        let log = (*node).gpus.power_log(gp104).unwrap();
+        assert_eq!(log.reply(&mut powers).0, 0);
+        assert_eq!(idx::u32(&powers, 4), 16);
+        assert_eq!(idx::u64(&powers, 8), 0x7_8000_0000);
+        assert_eq!(idx::u32(&powers, 20), 24_620);
+
+        (*node).gpus.facts_mut(gp104).unwrap().props.is_virtual = true;
+        fixture_mmio_set(0x9400, 0xa000_0000);
+        update_live_telemetry(pci, 0, None, Some(26_000), None, true);
+        let log = (*node).gpus.power_log(gp104).unwrap();
+        assert_eq!(log.reply(&mut powers).0, 0);
+        assert_eq!(idx::u32(&powers, 4), 16);
 
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
@@ -8258,6 +8279,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
+    gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
 ) -> Result<(), LegacyActivationFailure> {
     if profile.id.is_kepler() {
         // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
@@ -8381,6 +8403,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
             refresh_ecc_enabled(facts, pci);
             refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &try_rd);
+            if let Some(fb) = gp104_fb {
+                facts.publish_gp104_fb_geometry(fb.ram_type, fb.geometry);
+            }
             let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
             set_live_ecc_expected_mask(gpu_id, gen_id, facts.known_live_ecc_subp_mask());
             facts.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(facts.arch()[0], try_rd);
@@ -11837,7 +11862,7 @@ fn an_mmu_fault_is_put_in_words_on_a_pascal_gpu_only() {
 fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
     use nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo;
     let _lock = lock_test_engine_pool();
-    let _quarantine = crate::gsp_bringup::test_quarantine_lock();
+    let _quarantine = crate::gsp_quarantine::test_quarantine_lock();
     crate::gsp_bringup::reset_native_quarantine_for_test();
     let test_node = test_rmapi_node();
     let node = test_node.node;
@@ -11886,7 +11911,7 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
 fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
     use nv_rs_core::gpu::pascal_sm_order::PesMasks;
     let _lock = lock_test_engine_pool();
-    let _quarantine = crate::gsp_bringup::test_quarantine_lock();
+    let _quarantine = crate::gsp_quarantine::test_quarantine_lock();
     crate::gsp_bringup::reset_native_quarantine_for_test();
     let test_node = test_rmapi_node();
     let node = test_node.node;
@@ -12277,7 +12302,7 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
     crate::gsp_route::sync_fast_nonstall_table(unsafe { &*raw });
     assert!(unsafe { nv_rs_test_fast_nonstall_is_ready() });
 
-    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
     crate::gsp_bringup::mark_native_quarantine_for_test(91);
     // SAFETY: raw was initialized above and the fixture owns it exclusively.
     let blocked = unsafe { nv_rs_rmapi_close(raw, CLOSE_SHUTDOWN_OWNER) };
@@ -12379,7 +12404,7 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
         status::OK.0
     );
 
-    let _guard = crate::gsp_bringup::test_quarantine_lock();
+    let _guard = crate::gsp_quarantine::test_quarantine_lock();
     crate::gsp_bringup::mark_native_quarantine_for_test(gpu_id + 1);
     reconcile_gsp_clients(node, OWNER);
     assert!(node.client_owned_by(CLIENT, OWNER));
@@ -13031,8 +13056,9 @@ unsafe fn test_execute(node: *mut Node, owner: u64, escape: u32, top: &mut [u8],
 #[test]
 fn a_client_frees_nothing_while_a_gpu_may_still_reach_its_memory() {
     use crate::gsp_bringup::{
-        mark_native_quarantine_for_test, reset_native_quarantine_for_test, test_quarantine_lock,
+        mark_native_quarantine_for_test, reset_native_quarantine_for_test,
     };
+    use crate::gsp_quarantine::test_quarantine_lock;
     use nv_rs_core::le::idx::{put_u32, u32 as rd};
     use nv_rs_core::rmapi::{escape, status};
 
@@ -14913,59 +14939,67 @@ static mut SPILL_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
 /// Lends `gpu_id`'s kernel-side area client-heap video memory until two context sets of `set` would be placed,
 /// and takes back empty chunks once the area alone would place four (stock divergence SD-102). Stock CPU-RM allocates those buffers from the whole FB
 /// heap (PMA), so a full area should not fail an allocation the heap can serve.
+/// Lending and returning a chunk allocate and free client memory, which reaches the GPU again (`ga10x::get`), so no
+/// reference to the GPU is held across them: the caller holds none, and each step here takes its own.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn spill_top_up(
-    node: &mut Node,
-    g: &mut crate::ga10x::Ga10xGpu,
-    gpu_id: u32,
-    set: [u64; 3],
-) {
+pub(crate) fn spill_top_up(node: &mut Node, gpu_id: u32, set: [u64; 3]) {
     // room for two context sets before the object, and a chunk goes back only once the area alone holds four
     let two: [u64; 6] = core::array::from_fn(|i| set[i % 3]);
     let want = two.iter().fold(0u64, |a, &b| a.saturating_add(b));
-    while g.mem.spill_wanted(&two) {
-        let (base, token) = match spill_lend(node, g, gpu_id) {
+    while crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.spill_wanted(&two)) {
+        let (base, token) = match spill_lend(node, gpu_id) {
             Ok(lent) => lent,
             Err(why) => {
-                spill_refused(g, why, want);
+                spill_refused(gpu_id, why, want);
                 break;
             }
         };
-        if !g.mem.spill_add(base, token) {
+        if !crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.spill_add(base, token)) {
             spill_return(node, gpu_id, token);
-            spill_refused(g, 7, want);
+            spill_refused(gpu_id, 7, want);
             break;
         }
     }
-    spill_take_back(node, g, gpu_id, set);
+    spill_take_back(node, gpu_id, set);
 }
 
-/// Gives back `gpu_id`'s empty lent chunks once its area alone would place four context sets of `set`.
+/// Gives back `gpu_id`'s empty lent chunks once its area alone would place four context sets of `set`. The GPU is
+/// borrowed only to pick each chunk, not while [`spill_return`] frees it.
 #[cfg(not(nv_rs_edu_guest))]
-fn spill_take_back(node: &mut Node, g: &mut crate::ga10x::Ga10xGpu, gpu_id: u32, set: [u64; 3]) {
+fn spill_take_back(node: &mut Node, gpu_id: u32, set: [u64; 3]) {
     let four: [u64; 12] = core::array::from_fn(|i| set[i % 3]);
-    while let Some(token) = g.mem.spill_take_empty(&four) {
+    while let Some(token) = crate::ga10x::get(gpu_id).and_then(|g| g.mem.spill_take_empty(&four)) {
         spill_return(node, gpu_id, token);
     }
 }
 
-/// After a confirmed RM_FREE, which may have emptied a lent chunk: [`spill_take_back`] on every GA10x GPU with chunks
-/// lent, so an idle session does not keep them. The caller holds the RM API node's lock.
+/// After a confirmed RM_FREE or a file's close (its clients freed), which may have emptied a lent chunk:
+/// [`spill_take_back`] on every GA10x GPU with chunks lent, so an idle session does not keep them. The GPUs are
+/// listed first and the chunks returned after, outside [`crate::ga10x::each_active`]'s borrow. The caller holds the RM
+/// API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn spill_after_free(node: &mut Node) {
+    let mut lent = [(0u32, [0u64; 3]); crate::ga10x::MAX_GPUS];
+    let mut n = 0;
     crate::ga10x::each_active(|g| {
-        if g.mem.any_lent() {
-            let (gpu_id, set) = (g.gpu_id, g.ctx_sizes());
-            spill_take_back(node, g, gpu_id, set);
+        if g.mem.any_lent() && n < lent.len() {
+            lent[n] = (g.gpu_id, g.ctx_sizes());
+            n += 1;
         }
     });
+    for &(gpu_id, set) in &lent[..n] {
+        spill_take_back(node, gpu_id, set);
+    }
 }
 
 /// Logs why a chunk could not be lent, once per reason in a row: 1 no client heap, 2 grant refused, 3 misaligned or
 /// short grant, 4 no handle, 5 insert failed, 6 no free lent slot, 7 the area refused the base.
 #[cfg(not(nv_rs_edu_guest))]
-fn spill_refused(g: &crate::ga10x::Ga10xGpu, why: u32, want: u64) {
+fn spill_refused(gpu_id: u32, why: u32, want: u64) {
     static LAST: AtomicU32 = AtomicU32::new(0);
+    let Some(g) = crate::ga10x::get(gpu_id) else {
+        return;
+    };
     if LAST.swap(why, Ordering::Relaxed) != why {
         crate::ga10x_gsp::error(
             g.mem.regs.0,
@@ -14982,14 +15016,19 @@ fn spill_refused(g: &crate::ga10x::Ga10xGpu, why: u32, want: u64) {
 /// (BAR1-visible memory stays with the clients that map it), else anywhere in the heap; its base and token.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn spill_lend(node: &mut Node, g: &crate::ga10x::Ga10xGpu, gpu_id: u32) -> Result<(u64, u64), u32> {
+fn spill_lend(node: &mut Node, gpu_id: u32) -> Result<(u64, u64), u32> {
     const CHUNK: u64 = crate::ga10x_mem::SPILL_CHUNK;
     const ALIGN: u64 = 0x20_0000;
-    let (base, last) = (g.mem.client_base, g.mem.client_last);
+    // the GPU is read here and after the grant, not held across it
+    let Some((base, last, bar1_mapped)) =
+        crate::ga10x::get(gpu_id).map(|g| (g.mem.client_base, g.mem.client_last, g.mem.bar1_mapped))
+    else {
+        return Err(1);
+    };
     if base > last {
         return Err(1);
     }
-    let above = g.mem.bar1_mapped.next_multiple_of(ALIGN).max(base);
+    let above = bar1_mapped.next_multiple_of(ALIGN).max(base);
     let region = nv_rs_core::rmapi::memory::VideoRegion {
         base: if above <= last && last - above + 1 >= CHUNK {
             above
@@ -15083,14 +15122,16 @@ fn spill_lend(node: &mut Node, g: &crate::ga10x::Ga10xGpu, gpu_id: u32) -> Resul
         return Err(if handle.is_none() { 4 } else { 5 });
     };
     *slot = (gpu_id, h);
-    crate::ga10x_gsp::note(
-        g.pci,
-        b"kernel-side video memory: lent a client-heap chunk (base, size, area in use)\0",
-        video.offset,
-        video.size,
-        g.mem.int_used,
-        0,
-    );
+    if let Some(g) = crate::ga10x::get(gpu_id) {
+        crate::ga10x_gsp::note(
+            g.pci,
+            b"kernel-side video memory: lent a client-heap chunk (base, size, area in use)\0",
+            video.offset,
+            video.size,
+            g.mem.int_used,
+            0,
+        );
+    }
     Ok((video.offset, u64::from(h)))
 }
 
@@ -17384,6 +17425,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
                 &mut *ptr::addr_of_mut!(LIVE_ENGINES),
                 owner,
             ) as i32;
+            // a process that exits frees its contexts here, not by RM_FREE: a client-heap chunk they emptied goes
+            // back as after a free (`spill_after_free`, stock divergence SD-102), before RUSD shows the memory
+            spill_after_free(&mut *node);
             // the RUSD objects of the closed clients drop out of what GSP-RM polls, and RUSD's memory sections
             // show what their memory gave back
             crate::gsp_route::rusd_reconcile(&mut *node);

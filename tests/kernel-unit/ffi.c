@@ -12,8 +12,16 @@
 
 /* Minimal no-op adapters for the first-open stage fixture. */
 u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
+int nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    return pci ? 0 : -EINVAL;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
+{
+    if (!pci || gen < 1 || gen > 5)
+        return -EINVAL;
+    return 0;
+}
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
     (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
@@ -367,6 +375,10 @@ static fixture_irq_regs_fn irq_regs;
 void fixture_irq_regs(fixture_irq_regs_fn model) { irq_regs = model; }
 bool nv_rs_ga10x_events_enabled(void) { return irq_regs != NULL; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
+static const char *ga10x_nvlink = "off";
+const char *nv_rs_ga10x_nvlink(void) { return ga10x_nvlink; }
+void fixture_set_ga10x_nvlink(const char *value);
+void fixture_set_ga10x_nvlink(const char *value) { ga10x_nvlink = value; }
 static pthread_mutex_t uvm_kchan_lock[8] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
@@ -1233,7 +1245,6 @@ static const struct fixture_irq_ops *irq_ops;
 static void *irq_ctx;
 u32 fixture_irq_top(void) { return irq_ops->top(irq_ctx, 0); }
 void fixture_irq_thread(void) { irq_ops->thread(irq_ctx, 0); }
-
 struct nv_rs_test_irq_slot {
     bool allocated;
     bool armed;
@@ -1324,19 +1335,33 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
  * `nv_rs_pci_*` host stubs that collide with `tests/irq-mock/irq_mock.h`, so it
  * cannot directly `#include "irq_adapter.c"`). Transitions here are kept aligned
  * with production `kernel-open/nvidia/irq_adapter.c` (unified fail-closed disarm +
- * `mask_required = true` on `nv_rs_irq_arm` rollback mask failures, `-ESTALE`
- * first-mask disarm -> `-EIO`, rollback unmask failures, and `all_bank_fail_closed`).
+ * `mask_required = true` on `nv_rs_irq_arm_with` rollback mask failures, `-ESTALE`
+ * first-mask disarm -> `-EIO`, rollback unmask failures, `top_lock` serialization
+ * on matching temporary unmask callbacks, and `all_bank_fail_closed`).
  */
-int nv_rs_irq_arm(void *ptr)
+int nv_rs_irq_arm_with(void *ptr, int (*bound)(void *), int (*unmask)(void *))
 {
-    if (irq_regs)
+    if (irq_regs) {
+        if (unmask && bound == irq_ops->unmask) {
+            size_t flags = nv_rs_irq_top_lock(ptr);
+            int err = unmask(irq_ctx);
+            nv_rs_irq_top_unlock(ptr, flags);
+            return err;
+        }
         return irq_ops->unmask(irq_ctx);
+    }
     if (fixture_gp102_irq_on && ptr == &fixture_gp102_irq_sentinel) {
         fixture_gp102_irq_arms++;
         if (fixture_gp102_irq_arm_rc != 0)
             return fixture_gp102_irq_arm_rc;
         if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->unmask) {
             fixture_gp102_irq_unmasks++;
+            if (unmask && bound == fixture_gp102_irq_ops->unmask) {
+                size_t flags = nv_rs_irq_top_lock(ptr);
+                int err = unmask(fixture_gp102_irq_ctx);
+                nv_rs_irq_top_unlock(ptr, flags);
+                return err;
+            }
             return fixture_gp102_irq_ops->unmask(fixture_gp102_irq_ctx);
         }
         return 0;
@@ -1349,7 +1374,14 @@ int nv_rs_irq_arm(void *ptr)
     if (s->all_bank_fail_closed)
         return -EIO;
     s->armed = true;
-    int err = s->ops.unmask(s->context);
+    int err;
+    if (unmask && bound == s->ops.unmask) {
+        size_t flags = nv_rs_irq_top_lock(ptr);
+        err = unmask(s->context);
+        nv_rs_irq_top_unlock(ptr, flags);
+    } else {
+        err = s->ops.unmask(s->context);
+    }
     if (!err) {
         s->mask_required = false;
         return 0;
@@ -1441,6 +1473,7 @@ int nv_rs_irq_quiesce(void *ptr)
     s->mask_required = false;
     return 0;
 }
+int nv_rs_irq_arm(void *ptr) { return nv_rs_irq_arm_with(ptr, NULL, NULL); }
 int nv_rs_irq_fail_closed(void *ptr)
 {
     if (irq_regs) {
