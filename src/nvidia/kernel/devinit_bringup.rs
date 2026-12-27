@@ -656,7 +656,9 @@ fn run_gp104_devinit(
         guard,
         monotonic_timeout: true,
     };
-    io.guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
+    io.guard
+        .devinit_progress()
+        .set(DevinitProgress::LaunchIncomplete);
     // The chip was validated against PMC_BOOT_0 by gp104_runtime_vram before any
     // chip-specific register is programmed; GP107 takes its own pre-Devinit sequence.
     let prepared = match chip {
@@ -695,7 +697,9 @@ fn run_gp104_devinit(
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
-        io.guard.devinit_progress().set(DevinitProgress::DmaRetained);
+        io.guard
+            .devinit_progress()
+            .set(DevinitProgress::DmaRetained);
         return Err(-5);
     }
 
@@ -797,7 +801,14 @@ fn gp104_cold_post(
             code_dma.as_ref().ok_or(-5)?.1.address,
             data_dma.as_ref().ok_or(-5)?.1.address,
         );
-        run_gp104_devinit(guard, &pack, workspace, scratch.as_mut_slice(), &descriptor, chip)
+        run_gp104_devinit(
+            guard,
+            &pack,
+            workspace,
+            scratch.as_mut_slice(),
+            &descriptor,
+            chip,
+        )
     })();
     if guard.devinit_progress().get() != DevinitProgress::DmaRetained {
         for (backing, mapping) in [data_dma, code_dma].into_iter().flatten() {
@@ -828,6 +839,8 @@ fn pascal_devinit_chip(device: u16, boot0: Option<u32>) -> Option<PascalDevinitC
     let boot0 = boot0.filter(|&v| v != u32::MAX && v >> 20 != 0xbad)?;
     let (chip, arch) = match device {
         0x1cb3 => (PascalDevinitChip::Gp107, 0x137),
+        // GeForce GTX 1050 Ti (GP107): cold whenever it is not the boot display.
+        0x1c82 => (PascalDevinitChip::Gp107, 0x137),
         0x1bb3 | 0x1b81 => (PascalDevinitChip::Gp104, 0x134),
         _ => return None,
     };
@@ -841,9 +854,23 @@ mod pascal_devinit_chip_tests {
     #[test]
     fn chip_follows_the_admitted_device_and_boot0() {
         // Quadro P400 PMC_BOOT_0 0x137000a1, GTX 1070 0x134000a1.
-        assert_eq!(pascal_devinit_chip(0x1cb3, Some(0x1370_00a1)), Some(PascalDevinitChip::Gp107));
-        assert_eq!(pascal_devinit_chip(0x1b81, Some(0x1340_00a1)), Some(PascalDevinitChip::Gp104));
-        assert_eq!(pascal_devinit_chip(0x1bb3, Some(0x1340_00a1)), Some(PascalDevinitChip::Gp104));
+        assert_eq!(
+            pascal_devinit_chip(0x1cb3, Some(0x1370_00a1)),
+            Some(PascalDevinitChip::Gp107)
+        );
+        // GeForce GTX 1050 Ti (GP107, 0x1c82) takes the same GP107 entry as the P400.
+        assert_eq!(
+            pascal_devinit_chip(0x1c82, Some(0x1370_00a1)),
+            Some(PascalDevinitChip::Gp107)
+        );
+        assert_eq!(
+            pascal_devinit_chip(0x1b81, Some(0x1340_00a1)),
+            Some(PascalDevinitChip::Gp104)
+        );
+        assert_eq!(
+            pascal_devinit_chip(0x1bb3, Some(0x1340_00a1)),
+            Some(PascalDevinitChip::Gp104)
+        );
     }
 
     #[test]
@@ -853,6 +880,9 @@ mod pascal_devinit_chip_tests {
         assert_eq!(pascal_devinit_chip(0x1cb3, Some(0xbadf_1002)), None);
         assert_eq!(pascal_devinit_chip(0x1cb3, Some(0x1340_00a1)), None);
         assert_eq!(pascal_devinit_chip(0x1b81, Some(0x1370_00a1)), None);
+        // The 1050 Ti is refused when PMC_BOOT_0 does not carry the GP107 arch (0x137).
+        assert_eq!(pascal_devinit_chip(0x1c82, Some(0x1340_00a1)), None);
+        assert_eq!(pascal_devinit_chip(0x1c82, Some(0xbadf_1002)), None);
         assert_eq!(pascal_devinit_chip(0x1234, Some(0x1370_00a1)), None);
     }
 }
@@ -869,7 +899,9 @@ pub(crate) fn gp104_runtime_vram(
     const GTX_1070: u16 = 0x1b81;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
-    if !matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400) {
+    // GeForce GTX 1050 Ti (GP107): same cold-board behaviour as the P400.
+    const GTX_1050_TI: u16 = 0x1c82;
+    if !matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400 | GTX_1050_TI) {
         return Ok(None);
     }
     // Bind the chip-specific Devinit preparation to the device that admitted this path:
@@ -895,10 +927,10 @@ pub(crate) fn gp104_runtime_vram(
     }
     let posted = match vbios_devinit::gp104_posted(guard) {
         Some(posted) => posted,
-        // An unreadable completion marker is not evidence of a cold board: on a P400 that this
-        // driver has not touched yet, fall back to the plain geometry probe (the pre-cold-POST
-        // behaviour). Only a readable "not posted" marker starts the cold POST.
-        None if device == QUADRO_P400
+        // An unreadable completion marker is not evidence of a cold board: on a P400 or a
+        // 1050 Ti that this driver has not touched yet, fall back to the plain geometry probe
+        // (the pre-cold-POST behaviour). Only a readable "not posted" marker starts the cold POST.
+        None if matches!(device, QUADRO_P400 | GTX_1050_TI)
             && matches!(progress, DevinitProgress::Fresh | DevinitProgress::Idle) =>
         {
             return Ok(None);
@@ -915,5 +947,7 @@ pub(crate) fn gp104_runtime_vram(
     } else {
         reconcile_gp104_bus(guard)?;
     }
-    vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
+    vbios_devinit::gp104_posted_vram_bytes(guard)
+        .map(Some)
+        .ok_or(-5)
 }

@@ -2732,7 +2732,21 @@ fn try_gp107_signed_runtime(
             gp107_firmware::read_pri_status(&mut guard, 0x8_7408)? & 0x0010_0000 != 0,
         )
     };
-    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    let mut fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    if fb_bytes == 0 {
+        // A board the system BIOS never POSTed (secondary display, VFIO reset) reports no
+        // usable VRAM until the Pascal Devinit has run; the signed layout cannot be sized
+        // without it, so run the same cold-POST the legacy boot uses before giving up.
+        let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+        let mut guard = unsafe { lease.lock_register_io()? };
+        let device = lease.device()?;
+        if let Some(bytes) =
+            crate::devinit_bringup::gp104_runtime_vram(&mut guard, device, &legacy_fw)?
+        {
+            drop(guard);
+            fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(bytes, effective_vram_limit_mb(pci));
+        }
+    }
     let (runtime_cursor, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if fb_bytes <= 512 << 20 {
         const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
