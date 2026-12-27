@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Differential EDID mode selection and host-only paired latency measurement."""
-import argparse, hashlib, json, os, platform, re, signal, statistics, subprocess, tempfile
+import argparse, hashlib, json, os, platform, re, statistics, subprocess, sys, tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 ROOT=Path(__file__).resolve().parents[1]
 SRC='src/nvidia/src/nvkms/modes.rs'
 FLAGS=['--edition=2024','-C','opt-level=2','-C','overflow-checks=yes','-C','codegen-units=1']
@@ -31,27 +34,7 @@ def validate_oracle(proof):
 
 
 def _run_rustc(cmd):
- proc = subprocess.Popen(cmd, start_new_session=True)
- try:
-  proc.communicate(timeout=COMPILE_TIMEOUT)
- except BaseException:
-  try:
-   os.killpg(proc.pid, signal.SIGTERM)
-  except ProcessLookupError:
-   pass
-  try:
-   proc.communicate(timeout=5)
-  except subprocess.TimeoutExpired:
-   pass
-  try:
-   os.killpg(proc.pid, signal.SIGKILL)
-  except ProcessLookupError:
-   pass
-  if proc.poll() is None:
-   proc.communicate()
-  raise
- if proc.returncode != 0:
-  raise subprocess.CalledProcessError(proc.returncode, cmd)
+ run_process_group(cmd, timeout=COMPILE_TIMEOUT, check=True)
 
 
 def base_fixture(revision, modes_source):
