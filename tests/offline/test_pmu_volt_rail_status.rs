@@ -311,9 +311,7 @@ impl Reg {
             self.pwm_reads.push(off);
         }
         if self.fail_read == Some(off) {
-            if self.fail_read_left == 1 {
-                self.fail_read = None;
-            }
+            if self.fail_read_left == 1 { self.fail_read = None; }
             self.fail_read_left = self.fail_read_left.saturating_sub(1);
             return Err(pmu_fbq::INVALID_STATE);
         }
@@ -3382,7 +3380,7 @@ fn vid_pair_reads_both_words_in_order_on_error() {
 fn voltage_load_validates_pwm_before_service_and_after_retirement() {
     let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
     for live in [false, true] {
-        for duty in [0, 160, 0x8000_00a0] {
+        for (duty, prior) in [(0, None), (160, None), (0x8000_00a0, Some(true)), (0, Some(false))] {
             with_rail_set_mode(1, Mode::Silent, |io| {
                 if live {
                     io.mode = Mode::Silent;
@@ -3402,7 +3400,8 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 }
                 io.rail_set_mode = None;
                 io.mode = Mode::AutoReply;
-                assert_without_bar2_or_posts(io, load, (0x63, 0x6300), 1);
+                let load_state = |io: &mut PmuIo<'_, '_>| (load(io), *io.state.volt_groups_loaded.borrow());
+                assert_without_bar2_or_posts(io, load_state, ((0x63, 0x6300), Some(false)), 1);
                 io.enqueue_reply(io.posts.last().unwrap().seq);
 
                 // This reply must remain queued across all entry paths until PWM is valid.
@@ -3428,8 +3427,9 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 io.registers.pwm0.set(160);
                 io.registers.pwm_reads.clear();
                 io.pwm_on_message = Some((320, duty));
+                *io.state.volt_groups_loaded.borrow_mut() = prior;
                 if duty != 160 {
-                    assert_without_bar2_or_posts(io, load, (0x80, 0x80), 1);
+                    assert_without_bar2_or_posts(io, load_state, ((0x80, 0x80), prior), 1);
                 } else {
                     let before = (io.posts.len(), io.interrupt_passes);
                     assert_eq!(load(io), (0, 0));
@@ -3456,12 +3456,20 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                     .borrow()
                     .has_unretired_voltage_mutation_or_rail_set());
 
-                if duty == 160 {
+                if duty != 160 && prior.is_none() {
+                    let old_power_balance = POWER_BALANCE.replace(true);
+                    io.registers.pwm1.set(160);
+                    runtime_pmu_volt_load_for_power(io);
+                    POWER_BALANCE.set(old_power_balance);
+                    assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(true));
+                } else if duty == 160 {
                     io.registers.pwm_reads.clear();
                     let passes = io.interrupt_passes;
                     assert_eq!(load(io), (0, 0));
                     assert_eq!(io.interrupt_passes - passes, 5);
                     assert_eq!(io.registers.pwm_reads, [VID0_PWM_0, VID0_PWM_1]);
+                    io.surface.truncate(pmu_volt::SS_OFF_VOLT_DEVICE_SET as usize);
+                    assert_without_bar2_or_posts(io, load_state, ((0x81, 0x81), Some(false)), 0);
                 }
             });
         }
@@ -6029,10 +6037,7 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
         unload(io, &run1);
         let retained = io.registers.retained_gv100_pmu_volt().unwrap();
         assert_eq!(io.registers.rail_uv(), 650_000);
-        for (auto_volt, ask_ndiv, silent) in [
-            (true, 172, true), (true, 172, false), (false, 172, false),
-            (true, 75, false), (true, 106, false),
-        ] {
+        for (auto_volt, ask_ndiv, silent) in [(true, 172, true), (true, 172, false), (false, 172, false), (true, 75, false), (true, 106, false)] {
             let (s2, r2) = (State::default(), RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]));
             let mut io2 = PmuIo::started(&s2, &r2);
             (io2.sync_pwm, io2.set_fault) = (true, silent.then_some((675_000, SetFault::Silent)));
@@ -6041,24 +6046,19 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
             io2.registers.retain_gv100_pmu_volt(retained);
             ASKED.set(Asked { gpc_ndiv: ask_ndiv, ..DEFAULTS });
             let cap = read_startup_boot_volt_cap(&mut io2.registers);
-            let override_uv = if silent { 675_000 } else { 0 };
-            let bounds = *s2.vbios_volt_bounds.borrow();
-            let (req, uv) = compute_startup_gpc_and_volt(0, None, override_uv, auto_volt, cap, bounds);
+            let (req, uv) = compute_startup_gpc_and_volt(0, None, if silent { 675_000 } else { 0 }, auto_volt, cap, *s2.vbios_volt_bounds.borrow());
             let (mut p0, raised, live) = start_up_to(&mut io2, uv);
-            assert_eq!(io2.set_rpcs.as_slice(), if silent { &[675_000][..] } else { &[] });
-            assert_eq!((raised, cap), (false, 74));
+            assert_eq!((io2.set_rpcs.as_slice(), raised, cap), (if silent { &[675_000][..] } else { &[] }, false, 74));
             let _ = runtime_startup_p0_boost(&mut io2.registers, req, rail_supports_ndiv(raised, live, req), cap, &mut p0, &mut None);
             assert!([NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].iter().all(|b| ((io2.registers.clocks[&(b + NAFLL_OFF_SW_FREQ_REQ)] >> 4) as u16 & 0x1ff) <= 74));
         }
         runtime_case(718_750, |io| {
             io.registers.pwm1.set(0x8000_0043);
-            assert_without_bar2_or_posts(io, |io| runtime_pmu_volt_load(io, None), (0x80, 0x80), 0);
-            assert_eq!(*io.state.volt_groups_loaded.borrow(), None);
+            assert_without_bar2_or_posts(io, |io| (runtime_pmu_volt_load(io, None), *io.state.volt_groups_loaded.borrow()), ((0x80, 0x80), None), 0);
             io.registers.pwm1.set(0x43);
             POWER_BALANCE.set(true);
             runtime_pmu_volt_load_for_power(io);
-            assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(true));
-            assert!(io.set_rpcs.is_empty());
+            assert_eq!((*io.state.volt_groups_loaded.borrow(), io.set_rpcs.is_empty()), (Some(true), true));
         });
         for (pending_ns, settles) in [(100_000, true), (300_000, true), (400_000, false)] {
             runtime_case(718_750, |io| {
@@ -6069,10 +6069,8 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
             });
         }
         let mut pending = Reg { pwm1: Cell::new(0x8000_0043), ..Reg::default() };
-        assert_eq!(read_startup_boot_volt_cap(&mut pending), 74);
-        assert_eq!(pending.pwm_reads, [VID0_PWM_0, VID0_PWM_1].repeat(4));
-        assert_eq!(read_startup_boot_volt_cap(&mut Reg { fail_read: Some(VID0_PWM_0), fail_read_left: 3, ..Reg::default() }), 172);
-        assert_eq!(read_startup_boot_volt_cap(&mut Reg { fail_read: Some(VID0_PWM_0), fail_read_left: 4, ..Reg::default() }), 74);
+        assert_eq!((read_startup_boot_volt_cap(&mut pending), pending.pwm_reads), (74, [VID0_PWM_0, VID0_PWM_1].repeat(4)));
+        assert_eq!([3, 4].map(|fail_read_left| read_startup_boot_volt_cap(&mut Reg { fail_read: Some(VID0_PWM_0), fail_read_left, ..Reg::default() })), [172, 74]);
     });
     runtime_case(718_750, |io| {
         let mut run = started(io, 0);
@@ -6089,12 +6087,10 @@ fn halted_pmu_tick_lowers_pending_pwm_and_keeps_the_cap() {
     runtime_case(718_750, |io| {
         let mut run = started(io, 750_000);
         seconds(io, &mut run, 1);
-        io.copy_out_power = vec![(0, 400_000)];
-        io.registers.fail_read = Some(VID0_PWM_0);
+        (io.copy_out_power, io.registers.fail_read) = (vec![(0, 400_000)], Some(VID0_PWM_0));
         io.registers.p0_register_writes.clear();
         for _ in 0..7 { tick_once(io, &mut run); }
-        assert!(io.registers.p0_register_writes.is_empty());
-        assert_eq!(io.registers.gpc_ndiv(), 172);
+        assert_eq!((io.registers.p0_register_writes.is_empty(), io.registers.gpc_ndiv()), (true, 172));
     });
     for (duty, cap, halt) in [(0x8000_0038, 74, true), (0x8000_003b, 74, true), (0x3b, 124, true), (0x8000_003b, 74, false), (0x48, 74, true)] {
         runtime_case(718_750, |io| {
@@ -6109,8 +6105,7 @@ fn halted_pmu_tick_lowers_pending_pwm_and_keeps_the_cap() {
                 io.registers.clocks.insert(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ, 60 << 4);
                 io.registers.p0_register_writes.clear(); tick_once(io, &mut run);
                 assert!(!io.registers.p0_register_writes.contains(&(NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ)));
-                assert_eq!([NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].map(|base| (io.registers.clocks[&(base + NAFLL_OFF_SW_FREQ_REQ)] >> 4) & 0x1ff), [60, 74, 74, 74]);
-                assert_eq!(io.set_rpcs.len(), posts);
+                assert_eq!(([NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].map(|base| (io.registers.clocks[&(base + NAFLL_OFF_SW_FREQ_REQ)] >> 4) & 0x1ff), io.set_rpcs.len()), ([60, 74, 74, 74], posts));
                 return;
             }
             for (sample, cap) in [(duty, cap), (0x48, cap), (0x8000_003b, 74), (0x48, 74)] {

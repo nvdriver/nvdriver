@@ -9205,7 +9205,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     let Some(initial_pwm) = pmu_read_vid_pwm(io.registers) else {
         return (0x80, 0x80);
     };
-    *field!(io, volt_groups_loaded) = Some(false);
+    let previous_load = field!(io, volt_groups_loaded).replace(false);
     // SAFETY: The locked registers hold the active GPU PCI token for this call.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
 
@@ -9226,6 +9226,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     }
     let (raw_period, measured_uv) = if had_held_mutation {
         let Some(fresh) = pmu_read_vid_pwm(io.registers) else {
+            *field!(io, volt_groups_loaded) = previous_load;
             return (0x80, 0x80);
         };
         fresh
