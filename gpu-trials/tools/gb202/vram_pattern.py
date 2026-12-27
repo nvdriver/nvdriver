@@ -224,9 +224,15 @@ def scan(n, mib):
 
 
 def fill_child(n, mib):
-    r = subprocess.run([sys.executable, os.path.abspath(__file__), "fill", str(n), str(mib)],
-                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       universal_newlines=True, check=False, timeout=120)
+    try:
+        r = subprocess.run([sys.executable, os.path.abspath(__file__), "fill", str(n), str(mib)],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           universal_newlines=True, check=False, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        if exc.output:
+            sys.stdout.write(exc.output if isinstance(exc.output, str) else exc.output.decode(errors="replace"))
+        print(json.dumps({"error": "fill_child_timeout", "timeout_s": 120}, separators=(",", ":")))
+        return 124
     sys.stdout.write(r.stdout)
     return r.returncode
 

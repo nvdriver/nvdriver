@@ -294,6 +294,17 @@ class InloadTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["timeout"], 120)
         self.assertIs(run.call_args.kwargs["check"], False)
 
+    def test_fill_child_timeout_returns_124_and_preserves_partial_output(self):
+        exc = subprocess.TimeoutExpired(["python3"], 120, output=b"partial\n")
+        buf = io.StringIO()
+        with mock.patch.object(vp.subprocess, "run", side_effect=exc), \
+                mock.patch.object(vp.sys, "stdout", buf):
+            rc = vp.fill_child(4, 16)
+        self.assertEqual(rc, 124)
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(lines[0], "partial")
+        self.assertEqual(json.loads(lines[1]), {"error": "fill_child_timeout", "timeout_s": 120})
+
 
 
 ALL_OK = ["params=0", "inload=0", "fill_rmmod=0", "unbind_rmmod=0", "rmmod=0",
@@ -437,6 +448,9 @@ for c in parts:
     if a == "fail":
         print(json.dumps({"error": "stub"}))
         sys.exit(3)
+    if a == "timeout":
+        print(json.dumps({"error": "fill_child_timeout", "timeout_s": 120}))
+        sys.exit(124)
 if parts[-1] == "scan":
     print(json.dumps({"hits": int(a), "words": 1}, separators=(",", ":")))
 else:
@@ -797,6 +811,15 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(out["failed_step"], "rmmod")
         self.assertEqual(out["steps"]["rmmod"], 124)
         self.assertLess(took, 40)
+
+    def test_inload_timeout_rc_124_stops_subsequent_steps(self):
+        out, _, _ = self.run_script(STUB_FILL="timeout")
+        self.assertIs(out["passed"], False)
+        self.assertEqual(out["failed_step"], "inload")
+        self.assertEqual(out["steps"]["inload"], 124)
+        self.assertEqual(out["steps"]["params"], 255)
+        self.assertEqual(out["steps"]["fill_rmmod"], 255)
+        self.assertEqual(out["steps"]["fill_unbind"], 255)
 
     def test_logs_the_ko_hash_srcversion_and_build_id(self):
         ko = self.tmp / "nvidia_rs.ko"
