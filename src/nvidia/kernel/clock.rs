@@ -31,25 +31,38 @@ impl LinuxClock {
 
 #[cfg(test)]
 #[cfg(feature = "host")]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     unsafe extern "C" {
         fn fixture_clock_stop_host_time(stop: bool);
         fn fixture_clock_advance(ns: u64);
+        fn fixture_clock_delay_after_read(ns: u64);
     }
 
-    struct ClockReset;
+    pub(crate) struct ClockReset;
+
+    pub(crate) fn freeze_host_clock(delay_after_read_ns: u64) -> ClockReset {
+        // SAFETY: Host tests run one at a time. Only simulated waits and this one-shot delay advance time.
+        unsafe {
+            fixture_clock_stop_host_time(true);
+            fixture_clock_delay_after_read(delay_after_read_ns);
+        }
+        ClockReset
+    }
+
     impl Drop for ClockReset {
         fn drop(&mut self) {
             // SAFETY: Restores the single-threaded test fixture clock mode on exit or unwind.
-            unsafe { fixture_clock_stop_host_time(false) };
+            unsafe {
+                fixture_clock_delay_after_read(0);
+                fixture_clock_stop_host_time(false);
+            }
         }
     }
 
     #[test]
     fn linux_clock_delegates_system_time_tick_resolution_and_monotonic_ns() {
-        let _reset = ClockReset;
         let mut clock = LinuxClock;
 
         let wall = clock.system_time();
@@ -57,9 +70,7 @@ mod tests {
         assert_eq!(wall.microseconds, 8);
         assert_eq!(clock.tick_resolution_ns(), 4_000_000);
 
-        // SAFETY: Test binary runs with `--test-threads=1`; freezing host time makes monotonic
-        // clock progression depend strictly on `fixture_clock_advance`.
-        unsafe { fixture_clock_stop_host_time(true) };
+        let _reset = freeze_host_clock(0);
         let t0 = clock.monotonic_ns();
         assert_eq!(clock.monotonic_ns(), t0);
         // SAFETY: Advances the single-threaded mock clock by a fixed delta.

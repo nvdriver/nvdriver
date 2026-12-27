@@ -2565,27 +2565,33 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## GSP
 
-### SD-3772 · GMCAPI boot without an explicit OS timer override
+### SD-3772: GMCAPI boot timer selection and final queue drain
 
-- **Stock**. NVIDIA 620.73.04 `timeoutInitializeGpuDefault` obtains the Linux defaults from
+- **Stock:** NVIDIA 620.73.04 `timeoutInitializeGpuDefault` obtains the Linux defaults from
   `osGetTimeoutParams`. On ordinary silicon without vGPU offload, `kgspRecvPoll_IMPL` adds half the
   configured microseconds to the base in 32 bits. `timeoutSet` adds one tick for OS_TIMER.
   The ordinary graphics default gives 6 seconds before tick rounding. The compute default gives 45.
   `timeoutRegistryOverride` accepts a forced internal interval or a nonzero `RmDefaultTimeout` in ms.
-  The same override precedence appears in 580.178.04 `_nv059508rm`.
-- **nvdriver**. For 620.73.04 the CPU side honors an explicit OS_TIMER interval for the initial
-  `GSP_INIT` reply, including a forced zero. Without that override, with a counted OS_DELAY timer, or
-  for another profile, it retains the existing 15-second boot wait. Later RPC waits are unchanged.
-- **Why**. The boot queue has a monotonic deadline. It does not own the RM compute-mode reference count,
+  The same override precedence appears in 580.178.04 `_nv059508rm`. In 620.73.04, `kgspRecvPoll_IMPL`
+  samples the timer before `_kgspRpcDrainEvents`, which reads until the expected reply, an empty
+  queue or an error (`kernel_gsp.c:4019` and `:2169`).
+- **nvdriver:** For 620.73.04 the CPU side honors an explicit OS_TIMER interval for the initial
+  `GSP_INIT` reply, including a forced zero. At boot it reads the module settings `NVreg_RegistryDwords`
+  and `NVreg_RegistryDwordsPerDevice`. Platform registry inputs available to the later runtime
+  timeout path are outside this lookup. At expiry the final poll drains complete records up to
+  the sampled producer position. Later arrivals cannot extend the wait. Without an override, with
+  a counted OS_DELAY timer, or for another profile, the existing 15-second boot wait remains.
+  Later RPC waits are unchanged.
+- **Why:** The boot queue has a monotonic deadline. It does not own the RM compute-mode reference count,
   the OS_DELAY counter, or the thread timeout state. Inferring these from PCI identity would select
   the wrong policy. The bounded queue drain and DMA quarantine on an unconfirmed halt remain in force.
-- **Stock's likely reason**. The device mode and the selected timer determine how long the firmware
+- **Stock's likely reason:** (guess) The device mode and the selected timer determine how long the firmware
   has to respond. Polling RPCs get additional time to process asynchronous events.
-- **Suspect it when** a guest times out during initialization with no reply or a different wait from
+- **Suspect it when:** a guest times out during initialization with no reply or a different wait from
   the stock guest. Compare the host override log, command sequence and firmware events before retrying.
-- **Code**. `src/nvidia/src/gpu/gsp_gmc.rs` (`init_reply_override_us`) and
+- **Code:** `src/nvidia/src/gpu/gsp_gmc.rs` (`init_reply_override_us`) and
   `src/nvidia/kernel/ga10x_gsp.rs` (`wait_gsp_init_gmc`), both marked stock divergence SD-3772.
-- **Status**. Open for automatic timeout selection, other profiles and counted delays.
+- **Status:** Open for automatic timeout selection, other profiles, counted delays and the bounded final drain.
 
 ### SD-243: mapped memory of idle programs moves to system memory when another program needs room
 
