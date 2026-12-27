@@ -48,23 +48,25 @@ class MatchedGuestPayloadsTest(unittest.TestCase):
                 stdout, stderr = proc.communicate(timeout=timeout)
             except BaseException:
                 try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    proc.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    pass
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
-                if cleanup_shm:
                     try:
-                        Path(f"/dev/shm/p4-preflight-{proc.pid}").unlink(missing_ok=True)
-                    except OSError:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
                         pass
+                    try:
+                        proc.communicate(timeout=5)
+                    except (subprocess.TimeoutExpired, ValueError):
+                        pass
+                finally:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+                    if cleanup_shm:
+                        try:
+                            Path(f"/dev/shm/p4-preflight-{proc.pid}").unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 raise
             return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
