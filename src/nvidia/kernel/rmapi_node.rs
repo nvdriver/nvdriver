@@ -10860,7 +10860,7 @@ unsafe fn rc_recover_fault_inner(
         // adapter's `mask` callback can alias `&mut LiveEngine`.
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
-            if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
+            if quiesce_live_irq_for_gpu(gpu_id, irq_handle) != 0 {
                 if !retry_out.is_null() {
                     ptr::write(retry_out, true);
                 }
@@ -11323,7 +11323,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         }
         let irq_handle = crate::rmapi_engine::lookup_live_irq_handle(gpu_id);
         let irq_quiesced = if !irq_handle.is_null() {
-            if crate::rmapi_engine::quiesce_irq_handle(irq_handle) != 0 {
+            if quiesce_live_irq_for_gpu(gpu_id, irq_handle) != 0 {
                 // The worker has already consumed this poll request and a fail-closed
                 // quiesce failure disarms the C owner with `mask_required` set; schedule
                 // delayed retries (fast then slow backoff while present) so servicing
@@ -11382,6 +11382,38 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
         }
     }
+}
+
+/// Recovers any latched `all_bank_fail_closed` state on `irq_handle` (verifying
+/// all PMC interrupt banks are masked under `LIVE_ENGINES`, preserving Pascal
+/// `PMC_BIT_HUB` intent) and then quiesces `irq_handle` with `&mut LiveEngine`
+/// dropped so IRQ callbacks never alias `&mut LiveEngine`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` with no active `LIVE_ENGINES` borrow, and
+/// `irq_handle` is the live IRQ owner published for `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn quiesce_live_irq_for_gpu(gpu_id: u32, irq_handle: *mut core::ffi::c_void) -> i32 {
+    if irq_handle.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `LIVE_ENGINES` borrow,
+    // and `all_bank_fail_closed` guarantees the C IRQ owner is already disarmed and
+    // synchronized (`nv_rs_irq_arm` refuses rearm while the latch is set).
+    if unsafe { crate::rmapi_engine::is_irq_all_bank_fail_closed(irq_handle) } {
+        let recovered = {
+            // SAFETY: Serialized by `nv_rs_rmapi_lock`; borrow ends before `quiesce_irq_handle`.
+            let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+            engines
+                .by_gpu_mut(gpu_id)
+                .is_none_or(|eng| eng.recover_all_bank_fail_closed(irq_handle, true))
+        };
+        if !recovered {
+            return -5;
+        }
+    }
+    // SAFETY: Any `&mut LiveEngine` borrow above has ended; `irq_handle` is live.
+    unsafe { crate::rmapi_engine::quiesce_irq_handle(irq_handle) }
 }
 
 /// Rearms a quiesced live IRQ handle and reconciles any pending Pascal
