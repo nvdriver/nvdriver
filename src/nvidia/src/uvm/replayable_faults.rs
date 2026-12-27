@@ -1662,30 +1662,10 @@ pub fn drain_non_replayable_fault_queue<R: RegisterIo>(
     while get != put && summary.drained < ring_entries {
         let idx = (get % ring_entries) as usize;
         let off = idx * 32;
-        let w0 = u32::from_le_bytes([
-            ring_bytes[off],
-            ring_bytes[off + 1],
-            ring_bytes[off + 2],
-            ring_bytes[off + 3],
-        ]);
-        let w2 = u32::from_le_bytes([
-            ring_bytes[off + 8],
-            ring_bytes[off + 9],
-            ring_bytes[off + 10],
-            ring_bytes[off + 11],
-        ]);
-        let w3 = u32::from_le_bytes([
-            ring_bytes[off + 12],
-            ring_bytes[off + 13],
-            ring_bytes[off + 14],
-            ring_bytes[off + 15],
-        ]);
-        let w7 = u32::from_le_bytes([
-            ring_bytes[off + 28],
-            ring_bytes[off + 29],
-            ring_bytes[off + 30],
-            ring_bytes[off + 31],
-        ]);
+        let w0 = crate::le::idx::u32(ring_bytes, off);
+        let w2 = crate::le::idx::u32(ring_bytes, off + 8);
+        let w3 = crate::le::idx::u32(ring_bytes, off + 12);
+        let w7 = crate::le::idx::u32(ring_bytes, off + 28);
         let fault_type = (w7 & 0x1f) as u8;
         if fault_type == FAULT_TYPE_POISONED {
             let addr = ((u64::from(w3) << 32) | u64::from(w2)) & !0xfff;
