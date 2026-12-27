@@ -2450,6 +2450,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if compat_window && !caller.admin {
                     return status::PROTECTION_FAULT;
                 }
+                // 580 serverMap (_nv056350rm) calls refAddMapping (_nv053879rm)
+                // before resMap. A BAR1 doorbell's subsequent address update needs
+                // this record even when the OS mapping itself needs no allocation.
+                let Some(slot) = self.classes.memory.mappings.alloc_slot() else {
+                    return status::NO_MEMORY;
+                };
                 let (mapped, returned_flags) = if is_kernel {
                     (
                         os.kernel_map_register(object.gpu, base + offset, length),
@@ -2469,11 +2475,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let address = match mapped {
                     Ok(address) => address,
-                    Err(status) => return status,
+                    Err(status) => {
+                        self.classes.memory.mappings.release_empty(slot);
+                        return status;
+                    }
                 };
-                set_quad(top, 32, address);
-                set_word(top, 44, returned_flags);
-                let _ = self.classes.memory.add_mapping(memory::Mapping {
+                let mapping = memory::Mapping {
                     client,
                     memory: handle,
                     gpu: object.gpu,
@@ -2485,7 +2492,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     userd_cookie: 0,
                     bar1_cookie: 0,
                     runtime_bar1: false,
-                });
+                };
+                self.classes.memory.commit_mapping(slot, mapping);
+                set_quad(top, 32, address);
+                set_word(top, 44, returned_flags);
                 status::OK
             }
             _ => status::NOT_SUPPORTED,

@@ -10052,12 +10052,19 @@ impl<A: RmAlloc> Table<A> {
         }
         let slot = self
             .mappings
-            .insert(mapping)
+            .alloc_slot()
             .ok_or(status::INSUFFICIENT_RESOURCES)?;
+        self.commit_mapping(slot, mapping);
+        Ok(())
+    }
+
+    /// Publish a CPU mapping in the empty slot reserved with `mappings.alloc_slot()`.
+    /// If the optional index cannot grow, lookups fall back to the populated slab.
+    pub(super) fn commit_mapping(&mut self, slot: usize, mapping: Mapping) {
+        self.mappings[slot] = Some(mapping);
         self.mapping_index
             .insert(mapping.client, mapping.memory, slot);
         self.mappings_live += 1;
-        Ok(())
     }
     pub fn mapping_room(&self) -> bool {
         self.mappings.has_room()
