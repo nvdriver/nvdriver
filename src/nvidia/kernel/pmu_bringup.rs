@@ -9316,13 +9316,15 @@ fn runtime_pmu_volt_load_for_power(io: &mut PmuIo<'_, '_>) {
     unsafe { nv_rs_pmu_power_log(gpu_id, 27, 1, st, diag_load_st) };
 }
 
-/// Encodes one GV100 `UNIT_CLK` SET window into heap storage (windows are up to `0x10110` bytes).
+/// Encodes a GV100 `UNIT_CLK` SET window and stages the requested prefix in BAR2.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_encode_clk_group(
+fn pmu_stage_clk_group(
     io: &mut PmuIo<'_, '_>,
     group: nv_rs_core::gpu::pmu_clk_groups::ClkGroup,
     out: &mut [u8],
+    offset: u32,
+    bytes: usize,
 ) -> Result<(), u32> {
     use nv_rs_core::gpu::pmu_clk_groups::{ADC_COUNT, ClkGroup};
     let mut cal = [(0u8, 0i8, 0i8); ADC_COUNT];
@@ -9339,7 +9341,10 @@ fn pmu_encode_clk_group(
         .clk_tables()
         .ok_or(0x204u32)?
         .encode_set(group, out, Some(&cal))
-        .ok_or(0x205u32)
+        .ok_or(0x205u32)?;
+    io.surface_at(offset, bytes)
+        .and_then(|at| io.bar2_bytes(at, bytes, |i| out[i]))
+        .map_err(|_| 0x206)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -9357,14 +9362,8 @@ fn pmu_send_clk_group(
     let out = unsafe {
         core::slice::from_raw_parts_mut(memory.pointer.cast::<u8>().as_ptr(), window.len)
     };
-    if let Err(code) = pmu_encode_clk_group(io, group, out) {
+    if let Err(code) = pmu_stage_clk_group(io, group, out, window.offset as u32, window.len) {
         return code;
-    }
-    let stored = io
-        .surface_at(window.offset as u32, window.len)
-        .and_then(|at| io.bar2_bytes(at, window.len, |i| out[i]));
-    if stored.is_err() {
-        return 0x206;
     }
     // Stock asks for max(header, entry) scratch (`_nv017931rm` 0x942872); PMU exits at 0x17781 if smaller.
     let scratch = window.header.max(window.entry);
@@ -9430,14 +9429,14 @@ fn pmu_read_vf_status(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
     // SAFETY: `memory` owns `RM_WINDOW_BYTES` zeroed bytes and nothing else refers to them.
     let out = unsafe { &mut *memory.pointer.cast::<[u8; vf::RM_WINDOW_BYTES]>().as_ptr() };
     // The PMU reads the object mask from the header in the status surface (`0x17797`).
-    if let Err(code) = pmu_encode_clk_group(io, ClkGroup::VfPoint, out) {
+    if let Err(code) = pmu_stage_clk_group(
+        io,
+        ClkGroup::VfPoint,
+        out,
+        vf::CLK_VF_POINT_STATUS_OFFSET as u32,
+        vf::HEADER_BYTES,
+    ) {
         return (code, 0);
-    }
-    let stored = io
-        .surface_at(vf::CLK_VF_POINT_STATUS_OFFSET as u32, vf::HEADER_BYTES)
-        .and_then(|at| io.bar2_bytes(at, vf::HEADER_BYTES, |i| out[i]));
-    if stored.is_err() {
-        return (0x206, 0);
     }
     let read = {
         let transport = field!(io, transport);

@@ -88,7 +88,7 @@ FUNCTIONS = [
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
     "runtime_pmu_volt_load_for_power",
-    "pmu_encode_clk_group",
+    "pmu_stage_clk_group",
     "pmu_send_clk_group",
     "runtime_pmu_clk_load_groups",
     "pmu_read_vf_status",
