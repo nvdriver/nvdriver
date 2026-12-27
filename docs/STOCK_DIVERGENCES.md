@@ -591,8 +591,8 @@ Existing entries keep their original numbers.
   here too. Above 1290 MHz, PCI IDs `10de:1dba` (Quadro GV100, including TITAN V JHH Special Edition subsystem
   `10de:12eb`) and `10de:1db4` (Tesla V100 PCIe 16 GB) use settled PWM and the Standard curve before fabric
   scaling. The workstation profile is selected independently. Failed-ramp recovery respects the applied target
-  and saved PWM ceiling. A settled ceiling below live GPC triggers descent in that thermal tick, including after
-  an ignored VID write. Unknown PWM cannot authorize a raise.
+  and saved PWM ceiling. A settled ceiling below live GPC triggers descent in that thermal tick, including after an
+  ignored VID write, and later ticks finish a descent that a refused write broke off. Unknown PWM allows no raise.
 - **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`p0_live_rail_cap`, `fabric_ndiv_for_gpc`, `vid_duty_for_ndiv`) and
   `src/nvidia/src/gpu/pmu_volt.rs` (`target_volt_uv_for_ndiv`); comment `stock divergence SD-200` at `P0_XBAR_NDIV` and
   at the two voltage functions.
