@@ -1937,8 +1937,16 @@ fn a_fan_status_answer_that_is_not_clean_gives_no_speed() {
             assert_eq!(fan_rpm(io), Some(Ok(0x469)));
             (io.mode, io.fan_row) = (if kind == 2 { mode } else { io.mode }, fan_row(kind, 0x500));
             assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
-            assert_eq!(fan_rpm(io), Some(Err(status)), "{mode:?} {kind}");
-            assert_eq!(fan_status_logs(), [(13, 0, 0x469, 0x5c8c), (13, status, 0, 0)], "{mode:?} {kind}");
+            let mut expected = vec![(13, 0, 0x469, 0x5c8c), (13, status, 0, 0)];
+            // A bad checksum leaves the status surface held, so the next poll reports it busy.
+            let repeated = if matches!(mode, Mode::Unclean(_, 1, _)) {
+                expected.push((13, 0x63, 0, 0));
+                0x63
+            } else {
+                status
+            };
+            assert_eq!(fan_rpm(io), Some(Err(repeated)), "{mode:?} {kind}");
+            assert_eq!(fan_status_logs(), expected, "{mode:?} {kind}");
         });
     }
     for loss in [ClaimLoss::Revoked, ClaimLoss::Remapped] {
