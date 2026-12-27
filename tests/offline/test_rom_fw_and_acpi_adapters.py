@@ -699,6 +699,13 @@ static void test_allocate_error_paths(void)
     assert(nv_rs_rom_fw_free(ctx, tok) == 0);
     assert(mock_dma_unmap_calls == 1 && mock_live_pages == 0);
 
+    /* Aligned DMA address above the 40-bit mask -> -ERANGE. */
+    mock_dma_addr = 1ULL << 40;
+    assert(nv_rs_rom_fw_allocate(ctx, tok) == -ERANGE);
+    assert(mock_dma_map_calls == 2 && mock_live_pages == 1);
+    assert(nv_rs_rom_fw_free(ctx, tok) == 0);
+    assert(mock_dma_unmap_calls == 2 && mock_live_pages == 0);
+
     /* DMA mapping error -> -EIO */
     mock_dma_map_error = true;
     assert(nv_rs_rom_fw_allocate(ctx, tok) == -EIO);
