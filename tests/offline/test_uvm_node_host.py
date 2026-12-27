@@ -283,12 +283,12 @@ MOCK_HEADERS: dict[str, str] = {
 
         struct work_struct;
         typedef void (*work_func_t)(struct work_struct *work);
-        struct work_struct { work_func_t func; };
+        struct work_struct { work_func_t func; bool pending; };
         struct delayed_work { struct work_struct work; };
         struct workqueue_struct { int id; };
 
-        #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
-        #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
+        #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f), .pending = false }
+        #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f), .pending = false } }
 
         extern struct workqueue_struct *system_unbound_wq;
         extern struct workqueue_struct *system_wq;
@@ -505,11 +505,13 @@ MOCK_HEADERS: dict[str, str] = {
             int queue_delayed_calls;
             int cancel_delayed_calls;
             struct work_struct *last_queued_work;
+            struct work_struct *last_cancelled_work;
             int queue_work_calls;
             int schedule_work_calls;
             int flush_work_calls;
             int cancel_work_calls;
             bool run_reap_on_flush;
+            int live_dma_maps;
 
             /* Fault poll / worker mocks */
             int replayable_calls;
@@ -982,6 +984,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.total_mm_count == 0);
         assert(M.total_mm_users == 0);
         assert(M.live_allocs == 0);
+        assert(M.live_dma_maps == 0);
     }
 
     /* ---- Lock primitives ---- */
@@ -1246,6 +1249,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.dma_map_calls++;
         if (M.fail_dma_map)
             return ~0ULL;
+        M.live_dma_maps++;
         dma_addr_t d = M.next_dma_addr;
         M.next_dma_addr += PAGE_SIZE;
         return d;
@@ -1253,6 +1257,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, int dir)
     {
         (void)dev; (void)addr; (void)size; (void)dir;
+        assert(M.live_dma_maps > 0);
+        M.live_dma_maps--;
         M.dma_unmap_calls++;
     }
     bool dma_mapping_error(struct device *dev, dma_addr_t addr)
@@ -1295,6 +1301,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     {
         M.schedule_work_calls++;
         M.last_queued_work = work;
+        if (work)
+            work->pending = true;
         return true;
     }
     bool queue_work(struct workqueue_struct *wq, struct work_struct *work)
@@ -1302,6 +1310,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
         (void)wq;
         M.queue_work_calls++;
         M.last_queued_work = work;
+        if (work)
+            work->pending = true;
         return true;
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay)
@@ -1313,9 +1323,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     bool cancel_work_sync(struct work_struct *work)
     {
-        (void)work;
         M.cancel_work_calls++;
-        return true;
+        M.last_cancelled_work = work;
+        bool was_pending = work && work->pending;
+        if (work)
+            work->pending = false;
+        return was_pending;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork)
     {
@@ -1326,8 +1339,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool flush_work(struct work_struct *work)
     {
         M.flush_work_calls++;
-        if (M.run_reap_on_flush && work && work->func)
+        if (M.run_reap_on_flush && work && work->func) {
+            work->pending = false;
             work->func(work);
+        }
         return true;
     }
 
@@ -2401,16 +2416,25 @@ TEST_HARNESS_C = textwrap.dedent(
         M.drain_deferred_frees_rc = true;
         nv_rs_uvm_schedule_deferred_drain();
         assert(M.schedule_work_calls == 1);
-        M.last_queued_work->func(M.last_queued_work);
+        struct work_struct *drain_work = M.last_queued_work;
+        assert(drain_work != NULL && drain_work->pending);
+        drain_work->pending = false;
+        drain_work->func(drain_work);
         assert(M.drain_deferred_frees_calls == 1);
         assert(M.queue_backing_reclaim_calls == 1);
+
+        /* Re-arm drain work before exit so teardown must cancel that exact work item */
+        nv_rs_uvm_schedule_deferred_drain();
+        assert(drain_work->pending);
 
         /* R620 fault lock/unlock balance */
         nv_rs_uvm_r620_fault_lock();
         nv_rs_uvm_r620_fault_unlock();
 
-        /* Shutdown on node exit stops worker and prevents subsequent start/r620 */
+        /* Shutdown on node exit stops worker, cancels drain work, and prevents subsequent start/r620 */
+        M.last_cancelled_work = NULL;
         nv_rs_uvm_node_exit();
+        assert(M.last_cancelled_work == drain_work && !drain_work->pending);
         q_before = M.queue_delayed_calls;
         int c_before = M.cancel_delayed_calls;
         nv_rs_uvm_fault_poll_start();
@@ -2788,9 +2812,8 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(va_file.refs == 0);
         assert(nv_rs_uvm_mm_retain(va_handle) == NULL);
 
-        /* Drop process's own mm_users reference and release va_file */
-        atomic_set(&proc_mm.mm_users, 0);
-        M.total_mm_users = 0;
+        /* Drop process's own mm_users reference without erasing leak accounting and release va_file */
+        mmput(&proc_mm);
         assert(fops->release(&ino, &va_file) == 0);
         nv_rs_uvm_node_exit();
 
@@ -3158,10 +3181,9 @@ TEST_HARNESS_C = textwrap.dedent(
         stock_mod.state = MODULE_STATE_GOING;
         assert(M.captured_mod_nb->notifier_call(M.captured_mod_nb, MODULE_STATE_GOING, &stock_mod) == NOTIFY_DONE);
 
-        /* Close files & exit */
+        /* Close files & exit (drop process's own mm_users ref without erasing leak accounting) */
         assert(fops->release(&ino, &mm_file) == 0);
-        atomic_set(&proc_mm.mm_users, 0);
-        M.total_mm_users = 0;
+        mmput(&proc_mm);
         assert(fops->release(&ino, &va_file) == 0);
         nv_rs_uvm_node_exit();
 
