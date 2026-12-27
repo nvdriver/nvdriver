@@ -839,7 +839,7 @@ impl HbmAutoBackoff {
     /// after an adaptive backoff re-applies `target` and restores `ceiling_ndiv` whenever
     /// `target != active_ndiv`.
     pub fn on_user_write(&mut self, requested_ndiv: u8) -> Option<u8> {
-        let target = effective_user_target_ndiv(requested_ndiv, STOCK_V100_NDIV);
+        let target = user_target_ndiv(requested_ndiv, STOCK_V100_NDIV);
         self.apply_user_target(requested_ndiv, target)
     }
 
@@ -1542,7 +1542,7 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        let target = effective_user_target_ndiv(requested_ndiv, self.baseline_or_stock_ndiv());
+        let target = effective_user_target_ndiv(requested_ndiv, self);
         let saved_backoff = self.backoff;
         let target = self.backoff.apply_user_target(requested_ndiv, target)?;
         Some(self.step_with_backoff(io, target, saved_backoff, delay_us))
@@ -1689,7 +1689,11 @@ pub enum HbmQuiesceAbortReason {
 pub const QUIESCE_ABORT_LOG_INTERVAL_TICKS: u32 = 10;
 
 #[inline]
-const fn effective_user_target_ndiv(requested_ndiv: u8, baseline_ndiv: u8) -> u8 {
+const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
+    user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv())
+}
+
+const fn user_target_ndiv(requested_ndiv: u8, baseline_ndiv: u8) -> u8 {
     if requested_ndiv == 0 {
         baseline_ndiv
     } else if requested_ndiv < MIN_STOCK_NDIV {
@@ -1807,8 +1811,7 @@ impl HbmDeferredStep {
             if session.state == HbmSessionState::ClockUnknown
                 && let Some(base) = session.baseline
             {
-                let effective =
-                    effective_user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv());
+                let effective = effective_user_target_ndiv(requested_ndiv, session);
                 if requested_ndiv == 0 || effective == base.ndiv() {
                     self.pending_rollback = Some(base);
                     self.pending_rollback_retries = 0;
@@ -1821,8 +1824,7 @@ impl HbmDeferredStep {
             self.pending_user_explicit = true;
             return false;
         }
-        let effective =
-            effective_user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv());
+        let effective = effective_user_target_ndiv(requested_ndiv, session);
         if effective == session.backoff.active_ndiv {
             // Same-target rewrite is a no-op: record the accepted user target so a future
             // ECC backoff is preserved, clear any obsolete queued override, and preserve
@@ -1849,8 +1851,7 @@ impl HbmDeferredStep {
     /// Reconciles passive polling of the effective `v100_hbm_ndiv` target (including per-BDF
     /// map additions or removals) with any queued or instability-suppressed target.
     pub fn record_user_request(&mut self, requested_ndiv: u8, session: &mut HbmSession) {
-        let effective =
-            effective_user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv());
+        let effective = effective_user_target_ndiv(requested_ndiv, session);
         if self
             .suppressed_effective_ndiv
             .is_some_and(|sup| sup != effective)
@@ -1932,7 +1933,7 @@ impl HbmDeferredStep {
             != 0;
         let next_dbe_urgent = self.dbe_urgent || is_dbe;
         if let Some(pending) = self.pending_user_ndiv {
-            let eff = effective_user_target_ndiv(pending, session.baseline_or_stock_ndiv());
+            let eff = effective_user_target_ndiv(pending, session);
             if !satisfies_pending_backoff(session, next_dbe_urgent, eff) {
                 if eff < session.backoff.active_ndiv {
                     // Weaker decrease (e.g. 82 -> 80 while safety rung is 78): record the
@@ -2067,7 +2068,7 @@ impl HbmDeferredStep {
             if !explicit && session.backoff.user_request_unchanged(ndiv) {
                 return None;
             }
-            let target = effective_user_target_ndiv(ndiv, session.baseline_or_stock_ndiv());
+            let target = effective_user_target_ndiv(ndiv, session);
             if target == session.backoff.active_ndiv {
                 session.backoff.user_ndiv = ndiv;
                 session.backoff.ceiling_ndiv = target;
@@ -3426,6 +3427,15 @@ pub(crate) mod tests {
         assert_eq!(backoff.on_instability(STOCK_V100_NDIV), None);
         assert_eq!(backoff.backoff_count, 5);
 
+        let mut stepped = HbmAutoBackoff::new(82);
+        let mut urgent = stepped;
+        assert_eq!(stepped.on_instability(80), Some(80));
+        assert_eq!(stepped.on_instability(80), None);
+        assert_eq!(stepped.on_dbe_disqualify(80), None);
+        assert_eq!(urgent.on_dbe_disqualify(80), Some(80));
+        assert_eq!((stepped.active_ndiv, stepped.ceiling_ndiv), (80, 80));
+        assert_eq!(urgent, stepped);
+
         // User can explicitly override via sysfs (both up and down to stock 0 -> 65).
         assert_eq!(backoff.on_user_request(78), Some(78));
         assert_eq!(backoff.on_user_request(0), Some(65));
@@ -4226,6 +4236,17 @@ pub(crate) mod tests {
         assert_eq!(st, HbmUnlockStatus::Skipped);
         assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
         assert_eq!(sess.on_user_write(&mut gpu, 0, |_| {}), None);
+        let mut def = HbmDeferredStep::new();
+        for _ in 0..2 {
+            assert!(def.record_user_write(80, &mut sess));
+            let out = def
+                .poll_and_apply(&mut sess, &mut gpu, true, |_| {})
+                .unwrap();
+            assert_eq!(sess.outcome(out.status), HbmOutcome::NonStockPll);
+            def.record_user_request(80, &mut sess);
+            assert_eq!(sess.backoff.user_ndiv, 80);
+            assert!(!def.has_pending_hw_step(&sess));
+        }
         assert_eq!(gpu.writes, 0);
     }
 
@@ -5572,6 +5593,17 @@ pub(crate) mod tests {
         // Passive polling of v100_hbm_ndiv=82 does not re-raise above 65.
         def.record_user_request(82, &mut sess);
         assert!(def.pending_user_ndiv.is_none());
+        assert!(def.record_user_write(82, &mut sess));
+        let busy = def.poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| false, |_| {});
+        assert!(busy.is_none());
+        def.record_user_request(82, &mut sess);
+        assert_eq!(def.pending_user_ndiv, Some(82));
+        assert!(def.pending_user_explicit);
+        assert!(def
+            .poll_and_apply(&mut sess, &mut io, true, |_| {})
+            .is_some());
+        assert_eq!(sess.current_khz, 1_107_000);
+        assert_eq!(io.writes, 3);
     }
 
     #[test]
@@ -5620,6 +5652,14 @@ pub(crate) mod tests {
             .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
             .is_none());
         assert_eq!(sess.backoff.active_ndiv, 63);
+
+        assert!(sess.on_user_write(&mut io, 67, |_| {}).is_some());
+        assert!(sess.on_instability(&mut io, |_| {}).is_some());
+        assert_eq!(sess.backoff.active_ndiv, 65);
+        assert!(sess.on_user_request(&mut io, 0, |_| {}).is_some());
+        assert_eq!(sess.backoff.user_ndiv, 0);
+        assert_eq!(sess.backoff.ceiling_ndiv, 63);
+        assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), 63);
     }
 
     #[test]
@@ -5653,30 +5693,6 @@ pub(crate) mod tests {
             deferred.record_instability(&mut session, reason.bit());
             assert!(!deferred.has_pending_hw_step(&session));
         }
-    }
-
-    #[test]
-    fn ecc_backoff_stops_between_ladder_rungs_at_the_factory_clock() {
-        let mut stepped = HbmAutoBackoff::new(82);
-        let mut urgent = stepped;
-        assert_eq!(stepped.on_instability(80), Some(80));
-        assert_eq!(stepped.on_instability(80), None);
-        assert_eq!(stepped.on_dbe_disqualify(80), None);
-        assert_eq!(urgent.on_dbe_disqualify(80), Some(80));
-        assert_eq!((stepped.active_ndiv, stepped.ceiling_ndiv), (80, 80));
-        assert_eq!(urgent, stepped);
-    }
-
-    #[test]
-    fn polling_zero_restores_quadro_below_the_tesla_default() {
-        let mut io = MockGv100::new(63);
-        let (mut session, _) = HbmSession::begin(&mut io, 67, |_| {});
-        assert!(session.on_instability(&mut io, |_| {}).is_some());
-        assert_eq!(session.backoff.active_ndiv, 65);
-        assert!(session.on_user_request(&mut io, 0, |_| {}).is_some());
-        assert_eq!(session.backoff.user_ndiv, 0);
-        assert_eq!(session.backoff.ceiling_ndiv, 63);
-        assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), 63);
     }
 
     #[test]
