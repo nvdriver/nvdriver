@@ -2832,13 +2832,13 @@ impl Gv100 {
         if owner_arm {
             self.fifo_left.store(0, Ordering::Relaxed);
         }
-        if m == 0 {
+        if m == 0 && owner_arm {
             return ENODEV;
         }
         self.on.store(true, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
-        let mut rc = wr_rc(pci, MSI_REARM, 0);
-        if rc == 0 {
+        let mut rc = if m == 0 { 0 } else { wr_rc(pci, MSI_REARM, 0) };
+        if rc == 0 && m != 0 {
             rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
         }
         if rc != 0 {
@@ -2846,6 +2846,13 @@ impl Gv100 {
             self.on.store(false, Ordering::Release);
             self.mask.fetch_and(!retry, Ordering::AcqRel);
             self.stuck.fetch_or(retry, Ordering::AcqRel);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst); // `on` is visible before `pending` is read
+        if rc == 0 && self.pending.load(Ordering::Relaxed) != 0 {
+            // The interrupt thread gave up on this event because a recovery held the RM API lock and turned the interrupt
+            // off. Its bit in the GPU is acknowledged, so it would wait for another interrupt or another run of the work.
+            // SAFETY: only schedules a work item.
+            unsafe { nv_rs_rmapi_engine_events_later() };
         }
         rc
     }
@@ -2955,15 +2962,11 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             None => 0,
         };
         let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
-        if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo || (owner_arm && e.inner.is_none()) {
-            // Healthy non-stall sources keep the shared line useful even if stall unmask fails.
+        if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
+            || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
+        {
+            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
             rc = e.unmask_hw(owner_arm);
-        } else if !owner_arm && rc == 0 {
-            // A saved HOST event can still be posted when every non-stall source is masked.
-            e.on.store(true, Ordering::Release);
-        }
-        if !owner_arm && rc == 0 && e.pending.load(Ordering::Acquire) != 0 {
-            nv_rs_rmapi_engine_events_later();
         }
         rc
     }

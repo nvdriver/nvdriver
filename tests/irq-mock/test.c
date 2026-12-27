@@ -12,7 +12,6 @@ static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>
 static int unmask_temporary(void *x)
 {
     struct ctx *c = x;
-
     assert(temporary_owner && temporary_owner->top_lock.locked);
     c->temporary_arms++;
     return c->unmask_error;
