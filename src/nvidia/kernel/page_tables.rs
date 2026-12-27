@@ -133,6 +133,7 @@ impl<const N: usize> UnpublishedRoot<N> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
     use core::ffi::c_void;
