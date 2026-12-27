@@ -1421,6 +1421,28 @@ impl StormGuardedServicer {
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
     ) -> Result<(), NvStatus> {
+        self.thread_service_inner(io, outcome, sink, true)
+    }
+
+    /// Drains and storm-quarantines managed sources like [`Self::thread_service_into_with_sink`],
+    /// but leaves `PMC_INTR_EN_0` masked (skipping `XVE_EOI` and `PMC_INTR_EN_SET_0`) so
+    /// callers can bind and arm the Linux IRQ owner before unmasking hardware sources.
+    pub fn thread_service_masked_into_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.thread_service_inner(io, outcome, sink, false)
+    }
+
+    fn thread_service_inner(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+        reenable: bool,
+    ) -> Result<(), NvStatus> {
         let mut pfifo_deferred_for_batch = false;
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
             // Bounded 2-pass drain so a late PFIFO arrival right after the first
@@ -1649,9 +1671,9 @@ impl StormGuardedServicer {
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
         outcome.stuck_mask = self.stuck_mask;
-        outcome.rearmed_mask = self.active_mask;
+        outcome.rearmed_mask = if reenable { self.active_mask } else { 0 };
 
-        if self.active_mask != 0 {
+        if reenable && self.active_mask != 0 {
             io.write32(XVE_EOI, 0)?;
             io.write32(PMC_INTR_EN_SET_0, self.active_mask)?;
             let _ = io.read32(PMC_INTR_EN_0)?;

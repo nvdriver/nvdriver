@@ -206,7 +206,10 @@ impl DeferredFifoUnload {
     /// Replays `KernelFifo+208(0, 0)` + `fifo::load::unload` over `pci`.
     #[inline(never)]
     pub(crate) fn run_on_pci(&mut self, pci: *mut core::ffi::c_void) -> Result<(), i32> {
-        if pci.is_null() || crate::rmapi_engine::pci_is_removed(pci) {
+        if pci.is_null() {
+            return Err(-19);
+        }
+        if crate::rmapi_engine::pci_is_removed(pci) {
             return Ok(());
         }
         // SAFETY: `self.cache` was initialized and published as a valid `Cache` by `engine_table`.
@@ -224,7 +227,7 @@ impl DeferredFifoUnload {
                 .as_ptr())[..self.runlists]
         };
         let notes = Notes(pci);
-        let mut regs = PciFifoRegs(pci);
+        let mut regs = PciFifoRegs(crate::rmapi_engine::PciCheckedIo(pci));
         let mut io = FifoIo {
             registers: &mut regs,
             notes: Notes(pci),
@@ -284,15 +287,15 @@ impl FifoRegisters for LockedGpuRegisters {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-struct PciFifoRegs(*mut core::ffi::c_void);
+struct PciFifoRegs(crate::rmapi_engine::PciCheckedIo);
 
 #[cfg(not(nv_rs_edu_guest))]
 impl RegisterIo for PciFifoRegs {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        crate::rmapi_engine::pci_read32_checked(self.0, u64::from(offset))
+        self.0.read32(offset)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        crate::rmapi_engine::pci_write32_checked(self.0, u64::from(offset), value)
+        self.0.write32(offset, value)
     }
 }
 

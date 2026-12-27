@@ -429,7 +429,10 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  /* Post-rearm caller all-bank mask failure on INTx: after nv_rs_irq_arm fails
   * unmask and succeeds rollback mask (leaving armed=false, mask_required=false,
   * intx_inhibited=false), nv_rs_irq_fail_closed inhibits INTx and latches
-  * mask_required=true until a subsequent nv_rs_irq_arm succeeds. */
+  * mask_required=true + all_bank_fail_closed=true. Calling nv_rs_irq_quiesce,
+  * nv_rs_irq_close, or nv_rs_irq_arm while all_bank_fail_closed is still set
+  * MUST fail with -EIO and keep INTx inhibited even when ops.mask returns 0,
+  * until nv_rs_irq_clear_all_bank_fail_closed confirms all-bank masking. */
  reset();
  choose_mode = PCI_IRQ_LEGACY;
  vector_result = 1;
@@ -438,8 +441,17 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(nv_rs_irq_arm(irq) == -EIO);
  assert(!irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_disabled == 0 && intx_enabled == 0);
  assert(nv_rs_irq_fail_closed(irq) == -EIO);
- assert(!irq->armed && irq->mask_required && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ assert(!irq->armed && irq->mask_required && irq->all_bank_fail_closed && nv_rs_irq_is_all_bank_fail_closed(irq));
+ assert(irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
  c.unmask_error = 0;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(irq->mask_required && irq->intx_inhibited && intx_enabled == 0);
+ assert(nv_rs_irq_close(irq) == -EIO);
+ assert(irq->mask_required && irq->intx_inhibited && intx_enabled == 0);
+ assert(nv_rs_irq_arm(irq) == -EIO);
+ assert(!irq->armed && irq->intx_inhibited && intx_enabled == 0);
+ nv_rs_irq_clear_all_bank_fail_closed(irq);
+ assert(!nv_rs_irq_is_all_bank_fail_closed(irq));
  assert(!nv_rs_irq_arm(irq));
  assert(irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 1);
  assert(!nv_rs_irq_close(irq));
@@ -452,28 +464,62 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  vector_result = 1;
  assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
  assert(nv_rs_irq_fail_closed(irq) == -EIO);
- assert(!irq->armed && irq->mask_required && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ assert(!irq->armed && irq->mask_required && irq->all_bank_fail_closed && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
  assert(!nv_rs_irq_close_lost(irq));
  assert(intx_disabled == 1 && intx_enabled == 0 && requested_handlers == 0 && allocated_vectors == 0);
  tests++;
 
  /* Fail-closing an unbound cold owner (ops.mask == NULL, context == NULL) must
-  * inhibit INTx and latch mask_required without crashing irq_quiesce/close, and
-  * a subsequent nv_rs_irq_bind verifying ops.mask must clear mask_required and
-  * restore INTx so close succeeds. */
+  * inhibit INTx and latch mask_required + all_bank_fail_closed without crashing
+  * irq_quiesce/close. Even after nv_rs_irq_bind verifies ops.mask, INTx remains
+  * inhibited and quiesce/close stay refused until nv_rs_irq_clear_all_bank_fail_closed
+  * confirms all-bank PMC masking succeeded. */
  reset();
  choose_mode = PCI_IRQ_LEGACY;
  vector_result = 1;
  assert(!nv_rs_irq_register_cold_pci(&pci, 0, 0, false, true, &irq));
  assert(nv_rs_irq_fail_closed(irq) == -EIO);
- assert(!irq->armed && irq->mask_required && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ assert(!irq->armed && irq->mask_required && irq->all_bank_fail_closed && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
  assert(nv_rs_irq_quiesce(irq) == -EIO);
  assert(nv_rs_irq_close(irq) == -EIO);
  assert(!nv_rs_irq_bind(irq, &ops, &c));
+ assert(irq->mask_required && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(nv_rs_irq_close(irq) == -EIO);
+ nv_rs_irq_clear_all_bank_fail_closed(irq);
+ assert(!nv_rs_irq_quiesce(irq));
  assert(!irq->mask_required && !irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 1);
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* Non-ESTALE ops.mask failure during irq_quiesce while armed must latch
+  * mask_required=true (leaving armed/lines_enabled intact until recovered),
+  * and a subsequent quiesce after mask recovers must clear mask_required and close. */
  reset();
- return tests == 40 ? 0 : 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ c.mask_error = -EIO;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(irq->armed && irq->lines_enabled && irq->mask_required);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(!irq->armed && !irq->lines_enabled && !irq->mask_required);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ /* Removed device clears all_bank_fail_closed without restoring INTx so hot-unplug
+  * teardown completes cleanly. */
+ reset();
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(nv_rs_irq_fail_closed(irq) == -EIO);
+ assert(irq->all_bank_fail_closed && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ pci.removed = true;
+ assert(!nv_rs_irq_close(irq));
+ assert(intx_disabled == 1 && intx_enabled == 0 && requested_handlers == 0 && allocated_vectors == 0);
+ tests++;
+
+ reset();
+ return tests == 42 ? 0 : 1;
 }

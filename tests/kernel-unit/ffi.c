@@ -132,6 +132,21 @@ void nv_rs_live_fan_lock_release(void)
 
 static pthread_mutex_t live_irq_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t irq_top_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t deferred_irq_table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+size_t nv_rs_deferred_irq_lock(void)
+{
+    if (pthread_mutex_lock(&deferred_irq_table_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_deferred_irq_unlock(size_t flags)
+{
+    (void)flags;
+    if (pthread_mutex_unlock(&deferred_irq_table_lock))
+        abort();
+}
 
 void nv_rs_live_irq_state_lock_acquire(u32 slot)
 {
@@ -1213,6 +1228,7 @@ struct nv_rs_test_irq_slot {
     bool allocated;
     bool armed;
     bool mask_required;
+    bool all_bank_fail_closed;
     struct nv_rs_irq_ops ops;
     void *context;
 };
@@ -1280,7 +1296,8 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
     if (!err) {
         s->ops = *ops;
         s->context = context;
-        s->mask_required = false;
+        if (!s->all_bank_fail_closed)
+            s->mask_required = false;
     }
     return err;
 }
@@ -1292,7 +1309,7 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
  * cannot directly `#include "irq_adapter.c"`). Transitions here are kept aligned
  * with production `kernel-open/nvidia/irq_adapter.c` (unified fail-closed disarm +
  * `mask_required = true` on `nv_rs_irq_arm` rollback mask failures, `-ESTALE`
- * first-mask disarm -> `-EIO`, and rollback unmask failures).
+ * first-mask disarm -> `-EIO`, rollback unmask failures, and `all_bank_fail_closed`).
  */
 int nv_rs_irq_arm(void *ptr)
 {
@@ -1311,6 +1328,8 @@ int nv_rs_irq_arm(void *ptr)
         return -EBUSY;
     if (!s->context)
         return -EOPNOTSUPP;
+    if (s->all_bank_fail_closed)
+        return -EIO;
     s->armed = true;
     int err = s->ops.unmask(s->context);
     if (!err) {
@@ -1351,6 +1370,9 @@ int nv_rs_irq_quiesce(void *ptr)
                 s->mask_required = true;
                 return -EIO;
             }
+            if (!was_armed)
+                s->armed = false;
+            s->mask_required = true;
             return err;
         }
     }
@@ -1367,6 +1389,10 @@ int nv_rs_irq_quiesce(void *ptr)
                 if (s->ops.mask(s->context) == 0) {
                     s->armed = false;
                     if (s->ops.mask(s->context) == 0) {
+                        if (s->all_bank_fail_closed) {
+                            s->mask_required = true;
+                            return -EIO;
+                        }
                         s->mask_required = false;
                         return 0;
                     }
@@ -1383,6 +1409,10 @@ int nv_rs_irq_quiesce(void *ptr)
             return err;
         }
     }
+    if (s->all_bank_fail_closed) {
+        s->mask_required = true;
+        return -EIO;
+    }
     s->mask_required = false;
     return 0;
 }
@@ -1392,7 +1422,20 @@ int nv_rs_irq_fail_closed(void *ptr)
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     s->armed = false;
     s->mask_required = true;
+    s->all_bank_fail_closed = true;
     return -EIO;
+}
+
+void nv_rs_irq_clear_all_bank_fail_closed(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    s->all_bank_fail_closed = false;
+}
+
+bool nv_rs_irq_is_all_bank_fail_closed(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    return s->all_bank_fail_closed;
 }
 
 int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))

@@ -1929,19 +1929,13 @@ pub(crate) fn run_post_unload_on_pci(
     pci: *mut core::ffi::c_void,
     skip_reset: bool,
 ) -> Result<(), i32> {
-    if pci.is_null() || crate::rmapi_engine::pci_is_removed(pci) {
+    if pci.is_null() {
+        return Err(-19);
+    }
+    if crate::rmapi_engine::pci_is_removed(pci) {
         return Ok(());
     }
-    struct PciPostIo(*mut core::ffi::c_void);
-    impl RegisterIo for PciPostIo {
-        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            crate::rmapi_engine::pci_read32_checked(self.0, u64::from(offset))
-        }
-        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            crate::rmapi_engine::pci_write32_checked(self.0, u64::from(offset), value)
-        }
-    }
-    let mut io = PciPostIo(pci);
+    let mut io = crate::rmapi_engine::PciCheckedIo(pci);
     match run_post_unload_on_io(&mut io, pci, skip_reset) {
         Ok(()) => Ok(()),
         Err(_) if crate::rmapi_engine::pci_is_removed(pci) => Ok(()),
