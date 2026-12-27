@@ -395,5 +395,82 @@ int main(void){
  CHECK(!strcmp(nv_rs_pci_witness_result(0,0),"could not be set")&&!strcmp(nv_rs_pci_witness_result(0xbadf1101,0),"could not be set"));
  CHECK(!strcmp(nv_rs_pci_witness_result(1,0xbadf1100),"unreadable after the reset"));
  clean(&p);
+
+ /* Sibling fn1 HDA runtime PM (`NV2080_CTRL_CMD_OS_UNIX_AUDIO_DYNAMIC_POWER`). */
+ {
+     struct pci_dev hda = {0};
+     p = initial();
+     p.domain = 0; p.bus = 9; p.slot = 0; p.function = 0;
+     hda.domain = 0; hda.bus = 9; hda.slot = 0; hda.function = 1;
+     hda.class = (PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8);
+     hda.references = 1;
+     lookup_device = &hda; lookup_gets = 0; lookup_puts = 0;
+
+     CHECK(nv_rs_pci_audio_dynamic_power(NULL, false) == -ENODEV);
+     CHECK(!nv_rs_pci_open(&p, &lease));
+
+     /* Normal wake -> release balanced on 0<->1. */
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 1 && hda.dev.power.runtime_resume_calls == 1);
+     CHECK(hda.references == 2 && lease->audio_pm_refs == 1);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.dev.power.runtime_put_autosuspend_calls == 1);
+     CHECK(hda.dev.power.runtime_mark_last_busy_calls == 1);
+     CHECK(hda.references == 1 && lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+
+     /* Double enter=true does not underflow runtime_usage or pci_dev refcount. */
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.dev.power.runtime_put_autosuspend_calls == 1);
+     CHECK(hda.references == 1);
+
+     /* Nested wakes up to cap (64); 65th returns -EBUSY; mark_removed drains cleanly. */
+     for (unsigned int i = 0; i < 64; i++)
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 1 && lease->audio_pm_refs == 64);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EBUSY);
+     CHECK(lease->audio_pm_refs == 64 && hda.dev.power.runtime_usage == 1);
+     nv_rs_pci_mark_removed(lease);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -ENODEV);
+     nv_rs_pci_put(lease); clean(&p);
+
+     /* Final lease release without mark_removed still drains an outstanding wake ref. */
+     p = initial(); p.bus = 9; p.slot = 0; p.function = 0;
+     CHECK(!nv_rs_pci_open(&p, &lease));
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2);
+     nv_rs_pci_put(lease); clean(&p);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+
+     /* Skip gracefully on system sleep, disabled runtime PM, wrong PCI class, or missing sibling. */
+     p = initial(); p.bus = 9; p.slot = 0; p.function = 0;
+     CHECK(!nv_rs_pci_open(&p, &lease));
+     hda.dev.power.is_suspended = true;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.dev.power.is_suspended = false;
+
+     hda.dev.power.runtime_disabled = true;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.dev.power.runtime_disabled = false;
+
+     hda.dev.power.runtime_resume_error = -EIO;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EIO);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.dev.power.runtime_resume_error = 0;
+
+     hda.class = 0x0c0330; /* USB xHCI, not HDA */
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     hda.class = (PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8);
+
+     lookup_device = NULL;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lookup_gets == lookup_puts);
+     nv_rs_pci_mark_removed(lease); nv_rs_pci_put(lease); clean(&p);
+ }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;
 }

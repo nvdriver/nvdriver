@@ -4060,3 +4060,33 @@ fn parked_controls_are_under_stocks_read_lock() {
         );
     }
 }
+
+#[test]
+fn dp_set_msa_properties_v1_control_info_and_nested_plan_match_openrm() {
+    use crate::rmapi::abi::Abi;
+    use crate::rmapi::node::ControlNode;
+
+    // 0x0073_136a (64 B) is exported under both 580 and GMCAPI (615/620/621) interfaces so
+    // gsp_route can validate and translate it to 0x0073_1381 (80 B).
+    for abi in [Abi::R580, Abi::Gmc] {
+        let m = control_info_in(abi, 0x0073_136a).expect("0x0073_136a descriptor");
+        assert_eq!(m.param_size, 64, "{abi:?}");
+        let v2 = control_info_in(abi, 0x0073_1381).expect("0x0073_1381 descriptor");
+        assert_eq!(v2.param_size, 80, "{abi:?}");
+    }
+
+    let mut top = [0u8; 32];
+    top[8..12].copy_from_slice(&0x0073_136au32.to_le_bytes());
+
+    // Null pFeatureDebugValues -> no nested buffer needed.
+    let mut params = [0u8; 64];
+    assert!(ControlNode::<4, 16>::nested_plan(&top, &params).is_none());
+
+    // Non-null pFeatureDebugValues at +56 -> 26-byte NV0073_CTRL_DP_MSA_PROPERTIES_VALUES nested plan.
+    let ptr = 0x7fff_1234_5678u64;
+    params[56..64].copy_from_slice(&ptr.to_le_bytes());
+    let plan = ControlNode::<4, 16>::nested_plan(&top, &params).expect("debug nested plan");
+    assert_eq!(plan.input, ptr);
+    assert_eq!(plan.output, ptr);
+    assert_eq!(plan.len, 26);
+}

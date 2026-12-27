@@ -38,6 +38,9 @@ int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *pci, u64 offset);
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
+/* Wake (enter == false) or release (enter == true) the GPU's sibling function-1
+ * HDA controller via Linux runtime PM so ELD writes reach an active codec. */
+int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *pci, bool enter);
 void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci);
 void nv_rs_pci_power_get_noresume(struct nv_rs_pci *pci);
 int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev);

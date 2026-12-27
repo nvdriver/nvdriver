@@ -238,6 +238,9 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    struct mutex audio_pm_lock;
+    struct pci_dev *audio_pm_dev;
+    unsigned int audio_pm_refs;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t disp_irq;
@@ -650,10 +653,13 @@ static void nv_rs_pci_track_retained_dma_locked(struct nv_rs_pci *p)
     mutex_unlock(&retained_lock);
 }
 
+static void nv_rs_pci_audio_pm_drain(struct nv_rs_pci *p);
+
 static void nv_rs_pci_release(struct kref *ref)
 {
     struct nv_rs_pci *p = container_of(ref, struct nv_rs_pci, refs);
     bool pinned = p->dma_module_pin;
+    nv_rs_pci_audio_pm_drain(p);
 #ifndef NV_RS_PCI_HOST_FIXTURE
     {
         unsigned long flags;
@@ -1102,6 +1108,124 @@ void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
 }
 #endif
 
+#define NV_RS_PCI_AUDIO_PM_MAX_REFS 64u
+
+static struct pci_dev *nv_rs_pci_hda_sibling_get(struct pci_dev *pdev)
+{
+    struct pci_dev *hda;
+
+    if (!pdev)
+        return NULL;
+#ifdef NV_RS_PCI_HOST_FIXTURE
+    if (pdev->function != 0)
+        return NULL;
+#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+    hda = pci_get_domain_bus_and_slot((int)pdev->domain, pdev->bus_nr,
+                                      PCI_DEVFN(pdev->slot, 1));
+#else
+    hda = pci_get_domain_bus_and_slot((int)pdev->domain, pdev->bus,
+                                      PCI_DEVFN(pdev->slot, 1));
+#endif
+#else
+    if (!pdev->bus || PCI_FUNC(pdev->devfn) != 0)
+        return NULL;
+    hda = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+#endif
+    if (!hda)
+        return NULL;
+    if ((hda->class >> 8) != PCI_CLASS_MULTIMEDIA_HD_AUDIO ||
+        pci_dev_is_disconnected(hda)) {
+        pci_dev_put(hda);
+        return NULL;
+    }
+    return hda;
+}
+
+static void nv_rs_pci_hda_pm_put(struct pci_dev *hda)
+{
+    pm_runtime_mark_last_busy(&hda->dev);
+    pm_runtime_put_autosuspend(&hda->dev);
+    pci_dev_put(hda);
+}
+
+static void nv_rs_pci_audio_pm_drain(struct nv_rs_pci *p)
+{
+    struct pci_dev *hda;
+
+    if (!p)
+        return;
+    mutex_lock(&p->audio_pm_lock);
+    hda = p->audio_pm_dev;
+    p->audio_pm_dev = NULL;
+    if (hda && p->audio_pm_refs > 0) {
+        p->audio_pm_refs = 0;
+        nv_rs_pci_hda_pm_put(hda);
+    } else {
+        p->audio_pm_refs = 0;
+        if (hda)
+            pci_dev_put(hda);
+    }
+    mutex_unlock(&p->audio_pm_lock);
+}
+
+/* Leaf lock (`audio_pm_lock`, never nested with `p->access`): wake sibling fn1 HDA
+ * on the 0->1 transition (enter == false) and allow autosuspend on 1->0 (enter == true). */
+int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
+{
+    int rc = 0;
+
+    if (!p || nv_rs_pci_is_removed(p))
+        return -ENODEV;
+
+    mutex_lock(&p->audio_pm_lock);
+    if (nv_rs_pci_is_removed(p)) {
+        rc = -ENODEV;
+        goto out;
+    }
+    if (!enter) {
+        if (p->audio_pm_refs == 0) {
+            struct pci_dev *hda = nv_rs_pci_hda_sibling_get(p->pdev);
+
+            if (!hda)
+                goto out;
+#if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PCI_HOST_FIXTURE)
+            if (hda->dev.power.is_suspended) {
+                pci_dev_put(hda);
+                goto out;
+            }
+#endif
+            if (!pm_runtime_enabled(&hda->dev)) {
+                pci_dev_put(hda);
+                goto out;
+            }
+            rc = pm_runtime_resume_and_get(&hda->dev);
+            if (rc < 0) {
+                pci_dev_put(hda);
+                if (rc == -EACCES)
+                    rc = 0;
+                goto out;
+            }
+            p->audio_pm_dev = hda;
+            p->audio_pm_refs = 1;
+        } else if (p->audio_pm_refs < NV_RS_PCI_AUDIO_PM_MAX_REFS) {
+            p->audio_pm_refs++;
+        } else {
+            rc = -EBUSY;
+        }
+    } else if (p->audio_pm_refs > 0) {
+        p->audio_pm_refs--;
+        if (p->audio_pm_refs == 0 && p->audio_pm_dev) {
+            struct pci_dev *hda = p->audio_pm_dev;
+
+            p->audio_pm_dev = NULL;
+            nv_rs_pci_hda_pm_put(hda);
+        }
+    }
+out:
+    mutex_unlock(&p->audio_pm_lock);
+    return rc;
+}
+
 void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
 {
     if (!p) return;
@@ -1115,6 +1239,7 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *p)
             dev_warn(&p->pdev->dev, "Retained DMA drain failed during removal (%d); this PCI function remains pinned, and unbind alone did not drain DMA\n", error);
     }
     mutex_unlock(&p->access);
+    nv_rs_pci_audio_pm_drain(p);
 #ifndef NV_RS_PCI_HOST_FIXTURE
     nv_rs_pci_pm_runtime_err_stop(p);
 #endif
@@ -1562,6 +1687,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
+    mutex_init(&p->audio_pm_lock);
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);

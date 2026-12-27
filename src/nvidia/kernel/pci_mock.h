@@ -30,6 +30,7 @@ typedef uint64_t resource_size_t;
 #define PCI_DEV_FLAGS_NO_RELAXED_ORDERING (1u << 11)
 #define U16_MAX UINT16_MAX
 #define PCI_BASE_CLASS_DISPLAY 3
+#define PCI_CLASS_MULTIMEDIA_HD_AUDIO 0x0403
 #define PCIBIOS_SUCCESSFUL 0
 #define PCI_DEVFN(slot,function) (((slot)<<3)|(function))
 #define DMA_BIT_MASK(bits) ((bits)==64?UINT64_MAX:((1ULL<<(bits))-1))
@@ -73,7 +74,36 @@ static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;bool locked;};
+struct dev_pm_info {
+    bool is_suspended;
+    bool runtime_disabled;
+    int runtime_resume_error;
+    int runtime_usage;
+    unsigned int runtime_resume_calls;
+    unsigned int runtime_put_autosuspend_calls;
+    unsigned int runtime_mark_last_busy_calls;
+};
+struct device {u64 mask,stream;bool locked;struct dev_pm_info power;};
+static inline bool pm_runtime_enabled(struct device *d)
+{ return !d->power.runtime_disabled; }
+static inline int pm_runtime_resume_and_get(struct device *d)
+{
+    d->power.runtime_resume_calls++;
+    if (d->power.runtime_disabled)
+        return -EACCES;
+    if (d->power.runtime_resume_error)
+        return d->power.runtime_resume_error;
+    d->power.runtime_usage++;
+    return 0;
+}
+static inline void pm_runtime_mark_last_busy(struct device *d)
+{ d->power.runtime_mark_last_busy_calls++; }
+static inline void pm_runtime_put_autosuspend(struct device *d)
+{
+    assert(d->power.runtime_usage > 0);
+    d->power.runtime_put_autosuspend_calls++;
+    d->power.runtime_usage--;
+}
 static inline void device_lock(struct device *d)
 { assert(!d->locked); d->locked = true; }
 static inline bool device_trylock(struct device *d)

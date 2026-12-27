@@ -817,6 +817,7 @@ const ST_BUSY_RETRY: u32 = 0x03;
 const ST_GENERIC: u32 = nv_rs_core::rmapi::status::GENERIC.0;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
+const ST_INVALID_ADDRESS: u32 = nv_rs_core::rmapi::status::INVALID_ADDRESS.0;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_CLIENT: u32 = nv_rs_core::rmapi::status::INVALID_CLIENT.0;
 const ST_INVALID_OBJECT_HANDLE: u32 = nv_rs_core::rmapi::status::INVALID_OBJECT_HANDLE.0;
@@ -4556,9 +4557,12 @@ pub(crate) fn pre_for_file(
             wr(top, 28, st);
             return Some(0);
         }
-        0x2080_3d03 => {
-            wr(top, 28, 0);
-            return Some(0);
+        // NV2080_CTRL_CMD_OS_UNIX_AUDIO_DYNAMIC_POWER (`0x2080_3d03`, 1 B: `NvBool bEnter` @ +0):
+        // wake (`bEnter == 0`) or allow autosuspend (`bEnter != 0`) of the GPU's sibling fn1 HDA
+        // PCI device via Linux runtime PM so `NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS` reaches an
+        // active HDA codec (`nvkms-hdmi.c:1422-1457`, `ctrl2080unix.h:107-113`).
+        0x2080_3d03 if m.class == 0x2080 => {
+            return os_unix_audio_dynamic_power(g, top, params);
         }
         // NV2080_CTRL_CMD_OS_UNIX_VIDMEM_PERSISTENCE_STATUS (`0x2080_3d07`, 1 B): stock
         // `_nv058352rm` zeroes the status byte and returns OK (like `zero_and_return(1)`).
@@ -4566,6 +4570,18 @@ pub(crate) fn pre_for_file(
             params[0] = 0;
             wr(top, 28, 0);
             return Some(0);
+        }
+        // NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE (`0x0073_012d`, 16 B, CPU-RM-only):
+        // forward to GSP-RM as `NV0073_CTRL_CMD_INTERNAL_GET_HOTPLUG_UNPLUG_STATE` (`0x0073_0401`,
+        // 16 B, identical layout: `disp_common_kern_ctrl_minimal.c:53-105`, `ctrl0073internal.h:35-39`).
+        0x0073_012d if m.class == 0x0073 && params.len() >= 16 => {
+            return disp_get_hotplug_unplug_state_gsp(g, client, object, top, params);
+        }
+        // Deprecated v1 NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES (`0x0073_136a`, 64 B):
+        // translate field-for-field to `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2` (`0x0073_1381`,
+        // 80 B: `rmapi_deprecated_control.c:643-738`, `ctrl0073dp.h:1825-1834,2713-2727`).
+        0x0073_136a if m.class == 0x0073 && params.len() == 64 => {
+            return dp_set_msa_properties_v1_gsp(g, client, object, top, params, nested);
         }
         // OS_UNIX sibling `0x2080_3d08` (1 B): the ported CPU-RM handler
         // (`ctrl_ext2::CMD_HSHUB_3D08`) is in the `status::OK` dispatch list and leaves
@@ -6327,6 +6343,135 @@ fn bus_get_info_v1_gsp(
         n as u32,
         status(r),
         0,
+    );
+    Some(0)
+}
+
+/// Host-side `NV2080_CTRL_CMD_OS_UNIX_AUDIO_DYNAMIC_POWER` (`0x2080_3d03`, 1 B: `NvBool bEnter`).
+/// Wakes (`bEnter == 0`) or releases (`bEnter != 0`) the sibling fn1 HDA PCI device via Linux
+/// runtime PM without taking any external `snd_hda_codec` dependency.
+#[inline(never)]
+fn os_unix_audio_dynamic_power(g: &Ga10xGpu, top: &mut [u8], params: &[u8]) -> Option<i32> {
+    let st = if params.is_empty() {
+        ST_INVALID_ARGUMENT
+    } else {
+        let enter = params[0] != 0;
+        match g.audio_dynamic_power(enter) {
+            Ok(()) => 0,
+            Err(crate::ga10x_gsp::EBUSY) => ST_BUSY_RETRY,
+            Err(_) => ST_OPERATING_SYSTEM,
+        }
+    };
+    wr(top, 28, st);
+    trace(
+        b"kernel-side: AUDIO_DYNAMIC_POWER (enter, status)\0",
+        u32::from(params.first().copied().unwrap_or(0) != 0),
+        st,
+        0,
+        0,
+    );
+    Some(0)
+}
+
+/// Translates CPU-RM `NV0073_CTRL_CMD_SYSTEM_GET_HOTPLUG_UNPLUG_STATE` (`0x0073_012d`, 16 B)
+/// to GSP-RM `NV0073_CTRL_CMD_INTERNAL_GET_HOTPLUG_UNPLUG_STATE` (`0x0073_0401`, 16 B).
+/// Both structs share the exact 16-byte layout (`subDeviceInstance` @ +0, `flags` @ +4,
+/// `hotPlugMask` @ +8, `hotUnplugMask` @ +12; `ctrl0073internal.h:35-39`).
+#[inline(never)]
+fn disp_get_hotplug_unplug_state_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+) -> Option<i32> {
+    let req = scratch(16);
+    fw::copy(req, &params[..16]);
+    let st = match g.rm_control_with_copyback(client, object, 0x0073_0401, req) {
+        Ok((0, true)) => {
+            fw::copy(&mut params[..16], req);
+            0
+        }
+        Ok((0, false)) => {
+            wr(params, 8, 0);
+            wr(params, 12, 0);
+            ST_INVALID_STATE
+        }
+        Ok((st, _)) => {
+            wr(params, 8, 0);
+            wr(params, 12, 0);
+            st
+        }
+        Err(_) => {
+            wr(params, 8, 0);
+            wr(params, 12, 0);
+            ST_INVALID_STATE
+        }
+    };
+    wr(top, 28, st);
+    trace(
+        b"control GET_HOTPLUG_UNPLUG_STATE 0x73012d->0x730401 (object, plug, unplug, status)\0",
+        object,
+        rd(params, 8),
+        rd(params, 12),
+        st,
+    );
+    Some(0)
+}
+
+/// Translates deprecated v1 `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES` (`0x0073_136a`, 64 B)
+/// to `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2` (`0x0073_1381`, 80 B), matching OpenRM
+/// `V2_CONVERTER(_NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES)` (`rmapi_deprecated_control.c:643-738`):
+/// - `+0..52` is identical (`subDeviceInstance`, `displayId`, `bEnableMSA`,
+///   `bStereoPhaseInverse`, `bCacheMsaOverrideForNextModeset`, 15 B `featureMask`,
+///   26 B `featureValues`).
+/// - v1 `+56..64` `pFeatureDebugValues` (copied safely into/out of `nested[..26]` by
+///   `ControlNode::nested_plan`) maps to v2 `+52` `bDebugValues` and `+54..80`
+///   `featureDebugValues` (26 B).
+#[inline(never)]
+fn dp_set_msa_properties_v1_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    top: &mut [u8],
+    params: &[u8],
+    nested: &mut [u8],
+) -> Option<i32> {
+    let p_debug = rd64(params, 56);
+    if p_debug != 0 && nested.len() < 26 {
+        wr(top, 28, ST_INVALID_ADDRESS);
+        return Some(0);
+    }
+    let v2 = scratch(80);
+    fw::copy(&mut v2[..52], &params[..52]);
+    if p_debug != 0 {
+        v2[52] = 1;
+        v2[53] = 0;
+        fw::copy(&mut v2[54..80], &nested[..26]);
+    }
+    let st = match g.rm_control_with_copyback(client, object, 0x0073_1381, v2) {
+        Ok((0, copied)) => {
+            if p_debug != 0 {
+                if copied {
+                    fw::copy(&mut nested[..26], &v2[54..80]);
+                    0
+                } else {
+                    ST_INVALID_STATE
+                }
+            } else {
+                0
+            }
+        }
+        Ok((st, _)) => st,
+        Err(_) => ST_INVALID_STATE,
+    };
+    wr(top, 28, st);
+    trace(
+        b"control DP_SET_MSA_PROPERTIES 0x73136a->0x731381 (object, displayId, debug, status)\0",
+        object,
+        rd(params, 4),
+        u32::from(p_debug != 0),
+        st,
     );
     Some(0)
 }
@@ -31947,5 +32092,442 @@ mod tests {
         assert_eq!(rd64(pb_pio, 0x10), 0);
         assert_eq!(rd(pb_pio, 0x1c), 0xc57a);
         let _ = &mut node;
+    }
+
+    #[test]
+    fn os_unix_audio_dynamic_power_routes_to_pci_adapter() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        unsafe extern "C" {
+            fn nv_rs_test_audio_pm_reset();
+            fn nv_rs_test_audio_pm_set_error(err: i32);
+            fn nv_rs_test_audio_pm_refs() -> u32;
+            fn nv_rs_test_audio_pm_wake_calls() -> u32;
+            fn nv_rs_test_audio_pm_sleep_calls() -> u32;
+            fn nv_rs_test_audio_pm_last_pci() -> *mut core::ffi::c_void;
+        }
+
+        let gpu = 0x0007_0e10u32;
+        let client = 0xc1e0_0e10u32;
+        let subdev = 0x2080_0e10u32;
+        let sentinel_pci = 0xdead_beefusize as *mut core::ffi::c_void;
+
+        unsafe { nv_rs_test_audio_pm_reset() };
+
+        let mut node = Node::new();
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                ga10x::get(gpu).unwrap().pci = sentinel_pci;
+                assert!(add(Mirror {
+                    gpu,
+                    owner: KERNEL_MODESET_OWNER,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner: KERNEL_MODESET_OWNER,
+                    client,
+                    parent: client,
+                    object: subdev,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+
+                let mut invoke = |cmd: u32, params: &mut [u8]| -> (Option<i32>, u32) {
+                    let mut top = [0u8; 32];
+                    wr(&mut top, 0, client);
+                    wr(&mut top, 4, subdev);
+                    wr(&mut top, 8, cmd);
+                    wr(&mut top, 24, params.len() as u32);
+                    wr(&mut top, 28, ST_BUSY_RETRY);
+                    let mut nested = [0u8; 0];
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        KERNEL_MODESET_OWNER,
+                        true,
+                        0x2a,
+                        &mut top,
+                        params,
+                        &mut nested,
+                    );
+                    (r, rd(&top, 28))
+                };
+
+                // bEnter = 0 (wake HDA before ELD write): refs 0 -> 1.
+                let mut p_wake = [0u8; 1];
+                assert_eq!(invoke(0x2080_3d03, &mut p_wake), (Some(0), 0));
+                assert_eq!(unsafe { nv_rs_test_audio_pm_refs() }, 1);
+                assert_eq!(unsafe { nv_rs_test_audio_pm_wake_calls() }, 1);
+                assert_eq!(unsafe { nv_rs_test_audio_pm_last_pci() }, sentinel_pci);
+
+                // bEnter = 1 (allow autosuspend after ELD write): refs 1 -> 0.
+                let mut p_sleep = [1u8; 1];
+                assert_eq!(invoke(0x2080_3d03, &mut p_sleep), (Some(0), 0));
+                assert_eq!(unsafe { nv_rs_test_audio_pm_refs() }, 0);
+                assert_eq!(unsafe { nv_rs_test_audio_pm_sleep_calls() }, 1);
+
+                // Second bEnter = 1 does not underflow and still returns NV_OK.
+                assert_eq!(invoke(0x2080_3d03, &mut p_sleep), (Some(0), 0));
+                assert_eq!(unsafe { nv_rs_test_audio_pm_refs() }, 0);
+                assert_eq!(unsafe { nv_rs_test_audio_pm_sleep_calls() }, 2);
+
+                // Invalid param size (0 B) fails cleanly without invoking FFI.
+                let mut p_empty = [0u8; 0];
+                assert_eq!(
+                    invoke(0x2080_3d03, &mut p_empty),
+                    (Some(0), ST_INVALID_ARGUMENT)
+                );
+                assert_eq!(unsafe { nv_rs_test_audio_pm_wake_calls() }, 1);
+
+                // -EBUSY maps to NV_ERR_BUSY_RETRY; other PM errors surface as NV_ERR_OPERATING_SYSTEM.
+                unsafe { nv_rs_test_audio_pm_set_error(crate::ga10x_gsp::EBUSY) };
+                assert_eq!(
+                    invoke(0x2080_3d03, &mut p_wake),
+                    (Some(0), ST_BUSY_RETRY)
+                );
+                unsafe { nv_rs_test_audio_pm_set_error(-5) };
+                assert_eq!(
+                    invoke(0x2080_3d03, &mut p_wake),
+                    (Some(0), ST_OPERATING_SYSTEM)
+                );
+                unsafe { nv_rs_test_audio_pm_set_error(0) };
+
+                // 0x2080_3d07 (VIDMEM_PERSISTENCE_STATUS) zeroes its byte and does not touch HDA PM.
+                let wakes_before = unsafe { nv_rs_test_audio_pm_wake_calls() };
+                let sleeps_before = unsafe { nv_rs_test_audio_pm_sleep_calls() };
+                let mut p_persist = [0xffu8; 1];
+                assert_eq!(invoke(0x2080_3d07, &mut p_persist), (Some(0), 0));
+                assert_eq!(p_persist, [0]);
+                assert_eq!(unsafe { nv_rs_test_audio_pm_wake_calls() }, wakes_before);
+                assert_eq!(unsafe { nv_rs_test_audio_pm_sleep_calls() }, sleeps_before);
+
+                drop_client(gpu, client);
+            });
+        });
+        unsafe { nv_rs_test_audio_pm_reset() };
+    }
+
+    #[test]
+    fn disp_get_hotplug_unplug_state_translates_0073_012d_to_0073_0401() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0e11u32;
+        let client = 0xc1e0_0e11u32;
+        let disp_cmn = 0x0073_0e11u32;
+
+        // 1) OK reply: 0x0073_012d forwards as 0x0073_0401 and copies flags/hotPlug/hotUnplug back.
+        let mut params = [0u8; 16];
+        wr(&mut params, 0, 0); // subDeviceInstance
+        wr(&mut params, 4, 0x0000_0001); // flags
+        wr(&mut params, 8, 0xaaaa_aaaa);
+        wr(&mut params, 12, 0xbbbb_bbbb);
+        let want_in = params;
+
+        let mut reply = std::vec![0u8; H + 16];
+        wr(&mut reply, 8, 0x0073_0401);
+        wr(&mut reply, 12, 0);
+        wr(&mut reply, H, 0);
+        wr(&mut reply, H + 4, 0x0000_0001);
+        wr(&mut reply, H + 8, 0x0000_0100); // hotPlugMask
+        wr(&mut reply, H + 12, 0x0000_0400); // hotUnplugMask
+
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, disp_cmn);
+        wr(&mut top, 8, 0x0073_012d);
+        wr(&mut top, 24, 16);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut nested = [0u8; 0];
+        let mut node = Node::new();
+
+        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        parent: client,
+                        object: disp_cmn,
+                        class: 0x0073,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        KERNEL_MODESET_OWNER,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut nested,
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_payload(0, H + 16))
+            },
+        );
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8), rd(&sent, 16)],
+            [client, disp_cmn, 0x0073_0401, 16]
+        );
+        assert_eq!(&sent[H..], &want_in[..]);
+        assert_eq!(rd(&params, 4), 0x0000_0001);
+        assert_eq!(rd(&params, 8), 0x0000_0100);
+        assert_eq!(rd(&params, 12), 0x0000_0400);
+
+        // 2) Error reply zeroes hotPlugMask/hotUnplugMask per disp_common_kern_ctrl_minimal.c:69-70.
+        let mut err_params = [0u8; 16];
+        wr(&mut err_params, 8, 0xdead_beef);
+        wr(&mut err_params, 12, 0xcafe_babe);
+        let mut err_reply = std::vec![0u8; H];
+        wr(&mut err_reply, 8, 0x0073_0401);
+        wr(&mut err_reply, 12, ST_INVALID_ARGUMENT);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let err_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &err_reply)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        parent: client,
+                        object: disp_cmn,
+                        class: 0x0073,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        KERNEL_MODESET_OWNER,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut err_params,
+                        &mut nested,
+                    );
+                    drop_client(gpu, client);
+                    r
+                })
+            },
+        );
+        assert_eq!(err_res, Some(0));
+        assert_eq!(rd(&top, 28), ST_INVALID_ARGUMENT);
+        assert_eq!(rd(&err_params, 8), 0);
+        assert_eq!(rd(&err_params, 12), 0);
+    }
+
+    #[test]
+    fn dp_set_msa_properties_v1_translates_0073_136a_to_0073_1381() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        use nv_rs_core::rmapi::channel::NoEngine;
+
+        let gpu = 0x0007_0e12u32;
+        let client = 0xc1e0_0e12u32;
+        let disp_cmn = 0x0073_0e12u32;
+
+        // Case 1: Adaptive-Sync VRR override (`pFeatureDebugValues == NULL`, `nested` empty).
+        let mut params = [0u8; 64];
+        wr(&mut params, 0, 0); // subDeviceInstance
+        wr(&mut params, 4, 0x0000_0100); // displayId
+        params[8] = 1; // bEnableMSA
+        params[9] = 0; // bStereoPhaseInverse
+        params[10] = 1; // bCacheMsaOverrideForNextModeset
+        params[11 + 3] = 1; // featureMask.bRasterTotalVertical
+        params[26 + 4..26 + 6].copy_from_slice(&2250u16.to_le_bytes()); // featureValues.rasterTotalVertical
+        let want_prefix = params[..52].to_vec();
+
+        let mut reply = std::vec![0u8; H + 80];
+        wr(&mut reply, 8, 0x0073_1381);
+        wr(&mut reply, 12, 0);
+
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, disp_cmn);
+        wr(&mut top, 8, 0x0073_136a);
+        wr(&mut top, 24, 64);
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let mut empty_nested = [0u8; 0];
+        let mut node = Node::new();
+
+        let (res, sent) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply)],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        parent: client,
+                        object: disp_cmn,
+                        class: 0x0073,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        KERNEL_MODESET_OWNER,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut empty_nested,
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_payload(0, H + 80))
+            },
+        );
+        assert_eq!(res, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8), rd(&sent, 16)],
+            [client, disp_cmn, 0x0073_1381, 80]
+        );
+        assert_eq!(&sent[H..H + 52], &want_prefix[..]);
+        assert_eq!(
+            sent[H + 52],
+            0,
+            "bDebugValues must be 0 when pointer is null"
+        );
+        assert!(sent[H + 53..H + 80].iter().all(|&b| b == 0));
+
+        // Case 2: Non-null `pFeatureDebugValues` with nested 26-byte buffer copies in and out.
+        let mut params_dbg = params;
+        let fake_ptr = 0xffff_8880_0000_1234u64;
+        params_dbg[56..64].copy_from_slice(&fake_ptr.to_le_bytes());
+        let mut dbg_nested = [0u8; 26];
+        for (i, b) in dbg_nested.iter_mut().enumerate() {
+            *b = 0x10 + i as u8;
+        }
+        let want_dbg_in = dbg_nested;
+
+        let mut reply_dbg = std::vec![0u8; H + 80];
+        wr(&mut reply_dbg, 8, 0x0073_1381);
+        wr(&mut reply_dbg, 12, 0);
+        let mut want_dbg_out = [0u8; 26];
+        for (i, b) in want_dbg_out.iter_mut().enumerate() {
+            *b = 0xa0 + i as u8;
+        }
+        reply_dbg[H + 54..H + 80].copy_from_slice(&want_dbg_out);
+
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let (res2, sent2) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &reply_dbg)],
+            |gsp| {
+                let res = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        object: client,
+                        ..EMPTY
+                    }));
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        parent: client,
+                        object: disp_cmn,
+                        class: 0x0073,
+                        ..EMPTY
+                    }));
+                    let r = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        KERNEL_MODESET_OWNER,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params_dbg,
+                        &mut dbg_nested,
+                    );
+                    drop_client(gpu, client);
+                    r
+                });
+                (res, gsp.test_cmdq_payload(0, H + 80))
+            },
+        );
+        assert_eq!(res2, Some(0));
+        assert_eq!(rd(&top, 28), 0);
+        assert_eq!(
+            sent2[H + 52],
+            1,
+            "bDebugValues must be 1 when pointer is non-null"
+        );
+        assert_eq!(sent2[H + 53], 0);
+        assert_eq!(&sent2[H + 54..H + 80], &want_dbg_in[..]);
+        assert_eq!(&dbg_nested[..], &want_dbg_out[..]);
+        // Caller's pointer slot at +56..64 remains untouched.
+        assert_eq!(&params_dbg[56..64], &fake_ptr.to_le_bytes());
+
+        // Case 3: Non-null `pFeatureDebugValues` with missing/short nested buffer fails safely
+        // with NV_ERR_INVALID_ADDRESS without dereferencing the pointer.
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let res3 = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner: KERNEL_MODESET_OWNER,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner: KERNEL_MODESET_OWNER,
+                    client,
+                    parent: client,
+                    object: disp_cmn,
+                    class: 0x0073,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    KERNEL_MODESET_OWNER,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params_dbg,
+                    &mut empty_nested,
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res3, Some(0));
+        assert_eq!(rd(&top, 28), ST_INVALID_ADDRESS);
     }
 }

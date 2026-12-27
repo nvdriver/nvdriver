@@ -1579,6 +1579,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len,
             });
         }
+        // 0x0073_136a NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES (64 B, deprecated v1 converter in
+        // rmapi_deprecated_control.c:643-738): optional `pFeatureDebugValues` at +56 pointing to
+        // a 26-byte `NV0073_CTRL_DP_MSA_PROPERTIES_VALUES` struct.
+        if cmd == 0x0073_136a && params.len() == 64 {
+            let ptr = quad(params, 56);
+            return (ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 26,
+            });
+        }
         // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole, except
         // for serialized requests, which stock's `embeddedParamCopyIn` skips.
         if cmd == crate::rmapi::ctrl_ext10::CMD_CLS_A0BC_0101

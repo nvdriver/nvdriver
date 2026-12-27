@@ -10091,7 +10091,7 @@ mod tests {
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 12] = [
+        const ALLOWED: [(&str, &str, usize); 14] = [
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
@@ -10104,15 +10104,17 @@ mod tests {
                 2,
             ),
             (
-                // Opt-in RTD3 helper; probe only drops its initial usage ref when rtd3_enable=1.
+                // 1) Opt-in RTD3 helper (`nv_rs_pci_dev_power_put_autosuspend`); probe only drops its initial usage ref when rtd3_enable=1.
+                // 2) Function-1 sibling HDA audio controller (`nv_rs_pci_hda_pm_put`, PCI_CLASS_MULTIMEDIA_HD_AUDIO),
+                //    never the GPU PCI function, balancing pm_runtime_resume_and_get for 0x2080_3d03.
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_mark_last_busy(",
-                1,
+                2,
             ),
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_autosuspend(",
-                1,
+                2,
             ),
             (
                 // Guarded by `nv_rs_rtd3_active()` (default false) in nv_rs_probe.
@@ -10152,6 +10154,17 @@ mod tests {
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
                 // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
                 "kernel-open/nvidia-modeset/nvidia_rs_modeset.c",
+                "pm_runtime_put_autosuspend(",
+                1,
+            ),
+            (
+                // Host-only C fixture stubs for pci_adapter.c HDA runtime-PM tests.
+                "src/nvidia/kernel/pci_mock.h",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "src/nvidia/kernel/pci_mock.h",
                 "pm_runtime_put_autosuspend(",
                 1,
             ),
@@ -10205,6 +10218,13 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let hda_sib = glue_fn(adapter, "static struct pci_dev *nv_rs_pci_hda_sibling_get(");
+        assert!(hda_sib.contains("PCI_CLASS_MULTIMEDIA_HD_AUDIO"));
+        let hda_put = glue_fn(adapter, "static void nv_rs_pci_hda_pm_put(");
+        assert!(hda_put.contains("pm_runtime_mark_last_busy(&hda->dev);"));
+        assert!(hda_put.contains("pm_runtime_put_autosuspend(&hda->dev);"));
+        let hda_dyn = glue_fn(adapter, "int nv_rs_pci_audio_dynamic_power(");
+        assert!(hda_dyn.contains("pm_runtime_resume_and_get(&hda->dev)"));
         let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
         let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
         assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));
