@@ -385,7 +385,8 @@ class DriverBenchTest(unittest.TestCase):
                   patch.object(bench, "preflight", return_value=None),
                   patch.object(bench, "check_health", return_value=None),
                   patch.object(bench, "persistence_mode", return_value="unknown"),
-                  patch.object(bench, "execute_worker", side_effect=lambda _, case, reps: events[case]),
+                  patch.object(bench, "execute_worker",
+                               side_effect=lambda _, case, reps, _events=events: _events[case]),
                   redirect_stdout(io.StringIO())):
                 path = Path(tmp) / "capture.json"
                 result = bench.main(["run", "--only", "llm", "--reps", "1", "--offline",
@@ -500,12 +501,12 @@ class DriverBenchTest(unittest.TestCase):
                 cache = Path(tmp) / "cache"
                 args = bench.parse_args(["run", "--cache-dir", str(cache)])
 
-                def bounded(argv, timeout, **kwargs):
+                def bounded(argv, timeout, _cache=cache, _failure=failure, **kwargs):
                     stage = Path(json.loads(argv[-1])["staging_dir"])
-                    self.assertEqual(stage.parent, cache)
+                    self.assertEqual(stage.parent, _cache)
                     (stage / "partial-build").mkdir()
-                    (cache / "artifact.part").write_text("download")
-                    raise failure
+                    (_cache / "artifact.part").write_text("download")
+                    raise _failure
 
                 with patch.object(bench, "bounded", side_effect=bounded):
                     events = bench.execute_worker(args, "llm_cuda", 1)
@@ -528,7 +529,7 @@ class DriverBenchTest(unittest.TestCase):
                     if kwargs.get("prefix") == ".worker-":
                         raise PermissionError(errno.EACCES, "staging cleanup denied")
 
-                def bounded(argv, timeout, **kwargs):
+                def bounded(argv, timeout, _failure=failure, **kwargs):
                     case = argv[3]
                     if case == "cold":
                         event = {"trial": {"init_us": samples([100])[0],
@@ -538,8 +539,8 @@ class DriverBenchTest(unittest.TestCase):
                     else:
                         event = {"llm": {"sample": ["load_ms", 200]}}
                     Path(argv[-2]).write_text(json.dumps(event) + "\n")
-                    if case == "llm_cuda" and failure:
-                        raise failure
+                    if case == "llm_cuda" and _failure:
+                        raise _failure
                     return 0
 
                 with (patch.object(bench, "driver_identity", return_value=driver.copy()),
@@ -604,8 +605,8 @@ class DriverBenchTest(unittest.TestCase):
                 (root / "nvidia/refcnt").write_text("0\n")
                 args = argparse.Namespace(module_cycle=True, yes=True, repetitions=1, deadline=40, timeout=40)
 
-                def command_sample(argv, name, timeout):
-                    if argv[0] == "modprobe" and remaining and timeout < 12:
+                def command_sample(argv, name, timeout, _remaining=remaining):
+                    if argv[0] == "modprobe" and _remaining and timeout < 12:
                         return {"error": bench.error("timeout", name)}
                     return samples([20])[0]
 
@@ -1286,6 +1287,65 @@ class LlamaBenchTest(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 llm.parse_llama_bench(json.dumps(rows), 2)
 
+    def test_measure_extracts_only_greedy_output(self):
+        # b13304 cli-context.cpp writes both turns. completion.cpp prints two
+        # final newlines in addition to the optional end-of-generation marker.
+        log = ("load_tensors: offloaded 29/29 layers to GPU\n"
+               "load_tensors:        CUDA0 model buffer size =  1062.00 MiB\n"
+               "llama_perf_context_print:        load time =     250.50 ms")
+        frame = f"User:\n{llm.PROMPT}\n\nAssistant:\n"
+        file_help = "--single-turn\n--output-file FNAME"
+        cases = (
+            ("llama-cli", file_help, frame + "Assistant: answer\n\n", "Assistant: answer", None),
+            ("llama-cli", file_help, "Assistant:\nanswer\n\n", "answer", None),
+            ("llama-cli", file_help, "Assistant:\nanswer [end of text]\n\n\n", "answer [end of text]", None),
+            ("llama-cli", file_help, frame + "[end of text]\n\n", None, "no greedy output"),
+            ("llama-cli", file_help, frame + "\n\n", None, "no greedy output"),
+            ("llama-cli", file_help, f"User:\n{llm.PROMPT}\n\n", None, "no assistant turn"),
+            ("llama-cli", file_help, None, None, "did not write its output file"),
+            ("llama-cli", "--no-conversation", "answer\n", "answer", None),
+            ("llama-cli", "--single-turn", "answer\n", "answer", None),
+            ("llama-cli", "--no-conversation", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-cli", "--no-conversation", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "answer [end of text]\n\n\n", "answer", None),
+            ("llama-completion", "", "answer [end of text]\n\n", "answer [end of text]", None),
+            ("llama-completion", "", "[end of text]\n\n", None, "no greedy output"),
+            ("llama-completion", "", "[end of text] [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", " [end of text]\n\n\n", None, "no greedy output"),
+            ("llama-completion", "", "\n\n", None, "no greedy output"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp) / "test.gguf"
+            model.touch()
+            for binary, help_text, raw, expected, failure in cases:
+                with self.subTest(binary=binary, help_text=help_text, failure=failure):
+                    runtime = llm.Runtime(Path("llama-bench"), Path(binary), (), llm.TAG, "release")
+                    events = []
+
+                    def command(argv, *, env, gpu, _runtime=runtime, _help_text=help_text, _raw=raw):
+                        if "--version" in argv:
+                            return "version: b13304", ""
+                        if argv[0] == _runtime.bench:
+                            return json.dumps(self.BENCH_ROWS), log
+                        if "--help" in argv:
+                            return _help_text, ""
+                        if "--output-file" in argv:
+                            if _raw is not None:
+                                Path(argv[argv.index("--output-file") + 1]).write_text(_raw)
+                            return "terminal UI", log
+                        return _raw, log
+
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, failure):
+                            llm.measure(runtime, "cuda", {"ordinal": 0, "free_bytes": 1 << 40},
+                                        model, 0, {"repetitions": 2}, command, events.append)
+                        self.assertFalse(any("output_sha256" in event for event in events))
+                        self.assertEqual(sum("sample" in event for event in events), 4)
+                    else:
+                        llm.measure(runtime, "cuda", {"ordinal": 0, "free_bytes": 1 << 40},
+                                    model, 0, {"repetitions": 2}, command, events.append)
+                        self.assertIn({"output_sha256": hashlib.sha256(expected.encode()).hexdigest()}, events)
+
     def test_offline_missing_artifact_names_its_url(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(llm, "urlopen") as request:
             with self.assertRaises(llm.Skip) as exc:
@@ -1423,12 +1483,12 @@ class LlamaBenchTest(unittest.TestCase):
                         reader.read.side_effect = [b"x" * llm.MIB, PermissionError()]
                     events = []
 
-                    def command(argv, *, env, gpu):
+                    def command(argv, *, env, gpu, _reader=reader, _readable=readable, _events=events):
                         if "--version" in argv:
-                            self.assertFalse(reader.read.called)
+                            self.assertFalse(_reader.read.called)
                             return "version: b13304", ""
-                        self.assertEqual(reader.read.call_count, 3 if readable else 2)
-                        self.assertIs(events[1]["page_cache_warmup_done"], readable)
+                        self.assertEqual(_reader.read.call_count, 3 if _readable else 2)
+                        self.assertIs(_events[1]["page_cache_warmup_done"], _readable)
                         return (json.dumps(self.BENCH_ROWS) if argv[0] == runtime.bench else "answer", log)
 
                     stream = Mock()

@@ -52,6 +52,12 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_irq_arm_with(
+        irq: *mut c_void,
+        bound: unsafe extern "C" fn(*mut c_void) -> i32,
+        unmask: unsafe extern "C" fn(*mut c_void) -> i32,
+    ) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
@@ -2613,6 +2619,11 @@ struct Gv100 {
     /// nvdriver's own callbacks and their context (`live_pci_irq` on); `inner_ctx` null = ours alone.
     inner: Option<IrqCallbacks>,
     inner_ctx: *mut c_void,
+    /// True when `inner` is `rmapi_engine::LIVE_IRQ_OPS`, so temporary rearm
+    /// (`nv_rs_irq_arm_with` with `owner->top_lock` already held) dispatches
+    /// directly to `live_irq_unmask_under_top_lock` without function-pointer
+    /// address comparisons.
+    inner_is_live_irq: bool,
     inner_woke: AtomicBool,
     gpu: AtomicU32,
     mask: AtomicU32,
@@ -2638,6 +2649,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     owner: core::ptr::null_mut(),
     inner: None,
     inner_ctx: core::ptr::null_mut(),
+    inner_is_live_irq: false,
     inner_woke: AtomicBool::new(false),
     gpu: AtomicU32::new(0),
     mask: AtomicU32::new(0),
@@ -2657,7 +2669,7 @@ static GV100: Gv100Table = Gv100Table([GV100_EMPTY; MAX_GV100]);
 const PMC_INTR_NONSTALL: u32 = 0x104;
 const PMC_INTR_EN_SET_NONSTALL: u32 = 0x164;
 const PMC_INTR_EN_CLEAR_NONSTALL: u32 = 0x184;
-/// More interrupts than this in a row, within a second, that leave PFIFO pending mask it until the next arm (stock
+/// More interrupts than this in a row, within a second, that leave PFIFO pending mask it until an owner reopen (stock
 /// divergence SD-221).
 const FIFO_LEFT_LIMIT: u32 = 10_000;
 
@@ -2816,18 +2828,23 @@ impl Gv100 {
         );
     }
 
-    fn unmask_hw(&self) -> i32 {
-        // A masked PFIFO gets a new try. An open after the first one comes only here, not to `ptop`.
-        let retry = self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO;
+    fn unmask_hw(&self, owner_arm: bool) -> i32 {
+        let retry = if owner_arm {
+            self.stuck.fetch_and(!PMC_BIT_PFIFO, Ordering::AcqRel) & PMC_BIT_PFIFO
+        } else {
+            0
+        };
         let m = self.mask.fetch_or(retry, Ordering::AcqRel) | retry;
-        self.fifo_left.store(0, Ordering::Relaxed); // a new owner does not inherit the count of the last one
-        if m == 0 {
+        if owner_arm {
+            self.fifo_left.store(0, Ordering::Relaxed);
+        }
+        if m == 0 && owner_arm {
             return ENODEV;
         }
         self.on.store(true, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
-        let mut rc = wr_rc(pci, MSI_REARM, 0);
-        if rc == 0 {
+        let mut rc = if m == 0 { 0 } else { wr_rc(pci, MSI_REARM, 0) };
+        if rc == 0 && m != 0 {
             rc = wr_rc(pci, PMC_INTR_EN_SET_NONSTALL, m);
         }
         if rc != 0 {
@@ -2896,10 +2913,6 @@ unsafe extern "C" fn gv100_mask(ctx: *mut c_void) -> i32 {
     }
 }
 
-unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
-    unsafe { (*ctx.cast::<Gv100>()).unmask_hw() }
-}
-
 static GV100_OPS: IrqCallbacks = IrqCallbacks {
     mask: gv100_mask,
     unmask: gv100_unmask,
@@ -2916,35 +2929,62 @@ static GV100_OPS: IrqCallbacks = IrqCallbacks {
 // bits too, and its next unmask enables them again).
 
 unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `ctx` is the `Gv100` pointer registered with the C IRQ adapter and
+    // remains valid while the IRQ owner is live.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let r = match e.inner {
             Some(inner) => (inner.mask)(e.inner_ctx),
             None => 0,
         };
-        e.mask_hw();
+        // Keep healthy GV100 non-stall completion events enabled when the inner
+        // managed stall quiesce fails (the C adapter returns the first mask error
+        // without rollback and callers return before rearm).
+        if r == 0 {
+            e.mask_hw();
+        }
         r
     }
 }
 
-unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
-    // SAFETY: `gv100_chain` binds these callbacks with a static `Gv100` as `ctx`, and `inner_ctx` belongs to `inner`,
-    // which stays valid while the interrupt is bound.
+unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: both GV100 owners bind this callback with a live Gv100 context.
+    unsafe { gv100_unmask_mode(ctx, true) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn gv100_unmask_preserving_pfifo(ctx: *mut c_void) -> i32 {
+    // SAFETY: the adapter verified the bound GV100 callback.
+    unsafe { gv100_unmask_mode(ctx, false) }
+}
+
+/// # Safety
+/// The caller must hold the live IRQ owner through this arm.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn rearm_preserving_gv100_nonstall(irq: *mut c_void) -> i32 {
+    // SAFETY: the caller holds the owner and the adapter verifies its bound callback.
+    unsafe { nv_rs_irq_arm_with(irq, gv100_unmask, gv100_unmask_preserving_pfifo) }
+}
+
+unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
+    // SAFETY: both GV100 owners bind a static Gv100. The chained stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let r = match e.inner {
+        let mut rc = match e.inner {
+            Some(_) if !owner_arm && e.inner_is_live_irq => {
+                crate::rmapi_engine::live_irq_unmask_under_top_lock(e.inner_ctx)
+            }
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        // A masked PFIFO gets a new try (`unmask_hw`), also when it was the last source.
-        let retry = e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO;
-        if e.mask.load(Ordering::Acquire) | retry != 0 {
-            // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
-            // quarantined by the storm breaker), restore and keep the shared Linux IRQ
-            // line armed so healthy GV100 non-stall RM completion events keep firing.
-            return e.unmask_hw();
+        let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
+        if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
+            || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
+        {
+            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
+            rc = e.unmask_hw(owner_arm);
         }
-        r
+        rc
     }
 }
 
@@ -3003,7 +3043,7 @@ unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
 
 static CHAIN_OPS: IrqCallbacks = IrqCallbacks {
     mask: chain_mask,
-    unmask: chain_unmask,
+    unmask: gv100_unmask,
     top: chain_top,
     thread: chain_thread,
 };
@@ -3065,6 +3105,7 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
         e.owner = core::ptr::null_mut();
         e.inner = None;
         e.inner_ctx = core::ptr::null_mut();
+        e.inner_is_live_irq = false;
         e.inner_woke.store(false, Ordering::Relaxed);
         e.gpu.store(0, Ordering::Relaxed);
         e.mask.store(0, Ordering::Relaxed);
@@ -3088,7 +3129,10 @@ pub(crate) unsafe fn gv100_chain(
     gpu: u32,
     inner: &'static IrqCallbacks,
     inner_ctx: *mut c_void,
+    inner_is_live_irq: bool,
 ) -> i32 {
+    // SAFETY: Caller holds RM API lock, `owner` and `pci` are live handles, and
+    // `inner`/`inner_ctx` stay valid until `gv100_owner_closed` retires `owner`.
     unsafe {
         if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
@@ -3099,6 +3143,7 @@ pub(crate) unsafe fn gv100_chain(
         e.owner = owner;
         e.inner = Some(*inner);
         e.inner_ctx = inner_ctx;
+        e.inner_is_live_irq = inner_is_live_irq;
         let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
         ga10x_gsp::note(
             pci,
@@ -3115,6 +3160,7 @@ pub(crate) unsafe fn gv100_chain(
 /// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` off: our callbacks alone on the GPU's cold IRQ owner, armed.
 #[inline(never)]
 pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32) -> i32 {
+    // SAFETY: Caller holds RM API lock and `owner`/`pci` are live handles until close.
     unsafe {
         if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
             return EINVAL;
@@ -3125,6 +3171,7 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         e.owner = owner;
         e.inner = None;
         e.inner_ctx = core::ptr::null_mut();
+        e.inner_is_live_irq = false;
         let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
         if rc == 0 || rc == -16 {
             rc = nv_rs_irq_arm(owner);

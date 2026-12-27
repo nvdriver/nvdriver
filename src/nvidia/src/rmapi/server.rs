@@ -176,6 +176,7 @@ pub trait Objects {
     fn destruct(&mut self, object: &ObjectRef);
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
@@ -230,7 +231,7 @@ impl Objects for NoObjects {
         status::NOT_SUPPORTED
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -496,10 +497,17 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_01a3 => Some(320),
         0x2080_121b => Some(10_264),
         0x2080_1361 => Some(8_208),
+        0x2080_3001 => Some(64),
         0x2080_3002 => Some(27_704),
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
+        // 620.85.02 CLK client domains info (`libnvidia-ml.so.620.85.02`, 620 `gsp_ga10x.bin` export table)
+        0x2080_9029 => Some(908),
+        // 620.85.02 clock-domain GET_CONTROL / SET_CONTROL (`libnvidia-ml.so.620.85.02`, `libnvidia-api.so.1`,
+        // 620 `gsp_ga10x.bin` export table)
+        0x2080_901b => Some(2_108),
+        0x2080_d01c => Some(2_108),
         // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
         0x2080_8536 => Some(24_532),
         // 620.85.02 sizes registered by `nvidia-smi -q` on a CMP 50HX: THERMAL_CHANNEL_GET_INFO,
@@ -3451,9 +3459,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 0x2080_852e | 0x2080_8530 | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size))
             // The 620 THERMAL_DEVICE_GET_INFO, THERMAL_CHANNEL_GET_INFO/GET_STATUS,
-            // PMGR_PWR_POLICY_GET_CONTROL and 0x2080_a0f1 layouts are translated
+            // PMGR_PWR_POLICY_GET_CONTROL, 0x2080_a0f1 and NVLINK_GET_NVLINK_CAPS layouts are
+            // translated only on the GSP route, like the R610 ones.
             // only on the GSP route, like the R610 ones.
-            || (matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1 | 0x2080_853a | 0x2080_853b | 0x2080_a61a)
+            || (matches!(
+                request.cmd,
+                0x2080_8536 | 0x2080_a0f1 | 0x2080_853a | 0x2080_853b | 0x2080_a61a | 0x2080_3001
+            )
                 && r620_resized_control(request.cmd) == Some(request.params_size));
         if active == abi::Abi::R580
             && gsp_only_size
@@ -3558,7 +3570,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if object.internal_class != CLIENT_CLASS_ID {
-            return objects.control(&object, &method, params);
+            return objects.control(caller, &object, &method, params);
         }
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => {
@@ -3696,7 +3708,13 @@ mod dependant_order_tests {
             status::OK
         }
         fn destruct(&mut self, _: &ObjectRef) {}
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::NOT_SUPPORTED
         }
         fn depends_on(&self, candidate: &ObjectRef, _: &ObjectRef) -> bool {

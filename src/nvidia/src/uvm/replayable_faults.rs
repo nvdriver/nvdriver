@@ -765,6 +765,17 @@ impl ReplayableFaultRing {
         true
     }
 
+    /// Whether a cancelled fault of a channel that `is_member` accepts still waits for its recovery.
+    /// One whose cancel the GPU did not confirm does not count: its recovery may never come.
+    pub fn has_cancelled(&self, is_member: &dyn Fn(u64) -> bool) -> bool {
+        let head = usize::from(self.cancelled_head);
+        (0..usize::from(self.cancelled_ready_len))
+            .map(|offset| {
+                self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS].inst_ptr
+            })
+            .any(|inst| inst != 0 && is_member(inst))
+    }
+
     /// Scrubs any queued or pending cancelled fault referencing `inst_ptr` before that
     /// channel's instance block is returned to the free pool. Preserves `page_va` with
     /// `inst_ptr = 0` so the fault is still reported as unattributable instead of being
@@ -815,6 +826,45 @@ impl ReplayableFaultRing {
                 slot[7] = (slot[7] & !0x1f) | SCRUBBED_FAULT_TYPE as u32;
             }
         }
+    }
+
+    /// Before the channel of `inst_ptr` starts again after a confirmed stop. Its unread packets are from
+    /// before, and the GPU has no fault of it left to replay or cancel. Queues each fatal one without its
+    /// channel, so that it is reported as unattributable, then scrubs them all. `unqueued` gets a fatal packet
+    /// for which the queue has no room, once for packets of one page in a row. Returns how many of the others
+    /// there are: they ask for a page that the stopped run no longer needs.
+    pub fn end_unread_ring_inst(
+        &mut self,
+        ring: &mut [[u32; 8]],
+        inst_ptr: u64,
+        mut unqueued: impl FnMut(&[u32; 8]),
+    ) -> u32 {
+        if inst_ptr == 0 || !self.enabled {
+            return 0;
+        }
+        let mut dropped = 0;
+        let mut last = None;
+        let limit = (self.max_entries as usize).min(ring.len());
+        for slot in &ring[..limit] {
+            if !FaultPacket::is_valid_raw(slot) {
+                continue;
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+            let instance = (u64::from(slot[1]) << 32) | u64::from(slot[0] & !0xfff);
+            if instance == inst_ptr {
+                let mut fault = CoalescedFault::empty();
+                fault.page_va = (u64::from(slot[3]) << 32) | u64::from(slot[2] & !0xfff);
+                if !is_fatal_fault_type((slot[7] & 0x1f) as u8) {
+                    dropped += 1;
+                } else if !self.requeue_ready_cancelled(fault)
+                    && last.replace(fault.page_va) != Some(fault.page_va)
+                {
+                    unqueued(slot);
+                }
+            }
+        }
+        self.invalidate_unread_ring_inst(ring, inst_ptr);
+        dropped
     }
 
     fn pop_ready_cancelled(&mut self) -> Option<CoalescedFault> {
