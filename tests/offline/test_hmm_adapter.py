@@ -841,6 +841,8 @@ bool nv_rs_uvm_dma_maps_directly(struct device *dev, u64 phys)
     return mock_dma_direct;
 }
 
+static int mock_active_dma_maps = 0;
+
 dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, size_t size,
                         enum dma_data_direction dir)
 {
@@ -849,6 +851,7 @@ dma_addr_t dma_map_page(struct device *dev, struct page *page, size_t offset, si
     mock_dma_map_calls++;
     if (mock_dma_fail)
         return (dma_addr_t)~0ULL;
+    mock_active_dma_maps++;
     return 0x10000000ULL + PFN_PHYS(page->pfn);
 }
 
@@ -862,6 +865,8 @@ void dma_unmap_page(struct device *dev, dma_addr_t dma_addr, size_t size, enum d
 {
     assert(dev == &mock_dev);
     assert(size == PAGE_SIZE && dir == DMA_BIDIRECTIONAL);
+    assert(mock_active_dma_maps > 0);
+    mock_active_dma_maps--;
     mock_dma_unmap_calls++;
     mock_last_unmap_dma = dma_addr;
 }
@@ -1606,6 +1611,39 @@ static void test_migration_and_kept_release(void)
     assert(mock_this_module.refcount == 0);
     nv_rs_hmm_migrate_finalize(m);
 
+    /* Enabled nv_rs_hmm_migrate_commit: cleared MIGRATE_PFN_MIGRATE returns false and frees dst page. */
+    assert(nv_rs_hmm_devmem_alloc_page(dm, &off) == 0);
+    mock_migrate_setup_src = MIGRATE_PFN_MIGRATE;
+    assert(nv_rs_hmm_migrate_setup(m, dm, &mm, 0x40000, &block_a) == NV_RS_HMM_MIGRATE_COPY);
+    nv_rs_hmm_migrate_dst(m, dm, off);
+    assert(mock_this_module.refcount == 1);
+    mock_migrate_pages_calls = 0;
+    mock_migrate_finalize_calls = 0;
+    mock_migrate_pages_drop_flag = true;
+    assert(!nv_rs_hmm_migrate_commit(m));
+    assert(mock_migrate_pages_calls == 1);
+    nv_rs_hmm_migrate_finalize(m);
+    mock_migrate_pages_drop_flag = false;
+    assert(mock_migrate_finalize_calls == 1 && mock_this_module.refcount == 0);
+    assert(pfn_to_page(nv_rs_hmm_devmem_pfn(dm, off))->refcount == 0);
+
+    /* Enabled nv_rs_hmm_migrate_commit: preserved MIGRATE_PFN_MIGRATE returns true and commits dst page. */
+    assert(nv_rs_hmm_devmem_alloc_page(dm, &off) == 0);
+    mock_migrate_setup_src = MIGRATE_PFN_MIGRATE;
+    assert(nv_rs_hmm_migrate_setup(m, dm, &mm, 0x40000, &block_a) == NV_RS_HMM_MIGRATE_COPY);
+    nv_rs_hmm_migrate_dst(m, dm, off);
+    assert(mock_this_module.refcount == 1);
+    mock_migrate_pages_calls = 0;
+    mock_migrate_finalize_calls = 0;
+    assert(nv_rs_hmm_migrate_commit(m));
+    assert(mock_migrate_pages_calls == 1);
+    nv_rs_hmm_migrate_finalize(m);
+    assert(mock_migrate_finalize_calls == 1 && mock_this_module.refcount == 1);
+    struct page *committed_dp = pfn_to_page(nv_rs_hmm_devmem_pfn(dm, off));
+    assert(committed_dp->refcount == 1 && !committed_dp->locked);
+    put_page(committed_dp);
+    assert(committed_dp->refcount == 0 && mock_this_module.refcount == 0);
+
     /* Re-allocate dst page, simulate -ETIMEDOUT keep on system page + dst page, release on gpu_id=5. */
     assert(nv_rs_hmm_devmem_alloc_page(dm, &off) == 0);
     struct page *sp = &mock_pages[30];
@@ -1614,23 +1652,23 @@ static void test_migration_and_kept_release(void)
     assert(nv_rs_hmm_migrate_setup(m, dm, &mm, 0x40000, &block_a) == NV_RS_HMM_MIGRATE_COPY);
     assert(nv_rs_hmm_migrate_reserve_keep(m));
     dma = nv_rs_hmm_migrate_src_dma(m, 5, &dev);
-    assert(dma != 0);
+    assert(dma != 0 && mock_active_dma_maps == 1);
     nv_rs_hmm_migrate_dst(m, dm, off);
     nv_rs_hmm_devmem_set_block(dm, off, &block_a);
     nv_rs_hmm_migrate_keep(m, 5, dev, dma);
     nv_rs_hmm_migrate_drop_dst(m);
     nv_rs_hmm_migrate_finalize(m);
-    /* Page is still kept (extra refcount + module pin). */
-    assert(sp->refcount == 2 && mock_this_module.refcount == 1);
+    /* Page and its DMA mapping stay live (extra refcount + module pin). */
+    assert(mock_active_dma_maps == 1 && sp->refcount == 2 && mock_this_module.refcount == 1);
 
-    /* Releasing a different GPU ID must NOT release GPU 5's kept pages. */
+    /* Releasing a different GPU ID must NOT release GPU 5's kept pages or DMA mapping. */
     nv_rs_hmm_kept_release(99);
-    assert(sp->refcount == 2 && mock_this_module.refcount == 1);
+    assert(mock_active_dma_maps == 1 && sp->refcount == 2 && mock_this_module.refcount == 1);
 
     /* Releasing GPU 5 unmaps DMA, drops both refs, frees devmem page & module pin. */
     mock_dma_unmap_calls = 0;
     nv_rs_hmm_kept_release(5);
-    assert(mock_dma_unmap_calls == 1 && sp->refcount == 1 && mock_this_module.refcount == 0);
+    assert(mock_active_dma_maps == 0 && mock_dma_unmap_calls == 1 && sp->refcount == 1 && mock_this_module.refcount == 0);
 
     /* Same-devmem page belonging to block_a returns SAME; belonging to block_b returns NONE. */
     u64 pfn_dev = nv_rs_hmm_devmem_pfn(dm, 0);
@@ -1656,7 +1694,7 @@ static void test_migration_and_kept_release(void)
     assert(nv_rs_hmm_devmem_take_empty_root(dm, &roff, &rhandle));
     nv_rs_hmm_devmem_put(dm);
     nv_rs_hmm_devmem_exit();
-    assert(mock_live_allocs == 0);
+    assert(mock_live_allocs == 0 && mock_active_dma_maps == 0);
 }
 
 static bool evict_only_block(void *b, u64 hpfn, void *ctx)
@@ -1704,7 +1742,7 @@ static void test_migrate_to_ram_and_evict(void)
     mock_retire_calls = 0;
     mock_retire_results[0] = false;
     assert(ops->migrate_to_ram(&vmf) == VM_FAULT_NOPAGE);
-    assert(mock_retire_calls == 1);
+    assert(mock_retire_calls == 1 && mock_active_dma_maps == 0);
 
     /* 2. RM API trylock busy -> VM_FAULT_NOPAGE, DMA unmapped and dpage freed. */
     mock_retire_calls = 0;
@@ -1715,25 +1753,26 @@ static void test_migrate_to_ram_and_evict(void)
     mock_rmapi_trylock_ret = 0;
     mock_dma_unmap_calls = 0;
     assert(ops->migrate_to_ram(&vmf) == VM_FAULT_NOPAGE);
-    assert(mock_dma_unmap_calls == 1);
+    assert(mock_dma_unmap_calls == 1 && mock_active_dma_maps == 0);
     mock_rmapi_trylock_ret = 1;
 
-    /* 3. Copy returns -ETIMEDOUT -> VM_FAULT_SIGBUS, both dpage and dev_pg kept. */
+    /* 3. Copy returns -ETIMEDOUT -> VM_FAULT_SIGBUS, both dpage, dev_pg, and DMA mapping kept. */
     mock_retire_calls = 0;
     mock_copy_calls = 0;
     mock_copy_ret = -ETIMEDOUT;
     assert(ops->migrate_to_ram(&vmf) == VM_FAULT_SIGBUS);
     assert(mock_copy_calls == 1);
-    assert(dev_pg->refcount == 2); /* original + kept_src */
+    assert(dev_pg->refcount == 2 && mock_active_dma_maps == 1); /* original + kept_src + active DMA */
 
     /* 4. Subsequent fault when page is already kept and not isolated -> VM_FAULT_SIGBUS. */
     mock_retire_calls = 0;
     mock_migrate_setup_src = 0;
     assert(ops->migrate_to_ram(&vmf) == VM_FAULT_SIGBUS);
+    assert(mock_active_dma_maps == 1);
 
-    /* Release kept records for GPU 7. */
+    /* Release kept records for GPU 7: unmaps DMA and drops kept page ref. */
     nv_rs_hmm_kept_release(7);
-    assert(dev_pg->refcount == 1);
+    assert(dev_pg->refcount == 1 && mock_active_dma_maps == 0);
 
     /* 5. Happy path migrate_to_ram: retires twice, copies VRAM->sysmem, migrates, frees dev_pg. */
     mock_retire_calls = 0;
@@ -1744,7 +1783,7 @@ static void test_migrate_to_ram_and_evict(void)
     assert(ops->migrate_to_ram(&vmf) == 0);
     assert(mock_retire_calls == 2 && mock_copy_calls == 1 && mock_migrate_pages_calls == 1);
     assert(!mock_last_copy_dst_video && mock_last_copy_src_video && mock_last_copy_src == off);
-    assert(dev_pg->refcount == 0 && mock_this_module.refcount == 0);
+    assert(dev_pg->refcount == 0 && mock_this_module.refcount == 0 && mock_active_dma_maps == 0);
 
     /* 6. Devmem evict: allocate two pages; evict only matching block; test dead-GPU zeroing. */
     u64 off_a = 0, off_b = 0;
@@ -1764,15 +1803,15 @@ static void test_migrate_to_ram_and_evict(void)
     mock_migrate_dev_src_flags = MIGRATE_PFN_MIGRATE;
     /* Predicate matches only &block (pg_a). */
     assert(nv_rs_hmm_devmem_evict(dm, evict_only_block, &block, false) == 0);
-    assert(mock_copy_calls == 1 && pg_a->refcount == 0 && pg_b->refcount == 1);
+    assert(mock_copy_calls == 1 && pg_a->refcount == 0 && pg_b->refcount == 1 && mock_active_dma_maps == 0);
 
-    /* -ETIMEDOUT during eviction keeps both pages and counts 1 un-evicted page. */
+    /* -ETIMEDOUT during eviction keeps both pages and DMA mapping until kept_release. */
     mock_copy_calls = 0;
     mock_copy_ret = -ETIMEDOUT;
     assert(nv_rs_hmm_devmem_evict(dm, evict_match_all, NULL, false) == 1);
-    assert(mock_copy_calls == 1 && pg_b->refcount == 2);
+    assert(mock_copy_calls == 1 && pg_b->refcount == 2 && mock_active_dma_maps == 1);
     nv_rs_hmm_kept_release(7);
-    assert(pg_b->refcount == 1);
+    assert(pg_b->refcount == 1 && mock_active_dma_maps == 0);
     mock_copy_ret = 0;
 
     /* Dead GPU eviction of pg_b skips copy, zeroes destination page, and succeeds. */
@@ -1781,14 +1820,14 @@ static void test_migrate_to_ram_and_evict(void)
     mock_clear_highpage_calls = 0;
     assert(nv_rs_hmm_devmem_evict(dm, evict_match_all, NULL, true) == 0);
     assert(mock_copy_calls == 0 && mock_clear_highpage_calls == 1 && pg_b->refcount == 0 &&
-           mock_this_module.refcount == 0);
+           mock_this_module.refcount == 0 && mock_active_dma_maps == 0);
 
     u64 roff = 0;
     u32 rhandle = 0;
     assert(nv_rs_hmm_devmem_take_empty_root(dm, &roff, &rhandle));
     nv_rs_hmm_devmem_put(dm);
     nv_rs_hmm_devmem_exit();
-    assert(mock_live_allocs == 0);
+    assert(mock_live_allocs == 0 && mock_active_dma_maps == 0);
 }
 
 int main(void)
@@ -1806,6 +1845,7 @@ int main(void)
     assert(mock_hmm_mutex_depth == 0);
     assert(mock_rmapi_lock_depth == 0);
     assert(mock_live_allocs == 0);
+    assert(mock_active_dma_maps == 0);
     puts("OK");
     return 0;
 }
