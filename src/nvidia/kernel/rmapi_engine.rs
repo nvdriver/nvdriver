@@ -652,28 +652,10 @@ impl LiveIrqContext {
         let runtime_gen = self.runtime_gen.load(Ordering::Acquire);
         batch.set_gpu_id(gpu_id);
         let mut io = IrqCheckedIo(pci, Some(&self.sm_errors));
-        let mut last_err = status::OK;
         let mut outcome = ServiceOutcome::default();
-        let mut succeeded = false;
         let base_servicer = self.load_servicer();
-        let mut final_servicer = base_servicer;
-        for attempt in 0..4u32 {
-            if attempt > 0 {
-                unsafe { nv_rs_os_busy_us(50) };
-            }
-            let mut servicer = base_servicer;
-            match servicer.thread_service_into_with_sink(&mut io, &mut outcome, batch) {
-                Ok(()) => {
-                    final_servicer = servicer;
-                    succeeded = true;
-                    break;
-                }
-                Err(err) => {
-                    last_err = err;
-                }
-            }
-        }
-        if outcome.should_note_irq_serviced(succeeded) {
+        let service = retry_gv100_irq_drain(base_servicer, &mut io, &mut outcome, batch, 4, true);
+        if outcome.should_note_irq_serviced(service.is_ok()) {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
         }
@@ -690,7 +672,7 @@ impl LiveIrqContext {
                 }
             }
         }
-        if succeeded {
+        if let Ok(final_servicer) = service {
             self.active_mask
                 .store(final_servicer.active_mask, Ordering::Release);
             self.stuck_mask
@@ -720,6 +702,7 @@ impl LiveIrqContext {
             }
             return (gpu_id, runtime_gen);
         }
+        let last_err = service.err().unwrap_or(status::OK);
         let failed_mask = base_servicer.active_mask;
         self.stuck_mask.fetch_or(failed_mask, Ordering::AcqRel);
         self.active_mask.store(0, Ordering::Release);
@@ -751,6 +734,31 @@ impl LiveIrqContext {
 
 static LIVE_IRQ_CONTEXTS: [LiveIrqContext; MAX_LIVE_GPUS] =
     [const { LiveIrqContext::new() }; MAX_LIVE_GPUS];
+
+/// Each attempt starts with the original masks. Telemetry and faults already cleared stay recorded.
+#[inline(never)]
+fn retry_gv100_irq_drain(
+    initial: StormGuardedServicer,
+    io: &mut impl RegisterIo,
+    outcome: &mut ServiceOutcome,
+    batch: &mut FatalFaultBatch,
+    attempts: u8,
+    rearm_on_partial: bool,
+) -> Result<StormGuardedServicer, NvStatus> {
+    let mut last_err = status::INVALID_STATE;
+    for attempt in 0..attempts {
+        if attempt != 0 {
+            // SAFETY: a bounded busy wait is valid in both callers' IRQ service contexts.
+            unsafe { nv_rs_os_busy_us(50) };
+        }
+        let mut servicer = initial;
+        match servicer.service_with_sink(io, outcome, batch, rearm_on_partial) {
+            Ok(()) => return Ok(servicer),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
 
 /// Checked `RegisterIo` adapter over a raw PCI handle used by `LiveIrqContext::thread_service`
 /// without borrowing `LiveEngine`.
@@ -2578,18 +2586,14 @@ impl LiveEngine {
         {
             return;
         }
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH)
-            .leaving_pfifo(self.channel_intr_bit());
+        let both = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        let initial = StormGuardedServicer::new(both).leaving_pfifo(self.channel_intr_bit());
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
-        if StormGuardedServicer::mask_all(self).is_err()
-            || servicer
-                .service_with_sink(self, &mut outcome, batch, false)
-                .is_err()
-        {
-            (servicer.stuck_mask, servicer.active_mask) =
-                (servicer.stuck_mask | servicer.active_mask, 0);
-        }
+        let servicer = StormGuardedServicer::mask_all(self)
+            // Preserve recovery after up to five transient capture failures.
+            .and_then(|()| retry_gv100_irq_drain(initial, self, &mut outcome, batch, 6, false))
+            .unwrap_or(StormGuardedServicer { active_mask: 0, stuck_mask: both, ..initial });
         if servicer.stuck_mask != 0 || servicer.active_mask == 0 {
             let _ = StormGuardedServicer::mask_stall(self, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         }
@@ -15100,6 +15104,7 @@ mod tests {
         reg_writes: Vec<(u64, u32)>,
         /// Register offsets whose writes fail.
         fail_reg_writes: Vec<u64>,
+        fail_reg_write_once: Option<(u64, u32)>,
         /// CCSR status word and command bit (0x400 enable, 0x800 disable) whose writes fail.
         fail_ccsr_command: Option<(u64, u32)>,
         /// Plain registers that keep what is written to them (a write updates `plain_regs`).
@@ -15182,6 +15187,7 @@ mod tests {
                 busy_until: BTreeMap::new(),
                 reg_writes: Vec::new(),
                 fail_reg_writes: Vec::new(),
+                fail_reg_write_once: None,
                 fail_ccsr_command: None,
                 latching_regs: Vec::new(),
                 bar1_bytes: None,
@@ -15411,6 +15417,7 @@ mod tests {
                 return Ok(());
             }
             if self.fail_reg_writes.contains(&offset)
+                || self.fail_reg_write_once.take_if(|entry| *entry == (offset, val)).is_some()
                 || self.fail_ccsr_command.is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
             {
                 return Err(status::INVALID_STATE);
@@ -15819,6 +15826,38 @@ mod tests {
                 assert_eq!(unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) }, -5);
             }
         }
+        for bad_reads in [1, 4, 5, 6] {
+            mock.with(|m| {
+                m.reg_writes.clear();
+                m.plain_regs.insert(0x40_0100, 0);
+                m.read_seq.insert(0x40_0100, std::iter::repeat_n(0x20_0000, bad_reads + 1).collect());
+                m.read_seq.insert(0x40_0118, std::iter::repeat_n(u32::MAX, bad_reads).collect());
+            });
+            eng.refresh_pgraph_irq_servicer(false, &mut batch);
+            let expected_mask = if bad_reads < 6 { both } else { 0 };
+            assert_eq!(ctx.active_mask.load(Ordering::Acquire), expected_mask);
+            assert_eq!(mock_writes_to(0x40_0100), if bad_reads < 6 { vec![0x20_0000] } else { Vec::new() });
+            if bad_reads < 6 {
+                mock.with(|m| {
+                    m.reg_writes.clear();
+                    m.read_seq.insert(0x2100, [1, 0].into());
+                    m.read_seq.insert(0x40_0100, [0x20, 0].into());
+                });
+                // SAFETY: The test's live context pins the mock PCI handle through service.
+                assert_eq!(unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) }, 0);
+                ctx.thread_service(&mut batch);
+                assert_eq!(mock_writes_to(0x2100), [1]);
+                assert_eq!(mock_writes_to(0x40_0100), [0x20]);
+            }
+        }
+        mock.with(|m| {
+            m.read_seq.clear();
+            m.read_seq.insert(0x100, [PMC_BIT_PGRAPH, 0].into());
+            m.fail_reg_write_once = Some((0x180, PMC_BIT_PGRAPH));
+        });
+        eng.refresh_pgraph_irq_servicer(false, &mut batch);
+        assert_eq!(ctx.active_mask.load(Ordering::Acquire), both);
+        assert_eq!(ctx.stuck_mask.load(Ordering::Acquire), 0);
         LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
         eng.disarm_pgraph_irq();
     }

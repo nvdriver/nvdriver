@@ -1389,7 +1389,7 @@ impl StormGuardedServicer {
         let mut incomplete = core::mem::replace(&mut outcome.pgraph_incomplete, true);
         for _ in 0..64 {
             let Some(gr_intr) = read_non_pri_fault(io, PGRAPH_INTR)? else {
-                return Ok((false, false));
+                continue;
             };
             if gr_intr == 0 {
                 outcome.pgraph_incomplete = incomplete;
@@ -1845,11 +1845,12 @@ mod tests {
             gpu: FakeGpu,
             gr: std::collections::VecDeque<Result<u32, NvStatus>>,
             ack: Vec<u32>,
+            persistent: Option<u32>,
         }
         impl RegisterIo for Script {
             fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
                 if reg == PGRAPH_INTR
-                    && let Some(value) = self.gr.pop_front()
+                    && let Some(value) = self.gr.pop_front().or_else(|| self.persistent.map(Ok))
                 {
                     return value;
                 }
@@ -1878,8 +1879,9 @@ mod tests {
                 for rearm_on_partial in [false, true] {
                     let mut io = Script {
                         gpu: FakeGpu::new(),
-                        gr: prefix.iter().copied().chain([fault; 2]).map(Ok).collect(),
+                        gr: prefix.iter().copied().map(Ok).collect(),
                         ack: Vec::new(),
+                        persistent: Some(fault),
                     };
                     io.gpu.stuck_pmc = if asserted { PMC_BIT_PGRAPH } else { 0 };
                     io.gpu.set(PGRAPH_FIFO, 1);
@@ -1907,12 +1909,35 @@ mod tests {
             }
         }
 
+        for fault in [u32::MAX, 0xbadf_1310] {
+            let mut io = Script {
+                gpu: FakeGpu::new(),
+                gr: [Ok(fault); 2].into(),
+                ack: Vec::new(),
+                persistent: None,
+            };
+            io.gpu.set(PGRAPH_INTR, good);
+            io.gpu.set(PGRAPH_FIFO, 1);
+            let mut svc = StormGuardedServicer::new(both);
+            let outcome = svc.thread_service(&mut io).unwrap();
+            assert_eq!(io.ack, [good]);
+            assert_eq!(
+                (
+                    io.gpu.get(PGRAPH_INTR),
+                    svc.stuck_mask,
+                    outcome.rearmed_mask
+                ),
+                (0, 0, both)
+            );
+        }
+
         let error = NvStatus(0x40);
         for first in [Err(error), Ok(0xbadf_1310)] {
             let mut io = Script {
                 gpu: FakeGpu::new(),
                 gr: [first, Err(error)].into(),
                 ack: Vec::new(),
+                persistent: None,
             };
             let mut svc = StormGuardedServicer::new(both);
             assert_eq!(svc.thread_service(&mut io), Err(error));

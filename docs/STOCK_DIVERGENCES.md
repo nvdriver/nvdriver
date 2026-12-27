@@ -3561,10 +3561,11 @@ Existing entries keep their original numbers.
   `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
   writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
   accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
-  The GV100 stall drain applies the same bounded check to `PGRAPH_INTR` before decoding or acknowledging it. For comparison,
-  one stock `_nv032696rm` branch reads `0x400100` and acknowledges bit 6 at `0x65c86a–0x65c89c`.
-  A quiesced stall refresh checks its shared mask and drain. On error it leaves no stall sources active. After a partial
-  refresh the IRQ callback rearms only the remaining active sources, so quarantining one source preserves its sibling.
+  An unreadable `PGRAPH_INTR` consumes an iteration of the bounded stall drain without acknowledgment.
+  One stock `_nv032696rm` branch reads `0x400100` and acknowledges bit 6 at `0x65c86a–0x65c89c`.
+  Quiesced refresh checks the shared mask, then tries the drain up to six times with 50 µs between attempts.
+  A failed shared mask or exhausted drain leaves no stall sources active. After a partial refresh the IRQ callback
+  rearms only the remaining active sources, so quarantining one source preserves its sibling.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
   would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
