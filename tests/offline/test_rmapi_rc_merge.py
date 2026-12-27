@@ -187,6 +187,8 @@ static bool nv_rs_gpu_has_mmu_nack(u32 gpu_id) { return gpu_id == 7; }
 /* CODE */
 static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPUS];
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight, nv_rs_pgraph_rc_inflight_stale;
+static bool nv_rs_pgraph_rc_delayed_armed;
+static unsigned long nv_rs_pgraph_rc_delayed_deadline;
 static u32 nv_rs_pgraph_rc_inflight_gpu_id, nv_rs_pgraph_rc_gpu_cursor;
 static u64 nv_rs_pgraph_rc_inflight_inst_ptr, nv_rs_pgraph_rc_next_epoch;
 static bool nv_rs_pgraph_rc_inflight_is_stale(void) { return nv_rs_pgraph_rc_inflight_stale; }
