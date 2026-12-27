@@ -67,6 +67,8 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Per-GPU flag set for non-PCI platform/SoC devices so PCIe P2P diagnostics skip them.
+    platform: [bool; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
     /// releases (e.g. modeset VRAM tokens) cannot act on a reprobed GPU instance that
     /// reused the same `gpu_id`.
@@ -112,6 +114,7 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            platform: [false; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
@@ -143,6 +146,7 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.platform[slot] = false;
         let instance_gen = if self.next_instance_gen == 0 {
             1
         } else {
@@ -179,6 +183,7 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.platform[slot] = false;
         self.instance_gens[slot] = 0;
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
@@ -242,9 +247,18 @@ impl GpuTable {
         if let Some(slot) = self
             .gpus
             .iter()
-            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .position(|entry| entry.as_ref().is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
         {
             self.translating_iommu[slot] = flag;
+        }
+    }
+    pub fn set_platform(&mut self, gpu_id: u32, flag: bool) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            self.platform[slot] = flag;
         }
     }
     /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
@@ -280,20 +294,74 @@ impl GpuTable {
         }
         Some(handle)
     }
+    fn has_gpu(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .any(|entry| entry.as_ref().is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+    }
+    pub fn is_platform(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .is_some_and(|slot| self.platform[slot])
+    }
     pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
         self.gpus
             .iter()
-            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .position(|entry| entry.as_ref().is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .is_some_and(|slot| self.translating_iommu[slot])
+    }
+    fn pcie_p2p_capable_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
     }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
     /// `gpu_b` (`force_p2p` enabled, both chips have the mailbox it goes through, and neither
     /// GPU sits behind a translating IOMMU).
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
-            && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
+        self.pcie_p2p_capable_pair(gpu_a, gpu_b)
             && !self.has_translating_iommu(gpu_a)
             && !self.has_translating_iommu(gpu_b)
+    }
+    /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P between distinct registered
+    /// non-platform GPUs `gpu_a` and `gpu_b` would be permitted by `force_p2p` and hardware
+    /// mailbox support, and is suppressed solely because at least one endpoint sits behind a
+    /// translating IOMMU.
+    pub fn pcie_p2p_blocked_by_translating_iommu(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        gpu_a != gpu_b
+            && self.has_gpu(gpu_a)
+            && self.has_gpu(gpu_b)
+            && !self.is_platform(gpu_a)
+            && !self.is_platform(gpu_b)
+            && self.pcie_p2p_capable_pair(gpu_a, gpu_b)
+            && (self.has_translating_iommu(gpu_a) || self.has_translating_iommu(gpu_b))
+    }
+    /// Returns `true` when `gpu_id` and at least one peer both have `minor_number < 32` present
+    /// in `registered_minors` and their raw physical BAR0/BAR1 PCIe P2P is suppressed solely by a
+    /// translating IOMMU.
+    pub fn any_pcie_p2p_blocked_by_translating_iommu_in(
+        &self,
+        gpu_id: u32,
+        registered_minors: u32,
+    ) -> bool {
+        let minor_registered = |gpu: &Gpu| {
+            gpu.card.minor_number < 32 && (registered_minors >> gpu.card.minor_number) & 1 != 0
+        };
+        let self_registered = self
+            .gpus
+            .iter()
+            .flatten()
+            .any(|gpu| gpu.card.gpu_id == gpu_id && minor_registered(gpu));
+        self_registered
+            && self.gpus.iter().flatten().any(|other| {
+                minor_registered(other)
+                    && self.pcie_p2p_blocked_by_translating_iommu(gpu_id, other.card.gpu_id)
+            })
+    }
+    /// Returns `true` when `gpu_id` forms a distinct registered pair with another GPU whose raw
+    /// physical BAR0/BAR1 PCIe P2P is suppressed solely by a translating IOMMU.
+    pub fn any_pcie_p2p_blocked_by_translating_iommu(&self, gpu_id: u32) -> bool {
+        self.any_pcie_p2p_blocked_by_translating_iommu_in(gpu_id, u32::MAX)
     }
 }
 

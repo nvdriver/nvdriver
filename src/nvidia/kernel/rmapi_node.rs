@@ -11288,6 +11288,7 @@ pub struct RmapiGpu {
     pub function: u8,
     /// Bit 0: the primary device (boot VGA or firmware console on the GPU; `nv_rs_rmapi_gpu_desc.primary`).
     /// Bit 1: the device sits behind a translating IOMMU (non-identity domain).
+    /// Bit 2: non-PCI platform/SoC device (`0x4`).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -12316,6 +12317,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             Ok(_) => {
                 node.gpus
                     .set_translating_iommu(gpu_id, (gpu.reserved & 2) != 0);
+                node.gpus.set_platform(gpu_id, (gpu.reserved & 4) != 0);
                 // The retired pages of a GPU that was at this address before (stock divergence
                 // SD-111). An empty list needs no storage, so this cannot fail.
                 let _ = node.classes.memory.set_retired_pfns(gpu_id, &[]);
@@ -17452,6 +17454,176 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u
         }
         (&mut *node).gpus.force_p2p = force_p2p;
         0
+    }
+}
+
+/// Returns `true` when `gpu_id` and another peer both have their minors set in
+/// `registered_minors` and form a distinct pair whose raw physical BAR0/BAR1 PCIe P2P is
+/// suppressed solely by a translating IOMMU.
+///
+/// # Safety
+/// As for `nv_rs_rmapi_gpu_add`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+    node: *mut Node,
+    gpu_id: u32,
+    registered_minors: u32,
+) -> bool {
+    // SAFETY: the caller holds the node mutex over an initialized node; `valid` guards null and alignment.
+    unsafe {
+        if !valid(node) {
+            return false;
+        }
+        (&*node)
+            .gpus
+            .any_pcie_p2p_blocked_by_translating_iommu_in(gpu_id, registered_minors)
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn pcie_p2p_blocked_by_iommu_export_requires_distinct_mailbox_capable_pair() {
+    let _lock = lock_test_engine_pool();
+    let make_gpu = |bus: u8, boot0: u32, reserved: u8| RmapiGpu {
+        domain: 0,
+        bus,
+        slot: 0,
+        function: 0,
+        reserved,
+        vendor: 0x10de,
+        device: 0x1db4,
+        irq: 0,
+        bar0: 0,
+        bar0_size: 0,
+        bar1: 0,
+        bar1_size: 0,
+        bar2: 0,
+        bar2_size: 0,
+        subsystem_vendor: 0x10de,
+        subsystem: 0,
+        revision: 0xa1,
+        boot0,
+        pci_class: 0x0300_00,
+        reserved_minors: 0,
+    };
+    const GM107: u32 = 0x1170_00a2;
+    const GV100: u32 = 0x1400_00a1;
+
+    // Single GPU behind a translating IOMMU must not trigger.
+    let first = test_rmapi_node();
+    let gpu0 = make_gpu(1, GV100, 2);
+    let id0 = 1u32 << 8;
+    // SAFETY: `first.node` is exclusively owned by this test.
+    unsafe {
+        assert_eq!(nv_rs_rmapi_gpu_add(first.node, &gpu0), 0);
+        assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            first.node,
+            id0,
+            1 << 0
+        ));
+        assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            first.node,
+            0xdead_0000,
+            1 << 0
+        ));
+
+        // Adding a no-mailbox chip (GM107) must not trigger.
+        let gm107 = make_gpu(2, GM107, 2);
+        let id_gm107 = 2u32 << 8;
+        assert_eq!(nv_rs_rmapi_gpu_add(first.node, &gm107), 1);
+        assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            first.node,
+            id_gm107,
+            (1 << 0) | (1 << 1)
+        ));
+
+        // Adding a non-translating mailbox-capable peer (GV100) pairs with translating GPU 0.
+        let gv100_clear = make_gpu(3, GV100, 0);
+        let id_clear = 3u32 << 8;
+        assert_eq!(nv_rs_rmapi_gpu_add(first.node, &gv100_clear), 2);
+        assert!(nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            first.node,
+            id_clear,
+            (1 << 0) | (1 << 1) | (1 << 2)
+        ));
+
+        // Disabling force_p2p suppresses the IOMMU-only diagnostic.
+        assert_eq!(nv_rs_rmapi_set_force_p2p(first.node, 0), 0);
+        assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            first.node,
+            id_clear,
+            (1 << 0) | (1 << 1) | (1 << 2)
+        ));
+    }
+
+    // Reverse order: non-translating GV100 first, translating GV100 second.
+    let second = test_rmapi_node();
+    let clear0 = make_gpu(1, GV100, 0);
+    let clear1 = make_gpu(2, GV100, 0);
+    let trans2 = make_gpu(3, GV100, 2);
+    // SAFETY: `second.node` is exclusively owned by this test.
+    unsafe {
+        assert_eq!(nv_rs_rmapi_gpu_add(second.node, &clear0), 0);
+        assert_eq!(nv_rs_rmapi_gpu_add(second.node, &clear1), 1);
+        assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            second.node,
+            2u32 << 8,
+            (1 << 0) | (1 << 1)
+        ));
+        assert_eq!(nv_rs_rmapi_gpu_add(second.node, &trans2), 2);
+        assert!(nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            second.node,
+            3u32 << 8,
+            (1 << 0) | (1 << 1) | (1 << 2)
+        ));
+    }
+
+    // Overlapping registration: GPU 0 is in node.gpus (pending misc_register, bit 0 unset)
+    // while GPU 1 finishes misc_register -> must not report blocked until both bits are set.
+    let overlap = test_rmapi_node();
+    let trans0 = make_gpu(1, GV100, 2);
+    let clear1 = make_gpu(2, GV100, 0);
+    // SAFETY: `overlap.node` is exclusively owned by this test.
+    unsafe {
+        assert_eq!(nv_rs_rmapi_gpu_add(overlap.node, &trans0), 0);
+        assert_eq!(nv_rs_rmapi_gpu_add(overlap.node, &clear1), 1);
+        assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            overlap.node,
+            2u32 << 8,
+            1 << 1
+        ));
+        assert!(nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+            overlap.node,
+            2u32 << 8,
+            (1 << 0) | (1 << 1)
+        ));
+    }
+
+    // Platform/SoC endpoints (bit 0x4) must never trigger in either registration order.
+    for (first_reserved, second_reserved) in [(2 | 4, 0), (0, 2 | 4), (4, 2), (2, 4)] {
+        let pair = test_rmapi_node();
+        let dev0 = make_gpu(1, GV100, first_reserved);
+        let dev1 = make_gpu(2, GV100, second_reserved);
+        // SAFETY: `pair.node` is exclusively owned by this test.
+        unsafe {
+            assert_eq!(nv_rs_rmapi_gpu_add(pair.node, &dev0), 0);
+            assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+                pair.node,
+                1u32 << 8,
+                1 << 0
+            ));
+            assert_eq!(nv_rs_rmapi_gpu_add(pair.node, &dev1), 1);
+            assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+                pair.node,
+                1u32 << 8,
+                (1 << 0) | (1 << 1)
+            ));
+            assert!(!nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+                pair.node,
+                2u32 << 8,
+                (1 << 0) | (1 << 1)
+            ));
+        }
     }
 }
 

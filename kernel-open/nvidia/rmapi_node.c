@@ -187,6 +187,7 @@ struct nv_rs_rmapi_cpu_info {
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
 extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
+extern bool nv_rs_rmapi_pcie_p2p_blocked_by_iommu(void *node, u32 gpu_id, u32 registered_minors);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
 extern size_t nv_rs_rmapi_get_driver_version(char *version, size_t len);
@@ -972,6 +973,8 @@ static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
 /* Minors removed from the Rust table whose start drain, worker join, or device teardown
  * is still in flight; guarded by nv_rs_rmapi_lock. */
 static u32 nv_rs_rmapi_reserved_minors;
+/* Minors that completed misc_register and have not begun removal; guarded by nv_rs_rmapi_lock. */
+static u32 nv_rs_rmapi_registered_minors;
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 /* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
@@ -1410,7 +1413,9 @@ MODULE_PARM_DESC(wb_highorder_pool_mb,
  * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
  * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
  */
-static unsigned int force_p2p = 0x11;
+/* Matches FORCE_P2P_DEFAULT in src/nvidia/src/rmapi/client.rs. */
+#define NV_RS_FORCE_P2P_DEFAULT 0x11U
+static unsigned int force_p2p = NV_RS_FORCE_P2P_DEFAULT;
 module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
                  "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
@@ -14758,17 +14763,30 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 {
     struct nv_rs_rmapi_gpu gpu;
     struct nv_rs_rmapi_gpu_node *node;
+#ifdef CONFIG_PCI
+    struct pci_dev *pdev;
+#else
+    struct pci_dev *pdev = NULL;
+#endif
+    bool translating_iommu;
+    bool is_platform;
+    bool iommu_blocks_p2p = false;
+    unsigned int generation = 0;
     u32 gpu_id;
     int minor, result;
     if (!nv_rs_rmapi_state)
         return -ENODEV;
     if (!desc)
         return -EINVAL;
+#ifdef CONFIG_PCI
+    pdev = (desc->dev && dev_is_pci(desc->dev)) ? to_pci_dev(desc->dev) : NULL;
+#endif
+    is_platform = desc->dev && !pdev;
+    translating_iommu = nv_rs_dev_has_translating_iommu(desc->dev);
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
-        .reserved = (desc->primary & 0x1)
-            | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0),
+        .reserved = (desc->primary & 0x1) | (translating_iommu ? 0x2 : 0) | (is_platform ? 0x4 : 0),
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -14809,10 +14827,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         u8 init_tgp_state = NV_RS_LAPTOP_TGP_STATUS_UNSET;
         u32 init_tgp_last_st = 0u;
 #ifdef CONFIG_PCI
-        struct pci_dev *pdev = (desc->dev && dev_is_pci(desc->dev)) ? to_pci_dev(desc->dev) : NULL;
         u64 pci_dsn = pdev ? pci_get_dsn(pdev) : 0ULL;
 #else
-        struct pci_dev *pdev = NULL;
         u64 pci_dsn = 0ULL;
 #endif
 #ifndef NV_RS_PCI_TEST_EDU
@@ -14824,6 +14840,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->generation = nv_rs_gpu_slot_activate((u32)minor, gpu_id,
                                                    gpu.bar0, gpu.bar0_size,
                                                    gpu.bar1, gpu.bar1_size);
+        generation = node->generation;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->dev = desc->dev;
         node->pdev = pdev;
@@ -14835,7 +14852,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
                                         : nv_rs_uvm_dma_bits_for_boot0(desc->boot0);
         node->device_id = desc->device;
         node->irq = desc->irq;
-        node->is_platform = desc->dev && !pdev;
+        node->is_platform = is_platform;
         atomic_set(&node->idle_pstate_mode, 0);
         atomic64_set(&node->idle_pstate_transitions, 0);
         atomic64_set(&node->idle_pstate_total_secs, 0);
@@ -14939,6 +14956,18 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
             proc_mkdir("mig", node->caps_dir);
     }
 #endif
+    nv_rs_rmapi_lock_acquire();
+    if (node->live && node->generation == generation) {
+        nv_rs_rmapi_registered_minors |= 1u << (unsigned int)minor;
+        if (!is_platform && (force_p2p & NV_RS_FORCE_P2P_DEFAULT) != 0)
+            iommu_blocks_p2p = nv_rs_rmapi_pcie_p2p_blocked_by_iommu(
+                nv_rs_rmapi_state, gpu_id, nv_rs_rmapi_registered_minors);
+    }
+    mutex_unlock(&nv_rs_rmapi_lock);
+    if (iommu_blocks_p2p)
+        pr_info_once("nvidia_rs: GPU %04x:%02x:%02x.%u (first affected endpoint seen) %s a translating IOMMU; direct PCIe BAR1 P2P is disabled for affected pairs (NVLink P2P is unaffected)\n",
+                     desc->domain, desc->bus, desc->slot, desc->function,
+                     translating_iommu ? "is behind" : "has a peer behind");
     return minor;
 }
 
@@ -15193,6 +15222,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         unsigned long flags;
         nv_rs_rmapi_reserved_minors |= 1u << (unsigned int)minor;
+        nv_rs_rmapi_registered_minors &= ~(1u << (unsigned int)minor);
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],
@@ -16546,6 +16576,7 @@ void nv_rs_rmapi_node_exit(void)
             }
         }
         nv_rs_rmapi_reserved_minors = 0;
+        nv_rs_rmapi_registered_minors = 0;
     }
     nv_rs_proc_exit();
     nv_rs_rmapi_dyn_bar1_exit_drain();

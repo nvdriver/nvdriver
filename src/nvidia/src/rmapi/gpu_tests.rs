@@ -3494,6 +3494,192 @@ fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
 }
 
 #[test]
+fn pcie_p2p_blocked_by_translating_iommu_and_caps_behavior() {
+    use crate::rmapi::client::{
+        p2p_caps_matrix, p2p_get_caps_v2, FORCE_P2P_ATOMICS_BIT, FORCE_P2P_DEFAULT,
+    };
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    const GM107: u32 = 0x1170_00a2;
+    const GV100: u32 = 0x1400_00a1;
+
+    let make_pair = |boots: [u32; 2], iommu: [bool; 2], force_p2p: u32, nvlink: bool| {
+        let mut node = Box::new(Node::new());
+        node.gpus.force_p2p = force_p2p;
+        for (i, boot0) in boots.into_iter().enumerate() {
+            let mut gpu = v100(i as u32);
+            gpu.card.gpu_id = IDS[i];
+            let mut facts = GpuFacts::new(boot0, 0x13bd_10de, 0x10de, 0xa2);
+            facts.nvlink_links[0].active = nvlink;
+            facts.nvlink_links[0].remote_gpu_id = IDS[1 - i];
+            gpu.facts = Some(facts);
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(i as u32).unwrap();
+            node.gpus.set_translating_iommu(IDS[i], iommu[i]);
+        }
+        node
+    };
+
+    let query_caps = |node: &Node| {
+        let mut caps = [0u8; 176];
+        caps[0..4].copy_from_slice(&IDS[0].to_le_bytes());
+        caps[4..8].copy_from_slice(&IDS[1].to_le_bytes());
+        caps[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(p2p_get_caps_v2(&node.gpus, &mut caps), status::OK);
+
+        let mut matrix = [0u8; 1352];
+        matrix[0..4].copy_from_slice(&2u32.to_le_bytes());
+        matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
+        matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        (caps, matrix)
+    };
+
+    // Self-pair and unknown GPU IDs must never report blocked.
+    let single = {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.gpu_id = IDS[0];
+        gpu.facts = Some(GpuFacts::new(GV100, 0x13bd_10de, 0x10de, 0xa2));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        node.gpus.set_translating_iommu(IDS[0], true);
+        node
+    };
+    assert!(!single
+        .gpus
+        .pcie_p2p_blocked_by_translating_iommu(IDS[0], IDS[0]));
+    assert!(!single
+        .gpus
+        .pcie_p2p_blocked_by_translating_iommu(IDS[0], 0xdead_0000));
+    assert!(!single
+        .gpus
+        .pcie_p2p_blocked_by_translating_iommu(0xdead_0000, IDS[0]));
+    assert!(!single
+        .gpus
+        .any_pcie_p2p_blocked_by_translating_iommu(IDS[0]));
+
+    // Blocked solely by translating IOMMU on one or both endpoints when force_p2p allows P2P
+    // and both GPUs have P2P mailboxes.
+    // Single-bit masks 0x01 and 0x10 satisfy `(force_p2p & FORCE_P2P_DEFAULT) != 0` in client.rs:801.
+    for iommu in [[true, false], [false, true], [true, true]] {
+        for force_p2p in [
+            0x01,
+            0x10,
+            FORCE_P2P_DEFAULT,
+            FORCE_P2P_DEFAULT | FORCE_P2P_ATOMICS_BIT,
+        ] {
+            let node = make_pair([GV100, GV100], iommu, force_p2p, false);
+            assert!(node
+                .gpus
+                .pcie_p2p_blocked_by_translating_iommu(IDS[0], IDS[1]));
+            assert!(node.gpus.any_pcie_p2p_blocked_by_translating_iommu(IDS[0]));
+            assert!(node.gpus.any_pcie_p2p_blocked_by_translating_iommu(IDS[1]));
+            assert!(!node
+                .gpus
+                .any_pcie_p2p_blocked_by_translating_iommu_in(IDS[0], 0));
+            assert!(!node
+                .gpus
+                .any_pcie_p2p_blocked_by_translating_iommu_in(IDS[0], 1 << 0));
+            assert!(!node
+                .gpus
+                .any_pcie_p2p_blocked_by_translating_iommu_in(IDS[0], 1 << 1));
+            assert!(!node
+                .gpus
+                .any_pcie_p2p_blocked_by_translating_iommu_in(IDS[1], 1 << 1));
+            assert!(node
+                .gpus
+                .any_pcie_p2p_blocked_by_translating_iommu_in(IDS[0], (1 << 0) | (1 << 1)));
+            assert!(node
+                .gpus
+                .any_pcie_p2p_blocked_by_translating_iommu_in(IDS[1], (1 << 0) | (1 << 1)));
+            assert!(!node.gpus.pcie_p2p_allowed_pair(IDS[0], IDS[1]));
+
+            let (caps, matrix) = query_caps(&node);
+            assert_eq!(
+                word(&caps, 0x84),
+                0,
+                "iommu={iommu:?} force_p2p={force_p2p:#x}"
+            );
+            assert_eq!(&caps[0x90..0x9c], &[5u8; 12]);
+            assert_eq!(word(&matrix, 72), 0x67);
+            assert_eq!(word(&matrix, 72 + 4), 0);
+            assert_eq!(word(&matrix, 72 + 4 * 8), 0);
+            assert_eq!(word(&matrix, 72 + 4 * 9), 0x67);
+        }
+
+        // Reciprocal NVLink still reports NVLink P2P (0x1b) even with translating IOMMU set.
+        let nvl_node = make_pair([GV100, GV100], iommu, FORCE_P2P_DEFAULT, true);
+        assert!(nvl_node
+            .gpus
+            .pcie_p2p_blocked_by_translating_iommu(IDS[0], IDS[1]));
+        let (caps, matrix) = query_caps(&nvl_node);
+        assert_eq!(word(&caps, 0x84), 0x1b, "iommu={iommu:?}");
+        assert_eq!(word(&matrix, 72 + 4), 0x1b);
+        assert_eq!(word(&matrix, 72 + 4 * 8), 0x1b);
+    }
+
+    // Neither GPU behind a translating IOMMU -> not blocked (including single-bit masks 0x01/0x10).
+    for force_p2p in [0x01, 0x10, FORCE_P2P_DEFAULT] {
+        let clear = make_pair([GV100, GV100], [false, false], force_p2p, false);
+        assert!(!clear
+            .gpus
+            .pcie_p2p_blocked_by_translating_iommu(IDS[0], IDS[1]));
+        assert!(!clear.gpus.any_pcie_p2p_blocked_by_translating_iommu(IDS[0]));
+        assert!(clear.gpus.pcie_p2p_allowed_pair(IDS[0], IDS[1]));
+    }
+
+    // Disabled force_p2p (or atomics bit without FORCE_P2P_DEFAULT) -> not blocked solely by IOMMU.
+    for force_p2p in [0, FORCE_P2P_ATOMICS_BIT] {
+        for iommu in [[true, false], [false, true], [true, true]] {
+            let node = make_pair([GV100, GV100], iommu, force_p2p, false);
+            assert!(!node
+                .gpus
+                .pcie_p2p_blocked_by_translating_iommu(IDS[0], IDS[1]));
+            assert!(!node.gpus.any_pcie_p2p_blocked_by_translating_iommu(IDS[0]));
+            assert!(!node.gpus.pcie_p2p_allowed_pair(IDS[0], IDS[1]));
+        }
+    }
+
+    // Missing P2P mailbox on either GPU -> not blocked solely by IOMMU.
+    for boots in [[GM107, GV100], [GV100, GM107], [GM107, GM107]] {
+        let node = make_pair(boots, [true, true], FORCE_P2P_DEFAULT, false);
+        assert!(!node
+            .gpus
+            .pcie_p2p_blocked_by_translating_iommu(IDS[0], IDS[1]));
+        assert!(!node.gpus.any_pcie_p2p_blocked_by_translating_iommu(IDS[0]));
+        assert!(!node.gpus.pcie_p2p_allowed_pair(IDS[0], IDS[1]));
+    }
+
+    // Platform/SoC flag on either endpoint suppresses the IOMMU diagnostic in both directions
+    // while leaving p2p_get_caps_v2 / p2p_caps_matrix and pcie_p2p_allowed_pair unchanged.
+    for iommu in [[false, false], [true, false], [false, true], [true, true]] {
+        for nvlink in [false, true] {
+            for platform_idx in [0usize, 1] {
+                let mut node = make_pair([GV100, GV100], iommu, FORCE_P2P_DEFAULT, nvlink);
+                let before_allowed = node.gpus.pcie_p2p_allowed_pair(IDS[0], IDS[1]);
+                let before_caps = query_caps(&node);
+                node.gpus.set_platform(IDS[platform_idx], true);
+                assert!(node.gpus.is_platform(IDS[platform_idx]));
+                assert!(!node.gpus.is_platform(IDS[1 - platform_idx]));
+                assert!(!node
+                    .gpus
+                    .pcie_p2p_blocked_by_translating_iommu(IDS[0], IDS[1]));
+                assert!(!node
+                    .gpus
+                    .pcie_p2p_blocked_by_translating_iommu(IDS[1], IDS[0]));
+                assert!(!node.gpus.any_pcie_p2p_blocked_by_translating_iommu(IDS[0]));
+                assert!(!node.gpus.any_pcie_p2p_blocked_by_translating_iommu(IDS[1]));
+                assert_eq!(
+                    node.gpus.pcie_p2p_allowed_pair(IDS[0], IDS[1]),
+                    before_allowed
+                );
+                assert_eq!(query_caps(&node), before_caps);
+            }
+        }
+    }
+}
+
+#[test]
 fn attach_temperature_comes_from_the_chips_die_sensor() {
     use super::node::{attach_register_optional, ATTACH_REGISTERS, ATTACH_TEMPERATURE};
     use crate::gpu::thermal_power::{DieSensor, I2CS_SENSOR};
