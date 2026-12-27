@@ -5291,3 +5291,19 @@ Existing entries keep their original numbers.
 - **Suspect it when:** sustained prefill workloads on GP102 read ~1-2% slower than stock at the power cap, or before runtime wiring connects `gp10x_boost3_governor` to `gp107_pmu`.
 - **Code:** `src/nvidia/src/gpu/gp10x_boost3_governor.rs`.
 - **Status:** open (standalone core module; runtime wiring follows `#3845`).
+
+## GP100 operating-point arrival
+
+### SD-3648: GP100 operating point accepts bounded NAFLL load droop on re-verified rails
+
+- **Stock:** 580 (`nvidia.ko` + signed PMU PERF/CLK firmware) runs closed-loop NAFLL/AVFS transitions inside the PMU without a host-side 8 s GPC counter arrival gate.
+- **nvdriver:** `gp100_operating_point::move_to` keeps the strict `±0.2 %` fast path (`Arrival::Exact`, 14 steady samples), and after the full 80-measurement window accepts `Arrival::Drooped` when:
+  - the target is closed-loop (`> 810 MHz` GPC2CLK) with a previous VBIOS FLL step in `ClockPlan` and enough step spacing that a stuck higher step drooping up to `0.8 %` cannot enter `[droop_floor, wanted - 0.2 %)`;
+  - no matching-domain measurement in the window returned `0`;
+  - the final `40` measurements stay inside `[max(wanted - 0.8 %, prev + 0.2 % + 1), wanted + 0.2 %]` with peak-to-peak spread `<= wanted / 200` (`0.5 %`);
+  - both active rails (`to.rails_uv` rising/same, `now_uv` falling) still read back at their expected voltages via `VOLT_RAIL_GET_VOLTAGE` before completing (and before lowering rails on a falling move).
+- **Why:** under sustained compute load on a warm Tesla P100 (`10de:15f8`), a separate downstream GP100 clock-move path recorded 26 arrivals (25 rising, 1 falling) where hardware NAFLL AVFS load droop held GPC2CLK `0.18–0.58 %` below target (55–63 sample tails) with exact rail voltages; `move_to` itself has not been run on hardware.
+- **Stock's likely reason:** guess: closed PMU firmware manages NAFLL droop continuously instead of gating discrete host-issued operating-point steps with a `±0.2 %` counter check.
+- **Suspect it when:** a GP100 operating-point transition returns `Arrival::Drooped` after the full 8 s measurement window instead of `Arrival::Exact`, or refuses droop (`Error::NotReached`) at the lowest plan step (which has no previous step) or on a board whose VBIOS FLL step spacing is below `~0.6 % + 1 MHz` (where a stuck higher step drooping up to `0.8 %` could enter the droop band).
+- **Code:** `src/nvidia/src/gpu/gp100_clock_plan.rs` (`ClockPlan::step_below_khz`), `src/nvidia/src/gpu/gp100_operating_point.rs` (`Arrival`, `droop_floor`, `Droop`, `Run::measure`).
+- **Status:** open.

@@ -173,20 +173,34 @@ impl ClockPlan {
         Ok(Self { steps, clocks })
     }
 
+    fn gpc_step_mhz(&self, gpc2_khz: u32) -> u16 {
+        let [gpc, ..] = self.clocks;
+        // At most `high_mhz`, so it fits.
+        let wanted = (gpc2_khz / 1000).min(u32::from(gpc.high_mhz)) as u16;
+        self.steps.down(wanted).max(gpc.low_mhz)
+    }
+
     /// The point for a wanted GPC2CLK, in kHz and in the order of `CLOCKS`. The GPC clock is never above
     /// the wanted one, except that nothing is below the P0 nominal clocks: 0 gives those, and
     /// `u32::MAX` gives the highest point of the card.
     pub fn point_khz(&self, gpc2_khz: u32) -> [u32; CLOCKS.len()] {
-        let [gpc, ..] = self.clocks;
-        // At most `high_mhz`, so it fits.
-        let wanted = (gpc2_khz / 1000).min(u32::from(gpc.high_mhz)) as u16;
-        let gpc_mhz = self.steps.down(wanted).max(gpc.low_mhz);
+        let gpc_mhz = self.gpc_step_mhz(gpc2_khz);
         self.clocks.map(|clock| {
             let share = u32::from(gpc_mhz) * u32::from(clock.percent) / 100;
             // Limited first, so it fits.
             let share = share.min(u32::from(clock.high_mhz)) as u16;
             u32::from(self.steps.down(share).max(clock.low_mhz)) * 1000
         })
+    }
+
+    /// The highest VBIOS FLL GPC2CLK step strictly below the step `point_khz(gpc2_khz)` selects,
+    /// in kHz, or `None` if `gpc2_khz` is already at or below the P0 nominal floor.
+    pub fn step_below_khz(&self, gpc2_khz: u32) -> Option<u32> {
+        let gpc_mhz = self.gpc_step_mhz(gpc2_khz);
+        if gpc_mhz <= self.clocks[GPC].low_mhz {
+            return None;
+        }
+        Some(u32::from(self.steps.down(gpc_mhz - 1)) * 1000)
     }
 }
 
@@ -301,6 +315,16 @@ pub(super) mod tests {
         plan(&p100()).unwrap()
     }
 
+    /// A P100 plan with a custom FLL divider and GPC P0 nominal floor, for droop boundary tests.
+    pub fn p100_plan_with(mdiv: u8, gpc_nominal_mhz: u16) -> ClockPlan {
+        let mut card = p100();
+        for fll in &mut card.flls {
+            fll.2 = mdiv;
+        }
+        card.p0[0].1 = gpc_nominal_mhz;
+        plan(&card).unwrap()
+    }
+
     #[test]
     fn gp100_clock_plan_gives_the_points_nvidia_sent() {
         let plan = plan(&p100()).unwrap();
@@ -353,6 +377,43 @@ pub(super) mod tests {
         }
         let rest = self::plan(&card).unwrap().point_khz(0);
         assert_eq!(rest, [810_000, 1_569_000, 1_569_000, 1_695_000]);
+    }
+
+    #[test]
+    fn gp100_clock_plan_gives_step_below() {
+        let plan = p100_plan();
+        let floor = plan.point_khz(0)[GPC];
+        assert_eq!(floor, 810_000);
+        assert_eq!(plan.step_below_khz(0), None);
+        assert_eq!(plan.step_below_khz(floor), None);
+        assert_eq!(plan.step_below_khz(834_999), None);
+        assert_eq!(plan.step_below_khz(835_000), Some(floor));
+        assert_eq!(plan.step_below_khz(2_657_000), Some(2_632_000));
+        assert_eq!(plan.step_below_khz(u32::MAX), Some(2_632_000));
+        assert_eq!(plan.step_below_khz(2_632_000), Some(2_607_000));
+
+        for wanted in (0..=3_000_000).step_by(500) {
+            let current = plan.point_khz(wanted)[GPC];
+            match plan.step_below_khz(wanted) {
+                None => assert_eq!(current, floor, "{wanted}"),
+                Some(prev) => {
+                    assert!(
+                        (floor..current).contains(&prev),
+                        "{wanted}: {prev} vs {current}"
+                    );
+                    assert_eq!(plan.point_khz(prev)[GPC], prev, "{wanted}");
+                    assert_eq!(plan.point_khz(current - 1000)[GPC], prev, "{wanted}");
+                }
+            }
+        }
+
+        // A P0 nominal clock above step 32 (810 MHz) raises the floor to 835 MHz.
+        let mut card = p100();
+        card.p0[0].1 = 820;
+        let raised = self::plan(&card).unwrap();
+        assert_eq!(raised.point_khz(0)[GPC], 835_000);
+        assert_eq!(raised.step_below_khz(835_000), None);
+        assert_eq!(raised.step_below_khz(860_000), Some(835_000));
     }
 
     #[test]
