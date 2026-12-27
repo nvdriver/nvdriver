@@ -273,15 +273,7 @@ clear_rollback_images() {
 }
 trap clear_rollback_images EXIT
 PERSISTENCED_WAS_ACTIVE=0
-if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-  PERSISTENCED_WAS_ACTIVE=1
-fi
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
-sudo systemctl stop nvidia-persistenced 2>/dev/null || true
-for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
-done
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
 # A live GP107 runtime holds a module reference until its verified teardown.
 bound=(/sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*)
 prepared=()
@@ -323,19 +315,6 @@ next_gpu_minor() {
     [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
     occupied[$minor]=1
   done
-fi
-if [ "$UNLOAD_STOCK" = "1" ]; then
-  for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
-    # Stock DRM/modeset modules can remain pinned by fbdev/DRM registration with no /dev/nvidia* holders (#178);
-    # unload base nvidia last (#133, #177) and tolerate rmmod failure so install can proceed cleanly.
-    module_list=$(lsmod)
-    if grep -q "^$m " <<<"$module_list"; then
-      if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$AUTOLOAD" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; the modprobe blacklist will keep it out after reboot." >&2
-      elif [ "$CONFIGURE_MODPROBE" = "1" ]; then
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; AUTOLOAD=0 writes no blacklist, so stock takes the card back on the next boot." >&2
-      else
-        sudo rmmod "$m" 2>/dev/null || echo "WARN: stock $m is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
   minor=0
   while [ -n "${occupied[$minor]:-}" ]; do
     minor=$((minor + 1))
@@ -901,8 +880,10 @@ unload_stock_module() {
   if sudo rmmod "$module" 2>/dev/null; then
     return 0
   fi
-  if [ "$CONFIGURE_MODPROBE" = "1" ]; then
-    echo "WARN: stock $module is still pinned; modprobe blacklist will keep it out after reboot." >&2
+  if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$AUTOLOAD" = "1" ]; then
+    echo "WARN: stock $module is still pinned; the modprobe blacklist will keep it out after reboot." >&2
+  elif [ "$CONFIGURE_MODPROBE" = "1" ]; then
+    echo "WARN: stock $module is still pinned; AUTOLOAD=0 writes no blacklist, so stock takes the card back on the next boot." >&2
   else
     echo "WARN: stock $module is still pinned; CONFIGURE_MODPROBE=0, so configure a modprobe blacklist separately to keep it out after reboot." >&2
   fi

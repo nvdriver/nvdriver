@@ -1456,10 +1456,10 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         unmount_error=False,
         vanish_after_ctl=False,
         modeset_entry=None,
+        stacked=(),
         stale=None,
         stale_fs="0:5",
         rdev=None,
-        stacked=(),
     ):
         real_stat = shutil.which("stat")
         with tempfile.TemporaryDirectory() as td:
@@ -1502,6 +1502,8 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     source_path.symlink_to(actual.name)
             (root / "dev/nvidia0-backup").write_text("unrelated")
             # Stale aliases: the mount on the alias names its root (source) as the kernel prints it.
+            # These fixtures use absolute tempdir paths; the non-stale fixtures below use
+            # relative ./dev paths so a tempdir containing spaces never splits mountinfo fields.
             if stale is not None:
                 lines = [f"22 1 0:5 / {root}/dev rw,nosuid shared:2 - devtmpfs udev rw"]
                 # A tuple of roots gives several records at one alias, in that order (an overmount).
@@ -1517,20 +1519,25 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     )
                 (root / "proc/self").mkdir()
                 (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
-            (root / "proc/self").mkdir()
-            (root / "proc/self/mountinfo").write_text(
-                "".join(
-                    f"{mount_id} 1 0:1 /node /dev/{name} rw - tmpfs tmpfs rw\n"
-                    for mount_id, name in enumerate((*mounted, *stacked), start=2)
+            else:
+                (root / "proc/self").mkdir()
+                (root / "proc/self/mountinfo").write_text(
+                    "".join(
+                        f"{mount_id} 1 0:1 /node /dev/{name} rw - tmpfs tmpfs rw\n"
+                        for mount_id, name in enumerate((*mounted, *stacked), start=2)
+                    )
                 )
-            )
             source = (REPO / "tools/bind_dev_nodes.sh").read_text()
-            for name in ("dev", "sys", "proc"):
-                source = source.replace(f"/{name}/", f"./{name}/")
-            # Keep the kernel's mountinfo paths under /dev in this fixture.
-            source = source.replace(
-                'awk -v "target=$dst"', 'awk -v "target=/dev/$alias"'
-            )
+            if stale is not None:
+                for name in ("dev", "sys", "proc"):
+                    source = source.replace(f"/{name}/", f"{root}/{name}/")
+            else:
+                for name in ("dev", "sys", "proc"):
+                    source = source.replace(f"/{name}/", f"./{name}/")
+                # Keep the kernel's mountinfo paths under /dev in this fixture.
+                source = source.replace(
+                    'awk -v "target=$dst"', 'awk -v "target=/dev/$alias"'
+                )
             # Regular files stand in for devices; actual inode comparisons remain unchanged.
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"

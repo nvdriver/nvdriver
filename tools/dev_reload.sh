@@ -204,6 +204,9 @@ restore_persistence() {
         echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
         return 1
     fi
+    start_persistence "after core reload"
+}
+
 report_draining_gpu() {
     echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
     if [ "$PERSISTED" -ne 0 ]; then
@@ -294,7 +297,6 @@ start_persistence() {
     fi
     if [ "$start_rc" -ne 0 ] ||
        ! systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
-        echo "failed to restore nvidia-persistenced" >&2
         echo "failed to restore nvidia-persistenced $1" >&2
         return 1
     fi
@@ -364,11 +366,8 @@ if [ -e /sys/module/nvidia_rs ]; then
     reload_pending="device alias removal"
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
-        if selected_binding_matches &&
-            { [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind; }; then
-            restart_old_persistence
-        else
-            report_reload_recovery manual
+        if [ -n "$SAVED_ALIASES" ]; then
+            apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
         fi
         # No module teardown has started; restore the original service intent.
         restore_persistence || :
@@ -513,22 +512,6 @@ if [ "$insmod_rc" -ne 0 ]; then
 fi
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
-restore_persistence() {
-    [ "$PERSISTED" -ne 0 ] || return 0
-    PERSISTED=0
-    # A daemon start can open GPU nodes, so recheck passive host safety first.
-    if ! sh tools/dev_health.sh pre; then
-        echo "unsafe host after core reload; not restarting nvidia-persistenced" >&2
-        return 1
-    fi
-    # The pre-load check allows a missing core. Restoration requires a live one.
-    if ! core_state=$(cat /sys/module/nvidia_rs/initstate 2>/dev/null) ||
-       [ "$core_state" != live ]; then
-        echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
-        return 1
-    fi
-    start_persistence "after core reload"
-}
 restore_persistence_on_exit() {
     reload_rc=$?
     trap - 0
