@@ -23,8 +23,8 @@ enum { NV_RS_KMS_CONN_DP=1, NV_RS_KMS_CONN_HDMI=2, NV_RS_KMS_CONN_EDP=3, NV_RS_K
 #define NV_KMS_H_DISP_COMMON 1
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO 0x0073028bU
 struct nv_rs_kms_device { u32 h_client; };
-static bool dp_ok = true;
-static u32 protocol, query_rc, dp_calls, hdmi_calls, frl_calls;
+static bool dp_ok = true, frl_ok = true;
+static u32 protocol, query_rc, dp_calls, hdmi_calls, frl_calls, last_ctrl_or;
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
     u32 sor_type = 2;
     assert(client && object && cmd == NV0073_CMD_SPECIFIC_OR_GET_INFO && len == 56);
@@ -34,7 +34,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
 }
 #define kms_train_dp_link_gsp(...) (dp_calls++, dp_ok)
 #define kms_enable_hdmi_gsp(...) ((void)hdmi_calls++)
-#define kms_train_hdmi_frl_gsp(...) (frl_calls++, true)
+#define kms_train_hdmi_frl_gsp(...) (frl_calls++, frl_ok)
 '''
 CASES = r'''
 int main(void) {
@@ -42,7 +42,7 @@ int main(void) {
         const u32 wire[] = {1, 2, 5, 8, 9}; /* single/dual TMDS, then DP A and B */
         for (u32 i = 0; i < 5; i++) {
             protocol = wire[i]; dp_calls = hdmi_calls = frl_calls = 0;
-            assert(setup_link(port, 148500000));
+            assert(setup_link(port, 148500000, 148500000, true));
             assert(dp_calls == (i >= 3) && hdmi_calls == 0 && frl_calls == 0);
         }
     }
@@ -52,19 +52,34 @@ int main(void) {
     protocol = 1;
     for (u32 i = 0; i < sizeof(hdmi) / sizeof(hdmi[0]); i++) {
         dp_calls = hdmi_calls = frl_calls = 0;
-        assert(setup_link(NV_RS_KMS_CONN_HDMI, hdmi[i].tmds_hz));
+        assert(setup_link(NV_RS_KMS_CONN_HDMI, hdmi[i].tmds_hz, hdmi[i].tmds_hz, true));
         assert(hdmi_calls == 1 && frl_calls == hdmi[i].frl && dp_calls == 0);
+        assert(last_ctrl_or == 0x50U);
     }
-    assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000) && dp_calls == 0);
+    /* 10 bpc HDMI that cannot train FRL falls back to 8 bpc: 594 MHz fits TMDS. */
+    protocol = 1; frl_ok = false;
+    frl_calls = hdmi_calls = dp_calls = 0;
+    assert(setup_link(NV_RS_KMS_CONN_HDMI, 742500000, 594000000, true));
+    assert(frl_calls == 1 && hdmi_calls == 2 && dp_calls == 0 && last_ctrl_or == 0x40U);
+    /* 8 bpc is still over the FRL threshold: no lower depth left, commit fails. */
+    frl_calls = hdmi_calls = dp_calls = 0;
+    assert(!setup_link(NV_RS_KMS_CONN_HDMI, 891000000, 713000000, true));
+    assert(frl_calls == 2 && hdmi_calls == 2 && dp_calls == 0);
+    /* An 8 bpc selection that cannot train FRL is not retried. */
+    frl_calls = hdmi_calls = dp_calls = 0;
+    assert(!setup_link(NV_RS_KMS_CONN_HDMI, 800000000, 800000000, false));
+    assert(frl_calls == 1 && hdmi_calls == 1 && dp_calls == 0);
+    frl_ok = true;
+    assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000, 148500000, true) && dp_calls == 0);
     dp_ok = false;
     protocol = 8;
-    assert(!setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
+    assert(!setup_link(NV_RS_KMS_CONN_DP, 148500000, 148500000, true) && dp_calls == 1);
     protocol = 1;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000, 148500000, true) && dp_calls == 1);
     dp_ok = true;
     dp_calls = 0;
     query_rc = 1;
-    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000) && dp_calls == 1);
+    assert(setup_link(NV_RS_KMS_CONN_DP, 148500000, 148500000, true) && dp_calls == 1);
 }
 '''
 
@@ -81,12 +96,13 @@ class OutputProtocolTests(unittest.TestCase):
         start = commit.index("sor_proto = kms_query_or_protocol_gsp(")
         end = commit.index("if (!link_ok)", start)
         dispatch = r'''
-static bool setup_link(u32 port, u64 tmds_hz) {
+static bool setup_link(u32 port, u64 tmds_hz, u64 pclk_hz, bool is_10bpc) {
     struct nv_rs_kms_device device = {1}, *dev = &device;
     struct { u32 connector_type, dpy_id; } params = {port, 4}, *commit = &params;
     u32 sor_proto;
+    u32 ctrl_or = is_10bpc ? 0x50U : 0x40U;
     bool link_ok = true;
-''' + commit[start:end] + "return link_ok; }"
+''' + commit[start:end] + "last_ctrl_or = ctrl_or; return link_ok; }"
         parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)
         with tempfile.TemporaryDirectory() as tmp:

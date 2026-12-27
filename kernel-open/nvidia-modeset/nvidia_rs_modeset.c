@@ -8419,8 +8419,26 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
 			kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
 			if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
-			    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz))
-				link_ok = false;
+			    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id, tmds_hz)) {
+				/* 10 bpc raises the effective clock; when FRL cannot
+				 * train it (e.g. 594 MHz -> 742.5 MHz), retry at 8 bpc,
+				 * which may fit TMDS, like stock nvDowngradeColorBpc. */
+				if (is_10bpc) {
+					is_10bpc = false;
+					tmds_hz = pclk_hz;
+					ctrl_or = (ctrl_or & ~0xF0U) | 0x40U;
+					sor_proto = kms_query_or_protocol_gsp(
+						dev, commit->dpy_id,
+						commit->connector_type, tmds_hz);
+					kms_enable_hdmi_gsp(dev, commit->dpy_id, true);
+					if (sor_proto == NVDISP_SOR_PROTO_HDMI_FRL &&
+					    !kms_train_hdmi_frl_gsp(dev, commit->dpy_id,
+								    tmds_hz))
+						link_ok = false;
+				} else {
+					link_ok = false;
+				}
+			}
 		} else if ((commit->connector_type == NV_RS_KMS_CONN_DP ||
 			    commit->connector_type == NV_RS_KMS_CONN_EDP) &&
 			   (sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B)) {
