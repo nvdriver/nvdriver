@@ -800,6 +800,7 @@ pub(super) struct TestOs {
     pub write_error: Option<NvStatus>,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
     pub bar1_doorbell: Option<u64>,
+    bar1_map_error: Option<NvStatus>,
     pub freed: Vec<OsToken>,
     userd_calls: Vec<String>,
     /// `lock_user_pages` and `register_user_pages` succeed (class 0x71 objects).
@@ -946,6 +947,9 @@ impl OsMemory for TestOs {
     ) -> Result<u64, NvStatus> {
         Ok(0xec00_0000 + offset)
     }
+    fn has_bar1_doorbell(&self, _: u32) -> bool {
+        self.bar1_doorbell.is_some()
+    }
     fn map_doorbell(
         &mut self,
         _: u32,
@@ -953,6 +957,9 @@ impl OsMemory for TestOs {
         _length: u64,
         _descriptor: i32,
     ) -> Result<u64, NvStatus> {
+        if let Some(error) = self.bar1_map_error {
+            return Err(error);
+        }
         self.bar1_doorbell
             .map(|base| base + offset)
             .ok_or(status::NOT_SUPPORTED)
@@ -7361,6 +7368,16 @@ fn gp102_allocates_pascal_dma_copy_a_under_grouped_and_direct_channels() {
     );
 }
 
+fn assert_address_space(world: &mut World, handle: u32, flags: u32, expected: u32) {
+    let mut params = [0u8; 12];
+    put(&mut params, 0, handle);
+    put(&mut params, 4, flags);
+    let (result, reply) = world.control(world.client, memory::CMD_ADDR_SPACE_TYPE, &params);
+    put(&mut params, 8, expected);
+    assert_eq!(result, 0);
+    assert_eq!(reply[..12], params);
+}
+
 #[test]
 fn register_windows_usermode_and_subdevice_master() {
     let mut world = World::new();
@@ -7382,10 +7399,7 @@ fn register_windows_usermode_and_subdevice_master() {
     );
     // 0xd01 reports ADDR_SPACE_REGMEM (3) for both.
     for handle in [usermode, master] {
-        let mut params = [0u8; 12];
-        put(&mut params, 0, handle);
-        let (result, reply) = world.control(client, memory::CMD_ADDR_SPACE_TYPE, &params);
-        assert_eq!((result, word(&reply, 8)), (0, memory::ADDR_SPACE_REGMEM));
+        assert_address_space(&mut world, handle, 0, memory::ADDR_SPACE_REGMEM);
     }
     // 0x90e60101 returns NV_PMC_INTR_0 (0x100), ECC mask (0x0200_3000), NVLINK mask (0x0040_0000).
     let (result, reply) = world.control(master, memory::CMD_MASTER_ERROR_INTR, &[0u8; 16]);
@@ -7445,41 +7459,77 @@ fn register_windows_usermode_and_subdevice_master() {
 /// `NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`: the doorbell is mapped from BAR1 where there is one, else from BAR0.
 #[test]
 fn usermode_doorbell_in_bar1() {
-    for (bar1_mapping, bar1_doorbell, expected) in [
-        (1u8, Some(0xd000_0000u64), 0xd000_0000u64),
-        (0, Some(0xd000_0000), 0xec81_0000),
-        (1, None, 0xec81_0000),
+    use memory::{ADDR_SPACE_FBMEM as FB, ADDR_SPACE_REGMEM as REG};
+    let doorbell = Some(0xd000_0000u64);
+    for (class, bar1_mapping, bar1_doorbell, space, expected, sent, returned) in [
+        (0xc761, 1, doorbell, FB, 0xd000_0000, 0, 0x0081_0000),
+        (0xc761, 0, doorbell, REG, 0xec81_0000, 0, 0x0300_0000),
+        (0xc761, 1, None, REG, 0xec81_0000, 0, 0x0300_0000),
+        // Stock 620.73.04 on GB203. Only the BAR1 mapping is reflected.
+        (0xc661, 1, doorbell, FB, 0xd000_0000, 0x80002, 0x90002),
+        (0xc661, 0, doorbell, REG, 0xec81_0000, 0x80002, 0x80002),
+        (0xc661, 1, None, REG, 0xec81_0000, 0x80002, 0x80002),
     ] {
         let mut world = World::new();
+        if class == 0xc661 {
+            world
+                .node
+                .configure_version_for_test(false, true, b"580.178.04");
+            assert_eq!(
+                world
+                    .node
+                    .hint_caller_build_version(world.who.owner, 0, b"620.73.04"),
+                0
+            );
+        }
         world.os.bar1_doorbell = bar1_doorbell;
         let usermode = 0x5c00_0080;
         assert_eq!(
             world
-                .alloc(SUBDEVICE, usermode, 0xc761, &[bar1_mapping, 0])
+                .alloc(SUBDEVICE, usermode, class, &[bar1_mapping, 0])
                 .0,
             0
         );
+        // Availability changing after allocation must not change the descriptor.
+        if bar1_doorbell.is_none() {
+            world.os.bar1_doorbell = doorbell;
+        }
+        // libcuda selects UPDATE_DEVICE_MAPPING_INFO from this reply before MAP_MEMORY.
+        assert_address_space(&mut world, usermode, sent, space);
         let mut map = [0u8; 0x38];
         put(&mut map, 0, world.client);
         put(&mut map, 4, SUBDEVICE);
         put(&mut map, 8, usermode);
         map[24..32].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        put(&mut map, 44, sent);
         put(&mut map, 48, 5);
-        let (rc, out, _) = world.call(
-            &world.who.clone(),
-            escape::RM_MAP_MEMORY,
-            true,
-            &map,
-            &[],
-            &mut [],
-        );
+        let map_window = |world: &mut World| {
+            world.call(
+                &world.who.clone(),
+                escape::RM_MAP_MEMORY,
+                true,
+                &map,
+                &[],
+                &mut [],
+            )
+        };
+        if space == FB {
+            world.os.bar1_map_error = Some(status::INSUFFICIENT_RESOURCES);
+            let (rc, failed, _) = map_window(&mut world);
+            assert_eq!(
+                (rc, word(&failed, 40)),
+                (0, status::INSUFFICIENT_RESOURCES.0)
+            );
+            world.os.bar1_map_error = None;
+            assert_address_space(&mut world, usermode, sent, space);
+        }
+        let (rc, out, _) = map_window(&mut world);
         assert_eq!((rc, word(&out, 40)), (0, 0));
         assert_eq!(
             u64::from_le_bytes(out[32..40].try_into().unwrap()),
             expected
         );
-        // a register mapping either way: uncached
-        assert_eq!((word(&out, 44) >> 23) & 7, 6);
+        assert_eq!(word(&out, 44), returned);
     }
 }
 

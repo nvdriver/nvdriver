@@ -925,6 +925,10 @@ impl OsMemory for KernelOs {
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
+    fn has_bar1_doorbell(&self, gpu: u32) -> bool {
+        crate::gsp_route::bar1_doorbell(gpu).is_some()
+    }
+    #[cfg(not(nv_rs_edu_guest))]
     fn map_doorbell(
         &mut self,
         gpu: u32,

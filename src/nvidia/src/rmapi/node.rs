@@ -2416,7 +2416,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     // A BAR1 mapping is reflected and write-combined (observed on the original:
                     // the workload's request 0xc0000 comes back as 0x010d0000).
-                    set_word(top, 44, flags & !(7 << 23) & !(3 << 15) | 2 << 23 | 2 << 15);
+                    set_word(top, 44, memory::map_reflected(flags, 2));
                 }
                 let mapping = memory::Mapping {
                     client,
@@ -2450,28 +2450,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if compat_window && !caller.admin {
                     return status::PROTECTION_FAULT;
                 }
-                let address = if is_kernel {
-                    match os.kernel_map_register(object.gpu, base + offset, length) {
-                        Ok(address) => address,
-                        Err(status) => return status,
-                    }
+                let (mapped, returned_flags) = if is_kernel {
+                    (
+                        os.kernel_map_register(object.gpu, base + offset, length),
+                        flags,
+                    )
+                } else if bar1 {
+                    // Once the client sees FBMEM, a failed map must not fall back to BAR0.
+                    (
+                        os.map_doorbell(object.gpu, offset, length, descriptor),
+                        memory::map_reflected(flags, 1),
+                    )
                 } else {
-                    let in_bar1 = if bar1 {
-                        os.map_doorbell(object.gpu, offset, length, descriptor)
-                    } else {
-                        Err(status::NOT_SUPPORTED)
-                    };
-                    match in_bar1.or_else(|_| {
-                        os.map_register(object.gpu, base + offset, length, write_only, descriptor)
-                    }) {
-                        Ok(address) => address,
-                        Err(status) => return status,
-                    }
+                    (
+                        os.map_register(object.gpu, base + offset, length, write_only, descriptor),
+                        flags,
+                    )
+                };
+                let address = match mapped {
+                    Ok(address) => address,
+                    Err(status) => return status,
                 };
                 set_quad(top, 32, address);
-                // Register mappings return caching type 6 (default/uncached; observed on
-                // 0xc361 and 0x90e6 in rmapi-userspace.md).
-                set_word(top, 44, flags & !(7 << 23) | (6 << 23));
+                set_word(top, 44, returned_flags);
                 let _ = self.classes.memory.add_mapping(memory::Mapping {
                     client,
                     memory: handle,

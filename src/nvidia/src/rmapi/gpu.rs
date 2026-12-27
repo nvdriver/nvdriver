@@ -16609,7 +16609,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         offset: u64,
         bytes: u64,
         write_only: bool,
-        bar1: bool,
+        request_bar1: bool,
         compat_window: bool,
     ) -> NvStatus {
         let Some(device) = self
@@ -16640,7 +16640,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     offset,
                     bytes,
                     write_only,
-                    bar1,
+                    // usrmodeConstruct_IMPL selects the descriptor once, before
+                    // GET_ADDR_SPACE_TYPE and MAP_MEMORY can observe it.
+                    bar1: request_bar1 && self.os.has_bar1_doorbell(device.gpu_id),
                     compat_window,
                 },
                 p2p: 0,
@@ -17302,8 +17304,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     }
 
     /// 0xd01 `NV0000_CTRL_CMD_CLIENT_GET_ADDR_SPACE_TYPE` (`_nv019591rm`): the address
-    /// space behind an object of the client. Register windows (0xc361, 0x90e6) have no
-    /// class here yet.
+    /// space used to map an object of the client (`memGetMapAddrSpace_IMPL`).
     fn address_space_type(&self, client: u32, params: &mut [u8]) -> NvStatus {
         let handle = get(params, 0);
         if handle == client {
@@ -17319,7 +17320,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 .find(client, handle)
                 .map(|object| object.backing)
             {
-                Some(Backing::Video { .. }) => memory::ADDR_SPACE_FBMEM,
+                // kbusGetEffectiveAddressSpace_GM107 (_nv039410rm) treats
+                // MAP_SYSCOH_OVER_BAR1 as FBMEM, including usermode doorbells.
+                Some(Backing::Video { .. } | Backing::Register { bar1: true, .. }) => {
+                    memory::ADDR_SPACE_FBMEM
+                }
                 Some(Backing::Register { .. }) => memory::ADDR_SPACE_REGMEM,
                 Some(Backing::System { .. } | Backing::UserPages { .. }) => {
                     memory::ADDR_SPACE_SYSMEM

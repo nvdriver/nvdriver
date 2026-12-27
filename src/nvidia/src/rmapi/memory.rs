@@ -3824,9 +3824,13 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// Whether a usermode object can select a BAR1 doorbell at allocation.
+    fn has_bar1_doorbell(&self, _gpu: u32) -> bool {
+        false
+    }
     /// Hardware: a CPU mapping of the doorbell page in BAR1 (Hopper and later), byte `offset` into it. There its write
     /// stays behind the client's earlier writes to BAR1 (USERD, pushbuffer), which a write to BAR0 can overtake inside
-    /// the GPU. An error: there is none, use the BAR0 one.
+    /// the GPU. A mapping error leaves the selected address space unchanged.
     fn map_doorbell(
         &mut self,
         _gpu: u32,
@@ -4116,12 +4120,12 @@ pub enum Backing {
         /// head slot index into [`Table::scatter_segments`].
         scatter_id: u32,
     },
-    /// A BAR0 register window (`0xc361` VOLTA_USERMODE_A or `0x90e6` GF100_SUBDEVICE_MASTER).
+    /// A register window, including usermode doorbells that can be mapped via BAR1.
     Register {
         offset: u64,
         bytes: u64,
         write_only: bool,
-        /// The client asked for the doorbell in BAR1 (`NV_HOPPER_USERMODE_A_PARAMS.bBar1Mapping`).
+        /// The constructor selected a BAR1 doorbell for user mappings.
         bar1: bool,
         /// `NV01_MEMORY_LOCAL_PRIVILEGED` (`0x3f`): non-admin clients may only map
         /// the 64 KiB register-compatibility window.
@@ -10550,6 +10554,12 @@ pub fn map_direct(flags: u32) -> Result<u32, NvStatus> {
         return Err(status::NOT_SUPPORTED);
     }
     Ok(flags & !(3 << 15) | 1 << 15)
+}
+
+/// 580 memMap_IMPL (`_nv043676rm`) reports a BAR1 map as REFLECTED with its CPU
+/// caching type. The R620 reply adapter restores the caller's caching bits.
+pub const fn map_reflected(flags: u32, caching_type: u32) -> u32 {
+    flags & !MAP_FLAGS_CACHING_TYPE & !(3 << 15) | caching_type << 23 | 2 << 15
 }
 
 /// Tests whether the object belongs to the GPU. Video memory is local to its GPU.
