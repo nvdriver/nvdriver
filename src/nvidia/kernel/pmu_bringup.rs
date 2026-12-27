@@ -8692,7 +8692,6 @@ fn volt_bounds_allow(io: &PmuIo<'_, '_>, lo: u32, hi: u32) -> bool {
     field!(io, vbios_volt_bounds).is_some_and(|(min, max)| min <= lo && hi <= max)
 }
 
-/// The board and any loaded profile must support the rollback target.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn volt_rollback_profile_allowed(io: &PmuIo<'_, '_>, loaded: bool, target_uv: u32) -> bool {
@@ -8711,7 +8710,6 @@ fn pmu_exec_volt_set_strict(
     gpu_id: u32,
     target_uv: u32,
 ) -> (Result<NvStatus, NvStatus>, bool, bool) {
-    // Stock divergence SD-47. A new mutation must have a supported rollback profile.
     if !volt_rollback_profile_allowed(io, true, target_uv) {
         return (Err(pmu_fbq::INVALID_STATE), false, false);
     }
@@ -9695,7 +9693,9 @@ fn runtime_pmu_volt_restore_to(
     // Skip SETs only when BOTH verified endpoints (`lower_uv` and `upper_uv`) are already
     // strictly within one 6,250 uV PWM quantum of `target_uv`; otherwise verify
     // `max_limit_uv` via `GET_STATUS` and step safely in `<= 25 mV` increments.
-    if !start_rail.within_quantum_of(target_uv) {
+    let near_target = start_rail.within_quantum_of(target_uv);
+    let pmu_uv = start_rail.pmu_uv();
+    if !near_target || !volt_bounds_allow(io, pmu_uv, pmu_uv) {
         let (_, rail_status) = runtime_pmu_volt_rail_status(io, gpu_id);
         let max_limit_uv = match rail_status {
             Some(s) => s.max_limit_uv,
@@ -9704,7 +9704,10 @@ fn runtime_pmu_volt_restore_to(
                 0
             }
         };
-        while step_ok && cur_uv.abs_diff(target_uv) >= pmu_volt::VOLT_STEP_UV && steps < 32 {
+        while step_ok
+            && steps < 32
+            && (cur_uv.abs_diff(target_uv) >= pmu_volt::VOLT_STEP_UV || (near_target && steps == 0))
+        {
             let Some(encoded_uv) = pmu_volt::next_safe_restore_step_uv(cur_uv, target_uv) else {
                 step_ok = false;
                 break;

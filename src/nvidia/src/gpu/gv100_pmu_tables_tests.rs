@@ -3001,26 +3001,15 @@ fn volt_rail_equations_follow_the_stock_parser() {
 
 #[test]
 fn rollback_pwm_authority_checks_the_selected_logical_devices_raw_stride() {
-    let dev = VoltDevSpec {
-        min_uv: 650_000,
-        max_uv: 1_300_000,
-        ..VoltDevSpec::DEFAULT
-    };
+    let mut dev = VoltDevSpec::DEFAULT;
+    (dev.min_uv, dev.max_uv) = (650_000, 1_300_000);
     let bounds = (650_000, 1_050_000);
+    let mut devices = [dev; 2];
+    devices[0].raw_op = 1;
     for (other_stride, default_stride, expected) in
         [(1, 159, false), (159, 1, true), (159, 0, true)]
     {
-        let devices = [
-            VoltDevSpec {
-                raw_op: 1,
-                stride: other_stride,
-                ..dev
-            },
-            VoltDevSpec {
-                stride: default_stride,
-                ..dev
-            },
-        ];
+        (devices[0].stride, devices[1].stride) = (other_stride, default_stride);
         let rom = volt_rom(
             0xa0,
             [0x10, 5, 12, 1, 0],
@@ -3038,12 +3027,10 @@ fn rollback_pwm_authority_checks_the_selected_logical_devices_raw_stride() {
         (675_000, 312_500, 1_000_000),
         (675_000, 300_000, 1_000_100),
     ] {
-        let rom = volt_rom_one(VoltDevSpec {
-            freq_hz,
-            base_raw24,
-            scale_raw24,
-            ..dev
-        });
+        let mut profile = dev;
+        (profile.freq_hz, profile.base_raw24, profile.scale_raw24) =
+            (freq_hz, base_raw24, scale_raw24);
+        let rom = volt_rom_one(profile);
         let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
         assert_eq!(vbios_volt_authority(&vb), Some((bounds, false)));
     }

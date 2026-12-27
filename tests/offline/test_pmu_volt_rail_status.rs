@@ -5485,7 +5485,7 @@ fn startup_and_runtime_set_require_an_authorized_rollback_profile() {
             assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
             io.registers.pwm0.set(live_period);
             io.set_synced_uv(700_000);
-            runtime_pmu_volt_ask(io, 0, None, 750_000, true);
+            for (uv, up) in [(750_000, true), (650_000, false)] { runtime_pmu_volt_ask(io, 0, None, uv, up); }
             assert_eq!(io.set_rpcs.is_empty(), !may_set, "{standard} {load_period} {live_period}");
         });
     }
@@ -5518,20 +5518,26 @@ fn rollback_authority_checks_the_loaded_profile_and_both_final_endpoints() {
             io, |io| runtime_pmu_volt_restore_to(io, 750_000, 750_000, true), Err(750_000), 0,
         );
     });
-    for (pmu, duty, min, max, target, result) in [
-        (750_000, 72, 650_000, 750_000, 750_000, Ok(())),
-        (750_000, 72, 750_000, 1_050_000, 750_000, Ok(())),
-        (750_001, 72, 650_000, 750_000, 750_000, Err(750_001)),
-        (749_999, 72, 750_000, 1_050_000, 750_000, Err(750_000)),
-        (753_000, 73, 650_000, 753_000, 753_000, Err(756_250)),
-        (747_000, 71, 747_000, 1_050_000, 747_000, Err(747_000)),
-        (750_000, 72, 650_000, 750_000, 750_001, Err(750_000)),
+    for (pmu, duty, min, max, target, limit, fresh, sets, result) in [
+        (750_000, 72, 650_000, 750_000, 750_000, 875_000, None, 0, Ok(())),
+        (750_000, 72, 750_000, 1_050_000, 750_000, 875_000, None, 0, Ok(())),
+        (750_001, 72, 650_000, 750_000, 750_000, 875_000, None, 1, Ok(())),
+        (749_999, 72, 750_000, 1_050_000, 750_000, 875_000, None, 1, Ok(())),
+        (750_001, 72, 650_000, 750_000, 750_000, 875_000, Some(750_001), 1, Err(750_001)),
+        (749_999, 72, 750_000, 1_050_000, 750_000, 875_000, Some(749_999), 1, Err(750_000)),
+        (750_001, 72, 650_000, 750_000, 750_000, 749_999, None, 0, Err(750_001)),
+        (753_000, 73, 650_000, 753_000, 753_000, 875_000, None, 0, Err(756_250)),
+        (747_000, 71, 747_000, 1_050_000, 747_000, 875_000, None, 0, Err(747_000)),
+        (750_000, 72, 650_000, 750_000, 750_001, 875_000, None, 0, Err(750_000)),
     ] {
         runtime_case(pmu, |io| {
             io.registers.pwm1.set(duty);
             io.state.vbios_volt_bounds.replace(Some((min, max)));
-            assert_eq!(runtime_pmu_volt_restore_to(io, pmu, target, true), result);
-            assert!(io.set_rpcs.is_empty());
+            io.max_limit_uv = limit;
+            io.runtime_get_reply = fresh.map(|uv| (2, Ok(uv)));
+            assert_eq!(runtime_pmu_volt_restore_to(io, pmu, target, true), result, "{pmu} -> {target}, fresh {fresh:?}");
+            assert_eq!(io.set_rpcs, vec![target; sets]);
+            assert_eq!(io.voltage_gets, usize::from(target <= max) + sets);
         });
     }
 }
