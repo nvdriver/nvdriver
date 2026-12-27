@@ -189,8 +189,8 @@ CUresult cuGraphLaunch(CUgraphExec ge, CUstream s) {
     update_stub_loss();
     return 0;
 }
-CUresult cuGraphExecDestroy(CUgraphExec ge) { (void)ge; return 0; }
-CUresult cuGraphDestroy(CUgraph g) { (void)g; return 0; }
+CUresult cuGraphExecDestroy(CUgraphExec ge) { (void)ge; return env_int("FAIL_GRAPH_EXEC_DESTROY"); }
+CUresult cuGraphDestroy(CUgraph g) { (void)g; return env_int("FAIL_GRAPH_DESTROY"); }
 
 int cublasCreate_v2(cublasHandle_t *h) { *h = (cublasHandle_t)(uintptr_t)0x700; return 0; }
 int cublasDestroy_v2(cublasHandle_t h) {
@@ -227,7 +227,7 @@ int nvrtcGetProgramLogSize(nvrtcProgram prog, size_t *sz) {
     (void)prog;
     int fail = env_int("FAIL_NVRTC_LOG_SIZE");
     if (fail) return fail;
-    *sz = strlen("stub compile error") + 1;
+    *sz = env_int("FAIL_NVRTC_LOG_ALLOC") ? SIZE_MAX / 2 : strlen("stub compile error") + 1;
     return 0;
 }
 int nvrtcGetProgramLog(nvrtcProgram prog, char *log) {
@@ -358,6 +358,8 @@ class CudaMlTrainingParityTests(unittest.TestCase):
 
     def test_teardown_failures_gate_passed_before_json_and_finish_cleanup(self):
         for env_key in (
+            "FAIL_GRAPH_EXEC_DESTROY",
+            "FAIL_GRAPH_DESTROY",
             "FAIL_CUBLAS_DESTROY",
             "FAIL_STREAM_DESTROY",
             "FAIL_MODULE_UNLOAD",
@@ -376,6 +378,7 @@ class CudaMlTrainingParityTests(unittest.TestCase):
             ({"FAIL_NVRTC_COMPILE": "6"}, True),
             ({"FAIL_NVRTC_COMPILE": "6", "FAIL_NVRTC_LOG_SIZE": "1"}, False),
             ({"FAIL_NVRTC_COMPILE": "6", "FAIL_NVRTC_LOG": "1"}, False),
+            ({"FAIL_NVRTC_COMPILE": "6", "FAIL_NVRTC_LOG_ALLOC": "1"}, False),
         )
         for extra_env, expect_log in cases:
             with self.subTest(extra_env=extra_env):

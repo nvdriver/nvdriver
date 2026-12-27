@@ -65,15 +65,6 @@ static void *must_malloc(size_t bytes) {
     return p;
 }
 
-static void *must_calloc(size_t nmemb, size_t size) {
-    void *p = calloc(nmemb ? nmemb : 1, size ? size : 1);
-    if (!p) {
-        fprintf(stderr, "calloc(%zu, %zu) failed\n", nmemb, size);
-        exit(2);
-    }
-    return p;
-}
-
 #define CHECK_CU(expr)                                                     \
     do {                                                                   \
         CUresult _r = (expr);                                              \
@@ -698,17 +689,13 @@ int main(void) {
     CHECK_LIB(nvrtcCreateProgram(&prog, TRAINING_KERNELS_CU, "ml_training_kernels.cu", 0, NULL, NULL));
     int compile_rc = nvrtcCompileProgram(prog, 1, nvrtc_opts);
     if (compile_rc != 0) {
+        fprintf(stderr, "NVRTC compile failed (%d)\n", compile_rc);
         size_t log_sz = 0;
-        if (nvrtcGetProgramLogSize(prog, &log_sz) == 0 && log_sz > 0) {
-            char *log = must_calloc(log_sz + 1, 1);
-            if (nvrtcGetProgramLog(prog, log) == 0) {
-                fprintf(stderr, "NVRTC compile failed (%d):\n%s\n", compile_rc, log);
-            } else {
-                fprintf(stderr, "NVRTC compile failed (%d)\n", compile_rc);
-            }
+        if (nvrtcGetProgramLogSize(prog, &log_sz) == 0 && log_sz > 0 && log_sz < SIZE_MAX) {
+            char *log = calloc(log_sz + 1, 1);
+            if (log && nvrtcGetProgramLog(prog, log) == 0)
+                fprintf(stderr, "%s\n", log);
             free(log);
-        } else {
-            fprintf(stderr, "NVRTC compile failed (%d)\n", compile_rc);
         }
         (void)nvrtcDestroyProgram(&prog);
         (void)cuCtxDestroy(ctx);
@@ -875,8 +862,9 @@ int main(void) {
         CHECK_CU(cuMemcpyDtoH(&losses[step], st.d_loss, sizeof(float)));
     }
 
-    CHECK_CU(cuGraphExecDestroy(graph_exec));
-    CHECK_CU(cuGraphDestroy(graph));
+    int rc_teardown = 0;
+    record_first_rc(&rc_teardown, cuGraphExecDestroy(graph_exec), "cuGraphExecDestroy");
+    record_first_rc(&rc_teardown, cuGraphDestroy(graph), "cuGraphDestroy");
 
     /* Compute FNV-1a digest over all final FP32 master parameters */
     CUdeviceptr params[10] = {
@@ -907,7 +895,6 @@ int main(void) {
     /* Cleanup before emitting JSON so teardown failures gate passed and never
      * exit non-zero after printing {"passed":true}. Continue through every
      * release even if an earlier call fails. */
-    int rc_teardown = 0;
     record_first_rc(&rc_teardown, cublasDestroy(st.bh), "cublasDestroy");
     record_first_rc(&rc_teardown, cuStreamDestroy(st.stream), "cuStreamDestroy");
     record_first_rc(&rc_teardown, cuModuleUnload(mod), "cuModuleUnload");
