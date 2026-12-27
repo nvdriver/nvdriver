@@ -285,11 +285,16 @@ finally:
                    f"sudo python3 tools/gpu_binding.py restore {bdf}")
         print("=" * 78 + "\n" + message + "\n" + "=" * 78, file=sys.stderr)
         failure = f"{failure}; {message}"
-dmesg_status, dmesg_error, lines = kernel_log()
+try:
+    dmesg_status, dmesg_error, lines = kernel_log()
+except subprocess.TimeoutExpired as error:
+    dmesg_status, dmesg_error, lines = None, str(error), []
+    report["kernel_log_error"] = dmesg_error
 if dmesg_status != 0:
     lines = []
     if failure is None:
-        failure = f"dmesg failed (exit {dmesg_status}): {dmesg_error}"
+        failure = (f"dmesg timed out: {dmesg_error}" if dmesg_status is None
+                   else f"dmesg failed (exit {dmesg_status}): {dmesg_error}")
 elif log_marker is None:
     lines = lines[log_before:]
 else:
