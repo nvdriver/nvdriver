@@ -592,7 +592,7 @@ mod tests {
 
         // init::Io forwards system_time and diagnostic calls.
         let now = backend.system_time().expect("system_time succeeds");
-        assert!(now.microseconds < 1_000_000);
+        assert_eq!((now.seconds, now.microseconds), (7, 8));
         assert_eq!(backend.diagnostic(Diagnostic::ControlMessage4e), Ok(()));
         backend.diagnostics.fail_with = Some(NvStatus(0x55));
         assert_eq!(
