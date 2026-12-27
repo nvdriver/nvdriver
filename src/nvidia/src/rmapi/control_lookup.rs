@@ -75,10 +75,12 @@ mod tests {
 
     #[test]
     fn first_by_id_matches_linear_first_entry_for_all_methods() {
-        assert!(
-            N > 8,
-            "METHODS should exercise both fast-path and hash-table entries"
-        );
+        const {
+            assert!(
+                N > 8,
+                "METHODS should exercise both fast-path and hash-table entries"
+            );
+        }
         for (idx, method) in METHODS.iter().enumerate() {
             let linear_first = METHODS
                 .iter()
