@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 KERNEL_NVIDIA = ROOT / "kernel-open" / "nvidia"
@@ -225,8 +225,19 @@ static int mock_err_logs = 0;
 static int mock_info_logs = 0;
 
 #ifdef CONFIG_X86
-/* Zero denotes a barrier; flush entries carry a cache-line address. */
-static unsigned long mock_flush_trace[64];
+enum mock_sync_event_kind {
+    MOCK_SYNC_MB = 1,
+    MOCK_SYNC_WMB = 2,
+    MOCK_SYNC_RMB = 3,
+    MOCK_SYNC_CLFLUSH = 4,
+};
+
+struct mock_sync_event {
+    enum mock_sync_event_kind kind;
+    unsigned long addr;
+};
+
+static struct mock_sync_event mock_flush_trace[64];
 #endif
 static size_t mock_flush_count = 0;
 
@@ -377,24 +388,39 @@ void dma_free_coherent(struct device *dev, size_t size, void *cpu_addr, dma_addr
     free(cpu_addr);
 }
 
-void dma_rmb(void) { mock_rmb_calls++; }
-void dma_wmb(void) { mock_wmb_calls++; }
-
 #ifdef CONFIG_X86
-static void record_flush_event(unsigned long event)
+static void record_flush_event(enum mock_sync_event_kind kind, unsigned long addr)
 {
     assert(mock_flush_count < sizeof(mock_flush_trace) / sizeof(mock_flush_trace[0]));
-    mock_flush_trace[mock_flush_count++] = event;
+    mock_flush_trace[mock_flush_count].kind = kind;
+    mock_flush_trace[mock_flush_count].addr = addr;
+    mock_flush_count++;
 }
 
-void clflushopt(volatile void *p) { record_flush_event((unsigned long)p); }
+void clflushopt(volatile void *p) { record_flush_event(MOCK_SYNC_CLFLUSH, (unsigned long)p); }
 #endif
+
+void dma_rmb(void)
+{
+    mock_rmb_calls++;
+#ifdef CONFIG_X86
+    record_flush_event(MOCK_SYNC_RMB, 0);
+#endif
+}
+
+void dma_wmb(void)
+{
+    mock_wmb_calls++;
+#ifdef CONFIG_X86
+    record_flush_event(MOCK_SYNC_WMB, 0);
+#endif
+}
 
 void mb(void)
 {
     mock_mb_calls++;
 #ifdef CONFIG_X86
-    record_flush_event(0);
+    record_flush_event(MOCK_SYNC_MB, 0);
 #endif
 }
 
@@ -485,18 +511,30 @@ static void test_context_create_and_platform_dev(void)
 }
 
 #ifdef CONFIG_X86
-static void assert_clflush_range(const void *base, u64 offset, u64 bytes)
+static void assert_sync_trace(const void *base, u64 offset, u64 bytes, bool for_device)
 {
     unsigned long start = ((unsigned long)base + (unsigned long)offset) & ~63UL;
     unsigned long end = (unsigned long)base + (unsigned long)offset + (unsigned long)bytes;
     size_t idx = 0;
 
-    assert(mock_flush_count >= 2 && mock_flush_trace[idx++] == 0);
+    if (!for_device) {
+        assert(idx < mock_flush_count && mock_flush_trace[idx].kind == MOCK_SYNC_RMB);
+        idx++;
+    }
+    assert(idx < mock_flush_count && mock_flush_trace[idx].kind == MOCK_SYNC_MB);
+    idx++;
     for (unsigned long p = start; p < end; p += 64UL, idx++) {
         assert(idx < mock_flush_count);
-        assert(mock_flush_trace[idx] == p);
+        assert(mock_flush_trace[idx].kind == MOCK_SYNC_CLFLUSH);
+        assert(mock_flush_trace[idx].addr == p);
     }
-    assert(mock_flush_count == idx + 1 && mock_flush_trace[idx] == 0);
+    assert(idx < mock_flush_count && mock_flush_trace[idx].kind == MOCK_SYNC_MB);
+    idx++;
+    if (for_device) {
+        assert(idx < mock_flush_count && mock_flush_trace[idx].kind == MOCK_SYNC_WMB);
+        idx++;
+    }
+    assert(mock_flush_count == idx);
 }
 #endif
 
@@ -566,7 +604,7 @@ static void test_pri_error_avoidance_and_data_ops(void)
     assert(nv_rs_dma_sync_device(ctx, &b, &m, 10, 120) == 0);
     assert(mock_wmb_calls == 1);
 #ifdef CONFIG_X86
-    assert_clflush_range(cpu_ptr, 10, 120);
+    assert_sync_trace(cpu_ptr, 10, 120, true);
 #endif
     mock_flush_count = 0;
     mock_mb_calls = 0;
@@ -574,7 +612,7 @@ static void test_pri_error_avoidance_and_data_ops(void)
     assert(nv_rs_dma_sync_cpu(ctx, &b, &m, 10, 120) == 0);
     assert(mock_rmb_calls == 1);
 #ifdef CONFIG_X86
-    assert_clflush_range(cpu_ptr, 10, 120);
+    assert_sync_trace(cpu_ptr, 10, 120, false);
 #endif
     assert(nv_rs_dma_sync_cpu(ctx, &b, &m, 0, 0) == -EINVAL);
 
