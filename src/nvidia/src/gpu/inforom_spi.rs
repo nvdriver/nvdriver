@@ -363,6 +363,7 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
     hdr_buf: &mut [u8; 256],
 ) -> Result<Option<(usize, usize)>, ()> {
     let mut off = 0usize;
+    let mut saw_corrupt_candidate = false;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
         let w0 = regs
             .read32((NV_PROM_DATA_BASE + off) as u32)
@@ -379,11 +380,16 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
                 if inforom_verify_checksum(&hdr_buf[..sz]) {
                     return Ok(Some((off, sz)));
                 }
+                saw_corrupt_candidate = true;
             }
         }
         off += 256;
     }
-    Ok(None)
+    if saw_corrupt_candidate {
+        Err(())
+    } else {
+        Ok(None)
+    }
 }
 
 use crate::le::idx::copy as copy_bytes_novecc;
@@ -821,5 +827,62 @@ mod tests {
         assert_eq!(scratch.pbl.count, 0);
         assert!(scratch.ecc_v41_valid);
         assert_eq!(scratch.ecc_v41_entries[0][0], 7);
+    }
+
+    #[test]
+    fn corrupt_prom_directory_is_distinct_from_erased_prom_and_allows_later_valid_dir() {
+        struct PromMem {
+            rom: [u8; 1024],
+            default_word: u32,
+        }
+        impl RegisterIo for PromMem {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+                if rel + 4 > self.rom.len() {
+                    return Ok(self.default_word);
+                }
+                Ok(u32::from_le_bytes([
+                    self.rom[rel],
+                    self.rom[rel + 1],
+                    self.rom[rel + 2],
+                    self.rom[rel + 3],
+                ]))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        // Genuinely erased PROM (all 0xff) -> confirmed absent (`prom_scan_ok == true`, `valid == false`).
+        let mut erased = PromMem {
+            rom: [0xffu8; 1024],
+            default_word: u32::MAX,
+        };
+        let mut scratch = InfoRomScanScratch::new();
+        scan_inforom_from_prom_with_scratch(&mut erased, &mut scratch);
+        assert!(scratch.prom_scan_ok);
+        assert!(!scratch.info.valid);
+
+        // Corrupt `ROM` directory checksum with no valid backup -> `prom_scan_ok == false`.
+        let mut corrupt = PromMem {
+            rom: [0xffu8; 1024],
+            default_word: u32::MAX,
+        };
+        let mut bad_dir = [0u8; 0x20];
+        finish_obj(&mut bad_dir, b"ROM", 1, 0);
+        bad_dir[7] ^= 0xff; // corrupt checksum byte
+        corrupt.rom[256..256 + bad_dir.len()].copy_from_slice(&bad_dir);
+        scan_inforom_from_prom_with_scratch(&mut corrupt, &mut scratch);
+        assert!(!scratch.prom_scan_ok);
+        assert!(!scratch.info.valid);
+
+        // Corrupt `ROM` candidate followed by a later valid `ROM` directory -> succeeds.
+        let mut good_dir = [0u8; 0x20];
+        finish_obj(&mut good_dir, b"ROM", 1, 0);
+        corrupt.rom[512..512 + good_dir.len()].copy_from_slice(&good_dir);
+        scan_inforom_from_prom_with_scratch(&mut corrupt, &mut scratch);
+        assert!(scratch.prom_scan_ok);
+        assert!(scratch.info.valid);
+        assert_eq!(scratch.info.rom_offset, 512);
     }
 }

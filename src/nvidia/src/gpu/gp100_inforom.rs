@@ -507,46 +507,70 @@ fn collect_versions<F: FnMut(u64) -> Option<u32>>(
     Some(())
 }
 
+enum ChunkPick {
+    Found(Chunk),
+    /// Entire JFS area was read without errors and contained no current block with `tag`.
+    NoTagPresent,
+    /// At least one current block with `tag` exists, but no intact chunk covers `pos`.
+    Unusable,
+    ReadError,
+}
+
 /// Picks the newest current chunk of `tag` that covers byte offset `pos` and that `read_block`
-/// accepts. Of blocks at different offsets stock takes the first in flash (stock divergence SD-104).
-/// Returns `None` on PROM read failure, `Some(None)` if no such chunk covers `pos`.
+/// accepts, while distinguishing "no current block of `tag` exists" from "current `tag` blocks
+/// exist but none is usable at `pos`". Preserves fallback to an intact older copy when a newer
+/// copy fails checksum validation.
 fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
     tag: &[u8; 3],
     pos: u16,
-) -> Option<Option<Chunk>> {
+) -> ChunkPick {
     let mut best: Option<Chunk> = None;
+    let mut saw_current_tag = false;
     let mut block = base + BLOCK;
     while block < base + size {
-        let h = prom.header(block)?;
-        if h.current()
-            && h.tag[0] == tag[0]
-            && h.tag[1] == tag[1]
-            && h.tag[2] == tag[2]
-            && u32::from(h.len) <= BLOCK - BLOCK_HEADER
-            && h.len > 0
-            && h.offset <= pos
-            && pos < h.offset.saturating_add(u16::from(h.len))
-        {
-            let replace = match best {
-                Some(old) => newer(h.seq, old.seq),
-                None => true,
-            };
-            if replace && prom.read_block(block, h.words)? {
-                best = Some(Chunk {
-                    offset: h.offset,
-                    len: h.len,
-                    seq: h.seq,
-                    block,
-                    words: h.words,
-                });
+        let Some(h) = prom.header(block) else {
+            return ChunkPick::ReadError;
+        };
+        if h.current() && h.tag[0] == tag[0] && h.tag[1] == tag[1] && h.tag[2] == tag[2] {
+            saw_current_tag = true;
+            if u32::from(h.len) <= BLOCK - BLOCK_HEADER
+                && h.len > 0
+                && h.offset <= pos
+                && pos < h.offset.saturating_add(u16::from(h.len))
+            {
+                let replace = match best {
+                    Some(old) => newer(h.seq, old.seq),
+                    None => true,
+                };
+                if replace {
+                    match prom.read_block(block, h.words) {
+                        None => return ChunkPick::ReadError,
+                        Some(true) => {
+                            best = Some(Chunk {
+                                offset: h.offset,
+                                len: h.len,
+                                seq: h.seq,
+                                block,
+                                words: h.words,
+                            });
+                        }
+                        Some(false) => {}
+                    }
+                }
             }
         }
         block += BLOCK;
     }
-    Some(best)
+    if let Some(chunk) = best {
+        ChunkPick::Found(chunk)
+    } else if saw_current_tag {
+        ChunkPick::Unusable
+    } else {
+        ChunkPick::NoTagPresent
+    }
 }
 
 /// Outcome of reading a GP100/GP104/GV100 JFFS block-FS InfoROM object, distinguishing
@@ -579,15 +603,17 @@ pub fn read_object_checked_into(
         |buf: &mut [u8], pos: &mut usize, limit: usize| -> Result<(), BlockFsObjectRead> {
             while *pos < limit {
                 let chunk = match pick_chunk_covering(&mut prom, base, size, tag, *pos as u16) {
-                    None => return Err(BlockFsObjectRead::ReadError),
-                    Some(None) => {
+                    ChunkPick::Found(chunk) => chunk,
+                    ChunkPick::NoTagPresent => {
                         return Err(if *pos == 0 {
                             BlockFsObjectRead::Absent
                         } else {
                             BlockFsObjectRead::ReadError
                         });
                     }
-                    Some(Some(chunk)) => chunk,
+                    ChunkPick::Unusable | ChunkPick::ReadError => {
+                        return Err(BlockFsObjectRead::ReadError);
+                    }
                 };
                 let start = usize::from(chunk.offset);
                 let end = start.saturating_add(usize::from(chunk.len));
@@ -1653,6 +1679,58 @@ mod tests {
         assert_eq!(
             read_pbl_checked_into(|_| None, &mut buf),
             BlockFsObjectRead::ReadError
+        );
+
+        // Current PBL with only continuation blocks (missing offset 0) -> ReadError, not Absent.
+        let mut cont_only = Image::new(0x4_1000);
+        let pbl_tail = [0x5au8; 32];
+        cont_only.block(0x06, b"PBL", 112, 1, &pbl_tail);
+        let bytes = &cont_only.bytes;
+        assert_eq!(
+            read_pbl_checked_into(
+                |addr| {
+                    let at = (addr - PROM_BASE) as usize;
+                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::ReadError
+        );
+
+        // Current PBL with a corrupt offset-0 block and no intact backup -> ReadError, not Absent.
+        let mut corrupt_only = Image::new(0x4_1000);
+        let pbl = object(b"PBL", 2, 0, 64);
+        corrupt_only.block(0x02, b"PBL", 0, 2, &pbl);
+        let blk_at = 0x4_1000usize + BLOCK as usize;
+        corrupt_only.bytes[blk_at + 20] ^= 0xff; // invalidate block checksum
+        let bytes = &corrupt_only.bytes;
+        assert_eq!(
+            read_pbl_checked_into(
+                |addr| {
+                    let at = (addr - PROM_BASE) as usize;
+                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::ReadError
+        );
+
+        // Corrupt newer offset-0 block WITH an intact older copy -> preserves fallback to older copy.
+        let mut fallback = Image::new(0x4_1000);
+        fallback.block(0x02, b"PBL", 0, 1, &pbl);
+        fallback.block(0x02, b"PBL", 0, 2, &pbl);
+        let newer_blk_at = 0x4_1000usize + 2 * BLOCK as usize;
+        fallback.bytes[newer_blk_at + 20] ^= 0xff; // corrupt seq 2, keep seq 1 intact
+        let bytes = &fallback.bytes;
+        assert_eq!(
+            read_pbl_checked_into(
+                |addr| {
+                    let at = (addr - PROM_BASE) as usize;
+                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::Found(64)
         );
     }
 }
