@@ -8692,11 +8692,13 @@ fn volt_bounds_allow(io: &PmuIo<'_, '_>, lo: u32, hi: u32) -> bool {
     field!(io, vbios_volt_bounds).is_some_and(|(min, max)| min <= lo && hi <= max)
 }
 
-/// Both the board and the uploaded profile must support the rollback PWM grid.
+/// The board and any loaded profile must support the rollback target.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
-fn volt_rollback_profile_allowed(io: &PmuIo<'_, '_>, loaded: bool) -> bool {
-    *field!(io, vbios_standard_pwm) && (!loaded || *field!(io, volt_standard_loaded))
+fn volt_rollback_profile_allowed(io: &PmuIo<'_, '_>, loaded: bool, target_uv: u32) -> bool {
+    *field!(io, vbios_standard_pwm)
+        && (!loaded || *field!(io, volt_standard_loaded))
+        && volt_bounds_allow(io, target_uv, target_uv)
 }
 
 /// Initializes `io.volt_rpc_buf` for a `VOLT_SET_VOLTAGE` (`0x0e/0x02`) request targeting
@@ -8710,7 +8712,7 @@ fn pmu_exec_volt_set_strict(
     target_uv: u32,
 ) -> (Result<NvStatus, NvStatus>, bool, bool) {
     // Stock divergence SD-47. A new mutation must have a supported rollback profile.
-    if !volt_rollback_profile_allowed(io, true) || !volt_bounds_allow(io, target_uv, target_uv) {
+    if !volt_rollback_profile_allowed(io, true, target_uv) {
         return (Err(pmu_fbq::INVALID_STATE), false, false);
     }
     let rpc = field!(io, volt_rpc_buf);
@@ -9651,9 +9653,7 @@ fn runtime_pmu_volt_restore_to(
         return Err(pending_cur_uv);
     }
     let target_uv = pmu_volt::clamp_safe_volt_uv(target_uv);
-    if !volt_rollback_profile_allowed(io, pmu_volt_loaded)
-        || !volt_bounds_allow(io, target_uv, target_uv)
-    {
+    if !volt_rollback_profile_allowed(io, pmu_volt_loaded, target_uv) {
         return Err(pending_cur_uv);
     }
     let saved_budget = *field!(io, budget);
