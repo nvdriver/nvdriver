@@ -5,12 +5,15 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import signal
 import subprocess
+import sys
 import os
 import tempfile
 from collections import Counter
 from evidence_json import loads as load_evidence
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group, termination_as_exit  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 DOMAINS = ("memory", "scheduler", "compute", "graphics", "media", "display",
@@ -40,36 +43,12 @@ def git(root, *args):
 
 
 def run_cargo(cmd, *, cwd, env, capture_stderr=False, timeout=CARGO_TIMEOUT):
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE if capture_stderr else None,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except BaseException:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if proc.poll() is None:
-            proc.communicate()
-        raise
-    if proc.returncode != 0:
-        raise subprocess.CalledProcessError(proc.returncode, cmd, output=stdout, stderr=stderr)
-    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    with termination_as_exit():
+        return run_process_group(
+            cmd, cwd=cwd, env=env, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE if capture_stderr else None,
+            text=True, timeout=timeout, check=True,
+        )
 
 
 def identity(value):
@@ -478,7 +457,7 @@ def main():
         return 1 if args.action == "check" and not result["planning_complete"] else 0
     except subprocess.CalledProcessError as exc:
         p.error(f"{exc}: {exc.stderr or ''}")
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, KeyError) as exc:
         p.error(str(exc))
 
 

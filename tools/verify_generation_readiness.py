@@ -199,6 +199,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="emit measured synthetic integration evidence")
     args = parser.parse_args()
+    try:
+        verify(args)
+    except subprocess.TimeoutExpired as exc:
+        parser.error(str(exc))
+
+
+def verify(args):
     root = ROOT
     base = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=root, text=True, timeout=60
