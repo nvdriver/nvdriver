@@ -5434,7 +5434,7 @@ fn runtime_startup_pmu_volt_and_pmgr(
         power = runtime_pmu_power_upload_groups(io);
     }
     let groups_clean = power.is_some() && *field!(io, replies_clean);
-    log_card_rail(io, power.is_some());
+    log_card_rail(io, groups_clean);
     // Stock divergence SD-219: the no-raise VOLT, CLK and PERF startup steps are opt-in.
     // SAFETY: the parameter getter takes no arguments and only reads a module flag.
     if power.is_some() && unsafe { nv_rs_v100_power_balance() } {
@@ -5848,18 +5848,17 @@ fn runtime_hbm_teardown(
     }
 }
 
-/// Logs the speed fuse of this die and what its own VBIOS curve asks for at 1290 and 1530 MHz (stage 24). With
-/// `ask` the PMU, which has the VFE variables, is asked for the fuse, but only if its reply to each group was complete
-/// and regular (stock divergence SD-28). Otherwise the curve uses the VBIOS default.
+/// Logs the speed fuse and the VBIOS curve at 1290 and 1530 MHz (stage 24). Query the PMU
+/// for the fuse after clean group replies (stock divergence SD-28). Otherwise use the VBIOS default.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
+fn log_card_rail(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let mut card = CardRail::BLANK;
     let known = field!(io, pmu_vbios).as_ref().and_then(|cap| {
         let vb = cap.tables()?;
-        let answered = ask && *field!(io, replies_clean) && pmu_ask_vfe_vars(io, gpu_id, &vb);
+        let answered = groups_clean && pmu_ask_vfe_vars(io, gpu_id, &vb);
         card.read(&vb, |index| {
             let at = gv100_pmu_tables::vfe_var_status_at(index).filter(|_| answered)?;
             let mut row = [0u8; gv100_pmu_tables::VFE_VAR_STATUS_ROW];
@@ -9342,9 +9341,7 @@ fn pmu_stage_clk_group(
         .ok_or(0x204u32)?
         .encode_set(group, out, Some(&cal))
         .ok_or(0x205u32)?;
-    io.surface_at(offset, bytes)
-        .and_then(|at| io.bar2_bytes(at, bytes, |i| out[i]))
-        .map_err(|_| 0x206)
+    pmu_fbq::Io::surface_write(io, offset, &out[..bytes]).map_err(|_| 0x206)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
