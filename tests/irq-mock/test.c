@@ -196,7 +196,6 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  temporary_owner = NULL;
  assert(!nv_rs_irq_close(irq));
  tests++;
-
  reset();
  return tests == 25 ? 0 : 1;
 }

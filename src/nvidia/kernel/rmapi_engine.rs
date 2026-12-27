@@ -15656,7 +15656,6 @@ mod tests {
         fn new(pending: u32) -> Self {
             Self::with_stall(pending, Some(&GV100_IRQ))
         }
-
         fn with_stall(pending: u32, stall: Option<&'static LiveIrqContext>) -> Self {
             unsafe extern "C" fn regs(pci: *mut c_void, offset: u64, v: *mut u32, write: bool) -> i32 {
                 // SAFETY: the fixture passes a valid word.
@@ -15696,7 +15695,6 @@ mod tests {
         fn set_service(pci: *mut c_void, left: u32) {
             Self::set_stall_service(&GV100_IRQ, pci, left);
         }
-
         fn set_stall_service(stall: &LiveIrqContext, pci: *mut c_void, left: u32) {
             let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH).leaving_pfifo(left);
             stall.sync_from_engine(pci, 7, 1, servicer);
@@ -15784,18 +15782,19 @@ mod tests {
         assert_eq!(irq.acknowledged(), Some(0x8000_0000));
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn counts() -> (u32, u32) {
+        let (mut posts, mut slots, mut later) = (0, 0, 0);
+        // SAFETY: the fixture writes the three live output words.
+        unsafe { fixture_gp102_engine_events_counts(&mut posts, &mut slots, &mut later) };
+        (posts, later)
+    }
     /// A recovery holds the RM API lock and turns the interrupt off while the thread wants to post an event. The next
     /// arm hands the event to the delayed work, which posts it. Without a waiting event it does not start that work.
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn gv100_event_that_waits_during_a_recovery_is_posted_after_the_arm() {
         let irq = Gv100Irq::new(0x8000_0000);
-        let counts = || {
-            let (mut calls, mut slots, mut later) = (0, 0, 0);
-            // SAFETY: the fixture fills the three words.
-            unsafe { fixture_gp102_engine_events_counts(&mut calls, &mut slots, &mut later) };
-            (calls, later)
-        };
         // SAFETY: calls into the fixture: the list of listeners is not ready, and the lock of the node is taken.
         unsafe {
             fixture_gp102_engine_events_set(-16);
@@ -15951,22 +15950,14 @@ mod tests {
     #[test]
     fn gv100_temporary_rearm_preserves_nonstall_and_schedules_saved_host() {
         use crate::{ga10x_events as events, rmapi_node as rn};
-
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         enum Path { Poll, ResetReplay, Recovery, EngineMiss, Standalone }
-
         let _lock = rn::lock_test_engine_pool();
         let _node = rn::test_rmapi_node();
         let _clock = crate::ga10x_gsp::TestClockGuard::set(5);
         let ctx = &LIVE_IRQ_CONTEXTS[0];
         let channel = PFIFO_INTR_0_CHANNEL_INTR;
         let host = 1 << 28;
-        let counts = || {
-            let (mut posts, mut slots, mut later) = (0, 0, 0);
-            // SAFETY: the thread-local fixture writes these live output words.
-            unsafe { fixture_gp102_engine_events_counts(&mut posts, &mut slots, &mut later) };
-            (posts, later)
-        };
         let deliver = || {
             let mut delivered = Vec::new();
             for _ in 0..2 { events::retry(|gpu, slots| delivered.push((gpu, slots)), &mut []); }
@@ -16076,7 +16067,6 @@ mod tests {
         }
         LIVE_PCI_IRQ.store(false, Ordering::Relaxed);
     }
-
     struct MockPraminGuard(*mut c_void);
 
     impl MockPraminGuard {
@@ -28490,7 +28480,6 @@ mod tests {
     unsafe extern "C" {
         fn nv_rs_test_gr_reset_set_in_flight(in_flight: bool);
     }
-
     #[test]
     fn shared_gr0_resets_only_when_physically_stuck_on_faulting_context() {
         use nv_rs_core::rmapi::channel::Engine;
