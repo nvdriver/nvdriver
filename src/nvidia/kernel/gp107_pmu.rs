@@ -359,7 +359,12 @@ impl BoardGroups {
                 if size > copied {
                     return Err(-22);
                 }
-                image.size = size;
+                // The kernel's pci_get_rom_size walks the whole image chain and
+                // returns the ROM extent (for the GP107 VBIOS 129024 B across two
+                // images). The Perf token's VFE CVB and thermal tables live above
+                // the first image (0x1e545 / 0x1feb5), so hand the parsers every
+                // byte the kernel returned once the first image validates.
+                image.size = copied;
                 Ok(image)
             }
         }
@@ -409,7 +414,8 @@ impl BoardGroups {
                 4 => {
                     gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
                     for (domain, id) in FLL_READBACK {
-                        gp107_clock_fll::frequency_scale(payload, domain, Some(id)).map_err(errno)?;
+                        gp107_clock_fll::frequency_scale(payload, domain, Some(id))
+                            .map_err(errno)?;
                     }
                     Ok(())
                 }
@@ -1246,10 +1252,11 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        io.stop(&mut self.transport, self.reset_on_stop).map_err(|status| {
-            io.note(0x4c47_00d3, status.0);
-            errno(status)
-        })?;
+        io.stop(&mut self.transport, self.reset_on_stop)
+            .map_err(|status| {
+                io.note(0x4c47_00d3, status.0);
+                errno(status)
+            })?;
         self.transport.shut_down();
         Ok(())
     }
@@ -1514,13 +1521,17 @@ impl gp107_boost::Policy for RuntimeClockPolicy<'_, '_, '_> {
         if demand.highest_target.is_some() {
             self.hardware.raise(self.io, self.transport)
         } else {
-            self.hardware.restore(self.io, self.transport).map_err(|status| {
-                if self.hardware.has_pending_rollback() && !self.hardware.can_retry_rollback(self.transport) {
-                    gp107_boost::RESET_REQUIRED
-                } else {
-                    status
-                }
-            })
+            self.hardware
+                .restore(self.io, self.transport)
+                .map_err(|status| {
+                    if self.hardware.has_pending_rollback()
+                        && !self.hardware.can_retry_rollback(self.transport)
+                    {
+                        gp107_boost::RESET_REQUIRED
+                    } else {
+                        status
+                    }
+                })
         }
     }
 }
@@ -1613,11 +1624,11 @@ impl PmuIo<'_, '_> {
 
     #[inline(never)]
     fn wait_for_ltc_slices(&mut self) -> Result<(), NvStatus> {
+        use super::{read_pri_status, wait_register};
         use nv_rs_core::gpu::pmu_level::{
             LTC_BASE, LTC_BROADCAST, LTC_COMMAND, LTC_COUNT, LTC_OBJECTS, LTC_SLICES,
             LTC_SLICE_STATUS, LTC_SLICE_STRIDE, LTC_STRIDE,
         };
-        use super::{read_pri_status, wait_register};
 
         let guard = &mut *self.aperture.guard;
         let count = read_pri_status(guard, LTC_COUNT).map_err(|_| IO_ERROR)? & 0x1f;
@@ -1625,14 +1636,25 @@ impl PmuIo<'_, '_> {
             return Err(INVALID_STATE);
         }
         const CLEAN: u32 = 1;
-        guard.write(LTC_BROADCAST + LTC_COMMAND, CLEAN).map_err(|_| IO_ERROR)?;
+        guard
+            .write(LTC_BROADCAST + LTC_COMMAND, CLEAN)
+            .map_err(|_| IO_ERROR)?;
         for ltc in 0..count {
             let base = LTC_BASE + ltc * LTC_STRIDE;
             let slices = read_pri_status(guard, base + LTC_SLICES).map_err(|_| IO_ERROR)? >> 28;
             for slice in 0..slices {
-                wait_register(guard, base + LTC_SLICE_STATUS + slice * LTC_SLICE_STRIDE,
-                    |value| value & CLEAN == 0)
-                    .map_err(|error| if error == -110 { pmu_ls_start::TIMEOUT } else { IO_ERROR })?;
+                wait_register(
+                    guard,
+                    base + LTC_SLICE_STATUS + slice * LTC_SLICE_STRIDE,
+                    |value| value & CLEAN == 0,
+                )
+                .map_err(|error| {
+                    if error == -110 {
+                        pmu_ls_start::TIMEOUT
+                    } else {
+                        IO_ERROR
+                    }
+                })?;
             }
         }
         Ok(())
