@@ -411,6 +411,7 @@ impl Drop for LinuxArena {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
     use nv_rs_core::mmu::{Aperture, Protection};
