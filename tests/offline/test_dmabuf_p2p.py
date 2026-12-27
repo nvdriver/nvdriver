@@ -1177,22 +1177,50 @@ static void test_multibatch_sg_coalesce_split_and_mmap(void)
     assert(sg_dma_len(&sgt->sgl[1]) == (512U << 20));
     db->ops->unmap_dma_buf(&att, sgt, DMA_BIDIRECTIONAL);
 
-    /* CPU mmap requires VM_SHARED and faults exact PFN in second extent. */
-    struct vm_area_struct vma = { .vm_start = 0x10000, .vm_end = 0x12000, .vm_flags = 0, .vm_pgoff = 0 };
+    /* CPU mmap requires VM_SHARED and maps with expected VM flags. */
+    struct vm_area_struct vma = {
+        .vm_start = 0x10000,
+        .vm_end = 0x12000,
+        .vm_flags = 0,
+        .vm_pgoff = (unsigned long)(sz1 >> PAGE_SHIFT),
+    };
     assert(db->ops->mmap(db, &vma) == -EINVAL);
     vma.vm_flags = VM_SHARED;
     assert(db->ops->mmap(db, &vma) == 0);
     assert((vma.vm_flags & (VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP)) ==
            (VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP));
 
-    struct vm_fault vmf = { .vma = &vma, .address = 0x10000, .pgoff = (unsigned long)(sz1 >> PAGE_SHIFT) + 1 };
-    mock_insert_pfn_calls = 0;
-    assert(vma.vm_ops->fault(&vmf) == VM_FAULT_NOPAGE);
-    assert(mock_insert_pfn_calls == 1 && mock_last_inserted_pfn == ((0xe000000000ULL + sz1) >> PAGE_SHIFT) + 1);
-
     mock_close_fd(fd);
     nv_rs_dmabuf_flush_unpins();
     assert(!nv_rs_dmabuf_any_live() && mock_unpin_locked_total_pins == 2 && gpu.refcount == 1);
+
+    /* Non-adjacent extents: faulting into the 2nd extent must resolve its disjoint BAR1 PFN. */
+    struct nv_rs_dmabuf_extent gap_exts[2] = {
+        { .bar1_phys = 0xe000010000ULL, .size = 0x2000ULL },
+        { .bar1_phys = 0xe000500000ULL, .size = 0x2000ULL },
+    };
+    struct nv_rs_dmabuf_pin gap_pin = {
+        .gpu = 1, .offset = 0, .bytes = 0x4000ULL, .bar1_deferred = NV_RS_DMABUF_BAR1_PLACED,
+    };
+    mock_unpin_locked_total_pins = 0;
+    struct dma_buf *db_gap = nv_rs_dmabuf_export_create(
+        &gpu, 0xaa, 0x12, 1, 1, 0x4000ULL, true, gap_exts, 2, &gap_pin, 1);
+    assert(!IS_ERR(db_gap));
+    struct vm_area_struct vma_gap = {
+        .vm_start = 0x10000,
+        .vm_end = 0x12000,
+        .vm_flags = VM_SHARED,
+        .vm_pgoff = 2,
+    };
+    assert(db_gap->ops->mmap(db_gap, &vma_gap) == 0);
+    struct vm_fault vmf_gap = { .vma = &vma_gap, .address = 0x11000, .pgoff = 3 };
+    mock_insert_pfn_calls = 0;
+    assert(vma_gap.vm_ops->fault(&vmf_gap) == VM_FAULT_NOPAGE);
+    assert(mock_insert_pfn_calls == 1 &&
+           mock_last_inserted_pfn == ((0xe000500000ULL + PAGE_SIZE) >> PAGE_SHIFT));
+    dma_buf_put(db_gap);
+    nv_rs_dmabuf_flush_unpins();
+    assert(!nv_rs_dmabuf_any_live() && mock_unpin_locked_total_pins == 1 && gpu.refcount == 1);
 }
 
 static void test_deferred_bar1_and_scoped_revocation(void)
@@ -1223,58 +1251,80 @@ static void test_deferred_bar1_and_scoped_revocation(void)
     assert(mock_bar1_unmap_calls == 1 && mock_bar1_last_unmap_cookie == 0x9001ULL);
     mock_bar1_split_retry = false;
 
-    /* 2. Two static exports: one inside [0, 0x100000), one above 0x100000. */
+    /* Open a separate live VMA on db_def (keeping priv->placed active) and verify fault before revocation. */
+    struct vm_area_struct vma_live = { .vm_start = 0x30000, .vm_end = 0x34000, .vm_flags = VM_SHARED, .vm_pgoff = 0 };
+    assert(db_def->ops->mmap(db_def, &vma_live) == 0);
+    struct vm_fault vmf_live = { .vma = &vma_live, .address = 0x30000, .pgoff = 0 };
+    mock_insert_pfn_calls = 0;
+    assert(vma_live.vm_ops->fault(&vmf_live) == VM_FAULT_NOPAGE);
+    assert(mock_insert_pfn_calls == 1);
+
+    /* 2. Three static exports: db_lo (busy) and db_free (free) inside [0, 0x100000), db_hi above 0x100000. */
     struct nv_rs_dmabuf_extent lo_ext = { .bar1_phys = 0xe000010000ULL, .size = 0x4000ULL };
+    struct nv_rs_dmabuf_extent lo_ext2 = { .bar1_phys = 0xe000020000ULL, .size = 0x4000ULL };
     struct nv_rs_dmabuf_extent hi_ext = { .bar1_phys = 0xe000200000ULL, .size = 0x4000ULL };
     struct nv_rs_dmabuf_pin st_pin = { .gpu = 2, .offset = 0, .bytes = 0x4000ULL, .bar1_deferred = NV_RS_DMABUF_BAR1_PLACED };
     struct dma_buf *db_lo = nv_rs_dmabuf_export_create(&gpu, 1, 2, 2, 1, 0x4000ULL, true, &lo_ext, 1, &st_pin, 1);
-    struct dma_buf *db_hi = nv_rs_dmabuf_export_create(&gpu, 1, 2, 2, 1, 0x4000ULL, true, &hi_ext, 1, &st_pin, 1);
-    assert(!IS_ERR(db_lo) && !IS_ERR(db_hi));
+    struct dma_buf *db_free = nv_rs_dmabuf_export_create(&gpu, 1, 3, 2, 1, 0x4000ULL, true, &lo_ext2, 1, &st_pin, 1);
+    struct dma_buf *db_hi = nv_rs_dmabuf_export_create(&gpu, 1, 4, 2, 1, 0x4000ULL, true, &hi_ext, 1, &st_pin, 1);
+    assert(!IS_ERR(db_lo) && !IS_ERR(db_free) && !IS_ERR(db_hi));
 
-    /* revoke_dyn_bar1 revokes db_def only; db_lo and db_hi remain attachable. */
+    /* revoke_dyn_bar1 revokes db_def only; open vma_live (still placed!) must now fault SIGBUS. */
     nv_rs_dmabuf_revoke_dyn_bar1(&gpu);
-    struct dma_buf_attachment att = { .dmabuf = db_def, .dev = &importer_dev, .peer2peer = true, .revocable = true };
-    assert(db_def->ops->attach(db_def, &att) == -ENODEV);
-    att.dmabuf = db_lo;
-    assert(db_lo->ops->attach(db_lo, &att) == 0);
-    att.dmabuf = db_hi;
-    assert(db_hi->ops->attach(db_hi, &att) == 0);
+    assert(vma_live.vm_ops->fault(&vmf_live) == VM_FAULT_SIGBUS);
+    assert(mock_insert_pfn_calls == 1);
+    vma_live.vm_ops->close(&vma_live);
 
-    /* revoke_bar1_above(0x100000) revokes db_hi only; db_lo stays live. */
+    struct dma_buf_attachment att_def = { .dmabuf = db_def, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    struct dma_buf_attachment att_lo = { .dmabuf = db_lo, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    struct dma_buf_attachment att_free = { .dmabuf = db_free, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    struct dma_buf_attachment att_hi = { .dmabuf = db_hi, .dev = &importer_dev, .peer2peer = true, .revocable = true };
+    assert(db_def->ops->attach(db_def, &att_def) == -ENODEV);
+    assert(db_lo->ops->attach(db_lo, &att_lo) == 0);
+    assert(db_free->ops->attach(db_free, &att_free) == 0);
+    assert(db_hi->ops->attach(db_hi, &att_hi) == 0);
+
+    /* revoke_bar1_above(0x100000) revokes db_hi only; db_lo and db_free stay live. */
     nv_rs_dmabuf_revoke_bar1_above(&gpu, 0x100000ULL);
-    assert(db_hi->ops->attach(db_hi, &att) == -ENODEV);
-    att.dmabuf = db_lo;
-    assert(db_lo->ops->attach(db_lo, &att) == 0);
+    assert(db_hi->ops->attach(db_hi, &att_hi) == -ENODEV);
+    assert(db_lo->ops->attach(db_lo, &att_lo) == 0);
+    assert(db_free->ops->attach(db_free, &att_free) == 0);
 
-    /* Map db_lo with an active importer and revoke_pdev: invalidation unmaps it, zaps CPU, blocks new exports. */
-    struct sg_table *sgt = db_lo->ops->map_dma_buf(&att, DMA_BIDIRECTIONAL);
-    assert(!IS_ERR(sgt));
-    db_lo->active_attach = &att;
-    db_lo->active_sgt = sgt;
+    /* Map db_lo (listed first, contended) and db_free (listed second, uncontended);
+     * revoke_pdev must invalidate uncontended db_free before blocking on db_lo. */
+    struct sg_table *sgt_lo = db_lo->ops->map_dma_buf(&att_lo, DMA_BIDIRECTIONAL);
+    struct sg_table *sgt_free = db_free->ops->map_dma_buf(&att_free, DMA_BIDIRECTIONAL);
+    assert(!IS_ERR(sgt_lo) && !IS_ERR(sgt_free));
+    db_lo->active_attach = &att_lo;
+    db_lo->active_sgt = sgt_lo;
     db_lo->resv->contend_trylock = true; /* exercise blocking dma_resv_lock second pass */
+    db_free->active_attach = &att_free;
+    db_free->active_sgt = sgt_free;
+    db_free->resv->contend_trylock = false; /* invalidated on first trylock pass */
 
     struct nv_rs_dmabuf_removal removal;
     mock_invalidate_calls = 0;
+    mock_invalidate_order_len = 0;
     nv_rs_dmabuf_revoke_pdev(&gpu, &removal);
-    assert(mock_invalidate_calls == 1 && db_lo->file->f_mapping->zapped == 1 && db_lo->resv->wait_calls == 1);
+    assert(mock_invalidate_calls == 2 && mock_invalidate_order_len == 2);
+    assert(mock_invalidate_trylock_order[0] == 1 && mock_invalidate_trylock_order[1] == 2);
+    assert(db_lo->file->f_mapping->zapped == 1 && db_lo->resv->wait_calls == 1);
+    assert(db_free->file->f_mapping->zapped == 1 && db_free->resv->wait_calls == 1);
     /* New export during removal is refused with -ENODEV. */
     assert(PTR_ERR(nv_rs_dmabuf_export_bar1(&gpu, 0, 4096)) == -ENODEV);
 
-    /* drop_pdev_pins drops all 3 revoked exports' pins under RM API lock. */
+    /* drop_pdev_pins drops all 4 revoked exports' pins under RM API lock. */
     mock_unpin_locked_total_pins = 0;
     nv_rs_rmapi_node_lock();
     nv_rs_dmabuf_drop_pdev_pins(&gpu);
     nv_rs_rmapi_node_unlock();
-    assert(mock_unpin_locked_total_pins == 3);
+    assert(mock_unpin_locked_total_pins == 4);
 
     nv_rs_dmabuf_removal_done(&removal);
 
-    /* Faulting a revoked mmap returns VM_FAULT_SIGBUS. */
-    struct vm_fault vmf = { .vma = &vma, .address = 0x20000, .pgoff = 0 };
-    assert(vma.vm_ops->fault(&vmf) == VM_FAULT_SIGBUS);
-
     dma_buf_put(db_def);
     dma_buf_put(db_hi);
+    dma_buf_put(db_free);
     dma_buf_put(db_lo);
     nv_rs_dmabuf_flush_unpins();
     assert(!nv_rs_dmabuf_any_live() && gpu.refcount == 1);
