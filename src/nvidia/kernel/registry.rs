@@ -34,6 +34,15 @@ unsafe extern "C" {
         value: *mut u32,
     ) -> i32;
 }
+/// View of a zero-padded registry key name up to its first NUL.
+/// Built here rather than with `core::ffi::CStr::from_bytes_until_nul`:
+/// that helper is emitted out-of-line from the precompiled `core` rlib,
+/// which is not compiled with the kernel's return-thunk/SLS flags.
+pub(crate) fn cstr_from_name_bytes(bytes: &[u8]) -> Option<&CStr> {
+    let len = bytes.iter().position(|&byte| byte == 0)?;
+    // SAFETY: bytes[..=len] ends in NUL and the scan found no earlier NUL.
+    Some(unsafe { CStr::from_bytes_with_nul_unchecked(&bytes[..=len]) })
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Parent(i32),
@@ -136,7 +145,7 @@ impl LinuxRegistry {
             return Err(Error::Key);
         }
         nv_rs_core::le::idx::copy(&mut buffer[..name.len()], name);
-        let name = CStr::from_bytes_until_nul(&buffer).map_err(|_| Error::Key)?;
+        let name = cstr_from_name_bytes(&buffer).ok_or(Error::Key)?;
         let result = self.read_dword_base(parent, name)?;
         self.last = Some((key, result.status));
         Ok(result)
