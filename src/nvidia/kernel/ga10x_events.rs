@@ -302,11 +302,6 @@ pub(crate) struct Events {
     awaken_win_pending: AtomicU32,
     /// Bit 0 set in hard IRQ from `NV_PDISP_FE_EVT_STAT_AWAKEN_OTHER` (`0x61185c`, Core channel).
     awaken_core_pending: AtomicU32,
-    /// Hard-IRQ `ack_disp` AWAKEN read/W1C/latch sections currently in flight.
-    /// Synchronized (`SeqCst` enter + `Release` exit vs `SeqCst` fence + `SeqCst` wait in
-    /// [`Self::wait_awaken_irq_idle`]) so `nvRmApiFree` flush-before-unregister cannot miss an
-    /// AWAKEN bit between hardware W1C clear in `ack_disp` and `awaken_*_pending.fetch_or`.
-    awaken_irq_inflight: AtomicU32,
     /// Bitmask set in hard IRQ from `NV_PDISP_FE_EVT_STAT_WIN_SEM` (`0x611868`).
     win_sem_pending: AtomicU32,
     /// Per-head RG_SEM[0..5] bitmask set in hard IRQ from `0x611c00 + 4*head` bits 16..21.
@@ -904,19 +899,33 @@ impl Events {
         self.peek_awaken_win() != 0 || self.peek_awaken_core() != 0
     }
 
-    /// Waits for any in-flight hard-IRQ `ack_disp` AWAKEN read/W1C/latch section to finish
-    /// publishing into `awaken_{win,core}_pending`.
-    ///
-    /// Ordering pairs with `ack_disp`: `ack_disp` executes `awaken_irq_inflight.fetch_add(1, SeqCst)`
-    /// BEFORE reading `0x611858`/`0x61185c` and `fetch_sub(1, Release)` AFTER `fetch_or` into
-    /// `awaken_*_pending`. Calling this AFTER [`Self::poll_and_clear_awaken_hw`] guarantees that
-    /// either the hardware poll saw the bit or the subsequent `awaken_*_pending` load sees it.
-    pub(crate) fn wait_awaken_irq_idle(&self) {
-        core::sync::atomic::fence(Ordering::SeqCst);
-        let mut spins = 0u32;
-        while self.awaken_irq_inflight.load(Ordering::SeqCst) != 0 {
-            spin_then_sleep_pause(&mut spins);
+    /// Reads, W1C-clears, and flushes hardware Window/Core AWAKEN status under `DispIrqGuard`.
+    /// Trailing BAR0 readback ensures posted W1C writes drain on the `PDISP_FE` PRI hub before
+    /// `DispIrqGuard` drops, preventing concurrent `poll_and_clear_awaken_hw()` from re-observing
+    /// the same hardware edge.
+    #[inline]
+    fn ack_awaken_hw_locked(
+        mut read32: impl FnMut(u32) -> u32,
+        mut write32: impl FnMut(u32, u32),
+    ) -> (u32, bool) {
+        let mut win_out = 0u32;
+        let mut core_out = false;
+        let win = read32(PDISP_EVT_STAT_AWAKEN_WIN);
+        if win != 0 && win != u32::MAX {
+            write32(PDISP_EVT_STAT_AWAKEN_WIN, win);
+            win_out = win;
         }
+        let other = read32(PDISP_EVT_STAT_AWAKEN_OTHER);
+        if other != u32::MAX && (other & 1) != 0 {
+            write32(PDISP_EVT_STAT_AWAKEN_OTHER, 1);
+            core_out = true;
+        }
+        if core_out {
+            let _ = read32(PDISP_EVT_STAT_AWAKEN_OTHER);
+        } else if win_out != 0 {
+            let _ = read32(PDISP_EVT_STAT_AWAKEN_WIN);
+        }
+        (win_out, core_out)
     }
 
     #[inline]
@@ -930,6 +939,9 @@ impl Events {
             let other = read32(PDISP_EVT_STAT_AWAKEN_OTHER);
             if other != u32::MAX && (other & 1) != 0 {
                 write32(PDISP_EVT_STAT_AWAKEN_OTHER, 1);
+                // Flush posted BAR0 W1C before dropping `DispIrqGuard` so `ack_disp` cannot
+                // re-observe and double-latch the same Core AWAKEN edge.
+                let _ = read32(PDISP_EVT_STAT_AWAKEN_OTHER);
                 return true;
             }
         } else if win_inst < 32 {
@@ -937,20 +949,26 @@ impl Events {
             let win = read32(PDISP_EVT_STAT_AWAKEN_WIN);
             if win != u32::MAX && (win & bit) != 0 {
                 write32(PDISP_EVT_STAT_AWAKEN_WIN, bit);
+                // Flush posted BAR0 W1C before dropping `DispIrqGuard` so `ack_disp` cannot
+                // re-observe and double-latch the same Window AWAKEN edge.
+                let _ = read32(PDISP_EVT_STAT_AWAKEN_WIN);
                 return true;
             }
         }
         false
     }
 
-    /// Polls and W1C-clears one channel's hardware AWAKEN bit directly from BAR0
-    /// (`NV_PDISP_FE_EVT_STAT_AWAKEN_WIN` `0x611858` or `AWAKEN_OTHER` `0x61185c`).
+    /// Exclusively polls and W1C-clears one channel's hardware AWAKEN bit directly from BAR0
+    /// (`NV_PDISP_FE_EVT_STAT_AWAKEN_WIN` `0x611858` or `AWAKEN_OTHER` `0x61185c`) under
+    /// `DispIrqGuard`, serialized against hard-IRQ `ack_disp` so one hardware AWAKEN edge is
+    /// claimed either by `ack_disp` (into `awaken_*_pending`) or by this poll, never both.
     #[inline(never)]
     pub(crate) fn poll_and_clear_awaken_hw(&self, is_core: bool, win_inst: u32) -> bool {
         if self.pci.is_null() || self.sleep_quiesced.load(Ordering::Acquire) {
             return false;
         }
         let pci = self.pci;
+        let _disp_guard = DispIrqGuard::acquire(pci);
         Self::poll_and_clear_awaken_hw_with(
             is_core,
             win_inst,
@@ -1720,25 +1738,24 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         let disp_evt = rd(self.e.pci, PDISP_EVT_DISPATCH);
         if disp_evt != u32::MAX {
             if (disp_evt & PDISP_EVT_DISPATCH_AWAKEN_BIT) != 0 {
-                // Paired with `Events::wait_awaken_irq_idle` (`SeqCst` fence + wait): increment
-                // BEFORE reading/W1C-clearing hardware AWAKEN status and release AFTER latching
-                // `awaken_{win,core}_pending` so concurrent `nvRmApiFree` cannot miss an edge.
-                self.e.awaken_irq_inflight.fetch_add(1, Ordering::SeqCst);
-                let win = rd(self.e.pci, PDISP_EVT_STAT_AWAKEN_WIN);
-                if win != 0 && win != u32::MAX {
-                    wr(self.e.pci, PDISP_EVT_STAT_AWAKEN_WIN, win);
+                // Serialize hardware AWAKEN read/W1C/flush + software pending latch under
+                // `DispIrqGuard` (`raw_spin_lock_irqsave`) with `Events::poll_and_clear_awaken_hw`
+                // so a single hardware edge is claimed exclusively by either hard-IRQ or RM_FREE.
+                let _disp_guard = DispIrqGuard::acquire(self.e.pci);
+                let (win, core_hit) = Events::ack_awaken_hw_locked(
+                    |addr| rd(self.e.pci, addr),
+                    |addr, val| wr(self.e.pci, addr, val),
+                );
+                if win != 0 {
                     self.e.awaken_win_pending.fetch_or(win, Ordering::AcqRel);
                     handled_disp = true;
                     disp_rm_events = true;
                 }
-                let other = rd(self.e.pci, PDISP_EVT_STAT_AWAKEN_OTHER);
-                if other != u32::MAX && (other & 1) != 0 {
-                    wr(self.e.pci, PDISP_EVT_STAT_AWAKEN_OTHER, 1);
+                if core_hit {
                     self.e.awaken_core_pending.fetch_or(1, Ordering::AcqRel);
                     handled_disp = true;
                     disp_rm_events = true;
                 }
-                self.e.awaken_irq_inflight.fetch_sub(1, Ordering::Release);
             }
             if (disp_evt & PDISP_EVT_DISPATCH_WIN_SEM_BIT) != 0 {
                 let en_other = rd(self.e.pci, PDISP_EVT_EN_OTHER);
@@ -2607,7 +2624,6 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     vblank_pending_edges: [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize],
     awaken_win_pending: AtomicU32::new(0),
     awaken_core_pending: AtomicU32::new(0),
-    awaken_irq_inflight: AtomicU32::new(0),
     win_sem_pending: AtomicU32::new(0),
     rg_sem_pending: [const { AtomicU32::new(0) }; 4],
     hotplug_plug_pending: AtomicU32::new(0),
@@ -4606,32 +4622,153 @@ mod tests {
     }
 
     #[test]
-    fn wait_awaken_irq_idle_synchronizes_with_inflight_ack_disp_latch() {
+    fn ack_awaken_hw_and_poll_are_mutually_exclusive_under_disp_irq_guard() {
+        use core::cell::{Cell, RefCell};
+        use core::sync::atomic::AtomicU32 as Reg;
+        use std::sync::{Arc, Barrier};
+
+        // 1. Verify trailing BAR0 readback flush on both `ack_awaken_hw_locked` and
+        //    `poll_and_clear_awaken_hw_with` (W1C write strictly followed by readback).
+        let ops: RefCell<std::vec::Vec<(&'static str, u32, u32)>> =
+            RefCell::new(std::vec::Vec::new());
+        let win_reg = Cell::new(1u32 << 0);
+        let core_reg = Cell::new(1u32);
+        let (w, c) = Events::ack_awaken_hw_locked(
+            |addr| {
+                let v = match addr {
+                    PDISP_EVT_STAT_AWAKEN_WIN => win_reg.get(),
+                    PDISP_EVT_STAT_AWAKEN_OTHER => core_reg.get(),
+                    _ => 0,
+                };
+                ops.borrow_mut().push(("rd", addr, v));
+                v
+            },
+            |addr, val| {
+                ops.borrow_mut().push(("wr", addr, val));
+                if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                    win_reg.set(win_reg.get() & !val);
+                } else if addr == PDISP_EVT_STAT_AWAKEN_OTHER {
+                    core_reg.set(core_reg.get() & !val);
+                }
+            },
+        );
+        assert_eq!((w, c), (1, true));
+        assert_eq!(
+            ops.borrow().last().copied(),
+            Some(("rd", PDISP_EVT_STAT_AWAKEN_OTHER, 0))
+        );
+
+        ops.borrow_mut().clear();
+        let win_reg2 = Cell::new(1u32 << 2);
+        assert!(Events::poll_and_clear_awaken_hw_with(
+            false,
+            2,
+            |addr| {
+                let v = if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                    win_reg2.get()
+                } else {
+                    0
+                };
+                ops.borrow_mut().push(("rd", addr, v));
+                v
+            },
+            |addr, val| {
+                ops.borrow_mut().push(("wr", addr, val));
+                if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                    win_reg2.set(win_reg2.get() & !val);
+                }
+            },
+        ));
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("rd", PDISP_EVT_STAT_AWAKEN_WIN, 1 << 2),
+                ("wr", PDISP_EVT_STAT_AWAKEN_WIN, 1 << 2),
+                ("rd", PDISP_EVT_STAT_AWAKEN_WIN, 0),
+            ]
+        );
+
+        // 2. Under `DispIrqGuard`, concurrent `ack_disp` and `poll_and_clear_awaken_hw`
+        //    claim one hardware AWAKEN edge exclusively (never double-claimed, never lost),
+        //    and when `ack_disp` wins, `awaken_win_pending` is visible as soon as the poll returns.
         struct SyncEv(&'static Events);
-        // SAFETY: only atomic fields of `Events` are touched across test threads; `pci` is null.
+        // SAFETY: only atomic fields and `DispIrqGuard` (backed by a real pthread_mutex in
+        // tests/kernel-unit/ffi.c) are accessed across test threads; `pci` is never dereferenced.
         unsafe impl Send for SyncEv {}
         unsafe impl Sync for SyncEv {}
 
         let ev: &'static Events =
             std::boxed::Box::leak(std::boxed::Box::new(GSP_EVENT_EMPTY.into_inner()));
-        // Simulate hardirq `ack_disp` having entered the AWAKEN section and W1C-cleared HW
-        // before latching `awaken_win_pending`.
-        ev.awaken_irq_inflight.fetch_add(1, Ordering::SeqCst);
+        let hw_win = Arc::new(Reg::new(1u32 << 0));
+        let hw_core = Arc::new(Reg::new(1u32));
+        let dummy_pci = core::ptr::dangling_mut::<c_void>();
+
+        let entered_irq = Arc::new(Barrier::new(2));
+        let entered_irq_bg = Arc::clone(&entered_irq);
+        let hw_win_bg = Arc::clone(&hw_win);
+        let hw_core_bg = Arc::clone(&hw_core);
         let ev_bg = SyncEv(ev);
-        let waiter = std::thread::spawn(move || {
+
+        // Thread A simulates `ack_disp` holding `DispIrqGuard` across read+W1C+flush+latch.
+        let irq_thr = std::thread::spawn(move || {
             let ev_bg = ev_bg;
-            ev_bg.0.wait_awaken_irq_idle();
-            ev_bg.0.take_awaken_win_masked(1 << 0)
+            let _guard = DispIrqGuard::acquire(core::ptr::dangling_mut::<c_void>());
+            entered_irq_bg.wait();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let (win, core_hit) = Events::ack_awaken_hw_locked(
+                |addr| match addr {
+                    PDISP_EVT_STAT_AWAKEN_WIN => hw_win_bg.load(Ordering::Acquire),
+                    PDISP_EVT_STAT_AWAKEN_OTHER => hw_core_bg.load(Ordering::Acquire),
+                    _ => 0,
+                },
+                |addr, val| {
+                    if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                        hw_win_bg.fetch_and(!val, Ordering::AcqRel);
+                    } else if addr == PDISP_EVT_STAT_AWAKEN_OTHER {
+                        hw_core_bg.fetch_and(!val, Ordering::AcqRel);
+                    }
+                },
+            );
+            if win != 0 {
+                ev_bg.0.awaken_win_pending.fetch_or(win, Ordering::AcqRel);
+            }
+            if core_hit {
+                ev_bg.0.awaken_core_pending.fetch_or(1, Ordering::AcqRel);
+            }
+            (win, core_hit)
         });
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        assert!(
-            !waiter.is_finished(),
-            "wait_awaken_irq_idle must wait until in-flight ack_disp publishes pending bit"
-        );
-        ev.requeue_awaken_win(1 << 0);
-        ev.awaken_irq_inflight.fetch_sub(1, Ordering::Release);
-        assert_eq!(waiter.join().unwrap(), 1 << 0);
-        assert_eq!(ev.peek_awaken_win(), 0);
+
+        // Wait until `ack_disp` holds `DispIrqGuard`, then run the RM_FREE poll under the same guard.
+        entered_irq.wait();
+        let (poll_win, poll_core) = {
+            let _guard = DispIrqGuard::acquire(dummy_pci);
+            let pw = Events::poll_and_clear_awaken_hw_with(
+                false,
+                0,
+                |addr| if addr == PDISP_EVT_STAT_AWAKEN_WIN { hw_win.load(Ordering::Acquire) } else { 0 },
+                |addr, val| {
+                    if addr == PDISP_EVT_STAT_AWAKEN_WIN {
+                        hw_win.fetch_and(!val, Ordering::AcqRel);
+                    }
+                },
+            );
+            let pc = Events::poll_and_clear_awaken_hw_with(
+                true,
+                0,
+                |addr| if addr == PDISP_EVT_STAT_AWAKEN_OTHER { hw_core.load(Ordering::Acquire) } else { 0 },
+                |addr, val| {
+                    if addr == PDISP_EVT_STAT_AWAKEN_OTHER {
+                        hw_core.fetch_and(!val, Ordering::AcqRel);
+                    }
+                },
+            );
+            (pw, pc)
+        };
+        let (irq_win, irq_core) = irq_thr.join().unwrap();
+        assert_eq!((irq_win, irq_core), (1, true));
+        assert!(!poll_win && !poll_core, "RM_FREE poll must not double-claim edges already claimed by ack_disp");
+        assert_eq!(ev.take_awaken_win_masked(1 << 0), 1 << 0);
+        assert_eq!(ev.take_awaken_core(), 1);
     }
 
     #[test]

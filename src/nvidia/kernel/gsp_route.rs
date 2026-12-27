@@ -3705,6 +3705,7 @@ pub(crate) fn pre_for_file(
 ) -> Option<i32> {
     clear_pre_unmapped_dma();
     clear_flushed_disp_awaken();
+    clear_pending_disp_awaken_free();
     if escape == 0x29 && top.len() >= 16 {
         // NVOS00: hRoot, hObjectParent, hObjectOld, status
         let (client, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
@@ -3723,8 +3724,13 @@ pub(crate) fn pre_for_file(
                 wr(top, 12, st);
                 return Some(0);
             }
+            // Snapshot any display AWAKEN kernel callback before native `RM_FREE` deletes the
+            // event record, without deactivating `FAST_DISP_AWAKEN` or polling hardware yet.
+            // The actual flush and deactivation run inside `cancel_kernel_event()` only when
+            // native `RM_FREE` commits to destroying the event, so a refused free never creates
+            // a deactivation coverage gap or stages a duplicate callback for a retained listener.
             if client_owned && object != 0 {
-                flush_disp_awaken_on_free(node, owner, client, object);
+                snapshot_disp_awaken_free(node, owner, client, object);
             }
             if accepted {
                 unbind_ctxdmas_of(node, owner, client, object);
@@ -6755,6 +6761,7 @@ pub(crate) fn post(
     if value != 0 {
         node.abort_pending_post_dma_map(os, engine, 0, 0, false, true);
         clear_pre_unmapped_dma();
+        clear_pending_disp_awaken_free();
         return;
     }
     match escape {
@@ -6847,6 +6854,7 @@ pub(crate) fn post(
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             let st = rd(top, 12);
             if st != 0 {
+                clear_pending_disp_awaken_free();
                 // A retained root is the only case where this escape still has work: `free_client`
                 // keeps the `CLASS_ROOT` mirror when the firmware does not confirm the free, and a
                 // retry gets either `INVALID_OBJECT_HANDLE` (native object gone) or `INVALID_CLIENT`
@@ -6872,6 +6880,7 @@ pub(crate) fn post(
                 return;
             }
             if object == root {
+                clear_pending_disp_awaken_free();
                 // Authorize by the file that asked for this free, not by a mirror found by number.
                 // A retained mirror of another file can hold the same number, and taking its owner
                 // would run the firmware and scheduler cleanup for that other client while leaving
@@ -6885,6 +6894,9 @@ pub(crate) fn post(
                     wr(top, 12, st);
                 }
             } else {
+                // Native `RM_FREE` succeeded: clear any unconsumed display AWAKEN free snapshot
+                // (normal event frees already consumed and flushed it inside `cancel_kernel_event`).
+                clear_pending_disp_awaken_free();
                 if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
                     let st = err(r);
                     if st != 0 {
@@ -11681,6 +11693,12 @@ pub(crate) fn subdevice_of_for_gpu(client: u32, gpu: u32) -> Option<u32> {
 /// `_gpu`.
 #[inline(never)]
 pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
+    // When native `RM_FREE` commits to destroying a snapshotted display AWAKEN listener,
+    // flush any pending HW/SW/deferred/ring completion and atomically deactivate it in
+    // `FAST_DISP_AWAKEN` BEFORE cancellation discards queued entries.
+    if let Some(pending) = take_pending_disp_awaken_free_for(client, handle) {
+        flush_disp_awaken_on_free(pending);
+    }
     unpublish_fast_disp_awaken_event(gpu, client, handle);
     if gpu != 0 {
         crate::ga10x_events::SEMSURF_KCB.cancel_scoped(client, handle, Some(&[gpu]));
@@ -13832,9 +13850,42 @@ static FAST_DISP_AWAKEN_OVERFLOW: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static FAST_DISP_AWAKEN_HAS_NONFAST: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
-/// Protected by `nv_rs_rmapi_lock`: written in `pre(0x29)` (`flush_disp_awaken_on_free`),
+#[derive(Clone, Copy)]
+struct PendingDispAwakenFree {
+    gpu_id: u32,
+    client: u32,
+    object: u32,
+    is_core: bool,
+    src_inst: u32,
+    other_listener: bool,
+    cb: FlushedDispAwaken,
+}
+
+/// Protected by `nv_rs_rmapi_lock`: snapshotted in `pre(0x29)` before native `RM_FREE` deletes
+/// the event record, consumed in `cancel_kernel_event()` only when native `RM_FREE` commits,
+/// and cleared on refusal or exit in `post(0x29)`.
+static mut PENDING_DISP_AWAKEN_FREE: Option<PendingDispAwakenFree> = None;
+
+/// Protected by `nv_rs_rmapi_lock`: written in `cancel_kernel_event()` (`flush_disp_awaken_on_free`),
 /// taken by `modeset_op_locked` right before releasing `nv_rs_rmapi_lock`.
 static mut PENDING_FLUSHED_AWAKEN: Option<FlushedDispAwaken> = None;
+
+#[inline]
+fn clear_pending_disp_awaken_free() {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` (or serialized test guard), exclusively guarding
+    // `PENDING_DISP_AWAKEN_FREE`.
+    unsafe {
+        *core::ptr::addr_of_mut!(PENDING_DISP_AWAKEN_FREE) = None;
+    }
+}
+
+#[inline]
+fn take_pending_disp_awaken_free_for(client: u32, object: u32) -> Option<PendingDispAwakenFree> {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock` (or serialized test guard), exclusively guarding
+    // `PENDING_DISP_AWAKEN_FREE`.
+    let pending = unsafe { (*core::ptr::addr_of_mut!(PENDING_DISP_AWAKEN_FREE)).take() }?;
+    (pending.client == client && pending.object == object).then_some(pending)
+}
 
 #[inline]
 fn clear_flushed_disp_awaken() {
@@ -14221,21 +14272,10 @@ fn run_test_disp_awaken_flush_hook(gpu: u32, events: &crate::ga10x_events::Event
     }
 }
 
-/// Before `RM_FREE (0x29)` deletes a display Window/Core channel AWAKEN (`0x78`/`0x7e`,
-/// `notifyIndex == 0`) event on a GA10x+ GPU: keeps the retiring listener active in
-/// `FAST_DISP_AWAKEN` while polling hardware `0x611858`/`0x61185c` and synchronizing with
-/// any concurrent hard-IRQ `ack_disp` AWAKEN latch, then atomically under
-/// `FastSemSurfLockGuard` observes `awaken_{win,core}_pending` and deactivates this listener
-/// (preventing a concurrent `dispatch_fast_disp_awaken` for another listener on the same
-/// channel from stealing the pending bit behind this listener's back, while also avoiding
-/// double-delivery), waits for any in-flight fast invocation to return, and extracts any
-/// already-queued/deferred callback from `DEFERRED_KCBS` + `g.events().kcb` (waiting for
-/// any currently executing `kcb.dispatch()`). If an AWAKEN had already fired and was not
-/// claimed by fast dispatch on this listener's behalf, stages it in `PENDING_FLUSHED_AWAKEN`
-/// so `modeset_op_locked` invokes it synchronously outside all RM locks before `nvRmApiFree`
-/// returns to `nvidia-modeset.ko`.
+/// Snapshots a retiring display AWAKEN kernel callback in `pre(0x29)` without deactivating
+/// `FAST_DISP_AWAKEN` or polling hardware so a refused `RM_FREE` leaves delivery untouched.
 #[inline(never)]
-fn flush_disp_awaken_on_free(node: &Node, owner: u64, client: u32, object: u32) {
+fn snapshot_disp_awaken_free(node: &Node, owner: u64, client: u32, object: u32) {
     if owner != KERNEL_MODESET_OWNER || client == 0 || object == 0 || object == client {
         return;
     }
@@ -14258,13 +14298,6 @@ fn flush_disp_awaken_on_free(node: &Node, owner: u64, client: u32, object: u32) 
     let Some((is_core, src_inst)) = disp_awaken_channel(node, ev.gpu_id, client, ev.source) else {
         return;
     };
-    let Some(g) = ga10x::get(ev.gpu_id) else {
-        return;
-    };
-    let events = g.events();
-
-    // 1. Check whether another live event still listens for AWAKEN on the same channel so we
-    //    preserve the pending bit for it if so.
     let other_listener = node.classes.events.events.iter().flatten().any(|o| {
         if (o.client, o.handle) == (client, object)
             || o.gpu_id != ev.gpu_id
@@ -14274,17 +14307,60 @@ fn flush_disp_awaken_on_free(node: &Node, owner: u64, client: u32, object: u32) 
         }
         disp_awaken_channel(node, ev.gpu_id, o.client, o.source) == Some((is_core, src_inst))
     });
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_DISP_AWAKEN_FREE`.
+    unsafe {
+        *core::ptr::addr_of_mut!(PENDING_DISP_AWAKEN_FREE) = Some(PendingDispAwakenFree {
+            gpu_id: ev.gpu_id,
+            client,
+            object,
+            is_core,
+            src_inst,
+            other_listener,
+            cb: FlushedDispAwaken {
+                class: ev.class,
+                h_event: ev.handle,
+                callback_fn: ev.callback_fn,
+                callback_arg: ev.callback_arg,
+            },
+        });
+    }
+}
 
-    // 2. Poll hardware AWAKEN status directly (Case 0) and synchronize with any in-flight
-    //    hard-IRQ `ack_disp` latch BEFORE deactivating this listener in `FAST_DISP_AWAKEN`.
-    //    Keeping the retiring listener active here ensures any concurrent
-    //    `dispatch_fast_disp_awaken` that consumes a shared channel bit for `other_listener`
-    //    must also pin and invoke this listener.
+/// Flushes any pending AWAKEN notification for a confirmed-freed display AWAKEN (`0x78`/`0x7e`,
+/// `notifyIndex == 0`) event on a GA10x+ GPU when native `RM_FREE` commits (`cancel_kernel_event`):
+/// keeps the retiring listener active in `FAST_DISP_AWAKEN` while polling hardware
+/// `0x611858`/`0x61185c` under `DispIrqGuard` (exclusively serialized against hard-IRQ `ack_disp`),
+/// then atomically under `FastSemSurfLockGuard` observes `awaken_{win,core}_pending` and
+/// deactivates this listener, waits for any in-flight fast invocation to return, and extracts any
+/// already-queued/deferred callback from `DEFERRED_KCBS` + `g.events().kcb` (waiting for any
+/// currently executing `kcb.dispatch()`). If an AWAKEN had already fired and was not claimed by
+/// fast dispatch on this listener's behalf, stages it in `PENDING_FLUSHED_AWAKEN` so
+/// `modeset_op_locked` invokes it synchronously outside all RM locks before `nvRmApiFree` returns
+/// to `nvidia-modeset.ko`.
+#[inline(never)]
+fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
+    let PendingDispAwakenFree {
+        gpu_id,
+        client,
+        object,
+        is_core,
+        src_inst,
+        other_listener,
+        cb,
+    } = pending;
+    let Some(g) = ga10x::get(gpu_id) else {
+        return;
+    };
+    let events = g.events();
+
+    // 1. Exclusively poll hardware AWAKEN status under `DispIrqGuard` (Case 0) BEFORE
+    //    deactivating this listener in `FAST_DISP_AWAKEN`. `DispIrqGuard` + trailing BAR0
+    //    readback ensure one hardware edge is claimed either by hard-IRQ `ack_disp` (into
+    //    `awaken_*_pending`) or by this poll (`hw_fired = true`), never both.
     let hw_fired = events.poll_and_clear_awaken_hw(is_core, src_inst);
-    events.wait_awaken_irq_idle();
 
     #[cfg(test)]
-    run_test_disp_awaken_flush_hook(ev.gpu_id, events);
+    run_test_disp_awaken_flush_hook(gpu_id, events);
 
     // 3. Atomically under `FastSemSurfLockGuard` (serialized against `dispatch_fast_disp_awaken`):
     //    observe `awaken_{win,core}_pending` (Case A), deactivate this listener in
@@ -14312,7 +14388,7 @@ fn flush_disp_awaken_on_free(node: &Node, owner: u64, client: u32, object: u32) 
             fired = true;
         }
         let mask = deactivate_fast_disp_awaken_locked(&guard, |e| {
-            e.gpu == ev.gpu_id && e.client == client && e.handle == object
+            e.gpu == gpu_id && e.client == client && e.handle == object
         });
         if hw_fired && other_listener {
             if is_core {
@@ -14335,18 +14411,13 @@ fn flush_disp_awaken_on_free(node: &Node, owner: u64, client: u32, object: u32) 
 
     // 5. Extract any already-queued/deferred callback for `(gpu, client, object)` (Case B) and
     //    wait for any currently executing `kcb.dispatch()` invocation to finish.
-    let taken_deferred = take_deferred_kcb(ev.gpu_id, client, object);
-    let taken_ring = events.take_kernel_cb_and_sync(ev.gpu_id, client, object);
+    let taken_deferred = take_deferred_kcb(gpu_id, client, object);
+    let taken_ring = events.take_kernel_cb_and_sync(gpu_id, client, object);
 
     if (fired || taken_deferred.is_some() || taken_ring.is_some()) && !events.kcb_is_stopped() {
         // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_FLUSHED_AWAKEN`.
         unsafe {
-            *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = Some(FlushedDispAwaken {
-                class: ev.class,
-                h_event: ev.handle,
-                callback_fn: ev.callback_fn,
-                callback_arg: ev.callback_arg,
-            });
+            *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = Some(cb);
         }
     }
 }
@@ -33549,6 +33620,51 @@ mod tests {
                 dispatch_fast_disp_awaken(gpu, g.events());
                 assert_eq!(ctx_a3.count.load(Ordering::Acquire), 1);
                 assert_eq!(ctx_b.count.load(Ordering::Acquire), 4);
+
+                // === 5. Refused RM_FREE on a shared channel neither drops nor duplicates delivery ===
+                // Call `pre(0x29)` then simulate a refused native free (`st != 0`) -> `post(0x29)`:
+                // A3 stays published across `pre(0x29)`, no flushed callback is staged, and a
+                // concurrent `dispatch_fast_disp_awaken` delivers the shared bit ONCE to both A3 and B.
+                let mut refused_top = [0u8; 16];
+                wr(&mut refused_top, 0, client);
+                wr(&mut refused_top, 4, h_win0);
+                wr(&mut refused_top, 8, ev_a3);
+                g.events().requeue_awaken_win(1 << 0);
+                assert!(pre(
+                    &mut node,
+                    &mut engine,
+                    owner,
+                    true,
+                    escape::RM_FREE,
+                    &mut refused_top,
+                    &mut [],
+                    &mut [],
+                )
+                .is_none());
+                // Mid-free (before `post(0x29)`), A3 is still active in `FAST_DISP_AWAKEN` so
+                // fast dispatch delivers a shared completion to BOTH A3 and B (zero drop window).
+                dispatch_fast_disp_awaken(gpu, g.events());
+                assert_eq!(ctx_a3.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 5);
+                // Native free refuses with ST_INVALID_STATE; post(0x29) discards the snapshot
+                // without staging any duplicate flushed callback.
+                wr(&mut refused_top, 12, ST_INVALID_STATE);
+                post(
+                    &mut node,
+                    &mut os,
+                    &mut engine,
+                    escape::RM_FREE,
+                    &mut refused_top,
+                    &mut [],
+                    owner,
+                    0,
+                );
+                assert!(
+                    take_flushed_disp_awaken().is_none(),
+                    "refused RM_FREE must never stage a duplicate flushed callback"
+                );
+                assert_eq!(ctx_a3.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_b.count.load(Ordering::Acquire), 5);
 
                 // Clean up all remaining listeners and assert zero leaked INFLIGHT pins or slots.
                 assert_eq!(free_kernel_like_modeset(&mut node, client, h_win0, ev_a3), 0);
