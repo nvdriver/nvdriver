@@ -210,6 +210,14 @@ static int run_healthy_phase(const CudaApi *api, CUcontext ctx, uint32_t seed,
     return (*out_digest == expected_digest(NUM_WORDS, seed)) ? 1 : 0;
 }
 
+static void destroy_checked_ctx(const CudaApi *api, CUcontext ctx, int *ok, CUresult *rc) {
+    CUresult destroy_rc = api->cuCtxDestroy(ctx);
+    if (*ok && destroy_rc != CUDA_SUCCESS) {
+        *ok = 0;
+        *rc = destroy_rc;
+    }
+}
+
 static int run_phase3_child(void) {
     signal(SIGALRM, on_alarm);
     alarm(30);
@@ -237,11 +245,7 @@ static int run_phase3_child(void) {
     uint32_t digest = 0;
     CUresult phase_rc = CUDA_SUCCESS;
     int ok = run_healthy_phase(&api, ctx, PHASE3_SEED, &digest, &phase_rc);
-    CUresult destroy_rc = api.cuCtxDestroy(ctx);
-    if (ok && destroy_rc != CUDA_SUCCESS) {
-        ok = 0;
-        phase_rc = destroy_rc;
-    }
+    destroy_checked_ctx(&api, ctx, &ok, &phase_rc);
     alarm(0);
     printf("CHILD_PHASE3 ok=%d rc=%d digest=0x%08x\n", ok, phase_rc, digest);
     fflush(stdout);
@@ -333,11 +337,7 @@ int main(int argc, char **argv) {
     int same_proc_ok = 0;
     if (same_proc_create_rc == CUDA_SUCCESS) {
         same_proc_ok = run_healthy_phase(&api, ctx2, PHASE3_SEED, &same_proc_digest, &same_proc_run_rc);
-        CUresult destroy_ctx2_rc = api.cuCtxDestroy(ctx2);
-        if (same_proc_ok && destroy_ctx2_rc != CUDA_SUCCESS) {
-            same_proc_ok = 0;
-            same_proc_run_rc = destroy_ctx2_rc;
-        }
+        destroy_checked_ctx(&api, ctx2, &same_proc_ok, &same_proc_run_rc);
     }
 
     /* Phase 3B: Fresh-Process Recovery on same GPU if needed (or to verify cross-process) */

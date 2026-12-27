@@ -213,6 +213,9 @@ class CudaRcRecoveryParityTests(unittest.TestCase):
                 res = self._run_probe(extra_env={env_key: "719"})
                 self.assertEqual(res.returncode, 1)
                 self.assertIn("Phase 1 failed: rc=719", res.stderr)
+        res = self._run_probe(extra_env={"FAIL_PHASE1_FREE": "718", "FAIL_PHASE1_UNLOAD": "719"})
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("Phase 1 failed: rc=718", res.stderr)
 
     def test_ctx2_destroy_failure_marks_same_proc_failed_and_falls_back(self):
         res = self._run_probe(extra_env={"FAIL_CTX2_DESTROY": "719"})
