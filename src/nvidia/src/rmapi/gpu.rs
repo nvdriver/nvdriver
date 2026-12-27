@@ -3230,7 +3230,7 @@ pub struct GpuFacts {
     /// runtime worker started.
     pub power_cap_time_ns: u64,
     /// Cumulative board energy in millijoules integrated from the runtime worker's power readings
-    /// since the current worker started (`stock divergence SD-233`).
+    /// since the current worker started (`stock divergence SD-3278`).
     pub live_energy_mj: u64,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,

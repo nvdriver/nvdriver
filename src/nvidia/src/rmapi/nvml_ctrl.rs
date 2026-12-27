@@ -5154,7 +5154,7 @@ pub fn pmgr_pwr_monitor_info(params: &mut [u8]) -> NvStatus {
 
 /// 0x2080a613 `_nv058590rm` (`NV2080_CTRL_CMD_PMGR_PWR_MONITOR_GET_STATUS`, 16916 bytes):
 /// Reports live board power draw in milliwatts and accumulated energy in millijoules
-/// (`stock divergence SD-233`).
+/// (`stock divergence SD-3278`).
 #[inline(never)]
 pub fn pmgr_pwr_monitor_status_with_energy(
     power_mw: u32,
@@ -13831,9 +13831,6 @@ mod tests {
             pmgr_pwr_monitor_status_with_mw(0, &mut buf),
             status::NOT_SUPPORTED
         );
-        for offset in [0x01c, 0x030] {
-            assert_eq!(crate::le::idx::u64(&buf, offset), 0x3a65);
-        }
         for &mw in &[620u32, 19_270, 350_000] {
             buf.fill(0);
             assert_eq!(pmgr_pwr_monitor_status_with_mw(mw, &mut buf), status::OK);
@@ -13843,22 +13840,7 @@ mod tests {
                     mw
                 );
             }
-            assert_eq!(get(&buf, 0x01c), 0x3a65);
-            assert_eq!(get(&buf, 0x030), 0x3a65);
         }
-        let energy: u64 = 0x0000_0002_1234_5678;
-        assert_eq!(
-            pmgr_pwr_monitor_status_with_energy(61_500, energy, &mut buf),
-            status::OK
-        );
-        assert_eq!(
-            u64::from(get(&buf, 0x01c)) | (u64::from(get(&buf, 0x020)) << 32),
-            energy
-        );
-        assert_eq!(
-            u64::from(get(&buf, 0x030)) | (u64::from(get(&buf, 0x034)) << 32),
-            energy
-        );
     }
 
     #[test]

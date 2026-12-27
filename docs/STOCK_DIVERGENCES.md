@@ -4607,7 +4607,7 @@ Existing entries keep their original numbers.
   (`subdevice_control_tail`, comment `stock divergence SD-207`).
 - **Status:** open.
 
-### SD-233: GV100 energy counter (`0x2080a613`) integrates runtime worker power readings instead of reading PMU energy channels
+### SD-3278: GV100 energy counter (`0x2080a613`) integrates runtime worker power readings instead of reading PMU energy channels
 
 - **Stock:** `0x2080a613` (`_nv058590rm` `0x956080` -> `_nv051683rm` `0x955d50`) reads the PMU's
   power monitor status through the power-channel provider (call at `0x955e0e`).
@@ -4626,7 +4626,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`EnergyAccumulator`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
   (`pmgr_pwr_monitor_status_with_energy`), `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::live_energy_mj`),
   `src/nvidia/kernel/rmapi_node.rs` (`LIVE_ENERGY_MJ`, `add_live_energy_mj`, `reset_live_energy_mj`),
-  `src/nvidia/kernel/pmu_bringup.rs` (`runtime_init_tick_aux`, `on_tick`, comments `stock divergence SD-233`).
+  `src/nvidia/kernel/pmu_bringup.rs` (`runtime_init_tick_aux`, `on_tick`, comments `stock divergence SD-3278`).
 - **Status:** open.
 
 ## Open-module UVM environment

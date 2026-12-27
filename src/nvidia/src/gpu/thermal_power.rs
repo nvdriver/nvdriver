@@ -1013,7 +1013,7 @@ pub const fn is_valid_power_mw(mw: u32) -> bool {
 }
 
 /// Integrates periodic milliwatt power readings over monotonic nanosecond intervals into
-/// cumulative millijoules (`stock divergence SD-233`).
+/// cumulative millijoules (`stock divergence SD-3278`).
 ///
 /// Missing or out-of-range readings (`None`) never count as `0 W`: while readings are absent
 /// [`Self::record`] returns `0` without overwriting the last valid power sample. A valid reading

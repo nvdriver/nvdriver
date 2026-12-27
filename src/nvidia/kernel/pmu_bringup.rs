@@ -4755,7 +4755,7 @@ fn run_runtime_engines(
                                                 vbios_vf.map_or(0, |vf| vf.rated_gpc_mhz),
                                             ),
                                         );
-                                        // Integrate board energy from worker power readings (stock divergence SD-233).
+                                        // Integrate board energy from worker power readings (stock divergence SD-3278).
                                         crate::rmapi_node::add_live_energy_mj(
                                             this_gpu_id,
                                             tick_aux.energy.record(now_ns, hw_power_mw),
@@ -5296,7 +5296,7 @@ fn runtime_init_tick_aux(
     let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
     // Stock's sum is 0 after GPU init (stock divergence SD-136); ours starts with the governor.
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
-    // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-233).
+    // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
     crate::rmapi_node::reset_live_energy_mj(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),

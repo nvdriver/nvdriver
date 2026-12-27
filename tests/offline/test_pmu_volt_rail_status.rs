@@ -341,6 +341,7 @@ thread_local! {
     static HWMON_FAN: Cell<Option<(u32, u32, u32)>> = const { Cell::new(None) };
     static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
     static CLAMP_LOGS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
+    static ENERGY_MJ: Cell<u64> = const { Cell::new(0) };
     static VBIOS_LIMIT_OPS: RefCell<Vec<Option<(u32, u32, u32)>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -597,7 +598,9 @@ mod rmapi_node {
     }
     pub fn set_live_clock_state(_: u32, _: bool, _: u32) {}
     pub fn add_live_power_cap_time(_: u32, _: u64) {}
-    pub fn add_live_energy_mj(_: u32, _: u64) {}
+    pub fn add_live_energy_mj(_: u32, mj: u64) {
+        ENERGY_MJ.set(ENERGY_MJ.get() + mj);
+    }
     pub fn set_gpu_vbios_power_limits(_: u32, min: u32, def: u32, max: u32) {
         VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(Some((min, def, max))));
     }
@@ -3930,7 +3933,11 @@ const WRITERS: [Writer; 8] = [
     ("power limit with a reading", |io, run| {
         for mw in [400_000, 100_000] {
             io.copy_out_power = vec![(0, mw)];
+            seconds(io, run, 1);
+            let (from, before) = (clock::NS.get(), ENERGY_MJ.get());
             seconds(io, run, 10);
+            let due = (clock::NS.get() - from) / 1_000 * u64::from(mw) / 1_000_000;
+            assert!((ENERGY_MJ.get() - before).abs_diff(due) <= u64::from(mw) / 20, "{mw} mW"); // one fast tick
         }
     }),
     ("thermal step and its release", |io, run| {

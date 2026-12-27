@@ -10866,6 +10866,23 @@ fn clock_event_counters_have_the_power_capping_time() {
     }
 }
 
+/// The reply of `0x2080a613` has the accumulated energy of a GV100 at `+0x1c` and `+0x30`.
+#[test]
+fn power_monitor_status_has_the_gv100_energy() {
+    let mj: u64 = 0x0000_0002_1234_5678;
+    for (boot0, device, want) in [(0x1400_00a1, 0x1db5, mj), (0x1320_00a1, 0x1b38, 0x3a65)] {
+        let (st, reply) = subdevice_control_with(
+            boot0,
+            device,
+            |facts| (facts.live_power_mw, facts.live_energy_mj) = (61_500, mj),
+            CMD_PMGR_PWR_MONITOR_GET_STATUS,
+            std::vec![0u8; 16916],
+        );
+        let energy = |at| crate::le::u64(&reply, at);
+        assert_eq!((st, energy(0x1c), energy(0x30)), (0, want, want));
+    }
+}
+
 /// `0x2080_1322` (`FB_GET_OFFLINED_PAGES`) answers with the PBL entries the activation
 /// parsed, in stock `_nv057676rm`'s layout. The expected bytes are the stock Tesla P40
 /// capture of 580.196.11 (spamferkel, PR #1771 comment 7834856768), rendered there as the

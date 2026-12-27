@@ -1048,7 +1048,7 @@ static LIVE_POWER_CAP_NS: [core::sync::atomic::AtomicU64; 32] =
 static LIVE_HBM_CELSIUS: [core::sync::atomic::AtomicU32; 32] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 32];
 /// Cumulative board energy in mJ integrated from the runtime worker's power readings since the
-/// worker started (`stock divergence SD-233`), by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
+/// worker started (`stock divergence SD-3278`), by the slot of `LIVE_CLOCK_STATE_GPU_IDS`.
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_ENERGY_MJ: [core::sync::atomic::AtomicU64; 32] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 32];
@@ -1501,7 +1501,7 @@ pub(crate) fn reset_live_power_cap_time(gpu_id: u32) {
     });
 }
 
-/// Adds integrated board energy in mJ for `gpu_id` (`stock divergence SD-233`).
+/// Adds integrated board energy in mJ for `gpu_id` (`stock divergence SD-3278`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn add_live_energy_mj(gpu_id: u32, mj: u64) {
     if mj != 0 {
@@ -1515,7 +1515,7 @@ pub(crate) fn add_live_energy_mj(gpu_id: u32, mj: u64) {
     }
 }
 
-/// Resets integrated board energy to 0 when a new runtime worker starts (`stock divergence SD-233`).
+/// Resets integrated board energy to 0 when a new runtime worker starts (`stock divergence SD-3278`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reset_live_energy_mj(gpu_id: u32) {
     publish_live_state(gpu_id, |index| {
