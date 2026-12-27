@@ -1348,7 +1348,7 @@ mod tests {
     /// CodeRabbit on #566 (round 12): trimming the pool to the cap is not enough - a pool at `mem_max` with a record
     /// admitted against it leaves the driver side at `mem_max`, and the fresh page the record's map needs is refused
     /// all the same. The trim target is therefore `mem_max` minus the map charge, which is the arithmetic pinned here
-    /// (nv_rs_rmapi_pool_fit_memory_max on the C side).
+    /// (nv_rs_rmapi_alloc_pages_admit on the C side).
     #[test]
     fn a_pool_at_the_cap_leaves_no_room_for_a_records_map() {
         // 64 pages pooled against a cap of 64: the record takes its page from the pool and is admitted
