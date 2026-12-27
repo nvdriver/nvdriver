@@ -402,7 +402,7 @@ def check_disp_system_caps_unicorn(emu: Emulator) -> dict:
         [0, 0, 1, 1, 1, 0, 0, 1, 0, 1, 1],
     ]
     for vec in vectors:
-        for off, val in zip(offsets, vec, strict=True):
+        for off, val in zip(offsets, vec):  # noqa: B905 (Python 3.9)
             emu.wb(objdisp + off, val)
         emu.write(out_caps, b"\x00\x00")
         emu.call("_nv023264rm", 0, objdisp, out_caps, 0)
