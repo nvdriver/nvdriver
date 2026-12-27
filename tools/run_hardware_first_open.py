@@ -370,6 +370,16 @@ PRE_GSP_NOTES = {
     0x4c470004: "fecs_context_size", 0x4c470005: "firmware_records", 0x4c470006: "acr_mailbox0"}
 pre_gsp_failures = []
 architecture = report.get("architecture", {})
+# boot_gsp_rm logs the firmware family and stage 1 before its level-zero
+# EOPNOTSUPP. An earlier refusal can return the same errno without reaching it.
+gsp_family = arch_gate.gsp_firmware_family(architecture) if architecture.get("passed") else None
+if gsp_family is not None and arguments.bringup == 0 and not report.get("effective_runtime_engines"):
+    expected = [f"47530002 {gsp_family:08x}", "47530001 00000001"]
+    prefix = f"{bdf}: bringup note "
+    observed = [line.partition(prefix)[2].strip() for line in lines
+                if prefix + "47530002" in line or prefix + "47530001" in line]
+    if observed != expected:
+        arch_failure = f"GSP level 0: expected family and stage notes {expected}, got {observed}"
 hal_index = PRE_GSP_HAL.get((architecture.get("arch"), architecture.get("implementation")))
 if hal_index is not None:
     pre_gsp = report["pre_gsp_start"] = {}
