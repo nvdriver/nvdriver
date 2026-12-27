@@ -96,6 +96,8 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_kernel_archive.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_llvm_tools.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_hmm_adapter_copy_failure.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_hmm_migrate_gpu.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_pin_flags.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
@@ -129,6 +131,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_egl_device.py
 	cd $(ROOT) && python3 tests/vm/test_gpu_load_gate.py
 	cd $(ROOT) && python3 tests/vm/test_gsp_620_oracle.py
+	cd $(ROOT) && python3 tests/vm/test_guest_module_build.py
 	cd $(ROOT) && python3 tests/vm/test_initramfs_build.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_0x40_nvos02_flags.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_c67d_bounds.py
@@ -140,6 +143,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_image_size.py
 	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
 	cd $(ROOT) && python3 tests/vm/test_run_guest_report.py
 	cd $(ROOT) && python3 tests/vm/test_validate_guest_steps.py
@@ -148,6 +152,9 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_vram_scatter_granularity.py
 	cd $(ROOT) && python3 tests/vm/test_vulkan_selection.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
+	cd $(ROOT) && python3 tests/test_native_codegen_report.py
+	cd $(ROOT) && python3 tests/test_native_shader_receipt.py
+	cd $(ROOT) && python3 tests/test_oracle_coverage.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
 	cd $(ROOT) && python3 tests/p106/p106_inventory.py --self-test
@@ -158,7 +165,11 @@ check:
 	else \
 		echo "NOTE: skipping maintainer binary/header oracles (set NV_RS_ANALYSIS_ROOT to run 'make check-maintainer')"; \
 	fi
+# The Kepler 470 slot-map check needs the 470 nv-kernel.o_binary
+# (NV_RS_KEPLER_470_OBJECT); exit code 77 (SKIP) is accepted when that oracle is absent.
 check-maintainer:
+	cd $(ROOT) && test -f tools/generate_kepler_hal_slot_map.py
+	cd $(ROOT) && python3 tools/generate_kepler_hal_slot_map.py --check || test $$? -eq 77
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check
