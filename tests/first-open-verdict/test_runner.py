@@ -19,7 +19,7 @@ import gpu_binding
 
 class FirstOpenVerdict(unittest.TestCase):
     def exercise(self, runtime=False, bringup=0, open_errno=None, restore_error=False, inventory=True,
-                 stock_driver=True, python_executable=None, log='nvidia_rs inventory 000a00 140000a1\n',
+                 stock_driver=True, python_executable=None, log='nvidia_rs 0000:ee:00.0: inventory 000a00 140000a1\n',
                  failed_release=None):
         # No real child process, device open, sysfs access or file write is allowed.
         expected_python = python_executable or sys.executable
@@ -143,6 +143,21 @@ class FirstOpenVerdict(unittest.TestCase):
                        f'nvidia_rs 0000:ee:00.0: bringup note 47530002 {family:08x}\n'
                        'nvidia_rs 0000:ee:00.0: bringup note 47530001 00000001\n')
                 self.assertTrue(self.exercise(open_errno=errno.EOPNOTSUPP, log=log)['passed'])
+
+    def test_another_gpu_cannot_supply_the_inventory_or_mask_a_missing_stage(self):
+        other = 'nvidia_rs 0000:ef:00.0: inventory 000a00 140000a1\n'
+        target = 'nvidia_rs 0000:ee:00.0: inventory 000a00 19200000\n'
+        notes = ('nvidia_rs 0000:ee:00.0: bringup note 47530002 00000005\n'
+                 'nvidia_rs 0000:ee:00.0: bringup note 47530001 00000001\n')
+        for log in [other + notes, other + target]:
+            with self.subTest(log=log):
+                self.assertFalse(self.exercise(open_errno=errno.EOPNOTSUPP, log=log)['passed'])
+        mixed = other + target + notes.replace('ee:00.0', 'ef:00.0') + notes
+        report = self.exercise(open_errno=errno.EOPNOTSUPP, log=mixed)
+        self.assertTrue(report['passed'], report['error'])
+        self.assertEqual(report['inventory'], {'000a00': '19200000'})
+        self.assertEqual(report['bringup_notes'], ['47530002 00000005', '47530001 00000001'])
+        self.assertIsNone(report['inventory_after_bringup'])
 
     def test_gsp_inventory_rejects_unconfirmed_refusal(self):
         inventory = 'nvidia_rs 0000:ee:00.0: inventory 000a00 19200000\n'
