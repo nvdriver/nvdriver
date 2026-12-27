@@ -9417,7 +9417,7 @@ fn pmu_read_vf_status(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
     };
     // SAFETY: `memory` owns `RM_WINDOW_BYTES` zeroed bytes and nothing else refers to them.
     let out = unsafe { &mut *memory.pointer.cast::<[u8; vf::RM_WINDOW_BYTES]>().as_ptr() };
-    // The PMU reads the object mask from the header in the status surface (`0x17797`).
+    // GET_STATUS reads the header at 0x178ea and imports its mask at 0x17946..0x17949.
     if let Err(code) = pmu_stage_clk_group(
         io,
         ClkGroup::VfPoint,
