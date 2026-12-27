@@ -588,11 +588,12 @@ Existing entries keep their original numbers.
   makes it go away. Until this change XBAR, SYS and NVD ran at 1380, 1410 and 1350 MHz at every GPC clock. By their
   curves 1410 MHz SYS needs 812.5 to 843.75 mV on these three cards, and owners of other V100 PCIe cards reported wrong
   data with those clocks (#689, #1838, #2124). A card that draws more power than under stock at the same clock points
-  here too. Above 1290 MHz, PCI IDs `10de:1dba` (Quadro GV100) and `10de:1db4` (Tesla V100 PCIe 16 GB) require a
-  settled live PWM reading. This device-ID check also covers the TITAN V JHH Special Edition subsystem
-  (`10de:12eb` under `1dba`). The `Standard` open-loop curve caps the GPC target before fabric scaling.
-  Callers that use the separate workstation profile select it independently.
-- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`fabric_ndiv_for_gpc`, `vid_duty_for_ndiv`) and
+  here too. Above 1290 MHz, PCI IDs `10de:1dba` (Quadro GV100, including TITAN V JHH Special Edition subsystem
+  `10de:12eb`) and `10de:1db4` (Tesla V100 PCIe 16 GB) use settled PWM and the Standard curve before fabric
+  scaling. The workstation profile is selected independently. Failed-ramp recovery respects the applied target
+  and saved PWM ceiling. A settled ceiling below live GPC triggers descent in that thermal tick, including after
+  an ignored VID write. Unknown PWM cannot authorize a raise.
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`p0_live_rail_cap`, `fabric_ndiv_for_gpc`, `vid_duty_for_ndiv`) and
   `src/nvidia/src/gpu/pmu_volt.rs` (`target_volt_uv_for_ndiv`); comment `stock divergence SD-200` at `P0_XBAR_NDIV` and
   at the two voltage functions.
 - **Status:** open. Measured on the three cards (2026-12-25, one known-answer load after another, compared bit for

@@ -922,18 +922,6 @@ impl BoardClockCal {
         targets
     }
 
-    #[inline]
-    const fn rail_gpc_cap(self, rail_uv: u32) -> Option<u16> {
-        match classify_boot_rail_uv(rail_uv) {
-            RailCap::Unknown => None,
-            RailCap::Derated(cap) => Some(cap),
-            RailCap::Nominal => Some(match self.profile.max_gpc_ndiv_for_rail_uv(rail_uv) {
-                Some(cap) => cap,
-                None => BOOT_VOLT_MAX_GPC_NDIV,
-            }),
-        }
-    }
-
     /// Computes `[XBAR, NVD, SYS, GPC]` NAFLL NDIV targets for a caller-selected pre-quantized
     /// `requested` GPC NDIV backed by live rail voltage `uv`, converting the effective capped
     /// master NDIV `g` to its 1x grid level `floor(7500 * g / 1000)` MHz before frequency-domain
@@ -965,8 +953,13 @@ impl BoardClockCal {
         let Some(rail_uv) = uv else {
             return None;
         };
-        let Some(cap) = self.rail_gpc_cap(rail_uv) else {
-            return None;
+        let cap = match classify_boot_rail_uv(rail_uv) {
+            RailCap::Unknown => return None,
+            RailCap::Derated(cap) => cap,
+            RailCap::Nominal => match self.profile.max_gpc_ndiv_for_rail_uv(rail_uv) {
+                Some(cap) => cap,
+                None => BOOT_VOLT_MAX_GPC_NDIV,
+            },
         };
         let capped = if requested < cap { requested } else { cap };
         let g = if capped < MAX_SAFE_GPC_NDIV {
@@ -1005,29 +998,33 @@ fn p0_targets(target_gpc: u16, rail_cap: u16) -> [u16; 4] {
     [xbar, nvd, sys, gpc]
 }
 
+fn p0_curve_required(regs: &impl RegisterIo, ndiv: u16) -> bool {
+    ndiv > BOOT_VOLT_MAX_GPC_NDIV && matches!(regs.pci_device_id(), Some(0x1dba | 0x1db4))
+}
+
 /// Above the boot ceiling, qualify the live rail against our fixed-clock curve
 /// on Quadro GV100 and Tesla V100 PCIe 16 GB (stock divergence SD-200).
 fn p0_live_rail_cap(regs: &impl RegisterIo, pwm0: u32, pwm1: u32, target_ndiv: u16) -> RailCap {
-    if target_ndiv <= BOOT_VOLT_MAX_GPC_NDIV
-        || !matches!(regs.pci_device_id(), Some(0x1dba | 0x1db4))
-    {
+    if !p0_curve_required(regs, target_ndiv) {
         return classify_boot_rail_cap(pwm0, pwm1);
     }
-    let Some(reading) = pmu_volt::PwmVoltScale::STANDARD
+    pmu_volt::PwmVoltScale::STANDARD
         .decode_sample(pwm0, pwm1)
         .settled()
-    else {
-        return RailCap::Unknown;
-    };
-    BoardClockCal::STANDARD
-        .rail_gpc_cap(reading.rail_uv)
-        .map_or(RailCap::Unknown, RailCap::Derated)
+        .and_then(|sample| {
+            BoardClockCal::STANDARD.clock_targets(MAX_SAFE_GPC_NDIV, Some(sample.rail_uv))
+        })
+        .map_or(RailCap::Unknown, |[_, _, _, cap]| RailCap::Derated(cap))
 }
 
-fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
+fn read_p0_rail_cap(regs: &mut impl RegisterIo, target_ndiv: u16) -> RailCap {
     let pwm0 = rd(regs, VID0_PWM_0);
     let pwm1 = rd(regs, VID0_PWM_1);
-    match p0_live_rail_cap(regs, pwm0, pwm1, target_ndiv) {
+    p0_live_rail_cap(regs, pwm0, pwm1, target_ndiv)
+}
+
+fn rail_supports_ndiv(rail: RailCap, target_ndiv: u16) -> bool {
+    match rail {
         RailCap::Nominal => true,
         RailCap::Derated(cap) => target_ndiv <= cap,
         RailCap::Unknown => false,
@@ -1334,12 +1331,25 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     let [eff_xbar, eff_nvd, eff_sys] =
         [eff_xbar, eff_nvd, eff_sys].map(|ndiv| ndiv.min(fabric_cap));
 
+    // Bound immediate recovery by the accepted target and the PWM it would restore (SD-200).
+    let requested = target_gpc_ndiv.max(orig_ndiv[3]);
+    let rollback_ndiv = if p0_curve_required(regs, requested) {
+        let cap = match p0_live_rail_cap(regs, vid_pwm0, vid_pwm1, requested) {
+            RailCap::Derated(cap) => cap,
+            _ => MIN_SAFE_GPC_NDIV,
+        };
+        let limits = p0_targets(eff_gpc, cap);
+        let applied = [eff_xbar, eff_nvd, eff_sys, eff_gpc];
+        core::array::from_fn(|i| orig_ndiv[i].min(limits[i]).min(applied[i]))
+    } else {
+        orig_ndiv
+    };
     let saved = SavedP0State {
         vid_pwm0,
         vid_pwm1,
         ldiv0,
         ldiv1,
-        orig_ndiv,
+        orig_ndiv: rollback_ndiv,
         max_gpc_ndiv: eff_gpc,
         cur_gpc_ndiv: eff_gpc,
         cur_vid_duty: vid_duty_for_ndiv(eff_gpc),
@@ -1361,7 +1371,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     }
 
     P0BoostStatus::Boosted {
-        saved,
+        saved: SavedP0State { orig_ndiv, ..saved },
         gpc_from_khz: ndiv_to_khz(orig_ndiv[3]),
         gpc_to_khz: ndiv_to_khz(eff_gpc),
         xbar_to_khz: ndiv_to_khz(eff_xbar),
@@ -1416,11 +1426,10 @@ fn refresh_thermal_gpc(regs: &mut impl RegisterIo, state: &mut SavedP0State, low
     }
 }
 
-/// One thermal step. [`thermal_tick_gv100_p0`] checks the rail only in the VID registers, and only as far as
-/// 1290 MHz needs it. With PMU voltage control in use (`volt_raised`) this step therefore does not raise the
-/// clock when `rail_uv`, the rail that the PMU reported, is too low for a ceiling (`state.max_gpc_ndiv`) above
-/// that. Returns true when the clock stays below what the thermal tier allows: the caller then has to retune,
-/// which raises the rail first.
+/// One thermal step. [`thermal_tick_gv100_p0`] checks VID readback against the Standard curve above 1290 MHz
+/// on PCI IDs 1dba and 1db4. With PMU voltage control in use (`volt_raised`), the reported rail must also cover
+/// the requested ceiling above 1290 MHz. Returns true when the PMU rail holds the ceiling below the thermal target
+/// so the caller can retune and raise the rail first.
 pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
@@ -1472,9 +1481,17 @@ fn lower_thermal_rail<R: RegisterIo, D: FnMut(u32)>(
             delay_us(VR_SETTLE_US);
             duty
         }
-        VidWriteResult::Unchanged if live_rail_supports_ndiv(regs, ndiv) => duty,
+        VidWriteResult::Unchanged => {
+            let rail = read_p0_rail_cap(regs, ndiv);
+            if !rail_supports_ndiv(rail, ndiv) {
+                state.cur_vid_duty = VID_DUTY_UNKNOWN;
+                let _ = lower_thermal_on_readback(regs, state, ndiv, rail, delay_us);
+                return;
+            }
+            duty
+        }
         VidWriteResult::PreWriteFailed => state.cur_vid_duty,
-        VidWriteResult::Unchanged | VidWriteResult::PostWriteAmbiguous => VID_DUTY_UNKNOWN,
+        VidWriteResult::PostWriteAmbiguous => VID_DUTY_UNKNOWN,
     };
 }
 
@@ -1541,6 +1558,41 @@ pub fn sample_gv100_thermal_tier<R: RegisterIo>(
     state.tier
 }
 
+fn lower_thermal_clocks(
+    regs: &mut impl RegisterIo,
+    state: &mut SavedP0State,
+    from: u16,
+    target: u16,
+    delay_us: &mut impl FnMut(u32),
+) -> Option<bool> {
+    // A bad or unlocked follower does not stop the GPC descent.
+    let followed = lower_fabric(regs, target, delay_us);
+    state.fabric_pending = true;
+    if from < target || !ramp_single_gpc(regs, from, target, delay_us) {
+        refresh_thermal_gpc(regs, state, target, from);
+        return None;
+    }
+    state.cur_gpc_ndiv = target;
+    Some(followed)
+}
+
+fn lower_thermal_on_readback(
+    regs: &mut impl RegisterIo,
+    state: &mut SavedP0State,
+    from: u16,
+    rail: RailCap,
+    delay_us: &mut impl FnMut(u32),
+) -> Option<u16> {
+    if let RailCap::Derated(cap) = rail
+        && cap < from
+        && p0_curve_required(regs, from)
+    {
+        state.fabric_pending = !lower_thermal_clocks(regs, state, from, cap, delay_us)?;
+        return Some(cap);
+    }
+    None
+}
+
 /// 1 Hz dynamic thermal guard: reads on-die temperature from GV100 TSENSE
 /// (`0x20460`, matching stock `_nv059303rm`/`_nv059099rm`) with `0x20400` fallback
 /// via `NvTemp::from_control_sensors`, and smoothly adjusts GPC NAFLL & VID0
@@ -1564,6 +1616,16 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
     let live = ramp_ndiv(rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ))?;
+    // A known low rail enters the descent path before any VID retry.
+    let next_ndiv = if p0_curve_required(regs, live)
+        && let RailCap::Derated(cap) = read_p0_rail_cap(regs, live)
+        && cap < live
+    {
+        state.cur_vid_duty = VID_DUTY_UNKNOWN;
+        next_ndiv.min(cap)
+    } else {
+        next_ndiv
+    };
     if live < next_ndiv && state.cur_gpc_ndiv == next_ndiv {
         // A lower live request alone does not schedule a thermal raise.
         return None;
@@ -1578,14 +1640,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     }
 
     if next_ndiv < state.cur_gpc_ndiv || live > next_ndiv {
-        // A bad or unlocked follower does not stop the GPC descent.
-        let followed = lower_fabric(regs, next_ndiv, &mut delay_us);
-        state.fabric_pending = true;
-        if live < next_ndiv || !ramp_single_gpc(regs, live, next_ndiv, &mut delay_us) {
-            refresh_thermal_gpc(regs, state, next_ndiv, live);
-            return None;
-        }
-        state.cur_gpc_ndiv = next_ndiv;
+        let followed = lower_thermal_clocks(regs, state, live, next_ndiv, &mut delay_us)?;
         state.fabric_pending = !followed;
         if !volt_synced {
             lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
@@ -1609,9 +1664,12 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 }
             }
         }
-        if !live_rail_supports_ndiv(regs, next_ndiv) {
+        let rail = read_p0_rail_cap(regs, next_ndiv);
+        if !rail_supports_ndiv(rail, next_ndiv) {
             state.cur_vid_duty = VID_DUTY_UNKNOWN;
-            return None;
+            let cap = lower_thermal_on_readback(regs, state, live, rail, &mut delay_us)?;
+            state.tier = next_tier;
+            return Some((temp_c, ndiv_to_khz(cap)));
         }
         state.cur_vid_duty = next_duty;
         state.fabric_pending = true;
@@ -1632,7 +1690,8 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         state.fabric_pending = false;
     }
     state.tier = next_tier;
-    (tier_changed || live != next_ndiv).then_some((temp_c, ndiv_to_khz(next_ndiv)))
+    let applied = state.cur_gpc_ndiv;
+    (tier_changed || live != applied).then_some((temp_c, ndiv_to_khz(applied)))
 }
 
 /// Lowers any GV100 NAFLL domain currently above `saved.orig_ndiv` down to `saved.orig_ndiv`
@@ -1844,6 +1903,7 @@ mod tests {
         regs: BTreeMap<u32, u32>,
         fail_read: Option<u32>,
         device_id: Option<u16>,
+        pwm_samples: std::vec::IntoIter<u32>,
     }
 
     impl MockGv100 {
@@ -1864,6 +1924,7 @@ mod tests {
                 regs,
                 fail_read: None,
                 device_id: None,
+                pwm_samples: Default::default(),
             }
         }
     }
@@ -1872,6 +1933,11 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if self.fail_read == Some(offset) {
                 return Err(NvStatus(0x40));
+            }
+            if offset == VID0_PWM_1
+                && let Some(sample) = self.pwm_samples.next()
+            {
+                self.regs.insert(offset, sample);
             }
             Ok(*self.regs.get(&offset).unwrap_or(&0))
         }
@@ -5085,53 +5151,137 @@ mod tests {
         assert_eq!(saved.tier, ThermalTier::Full);
     }
 
+    fn expect_boost(regs: &mut impl RegisterIo, ndiv: u16) -> SavedP0State {
+        match boost_gv100_p0(regs, ndiv, |_| {}) {
+            P0BoostStatus::Boosted { saved, .. } => saved,
+            status => panic!("expected boost: {status:?}"),
+        }
+    }
+
     #[test]
     fn p0_step_three_caps_to_the_rail_after_an_ignored_vid_write() {
         for (device, rail_uv, target, expected) in [
             (0x1dba, 718_750, 190, 172),
             (0x1db4, 737_500, 190, 172),
             (0x1db4, 831_250, 190, 189),
-            (0x1dba, 837_500, 190, 190),
             (0x1dba, 687_500, 190, 142),
             (0x1db4, 718_750, 172, 172),
+            (0x1dba, 750_000, 173, 172),
             (0x1db6, 718_750, 190, 190),
         ] {
             let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
             gpu.0.device_id = Some(device);
+            gpu.set_rail(837_500);
+            expect_boost(&mut gpu, 190);
             gpu.set_rail(rail_uv);
-            let P0BoostStatus::Boosted { saved, .. } = boost_gv100_p0(&mut gpu, target, |_| {})
-            else {
-                panic!("expected a bounded boost");
-            };
+            let saved = expect_boost(&mut gpu, target);
             assert_eq!(saved.cur_gpc_ndiv, expected, "{device:x}, {rail_uv}");
-            assert_eq!(
-                requested(&mut gpu.0),
-                p0_targets(expected, u16::MAX).map(u32::from)
-            );
+            assert_eq!(saved.orig_ndiv, p0_targets(190, u16::MAX));
+            let expected = p0_targets(expected, u16::MAX).map(u32::from);
+            assert_eq!(requested(&mut gpu.0), expected);
+        }
+    }
+
+    #[test]
+    fn low_rail_rollback_keeps_requests_below_the_supported_ceiling() {
+        struct DropFinalStep(Written, bool);
+        impl RegisterIo for DropFinalStep {
+            fn pci_device_id(&self) -> Option<u16> {
+                self.0.pci_device_id()
+            }
+            fn read32(&mut self, addr: u32) -> Result<u32, NvStatus> {
+                self.0.read32(addr)
+            }
+            fn write32(&mut self, addr: u32, word: u32) -> Result<(), NvStatus> {
+                if self.1 && matches!(addr, VID0_PWM_0 | VID0_PWM_1) {
+                    return Ok(());
+                }
+                if self.1
+                    && addr == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ
+                    && ramp_ndiv(word) == Some(172)
+                {
+                    self.1 = false;
+                    return Err(NvStatus(0x40));
+                }
+                self.0.write32(addr, word)
+            }
+        }
+        let mut gpu = DropFinalStep(Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0), false);
+        gpu.0 .0.device_id = Some(0x1db4);
+        expect_boost(&mut gpu, 190);
+        gpu.0 .0.regs.insert(VID0_PWM_1, 0x46);
+        gpu.0 .1.clear();
+        gpu.1 = true;
+        let failed = boost_gv100_p0(&mut gpu, 190, |_| {});
+        assert_eq!(failed, P0BoostStatus::NafllNotReady(NAFLL_GPC));
+        assert_eq!(requested(&mut gpu.0 .0), [163, 154, 159, 172]);
+        let mut previous = p0_targets(190, u16::MAX);
+        let requests = NAFLLS.map(|base| base + NAFLL_OFF_SW_FREQ_REQ);
+        for (addr, word) in gpu.0 .1 {
+            if let Some(i) = requests.iter().position(|&reg| reg == addr) {
+                let ndiv = ramp_ndiv(word).unwrap();
+                assert!(ndiv <= previous[i], "domain {i} rebounded to {ndiv}");
+                previous[i] = ndiv;
+            }
         }
     }
 
     #[test]
     fn p0_fabric_retry_checks_live_rail_even_with_cached_duty() {
-        for (duty, supported) in [(0x46, false), (0x56 | VID_PWM_TRIGGER, false), (0x56, true)] {
+        for (duty, expected, pending) in [
+            (0x46, [74, 154, 159, 172], false),
+            (0x56 | VID_PWM_TRIGGER, [74, 171, 176, 190], true),
+            (0x56, [180, 171, 176, 190], false),
+        ] {
             let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
             gpu.0.device_id = Some(0x1dba);
-            let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 190, |_| {})
-            else {
-                panic!("expected boost");
-            };
+            let mut saved = expect_boost(&mut gpu, 190);
             let xbar = NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ;
             gpu.0.regs.insert(xbar, 0x3020_04ac);
             gpu.0.regs.insert(VID0_PWM_1, duty);
             saved.fabric_pending = true;
-            gpu.1.clear();
             let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
-            assert_eq!(
-                gpu.1.iter().any(|&(addr, _)| addr == xbar),
-                supported,
-                "{duty:#x}"
-            );
-            assert_eq!(saved.fabric_pending, !supported);
+            assert_eq!(requested(&mut gpu.0), expected, "{duty:#x}");
+            assert_eq!(saved.fabric_pending, pending);
+            if duty == 0x46 {
+                gpu.2 = VID0_PWM_1;
+                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                assert_eq!(requested(&mut gpu.0), expected, "refused VID retry");
+                gpu.2 = 0;
+                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                assert_eq!(requested(&mut gpu.0), [180, 171, 176, 190]);
+            }
+        }
+    }
+
+    #[test]
+    fn thermal_descent_uses_late_settled_pwm() {
+        let duty = vid_duty_for_ndiv(184);
+        let pending = VID_PWM_TRIGGER | 0x43;
+        let retry = &[pending, pending, 0x43, 0x43][..];
+        let safe = [163, 154, 159, 172];
+        for (id, live, temp, cached, samples) in [
+            (0x1dba, 190, 38, 0x56, &[pending, 0x43][..]),
+            (0x1db4, 184, 38, duty, &[duty, duty, duty, 0x43, 0x43][..]),
+            (0x1dba, 190, 38, VID_DUTY_UNKNOWN, retry),
+            (0x1db4, 190, 38, VID_DUTY_UNKNOWN, retry),
+            (0x1dba, 190, 76, 0x56, &[0x56, 0x56, 0x43, 0x43][..]),
+        ] {
+            let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+            gpu.0.device_id = Some(id);
+            gpu.set_rail(300_000 + 6_250 * vid_duty_for_ndiv(live));
+            let mut saved = expect_boost(&mut gpu, live);
+            saved.max_gpc_ndiv = 190;
+            saved.fabric_pending = live == 190;
+            gpu.0.regs.insert(THERM_TEMP_C, temp);
+            if cached == VID_DUTY_UNKNOWN {
+                saved.sync_after_failed_boost(&mut gpu);
+            }
+            gpu.0.pwm_samples = Vec::from(samples).into_iter();
+            let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(requested(&mut gpu.0), safe, "{id:x}, {temp}, {cached:#x}");
+            assert_eq!(saved.cur_gpc_ndiv, 172);
+            assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
         }
     }
 
