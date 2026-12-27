@@ -3800,6 +3800,7 @@ Existing entries keep their original numbers.
   writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
   accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
   Unreadable `PGRAPH_INTR` consumes one pass without ACK (stock `_nv032696rm:0x65c86a–0x65c89c` reads `0x400100` and ACKs bit 6); quiet PMC at the drain cap remains eligible.
+  Initial drain and quiesced refresh keep stall sources masked until locked owner or recovery arms enable the healthy active mask (preserving PGRAPH when PFIFO is quarantined, or PFIFO with a deferred PGRAPH rebuild retry after six failed PGRAPH captures unless PFIFO or masking fails), and a refused stall arm attempts to clear the affected stall enables.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
   would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).

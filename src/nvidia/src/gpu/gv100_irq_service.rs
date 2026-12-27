@@ -1201,6 +1201,8 @@ pub struct ServiceOutcome {
     pub sw_methods_serviced: u32,
     /// A drain stopped before observing zero or acknowledged an unhandled trap.
     pub pgraph_incomplete: bool,
+    /// The latest attempt failed to capture or clear a PGRAPH exception.
+    pub pgraph_exception_failed: bool,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
     /// `true` when `pgraph_exception_detail` was populated from a TPC exception summary.
@@ -1620,7 +1622,7 @@ impl StormGuardedServicer {
                     }
                     sink.record(summary, xid);
                 }
-                clear_res?;
+                clear_res.inspect_err(|_| outcome.pgraph_exception_failed = true)?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
             if other != 0 {
@@ -1678,6 +1680,7 @@ impl StormGuardedServicer {
         sink: &mut impl FatalFaultSink,
         reenable: bool,
     ) -> Result<(), NvStatus> {
+        outcome.pgraph_exception_failed = false;
         let mut pfifo_deferred_for_batch = false;
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
             // Bounded 2-pass drain so a late PFIFO arrival right after the first

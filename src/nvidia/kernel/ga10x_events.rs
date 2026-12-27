@@ -2949,29 +2949,36 @@ unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
 
 unsafe extern "C" fn gv100_unmask(ctx: *mut c_void) -> i32 {
     // SAFETY: both GV100 owners bind this callback with a live Gv100 context.
-    unsafe { gv100_unmask_mode(ctx, true) }
+    unsafe { gv100_unmask_mode(ctx, true, false) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn gv100_unmask_locked(ctx: *mut c_void) -> i32 {
+    // SAFETY: the adapter verified the bound GV100 callback and holds `owner->top_lock`.
+    unsafe { gv100_unmask_mode(ctx, true, true) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" fn gv100_unmask_preserving_pfifo(ctx: *mut c_void) -> i32 {
-    // SAFETY: the adapter verified the bound GV100 callback.
-    unsafe { gv100_unmask_mode(ctx, false) }
+    // SAFETY: the adapter verified the bound GV100 callback and holds `owner->top_lock`.
+    unsafe { gv100_unmask_mode(ctx, false, true) }
 }
 
 /// # Safety
 /// The caller must hold the live IRQ owner through this arm.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn rearm_preserving_gv100_nonstall(irq: *mut c_void) -> i32 {
+pub(crate) unsafe fn arm_gv100_owner(irq: *mut c_void, preserve: bool) -> i32 {
+    let u = if preserve { gv100_unmask_preserving_pfifo } else { gv100_unmask_locked };
     // SAFETY: the caller holds the owner and the adapter verifies its bound callback.
-    unsafe { nv_rs_irq_arm_with(irq, gv100_unmask, gv100_unmask_preserving_pfifo) }
+    unsafe { nv_rs_irq_arm_with(irq, gv100_unmask, u) }
 }
 
-unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
+unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool, top_locked: bool) -> i32 {
     // SAFETY: both GV100 owners bind a static Gv100. The chained stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let mut rc = match e.inner {
-            Some(_) if !owner_arm && e.inner_is_live_irq => {
+            Some(_) if top_locked && e.inner_is_live_irq => {
                 crate::rmapi_engine::live_irq_unmask_under_top_lock(e.inner_ctx)
             }
             Some(inner) => (inner.unmask)(e.inner_ctx),
