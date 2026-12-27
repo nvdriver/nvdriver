@@ -2619,6 +2619,11 @@ struct Gv100 {
     /// nvdriver's own callbacks and their context (`live_pci_irq` on); `inner_ctx` null = ours alone.
     inner: Option<IrqCallbacks>,
     inner_ctx: *mut c_void,
+    /// True when `inner` is `rmapi_engine::LIVE_IRQ_OPS`, so temporary rearm
+    /// (`nv_rs_irq_arm_with` with `owner->top_lock` already held) dispatches
+    /// directly to `live_irq_unmask_under_top_lock` without function-pointer
+    /// address comparisons.
+    inner_is_live_irq: bool,
     inner_woke: AtomicBool,
     gpu: AtomicU32,
     mask: AtomicU32,
@@ -2644,6 +2649,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     owner: core::ptr::null_mut(),
     inner: None,
     inner_ctx: core::ptr::null_mut(),
+    inner_is_live_irq: false,
     inner_woke: AtomicBool::new(false),
     gpu: AtomicU32::new(0),
     mask: AtomicU32::new(0),
@@ -2965,8 +2971,8 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let mut rc = match e.inner {
-            Some(inner) if !owner_arm => {
-                crate::rmapi_engine::unmask_chained_under_top_lock(inner.unmask, e.inner_ctx)
+            Some(_) if !owner_arm && e.inner_is_live_irq => {
+                crate::rmapi_engine::live_irq_unmask_under_top_lock(e.inner_ctx)
             }
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
@@ -3099,6 +3105,7 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
         e.owner = core::ptr::null_mut();
         e.inner = None;
         e.inner_ctx = core::ptr::null_mut();
+        e.inner_is_live_irq = false;
         e.inner_woke.store(false, Ordering::Relaxed);
         e.gpu.store(0, Ordering::Relaxed);
         e.mask.store(0, Ordering::Relaxed);
@@ -3122,7 +3129,10 @@ pub(crate) unsafe fn gv100_chain(
     gpu: u32,
     inner: &'static IrqCallbacks,
     inner_ctx: *mut c_void,
+    inner_is_live_irq: bool,
 ) -> i32 {
+    // SAFETY: Caller holds RM API lock, `owner` and `pci` are live handles, and
+    // `inner`/`inner_ctx` stay valid until `gv100_owner_closed` retires `owner`.
     unsafe {
         if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
@@ -3133,6 +3143,7 @@ pub(crate) unsafe fn gv100_chain(
         e.owner = owner;
         e.inner = Some(*inner);
         e.inner_ctx = inner_ctx;
+        e.inner_is_live_irq = inner_is_live_irq;
         let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
         ga10x_gsp::note(
             pci,
@@ -3149,6 +3160,7 @@ pub(crate) unsafe fn gv100_chain(
 /// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` off: our callbacks alone on the GPU's cold IRQ owner, armed.
 #[inline(never)]
 pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32) -> i32 {
+    // SAFETY: Caller holds RM API lock and `owner`/`pci` are live handles until close.
     unsafe {
         if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
             return EINVAL;
@@ -3159,6 +3171,7 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         e.owner = owner;
         e.inner = None;
         e.inner_ctx = core::ptr::null_mut();
+        e.inner_is_live_irq = false;
         let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
         if rc == 0 || rc == -16 {
             rc = nv_rs_irq_arm(owner);

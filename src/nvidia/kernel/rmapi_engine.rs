@@ -1427,32 +1427,22 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
     irq.unmask_inner(false)
 }
 
-/// Invokes a chained inner `unmask` callback from `nv_rs_irq_arm_with` while
-/// `owner->transition` and `owner->top_lock` are already held.
-///
-/// When the chained inner callback is `live_irq_unmask`, routes directly to
-/// `LiveIrqContext::unmask_inner(true)` to avoid both recursive `owner->top_lock`
+/// Unmasks a chained `LiveIrqContext` directly from `nv_rs_irq_arm_with` ->
+/// `gv100_unmask_preserving_pfifo` while `owner->transition` (quiescent) and
+/// `owner->top_lock` are already held, avoiding recursive `owner->top_lock`
 /// acquisition and `top_lock -> state_lock` lock-order inversion.
 ///
 /// # Safety
 /// Caller must hold `owner->transition` (with the owner quiescent) and
-/// `owner->top_lock`, and `ctx` must be the valid callback context paired with
-/// `unmask_fn`.
-pub(crate) unsafe fn unmask_chained_under_top_lock(
-    unmask_fn: unsafe extern "C" fn(*mut c_void) -> i32,
-    ctx: *mut c_void,
-) -> i32 {
-    if core::ptr::fn_addr_eq(unmask_fn, live_irq_unmask as unsafe extern "C" fn(*mut c_void) -> i32) {
-        if ctx.is_null() {
-            return -22;
-        }
-        // SAFETY: `ctx` points to a `'static` entry in `LIVE_IRQ_CONTEXTS`.
-        let irq = unsafe { &*ctx.cast::<LiveIrqContext>() };
-        irq.unmask_inner(true)
-    } else {
-        // SAFETY: Caller guarantees `unmask_fn` and `ctx` are a valid chained callback pair.
-        unsafe { unmask_fn(ctx) }
+/// `owner->top_lock`, and `ctx` must be null or a `'static` `LiveIrqContext`
+/// bound with `LIVE_IRQ_OPS`.
+pub(crate) unsafe fn live_irq_unmask_under_top_lock(ctx: *mut c_void) -> i32 {
+    if ctx.is_null() {
+        return -22;
     }
+    // SAFETY: `ctx` points to a `'static` entry in `LIVE_IRQ_CONTEXTS`.
+    let irq = unsafe { &*ctx.cast::<LiveIrqContext>() };
+    irq.unmask_inner(true)
 }
 
 unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
@@ -2967,6 +2957,7 @@ impl LiveEngine {
                             self.gpu_id,
                             &LIVE_IRQ_OPS,
                             ctx_ptr,
+                            true,
                         )
                     }
                 }
@@ -17251,7 +17242,7 @@ mod tests {
                 if let Some(stall) = stall {
                     Self::set_stall_service(stall, mock.pci(), PFIFO_INTR_0_CHANNEL_INTR);
                     let ctx = core::ptr::from_ref(stall).cast_mut().cast();
-                    assert_eq!(crate::ga10x_events::gv100_chain(Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx), 0);
+                    assert_eq!(crate::ga10x_events::gv100_chain(Self::OWNER, mock.pci(), 7, &LIVE_IRQ_OPS, ctx, true), 0);
                     assert_eq!(nv_rs_irq_arm(Self::OWNER), 0);
                 } else {
                     assert_eq!(crate::ga10x_events::gv100_alone(Self::OWNER, mock.pci(), 7), 0);

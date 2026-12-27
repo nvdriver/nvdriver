@@ -378,6 +378,36 @@ impl LinuxIrq {
             .expect("deferred cold IRQ slot must be available for test registration")
     }
 
+    /// Shared slot-reservation, raw-pointer validation, and `LiveIrqOwner`
+    /// construction for `prepare` and `prepare_cold_pci`.
+    /// # Safety
+    /// Caller upholds `prepare` / `prepare_cold_pci`'s `# Safety` contract and
+    /// guarantees `prepare_fn` writes a newly owned `struct nv_rs_irq *` on `0`.
+    unsafe fn finish_prepare(
+        pci: &LinuxPci,
+        prepare_fn: impl FnOnce(*mut *mut c_void) -> i32,
+    ) -> Result<Self, i32> {
+        #[cfg(nv_rs_edu_guest)]
+        let _ = pci;
+        #[cfg(not(nv_rs_edu_guest))]
+        let reserved = ReservedDeferredSlot::try_claim(pci.lease_pointer()).ok_or(-16)?;
+        let mut raw = core::ptr::null_mut();
+        let status = prepare_fn(&mut raw);
+        if status != 0 {
+            return Err(status);
+        }
+        let raw = NonNull::new(raw).ok_or(-5)?;
+        Ok(Self {
+            owner: Some(LiveIrqOwner {
+                raw,
+                #[cfg(not(nv_rs_edu_guest))]
+                pci: pci.lease_pointer(),
+                #[cfg(not(nv_rs_edu_guest))]
+                reserved_slot: reserved.into_index(),
+            }),
+        })
+    }
+
     /// # Safety
     /// The callback context and callback code must belong to this module and
     /// remain valid for its entire lifetime, including leaked registrations if
@@ -398,29 +428,15 @@ impl LinuxIrq {
         // SAFETY: Caller upholds `LinuxIrq::prepare`'s `# Safety` contract; `raw`
         // out-pointer is valid on stack and `pci` lease stays live across the call.
         unsafe {
-            #[cfg(not(nv_rs_edu_guest))]
-            let reserved = ReservedDeferredSlot::try_claim(pci.lease_pointer()).ok_or(-16)?;
-            let mut raw = core::ptr::null_mut();
-            let status = nv_rs_irq_prepare(
-                pci.lease_pointer(),
-                allowed,
-                max,
-                ops,
-                context.as_ptr(),
-                &mut raw,
-            );
-            if status != 0 {
-                return Err(status);
-            }
-            let raw = NonNull::new(raw).ok_or(-5)?;
-            Ok(Self {
-                owner: Some(LiveIrqOwner {
+            Self::finish_prepare(pci, |raw| {
+                nv_rs_irq_prepare(
+                    pci.lease_pointer(),
+                    allowed,
+                    max,
+                    ops,
+                    context.as_ptr(),
                     raw,
-                    #[cfg(not(nv_rs_edu_guest))]
-                    pci: pci.lease_pointer(),
-                    #[cfg(not(nv_rs_edu_guest))]
-                    reserved_slot: reserved.into_index(),
-                }),
+                )
             })
         }
     }
@@ -437,31 +453,17 @@ impl LinuxIrq {
         // SAFETY: Caller upholds `LinuxIrq::prepare_cold_pci`'s `# Safety` contract;
         // `raw` out-pointer is valid on stack and `pci` lease stays live across the call.
         unsafe {
-            #[cfg(not(nv_rs_edu_guest))]
-            let reserved = ReservedDeferredSlot::try_claim(pci.lease_pointer()).ok_or(-16)?;
-            let mut raw = core::ptr::null_mut();
-            let status = nv_rs_irq_prepare_cold_pci(
-                pci.lease_pointer(),
-                policy.msi_config,
-                policy.admitted_msix_vectors,
-                policy.msi_capable,
-                policy.legacy_irq_present,
-                ops,
-                context.as_ptr(),
-                &mut raw,
-            );
-            if status != 0 {
-                return Err(status);
-            }
-            let raw = NonNull::new(raw).ok_or(-5)?;
-            Ok(Self {
-                owner: Some(LiveIrqOwner {
+            Self::finish_prepare(pci, |raw| {
+                nv_rs_irq_prepare_cold_pci(
+                    pci.lease_pointer(),
+                    policy.msi_config,
+                    policy.admitted_msix_vectors,
+                    policy.msi_capable,
+                    policy.legacy_irq_present,
+                    ops,
+                    context.as_ptr(),
                     raw,
-                    #[cfg(not(nv_rs_edu_guest))]
-                    pci: pci.lease_pointer(),
-                    #[cfg(not(nv_rs_edu_guest))]
-                    reserved_slot: reserved.into_index(),
-                }),
+                )
             })
         }
     }
