@@ -574,7 +574,8 @@ Existing entries keep their original numbers.
   once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
   lowers the GPC without it or its own lock. Ramp steps check the request before and after each write. A failed descent
   records the live fixed request when readable for the next tick. Startup and the once-a-second retune confirm the
-  resulting GPC request before marking it applied. The driver's own write of the PWM lowers the rail
+  resulting GPC request before marking it applied. Until a lower retune is confirmed, thermal recovery uses the
+  lower ceiling and leaves the rail as it is. The driver's own write of the PWM lowers the rail
   only when all four are locked and low enough for it. The voltage constants are 750 mV up to 1290 MHz, 837.5 mV at
   1425 MHz and 900 mV from 1530 MHz on, with straight lines between, for the request to the PMU
   and for the driver's own write of the rail's PWM. They lie above stock: on a Tesla V100-SXM2 32 GB stock had 725 mV at

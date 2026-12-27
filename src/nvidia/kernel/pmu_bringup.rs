@@ -4581,6 +4581,13 @@ fn run_runtime_engines(
                                                 boot_volt_cap,
                                             )
                                             .0;
+                                            // SD-200: recovery must obey a pending lower request
+                                            // without applying its voltage before confirmation.
+                                            let pending_descent = p0_state.boost_dirty
+                                                && new_gpc != 0 && new_gpc < saved_max;
+                                            if pending_descent {
+                                                eff_max = eff_max.min(new_gpc);
+                                            }
                                             // A failed power read while idle lowered only this cap.
                                             eff_max = eff_max.min(
                                                 tick_aux.power_cap_gov.ceiling(effective_pl_mw),
@@ -4594,6 +4601,7 @@ fn run_runtime_engines(
                                                     st,
                                                     volt_raised,
                                                     tick_aux.live_volt_uv,
+                                                    pending_descent,
                                                     // SAFETY: a busy wait has no memory-safety precondition.
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 );
