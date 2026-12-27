@@ -11,12 +11,14 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group, termination_as_exit  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 RUSTC_VERSION_TIMEOUT = 30
@@ -432,32 +434,8 @@ def publish_latest_pointer(cache_root: Path, dir_name: str) -> None:
 
 
 def _run_rustc(cmd: list[str], *, cwd: Path, timeout: int = RUSTC_BUILD_TIMEOUT) -> None:
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        stdout=sys.stderr,
-        start_new_session=True,
-    )
-    try:
-        rc = proc.wait(timeout=timeout)
-    except BaseException:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        if proc.poll() is None:
-            proc.wait()
-        raise
-    if rc != 0:
-        raise subprocess.CalledProcessError(rc, cmd)
+    with termination_as_exit():
+        run_process_group(cmd, cwd=cwd, stdout=sys.stderr, timeout=timeout, check=True)
 
 
 def build_rlibs(cache_root: Path, rustc: Path, rustc_version: str) -> Path:
