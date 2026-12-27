@@ -16,10 +16,12 @@ import json
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gmc_facts import checkout  # noqa: E402
@@ -29,31 +31,7 @@ PROBE_TIMEOUT = 30
 
 
 def _run_bounded(cmd: list[str], *, timeout: int, check: bool = False) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.communicate(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        raise
-    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-    if check and result.returncode != 0:
-        raise subprocess.CalledProcessError(result.returncode, cmd, output=stdout, stderr=stderr)
-    return result
+    return run_process_group(cmd, timeout=timeout, check=check, capture_output=True, text=True)
 
 ROOT = Path(__file__).resolve().parents[1]
 # chip name -> PMC_BOOT_42 architecture | implementation: the known identities, which a class database recorded
