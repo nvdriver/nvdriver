@@ -214,6 +214,7 @@ impl<const N: usize> ArchitectureRegistry<N> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
 
