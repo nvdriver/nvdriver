@@ -7,8 +7,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from _process_group import run_process_group
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEB_DIR = REPO_ROOT / "packaging/debian"
@@ -16,7 +20,17 @@ SUBPROCESS_TIMEOUT = 120
 
 
 def _run(cmd: list[str], *, check: bool = False, **kwargs: object) -> subprocess.CompletedProcess[object]:
-    return subprocess.run(cmd, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+    return run_process_group(cmd, check=check, timeout=SUBPROCESS_TIMEOUT, **kwargs)
+
+
+class ProcessGroupRunnerTests(unittest.TestCase):
+    def test_runner_uses_group_cleanup(self):
+        argv = ["unused"]
+        with patch.object(sys.modules[__name__], "run_process_group") as runner:
+            result = _run(argv, check=True, capture_output=True)
+        runner.assert_called_once_with(argv, check=True, timeout=SUBPROCESS_TIMEOUT,
+                                       capture_output=True)
+        self.assertIs(result, runner.return_value)
 
 
 def _parse_kv_file(text: str) -> dict[str, str]:
