@@ -512,6 +512,19 @@ MOCK_HEADERS: dict[str, str] = {
             int cancel_work_calls;
             bool run_reap_on_flush;
             int live_dma_maps;
+            struct {
+                bool used;
+                struct device *dev;
+                dma_addr_t addr;
+                size_t size;
+                int dir;
+            } stream_maps[64];
+            int live_hmm_dma_maps;
+            struct {
+                bool used;
+                void *dev;
+                u64 dma;
+            } hmm_maps[64];
 
             /* Fault poll / worker mocks */
             int replayable_calls;
@@ -985,6 +998,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.total_mm_users == 0);
         assert(M.live_allocs == 0);
         assert(M.live_dma_maps == 0);
+        assert(M.live_hmm_dma_maps == 0);
     }
 
     /* ---- Lock primitives ---- */
@@ -1245,18 +1259,43 @@ MOCK_SUPPORT_C = textwrap.dedent(
     dma_addr_t dma_map_page(struct device *dev, struct page *page,
                             size_t offset, size_t size, int dir)
     {
-        (void)dev; (void)page; (void)offset; (void)size; (void)dir;
+        (void)page; (void)offset;
         M.dma_map_calls++;
         if (M.fail_dma_map)
             return ~0ULL;
-        M.live_dma_maps++;
         dma_addr_t d = M.next_dma_addr;
         M.next_dma_addr += PAGE_SIZE;
+        bool stored = false;
+        for (size_t i = 0; i < ARRAY_SIZE(M.stream_maps); i++) {
+            if (!M.stream_maps[i].used) {
+                M.stream_maps[i].used = true;
+                M.stream_maps[i].dev = dev;
+                M.stream_maps[i].addr = d;
+                M.stream_maps[i].size = size;
+                M.stream_maps[i].dir = dir;
+                stored = true;
+                break;
+            }
+        }
+        assert(stored);
+        M.live_dma_maps++;
         return d;
     }
     void dma_unmap_page(struct device *dev, dma_addr_t addr, size_t size, int dir)
     {
-        (void)dev; (void)addr; (void)size; (void)dir;
+        bool found = false;
+        for (size_t i = 0; i < ARRAY_SIZE(M.stream_maps); i++) {
+            if (M.stream_maps[i].used &&
+                M.stream_maps[i].dev == dev &&
+                M.stream_maps[i].addr == addr &&
+                M.stream_maps[i].size == size &&
+                M.stream_maps[i].dir == dir) {
+                M.stream_maps[i].used = false;
+                found = true;
+                break;
+            }
+        }
+        assert(found);
         assert(M.live_dma_maps > 0);
         M.live_dma_maps--;
         M.dma_unmap_calls++;
@@ -2059,14 +2098,39 @@ MOCK_SUPPORT_C = textwrap.dedent(
     {
         (void)hmm_pfn;
         M.hmm_dma_map_calls++;
-        *dev_out = (gpu_id < ARRAY_SIZE(M.gpu_dev_map)) ? M.gpu_dev_map[gpu_id] : NULL;
+        void *dev = (gpu_id < ARRAY_SIZE(M.gpu_dev_map)) ? M.gpu_dev_map[gpu_id] : NULL;
+        *dev_out = dev;
         u64 d = M.next_dma_addr;
         M.next_dma_addr += PAGE_SIZE;
+        bool stored = false;
+        for (size_t i = 0; i < ARRAY_SIZE(M.hmm_maps); i++) {
+            if (!M.hmm_maps[i].used) {
+                M.hmm_maps[i].used = true;
+                M.hmm_maps[i].dev = dev;
+                M.hmm_maps[i].dma = d;
+                stored = true;
+                break;
+            }
+        }
+        assert(stored);
+        M.live_hmm_dma_maps++;
         return d;
     }
     void nv_rs_hmm_dma_unmap(void *dev, u64 dma)
     {
-        (void)dev; (void)dma;
+        bool found = false;
+        for (size_t i = 0; i < ARRAY_SIZE(M.hmm_maps); i++) {
+            if (M.hmm_maps[i].used &&
+                M.hmm_maps[i].dev == dev &&
+                M.hmm_maps[i].dma == dma) {
+                M.hmm_maps[i].used = false;
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+        assert(M.live_hmm_dma_maps > 0);
+        M.live_hmm_dma_maps--;
         M.hmm_dma_unmap_calls++;
     }
     bool nv_rs_uvm_hmm_clear_pte(const struct nv_rs_hmm_pte_slot *slot, u32 gpu_id)
