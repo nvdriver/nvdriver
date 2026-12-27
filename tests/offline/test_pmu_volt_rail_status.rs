@@ -2568,19 +2568,27 @@ fn pre_park_gate_fails_active_fan_on_recorded_halt_and_keeps_passive_fallback() 
                 io.state.transport.borrow_mut().mark_falcon_halted();
             }
             assert_eq!(pmu_fan_startup_pmu_alive(io), expect_ok, "{name}");
-            let got = bar1_pre_park_gate(Ok(()), io, &ask_fan);
+            let got = bar1_pre_park_gate(Ok(()), io, &runtime_pmu_fan_on_active);
             assert_eq!(got, if expect_ok { Ok(()) } else { Err(-5) }, "{name}");
             // An already-failed activate_runtime error is preserved without running on_active.
             assert_eq!(bar1_pre_park_gate(Err(-12), io, &|_| panic!("must not run")), Err(-12), "{name}");
         });
     }
-    // The fan query right before it is the first to see the halt.
-    for halt in [false, true] {
-        with_running_fan(|io| {
-            io.halt_on_fan_status = halt;
-            assert_eq!(bar1_pre_park_gate(Ok(()), io, &ask_fan), if halt { Err(-5) } else { Ok(()) });
-        });
-    }
+    with_running_fan(|io| {
+        io.sync_pwm = true;
+        io.set_synced_uv(693_750);
+        let mut run = started(io, 750_000);
+        let posts = io.posts.len();
+        assert_eq!(bar1_pre_park_gate(Ok(()), io, &runtime_pmu_fan_on_active), Ok(()));
+        assert_eq!(io.posts.len(), posts);
+        let cooler = live_fan::COOLER.get().unwrap();
+        assert_eq!(live_fan::SAMPLE.get(), Some((None, Err(pmu_fbq::TIMEOUT))));
+        tick_once(io, &mut run);
+        assert_eq!(fan_queries(io), 1);
+        let (pwm, status) = live_fan::SAMPLE.get().unwrap();
+        assert_eq!((pwm, status.unwrap().rpm_curr), (Some(0x4c8b), 0x469));
+        assert_eq!(live_fan::COOLER.get(), Some(cooler));
+    });
 }
 
 #[test]

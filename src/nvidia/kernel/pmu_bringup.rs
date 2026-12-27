@@ -3201,20 +3201,6 @@ fn run_runtime_engines(
                                 let hbm_ecc =
                                     // SAFETY: startup has seeded the separate history for this hold.
                                     unsafe { (*io.parts.persist.as_ptr()).hbm_ecc.assume_init_mut() };
-                                let ask_fan = |registers: &mut LockedGpuRegisters| {
-                                    // SAFETY: only this worker uses `Parts`, which outlives the
-                                    // runtime, and no other borrow is live where this is called.
-                                    let parts = unsafe { &mut *parts_ptr };
-                                    let mut pio = PmuIo { registers, parts };
-                                    // A query without its full time could end as an open request, which
-                                    // stops the power reads (SD-186).
-                                    if !pmu_tick_is_short(&mut pio) {
-                                        runtime_pmu_fan_status(&mut pio);
-                                    }
-                                    // At the start, a halt that this query or an earlier step has seen fails the
-                                    // open (stock divergence SD-185).
-                                    pmu_fan_startup_pmu_alive(&pio)
-                                };
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
@@ -5087,7 +5073,20 @@ fn run_runtime_engines(
                                         // reset or an HSHUB update waits 5 s for this thread.
                                         let budget = level_guard::Budget::lasting(tick_start_ns, TICK_PMU_US);
                                         set_parts_budget(parts_ptr, Some(budget));
-                                        ask_fan(regs);
+                                        {
+                                            let mut pio = PmuIo {
+                                                registers: &mut *regs,
+                                                // SAFETY: only this worker uses `Parts`, which outlives
+                                                // the runtime. No other borrow is live here, and this one
+                                                // ends with the block.
+                                                parts: unsafe { &mut *parts_ptr },
+                                            };
+                                            // A query without its full time could end as an open request,
+                                            // which stops the power reads (SD-186).
+                                            if !pmu_tick_is_short(&mut pio) {
+                                                runtime_pmu_fan_status(&mut pio);
+                                            }
+                                        }
                                         // The query can find the PMU halted.
                                         clear_pmu_volt_if_transport_failed(
                                             parts_ptr,
@@ -5118,6 +5117,13 @@ fn run_runtime_engines(
                                     runtime_result,
                                 );
                                 if ce_ready {
+                                    let on_active = |registers: &mut LockedGpuRegisters| {
+                                        // SAFETY: only this worker uses `Parts`, which outlives the
+                                        // runtime, and no other borrow is live where this is called.
+                                        let parts = unsafe { &mut *parts_ptr };
+                                        let mut pio = PmuIo { registers, parts };
+                                        runtime_pmu_fan_on_active(&mut pio)
+                                    };
                                     *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
                                         plan,
@@ -5127,7 +5133,7 @@ fn run_runtime_engines(
                                         nvlink_ready,
                                         &loaded.golden,
                                         &mut on_gr_reset,
-                                        &ask_fan,
+                                        &on_active,
                                         &mut on_tick,
                                         &mut on_hshub_update,
                                     );
@@ -8341,11 +8347,32 @@ fn show_fan_in_hwmon(gpu_id: u32, cooler: Option<gv100_pmu_tables::Gv100FanCoole
     unsafe { nv_rs_hwmon_update_fan(gpu_id, mask, pwm, rpm) };
 }
 
+/// Publish the cooler and a pending status before the opener can see them (stock divergence SD-187).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_fan_on_active(io: &mut PmuIo<'_, '_>) -> bool {
+    if !pmu_fan_startup_pmu_alive(io) {
+        return false;
+    }
+    if let Some(fan) = field!(io, fan).as_ref() {
+        // SAFETY: the locked registers provide a live PCI token.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+        let generation = crate::rmapi_node::live_fan::live_fan_generation(gpu_id);
+        publish_fan_to_rm(gpu_id, generation, fan, Err(pmu_fbq::TIMEOUT.0));
+    }
+    true
+}
+
 /// Publishes a cooler and its latest result after successful fan control and runtime activation.
 #[cfg(not(nv_rs_edu_guest))]
-fn publish_fan_to_rm(gpu_id: u32, fan: &FanSession, status: Result<gv100_pmu_tables::Gv100FanCoolerStatus, u32>) {
+fn publish_fan_to_rm(
+    gpu_id: u32,
+    generation: Option<u32>,
+    fan: &FanSession,
+    status: Result<gv100_pmu_tables::Gv100FanCoolerStatus, u32>,
+) {
     use crate::rmapi_node::live_fan;
-    let (Some(report), Some(generation)) = (fan.report, live_fan::live_fan_generation(gpu_id)) else {
+    let (Some(report), Some(generation)) = (fan.report, generation) else {
         return;
     };
     // Stock returns what its query returned. Our own codes have no RM meaning, and a reply that
@@ -8372,9 +8399,10 @@ fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
     };
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let generation = crate::rmapi_node::live_fan::live_fan_generation(gpu_id);
     let status = pmu_fan_cooler_status(io, gpu_id, &fan);
     show_fan_in_hwmon(gpu_id, status.ok());
-    publish_fan_to_rm(gpu_id, &fan, status);
+    publish_fan_to_rm(gpu_id, generation, &fan, status);
     if fan.status.map(Result::err) != Some(status.err()) {
         let (rpm, pwm) = status.map_or((0, 0), |cooler| (cooler.rpm, cooler.pwm_requested));
         // SAFETY: the logger consumes only scalar values.

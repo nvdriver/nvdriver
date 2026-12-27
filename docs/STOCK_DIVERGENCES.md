@@ -3139,8 +3139,8 @@ Existing entries keep their original numbers.
 - **For the control `0x2080852f`:** a client gets the last answer. After a failed query it gets that query's status, as
   stock gives its own. Codes that only this driver has become 0x65 (still no answer to an earlier request) or 0x40.
   After an answer was dropped for its age it gets 0x65 too; `nvidia-smi` shows `ERR!` (`Unknown Error` in `-q`) for
-  0x65 or 0x40, whereas `v100_fan_control=0` or a passive board shows `N/A` (SD-145). The first query runs before the
-  first open returns, so that a client finds an answer together with the cooler.
+  0x65 or 0x40, whereas `v100_fan_control=0` or a passive board shows `N/A` (SD-145). At first open, the cooler is
+  visible and its speed is pending (0x65) until the worker's first query, which runs on a tick outside the RM mutex.
 - **Stricter than stock:** a reply that is not complete and clean gives no speed (SD-28); stock takes the row if the
   status is 0. A row whose type is not the one that was set gives none either; stock copies the type byte unchecked
   (`0x464a0a`). A reply with a bad checksum or unexpected message number gives back the queue slot but keeps the fan
