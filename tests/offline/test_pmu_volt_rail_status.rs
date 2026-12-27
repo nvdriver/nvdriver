@@ -6008,7 +6008,6 @@ fn second_open_on_650mv_idle_rail_caps_all_domains_at_floor() {
             assert!([NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].iter().all(|b| ((io2.registers.clocks[&(b + NAFLL_OFF_SW_FREQ_REQ)] >> 4) as u16 & 0x1ff) <= 74));
         }
         runtime_case(718_750, |io| {
-            // Loading voltage groups cannot seed a boot limit from a pending duty.
             io.registers.pwm1.set(0x8000_0043);
             assert_without_bar2_or_posts(io, |io| runtime_pmu_volt_load(io, None), (0x80, 0x80), 0);
             assert_eq!(*io.state.volt_groups_loaded.borrow(), None);
@@ -6047,6 +6046,7 @@ fn halted_pmu_tick_lowers_pending_pwm_and_keeps_the_cap() {
     for (duty, cap) in [(0x8000_0038, 74), (0x8000_003b, 74), (0x3b, 124)] {
         runtime_case(718_750, |io| {
             let mut run = started(io, 750_000);
+            ask(|asked| asked.power_limit_mw = 0);
             assert_eq!((run.volt_raised, io.registers.gpc_ndiv()), (true, 172));
             io.state.transport.borrow_mut().mark_falcon_halted();
             let posts = io.set_rpcs.len();

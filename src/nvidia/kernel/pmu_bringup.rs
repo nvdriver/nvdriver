@@ -3095,7 +3095,7 @@ fn run_runtime_engines(
                                 //    PMGR timeout cannot poison VOLT's shared FBQ transport. If
                                 //    PMU VOLT load or the mandatory pre-SET `VOLT_RAIL`
                                 //    `GET_STATUS` gate fails, falls back safely to the boot-rail
-                                //    GPC cap; an unverified rail uses the clock floor.
+                                //    GPC cap, using the floor if unverified (stock divergence SD-47).
                                 let boot_volt_cap = read_startup_boot_volt_cap(io.registers);
                                 // SAFETY: `nv_rs_v100_p0_volt_uv` takes no argument and only reads a
                                 // load-time module parameter.
@@ -3286,6 +3286,7 @@ fn run_runtime_engines(
                                         }
                                         #[cfg(not(nv_rs_edu_guest))]
                                         if transport_has_failed(parts_ptr) {
+                                            // stock divergence SD-47: Active retunes only lower this cap.
                                             let hw_cap = wake_pwm_fallback_cap(regs, boot_volt_cap, 0)
                                                 .unwrap_or(nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV);
                                             tick_aux.wake_fallback_cap = tick_aux.wake_fallback_cap.min(hw_cap);
@@ -7911,7 +7912,6 @@ fn pmu_read_vid_pwm(regs: &mut LockedGpuRegisters) -> Option<(u32, u32)> {
     None
 }
 
-// stock divergence SD-47: Without settled boot PWM, start at the safe clock floor.
 #[inline(never)]
 fn read_startup_boot_volt_cap(regs: &mut LockedGpuRegisters) -> u16 {
     use nv_rs_core::gpu::gv100_p0_boost::{boot_volt_max_gpc_ndiv, classify_boot_rail_uv, RailCap};
