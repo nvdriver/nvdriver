@@ -9404,10 +9404,7 @@ fn runtime_pmu_clk_load_groups(io: &mut PmuIo<'_, '_>) {
     let mut status = 0u32;
     for group in groups {
         status = pmu_send_clk_group(io, gpu_id, group);
-        if status != 0 || field!(io, transport).has_failed() {
-            if status == 0 {
-                status = 0x207;
-            }
+        if status != 0 {
             break;
         }
         done += 1;
@@ -9476,12 +9473,12 @@ fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
     *field!(io, budget) = None;
     let mut rpc = nv_rs_core::gpu::pmu_vfe::build_gv100_vfe_load_rpc(true);
     let load_st = pmu_exec_clean_rpc(io, gpu_id, &mut rpc);
-    let (st, detail) = if load_st != 0 || field!(io, transport).has_failed() {
-        (if load_st != 0 { load_st } else { 0x207 }, 0)
+    let (st, detail) = if load_st != 0 {
+        (load_st, 0)
     } else {
         pmu_read_vf_status(io, gpu_id)
     };
-    *field!(io, perf_loaded) = st == 0 && !field!(io, transport).has_failed();
+    *field!(io, perf_loaded) = st == 0;
     *field!(io, budget) = saved_budget;
     // SAFETY: the logger consumes only scalar diagnostic values.
     unsafe { nv_rs_pmu_power_log(gpu_id, 27, 3, st, detail) };
