@@ -1070,6 +1070,10 @@ struct nv_rs_kms_head_state {
 	 * before this driver. */
 	bool hw_win_off;
 	bool hw_win_off_unconfirmed; /* sent, but not seen to take effect: the window may still show the old surface */
+	bool hw_win_latch_valid;     /* latest Window submit has verifiable ARMED surface values */
+	u32  hw_win_latch_hi;        /* expected ARMED SURF_HI_ISO0 on C9+ (0 on pre-C9) */
+	u32  hw_win_latch_lo;        /* expected ARMED SURF_LO_ISO0 (C9+) or OFFSET_ISO0 (pre-C9) */
+	bool hw_core_latch_pending;  /* Core cursor/modeset update kicked; verify Core idle before release */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -6269,6 +6273,11 @@ static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, vo
 	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
 	hs->hw_win_off = win_off;
 	hs->hw_win_off_unconfirmed = win_off;
+	if (win_off) {
+		hs->hw_win_latch_valid = true;
+		hs->hw_win_latch_hi = 0U;
+		hs->hw_win_latch_lo = 0U;
+	}
 }
 
 /* Turns the window of a head off before the core detaches the head, as stock does (580.178.04 nvkms-evo.c
@@ -10422,6 +10431,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			hs->hw_active = false;
 			hs->hw_detach_pending = false;
 			hs->hw_disable_cleanup_pending = true;
+			hs->hw_core_latch_pending = false;
+			hs->hw_win_latch_valid = hs->hw_win_off;
 		} else {
 			/* Retry unresolved audio cleanup independently of Core detach. */
 			kms_audio_disable_head(dev, hs, false);
@@ -10881,6 +10892,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_UPDATE, 0x1U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+		hs->hw_core_latch_pending = true;
 		if (hdmi_aux_held) {
 			kms_hdmi_unlock_aux(dev, commit->dpy_id);
 			hdmi_aux_held = false;
@@ -10941,6 +10953,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 					NVDISP_CORE_UPDATE, 0x1U);
 			nvdisp_pb_kickoff(core_ctrl, dev->core_put);
+			hs->hw_core_latch_pending = true;
 			hs->hw_cursor_handle_id = cur_handle_id;
 			hs->hw_cursor_w = commit->cursor_w;
 		}
@@ -10970,10 +10983,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			 (commit->fb_width & 0xffffU);
 		bool is_bl = surf.is_block_linear;
 		bool is_vid = commit->primary_mem ? (commit->primary_mem->is_vidmem != 0) : false;
+		bool win_surf_written = false;
+		u32 win_latch_hi = 0U, win_latch_lo = 0U;
 		u32 storage;
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
 
+		hs->hw_win_latch_valid = false;
 		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0.
 		 * Video memory offset 0 is a valid address. */
 		if (dev->caps.window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL)
@@ -11004,6 +11020,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					NVDISP_WIN_SET_SURF_HI_ISO0, (u32)(addr >> 32));
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_SURF_LO_ISO0, lo);
+			win_latch_hi = (u32)(addr >> 32);
+			win_latch_lo = lo;
+			win_surf_written = true;
 		} else if (commit->primary_mem && commit->primary_mem->rm_ctxdma_handle != 0) {
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_CTX_DMA_ISO0,
@@ -11011,6 +11030,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
 					NVDISP_WIN_SET_OFFSET_ISO0,
 					(u32)(commit->fb_offset >> 8));
+			win_latch_hi = 0U;
+			win_latch_lo = (u32)(commit->fb_offset >> 8);
+			win_surf_written = true;
 		} else {
 			/* Pre-C9 windows take the surface only through a ContextDma; without
 			 * one the window keeps scanning out the previous surface. */
@@ -11034,6 +11056,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CONTROL,
 				commit->tearing ? NVDISP_WIN_PRESENT_CTRL_IMMEDIATE
 						: NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
+		hs->hw_win_latch_hi = win_latch_hi;
+		hs->hw_win_latch_lo = win_latch_lo;
+		hs->hw_win_latch_valid = win_surf_written;
 	} else if (win_off) {
 		/* No primary framebuffer: turn the window off (stock EvoFlipC3Common, nvkms-evo3.c).
 		 * DRM frees the previous framebuffer after this commit, so the window must let go of it. */
@@ -11135,6 +11160,110 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&dev->commit_lock);
 	}
 	return 0;
+}
+
+static bool kms_channel_is_idle_gsp(struct nv_rs_kms_device *dev, u32 ch_class,
+				    u32 ch_inst)
+{
+	u32 params[5] = { 0, ch_class, ch_inst, 0, 0 };
+	u32 st;
+
+	if (!dev->caps.is_gsp_rm || dev->h_client == 0U)
+		return false;
+	if (ch_class == 0U)
+		return false;
+	st = kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
+			    NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params));
+	return st == 0U && params[4] == 1U;
+}
+
+/* Confirms that hardware has actually latched the latest submitted scanout and
+ * cursor replacement for `head`, not merely consumed methods into assembly. */
+static bool kms_head_surface_latched(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs;
+	bool check_win, latched = false;
+	u32 tries;
+
+	if (!dev || head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS)
+		return false;
+	if (!dev->disp_bar0 || !dev->has_physical_connectors)
+		return true;
+
+	mutex_lock(&dev->commit_lock);
+	hs = &dev->heads[head];
+	if (!dev->hw_channels_ready || hs->hw_win_off_unconfirmed)
+		goto out;
+	/* Physical heads require GSP-RM NVC370_CMD_GET_CHANNEL_INFO STATE_IDLE to confirm
+	 * that replacement surfaces/cursors have latched (especially pre-C9 flips sharing
+	 * the same fb_offset, where ARMED CTX_DMA_ISO0 is a translated non-zero offset).
+	 * Fail closed without sleeping when GSP-RM channel-idle queries are unavailable. */
+	if (!dev->caps.is_gsp_rm || dev->h_client == 0U)
+		goto out;
+
+	check_win = kms_hw_window_usable(dev, head);
+	if (check_win) {
+		if (!hs->hw_win_latch_valid)
+			goto out;
+	} else if (!hs->hw_active) {
+		goto out;
+	}
+
+	for (tries = 0U; tries < 10U; tries++) {
+		bool win_ok = true, core_ok = true;
+
+		if (check_win) {
+			void __iomem *win_ctrl =
+				dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+
+			if (readl(win_ctrl + 0x004U) != dev->win_put[head])
+				goto out;
+			if (dev->caps.window_channel_class >= 0xc97eU) {
+				win_ok = readl(win_ctrl + NVDISP_WIN_ARMED +
+					       NVDISP_WIN_SET_SURF_HI_ISO0) ==
+						hs->hw_win_latch_hi &&
+					 readl(win_ctrl + NVDISP_WIN_ARMED +
+					       NVDISP_WIN_SET_SURF_LO_ISO0) ==
+						hs->hw_win_latch_lo;
+			} else if (hs->hw_win_off) {
+				win_ok = readl(win_ctrl + NVDISP_WIN_ARMED +
+					       NVDISP_WIN_SET_CTX_DMA_ISO0) == 0U &&
+					 readl(win_ctrl + NVDISP_WIN_ARMED +
+					       NVDISP_WIN_SET_OFFSET_ISO0) == 0U;
+			} else {
+				/* Pre-C9 CTX_DMA_ISO0 undergoes FE ContextDma lookup, so its
+				 * ARMED slot stores a translated non-zero instance offset rather
+				 * than the raw RM handle; verify non-zero armed ContextDma,
+				 * exact armed offset, and RM channel STATE_IDLE below. */
+				win_ok = readl(win_ctrl + NVDISP_WIN_ARMED +
+					       NVDISP_WIN_SET_CTX_DMA_ISO0) != 0U &&
+					 readl(win_ctrl + NVDISP_WIN_ARMED +
+					       NVDISP_WIN_SET_OFFSET_ISO0) ==
+						hs->hw_win_latch_lo;
+			}
+			if (win_ok &&
+			    !kms_channel_is_idle_gsp(dev, dev->caps.window_channel_class, head))
+				win_ok = false;
+		}
+
+		if (win_ok && hs->hw_core_latch_pending) {
+			if (readl(dev->disp_bar0 + 0x004U) != dev->core_put)
+				goto out;
+			core_ok = kms_channel_is_idle_gsp(dev, dev->caps.core_channel_class, 0U);
+			if (core_ok)
+				hs->hw_core_latch_pending = false;
+		}
+
+		if (win_ok && core_ok) {
+			latched = true;
+			break;
+		}
+		if (tries + 1U < 10U)
+			usleep_range(100, 200);
+	}
+out:
+	mutex_unlock(&dev->commit_lock);
+	return latched;
 }
 
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
@@ -12327,6 +12456,16 @@ static int kms_awake_commit_head(struct nv_rs_kms_device *dev,
 	return result;
 }
 
+static bool kms_awake_head_surface_latched(struct nv_rs_kms_device *dev, u32 head)
+{
+	u32 awake;
+	bool result = kms_wake(dev, &awake) ? false :
+		kms_head_surface_latched(dev, head);
+
+	nv_rs_idle_put_all(awake);
+	return result;
+}
+
 static int kms_awake_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
 	u32 awake;
@@ -12452,6 +12591,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->free_memory             = kms_awake_free_memory;
 	out_ops->disown_memory           = kms_awake_disown_memory;
 	out_ops->map_bar1                = kms_awake_map_bar1;
+	out_ops->head_surface_latched    = kms_awake_head_surface_latched;
 	out_ops->commit_head             = kms_awake_commit_head;
 	out_ops->move_cursor             = kms_awake_move_cursor;
 	out_ops->validate_mode           = kms_awake_validate_mode;

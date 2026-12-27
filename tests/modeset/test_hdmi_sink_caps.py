@@ -808,6 +808,8 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled, link_bw, lane_count; };
 struct nv_rs_kms_head_state {
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_win_off, hw_win_off_unconfirmed;
+    bool hw_win_latch_valid, hw_core_latch_pending;
+    u32 hw_win_latch_hi, hw_win_latch_lo;
     bool hw_dsc_enabled, hw_10bpc, hw_audio_active;
     u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_fb_format, hw_cursor_w;
     u64 hw_cursor_handle_id;

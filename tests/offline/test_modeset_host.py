@@ -1929,7 +1929,8 @@ TEST_HARNESS_C = textwrap.dedent(
                                     sizeof(struct nv_rs_kms_head_commit)) == -EINVAL);
         assert(nv_rs_kms_get_ops_v2(&ops, NV_RS_KMS_ABI_VERSION, sizeof(ops),
                                     sizeof(struct nv_rs_kms_head_commit)) == 0);
-        assert(ops.enumerate_gpus && ops.open_device && ops.alloc_memory && ops.semsurf_create);
+        assert(ops.enumerate_gpus && ops.open_device && ops.alloc_memory && ops.semsurf_create &&
+               ops.head_surface_latched);
 
         /* Enumerate GPUs */
         u32 ids[4] = { 0 };
@@ -1939,6 +1940,7 @@ TEST_HARNESS_C = textwrap.dedent(
         struct nv_rs_kms_device *d1 = NULL, *d2 = NULL;
         assert(ops.open_device(0x101u, &d1) == 0 && d1 != NULL);
         assert(ops.open_device(0x101u, &d2) == 0 && d2 == d1);
+        assert(ops.head_surface_latched(d1, 0u) == true);
 
         /* Caps, virtual connectors, EDID, mode validation, boot route, set_drm_master */
         struct nv_rs_kms_gpu_caps caps;
