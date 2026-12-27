@@ -194,21 +194,18 @@ mod bar1_bringup { #[derive(Debug, PartialEq, Eq)] pub enum RuntimeHoldError { S
 fn failed_restore() -> LockedGpuRegisters {
     failed_restore_at(78)
 }
-
 fn failed_restore_at(ndiv: u8) -> LockedGpuRegisters {
     REQUESTED.set(ndiv);
     UNKNOWN.set(false);
     LOGS.take();
-    let mut regs = LockedGpuRegisters::with_stock_clock();
+    let mut r = LockedGpuRegisters::with_stock_clock();
+    let (mut s, _) = runtime_hbm_startup(&mut r, true, true);
     let raised = HbmCoeff(STOCK).with_ndiv(ndiv).0;
-    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
-    assert_eq!(regs.writes, [(HBMPLL_COEFF_MC, raised)]);
-    regs.gpu.boot0 = 0xbadf_1100;
-    runtime_hbm_teardown(&mut regs, &mut session);
-    assert!(UNKNOWN.get());
-    assert_eq!(regs.gpu.coeff[0], raised);
-    regs.writes.clear();
-    regs
+    assert_eq!(r.writes, [(HBMPLL_COEFF_MC, raised)]);
+    r.gpu.boot0 = 0xbadf_1100; runtime_hbm_teardown(&mut r, &mut s);
+    assert!(UNKNOWN.get() && r.gpu.coeff[0] == raised);
+    r.writes.clear();
+    r
 }
 
 #[test]
@@ -218,7 +215,6 @@ fn dbe_after_failed_close_uses_the_factory_floor() {
         REQUESTED.set(requested);
         regs.gpu.boot0 = BOOT0_GV100;
         let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
-
         let mut step = HbmDeferredStep::new();
         step.record_instability(&mut session, HbmBackoffReason::EccDbe.bit());
         assert_eq!(step.needs_active_quiesce(&session), requested == 82);

@@ -820,11 +820,15 @@ impl HbmAutoBackoff {
         Some(next)
     }
 
+    fn user_request_unchanged(&self, requested_ndiv: u8) -> bool {
+        requested_ndiv == self.user_ndiv
+    }
+
     /// Polls `v100_hbm_ndiv` when no explicit sysfs write event was observed.
     /// Returns `Some(target)` only when the value differs from the last applied `user_ndiv`
     /// so automatic backoffs are preserved across polling ticks.
     pub fn on_user_request(&mut self, requested_ndiv: u8) -> Option<u8> {
-        if requested_ndiv == self.user_ndiv {
+        if self.user_request_unchanged(requested_ndiv) {
             return None;
         }
         self.on_user_write(requested_ndiv)
@@ -1521,7 +1525,7 @@ impl HbmSession {
         requested_ndiv: u8,
         delay_us: impl FnMut(u32),
     ) -> Option<HbmUnlockStatus> {
-        if requested_ndiv == self.backoff.user_ndiv {
+        if self.backoff.user_request_unchanged(requested_ndiv) {
             return None;
         }
         self.on_user_write(io, requested_ndiv, delay_us)
@@ -1856,14 +1860,13 @@ impl HbmDeferredStep {
         if self.suppressed_effective_ndiv == Some(effective) {
             return;
         }
+        let unchanged_request = session.backoff.user_request_unchanged(requested_ndiv);
         let satisfies_safety = satisfies_pending_backoff(session, self.dbe_urgent, effective);
         if let Some(pending) = self.pending_user_ndiv {
             if requested_ndiv == pending {
                 return;
             }
-            if requested_ndiv == session.backoff.user_ndiv
-                || effective == session.backoff.active_ndiv
-            {
+            if unchanged_request || effective == session.backoff.active_ndiv {
                 if effective == session.backoff.active_ndiv {
                     session.backoff.user_ndiv = requested_ndiv;
                     session.backoff.ceiling_ndiv = effective;
@@ -1890,7 +1893,7 @@ impl HbmDeferredStep {
             }
             return;
         }
-        if requested_ndiv != session.backoff.user_ndiv {
+        if !unchanged_request {
             if effective == session.backoff.active_ndiv {
                 session.backoff.user_ndiv = requested_ndiv;
                 session.backoff.ceiling_ndiv = effective;
@@ -2061,7 +2064,7 @@ impl HbmDeferredStep {
         if let Some(ndiv) = self.pending_user_ndiv.take() {
             let explicit = self.pending_user_explicit;
             self.pending_user_explicit = false;
-            if !explicit && ndiv == session.backoff.user_ndiv {
+            if !explicit && session.backoff.user_request_unchanged(ndiv) {
                 return None;
             }
             let target = effective_user_target_ndiv(ndiv, session.baseline_or_stock_ndiv());
@@ -5654,19 +5657,14 @@ pub(crate) mod tests {
 
     #[test]
     fn ecc_backoff_stops_between_ladder_rungs_at_the_factory_clock() {
-        let mut backoff = HbmAutoBackoff::new(82);
-        assert_eq!(backoff.on_instability(80), Some(80));
-        assert_eq!(backoff.on_instability(80), None);
-        assert_eq!(backoff.on_dbe_disqualify(80), None);
-        assert_eq!(backoff.ceiling_ndiv, 80);
-    }
-
-    #[test]
-    fn uncorrectable_error_restores_the_surveyed_high_default() {
-        let mut backoff = HbmAutoBackoff::new(82);
-        assert_eq!(backoff.on_dbe_disqualify(80), Some(80));
-        assert_eq!(backoff.active_ndiv, 80);
-        assert_eq!(backoff.ceiling_ndiv, 80);
+        let mut stepped = HbmAutoBackoff::new(82);
+        let mut urgent = stepped;
+        assert_eq!(stepped.on_instability(80), Some(80));
+        assert_eq!(stepped.on_instability(80), None);
+        assert_eq!(stepped.on_dbe_disqualify(80), None);
+        assert_eq!(urgent.on_dbe_disqualify(80), Some(80));
+        assert_eq!((stepped.active_ndiv, stepped.ceiling_ndiv), (80, 80));
+        assert_eq!(urgent, stepped);
     }
 
     #[test]
