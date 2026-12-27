@@ -19,6 +19,7 @@ MOCK_TYPES_H = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 #ifndef EINVAL
 #define EINVAL 22
 #endif
@@ -52,7 +53,6 @@ typedef uint32_t u32;
 typedef int32_t s32;
 typedef uint64_t u64;
 typedef uint64_t phys_addr_t;
-typedef uint32_t dev_t;
 struct cdev;
 #define __user
 #define ARCH_KMALLOC_MINALIGN 8
@@ -142,9 +142,13 @@ MOCK_COMPAT_H = r"""
 #ifndef MOCK_LINUX_COMPAT_H
 #define MOCK_LINUX_COMPAT_H
 #include <linux/types.h>
+/* The host buffer need not reside below 4 GiB. Model a compat address
+ * independently from the host address so forwarding the raw argument fails. */
+#define MOCK_COMPAT_ADDRESS 0x10000U
+extern void *mock_compat_buffer;
 static inline void *compat_ptr(u32 uptr)
 {
-    return (void *)(uintptr_t)uptr;
+    return uptr == MOCK_COMPAT_ADDRESS ? mock_compat_buffer : NULL;
 }
 #endif
 """
@@ -260,6 +264,7 @@ TEST_MAIN_C = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <linux/compat.h>
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
@@ -355,6 +360,7 @@ static int mock_ioctl_rc = 0;
 static int mock_nested_err_calls = 0;
 static bool mock_nested_err_last_output = false;
 static u32 mock_last_ioctl_cmd = 0;
+void *mock_compat_buffer;
 static size_t mock_last_nested_len = 0;
 
 static struct workqueue_struct mock_cleanup_wq = { .name = "cleanup" };
@@ -510,11 +516,8 @@ void destroy_workqueue(struct workqueue_struct *wq)
 {
     assert(wq == &mock_cleanup_wq);
     record("cleanup_wq_destroy");
-    if (mock_queued_dw) {
-        struct delayed_work *dw = mock_queued_dw;
-        mock_queued_dw = NULL;
-        dw->work.func(&dw->work);
-    }
+    assert(mock_queued_dw == NULL);
+    assert(mock_this_module.refcount == 1);
 }
 
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay)
@@ -878,6 +881,13 @@ static void test_open_release_and_ioctls(void)
 
     /* compat_ioctl delegates to unlocked_ioctl via compat_ptr. */
     assert(fops->compat_ioctl(&filp, _IOWR('Z', 0x10, u32), 0) == -ENOTTY);
+    mock_compat_buffer = outer;
+    mock_last_ioctl_cmd = 0;
+    mock_copy_to_calls = 0;
+    outer[0] = 0x22;
+    assert(fops->compat_ioctl(&filp, non_rm_cmd, MOCK_COMPAT_ADDRESS) == 0);
+    assert(mock_last_ioctl_cmd == 0x10U && outer[0] == 0x77 && mock_copy_to_calls == 1);
+    mock_compat_buffer = NULL;
 
     /* Release closes context and frees both context and context->state. */
     assert(fops->release(&ino, &filp) == 0);
@@ -889,7 +899,11 @@ static void test_open_release_and_ioctls(void)
     assert(fops->release(&ino, &filp) == -EBUSY);
     assert(filp.private_data == NULL && mock_this_module.refcount == 2 && mock_live_allocs == 3);
     mock_file_close_rc = 0;
-
+    assert(mock_queued_dw != NULL);
+    struct delayed_work *dw = mock_queued_dw;
+    mock_queued_dw = NULL;
+    dw->work.func(&dw->work);
+    assert(mock_this_module.refcount == 1 && mock_live_allocs == 1 && mock_held_depth == 0);
     mock_invoke_module_exit();
     assert(mock_this_module.refcount == 1 && mock_live_allocs == 0 && mock_held_depth == 0);
 }
