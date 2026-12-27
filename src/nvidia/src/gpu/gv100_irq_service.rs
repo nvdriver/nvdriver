@@ -1203,6 +1203,37 @@ fn drop_failed_pbdma_method(
     Ok(())
 }
 
+/// 1 Hz backoff (`4 -> 8 -> 16 -> 32 -> 60 s`) for quarantined sources (`stock divergence SD-291`).
+pub const fn storm_retry_backoff_step(raw: u32) -> (u32, bool) {
+    let (w, b) = (raw as u16, (raw >> 16) as u16);
+    let (nw, nb, due) = match (b, w) {
+        (0, _) => (3, 4, false),
+        (_, 2..) => (w - 1, b, false),
+        _ if b >= 30 => (60, 60, true),
+        _ => (b * 2, b * 2, true),
+    };
+    (((nb as u32) << 16) | (nw as u32), due)
+}
+
+/// Read-only BAR0 precheck before retrying a quarantined stall source (`stock divergence SD-291`).
+pub fn storm_retry_precheck<I: RegisterIo>(io: &mut I, stuck_mask: u32) -> bool {
+    let mut ok = |reg| {
+        io.read32(reg)
+            .ok()
+            .filter(|&value| !is_pri_fault_word(value))
+    };
+    if stuck_mask == 0 || ok(PMC_BOOT_0).is_none_or(|boot| boot == 0) {
+        return false;
+    }
+    let Some(pmc0) = ok(PMC_INTR_0) else {
+        return false;
+    };
+    [(PMC_BIT_PFIFO, PFIFO_INTR_0), (PMC_BIT_PGRAPH, PGRAPH_INTR)]
+        .into_iter()
+        .all(|(b, r)| (stuck_mask & b) == 0 || ok(r).is_some_and(|v| (pmc0 & b) == 0 || v != 0))
+        && (pmc0 & (stuck_mask & !(PMC_BIT_PFIFO | PMC_BIT_PGRAPH))) == 0
+}
+
 // stock divergence SD-80: retry once on a PRI fault word, then refuse persistent fault words.
 fn read_non_pri_fault(io: &mut impl RegisterIo, reg: u32) -> Result<Option<u32>, NvStatus> {
     let word = io.read32(reg)?;
@@ -1388,7 +1419,9 @@ impl StormGuardedServicer {
         // the iteration cap or I/O error, even if a later drain succeeds.
         let mut incomplete = core::mem::replace(&mut outcome.pgraph_incomplete, true);
         for _ in 0..64 {
-            let gr_intr = io.read32(PGRAPH_INTR)?;
+            let Some(gr_intr) = read_non_pri_fault(io, PGRAPH_INTR)? else {
+                return Ok((false, false));
+            };
             if gr_intr == 0 {
                 outcome.pgraph_incomplete = incomplete;
                 return Ok((true, false));
@@ -1397,8 +1430,7 @@ impl StormGuardedServicer {
                 return Ok((false, true));
             }
             outcome.pgraph_serviced |= gr_intr;
-            // A PRI error word names no method.
-            if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 && !is_pri_fault_word(gr_intr) {
+            if (gr_intr & PGRAPH_INTR_SW_METHOD) != 0 {
                 let trap_addr = io.read32(PGRAPH_TRAPPED_ADDR)?;
                 let trap_data = io.read32(PGRAPH_TRAPPED_DATA_LO)?;
                 let class = gv100_trapped_class(io, trap_addr);
@@ -1509,6 +1541,17 @@ impl StormGuardedServicer {
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
+    ) -> Result<(), NvStatus> {
+        self.service_with_sink(io, outcome, sink, true)
+    }
+
+    /// A quiesced refresh disables rearm on partial recovery (`stock divergence SD-291`).
+    pub fn service_with_sink(
+        &mut self,
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+        sink: &mut impl FatalFaultSink,
+        rearm_on_partial: bool,
     ) -> Result<(), NvStatus> {
         let mut pfifo_deferred_for_batch = false;
         if (self.active_mask & PMC_BIT_PFIFO) != 0 {
@@ -1710,7 +1753,7 @@ impl StormGuardedServicer {
             if pgraph_deferred_for_batch {
                 remaining &= !PMC_BIT_PGRAPH;
             } else {
-                let mut fresh_gr = io.read32(PGRAPH_INTR)?;
+                let mut fresh_gr = read_non_pri_fault(io, PGRAPH_INTR)?.unwrap_or(0);
                 if fresh_gr == PGRAPH_INTR_SW_METHOD {
                     remaining &= !PMC_BIT_PGRAPH;
                 } else if pgraph_drained && fresh_gr != 0 {
@@ -1724,7 +1767,7 @@ impl StormGuardedServicer {
                         if pgraph_deferred_for_batch {
                             remaining &= !PMC_BIT_PGRAPH;
                         } else {
-                            fresh_gr = io.read32(PGRAPH_INTR)?;
+                            fresh_gr = read_non_pri_fault(io, PGRAPH_INTR)?.unwrap_or(0);
                             if fresh_gr == PGRAPH_INTR_SW_METHOD {
                                 remaining &= !PMC_BIT_PGRAPH;
                             }
@@ -1738,10 +1781,11 @@ impl StormGuardedServicer {
             self.stuck_mask |= remaining;
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
+        let rearm = self.active_mask != 0 && (rearm_on_partial || self.stuck_mask == 0);
         outcome.stuck_mask = self.stuck_mask;
-        outcome.rearmed_mask = self.active_mask;
+        outcome.rearmed_mask = if rearm { self.active_mask } else { 0 };
 
-        if self.active_mask != 0 {
+        if rearm {
             io.write32(XVE_EOI, 0)?;
             io.write32(PMC_INTR_EN_SET_0, self.active_mask)?;
             let _ = io.read32(PMC_INTR_EN_0)?;
@@ -4634,6 +4678,26 @@ mod tests {
             let (o, _) = run_pri(&mut g, PMC_BIT_PFIFO).unwrap();
             assert_eq!((o.pfifo_bind_error, o.pfifo_sched_error), (3, ws));
             assert_eq!((o.stuck_mask, o.rearmed_mask), (st, ra));
+        }
+    }
+
+    #[test]
+    fn storm_retry_backoff_and_precheck_cover_pri_faults_and_unclearable_bits() {
+        let mut raw = 0;
+        for tick in 1..=125 {
+            let (next, due) = storm_retry_backoff_step(raw);
+            assert_eq!(due, [4, 12, 28, 60, 120].contains(&tick));
+            raw = next;
+        }
+        let (f, g) = (PMC_BIT_PFIFO, PMC_BIT_PGRAPH);
+        for (reg, value, stuck) in [
+            (PMC_BOOT_0, Ok(0), f),
+            (PMC_INTR_0, Ok(0xbadf_1300), f),
+            (PGRAPH_INTR, Err(NvStatus(0x65)), g),
+            (PMC_INTR_0, Ok(g), g),
+        ] {
+            let mut io = mk_pri(&[], Some((reg, value, 1)));
+            assert!(!storm_retry_precheck(&mut io, stuck) && io.2.is_empty());
         }
     }
 }

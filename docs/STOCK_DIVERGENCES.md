@@ -3791,6 +3791,17 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/rmapi/node.rs` (`copy_channel_group`), `src/nvidia/src/rmapi/channel.rs` (`hand_over`).
 - **Status**: Open. Compared with an offline run of stock's code; not run on a card.
 
+### SD-291: a quarantined GV100 stall interrupt is retried after backoff
+
+- **Stock:** 580.178.04 `_nv037741rm` loops `_nv037630rm` → `_nv013844rm`. It exits at `0x79ba41` after the same nonzero mask exceeds the limit. `_nv037773rm` sets the default of 1,000 at `0x79a961`.
+- **nvdriver:** With a registered IRQ, the first BAR0 check is on tick 4, counting first observation as tick 1. Later intervals are 8, 16, 32 and 60 ticks.
+  Work survives GR reset. Refresh quiesces the IRQ. Persistent PRI status leaves the drain incomplete. Asserted unreadable PGRAPH is quarantined alone. Shared failures refuse rearm.
+- **Why:** bounds interrupt storms and allows recovery without restart.
+- **Stock's likely reason:** guess: relies on engine handlers and OS IRQ handling to clear a stuck source.
+- **Suspect it when:** a quarantined stall source recovers after a retry or stays masked while its sibling resumes.
+- **Code:** `gv100_irq_service.rs`, `rmapi_engine.rs`, `rmapi_node.rs`, `pmu_bringup.rs` (`stock divergence SD-291`).
+- **Status:** open.
+
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept
 
 - **Stock:** the interrupt writes each SM that a TPC names into the one record of the channel group (`_nv033790rm`,
