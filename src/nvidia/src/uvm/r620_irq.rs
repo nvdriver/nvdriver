@@ -677,14 +677,15 @@ impl FaultIrqState {
     }
 
     /// Top-half-only retrigger (`intr_tu102.c:1167-1234`, `kernel_bif_gm107.c:134-149`,
-    /// `unix_intr.c:509`): `TOP_EN_CLEAR` -> `wmb()` -> `TOP_EN_SET`, plus `0x0008_8704 = 0`
-    /// when single `MSI` is active on AD102. NEVER called in BH.
+    /// `unix_intr.c:509`): `TOP_EN_CLEAR` -> `wmb()` -> `TOP_EN_SET`, plus a BAR0 PRI
+    /// readback flush before `0x0008_8704 = 0` when single `MSI` is active on AD102 so
+    /// XVE cannot unlatch ahead of posted PRI writes. NEVER called in BH.
     fn retrigger_top(regs: &mut impl IrqRegs, irq_mode: u32, top_bit: u32) -> bool {
         let w1 = regs.write32(VF_CPU_INTR_TOP_EN_CLEAR, top_bit);
         regs.wmb();
         let w2 = regs.write32(VF_CPU_INTR_TOP_EN_SET, top_bit);
         let w3 = if irq_mode == IRQ_MODE_MSI {
-            regs.write32(PCFG_XVE_CYA_2, 0)
+            w2 && regs.read32(VF_CPU_INTR_TOP_EN_SET) != u32::MAX && regs.write32(PCFG_XVE_CYA_2, 0)
         } else {
             true
         };
@@ -799,8 +800,12 @@ impl FaultIrqState {
         if !regs.write32(VF_CPU_INTR_TOP_EN_SET, self.leaf.top_bit()) {
             return self.rollback_arm(regs, leaf_enabled);
         }
-        if self.irq_mode == IRQ_MODE_MSI && !regs.write32(PCFG_XVE_CYA_2, 0) {
-            return self.rollback_arm(regs, leaf_enabled);
+        if self.irq_mode == IRQ_MODE_MSI {
+            // Flush posted PRI leaf/top unmask writes before unlatching XVE single-MSI;
+            // roll back on `u32::MAX` (PCIe link loss) instead of writing `PCFG_XVE_CYA_2`.
+            if regs.read32(VF_CPU_INTR_TOP_EN_SET) == u32::MAX || !regs.write32(PCFG_XVE_CYA_2, 0) {
+                return self.rollback_arm(regs, leaf_enabled);
+            }
         }
         self.leaf_mask_unconfirmed = false;
         self.leaf_quiesced = false;

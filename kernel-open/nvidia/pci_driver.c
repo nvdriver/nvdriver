@@ -845,7 +845,8 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
         nv_rs_pm_return_to_d3hot(pdev, true);
         return -EIO;
     }
-    if (nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
+    if (nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) != 0 ||
+        nv_rs_gpu_pm_quarantine_state(gpu_id) != NV_RS_PM_QUARANTINE_NONE) {
         dev_err(dev,
                 "PM resume quarantine verification failed (gpu_id=0x%08x); leaving device in D3hot with bus mastering disabled\n",
                 gpu_id);
@@ -1937,6 +1938,15 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                     "nvidia_rs: GPU BAR0 PMC_BOOT_0 verification failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
                     gpu_id);
             goto err_disconnect;
+        }
+        if (nv_rs_gpu_pm_retry_retained_cleanup(gpu_id) != 0) {
+            pci_clear_master(pdev);
+            if (pci_is_enabled(pdev))
+                pci_disable_device(pdev);
+            dev_err(&pdev->dev,
+                    "nvidia_rs: retained IRQ/DMA cleanup failed on AER slot_reset (gpu_id=0x%08x); preserving DMA revocation and disconnecting device\n",
+                    gpu_id);
+            return PCI_ERS_RESULT_DISCONNECT;
         }
 
         lease = nv_rs_gpu_owner_pci_get(owner);

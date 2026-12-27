@@ -203,6 +203,20 @@ fn rd(pci: *mut c_void, a: u32) -> u32 {
     v
 }
 
+fn rd_checked(pci: *mut c_void, a: u32) -> Result<u32, i32> {
+    let mut v = u32::MAX;
+    // SAFETY: `pci` is the live `nv_rs_pci` handle owned by this GPU/Events instance
+    // (`nv_rs_pci_read32_irq` validates BAR0 bounds) and `&mut v` is a valid stack slot.
+    let err = unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
+    if err != 0 {
+        Err(err)
+    } else if v == u32::MAX {
+        Err(ENODEV)
+    } else {
+        Ok(v)
+    }
+}
+
 fn wr_rc(pci: *mut c_void, a: u32, v: u32) -> i32 {
     // SAFETY: `pci` is the live adapter pointer supplied by the caller under its IRQ/events lifetime.
     unsafe { nv_rs_pci_write32_irq(pci, u64::from(a), v) }
@@ -1676,15 +1690,44 @@ unsafe extern "C" fn ga10x_thread(ctx: *mut c_void, _vector: u32) {
     }
 }
 
-unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
-    unsafe {
-        let e = &*ctx.cast::<Events>();
-        wr(e.pci, INTR + 0x1610, e.top); // TOP_EN_CLEAR
-        for &leaf in e.leaf[..e.nleaf].iter() {
-            wr(e.pci, INTR + 0x1400 + 4 * leaf, e.leaf_bits(leaf)); // LEAF_EN_CLEAR
+fn mask_ga10x_mmio<W, R>(
+    top: u32,
+    leaves: &[u32],
+    mut leaf_bits: impl FnMut(u32) -> u32,
+    mut write: W,
+    mut read: R,
+) -> i32
+where
+    W: FnMut(u32, u32) -> i32,
+    R: FnMut(u32) -> Result<u32, i32>,
+{
+    let mut first_err = write(INTR + 0x1610, top); // TOP_EN_CLEAR
+    for &leaf in leaves {
+        let err = write(INTR + 0x1400 + 4 * leaf, leaf_bits(leaf)); // LEAF_EN_CLEAR
+        if first_err == 0 && err != 0 {
+            first_err = err;
         }
-        0
     }
+    // Flush posted PRI mask writes before irq_adapter clears `armed` / disables IRQ lines.
+    if let Err(err) = read(INTR + 0x1608) {
+        if first_err == 0 {
+            first_err = err;
+        }
+    }
+    first_err
+}
+
+unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `ctx` is the `Heap<Events>` pointer registered with `nv_rs_irq_prepare`,
+    // kept valid for the entire lifetime of the IRQ owner until `nv_rs_irq_close*` returns 0.
+    let e = unsafe { &*ctx.cast::<Events>() };
+    mask_ga10x_mmio(
+        e.top,
+        &e.leaf[..e.nleaf],
+        |leaf| e.leaf_bits(leaf),
+        |reg, val| wr_rc(e.pci, reg, val),
+        |reg| rd_checked(e.pci, reg),
+    )
 }
 
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
@@ -1936,9 +1979,29 @@ pub(crate) fn sleep(g: &mut Ga10xGpu, stop: bool) -> Result<(), i32> {
     }
 }
 
+fn close_irq_with_fallback(
+    hardware_live: bool,
+    close_live: impl FnOnce() -> i32,
+    link_lost: impl FnOnce() -> bool,
+    close_lost: impl FnOnce() -> i32,
+) -> i32 {
+    if !hardware_live {
+        return close_lost();
+    }
+    let rc = close_live();
+    // On surprise removal / PCIe link loss before nv_rs_pci_mark_removed(), ga10x_mask()
+    // fails with ENODEV when BAR0 reads 0xFFFF_FFFF; fall back to close_lost so Linux IRQ
+    // handlers, vectors, and module pins are released instead of leaking or stranding `g.events()`.
+    if rc == ENODEV && link_lost() {
+        return close_lost();
+    }
+    rc
+}
+
 /// At teardown: the enables off, the handler and the vector freed.
+/// Returns `true` when the IRQ owner was cleanly closed (or was never prepared).
 #[inline(never)]
-pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
+pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
     let e = g.events();
     e.on.store(false, Ordering::Release);
     e.kcb.stop_begin();
@@ -1946,16 +2009,24 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     let mut closed = true;
     let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
     if !irq.is_null() {
-        let close_rc = unsafe {
-            if hardware_live {
-                nv_rs_irq_close(irq)
-            } else {
-                nv_rs_irq_close_lost(irq)
-            }
-        };
+        let close_rc = close_irq_with_fallback(
+            hardware_live,
+            || {
+                // SAFETY: `irq` was atomically taken from `e.irq` (non-null, exclusively owned
+                // by this `stop()` call) and `g` (owning `g.events()`) remains alive until teardown.
+                unsafe { nv_rs_irq_close(irq) }
+            },
+            || rd_checked(g.pci, 0).is_err(),
+            || {
+                // SAFETY: `irq` is still exclusively owned (either `hardware_live == false` or
+                // `nv_rs_irq_close` returned `ENODEV` without freeing it) and BAR0 link loss was
+                // confirmed before skipping hardware mask.
+                unsafe { nv_rs_irq_close_lost(irq) }
+            },
+        );
         if close_rc != 0 {
             // Preserve the handle so a subsequent stop/teardown can retry instead of leaking
-            // a registered IRQ owner.
+            // a registered IRQ owner; caller must retire `Ga10xGpu` while `closed == false`.
             e.irq.store(irq, Ordering::Release);
             closed = false;
             ga10x_gsp::note(
@@ -1995,6 +2066,26 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
         // The GPU's vblank edge entry stays with its registrations (`VblankEdgeTable::unhold` gives it back): one that
         // outlives the interrupt is notified again once it is armed.
         e.vblank_pending_edges.iter().for_each(|edges| edges.store(0, Ordering::Release));
+    }
+    closed
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_irq_for_test(g: &mut Ga10xGpu) -> i32 {
+    let ev_raw = g.events_raw();
+    let mut irq = core::ptr::null_mut();
+    // SAFETY: `ev_raw` is a live, uniquely owned test `Heap<Events>` allocation and `g.pci`
+    // is the active host register-fixture PCI handle.
+    unsafe {
+        (*ev_raw).pci = g.pci;
+        (*ev_raw).top = 1;
+        (*ev_raw).nleaf = 1;
+        (*ev_raw).leaf[0] = 0;
+        let rc = nv_rs_irq_prepare(g.pci, MSIX | MSI | INTX, 8, &GA10X_OPS, ev_raw.cast(), &mut irq);
+        if rc == 0 {
+            (*ev_raw).irq.store(irq, Ordering::Release);
+        }
+        rc
     }
 }
 
@@ -2959,6 +3050,8 @@ impl Gv100 {
             PMC_INTR_EN_CLEAR_NONSTALL,
             self.mask.load(Ordering::Relaxed) | self.stuck.load(Ordering::Relaxed),
         );
+        // Flush posted BAR0 mask write before teardown proceeds.
+        let _ = rd(pci, PMC_INTR_EN_CLEAR_NONSTALL);
     }
 
     fn unmask_hw(&self, owner_arm: bool) -> i32 {
@@ -4332,6 +4425,128 @@ mod tests {
         assert_eq!(unsafe { ga10x_unmask((e as *mut Events).cast()) }, 0);
         assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
         assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ga10x_mask_mmio_flushes_pri_writes_and_propagates_errors() {
+        let ops: RefCell<std::vec::Vec<(char, u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc = mask_ga10x_mmio(
+            0x3,
+            &[0, 2],
+            |leaf| if leaf == 0 { 0x10 } else { 0x40 },
+            |reg, val| {
+                ops.borrow_mut().push(('W', reg, val));
+                0
+            },
+            |reg| {
+                ops.borrow_mut().push(('R', reg, 0));
+                Ok(0)
+            },
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ('W', INTR + 0x1610, 0x3),
+                ('W', INTR + 0x1400, 0x10),
+                ('W', INTR + 0x1408, 0x40),
+                ('R', INTR + 0x1608, 0),
+            ]
+        );
+
+        // Link loss on trailing readback must fail closed with ENODEV.
+        let rc_lost = mask_ga10x_mmio(0x3, &[0], |_| 0x10, |_, _| 0, |_| Err(ENODEV));
+        assert_eq!(rc_lost, ENODEV);
+
+        // First write error must still attempt remaining masks + readback and return the error.
+        let mut writes = 0usize;
+        let mut read_done = false;
+        let rc_wr = mask_ga10x_mmio(
+            0x3,
+            &[0, 1],
+            |_| 1,
+            |_, _| {
+                writes += 1;
+                if writes == 1 { -5 } else { 0 }
+            },
+            |_| {
+                read_done = true;
+                Ok(0)
+            },
+        );
+        assert_eq!(rc_wr, -5);
+        assert_eq!(writes, 3);
+        assert!(read_done);
+    }
+
+    #[test]
+    fn close_irq_falls_back_to_close_lost_only_on_confirmed_link_loss() {
+        // Healthy close_live succeeds without probing link or calling close_lost.
+        let mut lost_called = false;
+        let rc = close_irq_with_fallback(
+            true,
+            || 0,
+            || panic!("link_lost should not be probed on success"),
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert!(!lost_called);
+
+        // Surprise removal: close_live returns ENODEV and PMC_BOOT_0 read confirms link loss.
+        let rc = close_irq_with_fallback(
+            true,
+            || ENODEV,
+            || true,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert!(lost_called);
+
+        // Transient ENODEV while BAR0 is still alive must NOT silently skip hardware mask.
+        lost_called = false;
+        let rc = close_irq_with_fallback(
+            true,
+            || ENODEV,
+            || false,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, ENODEV);
+        assert!(!lost_called);
+
+        // Non-ENODEV error (EIO) must fail closed without falling back.
+        let rc = close_irq_with_fallback(
+            true,
+            || -5,
+            || true,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, -5);
+        assert!(!lost_called);
+
+        // hardware_live == false calls close_lost directly.
+        let rc = close_irq_with_fallback(
+            false,
+            || panic!("close_live should not run when hardware_live == false"),
+            || false,
+            || {
+                lost_called = true;
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert!(lost_called);
     }
 }
 
