@@ -2263,6 +2263,7 @@ mod tests {
     #[test]
     fn energy_accumulator_integrates_and_never_counts_missing_readings_as_zero() {
         const MS: u64 = 1_000_000;
+        assert_eq!(EnergyAccumulator::new(0, Some(0)), Default::default());
         // Ten 100 ms ticks at 333 mW preserve the fractional remainder.
         let mut frac = EnergyAccumulator::new(0, Some(333));
         let mut sum_f = 0u64;

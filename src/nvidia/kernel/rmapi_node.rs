@@ -1589,13 +1589,8 @@ fn live_energy_mj_accumulates_and_resets_with_a_new_worker() {
     let _pool = lock_test_engine_pool();
     let test_node = test_rmapi_node();
     let gpu_id = add_test_gpu(test_node.node, 0x6d, 0x1db5, 0x1400_00a1);
-    let published = || {
-        // SAFETY: the test owns the node.
-        unsafe {
-            sync_live_clock_state(&mut *test_node.node);
-            (*test_node.node).gpus.facts(gpu_id).unwrap().live_energy_mj
-        }
-    };
+    // SAFETY: the test owns the node exclusively under `lock_test_engine_pool`.
+    let published = || unsafe { sync_live_clock_facts(test_node.node, gpu_id).4 };
     reset_live_energy_mj(gpu_id);
     add_live_energy_mj(gpu_id, 12_000);
     add_live_energy_mj(gpu_id, 0);
