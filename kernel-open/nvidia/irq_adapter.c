@@ -442,8 +442,15 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
                 goto done;
             }
         }
-        owner->mask_required = false;
-        irq_restore_intx_if_inhibited(owner);
+        if (nv_rs_pci_is_removed(owner->pci)) {
+            owner->all_bank_fail_closed = false;
+            owner->mask_required = false;
+        } else if (owner->all_bank_fail_closed) {
+            owner->mask_required = true;
+        } else {
+            owner->mask_required = false;
+            irq_restore_intx_if_inhibited(owner);
+        }
     }
 done:
     mutex_unlock(&owner->transition);

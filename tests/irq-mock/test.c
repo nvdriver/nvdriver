@@ -6,9 +6,9 @@ void nv_rs_pci_put(struct nv_rs_pci*p){p->refs--;assert(p->refs>=1);}
 struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
 static struct nv_rs_irq *expected_retired;
-struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads,fail_mask_on_call;bool remove_on_mask,remove_on_post_sync_mask,remove_on_unmask,remove_on_fail_mask_call;unsigned int active_mask,stuck_mask,effective_en;};
+struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads,fail_mask_on_call;bool remove_on_mask,remove_on_post_sync_mask,remove_on_unmask,remove_on_fail_mask_call,latch_all_bank_on_unmask;unsigned int active_mask,stuck_mask,effective_en;};
 static int mask(void*x){struct ctx*c=x;c->masks++;if(c->remove_on_mask)expected_retired->pci->removed=true;if(c->fail_mask_on_call&&c->masks==c->fail_mask_on_call){if(c->remove_on_fail_mask_call)expected_retired->pci->removed=true;return -EIO;}if(c->post_sync_mask_error&&c->masks>=2){if(c->remove_on_post_sync_mask)expected_retired->pci->removed=true;int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}if(c->mask_error)return c->mask_error;c->effective_en&=~(c->active_mask|c->stuck_mask);return 0;}
-static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);if(c->remove_on_unmask)expected_retired->pci->removed=true;if(c->unmask_error)return c->unmask_error;unsigned int healthy=c->active_mask&~c->stuck_mask;if(c->active_mask&&!healthy)return -EIO;c->effective_en|=healthy;return 0;}
+static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);if(c->remove_on_unmask)expected_retired->pci->removed=true;if(c->latch_all_bank_on_unmask)expected_retired->all_bank_fail_closed=true;if(c->unmask_error)return c->unmask_error;unsigned int healthy=c->active_mask&~c->stuck_mask;if(c->active_mask&&!healthy)return -EIO;c->effective_en|=healthy;return 0;}
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
@@ -520,6 +520,28 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(intx_disabled == 1 && intx_enabled == 0 && requested_handlers == 0 && allocated_vectors == 0);
  tests++;
 
+ /* If all_bank_fail_closed is latched during nv_rs_irq_arm's unmask-failure rollback,
+  * stall-only ops.mask succeeding must keep mask_required=true and leave INTx inhibited. */
  reset();
- return tests == 42 ? 0 : 1;
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ pci.removed = false;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(nv_rs_irq_fail_closed(irq) == -EIO);
+ nv_rs_irq_clear_all_bank_fail_closed(irq);
+ assert(irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ expected_retired = irq;
+ c.latch_all_bank_on_unmask = true;
+ c.unmask_error = -EIO;
+ assert(nv_rs_irq_arm(irq) == -EIO);
+ c.latch_all_bank_on_unmask = false;
+ c.unmask_error = 0;
+ assert(!irq->armed && irq->all_bank_fail_closed && irq->mask_required && irq->intx_inhibited && intx_enabled == 0);
+ nv_rs_irq_clear_all_bank_fail_closed(irq);
+ assert(!nv_rs_irq_close(irq));
+ assert(intx_disabled == 1 && intx_enabled == 1);
+ tests++;
+
+ reset();
+ return tests == 43 ? 0 : 1;
 }

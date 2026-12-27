@@ -1366,7 +1366,10 @@ int nv_rs_irq_arm(void *ptr)
         s->mask_required = true;
         return merr;
     }
-    s->mask_required = false;
+    if (s->all_bank_fail_closed)
+        s->mask_required = true;
+    else
+        s->mask_required = false;
     return err;
 }
 
