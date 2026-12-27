@@ -378,7 +378,8 @@ fn gpu_0162(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x2080019b`, `0x208001af`: writes `u32@0 = 0`, returns `OK`.
+/// `0x2080019b`, `0x208001af`: writes `u32@0 = 0`, returns `OK`. `0x208001af` lands here only on a
+/// GSP-RM GPU (`gpu.rs`: GSP-RM's empty NVENC session list).
 #[inline(never)]
 fn zero_u32_0_ok(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
