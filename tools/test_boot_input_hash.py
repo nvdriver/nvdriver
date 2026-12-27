@@ -42,7 +42,7 @@ def main():
     receipt = {"inputs": {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
                           for p in inputs},
                "extracted_sha256": hashlib.sha256(generated.encode()).hexdigest(),
-               "compiler_version": subprocess.check_output([cc[0], "--version"], text=True, timeout=TOOL_TIMEOUT),
+               "compiler_version": subprocess.check_output([*cc, "--version"], text=True, timeout=TOOL_TIMEOUT),
                "cases": [], "scope": __doc__}
     result = 0
     for enabled in (1, 0):
