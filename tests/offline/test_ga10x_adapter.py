@@ -851,7 +851,20 @@ int pci_write_config_dword(const struct pci_dev *dev, int where, u32 val)
     return mock_cfg_err;
 }
 
-int pcibios_err_to_errno(int err) { return err ? -EIO : 0; }
+int pcibios_err_to_errno(int err)
+{
+    if (err <= 0)
+        return err;
+    switch (err) {
+    case 0x81: return -ENOENT; /* PCIBIOS_FUNC_NOT_SUPPORTED */
+    case 0x83: return -ENOTTY; /* PCIBIOS_BAD_VENDOR_ID */
+    case 0x86: return -ENODEV; /* PCIBIOS_DEVICE_NOT_FOUND */
+    case 0x87: return -EFAULT; /* PCIBIOS_BAD_REGISTER_NUMBER */
+    case 0x88: return -EIO;    /* PCIBIOS_SET_FAILED */
+    case 0x89: return -ENOSPC; /* PCIBIOS_BUFFER_TOO_SMALL */
+    default:   return -ERANGE;
+    }
+}
 
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val)
 {
@@ -1238,8 +1251,10 @@ static void test_acpi_sysinfo_and_misc_helpers(void)
     assert(nv_rs_ga10x_pci_identity(&pci, &id) == 0 && id == (0x10deu | (0x2504u << 16)));
     assert(nv_rs_ga10x_cfg_read32(&pci, 0x40, &cfg) == 0 && cfg == 0x55667788u + 0x40u);
     assert(nv_rs_ga10x_cfg_write32(&pci, 0x44, 0x11223344u) == 0 && mock_cfg_last_write_off == 0x44 && mock_cfg_last_write_val == 0x11223344u);
-    mock_cfg_err = 0x81;
-    assert(nv_rs_ga10x_cfg_read32(&pci, 0x40, &cfg) == -EIO);
+    mock_cfg_err = 0x81; /* PCIBIOS_FUNC_NOT_SUPPORTED -> -ENOENT */
+    assert(nv_rs_ga10x_cfg_read32(&pci, 0x40, &cfg) == -ENOENT);
+    mock_cfg_err = 0x87; /* PCIBIOS_BAD_REGISTER_NUMBER -> -EFAULT */
+    assert(nv_rs_ga10x_cfg_write32(&pci, 0x44, 0x11223344u) == -EFAULT);
     mock_cfg_err = 0;
 
     /* Bugcheck truncates message to 64 bytes and calls panic */
