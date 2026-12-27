@@ -1183,35 +1183,52 @@ int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
         goto out;
     }
     if (!enter) {
-        if (p->audio_pm_refs == 0) {
-            struct pci_dev *hda = nv_rs_pci_hda_sibling_get(p->pdev);
+        struct pci_dev *hda = nv_rs_pci_hda_sibling_get(p->pdev);
 
-            if (!hda)
-                goto out;
-#if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PCI_HOST_FIXTURE)
-            if (hda->dev.power.is_suspended) {
-                pci_dev_put(hda);
-                goto out;
-            }
-#endif
-            if (!pm_runtime_enabled(&hda->dev)) {
-                pci_dev_put(hda);
-                goto out;
-            }
-            rc = pm_runtime_resume_and_get(&hda->dev);
-            if (rc < 0) {
-                pci_dev_put(hda);
-                if (rc == -EACCES)
-                    rc = 0;
-                goto out;
-            }
-            p->audio_pm_dev = hda;
-            p->audio_pm_refs = 1;
-        } else if (p->audio_pm_refs < NV_RS_PCI_AUDIO_PM_MAX_REFS) {
-            p->audio_pm_refs++;
-        } else {
-            rc = -EBUSY;
+        if (p->audio_pm_refs > 0 && p->audio_pm_dev && hda == p->audio_pm_dev) {
+            pci_dev_put(hda);
+            if (p->audio_pm_refs < NV_RS_PCI_AUDIO_PM_MAX_REFS)
+                p->audio_pm_refs++;
+            else
+                rc = -EBUSY;
+            goto out;
         }
+        /* Revalidate sibling identity: if fn1 was removed or re-enumerated as a new pci_dev,
+         * release the stale binding before resuming the replacement sibling. */
+        if (p->audio_pm_dev) {
+            struct pci_dev *old = p->audio_pm_dev;
+
+            p->audio_pm_dev = NULL;
+            if (p->audio_pm_refs > 0) {
+                p->audio_pm_refs = 0;
+                nv_rs_pci_hda_pm_put(old);
+            } else {
+                pci_dev_put(old);
+            }
+        } else {
+            p->audio_pm_refs = 0;
+        }
+        if (!hda)
+            goto out;
+#if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PCI_HOST_FIXTURE)
+        if (hda->dev.power.is_suspended) {
+            pci_dev_put(hda);
+            goto out;
+        }
+#endif
+        if (!pm_runtime_enabled(&hda->dev)) {
+            pci_dev_put(hda);
+            goto out;
+        }
+        rc = pm_runtime_resume_and_get(&hda->dev);
+        if (rc < 0) {
+            pci_dev_put(hda);
+            if (rc == -EACCES)
+                rc = 0;
+            goto out;
+        }
+        p->audio_pm_dev = hda;
+        p->audio_pm_refs = 1;
     } else if (p->audio_pm_refs > 0) {
         p->audio_pm_refs--;
         if (p->audio_pm_refs == 0 && p->audio_pm_dev) {

@@ -470,6 +470,38 @@ int main(void){
      CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
      CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
      CHECK(lookup_gets == lookup_puts);
+
+     /* Re-enumerated fn1 sibling while a hold is active drops the stale binding and wakes the replacement. */
+     {
+         struct pci_dev hda2 = {0};
+         hda2.domain = 0; hda2.bus = 9; hda2.slot = 0; hda2.function = 1;
+         hda2.class = (PCI_CLASS_MULTIMEDIA_HD_AUDIO << 8);
+         hda2.references = 1;
+
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2 && lease->audio_pm_dev == &hda);
+
+         /* Function 1 replaced by hda2: next wake drops old hda hold and resumes hda2. */
+         lookup_device = &hda2;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         CHECK(lease->audio_pm_dev == &hda2 && lease->audio_pm_refs == 1);
+
+         /* Release drops hda2 cleanly. */
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+
+         /* Function 1 removed completely while held: next wake drops stale binding cleanly. */
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
+         lookup_device = NULL;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda.references == 1 && hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+     }
      nv_rs_pci_mark_removed(lease); nv_rs_pci_put(lease); clean(&p);
  }
  printf("{\"production_pci_mock_checks\":%u,\"physical_device_access\":false}\n",checks);return 0;

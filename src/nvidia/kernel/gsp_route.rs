@@ -32112,11 +32112,14 @@ mod tests {
         let subdev = 0x2080_0e10u32;
         let sentinel_pci = 0xdead_beefusize as *mut core::ffi::c_void;
 
+        // SAFETY: Host unit test fixture FFI; resets process-local mock HDA PM counters.
         unsafe { nv_rs_test_audio_pm_reset() };
 
         let mut node = Node::new();
         crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
+                // The host mock `nv_rs_pci_audio_dynamic_power` only records `sentinel_pci`
+                // as an opaque address and never dereferences it.
                 ga10x::get(gpu).unwrap().pci = sentinel_pci;
                 assert!(add(Mirror {
                     gpu,
@@ -32159,20 +32162,34 @@ mod tests {
                 // bEnter = 0 (wake HDA before ELD write): refs 0 -> 1.
                 let mut p_wake = [0u8; 1];
                 assert_eq!(invoke(0x2080_3d03, &mut p_wake), (Some(0), 0));
-                assert_eq!(unsafe { nv_rs_test_audio_pm_refs() }, 1);
-                assert_eq!(unsafe { nv_rs_test_audio_pm_wake_calls() }, 1);
-                assert_eq!(unsafe { nv_rs_test_audio_pm_last_pci() }, sentinel_pci);
+                // SAFETY: Host fixture FFI accessors read mock counters/opaque pointer only.
+                let (refs, wakes, last_pci) = unsafe {
+                    (
+                        nv_rs_test_audio_pm_refs(),
+                        nv_rs_test_audio_pm_wake_calls(),
+                        nv_rs_test_audio_pm_last_pci(),
+                    )
+                };
+                assert_eq!(refs, 1);
+                assert_eq!(wakes, 1);
+                assert_eq!(last_pci, sentinel_pci);
 
                 // bEnter = 1 (allow autosuspend after ELD write): refs 1 -> 0.
                 let mut p_sleep = [1u8; 1];
                 assert_eq!(invoke(0x2080_3d03, &mut p_sleep), (Some(0), 0));
-                assert_eq!(unsafe { nv_rs_test_audio_pm_refs() }, 0);
-                assert_eq!(unsafe { nv_rs_test_audio_pm_sleep_calls() }, 1);
+                // SAFETY: Host fixture FFI accessors read mock counters only.
+                let (refs, sleeps) =
+                    unsafe { (nv_rs_test_audio_pm_refs(), nv_rs_test_audio_pm_sleep_calls()) };
+                assert_eq!(refs, 0);
+                assert_eq!(sleeps, 1);
 
                 // Second bEnter = 1 does not underflow and still returns NV_OK.
                 assert_eq!(invoke(0x2080_3d03, &mut p_sleep), (Some(0), 0));
-                assert_eq!(unsafe { nv_rs_test_audio_pm_refs() }, 0);
-                assert_eq!(unsafe { nv_rs_test_audio_pm_sleep_calls() }, 2);
+                // SAFETY: Host fixture FFI accessors read mock counters only.
+                let (refs, sleeps) =
+                    unsafe { (nv_rs_test_audio_pm_refs(), nv_rs_test_audio_pm_sleep_calls()) };
+                assert_eq!(refs, 0);
+                assert_eq!(sleeps, 2);
 
                 // Invalid param size (0 B) fails cleanly without invoking FFI.
                 let mut p_empty = [0u8; 0];
@@ -32180,33 +32197,50 @@ mod tests {
                     invoke(0x2080_3d03, &mut p_empty),
                     (Some(0), ST_INVALID_ARGUMENT)
                 );
+                // SAFETY: Host fixture FFI accessor reads mock wake counter only.
                 assert_eq!(unsafe { nv_rs_test_audio_pm_wake_calls() }, 1);
 
                 // -EBUSY maps to NV_ERR_BUSY_RETRY; other PM errors surface as NV_ERR_OPERATING_SYSTEM.
+                // SAFETY: Host fixture FFI sets mock error return value for subsequent calls.
                 unsafe { nv_rs_test_audio_pm_set_error(crate::ga10x_gsp::EBUSY) };
                 assert_eq!(
                     invoke(0x2080_3d03, &mut p_wake),
                     (Some(0), ST_BUSY_RETRY)
                 );
+                // SAFETY: Host fixture FFI sets mock error return value for subsequent calls.
                 unsafe { nv_rs_test_audio_pm_set_error(-5) };
                 assert_eq!(
                     invoke(0x2080_3d03, &mut p_wake),
                     (Some(0), ST_OPERATING_SYSTEM)
                 );
+                // SAFETY: Host fixture FFI clears mock error return value.
                 unsafe { nv_rs_test_audio_pm_set_error(0) };
 
                 // 0x2080_3d07 (VIDMEM_PERSISTENCE_STATUS) zeroes its byte and does not touch HDA PM.
-                let wakes_before = unsafe { nv_rs_test_audio_pm_wake_calls() };
-                let sleeps_before = unsafe { nv_rs_test_audio_pm_sleep_calls() };
+                // SAFETY: Host fixture FFI accessors read mock counters only.
+                let (wakes_before, sleeps_before) = unsafe {
+                    (
+                        nv_rs_test_audio_pm_wake_calls(),
+                        nv_rs_test_audio_pm_sleep_calls(),
+                    )
+                };
                 let mut p_persist = [0xffu8; 1];
                 assert_eq!(invoke(0x2080_3d07, &mut p_persist), (Some(0), 0));
                 assert_eq!(p_persist, [0]);
-                assert_eq!(unsafe { nv_rs_test_audio_pm_wake_calls() }, wakes_before);
-                assert_eq!(unsafe { nv_rs_test_audio_pm_sleep_calls() }, sleeps_before);
+                // SAFETY: Host fixture FFI accessors read mock counters only.
+                let (wakes_after, sleeps_after) = unsafe {
+                    (
+                        nv_rs_test_audio_pm_wake_calls(),
+                        nv_rs_test_audio_pm_sleep_calls(),
+                    )
+                };
+                assert_eq!(wakes_after, wakes_before);
+                assert_eq!(sleeps_after, sleeps_before);
 
                 drop_client(gpu, client);
             });
         });
+        // SAFETY: Host unit test fixture FFI; resets mock HDA PM state before returning.
         unsafe { nv_rs_test_audio_pm_reset() };
     }
 
@@ -32529,5 +32563,45 @@ mod tests {
         });
         assert_eq!(res3, Some(0));
         assert_eq!(rd(&top, 28), ST_INVALID_ADDRESS);
+
+        // Case 4: Unprivileged user owner cannot bypass V2's privileged check (`0x44`) via V1.
+        // The host test stub `nv_rs_os_capable_admin()` returns false, so a non-kernel owner must
+        // receive `NV_ERR_INSUFFICIENT_PERMISSIONS` without forwarding any RPC to GSP-RM.
+        let unpriv_owner = 0x1234u64;
+        wr(&mut top, 28, ST_BUSY_RETRY);
+        let res4 = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    gpu,
+                    owner: unpriv_owner,
+                    client,
+                    object: client,
+                    ..EMPTY
+                }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner: unpriv_owner,
+                    client,
+                    parent: client,
+                    object: disp_cmn,
+                    class: 0x0073,
+                    ..EMPTY
+                }));
+                let r = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    unpriv_owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut params,
+                    &mut empty_nested,
+                );
+                drop_client(gpu, client);
+                r
+            })
+        });
+        assert_eq!(res4, Some(0));
+        assert_eq!(rd(&top, 28), ST_INSUFFICIENT_PERMISSIONS);
     }
 }

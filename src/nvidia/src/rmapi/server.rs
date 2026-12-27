@@ -792,7 +792,10 @@ const SYNTH_CMD_2080_0101: ControlMethod = ControlMethod {
 const SYNTH_CMD_0073_136A: ControlMethod = ControlMethod {
     class: 0x41f4f2,
     id: 0x0073_136a,
-    flags: 0x48,
+    // Match `NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2` (`0x0073_1381`, flags `0x44`, privileged):
+    // OpenRM's `V2_CONVERTER(_NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES)` dispatches V2 under the
+    // caller's `API_SECURITY_INFO`, so unprivileged users cannot bypass V2's admin check via V1.
+    flags: 0x44,
     access_right: 0,
     param_size: 64,
     handler: 0,

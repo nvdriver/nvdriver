@@ -4073,6 +4073,14 @@ fn dp_set_msa_properties_v1_control_info_and_nested_plan_match_openrm() {
         assert_eq!(m.param_size, 64, "{abi:?}");
         let v2 = control_info_in(abi, 0x0073_1381).expect("0x0073_1381 descriptor");
         assert_eq!(v2.param_size, 80, "{abi:?}");
+        assert_eq!(
+            m.flags, v2.flags,
+            "v1 must preserve v2 privilege flags ({abi:?})"
+        );
+        assert_eq!(
+            m.flags, 0x44,
+            "0x0073_136a must require privileged/admin ({abi:?})"
+        );
     }
 
     let mut top = [0u8; 32];
