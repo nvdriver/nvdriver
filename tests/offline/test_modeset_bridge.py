@@ -207,7 +207,9 @@ static void test_module_init_and_exit(void)
 static void test_get_rm_ops_and_forwarding(void)
 {
     nvidia_modeset_rm_ops_t ops;
-    memset(&ops, 0, sizeof(ops));
+    unsigned char original_ops[sizeof(ops)];
+    memset(&ops, 0xa5, sizeof(ops));
+    memcpy(original_ops, &ops, sizeof(ops));
     mock_set_debug_trace(false);
     mock_pr_info_calls = 0;
 
@@ -216,9 +218,7 @@ static void test_get_rm_ops_and_forwarding(void)
     assert(nvidia_get_rm_ops(&ops) == 0x56U);
     assert(mock_last_get_ops_ptr == &ops);
     assert(mock_last_get_ops_form == NV_RS_MODESET_INTERFACE);
-    assert(ops.alloc_stack == NULL);
-    assert(ops.open_gpu == NULL);
-    assert(ops.op == NULL);
+    assert(memcmp(&ops, original_ops, sizeof(ops)) == 0);
 
     /* NULL rm_ops with status == 0 does not crash. */
     mock_get_ops_status = 0;
@@ -280,6 +280,17 @@ static void test_get_rm_ops_and_forwarding(void)
     mock_cb_rc = 7;
     assert(ops.set_callbacks(&cb) == 7);
     assert(mock_last_cb == &cb);
+    assert(mock_pr_info_calls == 0);
+
+    /* Normal mode forwards commands and NULL without logging. */
+    u32 untraced_cmd[16] = { NV_RM_KERNEL_OP_ALLOC };
+    mock_op_calls = 0;
+    ops.op(sp, untraced_cmd);
+    assert(mock_op_calls == 1 && mock_last_op_sp == (void *)sp);
+    assert(mock_last_op_cmd == untraced_cmd);
+    ops.op(sp, NULL);
+    assert(mock_op_calls == 2 && mock_last_op_sp == (void *)sp);
+    assert(mock_last_op_cmd == NULL);
     assert(mock_pr_info_calls == 0);
 
     /* debug_trace=true logs every traced wrapper and every op arm safely. */
