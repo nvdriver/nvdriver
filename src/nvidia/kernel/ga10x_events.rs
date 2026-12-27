@@ -2863,12 +2863,12 @@ impl Gv100 {
         rc
     }
 
-    /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 when the GPU is gone.
+    /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 if a read fails.
     fn stall_left(&self) -> u32 {
         let pci = self.pci.load(Ordering::Relaxed);
         let raw = rd(pci, 0x100);
         let en = rd(pci, 0x140);
-        if raw == u32::MAX || en == u32::MAX {
+        if is_pri_fault_word(raw) || is_pri_fault_word(en) {
             0
         } else {
             raw & en
@@ -2926,7 +2926,8 @@ static GV100_OPS: IrqCallbacks = IrqCallbacks {
 // waited for libcuda's poll). So the MSI is re-armed after nvdriver's thread, and at the end of each top half that
 // does not wake it; an enabled stall interrupt still pending there gets a second look from nvdriver's top half and
 // is masked if nvdriver leaves it again (it would send the MSI again at once; nvdriver's storm breaker masks such
-// bits too, and its next unmask enables them again).
+// bits too, and its next unmask enables them again). Only what was pending before and after that look is masked: the
+// thread may just have served the first, and nvdriver has not seen a new one. A last look finds one that came back.
 
 unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
     // SAFETY: `ctx` is the `Gv100` pointer registered with the C IRQ adapter and
@@ -2989,25 +2990,29 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
 }
 
 unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
+    // SAFETY: `gv100_chain` bound this callback with a static Gv100, whose stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let Some(inner) = e.inner else {
             return gv100_top(ctx, vector);
         };
-        let mut a = (inner.top)(e.inner_ctx, vector);
+        let look = || (inner.top)(e.inner_ctx, vector);
+        let mut a = look();
         let ours = e.top();
-        if a != WAKE_THREAD && e.stall_left() != 0 {
-            a = (inner.top)(e.inner_ctx, vector);
+        let pci = e.pci.load(Ordering::Relaxed);
+        let mut left = if a == WAKE_THREAD { 0 } else { e.stall_left() };
+        if left != 0 {
+            a = look();
+            left = if a == WAKE_THREAD { 0 } else { left & e.stall_left() };
+        }
+        if left != 0 {
+            wr(pci, 0x180, left);
+            a = look();
         }
         let pending = e.pending.load(Ordering::Acquire) != 0;
         if a == WAKE_THREAD {
             e.inner_woke.store(true, Ordering::Release);
             return WAKE_THREAD; // re-armed after the thread
-        }
-        let pci = e.pci.load(Ordering::Relaxed);
-        let left = e.stall_left();
-        if left != 0 {
-            wr(pci, 0x180, left);
         }
         wr(pci, MSI_REARM, 0);
         if pending {

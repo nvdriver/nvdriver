@@ -17506,6 +17506,53 @@ mod tests {
         assert_eq!(state(&irq), (0x100, 2));
     }
 
+    /// A stall interrupt that comes in between two reads of the top half is served, by this interrupt or the next one,
+    /// and its source stays on. The interrupt thread does not run if it has nothing to serve.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_stall_interrupt_inside_the_top_half_is_served() {
+        let irq = Gv100Irq::new(0);
+        // The first reads of `0x100` give `reads`, the later ones follow `pending`. The interrupt runs once, and again
+        // while the GPU asks for it. What is left of PFIFO, the enables, and how often the thread ran.
+        let run = |reads: &[u32], pending| {
+            irq.0.with(|m| m.read_seq.insert(0x100, reads.iter().copied().collect()));
+            irq.pfifo(|p| p.pending = pending);
+            let mut threads = 0;
+            for n in 0..4 {
+                if n > 0 && irq.pfifo(|p| p.read(0x100).unwrap() & p.enabled[0]) == 0 { break }
+                if irq.top().0 == WAKE_THREAD {
+                    // SAFETY: `new` bound the interrupt.
+                    unsafe { fixture_irq_thread() };
+                    threads += 1;
+                }
+                assert_eq!(irq.0.with(|m| m.reg_writes.last().copied()), Some((0x8_8704, 0)), "MSI re-armed");
+            }
+            irq.pfifo(|p| (p.pending, p.enabled, threads))
+        };
+        for host in [0, 0x8000_0000] {
+            for n in 0..5 {
+                let mut reads = vec![0; n];
+                assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: comes in after {n} reads");
+                // The interrupt thread has just served what this read still shows.
+                reads.push(0x100);
+                assert_eq!(run(&reads, host), (0, [0x1100; 2], u32::from(n == 0)), "{host:#x}: served, read {n}");
+            }
+            // The same, and another one comes in after the next read.
+            assert_eq!(run(&[0, 0x100, 0], host | 1), (0, [0x1100; 2], 1), "{host:#x}: served and came back");
+            // Failed reads with nothing pending, and one failed read after a late interrupt.
+            assert_eq!(run(&[0, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100], host), (0, [0x1100; 2], 0), "{host:#x}");
+            for reads in [&[0][..], &[0, 0x100], &[0, 0x100, 0x100], &[0, 0x1000, 0, 0x100]] {
+                let reads = [reads, &[0xbad0_0000]].concat();
+                assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: {reads:x?}");
+            }
+        }
+        // A source that is not nvdriver's is masked, or it would send the MSI again and again.
+        GV100_IRQ.active_mask.store(PMC_BIT_PGRAPH, Ordering::Relaxed);
+        assert_eq!(run(&[], 1), (1, [0x1000, 0x1100], 0));
+        irq.pfifo(|p| p.enabled[0] = 0x1100);
+        assert_eq!([irq.top().0, irq.top().0], [crate::irq::HANDLED, NONE]);
+    }
+
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn gv100_temporary_rearm_preserves_nonstall_and_schedules_saved_host() {
