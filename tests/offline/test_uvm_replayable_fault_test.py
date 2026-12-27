@@ -188,7 +188,13 @@ def _build_probe(tmpdir: Path) -> Path:
     return exe
 
 
-@unittest.skipUnless(bool(CC_CMD) and shutil.which(CC_CMD[0]) is not None, "needs a C compiler")
+_EXPLICIT_CC = bool(os.environ.get("CC", "").strip())
+
+
+@unittest.skipUnless(
+    _EXPLICIT_CC or (bool(CC_CMD) and shutil.which(CC_CMD[0]) is not None),
+    "needs a C compiler",
+)
 class UvmReplayableFaultTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
