@@ -15,8 +15,8 @@ VF_STATUS_META = (f"ready={READY_STATE_OFFSET:#x}:{READY_STATE},set={':'.join(f'
                   f"status={':'.join(f'{x:#x}' for x in VF_STATUS_WINDOW)},tx={':'.join(map(str, VF_STATUS_TRANSPORT))}")
 NAFLL_PARAMS, GRID_MHZ = (405, 27, 1, 0), (0, 135, 1289, 1290, 1291, 1297, 1380, 1425, 1530)
 SLAVE_RATIOS, SLAVE_CASES = ((1, 95), (2, 93), (3, 90)), ((1, 1225), (2, 1200), (3, 1170), (3, 1400), (9, 1000))
-SAMPLE_CURVE = ((1290, 718750), (1335, 768750), (1380, 768750), (1380, 806250), (1425, 837500))
-FREQ_QUERIES, VOLT_QUERIES = (1200, 1290, 1297, 1380, 1425, 1432), (712500, 718750, 768750, 806250, 900000)
+OUT_SENTINELS, SAMPLE_CURVE = (0xDEAD0001, 0xDEAD0002), ((1290, 718750), (1335, 768750), (1380, 768750), (1380, 806250), (1425, 837500))
+FREQ_QUERIES, VOLT_QUERIES = (1200, 1290, 1297, 1380, 1425, 1432), (712500, 718750, 750000, 768750, 806250, 900000)
 SYMBOLS = {
     "_nv015016rm": 0x874670, "_nv050799rm": 0x8675E0, "_nv020035rm": 0x1AF4F0, "_nv017936rm": 0x941EF0,
     "_nv012207rm": 0x941C80, "_nv051833rm": 0x9F6D20, "_nv052565rm": 0xA097C0, "_nv018065rm": 0x93D400,
@@ -164,11 +164,11 @@ def capture() -> dict:
         slaves.append(f"{sdom}@{smhz}={call('_nv012738rm', gpu, prog0, dom, sdom, io):#x}:{half(io)}")
 
     def run_lookup(fn: str, val: int, flags: int):
-        w(io, pack("<II24x", flags, val))
+        w(io, pack("<II8xII8x", flags, val, *OUT_SENTINELS))
         w(stack + 0xFFF08, pack("<QQQ", io, io + 0x10, 0))
         return call(fn, gpu, dom, 0xFF, 0, 0, 0), word(io + 0x10), word(io + 0x14)
 
-    require(run_lookup("_nv012442rm", 0, 0) == (0x1F, 0, 0) == run_lookup("_nv012445rm", 0, 0), "zero lookup")
+    require((z0 := run_lookup("_nv012442rm", 0, 0)) == (0x1F, *OUT_SENTINELS) == run_lookup("_nv012445rm", 0, 0), "zero lookup")
     for fn, queries, dst in (("_nv012442rm", FREQ_QUERIES, f2v), ("_nv012445rm", VOLT_QUERIES, v2f)):
         for val in queries:
             (rc0, a0, b0), (rc1, a1, b1) = run_lookup(fn, val, 0), run_lookup(fn, val, 1)
@@ -185,7 +185,7 @@ def capture() -> dict:
         "vf_status_request_hex": vf_frames.pop(), "vf_status_cases": ",".join(vf_cases),
         "nafll_params": f"{':'.join(map(str, NAFLL_PARAMS))}:zero=0x1f", "nafll_points": got_c2[0],
         "slave_ratios": ",".join(f"{k}:{v}" for k, v in SLAVE_RATIOS), "slave_cases": got_c2[1],
-        "vf_curve": f"{','.join(f'{f}:{v}' for f, v in SAMPLE_CURVE)}:zero=0x1f",
+        "vf_curve": f"{','.join(f'{f}:{v}' for f, v in SAMPLE_CURVE)}:zero={z0[0]:#x}:{z0[1]:#x}:{z0[2]:#x}",
         "vf_freq_to_volt": f"_nv012442rm->_nv012733rm:{got_c2[2]}", "vf_volt_to_freq": f"_nv012445rm->_nv012746rm:{got_c2[3]}",
     }
 

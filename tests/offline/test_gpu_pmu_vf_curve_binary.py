@@ -21,8 +21,8 @@ class GpuPmuVfCurveOracleTests(unittest.TestCase):
         cls.report = json.loads(oracle.REPORT.read_text())
 
     def test_symbols_requests_gates_and_c2_vectors(self) -> None:
-        tree = ast.parse(Path(oracle.__file__).read_text(), filename=oracle.__file__)
-        self.assertEqual([n.lineno for n in ast.walk(tree) if isinstance(n, ast.Assert)], [])
+        self.assertEqual([n.lineno if isinstance(n, ast.Assert) else n.value for n in ast.walk(ast.parse(Path(oracle.__file__).read_text()))
+                          if isinstance(n, ast.Assert) or (isinstance(n, ast.Constant) and n.value in ("<II24x", "<II8xII8x"))], ["<II8xII8x"])
         for key, spec in (("perf_load_request_hex", (0x13, 0x02, 1, 0)),
                           ("perf_unload_request_hex", (0x13, 0x02, 0, 0)),
                           ("vf_status_request_hex", (0x0D, 0x00, 5, 1))):
@@ -34,6 +34,8 @@ class GpuPmuVfCurveOracleTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "unexpected RPC"):
                     oracle.check_rpc(bytes(mutated), *spec)
         grid, slaves, f2v, v2f = oracle.expected_c2_vectors()
+        self.assertEqual((oracle.OUT_SENTINELS, f2v.split(",")[-1], v2f.split(",")[0], v2f.split(",")[2]),
+                         ((0xDEAD0001, 0xDEAD0002), "1432=0:0/1425:837500", "712500=0:0/718750:1290", "750000=718750:1290/718750:1290"))
         self.assertEqual(self.report, {
             "original_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
             "chip_hal": "0x23", "rm_hal": 2, "transport": oracle.TRANSPORT,
@@ -49,7 +51,7 @@ class GpuPmuVfCurveOracleTests(unittest.TestCase):
                                "success=0x0:1:0xb8c50:0x50110:0+0xb8c50:0x50110:1",
             "nafll_params": f"{':'.join(map(str, oracle.NAFLL_PARAMS))}:zero=0x1f", "nafll_points": grid,
             "slave_ratios": ",".join(f"{k}:{v}" for k, v in oracle.SLAVE_RATIOS), "slave_cases": slaves,
-            "vf_curve": f"{','.join(f'{f}:{v}' for f, v in oracle.SAMPLE_CURVE)}:zero=0x1f",
+            "vf_curve": f"{','.join(f'{f}:{v}' for f, v in oracle.SAMPLE_CURVE)}:zero=0x1f:0xdead0001:0xdead0002",
             "vf_freq_to_volt": f"_nv012442rm->_nv012733rm:{f2v}", "vf_volt_to_freq": f"_nv012445rm->_nv012746rm:{v2f}",
         })
 
