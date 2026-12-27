@@ -1594,6 +1594,7 @@ void fixture_gsp_regs(bool on)
     gsp_regs_on = on;
     tlb_inv_stuck = false;
     pmc_en_set_ignored = false;
+    test_irq_bind_fail_once = 0;
     gsp_reg_count = 0;
     access_count = 0;
     if (!on)

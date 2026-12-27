@@ -2865,8 +2865,9 @@ impl LiveEngine {
                         Ordering::Acquire,
                     );
                 }
-                // `servicer.thread_service` re-enabled `active_mask`; mask stall sources
-                // again because binding failed so no unowned interrupt stays enabled.
+                // `thread_service_masked_into_with_sink` kept sources masked while
+                // binding; re-verify all PMC banks are masked (or fail-close the
+                // cold owner) before returning from the failed bind path.
                 let _ = self.mask_all_or_fail_close_cold_owner(raw);
                 // SAFETY: `self.pci` is live while `self.active` holds.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
@@ -18714,7 +18715,7 @@ mod tests {
         });
         NOTES.take();
         if path == TrapPath::InterruptThread {
-            let irq = LiveIrqContext::new();
+            let irq = LiveIrqContext::new(0);
             irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(BOTH));
             irq.armed.store(true, Ordering::Release);
             irq.thread_service(&mut FatalFaultBatch::new(0x100));
@@ -30924,10 +30925,11 @@ mod tests {
                     Some((eng.gpu_id, IRQ_REFRESH_SLOW_RETRY_DELAY_MS))
                 );
             });
-            // SAFETY: reads effective `0x140` (HUB remains masked while quiesced).
+            // SAFETY: reads effective `0x140` (all sources remain masked while the
+            // IRQ owner is still quiesced prior to `nv_rs_irq_arm`).
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
-                assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+                assert_eq!(effective, 0);
                 // Simulated post-refresh rearm failure (`0x140` readback error inside
                 // `live_irq_unmask`): owner stays disarmed, `mask_all_after_rearm_failure()`
                 // clears all PMC bits (`0`), and `pascal_fault_intr_restore_pending` stays
@@ -30937,12 +30939,14 @@ mod tests {
             }
             assert!(eng.mask_all_after_rearm_failure());
             assert!(eng.pascal_fault_intr_restore_pending);
-            // SAFETY: reads effective `0x140` (must be `0` while owner is disarmed) and
-            // rearms cleanly for HUB restoration.
+            // SAFETY: reads effective `0x140` (must be `0` while owner is disarmed),
+            // rearms cleanly (`0x140 == PFIFO | PGRAPH`), then restores HUB.
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
                 assert_eq!(effective, 0);
                 assert_eq!(nv_rs_irq_arm(eng.irq_handle), 0);
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+                assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
             }
             // Post-rearm transient HUB restore failure keeps `pending = true`; retry
             // restores `PMC_BIT_HUB` alongside `PFIFO | PGRAPH` and clears `pending`.
@@ -31380,16 +31384,38 @@ mod tests {
             };
             set_cold_irq_handle(pci, cold9.raw_ptr());
             let mut eng9 = LiveEngine::new();
+            eng9.irq_ctx_slot = 0;
             eng9.active = true;
             eng9.gpu_id = 0x778c;
             eng9.pci = pci;
             eng9.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
-            // SAFETY: inject one-shot bind failure before calling `arm_pgraph_irq`.
-            unsafe { fixture_irq_bind_fail_once(-16) };
+            // SAFETY: reset the GSP register/access log and inject one-shot bind failure.
+            unsafe {
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_irq_bind_fail_once(-16);
+            }
             assert!(!eng9.arm_pgraph_irq());
             assert!(!eng9.irq_armed);
-            // SAFETY: verify `0x140` stayed completely masked (`0`) across failed bind.
-            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
+            // SAFETY: verify neither `PMC_INTR_EN_SET_0` (`0x160`) nor `XVE_EOI` was
+            // written during the failed bind, and `0x140` stayed completely masked (`0`).
+            unsafe {
+                let access_end = fixture_access_count();
+                assert!(access_end > 0, "expected PMC register reads/writes during arm");
+                for i in 0..access_end {
+                    let (mut kind, mut off, mut val) = (0u32, 0u64, 0u32);
+                    assert!(fixture_access(i, &mut kind, &mut off, &mut val));
+                    if kind == u32::from(b'w') {
+                        assert_ne!(off, 0x160, "PMC_INTR_EN_SET_0 must not be written before arm");
+                        assert_ne!(
+                            off,
+                            u64::from(XVE_EOI),
+                            "XVE_EOI must not be written before arm"
+                        );
+                    }
+                }
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+            }
             assert_eq!(effective, 0);
             set_cold_irq_handle(pci, core::ptr::null_mut());
             drop(cold9);

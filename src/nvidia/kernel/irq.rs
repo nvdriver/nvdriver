@@ -1047,17 +1047,14 @@ mod deferred_slot_tests {
         let raw = NonNull::new(0xdead_beefusize as *mut c_void).unwrap();
         let idx = target_slot.into_index();
 
-        // While a reserved slot transitions into STORING for fake_pci, the
-        // same-PCI fence stays active while an unrelated PCI device is never blocked.
-        assert!(DEFERRED_COLD_IRQ_CLOSES[idx]
-            .state
-            .compare_exchange(
-                DEFERRED_SLOT_RESERVED,
-                DEFERRED_SLOT_STORING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok());
+        // While a slot is actively closing for fake_pci, the same-PCI fence
+        // stays active while an unrelated PCI device is never blocked.
+        {
+            let mut table = DeferredTableGuard::lock();
+            let slots = table.slots_mut();
+            assert_eq!(slots[idx].state, DEFERRED_SLOT_RESERVED);
+            slots[idx].state = DEFERRED_SLOT_CLOSING;
+        }
         assert!(has_deferred_cold_irq_closes_for_pci(fake_pci));
         assert_eq!(retry_deferred_cold_irq_closes_for_pci(fake_pci), Err(-16));
         assert!(!has_deferred_cold_irq_closes_for_pci(other_pci));
@@ -1065,23 +1062,19 @@ mod deferred_slot_tests {
         assert!(retry_all_deferred_cold_irq_closes());
 
         // Restore RESERVED and exercise the normal defer_failed_irq_close handoff.
-        DEFERRED_COLD_IRQ_CLOSES[idx]
-            .state
-            .store(DEFERRED_SLOT_RESERVED, Ordering::Release);
+        {
+            let mut table = DeferredTableGuard::lock();
+            table.slots_mut()[idx].state = DEFERRED_SLOT_RESERVED;
+        }
         defer_failed_irq_close(fake_pci, raw, idx);
         assert!(has_deferred_cold_irq_closes_for_pci(fake_pci));
         assert!(!has_deferred_cold_irq_closes_for_pci(other_pci));
 
         // Clean up the synthetic slot directly without invoking C close on the fake pointer.
-        DEFERRED_COLD_IRQ_CLOSES[idx]
-            .raw
-            .store(ptr::null_mut(), Ordering::Release);
-        DEFERRED_COLD_IRQ_CLOSES[idx]
-            .pci
-            .store(ptr::null_mut(), Ordering::Release);
-        DEFERRED_COLD_IRQ_CLOSES[idx]
-            .state
-            .store(DEFERRED_SLOT_EMPTY, Ordering::Release);
+        {
+            let mut table = DeferredTableGuard::lock();
+            table.slots_mut()[idx].clear();
+        }
         for slot in others.iter_mut() {
             *slot = None;
         }
@@ -1310,9 +1303,10 @@ mod deferred_slot_tests {
         assert!(!retire_removed_pcis_for_closed_irqs(|_| true));
 
         let pci = 0x7777_1000usize as *mut c_void;
-        let fail_mask = AtomicBool::new(true);
+        let fail_mask = AtomicBool::new(false);
         // SAFETY: `fail_mask` outlives the IRQ owner drained below.
         let raw = unsafe { alloc_and_arm_flaky_test_irq(&fail_mask) };
+        fail_mask.store(true, Ordering::Release);
         // SAFETY: `raw` is a live test IRQ slot.
         let irq = unsafe { LinuxIrq::try_from_test_raw(pci, raw) }.expect("slot available");
         drop(irq);
