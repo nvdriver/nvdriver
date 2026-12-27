@@ -25,6 +25,9 @@ static int g_dlclose_calls = 0;
 static int g_atexit_registered = 0;
 static int g_sync_create_calls = 0;
 static int g_alloc_mem_type = -1;
+static int g_vk_submits = 0;
+static int g_vk_waits = 0;
+static int g_vk_releases = 0;
 
 static const char *scenario(void) {
     const char *s = getenv("SCENARIO");
@@ -38,8 +41,10 @@ static void report_counts(void) {
     if (!f) return;
     fprintf(
         f,
-        "{\"dlopen_calls\":%d,\"dlclose_calls\":%d,\"sync_create_calls\":%d,\"alloc_mem_type\":%d}\n",
-        g_dlopen_calls, g_dlclose_calls, g_sync_create_calls, g_alloc_mem_type
+        "{\"dlopen_calls\":%d,\"dlclose_calls\":%d,\"sync_create_calls\":%d,\"alloc_mem_type\":%d,"
+        "\"vk_submits\":%d,\"vk_waits\":%d,\"vk_releases\":%d}\n",
+        g_dlopen_calls, g_dlclose_calls, g_sync_create_calls, g_alloc_mem_type,
+        g_vk_submits, g_vk_waits, g_vk_releases
     );
     fclose(f);
 }
@@ -133,7 +138,7 @@ int32_t vkCreateInstance(const void *ci, const void *alloc, void **inst) {
     *inst = (void *)0x701;
     return 0;
 }
-void vkDestroyInstance(void *inst, const void *alloc) { (void)inst; (void)alloc; }
+void vkDestroyInstance(void *inst, const void *alloc) { (void)inst; (void)alloc; g_vk_releases++; }
 int32_t vkEnumeratePhysicalDevices(void *inst, uint32_t *count, void **devs) {
     (void)inst;
     if (!devs) { *count = 1; return 0; }
@@ -162,6 +167,9 @@ void vkGetPhysicalDeviceMemoryProperties(void *pd, VkMemProps *m) {
         /* Sits immediately past types[31]; without the 32-entry cap, types[32].flags
          * reads heap_count and spuriously matches DEVICE_LOCAL_BIT when bits != 0. */
         m->heap_count = 0xFFFFFFFFu;
+    } else {
+        m->count = 1;
+        m->types[0].flags = 7; /* DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT */
     }
 }
 int32_t vkCreateDevice(void *pd, const void *dci, const void *alloc, void **dev) {
@@ -169,10 +177,11 @@ int32_t vkCreateDevice(void *pd, const void *dci, const void *alloc, void **dev)
     *dev = (void *)0x703;
     return 0;
 }
-static void stub_vkDestroyDevice(void *d, const void *a) { (void)d; (void)a; }
+static void stub_vkDestroyDevice(void *d, const void *a) { (void)d; (void)a; g_vk_releases++; }
 static void stub_vkGetDeviceQueue(void *d, uint32_t f, uint32_t i, void **q) { (void)d; (void)f; (void)i; *q = (void *)0x704; }
-static int32_t stub_vkCreateImage(void *d, const void *ci, const void *a, uint64_t *img) { (void)d; (void)ci; (void)a; *img = 1; return 0; }
-static void stub_vkDestroyImage(void *d, uint64_t img, const void *a) { (void)d; (void)img; (void)a; }
+static void stub_vkReleaseHandle(void *d, uint64_t handle, const void *a) {
+    (void)d; (void)handle; (void)a; g_vk_releases++;
+}
 static void stub_vkGetImageMemoryRequirements(void *d, uint64_t img, VkMemReq *r) {
     (void)d; (void)img;
     r->size = 4096;
@@ -181,22 +190,96 @@ static void stub_vkGetImageMemoryRequirements(void *d, uint64_t img, VkMemReq *r
 }
 typedef struct { uint32_t sType; const void *pNext; uint64_t allocationSize; uint32_t memoryTypeIndex; } VkMemAllocInfo;
 static int32_t stub_vkAllocateMemory(void *d, const void *ai, const void *a, uint64_t *mem) {
-    (void)d; (void)a; (void)mem;
+    (void)d; (void)a;
     const VkMemAllocInfo *info = (const VkMemAllocInfo *)ai;
     g_alloc_mem_type = (int)info->memoryTypeIndex;
-    return -1;
+    if (strcmp(scenario(), "vk_fence_timeout") != 0) return -1;
+    *mem = 2;
+    return 0;
 }
-static void stub_noop(void) {}
-
+static int32_t stub_vkCreateHandle(void *d, const void *ci, const void *a, uint64_t *handle) {
+    (void)d; (void)ci; (void)a; *handle = 3; return 0;
+}
+static int32_t stub_vkBindMemory(void *d, uint64_t object, uint64_t mem, uint64_t offset) {
+    (void)d; (void)object; (void)mem; (void)offset; return 0;
+}
+static int32_t stub_vkMapMemory(void *d, uint64_t mem, uint64_t offset, uint64_t size,
+                               uint32_t flags, void **mapped) {
+    static uint8_t staging[64 * 64 * 4];
+    (void)d; (void)mem; (void)offset; (void)size; (void)flags;
+    *mapped = staging;
+    return 0;
+}
+static int32_t stub_vkAllocateCommandBuffers(void *d, const void *info, void **cmd) {
+    (void)d; (void)info; *cmd = (void *)0x705; return 0;
+}
+static int32_t stub_vkBeginCommandBuffer(void *cmd, const void *info) {
+    (void)cmd; (void)info; return 0;
+}
+static int32_t stub_vkEndCommandBuffer(void *cmd) { (void)cmd; return 0; }
+static void stub_vkUnmapMemory(void *d, uint64_t mem) { (void)d; (void)mem; }
+static void stub_vkCmdBeginRenderPass(void *cmd, const void *info, uint32_t contents) {
+    (void)cmd; (void)info; (void)contents;
+}
+static void stub_vkCmdEndRenderPass(void *cmd) { (void)cmd; }
+static void stub_vkCmdCopyImageToBuffer(void *cmd, uint64_t img, uint32_t layout,
+                                        uint64_t buf, uint32_t count, const void *regions) {
+    (void)cmd; (void)img; (void)layout; (void)buf; (void)count; (void)regions;
+}
+static void stub_vkCmdPipelineBarrier(void *cmd, uint32_t src, uint32_t dst, uint32_t flags,
+                                      uint32_t mem_count, const void *mem, uint32_t buf_count,
+                                      const void *buf, uint32_t img_count, const void *img) {
+    (void)cmd; (void)src; (void)dst; (void)flags; (void)mem_count; (void)mem;
+    (void)buf_count; (void)buf; (void)img_count; (void)img;
+}
+static int32_t stub_vkQueueSubmit(void *q, uint32_t count, const void *info, uint64_t fence) {
+    (void)q; (void)count; (void)info; (void)fence; g_vk_submits++; return 0;
+}
+static int32_t stub_vkWaitForFences(void *d, uint32_t count, const uint64_t *fences,
+                                   uint32_t all, uint64_t timeout) {
+    (void)d; (void)count; (void)fences; (void)all; (void)timeout;
+    g_vk_waits++;
+    return 2; /* VK_TIMEOUT */
+}
 void *vkGetDeviceProcAddr(void *dev, const char *name) {
     (void)dev;
+#define DEVICE_FN(vk, stub) if (strcmp(name, #vk) == 0) return (void *)(uintptr_t)stub
     if (strcmp(name, "vkDestroyDevice") == 0) return (void *)(uintptr_t)stub_vkDestroyDevice;
     if (strcmp(name, "vkGetDeviceQueue") == 0) return (void *)(uintptr_t)stub_vkGetDeviceQueue;
-    if (strcmp(name, "vkCreateImage") == 0) return (void *)(uintptr_t)stub_vkCreateImage;
-    if (strcmp(name, "vkDestroyImage") == 0) return (void *)(uintptr_t)stub_vkDestroyImage;
+    DEVICE_FN(vkCreateImage, stub_vkCreateHandle);
+    DEVICE_FN(vkDestroyImage, stub_vkReleaseHandle);
     if (strcmp(name, "vkGetImageMemoryRequirements") == 0) return (void *)(uintptr_t)stub_vkGetImageMemoryRequirements;
     if (strcmp(name, "vkAllocateMemory") == 0) return (void *)(uintptr_t)stub_vkAllocateMemory;
-    return (void *)(uintptr_t)stub_noop;
+    DEVICE_FN(vkCreateImageView, stub_vkCreateHandle);
+    DEVICE_FN(vkCreateRenderPass, stub_vkCreateHandle);
+    DEVICE_FN(vkCreateFramebuffer, stub_vkCreateHandle);
+    DEVICE_FN(vkCreateBuffer, stub_vkCreateHandle);
+    DEVICE_FN(vkCreateCommandPool, stub_vkCreateHandle);
+    DEVICE_FN(vkCreateFence, stub_vkCreateHandle);
+    DEVICE_FN(vkFreeMemory, stub_vkReleaseHandle);
+    DEVICE_FN(vkDestroyImageView, stub_vkReleaseHandle);
+    DEVICE_FN(vkDestroyRenderPass, stub_vkReleaseHandle);
+    DEVICE_FN(vkDestroyFramebuffer, stub_vkReleaseHandle);
+    DEVICE_FN(vkDestroyBuffer, stub_vkReleaseHandle);
+    DEVICE_FN(vkDestroyCommandPool, stub_vkReleaseHandle);
+    DEVICE_FN(vkDestroyFence, stub_vkReleaseHandle);
+    DEVICE_FN(vkGetBufferMemoryRequirements, stub_vkGetImageMemoryRequirements);
+    DEVICE_FN(vkBindImageMemory, stub_vkBindMemory);
+    DEVICE_FN(vkBindBufferMemory, stub_vkBindMemory);
+    DEVICE_FN(vkMapMemory, stub_vkMapMemory);
+    DEVICE_FN(vkUnmapMemory, stub_vkUnmapMemory);
+    DEVICE_FN(vkAllocateCommandBuffers, stub_vkAllocateCommandBuffers);
+    DEVICE_FN(vkBeginCommandBuffer, stub_vkBeginCommandBuffer);
+    DEVICE_FN(vkEndCommandBuffer, stub_vkEndCommandBuffer);
+    DEVICE_FN(vkCmdBeginRenderPass, stub_vkCmdBeginRenderPass);
+    DEVICE_FN(vkCmdEndRenderPass, stub_vkCmdEndRenderPass);
+    DEVICE_FN(vkCmdCopyImageToBuffer, stub_vkCmdCopyImageToBuffer);
+    DEVICE_FN(vkCmdPipelineBarrier, stub_vkCmdPipelineBarrier);
+    DEVICE_FN(vkDeviceWaitIdle, stub_vkEndCommandBuffer);
+    DEVICE_FN(vkQueueSubmit, stub_vkQueueSubmit);
+    DEVICE_FN(vkWaitForFences, stub_vkWaitForFences);
+#undef DEVICE_FN
+    return NULL;
 }
 
 void *__wrap_dlsym(void *handle, const char *symbol) {
@@ -290,6 +373,17 @@ class DesktopGlVkProbeSafetyTests(unittest.TestCase):
         self.assertEqual(counts["alloc_mem_type"], 0, msg=proc.stderr)
         self.assertEqual(counts["dlopen_calls"], 1)
         self.assertEqual(counts["dlclose_calls"], 1)
+
+
+    def test_vulkan_fence_timeout_keeps_pending_objects_and_library(self) -> None:
+        proc, counts = self._run(["--only-vk"], "vk_fence_timeout")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("vkWaitForFences failed: 2", proc.stderr)
+        self.assertEqual(counts["vk_submits"], 1)
+        self.assertEqual(counts["vk_waits"], 1)
+        self.assertEqual(counts["vk_releases"], 0)
+        self.assertEqual(counts["dlopen_calls"], 1)
+        self.assertEqual(counts["dlclose_calls"], 0)
 
 
 if __name__ == "__main__":
