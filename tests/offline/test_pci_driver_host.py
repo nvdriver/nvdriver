@@ -448,10 +448,17 @@ void pci_disable_sriov(struct pci_dev *dev)
     dev->num_vfs = 0;
 }
 
+static int mock_event_seq = 0;
 static int mock_clear_master_calls = 0;
+static int mock_clear_master_seq = 0;
 static int mock_enable_mem_ret = 0;
 static int mock_disable_dev_calls = 0;
-void pci_clear_master(struct pci_dev *dev) { dev->bus_master = false; mock_clear_master_calls++; }
+void pci_clear_master(struct pci_dev *dev)
+{
+    dev->bus_master = false;
+    mock_clear_master_calls++;
+    mock_clear_master_seq = ++mock_event_seq;
+}
 int pci_enable_device_mem(struct pci_dev *dev)
 {
     if (mock_enable_mem_ret)
@@ -541,6 +548,8 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci)
 }
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable)
 {
+    if (enable && pci->suspend_dma_revoked)
+        return -EACCES;
     if (pci->bm_set_ret)
         return pci->bm_set_ret;
     pci->bm_enabled = enable;
@@ -560,6 +569,8 @@ static int mock_owner_remove_calls = 0;
 static int mock_owner_unreg_open_calls = 0;
 static bool mock_worker_stop_ok = true;
 static int mock_worker_stop_bounded_calls = 0;
+static unsigned int mock_worker_stop_bounded_last_ms = 0;
+static int mock_worker_stop_bounded_seq = 0;
 static bool mock_wait_diag_ok = true;
 
 int nv_rs_gpu_owner_queue_init(void) { return mock_queue_init_ret; }
@@ -602,7 +613,13 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *o) { assert(
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned int ms) { (void)o; (void)ms; return mock_wait_diag_ok; }
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { (void)o; return 0; }
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned int ms)
-{ (void)o; (void)ms; mock_worker_stop_bounded_calls++; return mock_worker_stop_ok; }
+{
+    (void)o;
+    mock_worker_stop_bounded_calls++;
+    mock_worker_stop_bounded_last_ms = ms;
+    mock_worker_stop_bounded_seq = ++mock_event_seq;
+    return mock_worker_stop_ok;
+}
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *o, bool v) { o->aer_recovering = v; }
 void nv_rs_open_trace(const char *where) { (void)where; }
 bool nv_rs_runtime_engines(void) { return true; }
@@ -634,10 +651,17 @@ static int mock_gate_open_calls = 0;
 void nv_rs_gate_open(const void *dev) { (void)dev; mock_gate_open_calls++; }
 
 static int mock_modeset_unreg_calls = 0;
+static int mock_modeset_unreg_seq = 0;
 static int mock_modeset_quiesce_calls = 0;
 static bool mock_modeset_last_quiescent = false;
 static bool mock_modeset_quiesce_ret = true;
-bool nv_rs_modeset_unregister_gpu(u32 gpu_id) { (void)gpu_id; mock_modeset_unreg_calls++; return true; }
+bool nv_rs_modeset_unregister_gpu(u32 gpu_id)
+{
+    (void)gpu_id;
+    mock_modeset_unreg_calls++;
+    mock_modeset_unreg_seq = ++mock_event_seq;
+    return true;
+}
 bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool q)
 { (void)gpu_id; mock_modeset_quiesce_calls++; mock_modeset_last_quiescent = q; return mock_modeset_quiesce_ret; }
 
@@ -783,11 +807,21 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_registered_driver->sriov_configure(&pdev, 0) == -EBUSY);
     pdev.vfs_assigned = 0;
 
-    /* Shutdown unregisters modeset, stops runtime worker, clears bus master */
+    /* Shutdown unregisters modeset, stops runtime worker (3000 ms), then clears bus master */
+    pdev.bus_master = true;
     mock_modeset_unreg_calls = 0;
+    mock_modeset_unreg_seq = 0;
+    mock_worker_stop_bounded_calls = 0;
+    mock_worker_stop_bounded_last_ms = 0;
+    mock_worker_stop_bounded_seq = 0;
     mock_clear_master_calls = 0;
+    mock_clear_master_seq = 0;
     mock_registered_driver->shutdown(&pdev);
-    assert(mock_modeset_unreg_calls == 1 && !pdev.bus_master && mock_clear_master_calls == 1);
+    assert(mock_modeset_unreg_calls == 1);
+    assert(mock_worker_stop_bounded_calls == 1 && mock_worker_stop_bounded_last_ms == 3000u);
+    assert(!pdev.bus_master && mock_clear_master_calls == 1);
+    assert(mock_modeset_unreg_seq < mock_worker_stop_bounded_seq);
+    assert(mock_worker_stop_bounded_seq < mock_clear_master_seq);
 
     /* Remove with unassigned VFs queues deferred disable work, drops asleep GPU, notes quiescence */
     mock_ga10x_is_asleep = true;
@@ -867,11 +901,14 @@ static void test_aer_recovery(void)
     mock_wait_event_timeout_rc = 0;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
 
-    /* 3. slot_reset: permanent quarantine checks PCI_COMMAND_MASTER off and retries retained cleanup */
+    /* 3. slot_reset: permanent quarantine clears Bus Master, checks PCI_COMMAND_MASTER off, and retries retained cleanup */
     mock_quarantine_state = 2u; /* PERMANENT */
+    pdev.bus_master = true;
     pdev.pci_command = 0;
+    mock_clear_master_calls = 0;
     mock_retry_retained_calls = 0;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    assert(mock_clear_master_calls == 1 && !pdev.bus_master);
     assert(mock_retry_retained_calls == 1);
 
     /* If PCI_COMMAND still has MASTER set, refuses without calling retry_retained_cleanup */
