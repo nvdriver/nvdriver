@@ -1789,7 +1789,11 @@ static struct attribute *nv_rs_driver_attrs[] = { &driver_attr_release_retained.
 ATTRIBUTE_GROUPS(nv_rs_driver);
 
 static struct pci_driver nv_rs_driver = {
-    .name = "nvidia_rs", .id_table = nv_rs_ids,
+    /* Report the stock NVIDIA PCI driver name so unpatched userspace reads
+     * DRIVER=nvidia from uevent and /sys/bus/pci/drivers/nvidia. If stock
+     * nvidia already owns that name (side-by-side mode), registration falls
+     * back to the clean-room module identity "nvidia_rs". */
+    .name = "nvidia", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
 #ifdef CONFIG_PCI_IOV
     .sriov_configure = nv_rs_sriov_configure,
@@ -1818,6 +1822,12 @@ int nv_rs_pci_driver_register(void)
     }
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
+    /* driver_register() refuses a duplicate bus driver name with -EBUSY. */
+    if (error == -EBUSY || error == -EEXIST) {
+        pr_info("nvidia_rs: PCI driver name 'nvidia' is already registered; using 'nvidia_rs'\n");
+        nv_rs_driver.name = "nvidia_rs";
+        error = pci_register_driver(&nv_rs_driver);
+    }
     if (error) {
         nv_rs_gsp_clk_override_exit();
         nv_rs_laptop_tgp_exit();

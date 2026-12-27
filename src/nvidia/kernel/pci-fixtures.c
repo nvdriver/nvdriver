@@ -1,7 +1,7 @@
 #define NV_RS_PCI_HOST_FIXTURE
 #include "../../../kernel-open/nvidia/pci_adapter.c"
 #include <stdio.h>
-static struct pci_driver own={"nvidia_rs"},other={"nvidia"};
+static struct pci_driver own={"nvidia_rs"},other={"amdgpu"},stock={"nvidia"};
 static unsigned int checks;
 #define CHECK(v) do{assert(v);checks++;}while(0)
 static struct pci_dev initial(void){struct pci_dev p={0};p.driver=&own;p.vendor=0x10de;p.class=0x030200;p.references=1;p.start=0x100000;p.length=sizeof mmio;p.flags=IORESOURCE_MEM;return p;}
@@ -10,6 +10,8 @@ static void record_call_unless_revoked(void *ctx){(*(unsigned int*)ctx)++;}
 int main(void){
  struct pci_dev p=initial();struct nv_rs_pci *lease=(void*)1;current=&p;(void)current;
  p.driver=&other;CHECK(nv_rs_pci_open(&p,&lease)==-EPERM&&lease==NULL);clean(&p);
+ /* The stock "nvidia" bus name is admitted for userspace compatibility. */
+ p.driver=&stock;lease=(void*)1;CHECK(!nv_rs_pci_open(&p,&lease));CHECK(p.references==2);nv_rs_pci_put(lease);clean(&p);
  p=initial();p.class=0x030100;CHECK(nv_rs_pci_open(&p,&lease)==-ENODEV);clean(&p);
  p=initial();p.length=0xa00;CHECK(nv_rs_pci_open(&p,&lease)==-ENXIO);clean(&p);
  for(fail_at=1;fail_at<=5;fail_at++){p=initial();lease=(void*)1;CHECK(nv_rs_pci_open(&p,&lease)!=0&&lease==NULL);clean(&p);}fail_at=0;
