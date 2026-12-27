@@ -504,7 +504,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     if let Err(e) = fb.validate() {
         return fb_errno(e, &io);
     }
-    // SAFETY: `out_published` was validated non-null and writable at entry.
+    // SAFETY: Entry checks that `out_published` is non-null; the caller guarantees writable storage.
     unsafe { out_published.write(1) };
     if let Err(e) = gv11b_fb::fb_init_sysmem(&mut io, &fb) {
         return fb_errno(e, &io);
@@ -645,7 +645,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_compose_ls_blob(
         &mut []
     } else {
         // SAFETY: Caller's `# Safety` contract guarantees `out_blob` points to
-        // `out_cap` exclusively writable initialized bytes non-overlapping `fw`.
+        // `out_cap` exclusively writable initialized bytes and does not overlap any borrowed firmware input.
         let Some(dst) = (unsafe { byte_slice_mut(out_blob, out_cap) }) else {
             return EINVAL;
         };
@@ -781,7 +781,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
         &img,
         sec.image(),
         &inst,
-        // SAFETY: `out_published` was validated non-null and writable at entry.
+        // SAFETY: Entry checks that `out_published` is non-null; the caller guarantees writable storage.
         || unsafe { out_published.write(1) },
     );
     let status = match ret {
