@@ -5435,7 +5435,9 @@ fn runtime_startup_pmu_volt_and_pmgr(
     }
     let groups_clean = power.is_some() && *field!(io, replies_clean);
     log_card_rail(io, power.is_some());
-    if power.is_some() {
+    // Stock divergence SD-219: the no-raise VOLT, CLK and PERF startup steps are opt-in.
+    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
+    if power.is_some() && unsafe { nv_rs_v100_power_balance() } {
         runtime_pmu_volt_load_for_power(io);
         runtime_pmu_clk_load_groups(io);
         runtime_pmu_perf_load(io, groups_clean);
@@ -9294,9 +9296,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load_for_power(io: &mut PmuIo<'_, '_>) {
-    // stock divergence SD-219: no-raise startup VOLT groups run only behind v100_power_balance.
-    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
-    if !unsafe { nv_rs_v100_power_balance() } || field!(io, volt_groups_loaded).is_some() {
+    if field!(io, volt_groups_loaded).is_some() {
         return;
     }
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
@@ -9384,11 +9384,6 @@ fn pmu_send_clk_group(
 #[inline(never)]
 fn runtime_pmu_clk_load_groups(io: &mut PmuIo<'_, '_>) {
     use nv_rs_core::gpu::pmu_clk_groups::ClkGroup;
-    // stock divergence SD-219: CLK groups are uploaded only when `v100_power_balance` is on.
-    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
-    if !unsafe { nv_rs_v100_power_balance() } {
-        return;
-    }
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let saved_budget = *field!(io, budget);
@@ -9456,11 +9451,6 @@ fn pmu_read_vf_status(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> (u32, u32) {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
-    // stock divergence SD-219: `PERF LOAD` runs only when `v100_power_balance` is on.
-    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
-    if !unsafe { nv_rs_v100_power_balance() } {
-        return;
-    }
     if !groups_clean
         || *field!(io, volt_groups_loaded) != Some(true)
         || !*field!(io, clk_groups_loaded)
