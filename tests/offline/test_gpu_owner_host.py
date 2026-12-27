@@ -680,6 +680,8 @@ static struct {
     bool first_open_runs_runtime_loop;
     bool first_open_hang_gr_reset;
     bool first_open_ignore_stop_once;
+    bool wait_gr_claimed_on_timeout;
+    struct completion worker_gr_claimed;
     struct completion worker_allow_gr_done;
     struct completion worker_allow_exit;
     bool pm_is_suspended;
@@ -708,7 +710,7 @@ static struct {
 
 static void reset_mock(void)
 {
-    M.timeout_cap_ms = 0;
+    __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
     M.in_atomic_flag = false;
     M.process_ctx = true;
     M.crypto_alloc_err = 0;
@@ -729,8 +731,9 @@ static void reset_mock(void)
     M.first_open_calls = 0;
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = false;
-    M.first_open_hang_gr_reset = false;
-    M.first_open_ignore_stop_once = false;
+    __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&M.first_open_ignore_stop_once, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&M.wait_gr_claimed_on_timeout, false, __ATOMIC_RELEASE);
     M.pm_is_suspended = false;
     M.pm_is_runtime_suspended = false;
     M.pm_has_resume_failed = false;
@@ -755,8 +758,9 @@ unsigned long mock_jiffies(void) {
 }
 
 unsigned long mock_effective_timeout_ms(unsigned long jiffies_timeout) {
-    if (M.timeout_cap_ms > 0 && jiffies_timeout > M.timeout_cap_ms)
-        return M.timeout_cap_ms;
+    unsigned long cap = __atomic_load_n(&M.timeout_cap_ms, __ATOMIC_ACQUIRE);
+    if (cap > 0 && jiffies_timeout > cap)
+        return cap;
     return jiffies_timeout;
 }
 
@@ -805,6 +809,8 @@ void wait_for_completion(struct completion *x) {
     pthread_mutex_unlock(&x->m);
 }
 unsigned long wait_for_completion_timeout(struct completion *x, unsigned long timeout) {
+    if (__atomic_exchange_n(&M.wait_gr_claimed_on_timeout, false, __ATOMIC_ACQ_REL))
+        wait_for_completion(&M.worker_gr_claimed);
     struct timespec ts;
     unsigned long ms = mock_effective_timeout_ms(timeout);
     mock_abs_deadline(&ts, ms);
@@ -1195,22 +1201,25 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     if (!M.first_open_runs_runtime_loop)
         return M.first_open_ret;
 
-    /* Simulate runtime kthread owning rm_api across park_wait loop. */
+    /* Mirror with_open_power() (gpu.rs:948-954): worker holds its own PM reference
+     * before parking (park_wait drops it while parked and reacquires on exit). */
+    assert(nv_rs_pci_power_get(M.active_pci) == 0);
     nv_rs_rm_api_lock();
     assert(nv_rs_is_runtime_kthread() == true);
     nv_rs_runtime_set_short_wait(M.active_pci, true);
     for (;;) {
         int ev = nv_rs_runtime_park_wait(M.active_pci);
         if (ev <= 0) {
-            if (M.first_open_ignore_stop_once) {
-                M.first_open_ignore_stop_once = false;
+            if (__atomic_exchange_n(&M.first_open_ignore_stop_once, false, __ATOMIC_ACQ_REL)) {
                 wait_for_completion(&M.worker_allow_exit);
             }
             nv_rs_rm_api_unlock();
+            nv_rs_pci_power_put(M.active_pci);
             return ev;
         }
         if (ev == 1) {
-            if (M.first_open_hang_gr_reset) {
+            if (__atomic_load_n(&M.first_open_hang_gr_reset, __ATOMIC_ACQUIRE)) {
+                complete(&M.worker_gr_claimed);
                 wait_for_completion(&M.worker_allow_gr_done);
             }
             nv_rs_runtime_gr_reset_complete(M.active_pci, 0);
@@ -1403,8 +1412,11 @@ static void test_metadata_clamps_and_sha256(void)
 
     /* Boot input SHA-256 validation & failure output preservation */
     u8 input[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
-    u8 out[32];
-    memset(out, 0x55, sizeof(out));
+    u8 sentinel[32], expected[32], out[32];
+    memset(sentinel, 0x55, sizeof(sentinel));
+    for (unsigned int i = 0; i < 32; i++)
+        expected[i] = (u8)((input[i % 4] ^ (u8)i) + 1u);
+    memcpy(out, sentinel, sizeof(out));
     assert(nv_rs_boot_input_sha256(NULL, 4, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 0, out) == -EINVAL);
     assert(nv_rs_boot_input_sha256(input, 64 * 1024 * 1024 + 1, out) == -EINVAL);
@@ -1413,10 +1425,10 @@ static void test_metadata_clamps_and_sha256(void)
     M.process_ctx = true;
     M.crypto_digest_err = -EIO;
     assert(nv_rs_boot_input_sha256(input, 4, out) == -EIO);
-    assert(out[0] == 0x55); /* output unchanged on failure */
+    assert(memcmp(out, sentinel, sizeof(out)) == 0); /* all 32 bytes unchanged on failure */
     M.crypto_digest_err = 0;
     assert(nv_rs_boot_input_sha256(input, 4, out) == 0);
-    assert(out[0] == (u8)((0xaa ^ 0) + 1u));
+    assert(memcmp(out, expected, sizeof(out)) == 0); /* all 32 bytes match mock digest */
 }
 
 static void test_owner_lifecycle_and_diag_open(void)
@@ -1529,6 +1541,7 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_gpu_owner_queue_init() == 0);
     assert(nv_rs_gpu_owner_create(&pci, &info, &owner) == 0);
     M.active_pci = &pci;
+    init_completion(&M.worker_gr_claimed);
     init_completion(&M.worker_allow_gr_done);
     init_completion(&M.worker_allow_exit);
 
@@ -1554,25 +1567,29 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_runtime_request_gr_reset(&pci) == 0);
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == false);
 
-    /* Normal HSHUB update round-trip verifies all 4 arguments reach worker */
+    /* Normal HSHUB update round-trip verifies all 4 arguments reach worker and PM refs stay balanced */
     assert(nv_rs_runtime_request_hshub_update(&pci, 0x11, 0x22, 0x33, 0x44) == 0);
+    assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
 
-    /* In-flight GR reset timeout returns -EINPROGRESS while worker holds GR0,
+    /* In-flight GR reset timeout returns -EINPROGRESS strictly after worker claims ev==1,
      * then clears in_flight once worker completes. */
-    M.timeout_cap_ms = 20;
-    M.first_open_hang_gr_reset = true;
+    reinit_completion(&M.worker_gr_claimed);
+    reinit_completion(&M.worker_allow_gr_done);
+    __atomic_store_n(&M.timeout_cap_ms, 20UL, __ATOMIC_RELEASE);
+    __atomic_store_n(&M.first_open_hang_gr_reset, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&M.wait_gr_claimed_on_timeout, true, __ATOMIC_RELEASE);
     assert(nv_rs_runtime_request_gr_reset(&pci) == -EINPROGRESS);
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == true);
     complete(&M.worker_allow_gr_done);
     for (int i = 0; i < 100 && nv_rs_runtime_gr_reset_in_flight(&pci); i++)
         usleep(5000);
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == false);
-    M.first_open_hang_gr_reset = false;
-    M.timeout_cap_ms = 0;
+    __atomic_store_n(&M.first_open_hang_gr_reset, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&M.timeout_cap_ms, 0UL, __ATOMIC_RELEASE);
 
     /* Bounded stop timeout defers join; subsequent runtime_start returns -EBUSY
      * until worker exits, then reclaims cleanly and restarts! */
-    M.first_open_ignore_stop_once = true;
+    __atomic_store_n(&M.first_open_ignore_stop_once, true, __ATOMIC_RELEASE);
     assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 25) == false);
     assert(nv_rs_gpu_owner_runtime_active(owner) == true);
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EBUSY);
@@ -1589,6 +1606,7 @@ static void test_runtime_kthread_and_requests(void)
     assert(restart_rc == 0);
     assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
     assert(nv_rs_gpu_owner_runtime_active(owner) == false);
+    assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
 
     nv_rs_gpu_owner_remove(owner);
     assert(nv_rs_gpu_owner_pending() == 0);
@@ -1656,6 +1674,7 @@ class GpuOwnerHostTests(unittest.TestCase):
                 + [
                     "-std=gnu11",
                     "-pthread",
+                    "-UNDEBUG",
                     "-Wall",
                     "-Wextra",
                     "-Werror",
