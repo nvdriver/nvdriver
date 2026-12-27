@@ -653,8 +653,10 @@ impl TeardownHandles {
     /// context was created). When `cuCtxDestroy` fails, keeps `self.ctx` non-null so the teardown
     /// worker can retry destruction cleanly.
     fn destroy_step(&mut self) -> bool {
-        // SAFETY: each non-null handle/buffer was created on `self.ctx` via `self.api`, is
-        // uniquely owned by `self`, and is cleared/drained after destruction so it is freed once.
+        // SAFETY: `self` uniquely owns each non-null resource created on `self.ctx` via `self.api`.
+        // Synchronous cleanup runs with that context current; the teardown worker does not make
+        // it current. Each resource release is best-effort and attempted once before clearing
+        // the handle. Context destruction reclaims any remaining resources.
         unsafe {
             if !self.event.is_null() {
                 let _ = (self.api.cu_event_destroy)(self.event);
