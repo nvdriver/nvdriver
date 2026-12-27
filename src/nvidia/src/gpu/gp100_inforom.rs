@@ -324,7 +324,11 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
             return AreaHeader::ReadError;
         };
         if magic != MAGIC {
-            return AreaHeader::NotMagic;
+            return if magic != u32::MAX && crate::gpu::bar0_poll::is_pri_fault_word(magic) {
+                AreaHeader::Malformed
+            } else {
+                AreaHeader::NotMagic
+            };
         }
         let Some(version) = self.word(base + 4) else {
             return AreaHeader::ReadError;

@@ -368,7 +368,9 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
         let w0 = regs
             .read32((NV_PROM_DATA_BASE + off) as u32)
             .map_err(|_| ())?;
-        if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
+        if w0 != u32::MAX && crate::gpu::bar0_poll::is_pri_fault_word(w0) {
+            saw_corrupt_candidate = true;
+        } else if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
             let w1 = regs
                 .read32((NV_PROM_DATA_BASE + off + 4) as u32)
                 .map_err(|_| ())?;
@@ -904,6 +906,28 @@ mod tests {
             // Adding a later valid `ROM` directory still succeeds.
             bad_size.rom[512..512 + good_dir.len()].copy_from_slice(&good_dir);
             scan_inforom_from_prom_with_scratch(&mut bad_size, &mut scratch);
+            assert!(scratch.prom_scan_ok);
+            assert!(scratch.info.valid);
+            assert_eq!(scratch.info.rom_offset, 512);
+        }
+
+        // PRI-fault words (`0xbadf_xxxx` / `0xbad0_xxxx`) must NOT be mistaken for erased
+        // PROM (`0xffff_ffff`): without a valid `ROM` directory, `prom_scan_ok` stays `false`,
+        // while a valid checksum-verified `ROM` directory later in the window still succeeds.
+        for pri_fault in [0xbadf_5040u32, 0xbad0_0000u32] {
+            let mut fault_rom = PromMem {
+                rom: [0xffu8; 1024],
+                default_word: pri_fault,
+            };
+            for off in (0..1024).step_by(4) {
+                fault_rom.rom[off..off + 4].copy_from_slice(&pri_fault.to_le_bytes());
+            }
+            scan_inforom_from_prom_with_scratch(&mut fault_rom, &mut scratch);
+            assert!(!scratch.prom_scan_ok);
+            assert!(!scratch.info.valid);
+
+            fault_rom.rom[512..512 + good_dir.len()].copy_from_slice(&good_dir);
+            scan_inforom_from_prom_with_scratch(&mut fault_rom, &mut scratch);
             assert!(scratch.prom_scan_ok);
             assert!(scratch.info.valid);
             assert_eq!(scratch.info.rom_offset, 512);

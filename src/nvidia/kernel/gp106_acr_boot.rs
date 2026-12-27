@@ -1422,6 +1422,24 @@ fn load_and_start_hs_falcon(
     Ok(())
 }
 
+fn validate_wpr_pair_layout(
+    wpr_primary: u64,
+    wpr_shadow: u64,
+    blob_len: usize,
+    alloc_bytes: u32,
+) -> Result<usize, i32> {
+    let alloc = alloc_bytes as usize;
+    if blob_len < 4
+        || blob_len > alloc
+        || wpr_primary <= wpr_shadow
+        || u64::from(alloc_bytes) > (wpr_primary - wpr_shadow)
+        || u64::from(alloc_bytes) > WPR_PRIMARY_OFFSET_FROM_TOP
+    {
+        return Err(-22);
+    }
+    Ok(alloc)
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn upload_wpr_pair_io<R: pramin::Registers>(
@@ -1434,15 +1452,8 @@ fn upload_wpr_pair_io<R: pramin::Registers>(
     blob: &[u8],
     alloc_bytes: u32,
 ) -> Result<(u32, u32), i32> {
-    let alloc = alloc_bytes as usize;
-    if blob.len() < 4
-        || blob.len() > alloc
-        || zero_page.is_empty()
-        || readback_buf.len() < 4
-        || wpr_primary <= wpr_shadow
-        || u64::from(alloc_bytes) > (wpr_primary - wpr_shadow)
-        || u64::from(alloc_bytes) > WPR_PRIMARY_OFFSET_FROM_TOP
-    {
+    let alloc = validate_wpr_pair_layout(wpr_primary, wpr_shadow, blob.len(), alloc_bytes)?;
+    if zero_page.is_empty() || readback_buf.len() < 4 {
         return Err(-22);
     }
     let mut readbacks = [0u32; 2];
@@ -1493,15 +1504,7 @@ pub(crate) fn upload_wpr_pair(
     blob: &[u8],
     alloc_bytes: u32,
 ) -> Result<(u32, u32), i32> {
-    let alloc = alloc_bytes as usize;
-    if blob.len() < 4
-        || blob.len() > alloc
-        || wpr_primary <= wpr_shadow
-        || u64::from(alloc_bytes) > (wpr_primary - wpr_shadow)
-        || u64::from(alloc_bytes) > WPR_PRIMARY_OFFSET_FROM_TOP
-    {
-        return Err(-22);
-    }
+    let _ = validate_wpr_pair_layout(wpr_primary, wpr_shadow, blob.len(), alloc_bytes)?;
     let zero_page = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
     let mut readback_buf = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
     let mut win = pramin::Window::new();
@@ -2173,13 +2176,36 @@ fn prepare_sec2_hs_acr(
     Ok((img_buf, img_len, layout))
 }
 
+/// Scrubs cold-boot Devinit state off PMU before SEC2 HS ACR authenticates and
+/// loads PMU LS whenever the Stage 1 WPR1 carries a PMU client (`has_pmu == true`),
+/// regardless of whether the SEC2 HS binary came from the 580 pack or `ucode_load.bin`.
+#[inline(never)]
+fn reset_pmu_before_sec2_acr_io<R: RegisterIo>(
+    io: &mut R,
+    has_pmu: bool,
+    rec: &mut crate::gpu::Gp104PmuI2cRecovery,
+    delay_pulse: impl FnMut(),
+    delay_1us: impl FnMut(),
+) -> Result<(), Stage1Error> {
+    if !has_pmu {
+        return Ok(());
+    }
+    if let Err(err) = reset_falcon_engctl_io(io, PMU_BASE, delay_pulse, delay_1us) {
+        if err.deassert_unconfirmed {
+            rec.set_pmu_unresolved(true);
+        }
+        return Err(Stage1Error::stopped(err.errno));
+    }
+    io.write32(PMU_BASE + 0x10c, 0)
+        .map_err(|_| Stage1Error::stopped(-5))
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn run_sec2_hs_acr(
     guard: &mut LockedGpuRegisters,
     img_bytes: &[u8],
     layout: hs::Layout,
-    use_580_acr: bool,
     wpr_primary: u64,
     alloc_bytes: u32,
     attributes: [u32; 2],
@@ -2190,19 +2216,26 @@ fn run_sec2_hs_acr(
         read_checked_u32_guard(guard, SEC2_BASE + 0x108).map_err(Stage1Error::stopped)?;
     let _ = validate_hs_layout_for_hwcfg(layout, img_bytes.len(), sec2_hwcfg)
         .map_err(Stage1Error::stopped)?;
-    if use_580_acr {
-        // Scrub cold-boot Devinit state off PMU before SEC2 HS ACR loads PMU LS.
-        if let Err(err) = reset_falcon_engctl(guard, PMU_BASE, 10) {
-            if err.deassert_unconfirmed {
-                let mut rec = guard.gp104_pmu_i2c_recovery();
-                rec.set_pmu_unresolved(true);
-                guard.set_gp104_pmu_i2c_recovery(rec);
-            }
-            return Err(Stage1Error::stopped(err.errno));
-        }
-        guard
-            .write(PMU_BASE + 0x10c, 0)
-            .map_err(Stage1Error::stopped)?;
+    if has_pmu {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        let res = {
+            let mut io = LockedIo { guard };
+            reset_pmu_before_sec2_acr_io(
+                &mut io,
+                has_pmu,
+                &mut rec,
+                || {
+                    // SAFETY: bounded 10 us busy wait for PMU ENGCTL reset pulse.
+                    unsafe { nv_rs_os_busy_us(10) };
+                },
+                || {
+                    // SAFETY: bounded 1 us poll delay for PMU IMEM/DMEM scrub completion.
+                    unsafe { nv_rs_os_busy_us(1) };
+                },
+            )
+        };
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        res?;
     }
 
     if let Err(err) = reset_falcon_engctl(guard, SEC2_BASE, 5) {
@@ -2721,7 +2754,6 @@ pub(crate) fn run_stage1_acr(
         guard,
         &sec2_hs_buf.as_slice()[..sec2_hs_len],
         sec2_hs_layout,
-        use_580_acr,
         wpr_primary,
         alloc_bytes,
         attributes,
@@ -4634,6 +4666,52 @@ pub(crate) mod tests {
         assert_eq!(crate::gp104_pmu_i2c::can_unload_with_pack(&corrupt_pack), Err(-22));
         assert_eq!(resolve_pack_unload_eligibility(true, Some(&corrupt_pack)), Ok(false));
         assert_eq!(resolve_pack_unload_eligibility(false, Some(&corrupt_pack)), Err(-22));
+    }
+
+    #[test]
+    fn pmu_reset_before_sec2_acr_tracks_has_pmu_for_both_loader_routes() {
+        // Both 4-client loader routes (`use_580_acr == true` and standalone `ucode_load.bin`
+        // with packed PMU assets, `has_pmu == true && !use_580_acr`) must reset inherited PMU
+        // Devinit state and clear `PMU_BASE + 0x10c` before SEC2 HS ACR loads PMU LS.
+        let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        let mut io_3client = MockIo::new(&[]);
+        assert_eq!(
+            reset_pmu_before_sec2_acr_io(&mut io_3client, false, &mut rec, || {}, || {}),
+            Ok(())
+        );
+        assert!(io_3client.writes.is_empty());
+
+        let mut io_4client = MockIo::new(&[
+            (PMU_BASE + 0x3c0, 0x10),
+            (PMU_BASE + 0x3c0, 0x11),
+            (PMU_BASE + 0x3c0, 0x10),
+            (PMU_BASE + 0x10c, 0x0),
+        ]);
+        assert_eq!(
+            reset_pmu_before_sec2_acr_io(&mut io_4client, true, &mut rec, || {}, || {}),
+            Ok(())
+        );
+        assert!(!rec.pmu_unresolved());
+        assert_eq!(
+            io_4client.writes,
+            [
+                (PMU_BASE + 0x3c0, 0x11),
+                (PMU_BASE + 0x3c0, 0x10),
+                (PMU_BASE + 0x10c, 0),
+            ]
+        );
+
+        // Unconfirmed PMU ENGCTL deassertion latches `pmu_unresolved = true` and fails closed.
+        let mut io_stuck = MockIo::new(&[
+            (PMU_BASE + 0x3c0, 0x10),
+            (PMU_BASE + 0x3c0, 0x11),
+            (PMU_BASE + 0x3c0, 0x11),
+        ]);
+        assert_eq!(
+            reset_pmu_before_sec2_acr_io(&mut io_stuck, true, &mut rec, || {}, || {}),
+            Err(Stage1Error::stopped(-5))
+        );
+        assert!(rec.pmu_unresolved());
     }
 
     #[test]
