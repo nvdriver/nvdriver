@@ -237,12 +237,15 @@ struct workqueue_struct *alloc_ordered_workqueue(const char *name, unsigned int 
     }
     mock_wq_instance.name = name;
     mock_wq_instance.flags = flags;
+    mock_last_wait_cond = -1;
     return &mock_wq_instance;
 }
 
 void destroy_workqueue(struct workqueue_struct *wq)
 {
     assert(wq == &mock_wq_instance);
+    assert(mock_last_wait_cond == 1);
+    assert(mock_live_allocs == 0);
     mock_wq_destroy_calls++;
 }
 
