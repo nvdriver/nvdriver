@@ -284,6 +284,13 @@ static uint32_t rm_free(int fd, uint32_t root, uint32_t parent, uint32_t obj) {
     return p.status;
 }
 
+static void record_rm_free(uint32_t *first_err, int fd, uint32_t root, uint32_t parent, uint32_t obj) {
+    uint32_t fr = rm_free(fd, root, parent, obj);
+    if (fr != 0 && *first_err == 0) {
+        *first_err = fr;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         fprintf(stderr, "usage: %s\n", argv[0]);
@@ -567,15 +574,12 @@ int main(int argc, char **argv) {
                             memcpy(&bus_vals[i], bus_buf + 8 + 8 * i, 4);
                         }
 
-                        uint32_t fr = rm_free(ctl_fd, hClient, hDev, hSub);
-                        if (fr != 0 && rm_free_status == 0) rm_free_status = fr;
+                        record_rm_free(&rm_free_status, ctl_fd, hClient, hDev, hSub);
                     }
-                    uint32_t fr = rm_free(ctl_fd, hClient, hClient, hDev);
-                    if (fr != 0 && rm_free_status == 0) rm_free_status = fr;
+                    record_rm_free(&rm_free_status, ctl_fd, hClient, hClient, hDev);
                 }
             }
-            uint32_t fr = rm_free(ctl_fd, hClient, hClient, hClient);
-            if (fr != 0 && rm_free_status == 0) rm_free_status = fr;
+            record_rm_free(&rm_free_status, ctl_fd, hClient, hClient, hClient);
         }
         close(ctl_fd);
     }
