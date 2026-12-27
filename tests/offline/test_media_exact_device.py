@@ -8,6 +8,13 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'tools/cuda_nvdec_nvenc_bitstream_parity.c'
+SUBPROCESS_TIMEOUT = 60
+
+
+def _run(cmd, *, check=False, timeout=SUBPROCESS_TIMEOUT, **kwargs):
+    return subprocess.run(cmd, check=check, timeout=timeout, **kwargs)
+
+
 STUB = r'''
 #include <stdio.h>
 #include <string.h>
@@ -53,18 +60,18 @@ class MediaSelectionTests(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.root = Path(cls.tmp.name)
         cls.bin = cls.root / 'probe'
-        subprocess.run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', str(SOURCE), '-ldl', '-o', str(cls.bin)], check=True)
+        _run(['cc', '-O2', '-Wall', '-Wextra', '-Werror', str(SOURCE), '-ldl', '-o', str(cls.bin)], check=True)
         stub = cls.root / 'mock.c'
         stub.write_text(STUB)
         for name, defs in [('full', []), ('missing_lookup', ['-DMISSING_BDF']), ('missing_readback', ['-DMISSING_READBACK'])]:
             target = cls.root / name
             target.mkdir()
-            subprocess.run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', *defs, str(stub), '-o', str(target / 'libcuda.so.1')], check=True)
+            _run(['cc', '-shared', '-fPIC', '-Wall', '-Wextra', '-Werror', *defs, str(stub), '-o', str(target / 'libcuda.so.1')], check=True)
 
         lib = cls.root / "full/libnvidia-encode.so.1"
         provider = Path(__file__).with_name("media_preset_stub.c")
-        subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", str(provider),
-                        "-ldl", "-o", str(lib)], check=True)
+        _run(["cc", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", str(provider),
+              "-ldl", "-o", str(lib)], check=True)
         (lib.parent / "libnvcuvid.so.1").symlink_to(lib.name)
 
     def invoke(self, *args, variant='full', flags=(), encode=None):
@@ -77,15 +84,15 @@ class MediaSelectionTests(unittest.TestCase):
             env['PRESET_TEST'] = '1'
         for name in flags:
             env[name] = '1'
-        return subprocess.run([str(self.bin), *args], env=env, capture_output=True, text=True, timeout=5)
+        return _run([str(self.bin), *args], env=env, capture_output=True, text=True, timeout=5)
 
     def test_decoder_sequence_matches_the_encoded_format(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "media-format"
             fixture = Path(__file__).with_name("media_bitstream_format.c")
-            subprocess.run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra",
-                            str(fixture), "-ldl", "-o", str(out)], check=True)
-            result = subprocess.run([str(out)], capture_output=True, text=True)
+            _run([os.environ.get("CC", "cc"), "-O2", "-Wall", "-Wextra",
+                  str(fixture), "-ldl", "-o", str(out)], check=True)
+            result = _run([str(out)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_explicit_target_and_codec_order(self):
@@ -121,8 +128,9 @@ int main(void) {{
 }}
 """)
         binary = self.root / "dimension_ids"
-        subprocess.run(["cc", "-O2", str(source), "-ldl", "-o", str(binary)], check=True)
-        self.assertEqual(subprocess.check_output([str(binary)], text=True), "45 46 16 17")
+        _run(["cc", "-O2", str(source), "-ldl", "-o", str(binary)], check=True)
+        out = _run([str(binary)], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(out, "45 46 16 17")
 
     def test_legacy_ordinal_compatibility(self):
         for args in [(), ('--hevc',)]:
