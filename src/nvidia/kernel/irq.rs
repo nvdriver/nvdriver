@@ -226,6 +226,8 @@ impl ColdRegistration {
         ops: &IrqCallbacks,
         context: NonNull<c_void>,
     ) -> Result<LinuxIrq, (i32, Self)> {
+        // SAFETY: `self.0.pointer()` yields a live cold IRQ handle; caller guarantees `ops` and
+        // `context` satisfy the `ColdRegistration::bind` lifetime and synchronization contract.
         unsafe {
             let raw = match self.0.pointer() {
                 Ok(raw) => raw,
@@ -255,6 +257,7 @@ impl msix::Io for MsixIo<'_> {
     }
 
     fn boot_timeout(&mut self, progress: u8) -> Result<(), NvStatus> {
+        // SAFETY: `self.pci` is the live PCI token borrowed from `self.guard` for the duration of `MsixIo`.
         unsafe { nv_rs_irq_msix_boot_timeout(self.pci, progress) };
         Ok(())
     }
@@ -313,6 +316,7 @@ impl ColdPciPolicy {
             legacy_irq_present: false,
         };
         let mut msix_vectors = 0;
+        // SAFETY: `pci` is a live PCI token held by `guard` in D0 and all out-pointers are valid stack locals.
         let status = unsafe {
             nv_rs_irq_cold_capabilities(
                 pci,
@@ -472,6 +476,7 @@ impl LinuxIrq {
         self.owner.as_ref().map(|owner| owner.raw).ok_or(-19)
     }
     pub fn arm(&mut self) -> Result<(), i32> {
+        // SAFETY: `self.pointer()?` returns the live C IRQ handle owned by `self`.
         let status = unsafe { nv_rs_irq_arm(self.pointer()?.as_ptr()) };
         if status == 0 {
             Ok(())
@@ -480,6 +485,7 @@ impl LinuxIrq {
         }
     }
     pub fn quiesce(&mut self) -> Result<(), i32> {
+        // SAFETY: `self.pointer()?` returns the live C IRQ handle owned by `self`.
         let status = unsafe { nv_rs_irq_quiesce(self.pointer()?.as_ptr()) };
         if status == 0 {
             Ok(())
@@ -556,6 +562,7 @@ impl LinuxIrq {
             }
         }
         #[cfg(nv_rs_edu_guest)]
+        // SAFETY: `raw` is exclusively owned by the caller while in `close_raw`.
         let status = unsafe { nv_rs_irq_close(raw.as_ptr()) };
         if status == 0 {
             Ok(())
