@@ -17,11 +17,13 @@ import json
 import os
 import pathlib
 import re
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
 
 SOURCE = pathlib.Path(__file__).with_suffix(".c")
 TIMEOUT = 60  # seconds for one step of a program
@@ -99,21 +101,7 @@ class Program:
 
 
 def _run_beside(beside, timeout=BESIDE_TIMEOUT):
-    proc = subprocess.Popen(beside, shell=True, stdout=sys.stderr, start_new_session=True)
-    try:
-        return proc.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        for sig, grace in ((signal.SIGTERM, 2), (signal.SIGKILL, 5)):
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=grace)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        raise
+    return run_process_group(beside, shell=True, stdout=sys.stderr, check=False, timeout=timeout).returncode
 
 
 def together(binary, apis, limit=None, beside=None, *, gpu):
@@ -168,7 +156,7 @@ def main():
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
         binary = f"{tmp}/vram_overcommit"
-        subprocess.run(
+        run_process_group(
             ["cc", "-O2", "-Wall", "-Wextra", SOURCE, "-o", binary, "-lcuda", "-lvulkan", "-lEGL", "-lOpenGL"],
             check=True,
             timeout=COMPILE_TIMEOUT,
