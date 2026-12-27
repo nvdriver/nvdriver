@@ -2926,8 +2926,8 @@ static GV100_OPS: IrqCallbacks = IrqCallbacks {
 // waited for libcuda's poll). So the MSI is re-armed after nvdriver's thread, and at the end of each top half that
 // does not wake it; an enabled stall interrupt still pending there gets a second look from nvdriver's top half and
 // is masked if nvdriver leaves it again (it would send the MSI again at once; nvdriver's storm breaker masks such
-// bits too, and its next unmask enables them again). Only what was pending before and after that look is masked: the
-// thread may just have served the first, and nvdriver has not seen a new one. A last look finds one that came back.
+// bits too, and its next unmask enables them again). Only what was pending before and after that look is masked, any
+// bit already clear after the mask is enabled again, and a last look finds one that came back.
 
 unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
     // SAFETY: `ctx` is the `Gv100` pointer registered with the C IRQ adapter and
@@ -3007,6 +3007,11 @@ unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
         }
         if left != 0 {
             wr(pci, 0x180, left);
+            let raw = rd(pci, 0x100);
+            let clear = if is_pri_fault_word(raw) { 0 } else { left & !raw };
+            if clear != 0 {
+                wr(pci, 0x160, clear);
+            }
             a = look();
         }
         let pending = e.pending.load(Ordering::Acquire) != 0;

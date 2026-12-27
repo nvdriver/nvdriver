@@ -17520,6 +17520,7 @@ mod tests {
             let mut threads = 0;
             for n in 0..4 {
                 if n > 0 && irq.pfifo(|p| p.read(0x100).unwrap() & p.enabled[0]) == 0 { break }
+                irq.0.with(|m| m.reg_writes.clear());
                 if irq.top().0 == WAKE_THREAD {
                     // SAFETY: `new` bound the interrupt.
                     unsafe { fixture_irq_thread() };
@@ -17537,20 +17538,29 @@ mod tests {
                 reads.push(0x100);
                 assert_eq!(run(&reads, host), (0, [0x1100; 2], u32::from(n == 0)), "{host:#x}: served, read {n}");
             }
-            // The same, and another one comes in after the next read.
+            // The same, and another one comes in after the next read, or clears right before the mask.
             assert_eq!(run(&[0, 0x100, 0], host | 1), (0, [0x1100; 2], 1), "{host:#x}: served and came back");
+            assert_eq!(run(&[0, 0x100, 0, 0x100], host), (0, [0x1100; 2], 0), "{host:#x}: cleared before mask");
+            for clear in [&[0][..], &[0, 0]] {
+                let reads = [&[0, 0x100, 0, 0x100][..], clear].concat();
+                assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: {reads:x?}");
+            }
             // Failed reads with nothing pending, and one failed read after a late interrupt.
-            assert_eq!(run(&[0, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100], host), (0, [0x1100; 2], 0), "{host:#x}");
-            for reads in [&[0][..], &[0, 0x100], &[0, 0x100, 0x100], &[0, 0x1000, 0, 0x100]] {
+            assert_eq!(run(&[0, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100, 0xbadf_1100], host), (0, [0x1100; 2], 0), "{host:#x}");
+            for reads in [&[0][..], &[0, 0x100], &[0, 0x100, 0x100], &[0, 0x1000, 0, 0x100, 0x100], &[0, 0x100, 0, 0x100]] {
                 let reads = [reads, &[0xbad0_0000]].concat();
                 assert_eq!(run(&reads, host | 1), (0, [0x1100; 2], 1), "{host:#x}: {reads:x?}");
             }
         }
-        // A source that is not nvdriver's is masked, or it would send the MSI again and again.
+        // A source that is not nvdriver's is masked (even if the post-mask read faults), unless it already cleared.
         GV100_IRQ.active_mask.store(PMC_BIT_PGRAPH, Ordering::Relaxed);
+        assert_eq!(run(&[0x100; 4], 0), (0, [0x1100; 2], 0));
         assert_eq!(run(&[], 1), (1, [0x1000, 0x1100], 0));
-        irq.pfifo(|p| p.enabled[0] = 0x1100);
-        assert_eq!([irq.top().0, irq.top().0], [crate::irq::HANDLED, NONE]);
+        for (pending, post_mask, en) in [(0, 0, 0x1100), (1, 0x100, 0x1000), (1, 0xbad0_0000, 0x1000), (1, u32::MAX, 0x1000)] {
+            irq.pfifo(|p| (p.pending, p.enabled[0]) = (pending, 0x1100));
+            irq.0.with(|m| m.read_seq.insert(0x100, [0x100, 0x100, 0x100, 0x100, post_mask].into()));
+            assert_eq!(([irq.top().0, irq.top().0], irq.pfifo(|p| p.enabled[0])), ([crate::irq::HANDLED, NONE], en), "{post_mask:#x}");
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
