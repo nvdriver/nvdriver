@@ -608,7 +608,7 @@ pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) 
         if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
             if check_fault {
                 // Flush posted fault-clear BAR0 writes before XVE rearms single-MSI
-                // (stock divergence SD-325).
+                // (stock divergence SD-3365).
                 let _ = bus.rd32(GA10X_INTR_TOP0);
             }
             bus.wr32(GA10X_MSI_REARM, 0);
@@ -645,7 +645,7 @@ pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) 
     // (`NV_XVE_CYA_2 = 0`) ONLY; Hopper/Blackwell and MSI-X/INTx retrigger via `TOP_EN_CLEAR/SET`.
     // When any post-`INTR_TOP0` BAR0 write ran (`got_rest`, GSP/DISP ack, or fault service),
     // issue one `INTR_TOP0` readback before writing XVE `NV_XVE_CYA_2` so posted PRI/NV_CTRL
-    // clears settle before XVE rearms single-MSI (stock divergence SD-325).
+    // clears settle before XVE rearms single-MSI (stock divergence SD-3365).
     // Pure leaf-0 non-stall compute IRQs already flushed via `collect_top_leaves`'s `INTR_TOP0` read.
     if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
         if got_rest != 0 || (got & non_engine_mask) != 0 || check_fault {

@@ -487,7 +487,7 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`0x2080_01b2`).
 - **Status**: Open.
 
-### SD-325: Single-MSI XVE rearm flushes posted PRI clears before writing `0x88704`
+### SD-3365: Single-MSI XVE rearm flushes posted PRI clears before writing `0x88704`
 
 - **Stock:** `kbifRearmMSI_GM107` (`ogkm-580.178.04` `kernel_bif_gm107.c:136-151`, called via
   `kbifCheckAndRearmMSI_IMPL` / `unix_intr.c:586-596`) writes `NV_PCFG + NV_XVE_CYA_2` (`0x0008_8704 = 0`)
@@ -510,10 +510,11 @@ Existing entries keep their original numbers.
   compact Rust top-half writes `0x88704 = 0` directly after clearing interrupt bits.
 - **Suspect it when:** A single-MSI Maxwell–Ada BAR0 MMIO trace shows an extra `GSP_IRQSTAT`, `0x611c30`, or `0xb81600`
   read directly before `0x88704 = 0` that stock `kbifRearmMSI_GM107` does not emit, or when single-MSI non-leaf-0/stall
-  ISR latency increases by one BAR0 read round-trip.
+  ISR latency increases by up to three BAR0 read round-trips when GSP and display activity fire in the same IRQ
+  (`GSP_IRQSTAT` in `ack_gsp_mmio`, `0x611c30` in `finish_disp_ack_mmio`, and `0xb81600` in `execute_ga10x_top`).
 - **Code:** `src/nvidia/src/gpu/chip_arch.rs` (`execute_ga10x_top`), `src/nvidia/kernel/ga10x_events.rs`
   (`ack_gsp_mmio`, `finish_disp_ack_mmio`, `unmask_rearm_single_msi_mmio`, `Events::finish_vblank_enable`), comment
-  `stock divergence SD-325`.
+  `stock divergence SD-3365`.
 - **Status:** Open.
 
 ---

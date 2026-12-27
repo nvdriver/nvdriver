@@ -1363,7 +1363,7 @@ struct EventsTopBus<'a> {
 /// Pure MMIO sequence for `EventsTopBus::ack_gsp`: reads `GSP_IRQSTAT`, W1C-clears
 /// `GSP_IRQ_HOST_BITS` (`SWGEN0 | HALT`), conditionally pulses `GSP_INTR_RETRIGGER`,
 /// and when single-MSI XVE rearm is active (`policy.rearm_msi`) reads back `GSP_IRQSTAT`
-/// so posted `PGSP` PRI writes settle before XVE rearms MSI (stock divergence SD-325).
+/// so posted `PGSP` PRI writes settle before XVE rearms MSI (stock divergence SD-3365).
 /// Returns `Some(ack)` when `stat != u32::MAX` (`ack == 0` means spurious/unhandled).
 #[inline(always)]
 fn ack_gsp_mmio(
@@ -1382,7 +1382,7 @@ fn ack_gsp_mmio(
             wr_fn(GSP_INTR_RETRIGGER, 1);
         }
         if policy.rearm_msi {
-            // stock divergence SD-325: flush posted PGSP writes before XVE single-MSI rearm.
+            // stock divergence SD-3365: flush posted PGSP writes before XVE single-MSI rearm.
             let _ = rd_fn(GSP_IRQSTAT);
         }
     }
@@ -1392,7 +1392,7 @@ fn ack_gsp_mmio(
 /// Tail of `EventsTopBus::ack_disp`: optionally pulses Blackwell `PDISP_FE_INTR_RETRIGGER_LOW`
 /// and, when `rearm_msi` is active, flushes posted `PDISP` W1C/retrigger writes with one
 /// `NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP` readback before `execute_ga10x_top` rearms single-MSI
-/// in XVE (stock divergence SD-325).
+/// in XVE (stock divergence SD-3365).
 #[inline(always)]
 fn finish_disp_ack_mmio(
     handled_disp: bool,
@@ -1405,14 +1405,14 @@ fn finish_disp_ack_mmio(
         wr_fn(PDISP_FE_INTR_RETRIGGER_LOW, 1);
     }
     if rearm_msi && (handled_disp || retrigger_disp) {
-        // stock divergence SD-325: flush posted PDISP writes before XVE single-MSI rearm.
+        // stock divergence SD-3365: flush posted PDISP writes before XVE single-MSI rearm.
         let _ = rd_fn(NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP);
     }
 }
 
 /// Single-MSI XVE unmask rearm sequence shared by `ga10x_unmask` and `Events::finish_vblank_enable`:
 /// when single-MSI XVE rearm is needed, flushes prior `NV_CTRL` leaf/top writes via one
-/// `GA10X_INTR_TOP0` readback before writing `MSI_REARM = 0` (stock divergence SD-325).
+/// `GA10X_INTR_TOP0` readback before writing `MSI_REARM = 0` (stock divergence SD-3365).
 #[inline(always)]
 fn unmask_rearm_single_msi_mmio(
     policy: GspSingleMsiPolicy,
@@ -1420,7 +1420,7 @@ fn unmask_rearm_single_msi_mmio(
     mut wr_fn: impl FnMut(u32, u32) -> i32,
 ) -> i32 {
     if policy.should_rearm_msi_on_unmask() {
-        // stock divergence SD-325: flush posted NV_CTRL writes before XVE single-MSI rearm.
+        // stock divergence SD-3365: flush posted NV_CTRL writes before XVE single-MSI rearm.
         let _ = rd_fn(GA10X_INTR_TOP0);
         return wr_fn(MSI_REARM, 0);
     }
@@ -1572,7 +1572,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
             }
             let retrigger_disp = !masked_storm && self.e.msi_policy.should_retrigger_disp();
             // Blackwell NVDisplay v05_01+ pulses `NV_PDISP_FE_INTR_RETRIGGER(1)` (`kern_disp_0501.c:420-431`);
-            // on single-MSI GPUs, flush posted `PDISP` W1C clears before XVE rearm (stock divergence SD-325).
+            // on single-MSI GPUs, flush posted `PDISP` W1C clears before XVE rearm (stock divergence SD-3365).
             let pci = self.e.pci;
             finish_disp_ack_mmio(
                 handled_disp,
@@ -2107,7 +2107,7 @@ impl Events {
                     || head_was_disabled
                     || self.msi_policy.should_retrigger_disp())
             {
-                // stock divergence SD-325: flush posted PDISP clears/enables before XVE rearm.
+                // stock divergence SD-3365: flush posted PDISP clears/enables before XVE rearm.
                 let _ = rd32(NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP);
             }
             let rc = unmask_rearm_single_msi_mmio(
