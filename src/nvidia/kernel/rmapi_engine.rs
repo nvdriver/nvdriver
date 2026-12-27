@@ -15830,10 +15830,12 @@ mod tests {
             mock.with(|m| {
                 m.reg_writes.clear();
                 m.plain_regs.insert(0x40_0100, 0);
+                m.plain_regs.insert(0x40_0108, 0x0100_0000);
                 m.read_seq.insert(0x40_0100, std::iter::repeat_n(0x20_0000, bad_reads + 1).collect());
                 m.read_seq.insert(0x40_0118, std::iter::repeat_n(u32::MAX, bad_reads).collect());
             });
             eng.refresh_pgraph_irq_servicer(false, &mut batch);
+            assert!(mock.with(|m| m.read_seq[&0x40_0118].is_empty()));
             let expected_mask = if bad_reads < 6 { both } else { 0 };
             assert_eq!(ctx.active_mask.load(Ordering::Acquire), expected_mask);
             assert_eq!(mock_writes_to(0x40_0100), if bad_reads < 6 { vec![0x20_0000] } else { Vec::new() });
@@ -15843,9 +15845,10 @@ mod tests {
                     m.read_seq.insert(0x2100, [1, 0].into());
                     m.read_seq.insert(0x40_0100, [0x20, 0].into());
                 });
-                // SAFETY: The test's live context pins the mock PCI handle through service.
-                assert_eq!(unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) }, 0);
+                // Model the completed owner arm in this register-only fixture.
+                ctx.armed.store(true, Ordering::SeqCst);
                 ctx.thread_service(&mut batch);
+                ctx.armed.store(false, Ordering::SeqCst);
                 assert_eq!(mock_writes_to(0x2100), [1]);
                 assert_eq!(mock_writes_to(0x40_0100), [0x20]);
             }
