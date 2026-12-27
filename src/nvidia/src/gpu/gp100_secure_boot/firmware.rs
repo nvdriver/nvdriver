@@ -336,10 +336,7 @@ fn send<H: Host>(
     };
     let mut queues = Queues::new(host, surface, before);
     let outcome = transport.execute_outcome(&mut queues, &mut bytes);
-    let status = transport
-        .settled_receive_error()
-        .map_or(outcome.status, Err);
-    let answered = queues.finish(code, status);
+    let answered = queues.finish(code, outcome.status);
     // A short reply has no status and counts as success here. Whether the firmware of a real card
     // sends one is not known, so it is noted and no error. A falcon that was not loaded does not
     // get ready, and the start ends with a timeout then.

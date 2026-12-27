@@ -1609,6 +1609,8 @@ impl Transport {
     /// cancellation ownership to a [`FixedSurface`], so fail-closed callers can
     /// require a full caller-buffer reply copy and clean MSGQ framing (`SD-28`)
     /// and track publication before a timeout or transport error.
+    /// Its status includes receive errors after settlement, which the ordinary
+    /// execute methods suppress to report the completed command.
     pub fn execute_with_scratch_outcome<S: Io>(
         &mut self,
         io: &mut S,
@@ -1617,7 +1619,16 @@ impl Transport {
         scratch_bytes: usize,
         fixed_surface: Option<FixedSurface>,
     ) -> ExecuteOutcome {
-        self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, fixed_surface)
+        let outcome =
+            self.execute_with_scratch_scoped(io, queue, request, scratch_bytes, fixed_surface);
+        self.strict_outcome(outcome)
+    }
+
+    fn strict_outcome(&self, mut outcome: ExecuteOutcome) -> ExecuteOutcome {
+        if let Some(err) = self.settled_receive_error() {
+            outcome.status = Err(err);
+        }
+        outcome
     }
 
     /// Like [`Self::execute_with_scratch`], scoped to a shared fixed
@@ -2036,7 +2047,7 @@ impl Transport {
     fn execute_pmu_fan_load_private<S: Io>(&mut self, io: &mut S, load: bool) -> PmuFanLoadReply {
         let mut rpc = build_pmu_fan_load_rpc(load);
         let outcome = self.execute_with_scratch_gated(io, Queue::Low, &mut rpc, 0, None, true);
-        classify_pmu_fan_load_reply(outcome, self.failed)
+        classify_pmu_fan_load_reply(self.strict_outcome(outcome), self.failed)
     }
 
     /// Commits a verified GV100 fan session identity on this transport

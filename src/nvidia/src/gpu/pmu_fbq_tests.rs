@@ -3546,6 +3546,43 @@ fn gv100_vf_status_post_uses_stock_scratch_and_checks_reply_framing() {
     }
 }
 
+fn refuse_post_ack_head(model: &mut Model, head: u32, reads: usize) {
+    let lost = crate::gpu::stage::GPU_IS_LOST;
+    model
+        .read_overrides
+        .extend(core::iter::repeat_n((MSGQ_HEAD, Ok(head)), reads));
+    model.read_overrides.push_back((MSGQ_HEAD, Err(lost)));
+}
+
+#[test]
+fn fan_group_status_reports_post_ack_receive_error() {
+    let (mut model, mut transport) = ready();
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    refuse_post_ack_head(&mut model, 2, 3);
+    let mut rpc = fan_cooler_status_rpc();
+    let surface = Some(FixedSurface::FanCoolerStatus);
+    let out =
+        transport.execute_with_scratch_outcome(&mut model, Queue::Low, &mut rpc, 0x70, surface);
+    let lost = crate::gpu::stage::GPU_IS_LOST;
+    assert_eq!(
+        out,
+        outcome_of(Err(lost), true, ReplyCopy::CallerFull, false)
+    );
+    let reply = classify_pmu_fan_load_reply(out, transport.has_failed());
+    assert_eq!(reply, PmuFanLoadReply::Uncertain(0x8000_0000 | lost.0));
+}
+
+#[test]
+fn i2c_post_ack_error_prevents_copy_out() {
+    use crate::gpu::{pmgr_i2c::I2cError, pmu_i2c::pmu_i2c_read_reg16_be};
+    let (mut io, mut transport) = ready();
+    io.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    refuse_post_ack_head(&mut io, 2, 3);
+    io.surface.resize(0x1_b900, 0xa5);
+    let result = pmu_i2c_read_reg16_be(&mut io, &mut transport, 2, 0x40, 2, 100);
+    assert_eq!(result, Err(I2cError::BusError));
+}
+
 #[test]
 fn gv100_vf_output_copy_requires_clean_retirement() {
     use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
@@ -3559,6 +3596,7 @@ fn gv100_vf_output_copy_requires_clean_retirement() {
         (0, 0x13, 0, false, Err(TIMEOUT)),
         (0, 0, 1, false, Err(INVALID_STATE)),
         (0, 0, 0, true, Err(NvStatus(0x999))),
+        (0, 0, 0, false, Err(crate::gpu::stage::GPU_IS_LOST)),
     ] {
         let (mut model, mut transport) = ready();
         model.surface.resize(end, 0xa5);
@@ -3566,6 +3604,9 @@ fn gv100_vf_output_copy_requires_clean_retirement() {
         model.surface[end - 1] = 0x34;
         model.replies = vec![(1, 1, 1, flags, status, checksum_error, 4)];
         model.fail_head_after_successful_copy = fail_retire;
+        if expected == Err(crate::gpu::stage::GPU_IS_LOST) {
+            refuse_post_ack_head(&mut model, 2, 3);
+        }
 
         let mut bytes = vec![0; RM_WINDOW_BYTES];
         let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
@@ -4419,6 +4460,50 @@ mod fan_session_tests {
     fn ack_unload(session: &mut Gv100CoolingSession, transport: &mut Transport, model: &mut Model) {
         schedule_reply(model, transport, 0, 0, 0, 0);
         assert_eq!(session.unload_pmu_fan(transport, model), Ok(()));
+    }
+
+    #[test]
+    fn post_ack_errors_keep_fan_ownership_uncertain() {
+        use crate::gpu::stage::GPU_IS_LOST;
+        for load in [true, false] {
+            for (mode, expected) in [(0, GPU_IS_LOST), (1, NOT_SUPPORTED), (2, GPU_IS_LOST)] {
+                let (mut io, mut transport, mut session) =
+                    new_configured_session(ACTIVE_SCI_SUMMARY);
+                if !load {
+                    ack_load(&mut session, &mut transport, &mut io);
+                }
+                schedule_reply(&mut io, &transport, 0, 0, 0, 0);
+                let head = io.registers[&MSGQ_TAIL] + 1;
+                if mode == 0 {
+                    refuse_post_ack_head(&mut io, head, 3);
+                } else {
+                    io.trailing = 1;
+                    let (unit, checksum) = if mode == 1 { (0, 0) } else { (0x0f, 1) };
+                    let number = transport.next_number + 1;
+                    let next = message_element(unit, 24, 20, unit, 4, 1, 0, number, checksum);
+                    let start = (MSGQ_OFFSET + head * MESSAGE_ELEMENT) as usize;
+                    io.surface[start..start + next.len()].copy_from_slice(&next);
+                    if mode == 2 {
+                        refuse_post_ack_head(&mut io, head + 1, 5);
+                    }
+                }
+                let code = 0x8000_0000 | expected.0;
+                if load {
+                    assert_eq!(
+                        session.load_pmu_fan(&mut transport, &mut io),
+                        PmuFanLoadReply::Uncertain(code)
+                    );
+                } else {
+                    assert_eq!(session.unload_pmu_fan(&mut transport, &mut io), Err(code));
+                }
+                assert_eq!(session_tuple(&session, &transport, &io), HELD_UNCERTAIN);
+                assert_eq!(
+                    (transport.irregular_messages, transport.cancelled_mask),
+                    (0, 0)
+                );
+                assert!(transport.pending.is_none());
+            }
+        }
     }
 
     fn rejected_load(
