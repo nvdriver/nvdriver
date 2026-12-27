@@ -357,7 +357,7 @@ def build():
     try:
         object_copy = private_object_copy(original_bytes)
         size = sizes(object_copy)
-    except (OSError, subprocess.CalledProcessError) as error:
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         raise MissingCoverageInput(f"coverage was not checked; nm input unavailable: {error}") from error
     finally:
         if object_copy is not None:
