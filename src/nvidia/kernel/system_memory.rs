@@ -237,6 +237,7 @@ impl<G: GpuLifetime> KernelSystemMemory<G> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
