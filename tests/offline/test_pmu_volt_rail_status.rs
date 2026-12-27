@@ -763,6 +763,7 @@ struct PmuIo<'a, 'b> {
     perf_mode: Option<([u8; 2], Mode)>,
     interrupt_passes: usize,
     pwm_on_message: Option<(u32, u32)>,
+    pwm_period_on_volt_load: Option<u32>,
     auto_replied: usize,
     set_rpcs: Vec<u32>,
     set_fault: Option<(u32, SetFault)>,
@@ -893,6 +894,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             perf_mode: None,
             interrupt_passes: 0,
             pwm_on_message: None,
+            pwm_period_on_volt_load: None,
             auto_replied: 0,
             set_rpcs: Vec::new(),
             set_fault: None,
@@ -1270,6 +1272,12 @@ impl Io for PmuIo<'_, '_> {
         {
             self.surface[at + 0x10] = err_code;
             self.surface[at + 0x14..at + 0x18].copy_from_slice(&timeout_stat.to_le_bytes());
+        }
+        if self.surface[at + 1] == pmu_volt::UNIT_VOLT && func == pmu_volt::FUNC_VOLT_LOAD
+            && let Some(period) = self.pwm_period_on_volt_load.take()
+        {
+            self.registers.pwm0.set(period);
+            self.set_synced_uv(self.live_uv);
         }
         let is_voltage_get = self.is_voltage_get(at);
         let set_target = self.volt_set_target(at);
@@ -5465,9 +5473,10 @@ fn startup_and_runtime_set_require_an_authorized_rollback_profile() {
             io.state.vbios_standard_pwm.replace(standard);
             io.registers.pwm0.set(load_period);
             io.set_synced_uv(700_000);
+            io.pwm_period_on_volt_load = (load_period != live_period).then_some(live_period);
             let started = runtime_pmu_volt_init_and_scale(io, 750_000, None);
-            assert!(started.loaded);
-            assert_eq!(started.raised, standard && load_period == 160);
+            assert!(started.loaded && io.pwm_period_on_volt_load.is_none());
+            assert_eq!(started.raised, may_set);
             assert_eq!(io.set_rpcs.is_empty(), !started.raised);
         });
         runtime_case(700_000, |io| {

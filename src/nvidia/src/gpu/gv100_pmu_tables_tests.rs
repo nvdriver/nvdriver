@@ -3035,6 +3035,25 @@ fn rollback_pwm_authority_checks_the_selected_logical_devices_raw_stride() {
             Some(((650_000, 1_050_000), expected))
         );
     }
+    for (freq_hz, base_raw24, scale_raw24) in [
+        (1_350_000, 300_000, 1_000_000),
+        (675_000, 312_500, 1_000_000),
+        (675_000, 300_000, 1_000_100),
+    ] {
+        let rom = volt_rom_one(VoltDevSpec {
+            freq_hz,
+            base_raw24,
+            scale_raw24,
+            min_uv: 650_000,
+            max_uv: 1_300_000,
+            ..VoltDevSpec::DEFAULT
+        });
+        let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+        assert_eq!(
+            vbios_volt_authority(&vb),
+            Some(((650_000, 1_050_000), false))
+        );
+    }
     // A valid absent device is the explicit generic-policy case, unlike a failed table parse.
     for (ptr, expected) in [(0u32, Some(((650_000, 1_050_000), true))), (u32::MAX, None)] {
         let mut rom = volt_rom_one(VoltDevSpec::DEFAULT);
