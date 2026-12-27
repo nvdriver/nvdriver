@@ -650,6 +650,25 @@ static union acpi_object *alloc_buf_obj(const u8 *src, u32 len)
     return o;
 }
 
+static u64 mock_nvpcf_expect_func = 0;
+static u32 mock_nvpcf_expect_in_len = 4;
+static u8 mock_nvpcf_expect_in_buf[16] = { 0 };
+static int mock_nvpcf_dsm_calls = 0;
+
+static void set_nvpcf_expect(u64 func, const void *buf, u32 len)
+{
+    static const u8 zero_arg[4] = { 0, 0, 0, 0 };
+    mock_nvpcf_expect_func = func;
+    if (buf && len > 0) {
+        assert(len <= sizeof(mock_nvpcf_expect_in_buf));
+        mock_nvpcf_expect_in_len = len;
+        memcpy(mock_nvpcf_expect_in_buf, buf, len);
+    } else {
+        mock_nvpcf_expect_in_len = sizeof(zero_arg);
+        memcpy(mock_nvpcf_expect_in_buf, zero_arg, sizeof(zero_arg));
+    }
+}
+
 union acpi_object *acpi_evaluate_dsm(acpi_handle handle, const guid_t *guid, u64 rev, u64 func,
                                      union acpi_object *argv4)
 {
@@ -669,6 +688,13 @@ union acpi_object *acpi_evaluate_dsm(acpi_handle handle, const guid_t *guid, u64
         }
     }
     if (handle == &mock_nvpcf_dev_tok && guid_eq(guid, &k_nvpcf_guid)) {
+        assert(rev == 0x200u);
+        assert(func == mock_nvpcf_expect_func);
+        assert(argv4 != NULL && argv4->buffer.type == ACPI_TYPE_BUFFER);
+        assert(argv4->buffer.length == mock_nvpcf_expect_in_len);
+        assert(argv4->buffer.pointer != NULL);
+        assert(memcmp(argv4->buffer.pointer, mock_nvpcf_expect_in_buf, mock_nvpcf_expect_in_len) == 0);
+        mock_nvpcf_dsm_calls++;
         if (mock_nvpcf_return_null)
             return NULL;
         if (mock_nvpcf_reply_type == ACPI_TYPE_INTEGER)
@@ -785,13 +811,16 @@ static void test_init_ac_online_and_nvpcf(void)
     assert(nv_rs_acpi_eval_nvpcf_dsm(2, NULL, 0, out, &len) == -EOPNOTSUPP);
 
     /* subfunc == 0 skips acpi_check_dsm and returns BUFFER payload. */
+    mock_nvpcf_dsm_calls = 0;
     mock_nvpcf_reply_type = ACPI_TYPE_BUFFER;
     mock_nvpcf_reply_len = 6;
     memcpy(mock_nvpcf_reply_buf, "\x11\x22\x33\x44\x55\x66", 6);
     len = 4;
+    set_nvpcf_expect(0, NULL, 0);
     assert(nv_rs_acpi_eval_nvpcf_dsm(0, NULL, 0, out, &len) == -ENOSPC);
     len = sizeof(out);
     u8 in_arg[4] = { 1, 2, 3, 4 };
+    set_nvpcf_expect(0, in_arg, 4);
     assert(nv_rs_acpi_eval_nvpcf_dsm(0, in_arg, 4, out, &len) == 0);
     assert(len == 6 && memcmp(out, "\x11\x22\x33\x44\x55\x66", 6) == 0);
 
@@ -801,14 +830,17 @@ static void test_init_ac_online_and_nvpcf(void)
     memcpy(mock_nvpcf_reply_buf, &dsm_err, 4);
     mock_nvpcf_reply_len = 4;
     len = sizeof(out);
+    set_nvpcf_expect(3, NULL, 0);
     assert(nv_rs_acpi_eval_nvpcf_dsm(3, NULL, 0, out, &len) == -EIO);
 
     /* INTEGER reply succeeds when cap >= 4, else -ENOSPC, and rejects DSM error range. */
     mock_nvpcf_reply_type = ACPI_TYPE_INTEGER;
     mock_nvpcf_reply_int = 0x12345678ULL;
     len = 2;
+    set_nvpcf_expect(3, NULL, 0);
     assert(nv_rs_acpi_eval_nvpcf_dsm(3, NULL, 0, out, &len) == -ENOSPC);
     len = sizeof(out);
+    set_nvpcf_expect(3, NULL, 0);
     assert(nv_rs_acpi_eval_nvpcf_dsm(3, NULL, 0, out, &len) == 0);
     u32 got = 0;
     memcpy(&got, out, 4);
@@ -816,7 +848,9 @@ static void test_init_ac_online_and_nvpcf(void)
 
     mock_nvpcf_reply_int = 0x80000001ULL;
     len = sizeof(out);
+    set_nvpcf_expect(3, NULL, 0);
     assert(nv_rs_acpi_eval_nvpcf_dsm(3, NULL, 0, out, &len) == -EIO);
+    assert(mock_nvpcf_dsm_calls == 6);
 
     nv_rs_acpi_power_exit();
     len = sizeof(out);
@@ -947,6 +981,12 @@ static void test_register_psr_sync_and_dnotifier(void)
     for (int i = 0; i < 31; i++)
         nv_rs_acpi_power_unregister(&extras[i]);
     nv_rs_acpi_power_unregister(&pdev);
+
+    /* Unregistering must release slots so another device can register before exit. */
+    assert(nv_rs_acpi_power_register(&extras[31]) == 0);
+    nv_rs_acpi_power_unregister(&extras[31]);
+    assert(extras[31].refcount == 0);
+
     nv_rs_acpi_power_exit();
     assert(mock_notify_installed_count == 0);
     assert(pdev.refcount == 1);
