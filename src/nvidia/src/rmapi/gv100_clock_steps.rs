@@ -130,8 +130,9 @@ mod tests {
 
         let mut buf = [0x5au8; BYTES];
         buf[0] = 0;
+        let before = buf;
         assert_eq!(reply(None, &mut buf), status::NOT_SUPPORTED);
-        assert!(buf[1..].iter().all(|&b| b == 0x5a));
+        assert_eq!(buf, before);
 
         // Grid domains 0 (100%), 1 (95%), 3 (93%), 5 (90%).
         for (domain, pct) in [(0u8, 100u16), (1, 95), (3, 93), (5, 90)] {
@@ -160,11 +161,12 @@ mod tests {
 
         let mut untouched = [0x33u8; BYTES];
         untouched[0] = 2;
+        let before = untouched;
         assert_eq!(
             reply(Some(sample_p0(999)), &mut untouched),
             status::NOT_SUPPORTED
         );
-        assert!(untouched[1..].iter().all(|&b| b == 0x33));
+        assert_eq!(untouched, before);
 
         // Fixed domains 4 and 7.
         let mut params = [0u8; BYTES];
@@ -195,8 +197,9 @@ mod tests {
         ] {
             let mut p = [0x77u8; BYTES];
             p[0] = domain;
+            let before = p;
             assert_eq!(reply(Some(sample_p0(877_000)), &mut p), expected);
-            assert!(p[1..].iter().all(|&b| b == 0x77));
+            assert_eq!(p, before);
         }
     }
 
@@ -209,8 +212,9 @@ mod tests {
         for domain in [1u8, 2, 9, 255] {
             let mut p = [0x44u8; BYTES];
             p[0] = domain;
+            let before = p;
             assert_eq!(reply_p100(&mut p), status::NOT_SUPPORTED);
-            assert!(p[1..].iter().all(|&b| b == 0x44));
+            assert_eq!(p, before);
         }
 
         let mut params = [0u8; BYTES];
@@ -281,8 +285,9 @@ mod tests {
         ] {
             let mut p = [0x66u8; BYTES];
             p[0] = domain;
+            let before = p;
             assert_eq!(reply_tesla(&clocks, &mut p), expected);
-            assert!(p[1..].iter().all(|&b| b == 0x66));
+            assert_eq!(p, before);
         }
     }
 }
