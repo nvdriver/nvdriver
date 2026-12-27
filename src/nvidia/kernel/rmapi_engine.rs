@@ -753,6 +753,13 @@ impl LiveIrqContext {
         }
     }
 
+    /// Hardirq top-half entry invoked via `LIVE_IRQ_OPS.top`.
+    ///
+    /// Note: `kernel-open/nvidia/irq_adapter.c::nv_rs_irq_top` ALREADY holds
+    /// `owner->top_lock` (`spin_lock_irqsave`) across `owner->ops.top`, serializing
+    /// this callback against `mask_stall_under_top_lock` and
+    /// `enable_managed_stall_under_top_lock`. Do NOT re-acquire `nv_rs_irq_top_lock`
+    /// here (non-recursive spinlock).
     fn top_half(&self) -> bool {
         if !self.armed.load(Ordering::Acquire) {
             return false;
@@ -761,21 +768,9 @@ impl LiveIrqContext {
         if pci.is_null() {
             return false;
         }
-        let owner_ptr = self.irq_owner.load(Ordering::Acquire);
-        // SAFETY: `owner_ptr` is either null (no-op) or the live `nv_rs_irq` owner
-        // invoking this hardirq callback; `top_lock` is a dedicated leaf spinlock
-        // serializing `PMC_INTR_EN_{CLEAR,SET}_0` against `live_irq_mask`/`unmask`.
-        let flags = unsafe { nv_rs_irq_top_lock(owner_ptr) };
-        let wake = if self.armed.load(Ordering::Acquire) {
-            let mut irq_io = IrqTopIo(pci);
-            let servicer = self.load_servicer();
-            matches!(servicer.top_half(&mut irq_io), Ok(true))
-        } else {
-            false
-        };
-        // SAFETY: Matches `nv_rs_irq_top_lock(owner_ptr)` above.
-        unsafe { nv_rs_irq_top_unlock(owner_ptr, flags) };
-        wake
+        let mut irq_io = IrqTopIo(pci);
+        let servicer = self.load_servicer();
+        matches!(servicer.top_half(&mut irq_io), Ok(true))
     }
 
     /// Threaded bottom-half entry for `StormGuardedServicer` with storm-breaker telemetry.
