@@ -199,14 +199,18 @@ MOCK_WAIT_H = """\
 typedef struct {
     pthread_mutex_t m;
     pthread_cond_t c;
+    bool init;
 } wait_queue_head_t;
 
 #define DECLARE_WAIT_QUEUE_HEAD(name) \
-    wait_queue_head_t name = { .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER }
+    wait_queue_head_t name = { .m = PTHREAD_MUTEX_INITIALIZER, .c = PTHREAD_COND_INITIALIZER, .init = true }
 
 static inline void init_waitqueue_head(wait_queue_head_t *wq) {
-    pthread_mutex_init(&wq->m, NULL);
-    pthread_cond_init(&wq->c, NULL);
+    if (!wq->init) {
+        pthread_mutex_init(&wq->m, NULL);
+        pthread_cond_init(&wq->c, NULL);
+        wq->init = true;
+    }
 }
 static inline void wake_up(wait_queue_head_t *wq) {
     pthread_mutex_lock(&wq->m);
@@ -1074,8 +1078,10 @@ struct crypto_shash *crypto_alloc_shash(const char *alg_name, u32 type, u32 mask
 unsigned int crypto_shash_descsize(struct crypto_shash *tfm) { (void)tfm; return 16; }
 int crypto_shash_digest(struct shash_desc *desc, const u8 *data, unsigned int len, u8 *out) {
     (void)desc;
-    if (M.crypto_digest_err)
+    if (M.crypto_digest_err) {
+        memset(out, 0x55, 32);
         return M.crypto_digest_err;
+    }
     for (unsigned int i = 0; i < 32; i++)
         out[i] = (u8)((data[i % len] ^ (u8)i) + 1u);
     return 0;
@@ -1333,6 +1339,16 @@ static void test_laptop_tgp_overrides(void)
     /* Enable safety gate and set target. */
     *(bool *)mock_param_allow_laptop_tgp_override() = true;
     assert(kp.ops->set("150000", &kp) == 0);
+    assert(kp.ops->get(buf, &kp) > 0 && strcmp(buf, "150000\n") == 0);
+    nv_rs_laptop_tgp_snapshot(&snap);
+    assert(snap.target_mw == 150000u && snap.allow_override == 1u);
+
+    /* Disabling safety gate masks the stored nonzero target in both getter and snapshot. */
+    *(bool *)mock_param_allow_laptop_tgp_override() = false;
+    assert(kp.ops->get(buf, &kp) > 0 && strcmp(buf, "0\n") == 0);
+    nv_rs_laptop_tgp_snapshot(&snap);
+    assert(snap.target_mw == 0u && snap.allow_override == 0u);
+    *(bool *)mock_param_allow_laptop_tgp_override() = true;
     assert(kp.ops->get(buf, &kp) > 0 && strcmp(buf, "150000\n") == 0);
     nv_rs_laptop_tgp_snapshot(&snap);
     assert(snap.target_mw == 150000u && snap.allow_override == 1u);
