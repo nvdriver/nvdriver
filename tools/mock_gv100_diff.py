@@ -5503,6 +5503,24 @@ def check_mc_engine_reset_and_fifo_preempt_unicorn_oracle() -> dict:
     }
 
 
+def check_rm_multistate_subprocess() -> list[dict]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "oracle_rm_multistate.py")],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=ORACLE_SUBPROCESS_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
+                 "rc": None, "stderr": str(error)}]
+    if proc.returncode == 0 and proc.stdout.strip():
+        return json.loads(proc.stdout)
+    return [{"name": "oracle_rm_multistate_subprocess", "passed": False,
+             "rc": proc.returncode, "stderr": proc.stderr[-1000:]}]
+
+
 def main() -> int:
     card = MockGv100Card.from_trace(TRACE_BAR0)
     results = {
@@ -5577,24 +5595,7 @@ def main() -> int:
         results["checks"].extend(mod.run_checks())
     # Run oracle_rm_multistate.py in an isolated subprocess so its rmapi_binary_emulator
     # Unicorn singleton does not collide with check_rm_controls_unicorn_oracle above.
-    ms_proc = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve().parent / "oracle_rm_multistate.py")],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=ORACLE_SUBPROCESS_TIMEOUT,
-    )
-    if ms_proc.returncode == 0 and ms_proc.stdout.strip():
-        results["checks"].extend(json.loads(ms_proc.stdout))
-    else:
-        results["checks"].append(
-            {
-                "name": "oracle_rm_multistate_subprocess",
-                "passed": False,
-                "rc": ms_proc.returncode,
-                "stderr": ms_proc.stderr[-1000:],
-            }
-        )
+    results["checks"].extend(check_rm_multistate_subprocess())
     results["passed"] = all(c.get("passed", True) for c in results["checks"])
     REPORT_OUT.write_text(json.dumps(results, indent=2) + "\n")
     print(json.dumps(results, indent=2))
