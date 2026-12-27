@@ -9932,6 +9932,9 @@ impl LiveEngine {
             if reset_rc == ERR_EBUSY || reset_rc == ERR_EINPROGRESS {
                 gr_reset_in_flight = true;
             } else {
+                if reset_rc == 0 {
+                    self.golden_shadow.clear_and_free();
+                }
                 if reset_rc != 0 {
                     for clk_reg in [0x40_988cu64, 0x41_a88c, 0x40_8a14] {
                         let v = self.rd32(clk_reg);
@@ -9949,17 +9952,14 @@ impl LiveEngine {
                         self.wr32(clk_reg, v & !0x10);
                         let _ = self.rd32(clk_reg);
                     }
-                if reset_rc == 0 {
-                    self.golden_shadow.clear_and_free();
+                }
+                let post_clear =
+                    self.rc_clear_pgraph_exceptions_into(true, skip_inst_ptr, follow_up);
+                if post_clear != PgraphClearStatus::CaptureRefused {
+                    let cur_ctx = self.rd32(0x40_9b00);
+                    self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
                 }
             }
-            let post_clear =
-                self.rc_clear_pgraph_exceptions_into(true, skip_inst_ptr, follow_up);
-            if post_clear != PgraphClearStatus::CaptureRefused {
-                let cur_ctx = self.rd32(0x40_9b00);
-                self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
-            }
-        }
         }
 
         // 5. Clear PFIFO engine fault state (`_nv028142rm`: `0x2a30 + eng*4 = 0`;

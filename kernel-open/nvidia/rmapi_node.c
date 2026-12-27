@@ -13018,9 +13018,6 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
      * drm_atomic_helper_shutdown() and display channels can complete cleanly. */
     nv_rs_modeset_unregister_gpu(remove_gpu_id);
     nv_rs_rmapi_lock_acquire();
-    nv_rs_modeset_unregister_gpu((((u32)domain & 0xffffU) << 16) |
-                                 ((u32)bus << 8) | (u32)slot);
-    mutex_lock(&nv_rs_rmapi_lock);
     minor = nv_rs_rmapi_gpu_minor(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[minor];

@@ -103,7 +103,6 @@ impl Default for RecordingEngine {
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
-            pinned_userd_block_owner: None,
             userd_block_owners: BTreeMap::new(),
             instances: 0,
         }

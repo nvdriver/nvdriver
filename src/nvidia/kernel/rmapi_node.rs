@@ -4289,6 +4289,7 @@ mod test_locks {
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_lock() {
         LOCKS.set(LOCKS.get() + 1);
+        DEPTH.set(DEPTH.get() + 1);
         if let Some(hook) = AFTER_LOCK.take() {
             hook();
         }
@@ -4297,6 +4298,7 @@ mod test_locks {
     /// The host has no contention: a try always takes the node mutex.
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_node_trylock() -> i32 {
+        DEPTH.set(DEPTH.get() + 1);
         1
     }
 
@@ -5830,7 +5832,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
         boot0: 0x1720_00a1,
         pci_class: 0x0300_00,
     };
-    assert_eq!(unsafe { nv_rs_rmapi_gpu_add(test_node.node, &gpu, 0) }, 0);
+    assert_eq!(unsafe { nv_rs_rmapi_gpu_add(test_node.node, &gpu) }, 0);
     let node = unsafe { &mut *test_node.node };
     node.gpu_open(0).unwrap();
 

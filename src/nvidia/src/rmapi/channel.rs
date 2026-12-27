@@ -3080,7 +3080,7 @@ impl<A: RmAlloc> Table<A> {
                 return status::OBJECT_NOT_FOUND;
             };
             let slot_offset = userd_offset & !0x1ff;
-            let in_bounds = slot_offset
+            let in_bounds = userd_offset
                 .checked_add(fifo::USERD_BYTES as u64)
                 .is_some_and(|end| end <= memory.size);
             match memory.backing {
@@ -3094,11 +3094,15 @@ impl<A: RmAlloc> Table<A> {
                     } else {
                         userd_offset
                     };
-                    let Some(addr) = base.checked_add(video_offset).filter(|_| in_bounds) else {
+                    let Some(addr) = base.checked_add(video_offset) else {
                         cleanup_rm_group(self, engine);
                         return status::INVALID_ADDRESS;
                     };
-                    (base, addr, Aperture::Video, memory.handle, 0, None)
+                    if !in_bounds {
+                        cleanup_rm_group(self, engine);
+                        return status::INVALID_ARGUMENT;
+                    }
+                    (base, addr & !0x1ff, Aperture::Video, memory.handle, 0, None)
                 }
                 Backing::System {
                     pages,
@@ -6780,6 +6784,7 @@ mod unit_tests {
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
+                system_roots: None,
                 client,
                 handle: shared_chan_handle,
                 physical: 0,
@@ -7162,6 +7167,7 @@ mod unit_tests {
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
+            system_roots: None,
             client,
             handle: channel,
             physical: 0,
@@ -7311,6 +7317,7 @@ mod unit_tests {
         first.retire_pending = true;
         first.retire_group = Some(1);
         let second = Channel {
+            system_roots: None,
             id: 3,
             runlist: 1,
             ..*first
@@ -7338,6 +7345,7 @@ mod unit_tests {
         first.enable_staged = true;
         first.on_runlist = true;
         let sibling = Channel {
+            system_roots: None,
             id: 3,
             handle: 4,
             ..*first
@@ -7399,6 +7407,7 @@ mod unit_tests {
         engine.gp107_ramfc = true;
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
+            system_roots: None,
             client: 0,
             group: 0,
             handle: 0,
@@ -7565,6 +7574,7 @@ mod unit_tests {
         let first = *member;
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
+            system_roots: None,
             id: 3,
             handle: sibling,
             ..first
@@ -7603,6 +7613,7 @@ mod unit_tests {
         seed_group_and_channel(&mut table, client, group, channel);
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
+            system_roots: None,
             client: 0,
             group: 0,
             handle: 0,
@@ -7649,6 +7660,7 @@ mod unit_tests {
         engine.gp107_ramfc = true;
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
+            system_roots: None,
             client: 0,
             group: 0,
             handle: 0,
@@ -7718,6 +7730,7 @@ mod unit_tests {
         let second_channel = channel + 1;
         let slot = table.channels.alloc_slot().unwrap();
         table.channels[slot] = Some(Channel {
+            system_roots: None,
             handle: second_channel,
             id: 3,
             ..table.channel(client, channel).unwrap()
@@ -7927,6 +7940,7 @@ mod unit_tests {
         let base = *slot;
         let b = table.channels.alloc_slot().unwrap();
         table.channels[b] = Some(Channel {
+            system_roots: None,
             id: 3,
             cid: 3,
             handle: c + 1,
@@ -7936,6 +7950,7 @@ mod unit_tests {
         });
         let a = table.channels.alloc_slot().unwrap();
         table.channels[a] = Some(Channel {
+            system_roots: None,
             id: 4,
             cid: 4,
             client: 0,
@@ -7989,6 +8004,7 @@ mod unit_tests {
         for id in 3..=5 {
             let slot = table.channels.alloc_slot().unwrap();
             table.channels[slot] = Some(Channel {
+                system_roots: None,
                 id,
                 cid: id,
                 handle: channel + id,
@@ -8067,6 +8083,7 @@ mod unit_tests {
         let mut table = Table::<OneFailure>::new_in();
         let idx = table.channels.alloc_slot().unwrap();
         table.channels[idx] = Some(Channel {
+            system_roots: None,
             retire_pending: true,
             retire_group: Some(1),
             userd_base: 0x5000,
@@ -8333,6 +8350,7 @@ mod unit_tests {
 
         let b_slot = t2.channels.alloc_slot().unwrap();
         t2.channels[b_slot] = Some(Channel {
+            system_roots: None,
             client,
             handle: ch_b,
             physical: 0,
@@ -8579,6 +8597,7 @@ mod unit_tests {
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
+                system_roots: None,
                 client,
                 handle: channel,
                 physical: 0,
@@ -8840,6 +8859,7 @@ mod unit_tests {
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
+            system_roots: None,
             client,
             handle: chan,
             physical: 0xc572_0001,
@@ -8931,6 +8951,7 @@ mod unit_tests {
         //    removal + unbind + instance_free complete in one pass.
         let c_slot2 = table.channels.alloc_slot().unwrap();
         table.channels[c_slot2] = Some(Channel {
+            system_roots: None,
             client,
             handle: chan,
             physical: 0xc572_0002,
@@ -9283,6 +9304,7 @@ mod unit_tests {
         let vid_chan = 0xc56f_0002u32;
         let c1 = table.channels.alloc_slot().unwrap();
         table.channels[c1] = Some(Channel {
+            system_roots: None,
             client,
             handle: sys_chan,
             physical: 0xc572_0001,
@@ -9339,6 +9361,7 @@ mod unit_tests {
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
+            system_roots: None,
             client,
             handle: vid_chan,
             physical: 0xc572_0002,

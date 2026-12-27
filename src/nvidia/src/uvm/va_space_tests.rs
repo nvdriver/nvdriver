@@ -2182,6 +2182,9 @@ fn replacement_gpu_on_a_reused_minor_does_not_share_the_old_parent_slot() {
     assert_eq!(mock.gpu_slots.slot(&UUID_B), Some(1));
     assert_eq!(new.release(&mut mock), Ok(()));
     assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
+}
+
+#[test]
 fn channel_binding_uses_the_second_gpu_va_space_token() {
     let (mut file, mut mock) = ready();
     assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
@@ -6853,6 +6856,7 @@ mod policy_tests {
         }
         fn bind_channel(
             &mut self,
+            _gpu_va_space: u64,
             _channel: u64,
             _bindings: &[(u32, u64)],
         ) -> Result<NvStatus, Unavailable> {

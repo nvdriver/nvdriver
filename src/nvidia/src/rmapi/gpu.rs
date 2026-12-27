@@ -12023,26 +12023,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
     fn destruct(&mut self, object: &ObjectRef) {
         #[cfg(test)]
         self.classes.destroyed.push(object.handle);
-        if let Some(entry) = self
-            .classes
-            .find(object.client, object.handle)
-            .filter(|entry| {
-                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
-            })
-        {
-            // RM serializes close/free and PERF_BOOST through the same node
-            // mutex until each synchronous clock request completes. A live
-            // boost session therefore processes this destroy before handle
-            // reuse. Once stopping, the runtime owns all remaining releases.
-            let _ = self.engine.gp107_cuda_boost(
-                entry.gpu_id,
-                object.client,
-                object.handle,
-                0,
-                0,
-                true,
-            );
-        }
+        self.release_gp107_boost(object);
         // An event's own registration, and (rmapiFreeResourcePrologue) those on a freed source.
         let mut from = 0;
         while let Some((idx, ev)) = self
@@ -12180,10 +12161,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         } else {
             false
         };
-        let held_by_channel = self
-            .classes
-            .channels
-            .userd_released(object.client, object.handle);
         // Check upfront whether `object` is a `FLAG_SPARSE` virtual reservation and whether any
         // other live memory handle (e.g. from `RM_DUP_OBJECT`) still shares that reservation.
         let sparse_cleanup_target = if entry_kind.is_none_or(|k| k == Kind::Memory) {
@@ -14426,6 +14403,30 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
 }
 
 impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
+    /// RM serializes close/free and PERF_BOOST through the same node mutex until each
+    /// synchronous clock request completes. A live boost session therefore processes this
+    /// destroy before handle reuse. Once stopping, the runtime owns all remaining releases.
+    /// Kept out of line: `destruct` is at the module's fixed-function stack limit.
+    #[inline(never)]
+    fn release_gp107_boost(&mut self, object: &ObjectRef) {
+        if let Some(entry) = self
+            .classes
+            .find(object.client, object.handle)
+            .filter(|entry| {
+                entry.kind == Kind::Subdevice && self.engine.uses_gp107_ramfc(entry.gpu_id)
+            })
+        {
+            let _ = self.engine.gp107_cuda_boost(
+                entry.gpu_id,
+                object.client,
+                object.handle,
+                0,
+                0,
+                true,
+            );
+        }
+    }
+
     #[inline(never)]
     fn subdevice_control_tail(
         &mut self,

@@ -513,12 +513,6 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
             put_device(records[i].dev);
         }
     }
-    struct nv_rs_uvm_dma_retirement retirement;
-
-    if (!dev)
-        return;
-    nv_rs_uvm_begin_dma_retirement(&retirement, dev);
-    nv_rs_uvm_finish_dma_retirement(&retirement, true);
 }
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)

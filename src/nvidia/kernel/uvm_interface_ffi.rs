@@ -524,24 +524,6 @@ impl Drop for NodeTryGuard {
     }
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-struct NodeLockGuard;
-
-#[cfg(not(nv_rs_edu_guest))]
-impl NodeLockGuard {
-    unsafe fn acquire() -> Self {
-        unsafe { nv_rs_rmapi_node_lock() };
-        Self
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-impl Drop for NodeLockGuard {
-    fn drop(&mut self) {
-        unsafe { nv_rs_rmapi_node_unlock() };
-    }
-}
-
 /// The caller holds the bridge lock and the node mutex.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn drain_pending_unpins() {
@@ -2705,8 +2687,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
         // The node lock serializes PRAMIN access. Acquire it after the RM
         // API lock, which modeset also takes before entering the node.
         let _guard = LockGuard::acquire();
-        #[cfg(not(nv_rs_edu_guest))]
-        let _node_guard = NodeLockGuard::acquire();
         let iface = iface_mut();
         // Stock UVM holds its VA space lock here. Under the bridge lock, take the node
         // mutex by trylock only and keep it through the owner check, lookup and pin.
@@ -2844,6 +2824,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
             return nv_rs_core::uvm::status::BUSY_RETRY.0;
         };
         let iface = iface_mut();
+        // A channel whose GPU was retired during a device reset must not be bound again.
+        #[cfg(not(nv_rs_edu_guest))]
+        if iface.retained_channel_device_retired(retained_channel) {
+            return nv_rs_core::uvm::status::INVALID_STATE.0;
+        }
         // The stored channel handle is checked again before anything changes.
         #[cfg(not(nv_rs_edu_guest))]
         let channel = match retained_channel_checked(

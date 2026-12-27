@@ -880,43 +880,6 @@ impl Transport {
                     return Err(status);
                 }
             };
-        let head = self.command_head(queue);
-        let index = io.read32(head)?;
-        io.read32(head)?;
-        io.read32(head)?;
-        if index >= ELEMENTS {
-            return Err(INVALID_STATE);
-        }
-        let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
-        // Validate the offset before reserving any of the firmware's blocks.
-        if !memory.fits_fbq_address() {
-            return Err(INVALID_STATE);
-        }
-        let heap_offset = match memory.allocate(heap_bytes as u16) {
-            Allocation::Allocated { offset } => offset as u16,
-            _ => return Err(NOT_SUPPORTED),
-        };
-        let staged =
-            command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
-                .ok_or(INVALID_STATE)
-                .and_then(|(header, _)| {
-                    io.surface_write_command(
-                        queue.offset() + index * COMMAND_ELEMENT,
-                        &header,
-                        request,
-                    )?;
-                    io.bus_flush()?;
-                    io.write32(head, (index + 1) % ELEMENTS)
-                });
-        if let Err(error) = staged {
-            // The queue head still names the same slot. Firmware cannot
-            // consume a request that has not been published.
-            memory
-                .release(u32::from(heap_offset))
-                .map_err(|_| INVALID_STATE)?;
-            return Err(error);
-        }
-        self.last_sequence = sequence;
         self.last_execute_published = true;
         self.pending = Some(Pending {
             queue,

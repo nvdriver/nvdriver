@@ -25647,6 +25647,9 @@ fn dma_get_caps_is_0x19_for_every_turing_plus_chip_index() {
     assert_eq!(
         ctrl_ext::dma_caps(ctrl_ext::DMA_CAPS_DEFAULT_CHIP_INDEX),
         0x19
+    );
+}
+
 #[test]
 fn pascal_global_sm_order_matches_programmed_order_580_and_r620() {
     use crate::gpu::pascal_sm_order::PesMasks;

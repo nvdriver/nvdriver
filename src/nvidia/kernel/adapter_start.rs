@@ -3163,10 +3163,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            let park_result = park_legacy_runtime(pci, None);
-            if park_result == Ok(false) {
-                return crate::rmapi_node::deactivate_runtime_checked(pci, true);
-            }
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
@@ -3209,7 +3205,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
-            return restore_err.or(park_result.err()).map_or(retired, Err);
+            return restore_err.or(park_err).map_or(retired, Err);
         }
     }
 

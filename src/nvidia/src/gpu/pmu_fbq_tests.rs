@@ -1481,7 +1481,7 @@ fn all_sixty_four_sequences_can_be_cancelled_and_released() {
 fn a_failed_wait_cancels_the_published_sequence() {
     let (model, mut transport) = ready();
     let before = command_free(&transport);
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
         transport.execute(&mut broken, &mut request),
@@ -1659,7 +1659,7 @@ fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
 fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let (model, mut transport) = ready();
     let before = command_free(&transport);
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut rpc = hshub_update();
     assert_eq!(
         transport.execute(&mut broken, &mut rpc),
