@@ -1001,7 +1001,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** the 1 Hz runtime tick prints one Xid 48 line per poll, without an address and without Xid 171. It lists
   each `partition/subpartition` whose count is above its last readable value (physical partition numbers, as in stock).
   Sampling starts before any startup memory-clock raise. An unreadable subpartition keeps its previous count.
-  A first readable count establishes a baseline without Xid 48 or clock backoff.
+  A second startup sample fills baselines that are still unknown. A first readable count
+  establishes a baseline without Xid 48 or clock backoff.
 - **Why:** there is no FBPA interrupt service here, and the address words are not read. `nvdriver-tune` lowers the memory
   clock once per Xid 48 line, so one poll must not print several.
 - **Stock's likely reason:** guess: the address is needed to retire the page.
@@ -2275,17 +2276,20 @@ Existing entries keep their original numbers.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
 - **Status**: Open.
 
-### SD-311: On Turing, GSP-RM that did not suspend is not saved
+### SD-311: Before FSP, GSP-RM that did not suspend is not saved
 
 - **Stock:** 580.178.04 `kgspUnloadRm_IMPL` (`kernel_gsp.c`) goes on when `UNLOADING_GUEST_DRIVER` fails, and
   `kgspTeardown_TU102` ignores the result of its wait for the suspended core. Booter Unload gets the address of
-  `GspFwSRMeta` in every case.
-- **nvdriver:** Booter Unload gets it only when the RPC succeeded and the core reported that it is suspended. Otherwise
-  the save fails and the normal teardown follows. Only `gsp_sleep_selftest=1` reaches this on Turing so far.
+  `GspFwSRMeta` in every case. 615.71.09 does the same with GMCAPI `GSP_SUSPEND` in place of the RPC.
+- **nvdriver:** Booter Unload gets it only when the RPC succeeded (615: the request was sent) and the core reported that
+  it is suspended. With 615 a report does not count when GSP-RM is marked fatal or the GPU is gone by the end of the
+  same round; stock's `_kgspRpcDrainEvents` takes it before `_kgspRpcSanityCheck` looks. Otherwise the save fails and
+  the normal teardown follows. Only `gsp_sleep_selftest=1` reaches this so far, on Turing with 580 and on GA10x and
+  AD10x with 615.
 - **Why:** a state that GSP-RM did not finish must not be booted again.
 - **Stock's likely reason:** guess: it has no other way on once the system goes to sleep.
-- **Suspect it when:** a save on Turing fails with `GSP-RM did not save itself` where stock sleeps and resumes.
-- **Code:** `src/nvidia/kernel/ga10x_gsp/sleep.rs` (`sleep_unload`).
+- **Suspect it when:** a save fails with `GSP-RM did not save itself` where stock sleeps and resumes.
+- **Code:** `src/nvidia/kernel/ga10x_gsp/sleep.rs` (`sleep_unload`), `Ga10xGsp::suspend_gmc`.
 - **Status:** open.
 
 ### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
@@ -3751,6 +3755,28 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`pmgr_pwr_monitor_info`, `gp100_pcie_pwr_policy_info`).
 - **Status:** open, until the power reading of a P100 brings its own channels.
 
+### SD-3278: GV100 energy counter (`0x2080a613`) integrates runtime worker power readings instead of reading PMU energy channels
+
+- **Stock:** `0x2080a613` (`_nv058590rm` `0x956080` -> `_nv051683rm` `0x955d50`) reads the PMU's
+  power monitor status through the power-channel provider (call at `0x955e0e`).
+  Stock NVML reports increasing energy in millijoules while the GPU remains open.
+- **nvdriver:** gives the worker's integrated mJ at +0x01c and +0x030. It uses valid power readings
+  and monotonic time, bridges gaps up to one second by averaging their endpoints, and skips longer gaps.
+  Startup uses its first measured power for the elapsed interval because NVML 580 treats zero mJ as unsupported.
+  Concurrent opens share a monotonic, saturating 64-bit sum. A new worker or GPU removal resets it.
+  Other pre-GSP chips keep their existing energy reply.
+- **Why:** our driver does not load stock's PMU `PMGR` power-monitor task on GV100, so energy must
+  be integrated from the worker's polled board power readings.
+- **Stock's likely reason:** guess: the PMU tracks each power channel and samples between host polls.
+- **Suspect it when:** `nvmlDeviceGetTotalEnergyConsumption` or `NVML_FI_DEV_ENERGY` (`191`) lags
+  behind stock during fast power spikes shorter than the worker tick, returns Not Supported while
+  no board power reading is available, or resets on a full close and reopen of the GPU.
+- **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`EnergyAccumulator`), `src/nvidia/src/rmapi/nvml_ctrl.rs`
+  (`pmgr_pwr_monitor_status_with_energy`), `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::live_energy_mj`),
+  `src/nvidia/kernel/rmapi_node.rs` (`LIVE_ENERGY_MJ`, `add_live_energy_mj`, `reset_live_energy_mj`),
+  `src/nvidia/kernel/pmu_bringup.rs` (`runtime_init_tick_aux`, `on_tick`, comments `stock divergence SD-3278`).
+- **Status:** open.
+
 ## FIFO and PBDMA
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
@@ -4765,7 +4791,7 @@ Existing entries keep their original numbers.
   query without one gives OK with the list unchanged.
 - **nvdriver:** gives NOT_SUPPORTED, with the parameters unchanged, to every list that stock's copy and handler
   accept. It refuses a NULL list, a zero count and a list the copy refuses with INVALID_ARGUMENT, as stock does, but
-  only after the handle lookup. It also applies the copy's 1 MiB limit to kernel callers. A serialized request with
+  only after the handle lookup. The copy's 1 MiB limit applies only to userspace callers. A serialized request with
   valid handles and the expected parameter size gets LIB_RM_VERSION_MISMATCH before the list check.
 - **Why:** nvdriver has no model of the power-gating controller. Its supported-engine mask starts as `0x1ffff7` in
   `_nv021616rm` and loses bits through Lpwr and PMU state that is not settled
@@ -4774,8 +4800,7 @@ Existing entries keep their original numbers.
   and it sends that only after `0x20801704` succeeds, which stock 580 does not export.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** a tool on Maxwell, Pascal or Volta reports that ELPG, MSCG or another power-gating feature
-  cannot be queried or changed, or a kernel client gets INVALID_ARGUMENT from one of these two controls for a list of
-  more than 87381 entries.
+  cannot be queried or changed.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`powergating_parameter_list`, comment `stock divergence SD-166`).
 - **Status:** open.
 
@@ -4798,16 +4823,19 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`bif_get_data_r620_on_580`).
 - **Status:** open.
 
-### SD-194: `MSENC_GET_CAPS_V2` of a GV100 is refused while one of its inputs is not read
+### SD-194: `MSENC_GET_CAPS_V2` of a Maxwell, Pascal or GV100 GPU is refused while one of its inputs is not read
 
-- **Stock:** `_nv046437rm` builds the 5 capability bytes of each NVENC engine from fuse id `0xff000026` and from the
-  VBIOS values that `_nv037435rm` stored (BIT `'B'` flags and, from GPU+`0x608`, bits of register `0x22408`).
-  `_nv022247rm` returns the first table and NV_OK. It also does so with no VBIOS object or no BIT `'B'` version 2 token.
-- **nvdriver:** the same bytes. NOT_SUPPORTED if a register or the PROM could not be read (the next open reads it
-  again), or if the PROM has no BIT `'B'` version 2 token.
+- **Stock:** `_nv046437rm` builds the 5 capability bytes of each NVENC engine from fuse id `0xff000026` (`0x21610` bit 0
+  in `_nv029002rm`..`_nv029006rm`) and from the VBIOS values that `_nv037435rm` stored (BIT `'B'` flags and, on Pascal
+  `_nv031120rm` and GV100 `_nv031121rm` via GPU+`0x608`, bits 29 and 31 of register `0x22408`; Maxwell's `_nv031119rm`
+  returns 0). `_nv022247rm` returns the first table and NV_OK (or NOT_SUPPORTED on `GM108`/`GP108` with no MSENC engine).
+  It also does so with no VBIOS object or no BIT `'B'` version 2 token.
+- **nvdriver:** the same bytes, reading the BIT `'B'` flags from the ACPI `_ROM` image when available or from the BAR0
+  PROM window (falling back to ACPI `_ROM` if BAR0 faults). Returns NOT_SUPPORTED if a required register or both VBIOS
+  sources could not be read (the next open retries PROM), or if the VBIOS has no BIT `'B'` version 2 token.
 - **Why:** nvdriver does not answer from an input that it did not read.
 - **Stock's likely reason:** Guess: its own VBIOS image is a condition of its start.
-- **Suspect it when:** a program on a GV100 gets NOT_SUPPORTED from `0x00801b02`.
+- **Suspect it when:** a program on a Maxwell, Pascal or GV100 GPU gets NOT_SUPPORTED from `0x00801b02`.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (comment `stock divergence SD-194`).
 - **Status:** open.
 

@@ -85,6 +85,32 @@ unsafe extern "C" {
     #[cfg(all(test, not(nv_rs_edu_guest)))]
     fn nv_rs_test_irq_free_raw(ptr: *mut c_void);
 }
+
+/// Clears the C IRQ owner's `all_bank_fail_closed` latch once all PMC banks
+/// have been verified masked.
+///
+/// # Safety
+/// `irq` must be null or a live C `struct nv_rs_irq *` owner.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn clear_all_bank_fail_closed(irq: *mut c_void) {
+    if !irq.is_null() {
+        // SAFETY: Caller guarantees `irq` is a live C `nv_rs_irq` owner.
+        unsafe { nv_rs_irq_clear_all_bank_fail_closed(irq) };
+    }
+}
+
+/// Returns whether the C IRQ owner currently has `all_bank_fail_closed` latched.
+///
+/// # Safety
+/// `irq` must be null or a live C `struct nv_rs_irq *` owner.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn is_all_bank_fail_closed(irq: *mut c_void) -> bool {
+    if irq.is_null() {
+        return false;
+    }
+    // SAFETY: Caller guarantees `irq` is a live C `nv_rs_irq` owner.
+    unsafe { nv_rs_irq_is_all_bank_fail_closed(irq) }
+}
 /// Inputs from registry policy, physical PCI capabilities and RM admission.
 pub struct ColdPciPolicy {
     msi_config: u32,
@@ -502,23 +528,26 @@ impl LinuxIrq {
             // 1. Unbound fail-closed cold owner (`ops.mask == NULL`): binding
             //    `COLD_TEARDOWN_IRQ_OPS` verifies all-bank PMC masking under
             //    `owner->transition`; on success clear `all_bank_fail_closed` and
-            //    re-run `nv_rs_irq_close_notify`.
-            // 2. Bound owner whose `all_bank_fail_closed` latch is set (e.g. a
-            //    prior all-bank mask failed on Pascal HUB): verify all-bank PMC
-            //    masking directly, clear `all_bank_fail_closed` only once verified,
-            //    and retry `nv_rs_irq_close_notify`.
+            //    re-run `nv_rs_irq_close_notify`. If binding fails with a transient
+            //    `-EIO` inside `cold_teardown_mask` while still unbound, keep
+            //    `all_bank_fail_closed` latched for retry instead of clearing it.
+            // 2. Bound owner (`nv_rs_irq_bind` returns `-EBUSY` = `-16`) whose
+            //    `all_bank_fail_closed` latch is set: verify all-bank PMC masking
+            //    directly, clear `all_bank_fail_closed` only once verified, and
+            //    retry `nv_rs_irq_close_notify`.
             // SAFETY: `raw` is exclusively owned by the caller and `pci` is its live PCI token.
-            if unsafe { nv_rs_irq_bind(raw.as_ptr(), &COLD_TEARDOWN_IRQ_OPS, pci) } == 0 {
+            let bind_rc = unsafe { nv_rs_irq_bind(raw.as_ptr(), &COLD_TEARDOWN_IRQ_OPS, pci) };
+            if bind_rc == 0 {
                 // SAFETY: `cold_teardown_mask` just verified all PMC banks are masked.
-                unsafe { nv_rs_irq_clear_all_bank_fail_closed(raw.as_ptr()) };
+                unsafe { clear_all_bank_fail_closed(raw.as_ptr()) };
                 // SAFETY: `raw` is live and `retire` is a valid C callback.
                 status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
-            } else {
+            } else if bind_rc == -16 {
                 // SAFETY: `raw` is exclusively owned by the caller while in `close_raw`.
-                let all_bank_latched = unsafe { nv_rs_irq_is_all_bank_fail_closed(raw.as_ptr()) };
+                let all_bank_latched = unsafe { is_all_bank_fail_closed(raw.as_ptr()) };
                 if all_bank_latched && crate::rmapi_engine::mask_all_pmc_irqs_on_pci(pci) == 0 {
                     // SAFETY: All PMC banks just verified masked; clear latch and retry close.
-                    unsafe { nv_rs_irq_clear_all_bank_fail_closed(raw.as_ptr()) };
+                    unsafe { clear_all_bank_fail_closed(raw.as_ptr()) };
                     // SAFETY: `raw` is live and `retire` is a valid C callback.
                     status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
                 }

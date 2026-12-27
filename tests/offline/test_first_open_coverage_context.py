@@ -69,7 +69,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
                 [sys.executable, "-c", code],
                 env=dict(os.environ, PYTHONPATH=str(ROOT / "tools") + os.pathsep +
                          os.environ.get("PYTHONPATH", "")),
-                capture_output=True, text=True, timeout=5)
+                capture_output=True, text=True, check=False, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("explicit NV_RS_RM_OBJECT object is unreadable", result.stderr)
             self.assertIn("not a regular file", result.stderr)
@@ -491,7 +491,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             [sys.executable, "-O", "-c",
              "from _gpu_bar1_engine_oracle_check import require; "
              "require(False, 'required coverage invariant')"],
-            cwd=ROOT, env=environment, capture_output=True, text=True, timeout=10)
+            cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("required coverage invariant", result.stderr)
 
@@ -504,7 +504,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             environment.pop("NV_RS_RM_OBJECT", None)
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
-                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+                cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 1)
         self.assertIn("SHA-256 mismatch", result.stderr)
 
@@ -526,7 +526,7 @@ class FirstOpenCoverageContextTests(unittest.TestCase):
             environment["NV_RS_RM_OBJECT"] = str(valid_object)
             result = subprocess.run(
                 [sys.executable, str(ROOT / "tools/first_open_coverage.py"), "--check"],
-                cwd=ROOT, env=environment, capture_output=True, text=True, timeout=30)
+                cwd=ROOT, env=environment, capture_output=True, text=True, check=False, timeout=30)
         self.assertEqual(result.returncode, 1)
         self.assertIn(PINNED_RM_OBJECT_SHA256, result.stderr)
         self.assertIn("SHA-256 mismatch for explicit NV_KERNEL_O_BINARY", result.stderr)
