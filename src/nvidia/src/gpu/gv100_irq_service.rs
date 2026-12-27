@@ -1315,6 +1315,10 @@ pub struct StormGuardedServicer {
 }
 
 impl StormGuardedServicer {
+    pub fn can_rearm(&self, allow_partial: bool) -> bool {
+        self.active_mask != 0 && (allow_partial || self.stuck_mask == 0)
+    }
+
     pub const fn new(initial_mask: u32) -> Self {
         Self {
             active_mask: initial_mask,
@@ -1749,7 +1753,7 @@ impl StormGuardedServicer {
             self.stuck_mask |= remaining;
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
-        let rearm = self.active_mask != 0 && (rearm_on_partial || self.stuck_mask == 0);
+        let rearm = self.can_rearm(rearm_on_partial);
         outcome.stuck_mask = self.stuck_mask;
         outcome.rearmed_mask = if rearm { self.active_mask } else { 0 };
 
@@ -1770,7 +1774,6 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    #[derive(Default)]
     struct FakeGpu {
         regs: BTreeMap<u32, u32>,
         stuck_pmc: u32,
@@ -1782,7 +1785,14 @@ mod tests {
 
     impl FakeGpu {
         fn new() -> Self {
-            Self::default()
+            Self {
+                regs: BTreeMap::new(),
+                stuck_pmc: 0,
+                after_sw: Default::default(),
+                gr_reads: Default::default(),
+                gr_acks: std::vec::Vec::new(),
+                gr_unreadable: None,
+            }
         }
         fn set(&mut self, reg: u32, val: u32) {
             self.regs.insert(reg, val);
@@ -1875,11 +1885,8 @@ mod tests {
                     assert_eq!(io.get(PGRAPH_FIFO), 1);
                     let active = if asserted { PMC_BIT_PFIFO } else { both };
                     assert_eq!((svc.active_mask, svc.stuck_mask), (active, both ^ active));
-                    let rearm = if asserted && !rearm_on_partial {
-                        0
-                    } else {
-                        active
-                    };
+                    let should_rearm = !asserted || rearm_on_partial;
+                    let rearm = if should_rearm { active } else { 0 };
                     let enabled = (outcome.rearmed_mask, io.get(PMC_INTR_EN_0));
                     assert_eq!(enabled, (rearm, rearm));
                 }
