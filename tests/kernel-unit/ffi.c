@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -610,6 +611,50 @@ int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+struct nv_rs_hwmon_sample_head {
+    u32 valid_mask;
+    int32_t temp_mc;
+    int32_t temp_max_mc;
+    int32_t temp_crit_mc;
+    u64 power_uw;
+    u64 power_cap_uw;
+    u32 volt_mv;
+    u32 gpc_mhz;
+};
+_Static_assert(offsetof(struct nv_rs_hwmon_sample_head, valid_mask) == 0, "valid_mask offset");
+_Static_assert(offsetof(struct nv_rs_hwmon_sample_head, temp_mc) == 4, "temp_mc offset");
+_Static_assert(offsetof(struct nv_rs_hwmon_sample_head, gpc_mhz) == 36, "gpc_mhz offset");
+static u32 fixture_hwmon_sample_calls;
+static u32 fixture_hwmon_sample_gpu_id;
+static u32 fixture_hwmon_sample_valid_mask;
+static int32_t fixture_hwmon_sample_temp_mc;
+static u32 fixture_hwmon_sample_gpc_mhz;
+void fixture_hwmon_update_sample_reset(void)
+{
+    fixture_hwmon_sample_calls = 0;
+    fixture_hwmon_sample_gpu_id = 0;
+    fixture_hwmon_sample_valid_mask = 0;
+    fixture_hwmon_sample_temp_mc = 0;
+    fixture_hwmon_sample_gpc_mhz = 0;
+}
+u32 fixture_hwmon_update_sample_calls(void) { return fixture_hwmon_sample_calls; }
+void fixture_hwmon_update_sample_last(u32 *gpu_id, u32 *valid_mask, int32_t *temp_mc, u32 *gpc_mhz)
+{
+    if (gpu_id) *gpu_id = fixture_hwmon_sample_gpu_id;
+    if (valid_mask) *valid_mask = fixture_hwmon_sample_valid_mask;
+    if (temp_mc) *temp_mc = fixture_hwmon_sample_temp_mc;
+    if (gpc_mhz) *gpc_mhz = fixture_hwmon_sample_gpc_mhz;
+}
+void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample_head *sample)
+{
+    fixture_hwmon_sample_calls++;
+    fixture_hwmon_sample_gpu_id = gpu_id;
+    if (sample) {
+        fixture_hwmon_sample_valid_mask = sample->valid_mask;
+        fixture_hwmon_sample_temp_mc = sample->temp_mc;
+        fixture_hwmon_sample_gpc_mhz = sample->gpc_mhz;
+    }
 }
 static u32 last_power_cap_mw;
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)

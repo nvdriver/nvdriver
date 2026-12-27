@@ -79,7 +79,6 @@ unsafe extern "C" {
     fn nv_rs_version_lock();
     #[cfg(not(test))]
     fn nv_rs_version_unlock();
-    #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
@@ -7381,6 +7380,128 @@ fn refresh_live_pcie_link_caps(
     facts.pcie_link_caps = (caps.gpu != 0 && caps.gpu_ctrl_status != 0).then_some(caps);
 }
 
+/// Returns whether a pre-GSP GPU supports on-demand PTHERM/GPC hwmon refresh from
+/// `poll_legacy_hwmon_locked`: every GP102 board (GTX 1080 Ti `10de:1b06`, Tesla P40
+/// `10de:1b38`, Titan X/Xp, Quadro P6000) exposes the GP102 indexed PTHERM die sensor (`0x20460`)
+/// and NAFLL GPC clock register (`0x132a58`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+pub(crate) const fn supports_legacy_hwmon_poll(boot0: u32) -> bool {
+    (boot0 >> 20) & 0x1ff == 0x132
+}
+
+/// Reads the live BAR0 die temperature in °C for `boot0`, returning `None` on transport failure,
+/// PRI error, or out-of-range reading.
+///
+/// # Safety
+/// `pci` is a live PCI handle and caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn read_live_die_temp_celsius(pci: *mut core::ffi::c_void, boot0: u32) -> Option<i32> {
+    let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(boot0);
+    let reg = nv_rs_core::gpu::thermal_power::temperature_register(sensor);
+    let mut v = 0u32;
+    // SAFETY: Caller guarantees `pci` is a live PCI handle under `nv_rs_rmapi_node_lock`.
+    if unsafe { nv_rs_pci_read32(pci, u64::from(reg), &mut v) } != 0 {
+        return None;
+    }
+    nv_rs_core::gpu::thermal_power::die_temperature_celsius(sensor, |_| v)
+}
+
+/// Reads and decodes a live BAR0 NAFLL clock frequency in kHz, returning `None` on transport
+/// failure or invalid/PRI-error register contents.
+///
+/// # Safety
+/// `pci` is a live PCI handle and caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn read_live_nafll_khz(pci: *mut core::ffi::c_void, boot0: u32, reg: u64) -> Option<u32> {
+    let mut v = 0u32;
+    // SAFETY: Caller guarantees `pci` is a live PCI handle under `nv_rs_rmapi_node_lock`.
+    if unsafe { nv_rs_pci_read32(pci, reg, &mut v) } != 0 {
+        return None;
+    }
+    nv_rs_core::gpu::nafll_clock::decode_nafll_khz(boot0, v)
+}
+
+/// On-demand BAR0 PTHERM/GPC hwmon refresh for an active GP102 runtime (`pci` from `LIVE_ENGINES`).
+///
+/// Publishes only the channels read directly from BAR0 (`temp_mc` and, when readable, `gpc_mhz`)
+/// incrementally via `nv_rs_hwmon_update_sample` so runtime-worker mirror channels (`power`,
+/// `fan`, `volt`, `mem_clock`, `util`) are never clobbered. Returns:
+/// - `None`: GPU is not an active GP102 (`hwmon_adapter.c` falls through to default `-ENODEV`);
+/// - `Some(-19)` (`-ENODEV`): incremental mirror update published; retain all mirror channels and
+///   record poll timestamp in `hwmon_adapter.c`;
+/// - `Some(-5)` (`-EIO`): BAR0 die-temperature read failed; clears `GpuFacts::temp_celsius` and
+///   signals `hwmon_adapter.c` to invalidate stale live channels immediately (`#141` fail-safe).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock` (lock order `poll_lock -> rmapi_node_lock -> sample_lock`)
+/// and `pci` is a live PCI handle belonging to `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn poll_gp102_hwmon_for_pci_locked(
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    out: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> Option<i32> {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing `RMAPI_NODE_PTR` access.
+    let node_ptr = unsafe { RMAPI_NODE_PTR };
+    if node_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `node_ptr` was null-checked above and `nv_rs_rmapi_node_lock` is held.
+    let node = unsafe { &mut *node_ptr };
+    let f = node.gpus.facts_mut(gpu_id)?;
+    if !supports_legacy_hwmon_poll(f.boot0) {
+        return None;
+    }
+    out.valid_mask = 0;
+    let boot0 = f.boot0;
+    // SAFETY: Caller guarantees `pci` is non-null/live and `nv_rs_rmapi_node_lock` is held.
+    let Some(temp_c) = (unsafe { read_live_die_temp_celsius(pci, boot0) }) else {
+        // Fail-safe (#141): clear stale temperature and report -EIO so hwmon drops stale cache.
+        f.temp_celsius = 0;
+        return Some(-5);
+    };
+    let Ok(temp_u32) = u32::try_from(temp_c) else {
+        f.temp_celsius = 0;
+        return Some(-5);
+    };
+    f.temp_celsius = temp_c;
+    out.set_temp_c(temp_u32);
+    // SAFETY: `pci` is live and `nv_rs_rmapi_node_lock` is held.
+    if let Some(gpc_khz) = unsafe { read_live_nafll_khz(pci, boot0, 0x13_2a58) } {
+        f.live_gpc_khz = gpc_khz;
+        out.set_gpc_khz(gpc_khz);
+    }
+    // SAFETY: `out` is a valid initialized `HwmonSample` and `nv_rs_hwmon_update_sample` takes
+    // only `sample_lock` (strictly below `poll_lock -> rmapi_node_lock`).
+    unsafe {
+        nv_rs_hwmon_update_sample(gpu_id, out);
+    }
+    Some(-19)
+}
+
+/// On-demand rate-limited hwmon refresh for active GP102 GPUs (GTX 1080 Ti, Tesla P40, etc.).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn poll_legacy_hwmon_locked(
+    gpu_id: u32,
+    out: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) -> Option<i32> {
+    // SAFETY: Caller holds `nv_rs_rmapi_node_lock`, serializing `LIVE_ENGINES` access.
+    let pci = unsafe {
+        (&*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(gpu_id)
+            .map_or(ptr::null_mut(), |e| e.pci)
+    };
+    if pci.is_null() {
+        return None;
+    }
+    // SAFETY: `pci` came from the active `LIVE_ENGINES` entry for `gpu_id` under node lock.
+    unsafe { poll_gp102_hwmon_for_pci_locked(gpu_id, pci, out) }
+}
+
 /// Refreshes live per-GPU temperature, clocks, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 ///
@@ -7399,7 +7520,9 @@ pub(crate) unsafe fn update_live_telemetry(
     blocking_node_lock: bool,
 ) {
     // SAFETY: The caller supplies a live handle or null. A successful guard serializes the
-    // node and facts borrow. hwmon receives a stack sample after the guard is dropped.
+    // node and facts borrow, and hwmon publication/invalidation takes only the leaf `sample_lock`
+    // under `node_guard` (`poll_lock -> rmapi_node_lock -> sample_lock`) so a delayed worker
+    // sample cannot race past an on-demand `-EIO` invalidation.
     unsafe {
         if pci.is_null() {
             return;
@@ -7430,10 +7553,8 @@ pub(crate) unsafe fn update_live_telemetry(
             v
         };
         // Fail-safe (#141): no usable reading clears a stale temperature.
-        let sensor = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(f.boot0);
-        let temp_reading = nv_rs_core::gpu::thermal_power::die_temperature_celsius(sensor, |reg| {
-            rd(u64::from(reg))
-        });
+        // SAFETY: `pci` was null-checked above and `node_guard` holds `nv_rs_rmapi_node_lock`.
+        let temp_reading = read_live_die_temp_celsius(pci, f.boot0);
         let bar0_ok = temp_reading.is_some();
         f.temp_celsius = temp_reading.unwrap_or(0);
         // A GV100's fan is not on this pair: it stays at "active, 0 %" on boards whose fan turns.
@@ -7481,7 +7602,8 @@ pub(crate) unsafe fn update_live_telemetry(
             clocks.gpc_khz
         } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
-                nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
+                // SAFETY: `pci` was null-checked above and `node_guard` holds `nv_rs_rmapi_node_lock`.
+                read_live_nafll_khz(pci, f.boot0, reg)
             };
             let gpc_khz = read_nafll_khz(0x13_2a58);
             if let Some(khz) = gpc_khz {
@@ -7604,7 +7726,7 @@ pub(crate) unsafe fn update_live_telemetry(
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
                 Some(f.temp_celsius.max(0) as u32),
                 Some(f.live_power_mw),
-                Some(f.live_gpc_khz),
+                cur_gpc_khz,
                 f.reported_mclk_khz(),
                 Some(f.live_gpu_util_pct),
                 Some(f.live_mem_util_pct),
@@ -7651,7 +7773,6 @@ pub(crate) unsafe fn update_live_telemetry(
         if let (Some(now), Some(log)) = (now, node.gpus.util_log_mut(gpu_id)) {
             log.note(mem_pct, gpu_pct, video_util, now);
         }
-        drop(node_guard);
         #[cfg(not(test))]
         {
             if invalidate_hwmon_volt {
@@ -7662,6 +7783,200 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
+        drop(node_guard);
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn gp102_hwmon_poll_admits_all_gp102_boards_including_p40_and_fails_closed() {
+    use nv_rs_core::gpu::hwmon_telemetry::{HwmonSample, VALID_GPC_CLK, VALID_TEMP};
+
+    // Gate predicate admits all GP102 silicon revisions (1080 Ti, Tesla P40, Titan X/Xp, P6000)
+    // and excludes other pre-GSP and GSP-RM chips.
+    assert!(supports_legacy_hwmon_poll(0x1320_00a1));
+    assert!(supports_legacy_hwmon_poll(0x1320_00a2));
+    assert!(!supports_legacy_hwmon_poll(0x1300_00a1)); // GP100
+    assert!(!supports_legacy_hwmon_poll(0x1340_00a1)); // GP104
+    assert!(!supports_legacy_hwmon_poll(0x1360_00a1)); // GP106
+    assert!(!supports_legacy_hwmon_poll(0x1370_00a1)); // GP107
+    assert!(!supports_legacy_hwmon_poll(0x1400_00a1)); // GV100
+    assert!(!supports_legacy_hwmon_poll(0x1720_00a1)); // GA102
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut core::ffi::c_void;
+        fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
+        fn fixture_hwmon_update_sample_reset();
+        fn fixture_hwmon_update_sample_calls() -> u32;
+        fn fixture_hwmon_update_sample_last(
+            gpu_id: *mut u32,
+            valid_mask: *mut u32,
+            temp_mc: *mut i32,
+            gpc_mhz: *mut u32,
+        );
+    }
+    struct Cleanup {
+        pci: *mut core::ffi::c_void,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            // SAFETY: Test owns the engine pool lock, MMIO fixture, and PCI handle.
+            unsafe {
+                (*test_engine_pool()).clear_test_engine();
+                fixture_mmio_disable();
+                let _ = fixture_pci_close(self.pci);
+            }
+        }
+    }
+    let _engine_lock = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let node = test_node.node;
+    // SAFETY: Serial kernel-unit test owns the test node, engine pool, PCI fixture, and MMIO fixture.
+    unsafe {
+        let pci = fixture_pci_create();
+        let _cleanup = Cleanup { pci };
+        fixture_hwmon_update_sample_reset();
+        let p40_gpu = add_test_gpu(node, 1, 0x1b38, 0x1320_00a1);
+        let gp104_gpu = add_test_gpu(node, 2, 0x1b81, 0x1340_00a1);
+
+        // Seed runtime-worker mirror fields that on-demand poll must NOT clobber.
+        {
+            let f = (*node).gpus.facts_mut(p40_gpu).unwrap();
+            f.live_power_mw = 42_000;
+            f.live_volt_uv = 850_000;
+        }
+
+        // Pre-first-open (no LIVE_ENGINES entry): returns -ENODEV without publishing.
+        let mut sample = HwmonSample::default();
+        assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -19);
+        assert_eq!(sample.valid_mask, 0);
+        assert_eq!(fixture_hwmon_update_sample_calls(), 0);
+
+        // Active non-GP102 (GP104) is excluded even through LIVE_ENGINES.
+        {
+            let engine = (*test_engine_pool()).test_engine();
+            engine.gpu_id = gp104_gpu;
+            engine.active = true;
+            engine.pci = pci;
+        }
+        assert_eq!(crate::nv_rs_ga10x_hwmon_poll(gp104_gpu, &mut sample), -19);
+        assert_eq!(sample.valid_mask, 0);
+        assert_eq!(fixture_hwmon_update_sample_calls(), 0);
+
+        // Activate GP102 in LIVE_ENGINES and drive the exported C entry point end-to-end.
+        {
+            let engine = (*test_engine_pool()).test_engine();
+            engine.gpu_id = p40_gpu;
+            engine.active = true;
+            engine.pci = pci;
+        }
+
+        // Valid GP102 indexed PTHERM (0x20460 = 0x2000_1e40 -> 30.25 C) and NAFLL GPC (1265 MHz).
+        fixture_mmio_enable();
+        fixture_mmio_set(0x20460, 0x2000_1e40);
+        fixture_mmio_set(0x13_2a58, 100 << 4);
+        assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -19);
+        assert_eq!(sample.valid_mask, VALID_TEMP | VALID_GPC_CLK);
+        assert_eq!(sample.temp_mc, 30_000);
+        assert_eq!(sample.gpc_mhz, 1265);
+        assert_eq!(fixture_hwmon_update_sample_calls(), 1);
+        let (mut pub_gpu, mut pub_mask, mut pub_temp_mc, mut pub_gpc_mhz) = (0, 0, 0, 0);
+        fixture_hwmon_update_sample_last(
+            &mut pub_gpu,
+            &mut pub_mask,
+            &mut pub_temp_mc,
+            &mut pub_gpc_mhz,
+        );
+        assert_eq!(
+            (pub_gpu, pub_mask, pub_temp_mc, pub_gpc_mhz),
+            (p40_gpu, VALID_TEMP | VALID_GPC_CLK, 30_000, 1265)
+        );
+        {
+            let f = (*node).gpus.facts(p40_gpu).unwrap();
+            assert_eq!(f.temp_celsius, 30);
+            assert_eq!(f.live_gpc_khz, 1_265_625);
+            assert_eq!(f.live_power_mw, 42_000);
+            assert_eq!(f.live_volt_uv, 850_000);
+        }
+
+        // Valid PTHERM (35 C) with failed NAFLL GPC read publishes temp only and preserves prior live_gpc_khz.
+        sample = HwmonSample::default();
+        fixture_mmio_set(0x20460, 0x2000_2300);
+        fixture_mmio_set(0x13_2a58, 0xbadf_5040);
+        assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -19);
+        assert_eq!(sample.valid_mask, VALID_TEMP);
+        assert_eq!(sample.temp_mc, 35_000);
+        assert_eq!(sample.gpc_mhz, 0);
+        assert_eq!(fixture_hwmon_update_sample_calls(), 2);
+        fixture_hwmon_update_sample_last(
+            &mut pub_gpu,
+            &mut pub_mask,
+            &mut pub_temp_mc,
+            &mut pub_gpc_mhz,
+        );
+        assert_eq!(
+            (pub_gpu, pub_mask, pub_temp_mc, pub_gpc_mhz),
+            (p40_gpu, VALID_TEMP, 35_000, 0)
+        );
+        {
+            let f = (*node).gpus.facts(p40_gpu).unwrap();
+            assert_eq!(f.temp_celsius, 35);
+            assert_eq!(f.live_gpc_khz, 1_265_625);
+        }
+
+        // Valid PTHERM (37 C) with PCI transport error on NAFLL GPC publishes temp only and preserves prior live_gpc_khz.
+        sample = HwmonSample::default();
+        fixture_mmio_set(0x20460, 0x2000_2500);
+        fixture_mmio_set(0x13_2a58, 100 << 4);
+        fixture_mmio_fail_read_nth(0x13_2a58, 1);
+        assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -19);
+        assert_eq!(sample.valid_mask, VALID_TEMP);
+        assert_eq!(sample.temp_mc, 37_000);
+        assert_eq!(sample.gpc_mhz, 0);
+        assert_eq!(fixture_hwmon_update_sample_calls(), 3);
+        fixture_hwmon_update_sample_last(
+            &mut pub_gpu,
+            &mut pub_mask,
+            &mut pub_temp_mc,
+            &mut pub_gpc_mhz,
+        );
+        assert_eq!(
+            (pub_gpu, pub_mask, pub_temp_mc, pub_gpc_mhz),
+            (p40_gpu, VALID_TEMP, 37_000, 0)
+        );
+        {
+            let f = (*node).gpus.facts(p40_gpu).unwrap();
+            assert_eq!(f.temp_celsius, 37);
+            assert_eq!(f.live_gpc_khz, 1_265_625);
+        }
+
+        // PRI fault on PTHERM fails closed: clears temp_celsius, does not publish, and returns -EIO (-5).
+        fixture_mmio_set(0x20460, 0xbadf_5040);
+        assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -5);
+        assert_eq!(sample.valid_mask, 0);
+        assert_eq!((*node).gpus.facts(p40_gpu).unwrap().temp_celsius, 0);
+        assert_eq!(fixture_hwmon_update_sample_calls(), 3);
+
+        // Non-zero PCI transport error on PTHERM fails closed even when the register value is valid.
+        (*node).gpus.facts_mut(p40_gpu).unwrap().temp_celsius = 45;
+        fixture_mmio_set(0x20460, 0x2000_1e40);
+        fixture_mmio_fail_read_nth(0x20460, 1);
+        assert_eq!(crate::nv_rs_ga10x_hwmon_poll(p40_gpu, &mut sample), -5);
+        assert_eq!(sample.valid_mask, 0);
+        assert_eq!((*node).gpus.facts(p40_gpu).unwrap().temp_celsius, 0);
+        assert_eq!(fixture_hwmon_update_sample_calls(), 3);
+
+        // Null `out` pointer falls through to -EINVAL without publishing.
+        assert_eq!(
+            crate::nv_rs_ga10x_hwmon_poll(p40_gpu, ptr::null_mut()),
+            -22
+        );
+        assert_eq!(fixture_hwmon_update_sample_calls(), 3);
     }
 }
 
