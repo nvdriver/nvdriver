@@ -252,6 +252,7 @@ pub fn nested_copy_error(command: u32, bytes: &mut [u8], output: bool) -> i32 {
 }
 
 #[cfg(test)]
+#[cfg(feature = "host")]
 mod tests {
     use super::*;
     use nv_rs_abi::{RmAlloc, RmFree};
@@ -338,13 +339,12 @@ mod tests {
         alloc.encode(&mut buf48).unwrap();
         assert_eq!(nested_plan(0x2b, &buf48), Ok((0, 0)));
 
-        // Overflow on 0x2b -> -75.
-        if expected_size > 0 {
-            alloc.class = 0x41;
-            alloc.params = u64::MAX;
-            alloc.encode(&mut buf48).unwrap();
-            assert_eq!(nested_plan(0x2b, &buf48), Err(-75));
-        }
+        // Overflow on 0x2b -> -75 (expected_size for class 0x41 must be non-zero).
+        assert!(expected_size > 0);
+        alloc.class = 0x41;
+        alloc.params = u64::MAX;
+        alloc.encode(&mut buf48).unwrap();
+        assert_eq!(nested_plan(0x2b, &buf48), Err(-75));
 
         // 0x29: RmFree requires exact 16-byte buffer.
         assert_eq!(nested_plan(0x29, &[0u8; 12]), Err(EINVAL));
@@ -487,7 +487,7 @@ mod tests {
         .encode(&mut ctrl_buf)
         .unwrap();
         assert_eq!(dev.ioctl(&mut file, 0x2a, &mut ctrl_buf), 0);
-        assert_ne!(RmControl::decode(&ctrl_buf).unwrap().status, 0);
+        assert_eq!(RmControl::decode(&ctrl_buf).unwrap().status, NvStatus::NOT_SUPPORTED.0);
 
         // Exhaust remaining MAX_FILES - 1 handles -> ENOSPC; closing `file` frees a slot.
         let mut others = vec::Vec::new();
