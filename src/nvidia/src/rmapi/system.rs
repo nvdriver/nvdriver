@@ -686,12 +686,21 @@ impl GpuTable {
                 && gpu.card.pci_info.slot == slot
         })
     }
-    /// Finds a GPU by its 16-byte UUID, returning `(minor_number, gpu_id)`.
+    /// Finds a GPU by its stored UUID, returning `(minor_number, gpu_id)`.
     pub fn find_by_uuid(&self, uuid: &[u8; 16]) -> Option<(u32, u32)> {
+        // A failed UUID read leaves zeroes in the facts. Never let that sentinel
+        // select the first such GPU. UVM needs a stable identity across reprobes.
+        if crate::le::idx::eq(uuid, &[0; 16]) {
+            return None;
+        }
         self.gpus
             .iter()
             .flatten()
-            .find(|gpu| gpu.facts.as_ref().is_some_and(|f| &f.uuid == uuid))
+            .find(|gpu| {
+                gpu.facts
+                    .as_ref()
+                    .is_some_and(|f| crate::le::idx::eq(&f.uuid, uuid))
+            })
             .map(|gpu| (gpu.card.minor_number, gpu.card.gpu_id))
     }
     /// PCI BAR0 physical base address of a GPU, if present and non-zero.
@@ -1077,6 +1086,51 @@ mod tests {
         assert_eq!(table.remove(0x200), Ok(()));
         assert_eq!(table.add(gpu(0x03, 2)), Ok(1));
         assert_eq!(table.external_kernel_clients(0x300), 0);
+    }
+    #[test]
+    fn uuid_lookup_skips_missing_ids_and_revalidates_after_reprobe() {
+        let mut table = GpuTable::new();
+        let board = |bus, minor, facts: GpuFacts| {
+            let mut info = card(bus, minor);
+            info.pci_info.device_id = (facts.pci_device_id >> 16) as u16;
+            Gpu {
+                card: info,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            }
+        };
+        // TU102 and AD102 with device minors in the opposite order to probe.
+        let quadro = board(
+            0x81,
+            1,
+            GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1),
+        );
+        let ada = board(
+            0xc5,
+            0,
+            GpuFacts::new(0x1920_00a1, 0x2684_10de, 0x167c_10de, 0xa1),
+        );
+        table.add(quadro).unwrap();
+        table.add(ada).unwrap();
+        assert_eq!(table.find_by_uuid(&[0; 16]), None);
+
+        let id = ada.card.gpu_id;
+        let fallback = table.gid_uuid(id).unwrap();
+        let hardware = [0x5a; 16];
+        table.facts_mut(id).unwrap().uuid = hardware;
+        assert_eq!(table.find_by_uuid(&hardware), Some((0, id)));
+        assert_eq!(table.find_by_uuid(&[0; 16]), None);
+
+        // A replacement at the same PCI address can have the same synthetic
+        // RM GID. Neither it nor the removed card's UUID identifies this GPU.
+        table.remove(id).unwrap();
+        table.add(ada).unwrap();
+        assert_eq!(table.gid_uuid(id), Some(fallback));
+        assert_eq!(table.find_by_uuid(&fallback), None);
+        assert_eq!(table.find_by_uuid(&hardware), None);
     }
     #[test]
     fn table_keeps_probe_order() {
