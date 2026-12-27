@@ -35,7 +35,7 @@ pub fn init_reply_override_us(
     });
     let us = us?;
     if read(Key::DefaultTimeoutFlags).and_then(registry::timeout_flags) == Some(OS_DELAY) {
-        // stock divergence SD-<pr>: no counted-delay timer in the boot queue.
+        // stock divergence SD-3772: no counted-delay timer in the boot queue.
         return None;
     }
     Some(us.wrapping_add(us / 2))

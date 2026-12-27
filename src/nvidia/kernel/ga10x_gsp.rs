@@ -8983,7 +8983,7 @@ impl Ga10xGsp {
             let end = nv_rs_core::gpu::timeout::os_timer_deadline(us * 1000, tick, now_ns());
             (end, us / 1000)
         } else {
-            // stock divergence SD-<pr>: retain the existing boot limit without an OS_TIMER override.
+            // stock divergence SD-3772: retain the existing boot limit without an OS_TIMER override.
             (now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000, INIT_DONE_TIMEOUT_MS)
         };
         loop {

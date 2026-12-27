@@ -2565,7 +2565,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 
 ## GSP
 
-### SD-<pr> · GMCAPI boot without an explicit OS timer override
+### SD-3772 · GMCAPI boot without an explicit OS timer override
 
 - **Stock**. NVIDIA 620.73.04 `timeoutInitializeGpuDefault` obtains the Linux defaults from
   `osGetTimeoutParams`. On ordinary silicon without vGPU offload, `kgspRecvPoll_IMPL` adds half the
@@ -2584,7 +2584,7 @@ See the [V100-SXM2 field report](FIELD-REPORT-v100-sxm2-dbi.md) for measurements
 - **Suspect it when** a guest times out during initialization with no reply or a different wait from
   the stock guest. Compare the host override log, command sequence and firmware events before retrying.
 - **Code**. `src/nvidia/src/gpu/gsp_gmc.rs` (`init_reply_override_us`) and
-  `src/nvidia/kernel/ga10x_gsp.rs` (`wait_gsp_init_gmc`), both marked stock divergence SD-<pr>.
+  `src/nvidia/kernel/ga10x_gsp.rs` (`wait_gsp_init_gmc`), both marked stock divergence SD-3772.
 - **Status**. Open for automatic timeout selection, other profiles and counted delays.
 
 ### SD-243: mapped memory of idle programs moves to system memory when another program needs room
