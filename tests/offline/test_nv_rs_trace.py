@@ -6,10 +6,10 @@ Verifies:
    1-arg (Linux >= 6.10 NV_RS_ASSIGN_STR_ONE_ARG) __assign_str modes, and every
    exported nv_rs_trace_*() emitter forwards all arguments identically to its
    trace_*() hook.
-2. NV_RS_FAIL, NV_RS_CHECK, and NV_RS_WAIT_TIMEOUT macros evaluate their
-   arguments exactly once, return the expected value, log/trace only on
-   failure/expiry, and pass -110 (-ETIMEDOUT) + budget_ms on timeout (tested
-   under both __KERNEL__ and host-fixture non-kernel compilation).
+2. NV_RS_FAIL (rc), NV_RS_CHECK (expr), and NV_RS_WAIT_TIMEOUT (expired) macros
+   evaluate their primary status/condition argument exactly once, return the
+   expected value, log/trace only on failure/expiry, and pass -110 (-ETIMEDOUT)
+   + budget_ms on timeout (tested under both __KERNEL__ and non-kernel builds).
 3. Symbol and enum parity across nv_rs_trace.c (EXPORT_SYMBOL),
    nv_rs_trace_emit.h (__KERNEL__ prototypes + non-kernel stubs), and
    nv_rs_trace.h (TRACE_EVENT + TRACE_DEFINE_ENUM + __print_symbolic tables).
@@ -257,6 +257,10 @@ int main(void)
     nv_rs_trace_kms_flip(NV_RS_FLIP_COMMIT, 2u, 0xfeedULL, 0xbeefULL, 0);
     assert(last_flip.calls == 1 && last_flip.kind == NV_RS_FLIP_COMMIT && last_flip.head == 2u);
     assert(last_flip.a == 0xfeedULL && last_flip.b == 0xbeefULL && last_flip.status == 0);
+
+    nv_rs_trace_kms_flip(NV_RS_FLIP_FAIL, 3u, 0x1111ULL, 0x2222ULL, -22);
+    assert(last_flip.calls == 2 && last_flip.kind == NV_RS_FLIP_FAIL && last_flip.head == 3u);
+    assert(last_flip.a == 0x1111ULL && last_flip.b == 0x2222ULL && last_flip.status == -22);
 
     nv_rs_trace_rm_op(0xc1d00001u, 0x2au, 0x20800101u, 0x56u);
     assert(last_rm.calls == 1 && last_rm.client == 0xc1d00001u && last_rm.escape == 0x2au);
