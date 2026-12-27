@@ -3773,108 +3773,146 @@ pub(crate) mod tests {
         assert_eq!(read_vpr_wpr2_state_io(&mut bad_io), Err(-5));
     }
 
+    struct TestStage1Bufs {
+        ws: Storage,
+        clients: Storage,
+    }
+
+    impl TestStage1Bufs {
+        fn new() -> Self {
+            Self {
+                ws: Storage::zeroed(mem::size_of::<Workspace>()).unwrap(),
+                clients: Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap(),
+            }
+        }
+
+        fn parts(&mut self) -> (&mut Workspace, &mut MaybeUninit<Stage1Clients<'_>>) {
+            // SAFETY: `self` owns both zeroed `Storage` allocations exclusively for `&mut self`.
+            unsafe {
+                (
+                    self.ws.pointer.cast::<Workspace>().as_mut(),
+                    self.clients
+                        .pointer
+                        .cast::<MaybeUninit<Stage1Clients<'_>>>()
+                        .as_mut(),
+                )
+            }
+        }
+    }
+
+    fn make_test_acr_pack() -> Vec<u8> {
+        make_test_pack(&[
+            (0x2001, gp106_acr::BUNDLE, 0x23),
+            (0x2002, gp106_acr::BUNDLE, 0x18),
+            (0x2003, gp106_acr::BUNDLE, 0x3d),
+            (0x2004, gp106_acr::BUNDLE, 0x39),
+            (0x2005, gp106_acr::BUNDLE, 0x3b),
+            (0x2006, gp106_acr::BUNDLE, 0x3a),
+        ])
+    }
+
+    fn make_6rec_pack(
+        pmu: (&[u8], &[u8], &[u8]),
+        sec2: (&[u8], &[u8], &[u8]),
+    ) -> Vec<u8> {
+        make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, pmu.0),
+            (gp106_wpr::PMU_LOADER, 0, 0, pmu.1),
+            (gp106_wpr::PMU_IMAGE, 0, 0, pmu.2),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, sec2.0),
+            (gp106_wpr::SEC2_LOADER, 0, 0, sec2.1),
+            (gp106_wpr::SEC2_IMAGE, 0, 0, sec2.2),
+        ])
+    }
+
+    struct PreflightCase<'a> {
+        runtime: Option<&'a Pack<'a>>,
+        acr: Option<&'a Pack<'a>>,
+        sec2_fb: Option<(&'a [u8], &'a [u8], &'a [u8])>,
+        has_load: bool,
+        has_scrub: bool,
+        has_unload: bool,
+        errs: Stage1FwErrors,
+        has_pack_unload: bool,
+        rec: crate::gpu::Gp104PmuI2cRecovery,
+    }
+
+    impl<'a> PreflightCase<'a> {
+        fn base(sec2_fb: Option<(&'a [u8], &'a [u8], &'a [u8])>) -> Self {
+            Self {
+                runtime: None,
+                acr: None,
+                sec2_fb,
+                has_load: true,
+                has_scrub: true,
+                has_unload: true,
+                errs: Stage1FwErrors::with_unload(0),
+                has_pack_unload: false,
+                rec: crate::gpu::Gp104PmuI2cRecovery::default(),
+            }
+        }
+
+        fn run(
+            &self,
+            io: &mut MockIo,
+            bufs: &mut TestStage1Bufs,
+        ) -> Result<Option<Stage1Preflight>, i32> {
+            let (ws, clients_uninit) = bufs.parts();
+            stage1_preflight_io(
+                io,
+                0x1_8000_0000,
+                Some(&[]),
+                &[],
+                self.runtime,
+                self.acr,
+                self.sec2_fb,
+                self.has_load,
+                self.has_scrub,
+                self.has_unload,
+                self.errs,
+                self.has_pack_unload,
+                self.rec,
+                ws,
+                clients_uninit,
+            )
+        }
+    }
+
+    const HWCFG_OK: [(u32, u32); 2] = [
+        (PMU_BASE + 0x108, 0x0001_0000),
+        (SEC2_BASE + 0x108, 0x0001_0000),
+    ];
+    const NVDEC_TOGGLE: [(u32, u32); 2] = [
+        (PMC_ENABLE, 0x1),
+        (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+    ];
+
     #[test]
     fn stage1_preflight_declines_without_hardware_mutation_when_firmware_missing() {
-        let vram_6g = 0x1_8000_0000u64;
-        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
-        // SAFETY: test owns `ws_store` exclusively.
-        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store =
-            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
-        // SAFETY: test owns `clients_store` exclusively.
-        let clients_uninit = unsafe {
-            clients_store
-                .pointer
-                .cast::<MaybeUninit<Stage1Clients<'_>>>()
-                .as_mut()
-        };
-        let sec2_desc = [0u8; 0x88];
-        let sec2_img = [0x77u8; 512];
-        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let mut bufs = TestStage1Bufs::new();
+        let (sec2_desc, sec2_img, sec2_sig) =
+            ([0u8; 0x88], [0x77u8; 512], make_lsf_sig(wpr_blob::FALCON_SEC2));
         let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
 
-        let clean_rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        // Missing ACR pack + load, missing unload (`-ENOENT`), and unload `-EIO` all make zero MMIO writes.
+        let mut no_load = PreflightCase::base(sec2_fb);
+        no_load.has_load = false;
+        let mut no_retire = PreflightCase::base(sec2_fb);
+        no_retire.has_unload = false;
+        no_retire.errs = Stage1FwErrors::enoent();
+        let mut unload_eio = PreflightCase::base(sec2_fb);
+        unload_eio.has_unload = false;
+        unload_eio.errs = Stage1FwErrors::with_unload(-5);
+        for (case, expect) in [(&no_load, Ok(None)), (&no_retire, Ok(None)), (&unload_eio, Err(-5))] {
+            let mut io = MockIo::new(&[]);
+            assert_eq!(case.run(&mut io, &mut bufs), expect);
+            assert!(io.writes.is_empty());
+        }
 
-        // No 580 ACR pack and no fallback `ucode_load.bin`: declines with zero MMIO accesses.
-        let mut io = MockIo::new(&[]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                None,
-                sec2_fb,
-                false,
-                true,
-                true,
-                Stage1FwErrors::with_unload(0),
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Ok(None)
-        );
-        assert!(io.writes.is_empty());
-
-        // Neither `ucode_unload.bin` nor 580 pack unload available with genuine `-ENOENT`:
-        // declines with zero MMIO accesses so Stage 1 never locks a WPR1 it cannot retire at stop.
-        let mut io_no_retire = MockIo::new(&[]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_no_retire,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                None,
-                sec2_fb,
-                true,
-                true,
-                false,
-                Stage1FwErrors::enoent(),
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Ok(None)
-        );
-        assert!(io_no_retire.writes.is_empty());
-
-        // Non-`-ENOENT` standalone `ucode_unload.bin` acquisition error (`-EIO`) must
-        // propagate instead of silently falling back to legacy ACR even when the runtime
-        // pack has no packed unloader (`has_pack_unload == false`).
-        let mut io_unload_io_err = MockIo::new(&[]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_unload_io_err,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                None,
-                sec2_fb,
-                true,
-                true,
-                false,
-                Stage1FwErrors::with_unload(-5),
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Err(-5)
-        );
-        assert!(io_unload_io_err.writes.is_empty());
-
-        // Missing `ucode_unload.bin` (`-ENOENT`) with 580 pack unload available and unlocked WPR1:
-        // permitted because runtime stop can retire WPR1 through the 580 pack.
+        // Missing `ucode_unload.bin` (`-ENOENT`) with 580 pack unload available and unlocked WPR1: permitted.
         let mut io_pack_retire = MockIo::new(&[
-            (PMU_BASE + 0x108, 0x0001_0000),
-            (SEC2_BASE + 0x108, 0x0001_0000),
+            HWCFG_OK[0],
+            HWCFG_OK[1],
             (VPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
@@ -3883,68 +3921,24 @@ pub(crate) mod tests {
             (WPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
         ]);
-        let pf_pack_retire = stage1_preflight_io(
-            &mut io_pack_retire,
-            vram_6g,
-            Some(&[]),
-            &[],
-            None,
-            None,
-            sec2_fb,
-            true,
-            false,
-            false,
-            Stage1FwErrors::enoent(),
-            true,
-            clean_rec,
-            ws,
-            clients_uninit,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(!pf_pack_retire.need_unload);
+        let mut pack_retire = PreflightCase::base(sec2_fb);
+        pack_retire.has_scrub = false;
+        pack_retire.has_unload = false;
+        pack_retire.errs = Stage1FwErrors::enoent();
+        pack_retire.has_pack_unload = true;
+        assert!(!pack_retire.run(&mut io_pack_retire, &mut bufs).unwrap().unwrap().need_unload);
 
-        // Valid 580 ACR pack present, but no 580 PMU pack and no fallback `ucode_load.bin`:
-        // declines after read-only HWCFG reads with zero MMIO writes.
-        let acr_bytes = make_test_pack(&[
-            (0x2001, gp106_acr::BUNDLE, 0x23),
-            (0x2002, gp106_acr::BUNDLE, 0x18),
-            (0x2003, gp106_acr::BUNDLE, 0x3d),
-            (0x2004, gp106_acr::BUNDLE, 0x39),
-            (0x2005, gp106_acr::BUNDLE, 0x3b),
-            (0x2006, gp106_acr::BUNDLE, 0x3a),
-        ]);
+        // Valid 580 ACR pack without PMU pack or load declines with zero writes; corrupt 6-record stub pack -> `-EINVAL`.
+        let acr_bytes = make_test_acr_pack();
         let acr_pack = Pack::parse(&acr_bytes).unwrap();
-        let mut io_no_pmu = MockIo::new(&[
-            (PMU_BASE + 0x108, 0x0001_0000),
-            (SEC2_BASE + 0x108, 0x0001_0000),
-        ]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_no_pmu,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                Some(&acr_pack),
-                sec2_fb,
-                false,
-                true,
-                true,
-                Stage1FwErrors::with_unload(0),
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Ok(None)
-        );
+        let mut no_pmu = PreflightCase::base(sec2_fb);
+        no_pmu.acr = Some(&acr_pack);
+        no_pmu.has_load = false;
+        let mut io_no_pmu = MockIo::new(&HWCFG_OK);
+        assert_eq!(no_pmu.run(&mut io_no_pmu, &mut bufs), Ok(None));
         assert!(io_no_pmu.writes.is_empty());
 
-        // Structurally valid runtime pack carrying all 6 PMU/SEC2 descriptors with invalid
-        // 4-byte signature payloads: preflight must propagate `-EINVAL` rather than silently
-        // downgrading to 3-client or returning `Ok(None)` into legacy ACR.
-        let stub_runtime_bytes = make_test_pack(&[
+        let stub_bytes = make_test_pack(&[
             (gp106_wpr::PMU_SIGNATURE, 0, 0),
             (gp106_wpr::PMU_LOADER, 0, 0),
             (gp106_wpr::PMU_IMAGE, 0, 0),
@@ -3952,75 +3946,35 @@ pub(crate) mod tests {
             (gp106_wpr::SEC2_LOADER, 0, 0),
             (gp106_wpr::SEC2_IMAGE, 0, 0),
         ]);
-        let stub_runtime = Pack::parse(&stub_runtime_bytes).unwrap();
-        let mut io_stub_pack = MockIo::new(&[
-            (PMU_BASE + 0x108, 0x0001_0000),
-            (SEC2_BASE + 0x108, 0x0001_0000),
-        ]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_stub_pack,
-                vram_6g,
-                Some(&[]),
-                &[],
-                Some(&stub_runtime),
-                Some(&acr_pack),
-                sec2_fb,
-                false,
-                true,
-                true,
-                Stage1FwErrors::with_unload(0),
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
-        assert!(io_stub_pack.writes.is_empty());
+        let stub_rt = Pack::parse(&stub_bytes).unwrap();
+        let mut stub_case = PreflightCase::base(sec2_fb);
+        stub_case.runtime = Some(&stub_rt);
+        stub_case.acr = Some(&acr_pack);
+        stub_case.has_load = false;
+        let mut io_stub = MockIo::new(&HWCFG_OK);
+        assert_eq!(stub_case.run(&mut io_stub, &mut bufs), Err(-22));
+        assert!(io_stub.writes.is_empty());
 
-        // Active VPR with missing optional NVDEC scrubber: declines cleanly with no destructive
-        // PMC/Falcon/WPR writes (only VPR/WPR2 selector reads).
+        // Active VPR with missing optional NVDEC scrubber: declines with only VPR/WPR selector writes.
         let mut io_no_scrub = MockIo::new(&[
-            (PMU_BASE + 0x108, 0x0001_0000),
-            (SEC2_BASE + 0x108, 0x0001_0000),
+            HWCFG_OK[0],
+            HWCFG_OK[1],
             (VPR_INDEX_REG, 0x10),
             (WPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
         ]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_no_scrub,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                None,
-                sec2_fb,
-                true,
-                false,
-                true,
-                Stage1FwErrors::with_unload(0),
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Ok(None)
-        );
-        assert!(io_no_scrub
-            .writes
-            .iter()
-            .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG));
+        let mut no_scrub = PreflightCase::base(sec2_fb);
+        no_scrub.has_scrub = false;
+        assert_eq!(no_scrub.run(&mut io_no_scrub, &mut bufs), Ok(None));
+        assert!(io_no_scrub.writes.iter().all(|&(r, _)| r == VPR_INDEX_REG || r == WPR_INDEX_REG));
 
-        // Pre-existing/foreign locked WPR1 without `WPR_OWNED` must be refused with `-EBUSY`
-        // (`-16`) even when `ucode_unload.bin` is present, with zero unload/upload MMIO writes.
+        // Foreign locked WPR1 without `WPR_OWNED` returns `-EBUSY` (`-16`) with no destructive writes.
         let mut unowned_rec = crate::gpu::Gp104PmuI2cRecovery::default();
         unowned_rec.set_wpr_unresolved(true);
-        for rec in [clean_rec, unowned_rec] {
+        for rec in [crate::gpu::Gp104PmuI2cRecovery::default(), unowned_rec] {
             let mut io_foreign = MockIo::new(&[
-                (PMU_BASE + 0x108, 0x0001_0000),
-                (SEC2_BASE + 0x108, 0x0001_0000),
+                HWCFG_OK[0],
+                HWCFG_OK[1],
                 (VPR_INDEX_REG, 0),
                 (WPR_INDEX_REG, 0),
                 (WPR_INDEX_REG, 0),
@@ -4029,142 +3983,72 @@ pub(crate) mod tests {
                 (WPR_INDEX_REG, 0xf0),
                 (WPR_INDEX_REG, 0xc0),
             ]);
-            assert_eq!(
-                stage1_preflight_io(
-                    &mut io_foreign,
-                    vram_6g,
-                    Some(&[]),
-                    &[],
-                    None,
-                    None,
-                    sec2_fb,
-                    true,
-                    true,
-                    true,
-                    Stage1FwErrors::with_unload(0),
-                    true,
-                    rec,
-                    ws,
-                    clients_uninit,
-                ),
-                Err(-16)
-            );
-            assert!(io_foreign
-                .writes
-                .iter()
-                .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG));
+            let mut foreign = PreflightCase::base(sec2_fb);
+            foreign.has_pack_unload = true;
+            foreign.rec = rec;
+            assert_eq!(foreign.run(&mut io_foreign, &mut bufs), Err(-16));
+            assert!(io_foreign.writes.iter().all(|&(r, _)| r == VPR_INDEX_REG || r == WPR_INDEX_REG));
         }
     }
 
     #[test]
     fn wpr1_pri_fault_word_fails_closed_before_unload_mutation() {
-        let vram_6g = 0x1_8000_0000u64;
-        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
-        // SAFETY: test owns `ws_store` exclusively.
-        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store =
-            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
-        // SAFETY: test owns `clients_store` exclusively.
-        let clients_uninit = unsafe {
-            clients_store
-                .pointer
-                .cast::<MaybeUninit<Stage1Clients<'_>>>()
-                .as_mut()
-        };
-        let sec2_desc = [0u8; 0x88];
-        let sec2_img = [0x77u8; 512];
-        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let mut bufs = TestStage1Bufs::new();
+        let (sec2_desc, sec2_img, sec2_sig) =
+            ([0u8; 0x88], [0x77u8; 512], make_lsf_sig(wpr_blob::FALCON_SEC2));
         let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
 
-        // Valid unlocked and valid locked WPR1 words decode cleanly.
-        let mut unlocked_io = MockIo::new(&[
-            (WPR_INDEX_REG, 0),
-            (WPR_INDEX_REG, 0),
-            (WPR_INDEX_REG, 0),
-            (WPR_INDEX_REG, 0),
-        ]);
-        assert!(is_wpr_unlocked(
-            read_wpr1_region_checked_io(&mut unlocked_io).unwrap()
-        ));
-
+        let mut unlocked_io = MockIo::new(&[(WPR_INDEX_REG, 0); 4]);
+        assert!(is_wpr_unlocked(read_wpr1_region_checked_io(&mut unlocked_io).unwrap()));
         let mut locked_io = MockIo::new(&[
             (WPR_INDEX_REG, 0x017f_c000 << 4),
             (WPR_INDEX_REG, 0x017f_de00 << 4),
             (WPR_INDEX_REG, 0xf0),
             (WPR_INDEX_REG, 0xc0),
         ]);
-        assert!(!is_wpr_unlocked(
-            read_wpr1_region_checked_io(&mut locked_io).unwrap()
-        ));
+        assert!(!is_wpr_unlocked(read_wpr1_region_checked_io(&mut locked_io).unwrap()));
 
         // PRI-fault words on WPR1 index 2 or 3 fail closed with `Err(-5)` in preflight.
+        let case = PreflightCase::base(sec2_fb);
         for &(idx2, idx3) in &[(u32::MAX, 0), (0, u32::MAX), (0xbadf_0000, 0x10)] {
             let mut fault_io = MockIo::new(&[
-                (PMU_BASE + 0x108, 0x0001_0000),
-                (SEC2_BASE + 0x108, 0x0001_0000),
+                HWCFG_OK[0],
+                HWCFG_OK[1],
                 (VPR_INDEX_REG, 0),
                 (WPR_INDEX_REG, 0),
                 (WPR_INDEX_REG, 0),
                 (WPR_INDEX_REG, idx2),
                 (WPR_INDEX_REG, idx3),
             ]);
-            assert_eq!(
-                stage1_preflight_io(
-                    &mut fault_io,
-                    vram_6g,
-                    Some(&[]),
-                    &[],
-                    None,
-                    None,
-                    sec2_fb,
-                    true,
-                    true,
-                    true,
-                    Stage1FwErrors::with_unload(0),
-                    false,
-                    crate::gpu::Gp104PmuI2cRecovery::default(),
-                    ws,
-                    clients_uninit,
-                ),
-                Err(-5)
-            );
+            assert_eq!(case.run(&mut fault_io, &mut bufs), Err(-5));
         }
     }
 
     #[test]
     fn prepare_hs_bin_rejects_corrupt_imem_dmem_layout() {
-        let dbg = [0xdu8; 16];
-        let prod = [0x5au8; 16];
-        // Layout OOB against d_sz (0x500): os_data 0x200 + 0x400 > 0x500.
-        let mut oob = make_hs_blob(&dbg, &prod, 0x40, 0x500);
-        oob[0x80 + 3 * 4..0x80 + 4 * 4].copy_from_slice(&0x400u32.to_le_bytes());
-        assert_eq!(prepare_hs_bin(&oob, false).err(), Some(-22));
-
-        // Unaligned IMEM offset (app_code_off = 0x104, not 256-byte aligned).
-        let mut bad_imem = make_hs_blob(&dbg, &prod, 0x40, 0x500);
-        bad_imem[0x80 + 5 * 4..0x80 + 6 * 4].copy_from_slice(&0x104u32.to_le_bytes());
-        assert_eq!(prepare_hs_bin(&bad_imem, false).err(), Some(-22));
-
-        // Unaligned DMEM size (os_data_sz = 0x102, not 4-byte aligned).
-        let mut bad_sz = make_hs_blob(&dbg, &prod, 0x40, 0x500);
-        bad_sz[0x80 + 3 * 4..0x80 + 4 * 4].copy_from_slice(&0x102u32.to_le_bytes());
-        assert_eq!(prepare_hs_bin(&bad_sz, false).err(), Some(-22));
-
-        // All-zero layout, empty executable IMEM, or empty DMEM must be rejected.
+        let (dbg, prod) = ([0xdu8; 16], [0x5au8; 16]);
+        let patch = |edits: &[(usize, u32)]| {
+            let mut blob = make_hs_blob(&dbg, &prod, 0x40, 0x500);
+            for &(idx, val) in edits {
+                blob[0x80 + idx * 4..0x80 + (idx + 1) * 4].copy_from_slice(&val.to_le_bytes());
+            }
+            blob
+        };
+        // OOB DMEM, unaligned IMEM offset, unaligned DMEM size, empty IMEM, empty DMEM.
+        for edits in [
+            &[(3, 0x400)][..],
+            &[(5, 0x104)][..],
+            &[(3, 0x102)][..],
+            &[(1, 0), (6, 0)][..],
+            &[(3, 0)][..],
+        ] {
+            assert_eq!(prepare_hs_bin(&patch(edits), false).err(), Some(-22));
+        }
         let mut all_zero = make_hs_blob(&dbg, &prod, 0x40, 0x500);
         for b in &mut all_zero[0x80..0x80 + 36] {
             *b = 0;
         }
         assert_eq!(prepare_hs_bin(&all_zero, false).err(), Some(-22));
-
-        let mut empty_imem = make_hs_blob(&dbg, &prod, 0x40, 0x500);
-        empty_imem[0x80 + 4..0x80 + 8].copy_from_slice(&0u32.to_le_bytes());
-        empty_imem[0x80 + 6 * 4..0x80 + 7 * 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(prepare_hs_bin(&empty_imem, false).err(), Some(-22));
-
-        let mut empty_dmem = make_hs_blob(&dbg, &prod, 0x40, 0x500);
-        empty_dmem[0x80 + 3 * 4..0x80 + 4 * 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(prepare_hs_bin(&empty_dmem, false).err(), Some(-22));
     }
 
     #[test]
@@ -4330,94 +4214,37 @@ pub(crate) mod tests {
 
     #[test]
     fn pulse_falcon_engctl_rejects_pri_fault_and_unverified_reset_transitions() {
+        let reg = SEC2_BASE + 0x3c0;
+        let pulse_writes = [(reg, 0x11), (reg, 0x10)];
         for fault in [u32::MAX, 0xbadf_5040] {
-            let mut io = MockIo::new(&[(SEC2_BASE + 0x3c0, fault)]);
+            let mut io = MockIo::new(&[(reg, fault)]);
             assert_eq!(
                 pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}),
-                Err(EngctlResetError {
-                    errno: -5,
-                    deassert_unconfirmed: false,
-                })
+                Err(EngctlResetError { errno: -5, deassert_unconfirmed: false })
             );
             assert!(io.writes.is_empty());
         }
-        // Reset assertion readback fails (PRI fault or bit 0 stuck 0), but deassertion is still
-        // attempted and confirmed -> returns deferred error with `deassert_unconfirmed: false`.
+        // Assert-readback failure still attempts and confirms deassertion (`deassert_unconfirmed: false`).
         for assert_word in [0x10u32, 0xbadf_5040] {
-            let mut io = MockIo::new(&[
-                (SEC2_BASE + 0x3c0, 0x10),
-                (SEC2_BASE + 0x3c0, assert_word),
-                (SEC2_BASE + 0x3c0, 0x10),
-            ]);
+            let mut io = MockIo::new(&[(reg, 0x10), (reg, assert_word), (reg, 0x10)]);
             assert_eq!(
                 pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}),
-                Err(EngctlResetError {
-                    errno: -5,
-                    deassert_unconfirmed: false,
-                })
+                Err(EngctlResetError { errno: -5, deassert_unconfirmed: false })
             );
-            assert_eq!(
-                io.writes,
-                std::vec![(SEC2_BASE + 0x3c0, 0x11), (SEC2_BASE + 0x3c0, 0x10)]
-            );
+            assert_eq!(io.writes, pulse_writes);
         }
-
-        // Assertion readback fails AND deassertion cannot be confirmed -> `deassert_unconfirmed: true`.
-        let mut both_fail = MockIo::new(&[
-            (SEC2_BASE + 0x3c0, 0x10),
-            (SEC2_BASE + 0x3c0, 0xbadf_0001),
-            (SEC2_BASE + 0x3c0, 0xbadf_0002),
-        ]);
-        assert_eq!(
-            pulse_falcon_engctl_io(&mut both_fail, SEC2_BASE, || {}),
-            Err(EngctlResetError {
-                errno: -5,
-                deassert_unconfirmed: true,
-            })
-        );
-        assert_eq!(
-            both_fail.writes,
-            std::vec![(SEC2_BASE + 0x3c0, 0x11), (SEC2_BASE + 0x3c0, 0x10)]
-        );
-
-        // Reset deassertion write ignored (bit 0 stays 1) -> `deassert_unconfirmed: true`.
-        let mut stuck_high = MockIo::new(&[
-            (SEC2_BASE + 0x3c0, 0x10),
-            (SEC2_BASE + 0x3c0, 0x11),
-            (SEC2_BASE + 0x3c0, 0x11),
-        ]);
-        assert_eq!(
-            pulse_falcon_engctl_io(&mut stuck_high, SEC2_BASE, || {}),
-            Err(EngctlResetError {
-                errno: -5,
-                deassert_unconfirmed: true,
-            })
-        );
-
-        // PRI fault on deassertion readback -> `deassert_unconfirmed: true`.
-        let mut deassert_fault = MockIo::new(&[
-            (SEC2_BASE + 0x3c0, 0x10),
-            (SEC2_BASE + 0x3c0, 0x11),
-            (SEC2_BASE + 0x3c0, 0xbadf_0000),
-        ]);
-        assert_eq!(
-            pulse_falcon_engctl_io(&mut deassert_fault, SEC2_BASE, || {}),
-            Err(EngctlResetError {
-                errno: -5,
-                deassert_unconfirmed: true,
-            })
-        );
-
-        let mut ok_io = MockIo::new(&[
-            (SEC2_BASE + 0x3c0, 0x10),
-            (SEC2_BASE + 0x3c0, 0x11),
-            (SEC2_BASE + 0x3c0, 0x10),
-        ]);
+        // Unconfirmed deassertion (both fail, bit 0 stuck high, or PRI fault on deassert) -> `deassert_unconfirmed: true`.
+        for (w1, w2) in [(0xbadf_0001, 0xbadf_0002), (0x11, 0x11), (0x11, 0xbadf_0000)] {
+            let mut io = MockIo::new(&[(reg, 0x10), (reg, w1), (reg, w2)]);
+            assert_eq!(
+                pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}),
+                Err(EngctlResetError { errno: -5, deassert_unconfirmed: true })
+            );
+            assert_eq!(io.writes, pulse_writes);
+        }
+        let mut ok_io = MockIo::new(&[(reg, 0x10), (reg, 0x11), (reg, 0x10)]);
         assert_eq!(pulse_falcon_engctl_io(&mut ok_io, SEC2_BASE, || {}), Ok(()));
-        assert_eq!(
-            ok_io.writes,
-            std::vec![(SEC2_BASE + 0x3c0, 0x11), (SEC2_BASE + 0x3c0, 0x10)]
-        );
+        assert_eq!(ok_io.writes, pulse_writes);
     }
 
     #[test]
@@ -4533,247 +4360,86 @@ pub(crate) mod tests {
 
     #[test]
     fn reset_nvdec_if_hs_mode_propagates_errors_restores_enable_and_verifies_sctl() {
-        // SCTL error or PRI fault fails closed without touching PMC_ENABLE.
+        let en = PMC_ENABLE_NVDEC | 0x1;
+        // SCTL error/PRI fault, already NS, and PMC_ENABLE PRI fault all avoid writes.
         let mut io = MockIo::new(&[]);
         assert_eq!(reset_nvdec_if_hs_mode_io(&mut io, Err(-5), || {}), Err(-5));
-        assert_eq!(
-            reset_nvdec_if_hs_mode_io(&mut io, Ok(0xbadf_0000), || {}),
-            Err(-5)
-        );
-        assert!(io.writes.is_empty());
-
-        // Already out of HS mode: succeeds without toggling PMC_ENABLE.
+        assert_eq!(reset_nvdec_if_hs_mode_io(&mut io, Ok(0xbadf_0000), || {}), Err(-5));
         assert_eq!(reset_nvdec_if_hs_mode_io(&mut io, Ok(0x1), || {}), Ok(()));
         assert!(io.writes.is_empty());
-
-        // PRI fault on PMC_ENABLE fails closed without writing.
         let mut bad_pmc = MockIo::new(&[(PMC_ENABLE, 0xbadf_0001)]);
-        assert_eq!(
-            reset_nvdec_if_hs_mode_io(&mut bad_pmc, Ok(0x2), || {}),
-            Err(-5)
-        );
+        assert_eq!(reset_nvdec_if_hs_mode_io(&mut bad_pmc, Ok(0x2), || {}), Err(-5));
         assert!(bad_pmc.writes.is_empty());
 
-        // Post-reset SCTL still in HS mode (or PRI fault) fails closed after re-enable.
-        let mut stuck = MockIo::new(&[
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            (PMC_ENABLE, 0x1),
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            (NVDEC_BASE + 0x240, 0x2),
-        ]);
-        assert_eq!(
-            reset_nvdec_if_hs_mode_io(&mut stuck, Ok(0x2), || {}),
-            Err(-5)
-        );
-        assert_eq!(
-            stuck.writes,
-            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
-        );
+        // Stuck post-reset HS vs clean HS exit.
+        for (sctl_after, expect) in [(0x2, Err(-5)), (0x0, Ok(()))] {
+            let mut m = MockIo::new(&[(PMC_ENABLE, en), (PMC_ENABLE, 0x1), (PMC_ENABLE, en), (NVDEC_BASE + 0x240, sctl_after)]);
+            assert_eq!(reset_nvdec_if_hs_mode_io(&mut m, Ok(0x2), || {}), expect);
+            assert_eq!(m.writes, NVDEC_TOGGLE);
+        }
 
-        // Clean HS exit succeeds and toggles NVDEC off then back on.
-        let mut ok_io = MockIo::new(&[
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            (PMC_ENABLE, 0x1),
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            (NVDEC_BASE + 0x240, 0x0),
-        ]);
-        assert_eq!(
-            reset_nvdec_if_hs_mode_io(&mut ok_io, Ok(0x2), || {}),
-            Ok(())
-        );
-        assert_eq!(
-            ok_io.writes,
-            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
-        );
-
-        // Silently dropped disable write (`PMC_ENABLE_NVDEC` stays set on `disable_flush`)
-        // must still attempt re-enable and return `Err` with `enable_unconfirmed == false`
-        // because re-enable read back set.
-        let mut dropped_dis = MockIo::new(&[
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-        ]);
+        // Dropped disable flush (`enable_unconfirmed: false`) vs dropped re-enable flush (latches unresolved).
+        let mut dropped_dis = MockIo::new(&[(PMC_ENABLE, en); 3]);
         assert_eq!(
             pulse_nvdec_pmc_reset_io(&mut dropped_dis, || {}),
-            Err(NvdecResetError {
-                errno: -5,
-                enable_unconfirmed: false,
-            })
+            Err(NvdecResetError { errno: -5, enable_unconfirmed: false })
         );
-        assert_eq!(
-            dropped_dis.writes,
-            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
-        );
+        assert_eq!(dropped_dis.writes, NVDEC_TOGGLE);
 
-        // Silently dropped re-enable write (`PMC_ENABLE_NVDEC` stays clear on `enable_flush`)
-        // must fail closed with `enable_unconfirmed == true` and latch `stage1_nvdec_unresolved`.
-        let mut dropped_en = MockIo::new(&[
-            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            (PMC_ENABLE, 0x1),
-            (PMC_ENABLE, 0x1),
-        ]);
-        let mut rec_en = crate::gpu::Gp104PmuI2cRecovery::default();
-        assert_eq!(
-            run_pre_scrub_nvdec_reset_io(&mut dropped_en, &mut rec_en, || {}),
-            Err(-5)
-        );
-        assert!(rec_en.stage1_nvdec_unresolved());
-        assert_eq!(
-            dropped_en.writes,
-            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
-        );
-
-        // Failed re-enable `write32` after disable succeeded must also latch `stage1_nvdec_unresolved`.
-        struct ReenableWriteFailIo {
-            writes: usize,
+        for (w1, w2, unresolved) in [
+            (0x1, 0x1, true),
+            (0xbadf_0000, en, false),
+            (0x1, 0xbadf_0000, true),
+            (u32::MAX, en, false),
+            (0x1, u32::MAX, true),
+        ] {
+            let mut m = MockIo::new(&[(PMC_ENABLE, en), (PMC_ENABLE, w1), (PMC_ENABLE, w2)]);
+            let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+            assert_eq!(run_pre_scrub_nvdec_reset_io(&mut m, &mut rec, || {}), Err(-5));
+            assert_eq!(rec.stage1_nvdec_unresolved(), unresolved);
+            assert_eq!(m.writes, NVDEC_TOGGLE);
         }
-        impl RegisterIo for ReenableWriteFailIo {
+
+        // Failed re-enable `write32` latches unresolved; failed post-disable flush read still re-enables.
+        struct ScriptedPmcIo { fail_write2: bool, fail_read2: bool, reads: usize, writes: Vec<(u32, u32)> }
+        impl RegisterIo for ScriptedPmcIo {
             fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
-                if reg == PMC_ENABLE {
-                    Ok(if self.writes == 0 {
-                        PMC_ENABLE_NVDEC | 0x1
-                    } else {
-                        0x1
-                    })
-                } else {
-                    Ok(0)
-                }
-            }
-            fn write32(&mut self, _reg: u32, _val: u32) -> Result<(), NvStatus> {
-                self.writes += 1;
-                if self.writes == 2 {
-                    Err(NvStatus(0x40))
-                } else {
-                    Ok(())
-                }
-            }
-        }
-        let mut rw_fail = ReenableWriteFailIo { writes: 0 };
-        let mut rec_rw = crate::gpu::Gp104PmuI2cRecovery::default();
-        assert_eq!(
-            run_pre_scrub_nvdec_reset_io(&mut rw_fail, &mut rec_rw, || {}),
-            Err(-5)
-        );
-        assert!(rec_rw.stage1_nvdec_unresolved());
-
-        // If the post-disable PMC_ENABLE flush read fails, NVDEC is still re-enabled before returning Err.
-        struct FlushFailIo {
-            pmc_reads: usize,
-            writes: std::vec::Vec<(u32, u32)>,
-        }
-        impl RegisterIo for FlushFailIo {
-            fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
-                if reg == PMC_ENABLE {
-                    self.pmc_reads += 1;
-                    if self.pmc_reads == 2 {
-                        return Err(NvStatus(0x40));
-                    }
-                    return Ok(PMC_ENABLE_NVDEC | 0x1);
-                }
-                Ok(0)
+                if reg != PMC_ENABLE { return Ok(0); }
+                self.reads += 1;
+                if self.fail_read2 && self.reads == 2 { return Err(NvStatus(0x40)); }
+                Ok(if self.fail_write2 && !self.writes.is_empty() { 0x1 } else { PMC_ENABLE_NVDEC | 0x1 })
             }
             fn write32(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
                 self.writes.push((reg, val));
-                Ok(())
+                if self.fail_write2 && self.writes.len() == 2 { Err(NvStatus(0x40)) } else { Ok(()) }
             }
         }
-        let mut ff = FlushFailIo {
-            pmc_reads: 0,
-            writes: std::vec::Vec::new(),
-        };
+        let mut rw_fail = ScriptedPmcIo { fail_write2: true, fail_read2: false, reads: 0, writes: Vec::new() };
+        let mut rec_rw = crate::gpu::Gp104PmuI2cRecovery::default();
+        assert_eq!(run_pre_scrub_nvdec_reset_io(&mut rw_fail, &mut rec_rw, || {}), Err(-5));
+        assert!(rec_rw.stage1_nvdec_unresolved());
+
+        let mut ff = ScriptedPmcIo { fail_write2: false, fail_read2: true, reads: 0, writes: Vec::new() };
         assert_eq!(reset_nvdec_if_hs_mode_io(&mut ff, Ok(0x2), || {}), Err(-5));
-        assert_eq!(
-            ff.writes,
-            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
-        );
-
-        // PRI-fault words (`0xbadf_0000`, `u32::MAX`) on either `disable_flush` or
-        // `enable_flush` must be rejected with `Err(-5)` while still writing re-enable
-        // after disable so NVDEC is never left gated; PRI-fault on `enable_flush` leaves
-        // re-enable unconfirmed and latches `stage1_nvdec_unresolved`.
-        for &fault_word in &[0xbadf_0000u32, u32::MAX] {
-            let mut dis_fault = MockIo::new(&[
-                (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-                (PMC_ENABLE, fault_word),
-                (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-            ]);
-            let mut rec_dis = crate::gpu::Gp104PmuI2cRecovery::default();
-            assert_eq!(
-                run_pre_scrub_nvdec_reset_io(&mut dis_fault, &mut rec_dis, || {}),
-                Err(-5)
-            );
-            assert!(!rec_dis.stage1_nvdec_unresolved());
-            assert_eq!(
-                dis_fault.writes,
-                std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
-            );
-
-            let mut en_fault = MockIo::new(&[
-                (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
-                (PMC_ENABLE, 0x1),
-                (PMC_ENABLE, fault_word),
-            ]);
-            let mut rec_ef = crate::gpu::Gp104PmuI2cRecovery::default();
-            assert_eq!(
-                run_pre_scrub_nvdec_reset_io(&mut en_fault, &mut rec_ef, || {}),
-                Err(-5)
-            );
-            assert!(rec_ef.stage1_nvdec_unresolved());
-            assert_eq!(
-                en_fault.writes,
-                std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
-            );
-        }
+        assert_eq!(ff.writes, NVDEC_TOGGLE);
     }
 
     #[test]
     fn stage1_preflight_selects_four_client_packed_pmu_and_sec2() {
-        let pmu_sig = make_lsf_sig(wpr_blob::FALCON_PMU);
-        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
-        let pmu_desc = [0u8; 0x88];
-        let sec2_desc = [0u8; 0x88];
-        let pmu_img = [0x33u8; 512];
-        let sec2_img = [0x44u8; 512];
-
-        let pack_buf = make_test_pack_with_payloads(&[
-            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
-            (gp106_wpr::PMU_LOADER, 0, 0, &pmu_desc),
-            (gp106_wpr::PMU_IMAGE, 0, 0, &pmu_img),
-            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
-            (gp106_wpr::SEC2_LOADER, 0, 0, &sec2_desc),
-            (gp106_wpr::SEC2_IMAGE, 0, 0, &sec2_img),
-        ]);
-
+        let (pmu_sig, sec2_sig) = (make_lsf_sig(wpr_blob::FALCON_PMU), make_lsf_sig(wpr_blob::FALCON_SEC2));
+        let (desc, pmu_img, sec2_img) = ([0u8; 0x88], [0x33u8; 512], [0x44u8; 512]);
+        let pack_buf = make_6rec_pack((&pmu_sig, &desc, &pmu_img), (&sec2_sig, &desc, &sec2_img));
         let runtime_pack = Pack::parse(&pack_buf).unwrap();
-        let acr_bytes = make_test_pack(&[
-            (0x2001, gp106_acr::BUNDLE, 0x23),
-            (0x2002, gp106_acr::BUNDLE, 0x18),
-            (0x2003, gp106_acr::BUNDLE, 0x3d),
-            (0x2004, gp106_acr::BUNDLE, 0x39),
-            (0x2005, gp106_acr::BUNDLE, 0x3b),
-            (0x2006, gp106_acr::BUNDLE, 0x3a),
-        ]);
+        let acr_bytes = make_test_acr_pack();
         let acr_pack = Pack::parse(&acr_bytes).unwrap();
-        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
-        // SAFETY: test owns `ws_store` exclusively.
-        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store =
-            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
-        // SAFETY: test owns `clients_store` exclusively.
-        let clients_uninit = unsafe {
-            clients_store
-                .pointer
-                .cast::<MaybeUninit<Stage1Clients<'_>>>()
-                .as_mut()
-        };
+        let mut bufs = TestStage1Bufs::new();
 
         // Owned pre-locked WPR1 requires unload (`need_unload == true`) so stale owned WPR1 is never reused.
         let mut owned_rec = crate::gpu::Gp104PmuI2cRecovery::default();
         owned_rec.set_wpr_obligation(true);
         let mut io = MockIo::new(&[
-            (PMU_BASE + 0x108, 0x0001_0000),
-            (SEC2_BASE + 0x108, 0x0001_0000),
+            HWCFG_OK[0],
+            HWCFG_OK[1],
             (VPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
@@ -4782,28 +4448,15 @@ pub(crate) mod tests {
             (WPR_INDEX_REG, 0xf0),
             (WPR_INDEX_REG, 0xc0),
         ]);
-        let pf = stage1_preflight_io(
-            &mut io,
-            0x1_8000_0000,
-            Some(&[]),
-            &[],
-            Some(&runtime_pack),
-            Some(&acr_pack),
-            None,
-            false,
-            false,
-            true,
-            Stage1FwErrors::with_unload(0),
-            false,
-            owned_rec,
-            ws,
-            clients_uninit,
-        )
-        .unwrap()
-        .unwrap();
-        assert!(pf.has_pmu);
-        assert!(pf.need_unload);
-        assert!(!pf.need_scrub);
+        let mut case = PreflightCase::base(None);
+        case.runtime = Some(&runtime_pack);
+        case.acr = Some(&acr_pack);
+        case.has_load = false;
+        case.has_scrub = false;
+        case.rec = owned_rec;
+        let pf = case.run(&mut io, &mut bufs).unwrap().unwrap();
+        assert!(pf.has_pmu && pf.need_unload && !pf.need_scrub);
+        let (_, clients_uninit) = bufs.parts();
         // SAFETY: `stage1_preflight_io` returned `Ok(Some(_))`, initializing `clients_uninit`.
         let clients = unsafe { clients_uninit.assume_init_ref() };
         assert!(clients.pmu_sig.is_some());
@@ -4812,101 +4465,42 @@ pub(crate) mod tests {
 
     #[test]
     fn hs_loader_nonzero_offsets_program_matching_tags_and_bootvec() {
-        // Nonzero OS offset (`l[0] = 0x100`, `l[1] = 0x100`) with non-contiguous
-        // secure code (`l[5] = 0x400`, `l[6] = 0x100`): physical IMEM destinations
-        // are `0` and `0x100` (`align256(l[1])`), virtual `IMEMT` tags are `1` and `4`,
-        // and `hs_bootvec` selects `0x100` (matching the NS entry tag, not hardcoded `0`).
         let mut img = std::vec![0u8; 0x600];
         img[0x100..0x104].copy_from_slice(&0x1122_3344u32.to_le_bytes());
         img[0x400..0x404].copy_from_slice(&0x5566_7788u32.to_le_bytes());
         img[0x200..0x204].copy_from_slice(&0x99aa_bbccu32.to_le_bytes());
-        let layout = hs::Layout([0x100, 0x100, 0x200, 0x100, 0, 0x400, 0x100, 0, 0]);
-        assert_eq!(hs_bootvec(layout), 0x100);
-        // HWCFG: 4 KiB IMEM (`0x10` blocks), 4 KiB DMEM (`0x10 << 9`).
+        let writes_to = |io: &MockIo, reg: u32| -> Vec<u32> {
+            io.writes.iter().filter(|&&(r, _)| r == reg).map(|&(_, v)| v).collect()
+        };
         let hwcfg_4k = 0x10u32 | (0x10u32 << 9);
-        let mut io = MockIo::new(&[(SEC2_BASE + 0x108, hwcfg_4k)]);
-        assert_eq!(
-            load_hs_falcon_segments_io(&mut io, SEC2_BASE, &img, layout),
-            Ok(())
-        );
-        let imemc: Vec<u32> = io
-            .writes
-            .iter()
-            .filter(|&&(r, _)| r == SEC2_BASE + 0x180)
-            .map(|&(_, v)| v)
-            .collect();
-        let imemt: Vec<u32> = io
-            .writes
-            .iter()
-            .filter(|&&(r, _)| r == SEC2_BASE + 0x188)
-            .map(|&(_, v)| v)
-            .collect();
-        // NS: dst=0, secure=0, auto-inc (0x0100_0000); SEC: dst=0x100, secure=1 (0x1100_0100).
-        assert_eq!(imemc, std::vec![0x0100_0000, 0x1100_0100]);
-        assert_eq!(imemt, std::vec![1, 4]);
 
-        // Secure-only image (`l[1] == 0`, `l[5] = 0x200`, `l[6] = 0x100`):
-        // loads secure code at physical IMEM `0` with virtual tag `2` and `BOOTVEC = 0x200`.
+        // Nonzero NS offset + non-contiguous SEC code, and SEC-only image.
+        let layout = hs::Layout([0x100, 0x100, 0x200, 0x100, 0, 0x400, 0x100, 0, 0]);
         let sec_only = hs::Layout([0, 0, 0x100, 0x100, 0, 0x200, 0x100, 0, 0]);
-        assert_eq!(hs_bootvec(sec_only), 0x200);
-        let mut sec_io = MockIo::new(&[(PMU_BASE + 0x108, hwcfg_4k)]);
-        assert_eq!(
-            load_hs_falcon_segments_io(&mut sec_io, PMU_BASE, &img, sec_only),
-            Ok(())
-        );
-        let sec_imemc: Vec<u32> = sec_io
-            .writes
-            .iter()
-            .filter(|&&(r, _)| r == PMU_BASE + 0x180)
-            .map(|&(_, v)| v)
-            .collect();
-        let sec_imemt: Vec<u32> = sec_io
-            .writes
-            .iter()
-            .filter(|&&(r, _)| r == PMU_BASE + 0x188)
-            .map(|&(_, v)| v)
-            .collect();
-        assert_eq!(sec_imemc, std::vec![0x1100_0000]);
-        assert_eq!(sec_imemt, std::vec![2]);
+        for (base, lay, bvec, exp_c, exp_t) in [
+            (SEC2_BASE, layout, 0x100, &[0x0100_0000u32, 0x1100_0100][..], &[1u32, 4][..]),
+            (PMU_BASE, sec_only, 0x200, &[0x1100_0000u32][..], &[2u32][..]),
+        ] {
+            assert_eq!(hs_bootvec(lay), bvec);
+            let mut io = MockIo::new(&[(base + 0x108, hwcfg_4k)]);
+            assert_eq!(load_hs_falcon_segments_io(&mut io, base, &img, lay), Ok(()));
+            assert_eq!(writes_to(&io, base + 0x180), exp_c);
+            assert_eq!(writes_to(&io, base + 0x188), exp_t);
+        }
 
-        // Overlapping virtual IMEM tag ranges (`[0x100, 0x300)` vs `[0x200, 0x300)`)
-        // must be rejected with `-EINVAL` before issuing any register writes.
+        // Overlapping IMEM tags, oversized IMEM, oversized DMEM, and PRI-fault HWCFG reject with zero writes.
         let overlap = hs::Layout([0x100, 0x200, 0x300, 0x100, 0, 0x200, 0x100, 0, 0]);
-        let mut bad_io = MockIo::new(&[(SEC2_BASE + 0x108, hwcfg_4k)]);
-        assert_eq!(
-            load_hs_falcon_segments_io(&mut bad_io, SEC2_BASE, &img, overlap),
-            Err(-22)
-        );
-        assert!(bad_io.writes.is_empty());
-
-        // Oversized IMEM (needs 0x200 bytes = 2 blocks, HWCFG reports only 1 block = 0x100 B)
-        // must be rejected with `-EINVAL` before any IMEM/DMEM register writes.
-        let hwcfg_tiny_imem = 0x1u32 | (0x10u32 << 9);
-        let mut small_imem_io = MockIo::new(&[(SEC2_BASE + 0x108, hwcfg_tiny_imem)]);
-        assert_eq!(
-            load_hs_falcon_segments_io(&mut small_imem_io, SEC2_BASE, &img, layout),
-            Err(-22)
-        );
-        assert!(small_imem_io.writes.is_empty());
-
-        // Oversized DMEM (needs 0x200 bytes, HWCFG reports only 1 block = 0x100 B)
-        // must be rejected with `-EINVAL` before any IMEM/DMEM register writes.
         let big_dmem = hs::Layout([0x100, 0x100, 0x200, 0x200, 0, 0x400, 0x100, 0, 0]);
-        let hwcfg_tiny_dmem = 0x10u32 | (0x1u32 << 9);
-        let mut small_dmem_io = MockIo::new(&[(PMU_BASE + 0x108, hwcfg_tiny_dmem)]);
-        assert_eq!(
-            load_hs_falcon_segments_io(&mut small_dmem_io, PMU_BASE, &img, big_dmem),
-            Err(-22)
-        );
-        assert!(small_dmem_io.writes.is_empty());
-
-        // PRI-fault `HWCFG` must fail closed with `-EIO` (`-5`) and zero writes.
-        let mut fault_hwcfg_io = MockIo::new(&[(NVDEC_BASE + 0x108, 0xbadf_0000)]);
-        assert_eq!(
-            load_hs_falcon_segments_io(&mut fault_hwcfg_io, NVDEC_BASE, &img, layout),
-            Err(-5)
-        );
-        assert!(fault_hwcfg_io.writes.is_empty());
+        for (base, hwcfg, lay, err) in [
+            (SEC2_BASE, hwcfg_4k, overlap, -22),
+            (SEC2_BASE, 0x1u32 | (0x10u32 << 9), layout, -22),
+            (PMU_BASE, 0x10u32 | (0x1u32 << 9), big_dmem, -22),
+            (NVDEC_BASE, 0xbadf_0000, layout, -5),
+        ] {
+            let mut io = MockIo::new(&[(base + 0x108, hwcfg)]);
+            assert_eq!(load_hs_falcon_segments_io(&mut io, base, &img, lay), Err(err));
+            assert!(io.writes.is_empty());
+        }
     }
 
     #[test]
@@ -4927,12 +4521,7 @@ pub(crate) mod tests {
             for path in &FW_PATHS[..FW_REQUIRED_COUNT] {
                 fixture_firmware_register(path.as_ptr(), dummy.as_ptr(), dummy.len());
             }
-            fixture_firmware_register(
-                FW_PATHS[FW_ACR_UNLOAD].as_ptr(),
-                dummy.as_ptr(),
-                dummy.len(),
-            );
-            // Inject `-ENOMEM` on `fecs_inst.bin` (required GR boot firmware).
+            fixture_firmware_register(FW_PATHS[FW_ACR_UNLOAD].as_ptr(), dummy.as_ptr(), dummy.len());
             fixture_firmware_register_err(FW_PATHS[FW_FECS_INST].as_ptr(), -12);
         }
         // SAFETY: host test fixture ignores `pci` and returns registered error codes.
@@ -4942,9 +4531,6 @@ pub(crate) mod tests {
         drop(fw_gr_oom);
         assert_eq!(fixture_firmware_held(), held_before);
 
-        // Restore `fecs_inst.bin`, inject `-EIO` on `scrubber.bin`, `-ENOMEM` on `ucode_load.bin`,
-        // and `-EIO` on `sec2/desc-1.bin`, and confirm `stage1_preflight_io` propagates each
-        // operational failure instead of returning `Ok(None)` when that firmware is needed.
         // SAFETY: host test fixture updates path overrides before requesting.
         unsafe {
             fixture_firmware_register(FW_PATHS[FW_FECS_INST].as_ptr(), dummy.as_ptr(), dummy.len());
@@ -4954,109 +4540,37 @@ pub(crate) mod tests {
         }
         // SAFETY: host test fixture ignores `pci`.
         let fw_opt_errs = unsafe { Gp106Stage1Firmware::request(core::ptr::null_mut()) }.unwrap();
-        assert!(fw_opt_errs.has_boot_gr_fw());
-        assert_eq!(fw_opt_errs.boot_gr_error(), None);
+        assert!(fw_opt_errs.has_boot_gr_fw() && fw_opt_errs.boot_gr_error().is_none());
         let errs = Stage1FwErrors::from_fw(&fw_opt_errs);
-        assert_eq!(errs.scrubber, -5);
-        assert_eq!(errs.ucode_load, -12);
-        assert_eq!(errs.sec2_fallback, Some(-5));
+        assert_eq!((errs.scrubber, errs.ucode_load, errs.sec2_fallback), (-5, -12, Some(-5)));
 
-        let vram_6g = 0x1_8000_0000u64;
-        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
-        // SAFETY: test owns `ws_store` exclusively.
-        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store =
-            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
-        // SAFETY: test owns `clients_store` exclusively.
-        let clients_uninit = unsafe {
-            clients_store
-                .pointer
-                .cast::<MaybeUninit<Stage1Clients<'_>>>()
-                .as_mut()
-        };
-        let sec2_desc = [0u8; 0x88];
-        let sec2_img = [0x77u8; 512];
-        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let mut bufs = TestStage1Bufs::new();
+        let (sec2_desc, sec2_img, sec2_sig) =
+            ([0u8; 0x88], [0x77u8; 512], make_lsf_sig(wpr_blob::FALCON_SEC2));
         let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
-        let clean_rec = crate::gpu::Gp104PmuI2cRecovery::default();
 
-        // Missing ACR pack + `-ENOMEM` loading `ucode_load.bin` -> `Err(-12)` (not `Ok(None)`).
-        let mut io_load_err = MockIo::new(&[]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_load_err,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                None,
-                sec2_fb,
-                false,
-                false,
-                true,
-                errs,
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Err(-12)
-        );
-
-        // No runtime pack SEC2 + `-EIO` loading `sec2/desc-1.bin` -> `Err(-5)` (not `Ok(None)`).
-        let mut io_sec2_err = MockIo::new(&[
-            (PMU_BASE + 0x108, 0x0001_0000),
-            (SEC2_BASE + 0x108, 0x0001_0000),
-        ]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_sec2_err,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                None,
-                None,
-                true,
-                false,
-                true,
-                errs,
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Err(-5)
-        );
-
-        // Active VPR (`need_scrub == true`) + `-EIO` loading `scrubber.bin` -> `Err(-5)`.
-        let mut io_scrub_err = MockIo::new(&[
-            (PMU_BASE + 0x108, 0x0001_0000),
-            (SEC2_BASE + 0x108, 0x0001_0000),
+        let mut load_c = PreflightCase::base(sec2_fb);
+        load_c.has_load = false;
+        load_c.has_scrub = false;
+        load_c.errs = errs;
+        let mut sec2_c = PreflightCase::base(None);
+        sec2_c.has_scrub = false;
+        sec2_c.errs = errs;
+        let mut scrub_c = PreflightCase::base(sec2_fb);
+        scrub_c.has_scrub = false;
+        scrub_c.errs = errs;
+        let mut io_load = MockIo::new(&[]);
+        let mut io_sec2 = MockIo::new(&HWCFG_OK);
+        let mut io_scrub = MockIo::new(&[
+            HWCFG_OK[0],
+            HWCFG_OK[1],
             (VPR_INDEX_REG, 0x10),
             (WPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
         ]);
-        assert_eq!(
-            stage1_preflight_io(
-                &mut io_scrub_err,
-                vram_6g,
-                Some(&[]),
-                &[],
-                None,
-                None,
-                sec2_fb,
-                true,
-                false,
-                true,
-                errs,
-                false,
-                clean_rec,
-                ws,
-                clients_uninit,
-            ),
-            Err(-5)
-        );
+        assert_eq!(load_c.run(&mut io_load, &mut bufs), Err(-12));
+        assert_eq!(sec2_c.run(&mut io_sec2, &mut bufs), Err(-5));
+        assert_eq!(scrub_c.run(&mut io_scrub, &mut bufs), Err(-5));
 
         drop(fw_opt_errs);
         // SAFETY: clean up fixture state for subsequent tests.
@@ -5066,53 +4580,26 @@ pub(crate) mod tests {
 
     #[test]
     fn reconcile_stage1_nvdec_requires_confirmed_pmc_enable_across_opens() {
-        // Open 1: pre-scrub NVDEC reset disables bit 15, then re-enable fails leaving bit 15 clear
-        // and latching `stage1_nvdec_unresolved = true`.
         let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-        let mut open1_io = MockIo::new(&[
-            (PMC_ENABLE, 0x5c6c_f1e1 | PMC_ENABLE_NVDEC),
-            (PMC_ENABLE, 0x5c6c_f1e1 & !PMC_ENABLE_NVDEC),
-            // Re-enable flush still reads bit 15 clear.
-            (PMC_ENABLE, 0x5c6c_f1e1 & !PMC_ENABLE_NVDEC),
-        ]);
-        assert_eq!(
-            run_pre_scrub_nvdec_reset_io(&mut open1_io, &mut rec, || {}),
-            Err(-5)
-        );
+        let gated = 0x5c6c_f1e1 & !PMC_ENABLE_NVDEC;
+        let enabled = gated | PMC_ENABLE_NVDEC;
+        let mut open1_io = MockIo::new(&[(PMC_ENABLE, enabled), (PMC_ENABLE, gated), (PMC_ENABLE, gated)]);
+        assert_eq!(run_pre_scrub_nvdec_reset_io(&mut open1_io, &mut rec, || {}), Err(-5));
         assert!(rec.stage1_nvdec_unresolved());
 
-        // Open 2: NVDEC is still gated off (`PMC_ENABLE_NVDEC == 0`) while `CPUCTL` reports `0x10`
-        // (halted) and `SCTL == 0` (NS), and the retry re-enable STILL reads back bit 15 clear.
-        // Reconciliation must NOT skip the reset pulse and must keep `stage1_nvdec_unresolved`.
-        let gated_pmc = 0x5c6c_f1e1 & !PMC_ENABLE_NVDEC;
-        let mut open2_io = MockIo::new(&[
-            (PMC_ENABLE, gated_pmc),
-            // Inside `pulse_nvdec_pmc_reset_io`:
-            (PMC_ENABLE, gated_pmc),
-            (PMC_ENABLE, gated_pmc),
-            (PMC_ENABLE, gated_pmc),
-        ]);
+        // Open 2: NVDEC still gated off -> reconcile must retry PMC_ENABLE_NVDEC and keep unresolved.
+        let mut open2_io = MockIo::new(&[(PMC_ENABLE, gated); 4]);
         assert_eq!(reconcile_stage1_nvdec_io(&mut open2_io, || {}), Err(-16));
-        assert!(
-            open2_io
-                .writes
-                .iter()
-                .any(|&(reg, val)| reg == PMC_ENABLE && (val & PMC_ENABLE_NVDEC) != 0),
-            "reconcile must attempt PMC_ENABLE_NVDEC re-enable instead of skipping on halted CPUCTL"
-        );
+        assert!(open2_io.writes.iter().any(|&(r, v)| r == PMC_ENABLE && (v & PMC_ENABLE_NVDEC) != 0));
         assert!(rec.stage1_nvdec_unresolved());
 
-        // Open 3: `PMC_ENABLE_NVDEC` starts clear, pulse re-enables bit 15 and reads it back set,
-        // settle check confirms bit 15 still set, `CPUCTL == 0x10`, `SCTL == 0` -> clears obligation.
-        let enabled_pmc = gated_pmc | PMC_ENABLE_NVDEC;
+        // Open 3: pulse re-enables bit 15, settle confirms bit 15 + halted NS falcon -> clears obligation.
         let mut open3_io = MockIo::new(&[
-            (PMC_ENABLE, gated_pmc),
-            // Inside `pulse_nvdec_pmc_reset_io`:
-            (PMC_ENABLE, gated_pmc),
-            (PMC_ENABLE, gated_pmc),
-            (PMC_ENABLE, enabled_pmc),
-            // Post-settle verification:
-            (PMC_ENABLE, enabled_pmc),
+            (PMC_ENABLE, gated),
+            (PMC_ENABLE, gated),
+            (PMC_ENABLE, gated),
+            (PMC_ENABLE, enabled),
+            (PMC_ENABLE, enabled),
             (NVDEC_BASE + 0x100, 0x10),
             (NVDEC_BASE + 0x240, 0x0),
         ]);
@@ -5123,273 +4610,81 @@ pub(crate) mod tests {
 
     #[test]
     fn optional_pack_and_packed_unloader_propagate_non_enoent_errors() {
-        // `resolve_optional_pack` preserves fallback only for `None` or genuine `-ENOENT`,
-        // propagating operational request errors (`-EIO`, `-ENOMEM`) and format errors (`-22`).
         assert!(resolve_optional_pack(None).unwrap().is_none());
-        let enoent: Result<LoadedPack, crate::firmware_pack::Error> =
-            Err(crate::firmware_pack::Error::Request(-2));
+        let enoent: Result<LoadedPack, crate::firmware_pack::Error> = Err(crate::firmware_pack::Error::Request(-2));
         assert!(resolve_optional_pack(Some(&enoent)).unwrap().is_none());
-        let eio: Result<LoadedPack, crate::firmware_pack::Error> =
-            Err(crate::firmware_pack::Error::Request(-5));
-        assert_eq!(resolve_optional_pack(Some(&eio)).err(), Some(-5));
-        let enomem: Result<LoadedPack, crate::firmware_pack::Error> =
-            Err(crate::firmware_pack::Error::Request(-12));
-        assert_eq!(resolve_optional_pack(Some(&enomem)).err(), Some(-12));
-        let bad_fmt: Result<LoadedPack, crate::firmware_pack::Error> = Err(
-            crate::firmware_pack::Error::Format(nv_rs_core::gpu::firmware_pack::Error::Magic),
-        );
-        assert_eq!(resolve_optional_pack(Some(&bad_fmt)).err(), Some(-22));
+        for (err, expect) in [
+            (crate::firmware_pack::Error::Request(-5), -5),
+            (crate::firmware_pack::Error::Request(-12), -12),
+            (crate::firmware_pack::Error::Format(nv_rs_core::gpu::firmware_pack::Error::Magic), -22),
+        ] {
+            let res: Result<LoadedPack, crate::firmware_pack::Error> = Err(err);
+            assert_eq!(resolve_optional_pack(Some(&res)).err(), Some(expect));
+        }
 
-        // `can_unload_with_pack` returns `Ok(false)` when no unload loader entry exists
-        // in the pack, and propagates `Err(-22)` when an unload loader entry is present
-        // but malformed instead of treating it as absence.
         let no_unload_bytes = make_test_pack(&[(0x2001, gp106_acr::BUNDLE, 0x23)]);
         let no_unload_pack = Pack::parse(&no_unload_bytes).unwrap();
-        assert_eq!(
-            crate::gp104_pmu_i2c::can_unload_with_pack(&no_unload_pack),
-            Ok(false)
-        );
-        let corrupt_unload_bytes = make_test_pack(&[
+        assert_eq!(crate::gp104_pmu_i2c::can_unload_with_pack(&no_unload_pack), Ok(false));
+        let corrupt_bytes = make_test_pack(&[
             (nv_rs_core::gpu::acr_unload::LOADER_CODE, 0, 0),
             (0x3001, 0x0114_13c0, 0x23),
             (0x3002, 0x0114_13c0, 0x18),
         ]);
-        let corrupt_unload_pack = Pack::parse(&corrupt_unload_bytes).unwrap();
-        assert_eq!(
-            crate::gp104_pmu_i2c::can_unload_with_pack(&corrupt_unload_pack),
-            Err(-22)
-        );
-        // Standalone `ucode_unload.bin` takes precedence: an unused corrupt packed unloader
-        // must not veto GP106 startup when standalone unload firmware is present.
-        assert_eq!(
-            resolve_pack_unload_eligibility(true, Some(&corrupt_unload_pack)),
-            Ok(false)
-        );
-        assert_eq!(
-            resolve_pack_unload_eligibility(false, Some(&corrupt_unload_pack)),
-            Err(-22)
-        );
+        let corrupt_pack = Pack::parse(&corrupt_bytes).unwrap();
+        assert_eq!(crate::gp104_pmu_i2c::can_unload_with_pack(&corrupt_pack), Err(-22));
+        assert_eq!(resolve_pack_unload_eligibility(true, Some(&corrupt_pack)), Ok(false));
+        assert_eq!(resolve_pack_unload_eligibility(false, Some(&corrupt_pack)), Err(-22));
     }
 
     #[test]
     fn malformed_stage1_client_records_propagate_einval_without_downgrade() {
-        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
-        // SAFETY: test owns `ws_store` exclusively.
-        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store =
-            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
-        // SAFETY: test owns `clients_store` exclusively.
-        let clients_uninit = unsafe {
-            clients_store
-                .pointer
-                .cast::<MaybeUninit<Stage1Clients<'_>>>()
-                .as_mut()
-        };
-        let pmu_sig = make_lsf_sig(wpr_blob::FALCON_PMU);
-        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
-        let valid_desc = [0u8; 0x88];
-        let valid_img = [0x55u8; 512];
-        let valid_fb = Some((&valid_desc[..], &valid_img[..], &sec2_sig[..]));
-        let hwcfg = 0x0001_0000u32;
+        let mut bufs = TestStage1Bufs::new();
+        let (pmu_sig, sec2_sig) = (make_lsf_sig(wpr_blob::FALCON_PMU), make_lsf_sig(wpr_blob::FALCON_SEC2));
+        let (desc, img) = ([0u8; 0x88], [0x55u8; 512]);
+        let fb = Some((&desc[..], &img[..], &sec2_sig[..]));
+        let hw = 0x0001_0000u32;
 
-        // 1. Runtime pack with ZERO GP106 client records cleanly falls back to valid 3-client SEC2.
+        // 1. Runtime pack with zero GP106 client records falls back cleanly to 3-client SEC2.
         let unrelated_bytes = make_test_pack(&[(0x2001, gp106_acr::BUNDLE, 0x23)]);
-        let unrelated_pack = Pack::parse(&unrelated_bytes).unwrap();
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&unrelated_pack),
-                hwcfg,
-                hwcfg,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Ok(Some(false))
-        );
+        let unrelated = Pack::parse(&unrelated_bytes).unwrap();
+        let (ws, cu) = bufs.parts();
+        assert_eq!(resolve_stage1_clients_into(Some(&unrelated), hw, hw, fb, ws, cu), Ok(Some(false)));
 
-        // 2. Partial GP106 client set in runtime pack propagates `-EINVAL` (no 3-client downgrade).
-        let partial_bytes = make_test_pack_with_payloads(&[
+        // 2-4b. Partial set, wrong PMU falcon ID, truncated SEC2 loader, empty PMU/SEC2 images -> `-EINVAL`.
+        let partial = make_test_pack_with_payloads(&[
             (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
             (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
         ]);
-        let partial_pack = Pack::parse(&partial_bytes).unwrap();
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&partial_pack),
-                hwcfg,
-                hwcfg,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
+        let bad_packs = [
+            partial,
+            make_6rec_pack((&sec2_sig, &desc, &img), (&sec2_sig, &desc, &img)),
+            make_6rec_pack((&pmu_sig, &desc, &img), (&sec2_sig, &[0u8; 8], &img)),
+            make_6rec_pack((&pmu_sig, &desc, &[]), (&sec2_sig, &desc, &img)),
+            make_6rec_pack((&pmu_sig, &desc, &img), (&sec2_sig, &desc, &[])),
+        ];
+        for raw in &bad_packs {
+            let p = Pack::parse(raw).unwrap();
+            let (ws, cu) = bufs.parts();
+            assert_eq!(resolve_stage1_clients_into(Some(&p), hw, hw, fb, ws, cu), Err(-22));
+        }
 
-        // 3. Packed PMU signature carrying wrong falcon ID propagates `-EINVAL` (no downgrade).
-        let wrong_sig_bytes = make_test_pack_with_payloads(&[
-            (gp106_wpr::PMU_SIGNATURE, 0, 0, &sec2_sig),
-            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
-            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
-            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
-        ]);
-        let wrong_sig_pack = Pack::parse(&wrong_sig_bytes).unwrap();
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&wrong_sig_pack),
-                hwcfg,
-                hwcfg,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
+        // 5. Valid 6-record pack with zero PMU or SEC2 DMEM HWCFG propagates `-EIO`.
+        let valid_6 = make_6rec_pack((&pmu_sig, &desc, &img), (&sec2_sig, &desc, &img));
+        let valid_p = Pack::parse(&valid_6).unwrap();
+        for (pmu_hw, sec2_hw) in [(0, hw), (hw, 0)] {
+            let (ws, cu) = bufs.parts();
+            assert_eq!(resolve_stage1_clients_into(Some(&valid_p), pmu_hw, sec2_hw, fb, ws, cu), Err(-5));
+        }
 
-        // 4. Packed SEC2 loader truncated/malformed propagates `-EINVAL` (no downgrade).
-        let bad_ldr_bytes = make_test_pack_with_payloads(&[
-            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
-            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
-            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
-            (gp106_wpr::SEC2_LOADER, 0, 0, &[0u8; 8]),
-            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
-        ]);
-        let bad_ldr_pack = Pack::parse(&bad_ldr_bytes).unwrap();
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&bad_ldr_pack),
-                hwcfg,
-                hwcfg,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
-
-        // 4b. Zero-size packed PMU or SEC2 image propagates `-EINVAL` during preflight
-        // before any scrub or WPR1 unload can run.
-        let empty_pmu_img_bytes = make_test_pack_with_payloads(&[
-            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
-            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::PMU_IMAGE, 0, 0, &[]),
-            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
-            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
-        ]);
-        let empty_pmu_img_pack = Pack::parse(&empty_pmu_img_bytes).unwrap();
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&empty_pmu_img_pack),
-                hwcfg,
-                hwcfg,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
-        let empty_sec2_img_bytes = make_test_pack_with_payloads(&[
-            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
-            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
-            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
-            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::SEC2_IMAGE, 0, 0, &[]),
-        ]);
-        let empty_sec2_img_pack = Pack::parse(&empty_sec2_img_bytes).unwrap();
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&empty_sec2_img_pack),
-                hwcfg,
-                hwcfg,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
-
-        // 5. Populated 6-record runtime pack with zero/insufficient PMU or SEC2 DMEM HWCFG
-        // propagates `-EIO` instead of dropping PMU and downgrading to 3-client SEC2.
-        let valid_6_bytes = make_test_pack_with_payloads(&[
-            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
-            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
-            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
-            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
-            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
-        ]);
-        let valid_6_pack = Pack::parse(&valid_6_bytes).unwrap();
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&valid_6_pack),
-                0,
-                hwcfg,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Err(-5)
-        );
-        assert_eq!(
-            resolve_stage1_clients_into(
-                Some(&valid_6_pack),
-                hwcfg,
-                0,
-                valid_fb,
-                ws,
-                clients_uninit,
-            ),
-            Err(-5)
-        );
-
-        // 6. Malformed standalone SEC2 fallback files propagate `-EINVAL` instead of `Ok(None)`.
-        assert_eq!(
-            resolve_stage1_clients_into(
-                None,
-                hwcfg,
-                hwcfg,
-                Some((&valid_desc[..], &valid_img[..], &[0u8; 16])),
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
-        assert_eq!(
-            resolve_stage1_clients_into(
-                None,
-                hwcfg,
-                hwcfg,
-                Some((&valid_desc[..], &valid_img[..], &pmu_sig[..])),
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
-        assert_eq!(
-            resolve_stage1_clients_into(
-                None,
-                hwcfg,
-                hwcfg,
-                Some((&[0u8; 8], &valid_img[..], &sec2_sig[..])),
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
-        assert_eq!(
-            resolve_stage1_clients_into(
-                None,
-                hwcfg,
-                hwcfg,
-                Some((&valid_desc[..], &[], &sec2_sig[..])),
-                ws,
-                clients_uninit,
-            ),
-            Err(-22)
-        );
+        // 6. Malformed standalone SEC2 fallback files propagate `-EINVAL`.
+        for bad_fb in [
+            (&desc[..], &img[..], &[0u8; 16][..]),
+            (&desc[..], &img[..], &pmu_sig[..]),
+            (&[0u8; 8][..], &img[..], &sec2_sig[..]),
+            (&desc[..], &[][..], &sec2_sig[..]),
+        ] {
+            let (ws, cu) = bufs.parts();
+            assert_eq!(resolve_stage1_clients_into(None, hw, hw, Some(bad_fb), ws, cu), Err(-22));
+        }
     }
 }
