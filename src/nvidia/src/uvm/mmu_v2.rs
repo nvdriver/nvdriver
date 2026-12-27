@@ -431,7 +431,7 @@ mod tests {
         for body in [
             map,
             bridge
-                .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+                .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes_v2(")
                 .unwrap()
                 .1
                 .split_once("#[unsafe(no_mangle)]")
@@ -462,7 +462,7 @@ mod tests {
             .unwrap()
             .0;
         let ptes = bridge
-            .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes(")
+            .split_once("fn nv_rs_uvm_iface_get_external_alloc_ptes_v2(")
             .unwrap()
             .1
             .split_once("#[unsafe(no_mangle)]")
@@ -1012,8 +1012,50 @@ mod tests {
             "pub(crate) fn ga10x_flush_all(",
         ] {
             let flush = body(route, f);
-            let drain = flush.find("fb_flush()").unwrap();
-            assert!(drain < flush.find("tlb_invalidate").unwrap(), "{f}");
+            assert!(
+                flush.contains("ga10x_flush_by(gpu, ") || flush.contains(".flush_within(0, "),
+                "{f}"
+            );
+        }
+        assert!(
+            body(route, "fn ga10x_flush_by(").contains("g.flush_within(0, membar, retry).is_ok()")
+        );
+        assert!(body(route, "fn pre_unmap_memory_dma(")
+            .contains("if let Err(st) = sync_dma_vas(g, unmap.root) {"));
+        // HMM's downgrade: with the membar, and also while the GPU's teardown evicts its device pages
+        let node = include_str!("../../kernel/uvm_node.rs");
+        let hmm = body(
+            node,
+            "pub unsafe extern \"C\" fn nv_rs_uvm_hmm_tlb_invalidate(",
+        );
+        assert!(hmm.contains("ga10x::get_hmm(gpu_id)"));
+        assert!(hmm.contains("fb_flush_within(false).is_ok() & g.mem.tlb_invalidate(0)"));
+        let mem = include_str!("../../kernel/ga10x_mem.rs");
+        let flush = body(mem, "pub(crate) fn flush_within(");
+        assert!(
+            flush.find("fb_flush_within(retry)").unwrap()
+                < flush
+                    .find("tlb_invalidate_within(pdb, membar, retry)")
+                    .unwrap()
+        );
+        // a failed BAR1 window, and a failed dynamic one below the client heap: the tables go back only after a
+        // completed flush
+        let window = body(mem, "pub(crate) fn bar1_identity(");
+        for (failed, flushed) in [
+            (
+                "if let Err((e, rollback)) = r {",
+                "if g.mem.flush_vram_writes().is_ok() && rollback.is_ok() {",
+            ),
+            (
+                ".restore_bar1_root(",
+                "if dyn_torn && g.mem.flush_vram_writes().is_ok() {",
+            ),
+        ] {
+            let arm = &window[window.find(failed).unwrap()..];
+            assert!(
+                arm.find(flushed).unwrap() < arm.find("g.mem.free(").unwrap(),
+                "{failed}"
+            );
         }
         // a timed out flush keeps managed backing pending (uvm_node::managed_tlb_flushed)
         let rmapi = include_str!("../../kernel/rmapi_node.rs");

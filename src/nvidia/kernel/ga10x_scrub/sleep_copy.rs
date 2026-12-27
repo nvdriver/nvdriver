@@ -256,7 +256,7 @@ fn restore_kernel_side(g: &mut Ga10xGpu, area: &mut SleepBuffer) -> Result<u64, 
         pages += 1;
         from = page + 0x1000;
     }
-    g.mem.fb_flush()?;
+    g.mem.fb_flush_within(false)?;
     g.mem.tlb_invalidate(0)?;
     let mut bar1 = None;
     from = floor;
@@ -266,7 +266,7 @@ fn restore_kernel_side(g: &mut Ga10xGpu, area: &mut SleepBuffer) -> Result<u64, 
             g.mem.wr32_words(page, words);
         }
         if bar1.is_none() {
-            g.mem.fb_flush()?;
+            g.mem.fb_flush_within(false)?;
             let mut arrived = g.mem.pt_window().is_some();
             for (i, &word) in words.iter().enumerate() {
                 arrived &= g.mem.try_rd32(page + 4 * i as u64)? == word;
@@ -279,7 +279,7 @@ fn restore_kernel_side(g: &mut Ga10xGpu, area: &mut SleepBuffer) -> Result<u64, 
         pages += 1;
         from = page + 0x1000;
     }
-    g.mem.fb_flush()?;
+    g.mem.fb_flush_within(false)?;
     ga10x_gsp::note(g.pci, b"sleep: kernel side through BAR1 (1 yes, 0 no)\0", u64::from(bar1 == Some(true)), 0, 0, 0);
     Ok(pages)
 }

@@ -300,6 +300,8 @@ struct nv_rs_rmapi_dma_map {
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
+    bool abandoned;
+    bool gpu_removed;
     bool needs_sync;
     bool sg_sync_verified;
     unsigned long mapped_min_pfn;

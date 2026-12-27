@@ -884,6 +884,10 @@ pub struct DmaMapRecord {
     /// second bounced mapping), so CPU sync on reads cannot copy a stale bounce buffer
     /// over newer writes from another GPU.
     pub needs_sync: bool,
+    /// `true` once the owning allocation's pages were abandoned on L2 flush timeout:
+    /// kept in the ledger so alias admission scans still see the installed mapping,
+    /// while device teardown skips unmapping/freeing it.
+    pub abandoned: bool,
 }
 
 /// Failure reason returned by [`DmaMapLedger::insert_with_sync`].
@@ -1009,34 +1013,24 @@ impl DmaMapLedger {
         true
     }
 
-    pub fn insert_with_sync(
+    fn insert_record(
         slots: &mut [Option<DmaMapRecord>],
-        alloc_ptr: usize,
-        gpu_id: u32,
-        dev_ptr: usize,
-        dm_ptr: usize,
-        needs_sync: bool,
+        record: DmaMapRecord,
     ) -> Result<(), DmaMapInsertError> {
-        if alloc_ptr == 0 || dev_ptr == 0 || dm_ptr == 0 {
+        if record.alloc_ptr == 0 || record.dev_ptr == 0 || record.dm_ptr == 0 {
             return Err(DmaMapInsertError::Invalid);
         }
-        for i in Self::probe(slots.len(), alloc_ptr) {
+        for i in Self::probe(slots.len(), record.alloc_ptr) {
             match slots[i] {
                 None => {
-                    slots[i] = Some(DmaMapRecord {
-                        alloc_ptr,
-                        gpu_id,
-                        dev_ptr,
-                        dm_ptr,
-                        needs_sync,
-                    });
+                    slots[i] = Some(record);
                     return Ok(());
                 }
-                Some(rec) if rec.alloc_ptr == alloc_ptr => {
-                    if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                Some(rec) if rec.alloc_ptr == record.alloc_ptr => {
+                    if rec.gpu_id == record.gpu_id && rec.dev_ptr == record.dev_ptr {
                         return Err(DmaMapInsertError::Duplicate);
                     }
-                    if needs_sync || rec.needs_sync {
+                    if record.needs_sync || rec.needs_sync {
                         return Err(DmaMapInsertError::Conflict);
                     }
                 }
@@ -1046,9 +1040,30 @@ impl DmaMapLedger {
         Err(DmaMapInsertError::Full)
     }
 
+    pub fn insert_with_sync(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+        gpu_id: u32,
+        dev_ptr: usize,
+        dm_ptr: usize,
+        needs_sync: bool,
+    ) -> Result<(), DmaMapInsertError> {
+        Self::insert_record(
+            slots,
+            DmaMapRecord {
+                alloc_ptr,
+                gpu_id,
+                dev_ptr,
+                dm_ptr,
+                needs_sync,
+                abandoned: false,
+            },
+        )
+    }
+
     /// Marks an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)` as `needs_sync = true`,
     /// returning `Some(true)` if transitioned `false -> true`, `Some(false)` if already
-    /// `needs_sync == true`, or `None` if absent or another DMA mapping is registered on
+    /// `needs_sync == true`, or `None` if absent, abandoned, or another DMA mapping is registered on
     /// `alloc_ptr` (leaving the record unchanged).
     pub fn mark_needs_sync_checked(
         slots: &mut [Option<DmaMapRecord>],
@@ -1065,7 +1080,7 @@ impl DmaMapLedger {
                 break;
             };
             if rec.alloc_ptr == alloc_ptr {
-                if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                if rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr && !rec.abandoned {
                     target = Some(i);
                 } else {
                     return None;
@@ -1096,7 +1111,7 @@ impl DmaMapLedger {
 
     /// Clears `needs_sync` on an already-registered mapping `(alloc_ptr, gpu_id, dev_ptr)`,
     /// returning `Some(true)` if transitioned `true -> false`, `Some(false)` if already
-    /// `needs_sync == false`, or `None` if absent. Used to unwind a failed batch that promoted
+    /// `needs_sync == false`, or `None` if absent or abandoned. Used to unwind a failed batch that promoted
     /// a pre-existing DMA record before failing on a later page.
     pub fn clear_needs_sync_checked(
         slots: &mut [Option<DmaMapRecord>],
@@ -1112,6 +1127,9 @@ impl DmaMapLedger {
                 break;
             };
             if rec.alloc_ptr == alloc_ptr && rec.gpu_id == gpu_id && rec.dev_ptr == dev_ptr {
+                if rec.abandoned {
+                    return None;
+                }
                 let transitioned = rec.needs_sync;
                 rec.needs_sync = false;
                 return Some(transitioned);
@@ -1144,17 +1162,9 @@ impl DmaMapLedger {
 
     /// Moves every record of `old` into the empty table `new`. `false` if `new` is too small.
     pub fn rehash(old: &[Option<DmaMapRecord>], new: &mut [Option<DmaMapRecord>]) -> bool {
-        old.iter().flatten().all(|r| {
-            Self::insert_with_sync(
-                new,
-                r.alloc_ptr,
-                r.gpu_id,
-                r.dev_ptr,
-                r.dm_ptr,
-                r.needs_sync,
-            )
-            .is_ok()
-        })
+        old.iter()
+            .flatten()
+            .all(|r| Self::insert_record(new, *r).is_ok())
     }
 
     /// Empties slot `hole`, returning its removed record, and moves later records of its probe
@@ -1212,7 +1222,7 @@ impl DmaMapLedger {
             return None;
         }
         while *cursor < slots.len() {
-            if slots[*cursor].is_some_and(|rec| rec.dev_ptr == dev_ptr) {
+            if slots[*cursor].is_some_and(|rec| rec.dev_ptr == dev_ptr && !rec.abandoned) {
                 return Self::remove_at_record(slots, *cursor);
             }
             *cursor += 1;
@@ -1227,6 +1237,31 @@ impl DmaMapLedger {
     ) -> Option<DmaMapRecord> {
         let mut cursor = 0;
         Self::pop_for_retirement(slots, dev_ptr, &mut cursor)
+    }
+
+    /// Marks every DMA map attached to `alloc_ptr` as abandoned so alias admission
+    /// checks continue to see the installed mapping while device teardown skips it.
+    /// Returns how many records it marked and how many of those had `needs_sync`.
+    pub fn mark_abandoned_for_alloc(
+        slots: &mut [Option<DmaMapRecord>],
+        alloc_ptr: usize,
+    ) -> (usize, usize) {
+        if alloc_ptr == 0 || slots.is_empty() {
+            return (0, 0);
+        }
+        let (mut count, mut needs_sync) = (0usize, 0usize);
+        for i in Self::probe(slots.len(), alloc_ptr) {
+            match &mut slots[i] {
+                None => break,
+                Some(rec) if rec.alloc_ptr == alloc_ptr && !rec.abandoned => {
+                    rec.abandoned = true;
+                    count += 1;
+                    needs_sync += usize::from(rec.needs_sync);
+                }
+                Some(_) => {}
+            }
+        }
+        (count, needs_sync)
     }
 
     /// Linear in the slot count; it runs only when a device goes away.
@@ -1302,6 +1337,40 @@ mod tests {
         // The combined ceiling still bounds it: 26 GiB more does not fit.
         let mut ledger = charged;
         assert!(!ledger.reserve((26 << 30) >> 12, false, true, POOL, TOTAL, TOTAL));
+    }
+
+    #[test]
+    fn dma_map_rehash_preserves_abandoned_across_teardown() {
+        let mut old = [None; 4];
+        assert!(DmaMapLedger::insert_with_sync(&mut old, 0x1000, 0, 0x2000, 0x3000, true).is_ok());
+        assert_eq!(
+            DmaMapLedger::mark_abandoned_for_alloc(&mut old, 0x1000),
+            (1, 1)
+        );
+        assert_eq!(
+            DmaMapLedger::mark_abandoned_for_alloc(&mut old, 0x1000),
+            (0, 0)
+        );
+        assert_eq!(
+            DmaMapLedger::mark_needs_sync_checked(&mut old, 0x1000, 0, 0x2000),
+            None
+        );
+        assert_eq!(
+            DmaMapLedger::clear_needs_sync_checked(&mut old, 0x1000, 0, 0x2000),
+            None
+        );
+
+        let mut grown = [None; 8];
+        assert!(DmaMapLedger::rehash(&old, &mut grown));
+        assert!(grown
+            .iter()
+            .flatten()
+            .any(|r| r.alloc_ptr == 0x1000 && r.abandoned));
+        assert_eq!(DmaMapLedger::pop_for_dev(&mut grown, 0x2000), 0);
+        assert!(grown
+            .iter()
+            .flatten()
+            .any(|r| r.alloc_ptr == 0x1000 && r.abandoned));
     }
 
     #[test]
