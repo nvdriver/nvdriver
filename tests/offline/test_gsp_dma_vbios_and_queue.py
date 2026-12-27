@@ -646,11 +646,13 @@ static void test_gsp_read_vbios(void)
     prom_write_u16(npde_short + 4, 0x0101U);
     prom_write_u16(npde_short + 6, 0x000aU); /* len <= 0x0a */
     prom_write_u16(npde_short + 8, 1U);      /* npde_sub=1 < img_blocks=2 -> clears last_img */
-    write_pcir_image(0x3200, 0xaa55U, 0x40U, 0x52494350U, 0x18U, 1, 0x80U);
+    write_pcir_image(0x3200, 0xaa55U, 0x40U, 0x52494350U, 0x18U, 2, 0x80U);
+    prom_write_u32(0x3200 + 1020, 0xcafebabeU);
 
     assert(nv_rs_gsp_read_vbios(&pci, dst, sizeof(dst), &out_bytes) == 0);
-    assert(out_bytes == 1024);
+    assert(out_bytes == 1536);
     assert(dst[0] == 0x77 && dst[1] == 0xbb);
+    assert(dst[512 + 1020] == 0xbe && dst[512 + 1023] == 0xca);
 
     /* 4. Invalid PROM falls back to PCI Expansion ROM BAR when present, and returns error when absent. */
     memset(mock_prom, 0xff, 64);
