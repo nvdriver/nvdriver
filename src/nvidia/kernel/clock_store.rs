@@ -1155,17 +1155,9 @@ mod tests {
         // SAFETY: Restores process context.
         unsafe { fixture_event_process(true) };
 
-        // Removing the GPU rejects inspect() and initialize() with Transport(-19).
-        gv100.mark_removed();
-        assert_eq!(
-            store.inspect(|m| m.load(bus_id.get() + 0x664, 32)),
-            Err(Error::Transport(-19))
-        );
-        // SAFETY: Exercises removed-GPU guard on initialize().
-        assert_eq!(unsafe { store.initialize() }, Err(Error::Transport(-19)));
-
-        // Close retry: failing the first buffer free still drops providers exactly once,
-        // rejects further inspect/initialize with -19, and retry frees all remaining allocations.
+        // Close retry on a live GPU: failing the first buffer free still drops providers
+        // exactly once, rejects further inspect/initialize with -19 (proving the
+        // providers_dropped guard independently of GPU removal), and retry frees all buffers.
         // SAFETY: Injects one failure in `nv_rs_clock_store_free`.
         unsafe { fixture_fault_cpu_fail_free(1) };
         assert!(store.close().is_err());
@@ -1176,9 +1168,46 @@ mod tests {
             store.inspect(|m| m.load(bus_id.get() + 0x664, 32)),
             Err(Error::Transport(-19))
         );
+        // SAFETY: Exercises providers_dropped guard on initialize() while GPU is still live.
+        assert_eq!(unsafe { store.initialize() }, Err(Error::Transport(-19)));
         assert_eq!(store.close(), Ok(()));
         assert_eq!(drops_ok.load(Ordering::Relaxed), 1);
         assert_eq!(store.close(), Ok(()));
+        // SAFETY: Confirms zero leaked CPU allocations.
+        assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
+
+        // Removing the GPU independently rejects inspect() and initialize() with Transport(-19).
+        let drops_removed = Arc::new(AtomicUsize::new(0));
+        // SAFETY: Valid mock GV100 lease and matching regions/facts.
+        let mut removed_store = match unsafe {
+            ClockStore::adopt_typed(
+                gv100.lease(),
+                make_provider(Some(gv100.lease()), &drops_removed),
+                &regions,
+                small_capacity(),
+                default_args(),
+                &facts,
+            )
+        } {
+            Ok(store) => store,
+            Err(mut f) => {
+                let err = f.error;
+                let _ = f.store.close();
+                panic!("adopt_typed failed: {err}");
+            }
+        };
+        gv100.mark_removed();
+        assert_eq!(
+            removed_store.inspect(|m| m.load(bus_id.get() + 0x664, 32)),
+            Err(Error::Transport(-19))
+        );
+        // SAFETY: Exercises removed-GPU guard on initialize().
+        assert_eq!(
+            unsafe { removed_store.initialize() },
+            Err(Error::Transport(-19))
+        );
+        assert_eq!(removed_store.close(), Ok(()));
+        assert_eq!(drops_removed.load(Ordering::Relaxed), 1);
         // SAFETY: Confirms zero leaked CPU allocations.
         assert_eq!(unsafe { fixture_fault_cpu_live() }, 0);
     }
