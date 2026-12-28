@@ -4449,6 +4449,7 @@ Existing entries keep their original numbers.
   `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
   writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
   accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
+  Stock reads `0x400100` and clears bit 6 (`_nv032696rm`, `0x65c86a–0x65c89c`). We retry PRI once and hold PGRAPH masked until a checked zero.
   A checked initial drain and a later poll rearm use the remaining active mask, so quarantining PFIFO preserves PGRAPH.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`

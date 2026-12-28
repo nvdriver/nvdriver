@@ -13900,7 +13900,7 @@ unsafe fn rc_recover_fault_inner(
             // Initial/recovery binding or arming failed transiently while no live IRQ
             // handle was bound: schedule a bounded delayed retry so deferred servicing
             // re-runs `arm_pgraph_irq_capturing` to complete binding and arming.
-            crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
+            crate::rmapi_engine::defer_irq_arm_retry(gpu_id, pci_for_note);
         }
         if stale {
             if !stale_out.is_null() {
@@ -14287,10 +14287,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 // frees while a full local 8-entry batch resumes cleanly after flushing.
                 crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, None);
             }
-            crate::rmapi_engine::PfifoPollOutcome::RetryableIoError => {
-                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
-            }
-            crate::rmapi_engine::PfifoPollOutcome::Complete => {}
+            _ => {}
         }
         if !refresh_ok {
             if irq_quiesced {
@@ -14302,9 +14299,14 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             }
             // Requeue the deferred rebuild, schedule a bounded delayed retry if no GR reset
             // will provide a wakeup, and skip rearming until PMC mask verification succeeds.
-            crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
+            crate::rmapi_engine::defer_irq_arm_retry(gpu_id, pci_for_note);
         } else if irq_quiesced {
             crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+        }
+        if poll_outcome == crate::rmapi_engine::PfifoPollOutcome::RetryableIoError
+            && refresh_ok && !crate::rmapi_engine::irq_refresh_owed(gpu_id)
+        {
+            crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
         }
     }
 }
