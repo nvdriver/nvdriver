@@ -3534,6 +3534,18 @@ impl Ga10xGpu {
         true
     }
 
+    fn poll_power_policy(&self) -> Option<u8> {
+        (self.hwmon_disc.pwr_pol_limit_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
+            .then_some(self.hwmon_pwr_policy_idx)
+    }
+
+    /// Mirror the same semantic policy as the hwmon poll. Before its first successful
+    /// limit probe only the boot TGP is verified. GET_INFO alone supplies just a hint.
+    pub(crate) fn hwmon_power_policy(&self) -> Option<u8> {
+        self.poll_power_policy()
+            .or(self.pwr_tgp_valid.then_some(self.pwr_tgp_policy_idx))
+    }
+
     /// Records discovered GPU edge, hotspot, and VRAM thermal channels from `0x2080_853a`.
     pub(crate) fn record_hwmon_therm_map(
         &mut self,
@@ -4088,8 +4100,7 @@ impl Ga10xGpu {
         }
         let mut dedicated_applied = false;
         'post_pmgr: {
-            if self.hwmon_disc.pwr_pol_limit_state == ht::PROBE_READY {
-                let idx = self.hwmon_pwr_policy_idx;
+            if let Some(idx) = self.poll_power_policy() {
                 match self.scratch_subdev_control_status(
                     ht::CMD_PMGR_PWR_POLICY_LIMIT_GET,
                     ht::LEN_PMGR_PWR_POLICY_LIMIT_GET,
@@ -5472,6 +5483,7 @@ impl Ga10xGpu {
             (0, 0)
         };
 
+        // SAFETY: The caller holds the RM API node lock throughout this poll.
         unsafe {
             crate::rmapi_node::ga10x_publish_telemetry(
                 self.gpu_id,
@@ -5482,6 +5494,7 @@ impl Ga10xGpu {
                 gpu_util,
                 mem_util,
                 power_cap_mw,
+                self.hwmon_power_policy() == Some(self.pwr_tgp_policy_idx),
                 temp_max_c,
                 temp_crit_c,
             );
@@ -8391,6 +8404,26 @@ mod tests {
             volt_rail_state: ht::PROBE_UNSUPPORTED,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn hwmon_power_policy_prefers_confirmed_limit() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc.pwr_pol_info_state = ht::PROBE_READY;
+                g.hwmon_pwr_policy_hint = 1;
+                assert_eq!(g.hwmon_power_policy(), None);
+                g.pwr_tgp_policy_idx = 8;
+                g.pwr_tgp_valid = true;
+                assert_eq!(g.hwmon_power_policy(), Some(8));
+                g.hwmon_pwr_policy_idx = 3;
+                g.hwmon_disc.pwr_pol_limit_state = ht::PROBE_READY;
+                assert_eq!(g.hwmon_power_policy(), Some(3));
+            });
+        });
     }
 
     #[test]

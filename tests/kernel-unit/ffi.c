@@ -709,9 +709,12 @@ int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32
     }
     return 0;
 }
+static u32 last_hwmon_cap_mw;
+u32 nv_rs_test_last_hwmon_cap_mw(void) { return last_hwmon_cap_mw; }
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
-    (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+    (void)gpu_id; (void)temp_max_c; (void)temp_crit_c;
+    last_hwmon_cap_mw = power_cap_mw;
 }
 struct nv_rs_hwmon_sample_head {
     u32 valid_mask;

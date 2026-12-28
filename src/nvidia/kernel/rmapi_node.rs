@@ -79,6 +79,8 @@ unsafe extern "C" {
     fn nv_rs_version_lock();
     #[cfg(not(test))]
     fn nv_rs_version_unlock();
+    #[cfg(test)]
+    pub(crate) fn fixture_hwmon_update_sample_calls() -> u32;
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
@@ -267,6 +269,8 @@ unsafe extern "C" {
     );
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_last_power_cap_mw() -> u32;
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_last_hwmon_cap_mw() -> u32;
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_rom_acpi_image_set(img: *const u8);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -984,6 +988,15 @@ fn handle_host_nvpcf_013b(
     st
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_hwmon_sample(
+    gpu_id: u32,
+    sample: &nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) {
+    // SAFETY: The adapter copies the live repr(C) sample synchronously and checks the GPU slot.
+    unsafe { nv_rs_hwmon_update_sample(gpu_id, sample) };
+}
+
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
 /// The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
@@ -998,16 +1011,18 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     gpu_util_pct: Option<u32>,
     mem_util_pct: Option<u32>,
     power_cap_mw: u32,
+    mirror_boot_cap: bool,
     temp_max_c: u32,
     temp_crit_c: u32,
 ) {
     if power_cap_mw != 0 {
         publish_gsp_power_cap_mw(gpu_id, power_cap_mw);
     }
-    // GSP telemetry updates live samples; GSP memory-clock validity stays Unread.
+    // Procfs follows the boot TGP even when hwmon discovered a different policy.
+    let power_cap_mw = if mirror_boot_cap { power_cap_mw } else { 0 };
+    // SAFETY: The caller holds the node lock. The adapters copy all readings synchronously.
     unsafe {
         if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
-            #[cfg(not(test))]
             nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
         }
         let sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -8000,7 +8015,6 @@ fn gp102_hwmon_poll_admits_all_gp102_boards_including_p40_and_fails_closed() {
         fn fixture_mmio_set(offset: u64, value: u32);
         fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
         fn fixture_hwmon_update_sample_reset();
-        fn fixture_hwmon_update_sample_calls() -> u32;
         fn fixture_hwmon_update_sample_last(
             gpu_id: *mut u32,
             valid_mask: *mut u32,
@@ -14919,11 +14933,20 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
     );
 
     // The cap GSP-RM reports replaces the default; a poll that read no cap keeps the last one.
-    for (reported, expected) in [(200_000, 200_000), (0, 200_000)] {
-        // SAFETY: the test holds the engine pool lock and is the only user of the node.
+    // A different hwmon policy leaves the boot reading in procfs only. Its thermal
+    // update still reaches the adapter, with zero meaning leave power1_cap alone.
+    for (reported, mirror, expected, hwmon) in [
+        (200_000, true, 200_000, 200_000),
+        (195_000, false, 195_000, 0),
+        (0, true, 195_000, 0),
+    ] {
+        // SAFETY: the test holds the engine pool lock and is the only user of the node and fixture.
         unsafe {
-            ga10x_publish_telemetry(gpu_id, None, None, None, None, None, None, reported, 0, 0)
-        };
+            ga10x_publish_telemetry(
+                gpu_id, None, None, None, None, None, None, reported, mirror, 91, 0,
+            );
+            assert_eq!(nv_rs_test_last_hwmon_cap_mw(), hwmon);
+        }
         assert_eq!(published_cap(), expected);
     }
 
