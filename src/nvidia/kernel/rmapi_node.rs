@@ -3348,11 +3348,20 @@ pub(crate) unsafe fn on_gsp_direct_interleave_unknown(
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr)
-                .gpu_nice
-                .invalidate_tsg_by_obj(client, handle, attempted);
+            invalidate_interleave_snapshot(&mut (*ptr).gpu_nice, client, handle, attempted);
         }
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn invalidate_interleave_snapshot(
+    table: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    client: u32,
+    handle: u32,
+    attempted: Option<nv_rs_core::gpu_nice::InterleaveLevel>,
+) {
+    table.invalidate_tsg_by_obj(client, handle, attempted);
+    invalidate_gpu_nice_snapshot();
 }
 
 /// Reconciles tracked TSG policy after a successful direct `SET_TIMESLICE` GSP RPC.
@@ -18907,6 +18916,21 @@ pub(crate) unsafe fn finish_mapped(moved: &nv_rs_core::rmapi::gpu::MappedMove) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_gpu_nice_control(escape: u32, top: &[u8]) -> bool {
+    let refresh = escape == nv_rs_core::rmapi::escape::RM_CONTROL
+        && top.len() >= 12
+        && matches!(
+            nv_rs_core::le::idx::u32(top, 8),
+            0xa06c_0101 | 0xa06f_0103 | 0xa06c_0107 | 0xa06f_0109
+        );
+    if refresh {
+        // The caller's nice can revert to the cached value before the next tick.
+        invalidate_gpu_nice_snapshot();
+    }
+    refresh
+}
+
 /// [`nv_rs_rmapi_execute`] once.
 unsafe fn execute(
     node: *mut Node,
@@ -18980,13 +19004,7 @@ unsafe fn execute(
         #[cfg(not(nv_rs_edu_guest))]
         {
             // Apply renice before allocation, channel scheduling or interleave changes.
-            let sync_control = escape == nv_rs_core::rmapi::escape::RM_CONTROL
-                && top.len() >= 12
-                && matches!(
-                    nv_rs_core::le::idx::u32(top, 8),
-                    0xa06f_0103 | 0xa06c_0107 | 0xa06f_0109
-                );
-            if escape == 0x2b || sync_control {
+            if escape == 0x2b || refresh_gpu_nice_control(escape, top) {
                 let pid = nv_rs_current_tgid();
                 let start_time = nv_rs_current_start_time();
                 let uid = nv_rs_current_uid();
@@ -24532,7 +24550,7 @@ fn on_gsp_gpu_teardown_invalidates_gpu_nice_snapshot() {
     // SAFETY: `node.node` is initialized and owned exclusively under `_pool`.
     unsafe {
         let tbl = &mut (*node.node).gpu_nice;
-        assert!(tbl
+        let pol = tbl
             .register_tsg(
                 4242,
                 9001,
@@ -24546,9 +24564,26 @@ fn on_gsp_gpu_teardown_invalidates_gpu_nice_snapshot() {
                 0x200,
                 1,
             )
-            .is_some());
+            .unwrap();
         assert!(nv_rs_gpu_nice_has_tracked(node.node));
         assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 0);
+
+        let mut top = [0u8; 32];
+        let control = nv_rs_core::rmapi::escape::RM_CONTROL;
+        assert!(!refresh_gpu_nice_control(control, &top[..11]));
+        assert!(!refresh_gpu_nice_control(control, &top));
+        for cmd in [0xa06c_0101, 0xa06f_0103, 0xa06c_0107, 0xa06f_0109] {
+            nv_rs_core::le::idx::put_u32(&mut top, 8, cmd);
+            assert!(refresh_gpu_nice_control(control, &top));
+        }
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 4);
+        let tbl = &mut (*node.node).gpu_nice;
+        tbl.confirm_tsg_applied(0xc1d0_0001, 0x100, pol);
+        assert!(!tbl.has_pending_work());
+        invalidate_interleave_snapshot(tbl, 0xc1d0_0001, 0x100, None);
+        assert!(tbl.has_pending_work());
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 5);
+        nv_rs_test_gpu_nice_snapshot_invalidations_reset();
 
         on_gsp_gpu_teardown(gpu_id, true);
 

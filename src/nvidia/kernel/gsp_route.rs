@@ -4989,7 +4989,12 @@ pub(crate) fn pre_for_file(
                 wr(top, 28, 0);
             } else {
                 if is_ga10x_ambiguous_staged(r) {
-                    node.gpu_nice.invalidate_tsg_by_obj(client, object, eff_lvl);
+                    crate::rmapi_node::invalidate_interleave_snapshot(
+                        &mut node.gpu_nice,
+                        client,
+                        object,
+                        eff_lvl,
+                    );
                 }
                 wr(top, 28, interleave_staged_error_status(table_nice, r));
             }

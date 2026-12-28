@@ -13679,8 +13679,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
 
         if (!nice_cmd && request.command == 0x2a && request.size >= 12) {
             u32 c = *(u32 *)(top + 8);
-            nice_cmd = (c == 0xa06c0103u || c == 0xa06c0105u || c == 0xa06c0107u ||
-                        c == 0xa06f0109u || c == 0x20801210u);
+            nice_cmd = (c == 0xa06c0103u || c == 0xa06c0105u || c == 0x20801210u);
         }
         if (nice_cmd)
             nv_rs_gpu_nice_bump_gen();

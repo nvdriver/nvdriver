@@ -7157,6 +7157,7 @@ mod tests {
 
         // Pending client-free verification keeps poller active until cleared and synced.
         tbl.mark_client_free_pending(0xc1d0_4001);
+        tbl.tsgs.iter_mut().find(|t| t.active).unwrap().needs_sync = false;
         assert!(tbl.has_pending_work());
         tbl.clear_tsg_free_pending(0xc1d0_4001, 0x10);
         let free_act = tbl.pop_next_sync();
