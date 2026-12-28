@@ -1503,6 +1503,11 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 }
 void nv_rs_nvlink_train_warn(u32 gpu_id, u32 link, u32 stage, u32 raw_status)
 {
+    if (stage == 16) {
+        pr_warn("nvidia_rs: GV100 NVLink link quarantined gpu=0x%08x:L%u last_stage=%u\n",
+                gpu_id, link, raw_status);
+        return;
+    }
     pr_warn("nvidia_rs: GV100 NVLink train warn gpu=0x%08x:L%u stage=%u raw=0x%08x\n",
             gpu_id, link, stage, raw_status);
 }

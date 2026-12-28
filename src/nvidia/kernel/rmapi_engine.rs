@@ -2281,6 +2281,9 @@ pub struct LiveEngine {
     pub nvlink_refclk_init_mask: u8,
     pub nvlink_phy_init_mask: u8,
     pub nvlink_tlc_init_mask: u8,
+    pub nvlink_fail_once_mask: u8,
+    pub nvlink_exhausted_mask: u8,
+    pub nvlink_last_peer_gpu: [u32; 6],
     pub nvlink_links: [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo; 6],
     /// MIG / SMC partition manager (`KMIGMGR`: disabled on GV100/Maxwell/Pascal, enabled on Ampere+).
     pub mig_mgr: KernelMigManager,
@@ -2520,6 +2523,9 @@ impl LiveEngine {
             nvlink_refclk_init_mask: 0,
             nvlink_phy_init_mask: 0,
             nvlink_tlc_init_mask: 0,
+            nvlink_fail_once_mask: 0,
+            nvlink_exhausted_mask: 0,
+            nvlink_last_peer_gpu: [0; 6],
             nvlink_links: [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo {
                 active: false,
                 remote_gpu_id: 0,
@@ -7818,6 +7824,7 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.ptop_copy = None;
+        self.clear_nvlink_state();
         #[cfg(not(nv_rs_edu_guest))]
         {
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
@@ -9494,23 +9501,7 @@ impl LiveEngine {
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
-        self.nvlink_ready = false;
-        self.nvlink_pll_init_mask = 0;
-        self.nvlink_refclk_init_mask = 0;
-        self.nvlink_phy_init_mask = 0;
-        self.nvlink_tlc_init_mask = 0;
-        for link in self.nvlink_links.iter_mut() {
-            unsafe {
-                core::ptr::write_volatile(
-                    link,
-                    nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo {
-                        active: false,
-                        remote_gpu_id: 0,
-                        remote_link: 0,
-                    },
-                );
-            }
-        }
+        self.clear_nvlink_state();
         if self.active && !self.pci.is_null() && !self.prepared_map_links.is_empty() {
             self.abort_prepared_map_links();
         }
@@ -10301,6 +10292,33 @@ impl LiveEngine {
         result
     }
 
+    fn clear_nvlink_state(&mut self) {
+        self.nvlink_ready = false;
+        self.nvlink_pll_init_mask = 0;
+        self.nvlink_refclk_init_mask = 0;
+        self.nvlink_phy_init_mask = 0;
+        self.nvlink_tlc_init_mask = 0;
+        self.nvlink_fail_once_mask = 0;
+        self.nvlink_exhausted_mask = 0;
+        for peer in self.nvlink_last_peer_gpu.iter_mut() {
+            // SAFETY: volatile zero avoids LLVM emitting a `memset` call in no_std kernel code.
+            unsafe { core::ptr::write_volatile(peer, 0) };
+        }
+        for link in self.nvlink_links.iter_mut() {
+            // SAFETY: volatile zero avoids LLVM emitting a `memset` call in no_std kernel code.
+            unsafe {
+                core::ptr::write_volatile(
+                    link,
+                    nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo {
+                        active: false,
+                        remote_gpu_id: 0,
+                        remote_link: 0,
+                    },
+                );
+            }
+        }
+    }
+
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
@@ -10326,6 +10344,7 @@ impl LiveEngine {
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.ptop_copy = None;
+        self.clear_nvlink_state();
         #[cfg(not(nv_rs_edu_guest))]
         {
             self.pci_generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
@@ -11291,6 +11310,24 @@ impl nv_rs_core::gpu::nvlink_gv100::NvlinkTrainDevice for LiveEngine {
     }
     fn set_tlc_init_mask(&mut self, mask: u8) {
         self.nvlink_tlc_init_mask = mask;
+    }
+    fn fail_once_mask(&self) -> u8 {
+        self.nvlink_fail_once_mask
+    }
+    fn set_fail_once_mask(&mut self, mask: u8) {
+        self.nvlink_fail_once_mask = mask;
+    }
+    fn exhausted_mask(&self) -> u8 {
+        self.nvlink_exhausted_mask
+    }
+    fn set_exhausted_mask(&mut self, mask: u8) {
+        self.nvlink_exhausted_mask = mask;
+    }
+    fn last_peer_gpu(&self, link: u8) -> u32 {
+        self.nvlink_last_peer_gpu[usize::from(link)]
+    }
+    fn set_last_peer_gpu(&mut self, link: u8, peer_gpu_id: u32) {
+        self.nvlink_last_peer_gpu[usize::from(link)] = peer_gpu_id;
     }
     fn links(&self) -> &[nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo; 6] {
         &self.nvlink_links
@@ -13275,6 +13312,9 @@ impl LiveEnginePool {
             .position(|e| (e.active || e.runtime_bar1_reserved) && e.gpu_id == gpu_id)
             .or_else(|| self.engines.iter().position(LiveEngine::available))
             .ok_or(-28)?;
+        if self.engines[slot].active && self.engines[slot].gpu_id == gpu_id {
+            nv_rs_core::gpu::nvlink_gv100::clear_peer_link_failures(&mut self.engines, gpu_id);
+        }
         self.engines[slot].activate(
             gpu_id,
             pci,
@@ -13416,17 +13456,7 @@ impl LiveEnginePool {
     #[inline(never)]
     pub fn deactivate_gpu(&mut self, gpu_id: u32) -> bool {
         let mut all_clean = true;
-        for eng in self.engines.iter_mut() {
-            if eng.active && eng.gpu_id != gpu_id {
-                for link in eng.nvlink_links.iter_mut() {
-                    if link.remote_gpu_id == gpu_id {
-                        link.active = false;
-                        link.remote_gpu_id = 0;
-                        link.remote_link = 0;
-                    }
-                }
-            }
-        }
+        nv_rs_core::gpu::nvlink_gv100::clear_peer_link_failures(&mut self.engines, gpu_id);
         for eng in self.engines.iter_mut() {
             if eng.gpu_id == gpu_id && (eng.active || !eng.pci.is_null()) {
                 if !eng.deactivate() {
@@ -34031,5 +34061,211 @@ mod tests {
         assert_eq!(SCHEDULED_RC.with(|v| v.borrow().clone()), std::vec![(i1, 62, 0, 0, 0), (i2, 62, 0, 0, 0), (i1_sib, 62, 0, 0, 0)]);
         // SAFETY: test holds pool lock with no remaining borrows of the engine pool.
         unsafe { (*rn::test_engine_pool()).clear_test_engine() };
+    }
+
+    #[test]
+    fn deactivate_clears_nvlink_failure_and_quarantine_masks() {
+        let mut eng = LiveEngine::new();
+        eng.nvlink_ready = true;
+        eng.nvlink_pll_init_mask = 0b01_0101;
+        eng.nvlink_refclk_init_mask = 0x3f;
+        eng.nvlink_phy_init_mask = 0x3f;
+        eng.nvlink_tlc_init_mask = 0x3f;
+        eng.nvlink_fail_once_mask = 0x3f;
+        eng.nvlink_exhausted_mask = 0b10_0100;
+        eng.nvlink_last_peer_gpu = [0x100, 0x200, 0x300, 0x400, 0x500, 0x600];
+
+        let _ = eng.deactivate();
+
+        assert!(!eng.nvlink_ready);
+        assert_eq!(eng.nvlink_pll_init_mask, 0);
+        assert_eq!(eng.nvlink_refclk_init_mask, 0);
+        assert_eq!(eng.nvlink_phy_init_mask, 0);
+        assert_eq!(eng.nvlink_tlc_init_mask, 0);
+        assert_eq!(eng.nvlink_fail_once_mask, 0);
+        assert_eq!(eng.nvlink_exhausted_mask, 0);
+        assert_eq!(eng.nvlink_last_peer_gpu, [0; 6]);
+    }
+
+    #[test]
+    fn single_gpu_deactivate_clears_peer_quarantine_for_that_gpu() {
+        const GPU_A: u32 = 0x100;
+        const GPU_B: u32 = 0x200;
+        const GPU_C: u32 = 0x300;
+        let mut pool = LiveEnginePool::new();
+
+        // GPU_A has:
+        // - L2: local-stage quarantine (`last_peer_gpu[2] == 0`) -> MUST survive GPU_B reset
+        // - L3: mutually quarantined with GPU_B (`remote_gpu_id` already zeroed by
+        //       `record_and_drop_failed_pairs`, `last_peer_gpu[3] == GPU_B`) -> MUST clear
+        // - L5: mutually quarantined with unrelated GPU_C (`last_peer_gpu[5] == GPU_C`) -> MUST survive
+        pool.engines[0].active = true;
+        pool.engines[0].gpu_id = GPU_A;
+        pool.engines[0].nvlink_ready = true;
+        pool.engines[0].nvlink_fail_once_mask = (1 << 2) | (1 << 3) | (1 << 5);
+        pool.engines[0].nvlink_exhausted_mask = (1 << 2) | (1 << 3) | (1 << 5);
+        pool.engines[0].nvlink_last_peer_gpu[3] = GPU_B;
+        pool.engines[0].nvlink_last_peer_gpu[5] = GPU_C;
+
+        pool.engines[1].active = true;
+        pool.engines[1].gpu_id = GPU_B;
+        pool.engines[1].nvlink_ready = true;
+        pool.engines[1].nvlink_fail_once_mask = 1 << 3;
+        pool.engines[1].nvlink_exhausted_mask = 1 << 3;
+        pool.engines[1].nvlink_last_peer_gpu[3] = GPU_A;
+
+        pool.engines[2].active = true;
+        pool.engines[2].gpu_id = GPU_C;
+        pool.engines[2].nvlink_ready = true;
+        pool.engines[2].nvlink_fail_once_mask = 1 << 5;
+        pool.engines[2].nvlink_exhausted_mask = 1 << 5;
+        pool.engines[2].nvlink_last_peer_gpu[5] = GPU_A;
+
+        // Real single-GPU reset path: deactivate ONLY GPU_B.
+        let _ = pool.deactivate_gpu(GPU_B);
+
+        assert_eq!(pool.engines[1].nvlink_fail_once_mask, 0);
+        assert_eq!(pool.engines[1].nvlink_exhausted_mask, 0);
+        assert_eq!(pool.engines[1].nvlink_last_peer_gpu, [0; 6]);
+        // GPU_A's L3 (known peer GPU_B) must be cleared; L2 (local-only failure,
+        // `last_peer_gpu == 0`) and L5 (unrelated GPU_C) must stay quarantined.
+        assert_eq!(pool.engines[0].nvlink_fail_once_mask, (1 << 2) | (1 << 5));
+        assert_eq!(pool.engines[0].nvlink_exhausted_mask, (1 << 2) | (1 << 5));
+        assert_eq!(pool.engines[0].nvlink_last_peer_gpu[3], 0);
+        assert_eq!(pool.engines[0].nvlink_last_peer_gpu[5], GPU_C);
+        assert_eq!(pool.engines[2].nvlink_fail_once_mask, 1 << 5);
+        assert_eq!(pool.engines[2].nvlink_exhausted_mask, 1 << 5);
+
+        // Deactivating a non-existent GPU_D (no matching engine) must NOT clear any
+        // remaining quarantine on GPU_A/GPU_C.
+        let _ = pool.deactivate_gpu(0x400);
+        assert_eq!(pool.engines[0].nvlink_exhausted_mask, (1 << 2) | (1 << 5));
+        assert_eq!(pool.engines[2].nvlink_exhausted_mask, 1 << 5);
+    }
+
+    #[test]
+    fn in_place_activate_clears_known_peer_quarantine_only() {
+        use crate::rmapi_node as rn;
+        const GPU_A: u32 = 0x100;
+        const GPU_B: u32 = 0x200;
+        const GPU_C: u32 = 0x300;
+
+        let (_lock, mock, node) = (
+            rn::lock_test_engine_pool(),
+            MockPraminGuard::install(),
+            rn::test_rmapi_node(),
+        );
+        mock.with(|m| m.fecs_golden_ok = true);
+        let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+        let plan = test_gv100_bar2_plan();
+
+        // SAFETY: test holds pool lock and owns `node`; no other borrow is live.
+        let (pool, table) = unsafe {
+            (
+                &mut *rn::test_engine_pool(),
+                &mut (*node.node).classes.channels,
+            )
+        };
+        pool.clear_test_engine();
+
+        // Activate GPU_B via the real LiveEnginePool::activate path first.
+        assert_eq!(
+            pool.activate(
+                GPU_B,
+                mock.pci(),
+                0x1000,
+                0,
+                0,
+                false,
+                0x4_0000_0000,
+                &golden,
+                &plan,
+                &[],
+                table,
+            ),
+            Ok(())
+        );
+        let idx_b = pool.engines.iter().position(|e| e.active && e.gpu_id == GPU_B).unwrap();
+        let idx_a = pool.engines.iter().position(LiveEngine::available).unwrap();
+        pool.engines[idx_a].active = true;
+        pool.engines[idx_a].gpu_id = GPU_A;
+        pool.engines[idx_a].nvlink_ready = true;
+        let idx_c = pool.engines.iter().position(LiveEngine::available).unwrap();
+        pool.engines[idx_c].active = true;
+        pool.engines[idx_c].gpu_id = GPU_C;
+        pool.engines[idx_c].nvlink_ready = true;
+
+        // GPU_A has:
+        // - L2: local-stage quarantine (`last_peer_gpu[2] == 0`) -> MUST survive GPU_B reset
+        // - L3: known-peer quarantine with GPU_B (`last_peer_gpu[3] == GPU_B`) -> MUST clear
+        // - L5: known-peer quarantine with GPU_C (`last_peer_gpu[5] == GPU_C`) -> MUST survive
+        pool.engines[idx_a].nvlink_fail_once_mask = (1 << 2) | (1 << 3) | (1 << 5);
+        pool.engines[idx_a].nvlink_exhausted_mask = (1 << 2) | (1 << 3) | (1 << 5);
+        pool.engines[idx_a].nvlink_last_peer_gpu[3] = GPU_B;
+        pool.engines[idx_a].nvlink_last_peer_gpu[5] = GPU_C;
+
+        pool.engines[idx_b].nvlink_ready = true;
+        pool.engines[idx_b].nvlink_fail_once_mask = 1 << 3;
+        pool.engines[idx_b].nvlink_exhausted_mask = 1 << 3;
+        pool.engines[idx_b].nvlink_last_peer_gpu[3] = GPU_A;
+
+        pool.engines[idx_c].nvlink_fail_once_mask = 1 << 5;
+        pool.engines[idx_c].nvlink_exhausted_mask = 1 << 5;
+        pool.engines[idx_c].nvlink_last_peer_gpu[5] = GPU_A;
+
+        // Real in-place reactivation of GPU_B via LiveEnginePool::activate.
+        assert_eq!(
+            pool.activate(
+                GPU_B,
+                mock.pci(),
+                0x1000,
+                0,
+                0,
+                false,
+                0x4_0000_0000,
+                &golden,
+                &plan,
+                &[],
+                table,
+            ),
+            Ok(())
+        );
+
+        assert_eq!(pool.engines[idx_b].nvlink_fail_once_mask, 0);
+        assert_eq!(pool.engines[idx_b].nvlink_exhausted_mask, 0);
+        assert_eq!(pool.engines[idx_b].nvlink_last_peer_gpu, [0; 6]);
+        // GPU_A.L3 (known peer GPU_B) cleared; GPU_A.L2 (local-stage, unknown peer) and
+        // GPU_A.L5 (unrelated peer GPU_C) MUST stay quarantined.
+        assert_eq!(pool.engines[idx_a].nvlink_fail_once_mask, (1 << 2) | (1 << 5));
+        assert_eq!(pool.engines[idx_a].nvlink_exhausted_mask, (1 << 2) | (1 << 5));
+        assert_eq!(pool.engines[idx_a].nvlink_last_peer_gpu[3], 0);
+        assert_eq!(pool.engines[idx_a].nvlink_last_peer_gpu[5], GPU_C);
+        assert_eq!(pool.engines[idx_c].nvlink_exhausted_mask, 1 << 5);
+
+        // Repeatedly deactivate and reactivate unrelated GPU_B: GPU_A's local-stage
+        // quarantine on L2 must NEVER be cleared.
+        for _ in 0..2 {
+            assert!(pool.deactivate_gpu(GPU_B));
+            assert_eq!(pool.engines[idx_a].nvlink_exhausted_mask, (1 << 2) | (1 << 5));
+            assert_eq!(
+                pool.activate(
+                    GPU_B,
+                    mock.pci(),
+                    0x1000,
+                    0,
+                    0,
+                    false,
+                    0x4_0000_0000,
+                    &golden,
+                    &plan,
+                    &[],
+                    table,
+                ),
+                Ok(())
+            );
+            assert_eq!(pool.engines[idx_a].nvlink_exhausted_mask, (1 << 2) | (1 << 5));
+        }
+
+        pool.clear_test_engine();
     }
 }

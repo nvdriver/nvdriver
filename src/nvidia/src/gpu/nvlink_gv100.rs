@@ -704,11 +704,44 @@ pub const STAGE_INITDLPL: u32 = 8;
 pub const STAGE_SUBLINK_HS: u32 = 13;
 pub const STAGE_ACTIVE_TIMEOUT: u32 = 14;
 pub const STAGE_SUBLINK_VERIFY: u32 = 15;
+/// Emitted once when a persistently failing link exhausts its bounded cross-probe retry
+/// allowance and is quarantined until link success, GPU reset/reactivation, or module reload.
+pub const STAGE_LINK_QUARANTINED: u32 = 16;
 
 /// Maximum number of GPUs tracked simultaneously in [`train_gv100_nvlink_devices`].
 pub const MAX_NVL_TRAIN_ENGINES: usize = 16;
 
 /// Per-GPU NVLink training state exposed by a live engine or host test mock.
+///
+/// Cross-probe failure tracking (`fail_once_mask` / `exhausted_mask`) bounds retries to two
+/// failed probes (initial attempt + one retry) for:
+/// - local-only Stage 1a failures (`INITRXTERM`, `INITPLL`, `REFCLK`, `INITPHY`), which reset
+///   only on link training success (`ACTIVE`), module reload, or that GPU's own reset/reactivation;
+/// - known-peer Stage 1b/1c failures (`last_peer_gpu != 0`: `RXCAL`, `INITLANEENABLE`,
+///   `INITDLPL`), which are counted only on the failing endpoint (the unfailed peer is not
+///   quarantined and continues sending AN0 on later probes until either endpoint resets); and
+/// - Stages 4–6 failures (`SUBLINK_HS`, `ACTIVE_TIMEOUT`, `SUBLINK_VERIFY`) on a reciprocally
+///   confirmed pair dropped by `record_and_drop_failed_pairs`, where both endpoints of the
+///   dropped pair are counted once per probe and, if either endpoint reaches quarantine during
+///   that drop, the reciprocal peer is quarantined together (at most one quarantine warning per
+///   endpoint; each endpoint logs its own failing stage, copying the failing side's stage only
+///   when the peer itself did not fail).
+///
+/// Once `last_peer_gpu != 0`, resetting or deactivating either endpoint clears all
+/// failure/quarantine counts on that link for both endpoints (including any earlier single
+/// local-stage failure): [`clear_peer_link_failures`] preserves cached Stage 1a init masks
+/// (`pll_init_mask`, `refclk_init_mask`, `phy_init_mask`, `tlc_init_mask`) on the surviving
+/// peer, while the reset or in-place reactivated GPU's `LiveEngine::clear_nvlink_state` clears
+/// all of its NVLink state including those masks.
+///
+/// Retries that are not counted toward quarantine (and still retry on later GPU probes):
+/// - peer-influenced Stage 1b/1c failures (`RXCAL`, `INITLANEENABLE`, `INITDLPL`) whose peer has
+///   never been reciprocally discovered (`last_peer_gpu == 0`),
+/// - links still waiting in `HWCFG` or without reciprocal AN0 tokens, and
+/// - any link for which a SAFE request (`INIT -> SAFE` or `ACTIVE -> SAFE`) was issued and
+///   which does not reach `SWCFG` within the 100-poll (~100 ms shared) wait window (including
+///   links starting in `INIT` that remain in `INIT`, which may also re-run Stage 1b/1c on the
+///   next probe).
 pub trait NvlinkTrainDevice: RegisterIo {
     fn is_nvlink_ready(&self) -> bool;
     fn gpu_id(&self) -> u32;
@@ -720,18 +753,139 @@ pub trait NvlinkTrainDevice: RegisterIo {
     fn set_phy_init_mask(&mut self, mask: u8);
     fn tlc_init_mask(&self) -> u8;
     fn set_tlc_init_mask(&mut self, mask: u8);
+    fn fail_once_mask(&self) -> u8;
+    fn set_fail_once_mask(&mut self, mask: u8);
+    fn exhausted_mask(&self) -> u8;
+    fn set_exhausted_mask(&mut self, mask: u8);
+    fn last_peer_gpu(&self, link: u8) -> u32;
+    fn set_last_peer_gpu(&mut self, link: u8, peer_gpu_id: u32);
     fn links(&self) -> &[crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS];
     fn links_mut(&mut self) -> &mut [crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS];
 }
 
-/// Symmetrically drops every failed link and its peer from `cand` and clears both
-/// endpoints' link metadata so HSHUB never receives asymmetric peer masks.
+/// Clears active peer links and per-link failure/quarantine masks on surviving devices for
+/// links associated with `reset_gpu_id` — including dropped pairs remembered via
+/// `last_peer_gpu` after `record_and_drop_failed_pairs` zeroed `remote_gpu_id`. Cached Stage 1a
+/// init masks on surviving peers are preserved, while the reset or in-place reactivated GPU's
+/// own NVLink state is cleared by `LiveEngine::clear_nvlink_state`. Local-only failures
+/// (`last_peer_gpu == 0`) remain quarantined until their own GPU resets; links known to face a
+/// different GPU (`last_peer_gpu != 0 && != reset_gpu_id`) are left untouched here and clear
+/// when either their own GPU or that peer GPU resets.
+pub fn clear_peer_link_failures<D: NvlinkTrainDevice>(devices: &mut [D], reset_gpu_id: u32) {
+    if reset_gpu_id == 0 {
+        return;
+    }
+    let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+    for dev in devices.iter_mut().take(n) {
+        let gid = dev.gpu_id();
+        if gid == 0 || gid == reset_gpu_id {
+            continue;
+        }
+        let mut clear_mask = 0u8;
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            let slot = &mut dev.links_mut()[usize::from(link)];
+            let active_to_reset = slot.remote_gpu_id == reset_gpu_id;
+            if active_to_reset {
+                slot.active = false;
+                slot.remote_gpu_id = 0;
+                slot.remote_link = 0;
+            }
+            let last_peer = dev.last_peer_gpu(link);
+            if active_to_reset || last_peer == reset_gpu_id {
+                clear_mask |= bit;
+                dev.set_last_peer_gpu(link, 0);
+            }
+        }
+        if clear_mask != 0 {
+            dev.set_fail_once_mask(dev.fail_once_mask() & !clear_mask);
+            dev.set_exhausted_mask(dev.exhausted_mask() & !clear_mask);
+        }
+    }
+}
+
+/// Returns `true` for Stage 1b/1c steps that are re-run on each probe and can fail while a
+/// remote peer GPU has not yet probed (`RXCAL`, `INITLANEENABLE`, `INITDLPL`).
+#[inline]
+fn is_peer_influenced_stage(stage: u8) -> bool {
+    matches!(
+        u32::from(stage),
+        STAGE_RXCAL | STAGE_INITLANEENABLE | STAGE_INITDLPL
+    )
+}
+
+/// Marks `quarantine_mask` bits in `exhausted_mask` and emits one [`STAGE_LINK_QUARANTINED`]
+/// warning per newly quarantined link using the supplied per-link stage array.
+fn quarantine_links<D, W>(
+    dev: &mut D,
+    quarantine_mask: u8,
+    fail_stages: &[u8; GV100_MAX_LINKS],
+    warn: &mut W,
+) where
+    D: NvlinkTrainDevice,
+    W: FnMut(u32, u32, u32, u32),
+{
+    let prev_exhausted = dev.exhausted_mask();
+    let newly_exhausted = (quarantine_mask & GV100_LINK_MASK) & !prev_exhausted;
+    if newly_exhausted == 0 {
+        return;
+    }
+    dev.set_exhausted_mask(prev_exhausted | newly_exhausted);
+    let gid = dev.gpu_id();
+    for link in 0..(GV100_MAX_LINKS as u8) {
+        if (newly_exhausted & (1u8 << link)) != 0 {
+            warn(
+                gid,
+                u32::from(link),
+                STAGE_LINK_QUARANTINED,
+                u32::from(fail_stages[usize::from(link)]),
+            );
+        }
+    }
+}
+
+/// Records per-link training failures for a single probe. A first failure sets
+/// `fail_once_mask` (permitting one retry on a subsequent probe); a second failure sets
+/// `exhausted_mask` and logs [`STAGE_LINK_QUARANTINED`] with the GPU ID, link ID, and last
+/// failing stage so persistently wedged links do not re-enter serial timeouts on later probes.
+fn record_link_failures<D, W>(
+    dev: &mut D,
+    failed_mask: u8,
+    fail_stages: &[u8; GV100_MAX_LINKS],
+    warn: &mut W,
+) where
+    D: NvlinkTrainDevice,
+    W: FnMut(u32, u32, u32, u32),
+{
+    let failed = failed_mask & GV100_LINK_MASK;
+    if failed == 0 {
+        return;
+    }
+    let prev_once = dev.fail_once_mask();
+    quarantine_links(dev, prev_once & failed, fail_stages, warn);
+    dev.set_fail_once_mask(prev_once | failed);
+}
+
+/// Symmetrically accounts failures to both endpoints of every failed reciprocal pair
+/// (at most once per link per probe; each endpoint keeps its own failing stage, copying the
+/// failing side's stage only when the peer itself did not fail, before clearing link
+/// metadata). If either endpoint reaches quarantine during this pair drop, the reciprocal peer
+/// is quarantined together directly via [`quarantine_links`] (without counting the failure a
+/// second time, emitting at most one quarantine warning per endpoint with that same
+/// per-endpoint stage), and both endpoints are dropped from `cand` so HSHUB never receives
+/// asymmetric peer masks and neither side continues retrying alone.
 #[inline(never)]
-fn drop_failed_pairs<D: NvlinkTrainDevice>(
+fn record_and_drop_failed_pairs<D, W>(
     devices: &mut [D],
     cand: &mut [u8; MAX_NVL_TRAIN_ENGINES],
     failed: &[u8; MAX_NVL_TRAIN_ENGINES],
-) {
+    mut stages: Option<&mut [[u8; GV100_MAX_LINKS]; MAX_NVL_TRAIN_ENGINES]>,
+    fallback_stage: u8,
+    warn: &mut W,
+) where
+    D: NvlinkTrainDevice,
+    W: FnMut(u32, u32, u32, u32),
+{
     let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
     let mut peer_drops = [0u8; MAX_NVL_TRAIN_ENGINES];
     for ei in 0..n {
@@ -745,29 +899,89 @@ fn drop_failed_pairs<D: NvlinkTrainDevice>(
             }
             let info = devices[ei].links()[usize::from(link)];
             if info.remote_gpu_id != 0 && usize::from(info.remote_link) < GV100_MAX_LINKS {
+                let rlink = usize::from(info.remote_link);
+                let rbit = 1u8 << info.remote_link;
                 for pj in 0..n {
                     if devices[pj].is_nvlink_ready() && devices[pj].gpu_id() == info.remote_gpu_id {
-                        let pinfo = devices[pj].links()[usize::from(info.remote_link)];
+                        let pinfo = devices[pj].links()[rlink];
                         if !pinfo.active
                             && pinfo.remote_gpu_id == local_gid
                             && pinfo.remote_link == link
                         {
-                            peer_drops[pj] |= 1u8 << info.remote_link;
+                            peer_drops[pj] |= rbit;
+                            if (failed[pj] & rbit) == 0 {
+                                if let Some(ref mut st) = stages {
+                                    st[pj][rlink] = st[ei][usize::from(link)];
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    for ei in 0..n {
+    let uniform_stages = [fallback_stage; GV100_MAX_LINKS];
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
         let drop_m = failed[ei] | peer_drops[ei];
         if drop_m == 0 {
             continue;
         }
+        let dev_stages = match stages {
+            Some(ref st) => &st[ei],
+            None => &uniform_stages,
+        };
+        record_link_failures(dev, drop_m, dev_stages, &mut *warn);
+    }
+    let mut peer_quarantine = [0u8; MAX_NVL_TRAIN_ENGINES];
+    for ei in 0..n {
+        let drop_m = failed[ei] | peer_drops[ei];
+        let ex_drop = drop_m & devices[ei].exhausted_mask();
+        if ex_drop == 0 {
+            continue;
+        }
+        let local_gid = devices[ei].gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            if (ex_drop & (1u8 << link)) == 0 {
+                continue;
+            }
+            let info = devices[ei].links()[usize::from(link)];
+            if info.remote_gpu_id != 0 && usize::from(info.remote_link) < GV100_MAX_LINKS {
+                let rlink = usize::from(info.remote_link);
+                let rbit = 1u8 << info.remote_link;
+                for pj in 0..n {
+                    if devices[pj].is_nvlink_ready()
+                        && devices[pj].gpu_id() == info.remote_gpu_id
+                        && ((failed[pj] | peer_drops[pj]) & rbit) != 0
+                        && (devices[pj].exhausted_mask() & rbit) == 0
+                    {
+                        let pinfo = devices[pj].links()[rlink];
+                        if !pinfo.active
+                            && pinfo.remote_gpu_id == local_gid
+                            && pinfo.remote_link == link
+                        {
+                            peer_quarantine[pj] |= rbit;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        let drop_m = failed[ei] | peer_drops[ei];
+        if drop_m == 0 {
+            continue;
+        }
+        if peer_quarantine[ei] != 0 {
+            let dev_stages = match stages {
+                Some(ref st) => &st[ei],
+                None => &uniform_stages,
+            };
+            quarantine_links(dev, peer_quarantine[ei], dev_stages, &mut *warn);
+        }
         cand[ei] &= !drop_m;
         for link in 0..(GV100_MAX_LINKS as u8) {
             if (drop_m & (1u8 << link)) != 0 {
-                let slot = &mut devices[ei].links_mut()[usize::from(link)];
+                let slot = &mut dev.links_mut()[usize::from(link)];
                 slot.active = false;
                 slot.remote_gpu_id = 0;
                 slot.remote_link = 0;
@@ -797,7 +1011,16 @@ where
     W: FnMut(u32, u32, u32, u32),
 {
     let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+    let mut exhausted = [0u8; MAX_NVL_TRAIN_ENGINES];
     let mut init_failed = [0u8; MAX_NVL_TRAIN_ENGINES];
+    let mut fail_stage = [[0u8; GV100_MAX_LINKS]; MAX_NVL_TRAIN_ENGINES];
+    for (ei, dev) in devices.iter().take(n).enumerate() {
+        if dev.is_nvlink_ready() {
+            let ex = dev.exhausted_mask() & GV100_LINK_MASK;
+            exhausted[ei] = ex;
+            init_failed[ei] = ex;
+        }
+    }
 
     // 1a. Per-link INITRXTERM + PLL master INITPLL + PTRIM refclk switch.
     //     NOTE: Stock 580.178.04 `_nv005900rm` binds GV100 (bit 3) slot `0x728` to
@@ -810,13 +1033,14 @@ where
         let gid = dev.gpu_id();
         for link in 0..(GV100_MAX_LINKS as u8) {
             let bit = 1u8 << link;
-            if (dev.phy_init_mask() & bit) != 0 {
+            if (dev.phy_init_mask() & bit) != 0 || (init_failed[ei] & bit) != 0 {
                 continue;
             }
             if link_state(dev, link) == LINK_STATE_INIT {
                 if let Err(raw) = send_dlcmd_checked(dev, link, DLCMD_INITRXTERM, &mut *delay_us) {
                     warn(gid, u32::from(link), STAGE_INITRXTERM, raw);
                     init_failed[ei] |= bit;
+                    fail_stage[ei][usize::from(link)] = STAGE_INITRXTERM as u8;
                 }
             }
         }
@@ -855,7 +1079,7 @@ where
 
             if (dev.pll_init_mask() & mbit) == 0 {
                 if !(m_clocked || s_clocked) {
-                    if (init_failed[ei] & pair_bits) == pair_bits {
+                    if (init_failed[ei] & pair_bits) == pair_bits || (exhausted[ei] & mbit) != 0 {
                         continue;
                     }
                     match send_dlcmd_checked(dev, master, DLCMD_INITPLL, &mut *delay_us) {
@@ -866,6 +1090,8 @@ where
                         Err(raw) => {
                             warn(gid, u32::from(master), STAGE_INITPLL, raw);
                             init_failed[ei] |= pair_bits;
+                            fail_stage[ei][usize::from(master)] = STAGE_INITPLL as u8;
+                            fail_stage[ei][usize::from(slave)] = STAGE_INITPLL as u8;
                         }
                     }
                     continue;
@@ -910,6 +1136,8 @@ where
                         // so the next probe retries, while preserving other healthy PLL pairs.
                         warn(gid, u32::from(master), STAGE_REFCLK, u32::from(pair_failed));
                         init_failed[ei] |= pair_bits;
+                        fail_stage[ei][usize::from(master)] = STAGE_REFCLK as u8;
+                        fail_stage[ei][usize::from(slave)] = STAGE_REFCLK as u8;
                     } else {
                         dev.set_pll_init_mask(dev.pll_init_mask() | mbit);
                         dev.set_refclk_init_mask(dev.refclk_init_mask() | (stepped & !pair_failed));
@@ -920,6 +1148,7 @@ where
                             // retries only the slave's refclk without re-issuing INITPLL.
                             warn(gid, u32::from(slave), STAGE_REFCLK, u32::from(pair_failed));
                             init_failed[ei] |= sbit;
+                            fail_stage[ei][usize::from(slave)] = STAGE_REFCLK as u8;
                         }
                     }
                 } else {
@@ -931,6 +1160,7 @@ where
                         if (pair_failed & bit) != 0 {
                             warn(gid, u32::from(link), STAGE_REFCLK, u32::from(pair_failed));
                             init_failed[ei] |= bit;
+                            fail_stage[ei][usize::from(link)] = STAGE_REFCLK as u8;
                         }
                     }
                 }
@@ -960,6 +1190,7 @@ where
                     Err(raw) => {
                         warn(gid, u32::from(link), STAGE_INITPHY, raw);
                         init_failed[ei] |= bit;
+                        fail_stage[ei][usize::from(link)] = STAGE_INITPHY as u8;
                     }
                 }
             } else {
@@ -1006,6 +1237,7 @@ where
                 warn(gid, u32::from(link), STAGE_RXCAL, 0);
                 pending_safe_mask[ei] &= !bit;
                 init_failed[ei] |= bit;
+                fail_stage[ei][usize::from(link)] = STAGE_RXCAL as u8;
             }
         }
     }
@@ -1027,6 +1259,7 @@ where
                         warn(gid, u32::from(link), stage, raw);
                         pending_safe_mask[ei] &= !bit;
                         init_failed[ei] |= bit;
+                        fail_stage[ei][usize::from(link)] = stage as u8;
                     }
                 }
             }
@@ -1084,6 +1317,30 @@ where
             }
             delay_us(1000);
         }
+    }
+
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if !dev.is_nvlink_ready() {
+            continue;
+        }
+        let newly_failed = init_failed[ei] & !exhausted[ei];
+        let mut countable_failed = 0u8;
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (newly_failed & bit) == 0 {
+                continue;
+            }
+            // Peer-influenced Stage 1b/1c failures (`RXCAL`, `INITLANEENABLE`, `INITDLPL`)
+            // on a link with no previously confirmed peer (`last_peer_gpu == 0`) are not
+            // counted toward quarantine so a late-probing peer can still train the link.
+            if is_peer_influenced_stage(fail_stage[ei][usize::from(link)])
+                && dev.last_peer_gpu(link) == 0
+            {
+                continue;
+            }
+            countable_failed |= bit;
+        }
+        record_link_failures(dev, countable_failed, &fail_stage[ei], &mut *warn);
     }
 
     init_failed
@@ -1194,6 +1451,7 @@ where
             }
             if reciprocal {
                 cand_mask[ei] |= bit;
+                devices[ei].set_last_peer_gpu(link, info.remote_gpu_id);
             }
         }
     }
@@ -1345,7 +1603,14 @@ fn train_reciprocal_pairs_to_active<D, F, W, L>(
                 delay_us(1000);
             }
         } else {
-            drop_failed_pairs(devices, cand_mask, &hs_fail);
+            record_and_drop_failed_pairs(
+                devices,
+                cand_mask,
+                &hs_fail,
+                None,
+                STAGE_SUBLINK_HS as u8,
+                &mut *warn,
+            );
         }
     }
 
@@ -1389,6 +1654,7 @@ fn train_reciprocal_pairs_to_active<D, F, W, L>(
     // 6. Symmetrically validate ACTIVE + TX/RX SLSM HS across both endpoints BEFORE
     //    publishing `active = true` on either side, so HSHUB never sees asymmetric masks.
     let mut final_fail = [0u8; MAX_NVL_TRAIN_ENGINES];
+    let mut final_stage = [[0u8; GV100_MAX_LINKS]; MAX_NVL_TRAIN_ENGINES];
     for (ei, dev) in devices.iter_mut().take(n).enumerate() {
         if cand_mask[ei] == 0 {
             continue;
@@ -1410,6 +1676,7 @@ fn train_reciprocal_pairs_to_active<D, F, W, L>(
                     (u32::from(st) << 16) | (u32::from(tx_sl) << 8) | u32::from(rx_sl),
                 );
                 final_fail[ei] |= bit;
+                final_stage[ei][usize::from(link)] = STAGE_ACTIVE_TIMEOUT as u8;
             } else if tx_sl != SUBLINK_STATE_HS || rx_sl != SUBLINK_STATE_HS {
                 warn(
                     gid,
@@ -1418,17 +1685,28 @@ fn train_reciprocal_pairs_to_active<D, F, W, L>(
                     (u32::from(tx_sl) << 8) | u32::from(rx_sl),
                 );
                 final_fail[ei] |= bit;
+                final_stage[ei][usize::from(link)] = STAGE_SUBLINK_VERIFY as u8;
             }
         }
     }
-    drop_failed_pairs(devices, cand_mask, &final_fail);
+    record_and_drop_failed_pairs(
+        devices,
+        cand_mask,
+        &final_fail,
+        Some(&mut final_stage),
+        0,
+        &mut *warn,
+    );
     for (ei, dev) in devices.iter_mut().take(n).enumerate() {
         if cand_mask[ei] == 0 {
             continue;
         }
+        let trained_mask = cand_mask[ei];
+        dev.set_fail_once_mask(dev.fail_once_mask() & !trained_mask);
+        dev.set_exhausted_mask(dev.exhausted_mask() & !trained_mask);
         let gid = dev.gpu_id();
         for link in 0..(GV100_MAX_LINKS as u8) {
-            if (cand_mask[ei] & (1u8 << link)) != 0 {
+            if (trained_mask & (1u8 << link)) != 0 {
                 let slot = &mut dev.links_mut()[usize::from(link)];
                 slot.active = true;
                 let remote_gid = slot.remote_gpu_id;
@@ -3129,6 +3407,9 @@ mod tests {
         refclk_mask: u8,
         phy_mask: u8,
         tlc_mask: u8,
+        fail_once_mask: u8,
+        exhausted_mask: u8,
+        last_peer_gpu: [u32; GV100_MAX_LINKS],
         links: [crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS],
         state: [u8; GV100_MAX_LINKS],
         rxcal_done: [bool; GV100_MAX_LINKS],
@@ -3156,6 +3437,8 @@ mod tests {
         an0_rx: [Option<(u32, u8)>; GV100_MAX_LINKS],
         tlc_inited_mask: u8,
         safe_requested_mask: u8,
+        safe_req_count: [u32; GV100_MAX_LINKS],
+        an0_tx_count: [u32; GV100_MAX_LINKS],
     }
 
     impl MockTrainGpu {
@@ -3167,6 +3450,9 @@ mod tests {
                 refclk_mask: 0,
                 phy_mask: 0,
                 tlc_mask: 0,
+                fail_once_mask: 0,
+                exhausted_mask: 0,
+                last_peer_gpu: [0; GV100_MAX_LINKS],
                 links: [crate::gpu::nvlink::NvlinkLiveLinkInfo::default(); GV100_MAX_LINKS],
                 state: [LINK_STATE_INIT; GV100_MAX_LINKS],
                 rxcal_done: [true; GV100_MAX_LINKS],
@@ -3194,6 +3480,8 @@ mod tests {
                 an0_rx: [None; GV100_MAX_LINKS],
                 tlc_inited_mask: 0,
                 safe_requested_mask: 0,
+                safe_req_count: [0; GV100_MAX_LINKS],
+                an0_tx_count: [0; GV100_MAX_LINKS],
             }
         }
 
@@ -3232,7 +3520,9 @@ mod tests {
                 }
                 let db = dlpl_base(l);
                 if offset == db + DLPL_LINK_STATE {
-                    if self.safe_polls_remaining[link] > 0 {
+                    if (self.safe_requested_mask & (1u8 << link)) != 0
+                        && self.safe_polls_remaining[link] > 0
+                    {
                         self.safe_polls_remaining[link] -= 1;
                         if self.safe_polls_remaining[link] == 0 {
                             self.state[link] = LINK_STATE_SWCFG;
@@ -3327,6 +3617,7 @@ mod tests {
                 if offset == db + DLPL_LINK_CHANGE {
                     if value == 0x000f_0014 || value == 0x000f_0024 {
                         self.safe_requested_mask |= 1u8 << link;
+                        self.safe_req_count[link] = self.safe_req_count[link].saturating_add(1);
                         if self.safe_polls_remaining[link] == 0 {
                             self.state[link] = LINK_STATE_SWCFG;
                         }
@@ -3335,6 +3626,10 @@ mod tests {
                     {
                         self.state[link] = LINK_STATE_ACTIVE;
                     }
+                    return Ok(());
+                }
+                if offset == db + DLPL_TX_AN0_CTRL {
+                    self.an0_tx_count[link] = self.an0_tx_count[link].saturating_add(1);
                     return Ok(());
                 }
                 if offset == db + DLPL_SUBLINK_CHANGE {
@@ -3382,6 +3677,24 @@ mod tests {
         }
         fn set_tlc_init_mask(&mut self, mask: u8) {
             self.tlc_mask = mask;
+        }
+        fn fail_once_mask(&self) -> u8 {
+            self.fail_once_mask
+        }
+        fn set_fail_once_mask(&mut self, mask: u8) {
+            self.fail_once_mask = mask;
+        }
+        fn exhausted_mask(&self) -> u8 {
+            self.exhausted_mask
+        }
+        fn set_exhausted_mask(&mut self, mask: u8) {
+            self.exhausted_mask = mask;
+        }
+        fn last_peer_gpu(&self, link: u8) -> u32 {
+            self.last_peer_gpu[usize::from(link)]
+        }
+        fn set_last_peer_gpu(&mut self, link: u8, peer_gpu_id: u32) {
+            self.last_peer_gpu[usize::from(link)] = peer_gpu_id;
         }
         fn links(&self) -> &[crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS] {
             &self.links
@@ -3632,6 +3945,10 @@ mod tests {
         }
         let mut devs = [g0, g1];
         train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].safe_requested_mask, GV100_LINK_MASK);
+        assert_eq!(devs[1].safe_requested_mask, GV100_LINK_MASK);
+        assert_eq!(devs[0].safe_polls_remaining, [0; GV100_MAX_LINKS]);
+        assert_eq!(devs[1].safe_polls_remaining, [0; GV100_MAX_LINKS]);
         for l in 0..GV100_MAX_LINKS {
             assert!(
                 devs[0].links[l].active && devs[1].links[l].active,
@@ -3842,6 +4159,10 @@ mod tests {
         assert_eq!(devs[0].initpll_count, [0; GV100_MAX_LINKS]);
         assert_eq!(devs[0].refclk_switch_count, [0; GV100_MAX_LINKS]);
         assert_eq!(devs[0].initphy_count, [0; GV100_MAX_LINKS]);
+        assert_eq!(devs[0].safe_requested_mask, 0b11_1000);
+        assert_eq!(devs[1].safe_requested_mask, 0b11_1000);
+        assert_eq!(devs[0].safe_polls_remaining, [0; GV100_MAX_LINKS]);
+        assert_eq!(devs[1].safe_polls_remaining, [0; GV100_MAX_LINKS]);
         for l in 0..GV100_MAX_LINKS {
             assert!(
                 devs[0].links[l].active && devs[1].links[l].active,
@@ -3975,5 +4296,1069 @@ mod tests {
         assert_eq!(pair[0].ptop_refclk_cfg_writes, 2);
         assert_eq!(pair[0].ptop_refclk_cfg, 0x0000_1c17);
         assert!(pair[0].links[5].active && pair[1].links[5].active);
+    }
+
+    #[test]
+    fn persistent_link_failures_stop_retrying_after_bounded_probes() {
+        // GPU 0 + GPU 1 probe first; GPU 2 arrives late on Probe 4 (paired with GPU 0 link 4).
+        // Persistent failures on GPU 0:
+        // - L2: persistent INITPHY DLCMD fault
+        // - L3: persistent HS fault across all 3 symmetric attempts per probe
+        // - L5: persistent slave refclk busy timeout
+        // Healthy links:
+        // - L0, L1: train ACTIVE on Probe 1
+        // - L4: unpaired on Probes 1..3, must still train cleanly when GPU 2 arrives on Probe 4
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+        g2.ready = false;
+
+        g0.add_dlcmd_fault(2, DLCMD_INITPHY);
+        g0.hs_fault_remaining[3] = 20;
+        g0.refclk_busy_mask = 1u8 << 5;
+        g0.state[4] = LINK_STATE_HWCFG;
+
+        for l in [0usize, 1, 2, 3, 5] {
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+
+        let mut devs = [g0, g1, g2];
+
+        // Probe 1: first attempt for all links.
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[0].active && devs[1].links[0].active);
+        assert!(devs[0].links[1].active && devs[1].links[1].active);
+        assert_eq!(devs[0].initphy_count[2], 1);
+        assert_eq!(devs[0].hs_starts[3], 3);
+        assert_eq!(devs[1].hs_starts[3], 3);
+        assert_eq!(devs[0].refclk_switch_count[5], 1);
+        assert!(!devs[0].links[4].active);
+
+        // Probe 2: one bounded retry for transient failures; persistent failures exhaust here
+        // and emit one quarantine log per link with GPU ID, link ID, and last failing stage.
+        devs[0].state[4] = LINK_STATE_HWCFG;
+        let mut probe2_quarantined = [(0u32, 0u32, 0u32); 8];
+        let mut probe2_q_len = 0usize;
+        train_gv100_nvlink_devices(
+            &mut devs,
+            |_| {},
+            |gid, link, stage, raw| {
+                if stage == STAGE_LINK_QUARANTINED && probe2_q_len < probe2_quarantined.len() {
+                    probe2_quarantined[probe2_q_len] = (gid, link, raw);
+                    probe2_q_len += 1;
+                }
+            },
+            |_, _, _, _, _, _| {},
+        );
+        assert_eq!(devs[0].initphy_count[2], 2);
+        assert_eq!(devs[0].hs_starts[3], 6);
+        assert_eq!(devs[1].hs_starts[3], 6);
+        assert_eq!(devs[0].refclk_switch_count[5], 2);
+        assert_eq!(probe2_q_len, 4);
+        assert!(probe2_quarantined[..probe2_q_len].contains(&(0x100, 2, STAGE_INITPHY)));
+        assert!(probe2_quarantined[..probe2_q_len].contains(&(0x100, 3, STAGE_SUBLINK_HS)));
+        assert!(probe2_quarantined[..probe2_q_len].contains(&(0x200, 3, STAGE_SUBLINK_HS)));
+        assert!(probe2_quarantined[..probe2_q_len].contains(&(0x100, 5, STAGE_REFCLK)));
+        assert_eq!(devs[0].exhausted_mask, (1 << 2) | (1 << 3) | (1 << 5));
+        assert_eq!(devs[1].exhausted_mask, 1 << 3);
+
+        // Probe 3: exhausted links must NOT retry early-init, refclk, or HS again.
+        let mut probe3_delay_us = 0u64;
+        let mut probe3_warns = 0u32;
+        train_gv100_nvlink_devices(
+            &mut devs,
+            |us| probe3_delay_us += u64::from(us),
+            |_, _, _, _| probe3_warns += 1,
+            |_, _, _, _, _, _| {},
+        );
+        assert_eq!(
+            devs[0].initphy_count[2], 2,
+            "persistently faulting INITPHY link L2 must stop retrying after 2 failed probes"
+        );
+        assert_eq!(
+            devs[0].refclk_switch_count[5], 2,
+            "persistently timing-out refclk link L5 must stop retrying after 2 failed probes"
+        );
+        assert_eq!(
+            devs[0].hs_starts[3], 6,
+            "persistently failing HS link L3 must stop retrying after 2 failed probes"
+        );
+        assert_eq!(devs[1].hs_starts[3], 6);
+        assert_eq!(probe3_warns, 0);
+        assert!(
+            probe3_delay_us <= 20_000,
+            "exhausted links must not burn refclk/DLCMD/HS timeouts on Probe 3 (got {probe3_delay_us} us)"
+        );
+
+        // Probe 4: GPU 2 comes online on link 4; healthy unpaired L4 must still train cleanly
+        // while exhausted L2/L3/L5 stay skipped and active L0/L1 remain undisturbed.
+        devs[2].ready = true;
+        devs[0].an0_rx[4] = Some((0x300, 4));
+        devs[2].an0_rx[4] = Some((0x100, 4));
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert!(devs[0].links[4].active && devs[2].links[4].active);
+        assert_eq!(devs[0].initphy_count[2], 2);
+        assert_eq!(devs[0].refclk_switch_count[5], 2);
+        assert_eq!(devs[0].hs_starts[3], 6);
+        assert_eq!(devs[1].hs_starts[3], 6);
+        assert!(!devs[0].links[2].active && !devs[0].links[3].active && !devs[0].links[5].active);
+        assert_eq!(devs[0].hs_starts[0], 1);
+        assert_eq!(devs[0].hs_starts[1], 1);
+    }
+
+    #[test]
+    fn unprobed_peer_does_not_count_toward_link_failure_cap() {
+        // GPU 0 + GPU 1 probe while GPU 2 remains offline across 4 consecutive probes
+        // (more than the 2-probe failure cap). Unpaired links on GPU 0 covering all three
+        // unprobed-peer states (HWCFG never reaching SWCFG, SWCFG with no AN0 token, and
+        // SWCFG with one-sided non-reciprocal AN0) must never increment failure counters.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+        g2.ready = false;
+
+        g0.an0_rx[0] = Some((0x200, 0));
+        g1.an0_rx[0] = Some((0x100, 0));
+        // L2 stays stuck in HWCFG until peer GPU 2 starts; L3 has no AN0 token;
+        // L4 sees a one-sided token from offline GPU 2.
+        g0.safe_polls_remaining[2] = 200;
+        g0.an0_rx[4] = Some((0x300, 4));
+
+        let mut devs = [g0, g1, g2];
+        let mut quarantined = 0u32;
+        for _ in 0..4 {
+            devs[0].state[2] = LINK_STATE_HWCFG;
+            devs[0].safe_polls_remaining[2] = 200;
+            devs[0].safe_requested_mask &= !(1 << 2);
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |_, _, stage, _| {
+                    if stage == STAGE_LINK_QUARANTINED {
+                        quarantined += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+            assert_eq!(devs[0].fail_once_mask, 0);
+            assert_eq!(devs[0].exhausted_mask, 0);
+        }
+        assert_eq!(quarantined, 0);
+
+        // Probe 5: GPU 2 comes online and pairs on L2, L3, L4 -> all three train ACTIVE.
+        devs[2].ready = true;
+        devs[0].safe_polls_remaining[2] = 0;
+        for l in [2usize, 3, 4] {
+            devs[0].an0_rx[l] = Some((0x300, l as u8));
+            devs[2].an0_rx[l] = Some((0x100, l as u8));
+        }
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        for l in [2usize, 3, 4] {
+            assert!(
+                devs[0].links[l].active && devs[2].links[l].active,
+                "healthy link {l} waiting on late-probing peer must train ACTIVE"
+            );
+        }
+        assert_eq!(devs[0].fail_once_mask, 0);
+        assert_eq!(devs[0].exhausted_mask, 0);
+    }
+
+    #[test]
+    fn link_failure_counter_resets_on_training_success_and_engine_reset() {
+        // Part 1: A single transient failure sets `fail_once_mask`, and succeeding on the
+        // next probe clears `fail_once_mask` back to 0 so a future transient failure is not
+        // prematurely quarantined.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+
+        // Probe 1: L5 refclk times out once.
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].fail_once_mask, 1u8 << 5);
+        assert_eq!(devs[0].exhausted_mask, 0);
+
+        // Probe 2: L5 recovers and trains ACTIVE -> failure counter resets to 0.
+        devs[0].refclk_busy_mask = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[5].active && devs[1].links[5].active);
+        assert_eq!(devs[0].fail_once_mask, 0);
+        assert_eq!(devs[0].exhausted_mask, 0);
+
+        // Part 2: Quarantine a persistently failing link across 2 probes, then simulate
+        // resetting ONLY the failing GPU via the test-only helper
+        // `simulate_single_gpu_reset_for_reprobe` (which invokes production
+        // `clear_peer_link_failures` without manually touching the peer's state; the
+        // production `LiveEnginePool::deactivate_gpu` path is verified by
+        // `rmapi_engine::tests::single_gpu_deactivate_clears_peer_quarantine_for_that_gpu`)
+        // and verify recovery to ACTIVE.
+        let mut r0 = MockTrainGpu::new(0x300);
+        let mut r1 = MockTrainGpu::new(0x400);
+        r0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            r0.an0_rx[l] = Some((0x400, l as u8));
+            r1.an0_rx[l] = Some((0x300, l as u8));
+        }
+        let mut pair = [r0, r1];
+        train_gv100_nvlink_devices(&mut pair, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        train_gv100_nvlink_devices(&mut pair, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(pair[0].exhausted_mask, 1u8 << 5);
+        assert!(!pair[0].links[5].active);
+
+        simulate_single_gpu_reset_for_reprobe(&mut pair, 0x300);
+        pair[0].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+        pair[0].safe_requested_mask = 0;
+        pair[0].refclk_busy_mask = 0;
+        train_gv100_nvlink_devices(&mut pair, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(pair[0].links[5].active && pair[1].links[5].active);
+        assert_eq!(pair[0].fail_once_mask, 0);
+        assert_eq!(pair[0].exhausted_mask, 0);
+    }
+
+    /// Test-only helper simulating a single GPU's NVLink state teardown on mock devices
+    /// while invoking the production [`clear_peer_link_failures`] logic for surviving peers.
+    /// The real production reset paths are tested by
+    /// `rmapi_engine::tests::single_gpu_deactivate_clears_peer_quarantine_for_that_gpu`
+    /// (`LiveEnginePool::deactivate_gpu`) and
+    /// `rmapi_engine::tests::in_place_activate_clears_known_peer_quarantine_only`
+    /// (in-place `LiveEnginePool::activate`).
+    fn simulate_single_gpu_reset_for_reprobe<D: NvlinkTrainDevice>(
+        devices: &mut [D],
+        reset_gpu_id: u32,
+    ) {
+        if reset_gpu_id == 0 {
+            return;
+        }
+        let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+        clear_peer_link_failures(devices, reset_gpu_id);
+        for dev in devices.iter_mut().take(n) {
+            if dev.gpu_id() != reset_gpu_id {
+                continue;
+            }
+            dev.set_pll_init_mask(0);
+            dev.set_refclk_init_mask(0);
+            dev.set_phy_init_mask(0);
+            dev.set_tlc_init_mask(0);
+            dev.set_fail_once_mask(0);
+            dev.set_exhausted_mask(0);
+            for link in 0..(GV100_MAX_LINKS as u8) {
+                dev.set_last_peer_gpu(link, 0);
+                let slot = &mut dev.links_mut()[usize::from(link)];
+                slot.active = false;
+                slot.remote_gpu_id = 0;
+                slot.remote_link = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn single_gpu_reset_recovers_both_ends_after_mutual_quarantine() {
+        // Three GPUs:
+        // - g0.L1: local-only Stage-1a INITPHY fault twice (`last_peer_gpu[1] == 0`) ->
+        //   quarantined on g0 only, and MUST stay quarantined when GPU 1 resets.
+        // - g0.L2 <-> g1.L2: peer-influenced Stage-1b RXCAL timeout twice with unknown peer
+        //   (`last_peer_gpu[2] == 0`) -> NOT quarantined; recovers as soon as RXCAL succeeds.
+        // - g0.L3 <-> g1.L3: both endpoints fail HS across 2 probes -> BOTH quarantined and
+        //   `record_and_drop_failed_pairs` zeroes `remote_gpu_id` on both, while `last_peer_gpu` keeps
+        //   the peer mapping so resetting GPU 1 un-quarantines both ends.
+        // - g0.L5 <-> g2.L5: both endpoints fail HS across 2 probes -> BOTH quarantined
+        //   against unrelated GPU 2 (`last_peer_gpu[5] == 0x300` / `0x100`), untouched by GPU 1.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+
+        g0.an0_rx[0] = Some((0x200, 0));
+        g1.an0_rx[0] = Some((0x100, 0));
+        g0.an0_rx[1] = Some((0x200, 1));
+        g1.an0_rx[1] = Some((0x100, 1));
+        g0.an0_rx[2] = Some((0x200, 2));
+        g1.an0_rx[2] = Some((0x100, 2));
+        g0.an0_rx[3] = Some((0x200, 3));
+        g1.an0_rx[3] = Some((0x100, 3));
+        g0.an0_rx[5] = Some((0x300, 5));
+        g2.an0_rx[5] = Some((0x100, 5));
+
+        g0.add_dlcmd_fault(1, DLCMD_INITPHY);
+        g0.rxcal_done[2] = false;
+        g0.hs_fault_remaining[3] = 20;
+        g1.hs_fault_remaining[3] = 20;
+        g0.hs_fault_remaining[5] = 20;
+        g2.hs_fault_remaining[5] = 20;
+
+        let mut devs = [g0, g1, g2];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert_eq!(devs[0].exhausted_mask, (1 << 1) | (1 << 3) | (1 << 5));
+        assert_eq!(devs[0].fail_once_mask & (1 << 2), 0);
+        assert_eq!(devs[1].exhausted_mask, 1 << 3);
+        assert_eq!(devs[2].exhausted_mask, 1 << 5);
+        assert_eq!(devs[0].links[3].remote_gpu_id, 0);
+        assert_eq!(devs[1].links[3].remote_gpu_id, 0);
+        assert_eq!(devs[0].last_peer_gpu[1], 0);
+        assert_eq!(devs[0].last_peer_gpu[2], 0);
+        assert_eq!(devs[0].last_peer_gpu[3], 0x200);
+        assert_eq!(devs[1].last_peer_gpu[3], 0x100);
+        assert_eq!(devs[0].last_peer_gpu[5], 0x300);
+
+        let phy1_before = devs[0].initphy_count[1];
+
+        // Simulate resetting ONLY GPU 1 on mock devices via the test-only helper
+        // (invoking production `clear_peer_link_failures` without touching GPU 0 or
+        // GPU 2 manually; real `LiveEnginePool::deactivate_gpu` and in-place
+        // `LiveEnginePool::activate` teardown are verified in `rmapi_engine::tests`)
+        // and recover hardware.
+        simulate_single_gpu_reset_for_reprobe(&mut devs, 0x200);
+        devs[1].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+        devs[1].safe_requested_mask = 0;
+        devs[0].dlcmd_fault_len = 0;
+        devs[0].rxcal_done[2] = true;
+        devs[0].hs_fault_remaining[3] = 0;
+        devs[1].hs_fault_remaining[3] = 0;
+        devs[0].hs_fault_remaining[5] = 0;
+        devs[2].hs_fault_remaining[5] = 0;
+
+        // GPU 0's L3 (known peer GPU 1) was un-quarantined; L1 (local-only INITPHY on
+        // GPU 0) and L5 (known peer GPU 2, untouched) MUST stay quarantined.
+        assert_eq!(devs[0].exhausted_mask, (1 << 1) | (1 << 5));
+        assert_eq!(devs[1].exhausted_mask, 0);
+        assert_eq!(devs[2].exhausted_mask, 1 << 5);
+
+        let hs5_before = devs[0].hs_starts[5];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert!(
+            devs[0].links[3].active && devs[1].links[3].active,
+            "single-GPU reset must recover mutually quarantined link 3 to ACTIVE"
+        );
+        assert!(
+            devs[0].links[2].active && devs[1].links[2].active,
+            "unknown-peer RXCAL link 2 (never quarantined) must recover to ACTIVE"
+        );
+        assert_eq!(devs[0].fail_once_mask & ((1 << 2) | (1 << 3)), 0);
+        assert_eq!(devs[1].fail_once_mask & ((1 << 2) | (1 << 3)), 0);
+        // Local-stage L1 on GPU 0 and unrelated GPU 0 <-> GPU 2 L5 must remain quarantined.
+        assert!(!devs[0].links[1].active && !devs[1].links[1].active);
+        assert_eq!(devs[0].initphy_count[1], phy1_before);
+        assert!(!devs[0].links[5].active && !devs[2].links[5].active);
+        assert_eq!(devs[0].hs_starts[5], hs5_before);
+        assert_eq!(devs[2].hs_starts[5], hs5_before);
+    }
+
+    #[test]
+    fn known_peer_rxcal_failure_quarantines_and_clears_on_peer_reset() {
+        // Once a peer has been reciprocally discovered (`last_peer_gpu != 0`),
+        // repeated RXCAL failures on that link DO count toward quarantine, and resetting
+        // either endpoint clears the quarantine so the pair recovers.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.an0_rx[3] = Some((0x200, 3));
+        g1.an0_rx[3] = Some((0x100, 3));
+        g0.hs_fault_remaining[3] = 3; // Fails HS on Probe 1 after reciprocal discovery.
+
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].last_peer_gpu[3], 0x200);
+        assert_eq!(devs[0].fail_once_mask, 1 << 3);
+        assert_eq!(devs[0].exhausted_mask, 0);
+
+        // Next probe: link dropped back to INIT and RXCAL times out with known peer 0x200.
+        devs[0].state[3] = LINK_STATE_INIT;
+        devs[0].safe_requested_mask &= !(1 << 3);
+        devs[0].rxcal_done[3] = false;
+        devs[0].hs_fault_remaining[3] = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].exhausted_mask, 1 << 3);
+
+        // Resetting peer GPU 1 clears GPU 0's known-peer quarantine on L3.
+        simulate_single_gpu_reset_for_reprobe(&mut devs, 0x200);
+        devs[1].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+        devs[1].safe_requested_mask = 0;
+        devs[0].rxcal_done[3] = true;
+        assert_eq!(devs[0].exhausted_mask, 0);
+
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[3].active && devs[1].links[3].active);
+    }
+
+    #[test]
+    fn quarantined_links_do_not_retry_without_gpu_reset() {
+        // Both endpoints fail HS twice and become quarantined; even if hardware later
+        // recovers and a new third GPU probes online, no GPU reset occurred so the
+        // quarantined pair must NOT retry on Probes 3 and 4.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+        g2.ready = false;
+
+        g0.an0_rx[0] = Some((0x200, 0));
+        g1.an0_rx[0] = Some((0x100, 0));
+        g0.an0_rx[3] = Some((0x200, 3));
+        g1.an0_rx[3] = Some((0x100, 3));
+        g0.hs_fault_remaining[3] = 20;
+        g1.hs_fault_remaining[3] = 20;
+
+        let mut devs = [g0, g1, g2];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].exhausted_mask, 1 << 3);
+        assert_eq!(devs[1].exhausted_mask, 1 << 3);
+        assert_eq!(devs[0].hs_starts[3], 6);
+        assert_eq!(devs[1].hs_starts[3], 6);
+
+        // Hardware recovers without any GPU reset; GPU 2 arrives on Probe 3 on link 4.
+        devs[0].hs_fault_remaining[3] = 0;
+        devs[1].hs_fault_remaining[3] = 0;
+        devs[2].ready = true;
+        devs[0].an0_rx[4] = Some((0x300, 4));
+        devs[2].an0_rx[4] = Some((0x100, 4));
+
+        let mut warns = 0u32;
+        train_gv100_nvlink_devices(
+            &mut devs,
+            |_| {},
+            |_, _, _, _| warns += 1,
+            |_, _, _, _, _, _| {},
+        );
+        train_gv100_nvlink_devices(
+            &mut devs,
+            |_| {},
+            |_, _, _, _| warns += 1,
+            |_, _, _, _, _, _| {},
+        );
+
+        assert!(devs[0].links[4].active && devs[2].links[4].active);
+        assert!(!devs[0].links[3].active && !devs[1].links[3].active);
+        assert_eq!(devs[0].hs_starts[3], 6);
+        assert_eq!(devs[1].hs_starts[3], 6);
+        assert_eq!(devs[0].exhausted_mask, 1 << 3);
+        assert_eq!(devs[1].exhausted_mask, 1 << 3);
+        assert_eq!(warns, 0);
+    }
+
+    #[test]
+    fn unknown_peer_rxcal_timeouts_do_not_quarantine_before_peer_probes() {
+        // GPU 0 + GPU 2 probe while GPU 1 (peer of GPU 0's L4) has not probed yet.
+        // Repeated RXCAL timeouts on L4 while its peer is unknown (`last_peer_gpu == 0`)
+        // must NOT quarantine L4; once GPU 1 probes and RXCAL succeeds, L4 trains ACTIVE.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+        g1.ready = false;
+
+        g0.an0_rx[0] = Some((0x300, 0));
+        g2.an0_rx[0] = Some((0x100, 0));
+        g0.rxcal_done[4] = false;
+
+        let mut devs = [g0, g1, g2];
+        let mut quarantined = 0u32;
+        for _ in 0..2 {
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |_, _, stage, _| {
+                    if stage == STAGE_LINK_QUARANTINED {
+                        quarantined += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+        }
+        assert_eq!(quarantined, 0);
+        assert_eq!(devs[0].fail_once_mask & (1 << 4), 0);
+        assert_eq!(devs[0].exhausted_mask & (1 << 4), 0);
+
+        // GPU 1 comes online on Probe 3 -> L4 must train cleanly to ACTIVE.
+        devs[1].ready = true;
+        devs[0].rxcal_done[4] = true;
+        devs[0].an0_rx[4] = Some((0x200, 4));
+        devs[1].an0_rx[4] = Some((0x100, 4));
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(
+            devs[0].links[4].active && devs[1].links[4].active,
+            "L4 after unknown-peer RXCAL timeouts must train ACTIVE once peer probes"
+        );
+        assert_eq!(devs[0].fail_once_mask & (1 << 4), 0);
+        assert_eq!(devs[0].exhausted_mask & (1 << 4), 0);
+    }
+
+    #[test]
+    fn unknown_peer_initlaneenable_faults_do_not_quarantine_before_peer_probes() {
+        // Repeated INITLANEENABLE faults on L4 while its peer GPU 1 has not probed yet
+        // (`last_peer_gpu == 0`) must NOT quarantine L4; once GPU 1 probes, L4 trains ACTIVE.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+        g1.ready = false;
+
+        g0.an0_rx[0] = Some((0x300, 0));
+        g2.an0_rx[0] = Some((0x100, 0));
+        g0.add_dlcmd_fault(4, DLCMD_INITLANEENABLE);
+
+        let mut devs = [g0, g1, g2];
+        let mut quarantined = 0u32;
+        for _ in 0..2 {
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |_, _, stage, _| {
+                    if stage == STAGE_LINK_QUARANTINED {
+                        quarantined += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+        }
+        assert_eq!(quarantined, 0);
+        assert_eq!(devs[0].fail_once_mask & (1 << 4), 0);
+        assert_eq!(devs[0].exhausted_mask & (1 << 4), 0);
+
+        devs[1].ready = true;
+        devs[0].dlcmd_fault_len = 0;
+        devs[0].an0_rx[4] = Some((0x200, 4));
+        devs[1].an0_rx[4] = Some((0x100, 4));
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(
+            devs[0].links[4].active && devs[1].links[4].active,
+            "L4 after unknown-peer INITLANEENABLE faults must train ACTIVE once peer probes"
+        );
+        assert_eq!(devs[0].fail_once_mask & (1 << 4), 0);
+        assert_eq!(devs[0].exhausted_mask & (1 << 4), 0);
+    }
+
+    #[test]
+    fn unknown_peer_initdlpl_faults_do_not_quarantine_before_peer_probes() {
+        // Repeated INITDLPL faults on L4 while its peer GPU 1 has not probed yet
+        // (`last_peer_gpu == 0`) must NOT quarantine L4; once GPU 1 probes, L4 trains ACTIVE.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+        g1.ready = false;
+
+        g0.an0_rx[0] = Some((0x300, 0));
+        g2.an0_rx[0] = Some((0x100, 0));
+        g0.add_dlcmd_fault(4, DLCMD_INITDLPL);
+
+        let mut devs = [g0, g1, g2];
+        let mut quarantined = 0u32;
+        for _ in 0..2 {
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |_, _, stage, _| {
+                    if stage == STAGE_LINK_QUARANTINED {
+                        quarantined += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+        }
+        assert_eq!(quarantined, 0);
+        assert_eq!(devs[0].fail_once_mask & (1 << 4), 0);
+        assert_eq!(devs[0].exhausted_mask & (1 << 4), 0);
+
+        devs[1].ready = true;
+        devs[0].dlcmd_fault_len = 0;
+        devs[0].an0_rx[4] = Some((0x200, 4));
+        devs[1].an0_rx[4] = Some((0x100, 4));
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(
+            devs[0].links[4].active && devs[1].links[4].active,
+            "L4 after unknown-peer INITDLPL faults must train ACTIVE once peer probes"
+        );
+        assert_eq!(devs[0].fail_once_mask & (1 << 4), 0);
+        assert_eq!(devs[0].exhausted_mask & (1 << 4), 0);
+    }
+
+    #[test]
+    fn unrelated_gpu_reset_does_not_unquarantine_local_stage_failure() {
+        // GPU A (0x100) has local-only Stage-1a quarantines on L4 (INITPHY) and L5 (REFCLK)
+        // with `last_peer_gpu == 0`. Repeatedly resetting and re-probing unrelated GPU B
+        // (0x200) must NOT clear GPU A's local-stage quarantine or allow L4/L5 to retry.
+        let mut g_a = MockTrainGpu::new(0x100);
+        let mut g_b = MockTrainGpu::new(0x200);
+        let mut g_c = MockTrainGpu::new(0x300);
+
+        g_a.an0_rx[0] = Some((0x200, 0));
+        g_b.an0_rx[0] = Some((0x100, 0));
+        g_a.an0_rx[4] = Some((0x300, 4));
+        g_c.an0_rx[4] = Some((0x100, 4));
+        g_a.an0_rx[5] = Some((0x300, 5));
+        g_c.an0_rx[5] = Some((0x100, 5));
+
+        g_a.add_dlcmd_fault(4, DLCMD_INITPHY);
+        g_a.refclk_busy_mask = 1 << 5;
+
+        let mut devs = [g_a, g_b, g_c];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].exhausted_mask, (1 << 4) | (1 << 5));
+        assert_eq!(devs[0].last_peer_gpu[4], 0);
+        assert_eq!(devs[0].last_peer_gpu[5], 0);
+        let phy4_before = devs[0].initphy_count[4];
+        let refclk5_before = devs[0].refclk_switch_count[5];
+
+        // Clear the underlying faults on GPU A so any spurious un-quarantine would retry.
+        devs[0].dlcmd_fault_len = 0;
+        devs[0].refclk_busy_mask = 0;
+
+        // Repeatedly reset and re-probe unrelated GPU B (0x200).
+        for _ in 0..2 {
+            simulate_single_gpu_reset_for_reprobe(&mut devs, 0x200);
+            devs[1].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+            devs[1].safe_requested_mask = 0;
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(devs[0].links[0].active && devs[1].links[0].active);
+            assert_eq!(
+                devs[0].exhausted_mask,
+                (1 << 4) | (1 << 5),
+                "resetting unrelated GPU B must not clear GPU A's local-stage quarantine"
+            );
+            assert_eq!(devs[0].initphy_count[4], phy4_before);
+            assert_eq!(devs[0].refclk_switch_count[5], refclk5_before);
+            assert!(!devs[0].links[4].active && !devs[0].links[5].active);
+        }
+
+        // Only resetting GPU A itself clears its local-stage quarantine and lets L4/L5 train.
+        simulate_single_gpu_reset_for_reprobe(&mut devs, 0x100);
+        devs[0].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+        devs[0].safe_requested_mask = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[4].active && devs[2].links[4].active);
+        assert!(devs[0].links[5].active && devs[2].links[5].active);
+        assert_eq!(devs[0].exhausted_mask, 0);
+    }
+
+    #[test]
+    fn peer_only_hs_failure_quarantines_both_ends_and_either_reset_recovers() {
+        for &reset_gid in &[0x100u32, 0x200u32] {
+            // Only GPU B (0x200) fails HS twice on link 3 while GPU A (0x100) succeeds HS.
+            // Both A and B must be quarantined after Probe 2; on Probe 3 (new GPU C probes),
+            // A must neither send SAFE nor write AN0 for link 3; resetting either A or B
+            // un-quarantines both ends and recovers link 3 to ACTIVE.
+            let mut g_a = MockTrainGpu::new(0x100);
+            let mut g_b = MockTrainGpu::new(0x200);
+            let mut g_c = MockTrainGpu::new(0x300);
+            g_c.ready = false;
+
+            g_a.an0_rx[0] = Some((0x200, 0));
+            g_b.an0_rx[0] = Some((0x100, 0));
+            g_a.an0_rx[3] = Some((0x200, 3));
+            g_b.an0_rx[3] = Some((0x100, 3));
+            g_b.hs_fault_remaining[3] = 20;
+
+            let mut devs = [g_a, g_b, g_c];
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert_eq!(devs[0].fail_once_mask, 1 << 3);
+            assert_eq!(devs[1].fail_once_mask, 1 << 3);
+            assert_eq!(devs[0].exhausted_mask, 0);
+            assert_eq!(devs[1].exhausted_mask, 0);
+
+            let mut q_events = [(0u32, 0u32, 0u32); 4];
+            let mut q_len = 0usize;
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |gid, link, stage, raw| {
+                    if stage == STAGE_LINK_QUARANTINED && q_len < q_events.len() {
+                        q_events[q_len] = (gid, link, raw);
+                        q_len += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+            assert_eq!(devs[0].exhausted_mask, 1 << 3);
+            assert_eq!(devs[1].exhausted_mask, 1 << 3);
+            assert_eq!(q_len, 2);
+            assert!(q_events[..q_len].contains(&(0x100, 3, STAGE_SUBLINK_HS)));
+            assert!(q_events[..q_len].contains(&(0x200, 3, STAGE_SUBLINK_HS)));
+
+            // Probe 3: GPU C arrives on L4 and B's HS fault clears; quarantined A.L3 must
+            // neither issue SAFE nor write AN0.
+            devs[1].hs_fault_remaining[3] = 0;
+            devs[2].ready = true;
+            devs[0].an0_rx[4] = Some((0x300, 4));
+            devs[2].an0_rx[4] = Some((0x100, 4));
+            let safe_a_before = devs[0].safe_req_count[3];
+            let an0_a_before = devs[0].an0_tx_count[3];
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(devs[0].links[4].active && devs[2].links[4].active);
+            assert!(!devs[0].links[3].active && !devs[1].links[3].active);
+            assert_eq!(devs[0].safe_req_count[3], safe_a_before);
+            assert_eq!(devs[0].an0_tx_count[3], an0_a_before);
+
+            // Resetting either A or B clears both ends' quarantine and recovers L3 to ACTIVE.
+            simulate_single_gpu_reset_for_reprobe(&mut devs, reset_gid);
+            let idx = if reset_gid == 0x100 { 0 } else { 1 };
+            devs[idx].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+            devs[idx].safe_requested_mask = 0;
+            assert_eq!(devs[0].exhausted_mask, 0);
+            assert_eq!(devs[1].exhausted_mask, 0);
+
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(
+                devs[0].links[3].active && devs[1].links[3].active,
+                "resetting GPU 0x{reset_gid:x} must recover both ends after peer-only HS quarantine"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_only_active_timeout_quarantines_both_ends_and_either_reset_recovers() {
+        for &reset_gid in &[0x100u32, 0x200u32] {
+            // Only GPU B (0x200) times out reaching ACTIVE on link 3 while GPU A reaches ACTIVE.
+            let mut g_a = MockTrainGpu::new(0x100);
+            let mut g_b = MockTrainGpu::new(0x200);
+            let mut g_c = MockTrainGpu::new(0x300);
+            g_c.ready = false;
+
+            g_a.an0_rx[0] = Some((0x200, 0));
+            g_b.an0_rx[0] = Some((0x100, 0));
+            g_a.an0_rx[3] = Some((0x200, 3));
+            g_b.an0_rx[3] = Some((0x100, 3));
+            g_b.active_timeout_mask = 1 << 3;
+
+            let mut devs = [g_a, g_b, g_c];
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert_eq!(devs[0].fail_once_mask, 1 << 3);
+            assert_eq!(devs[1].fail_once_mask, 1 << 3);
+
+            let mut q_events = [(0u32, 0u32, 0u32); 4];
+            let mut q_len = 0usize;
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |gid, link, stage, raw| {
+                    if stage == STAGE_LINK_QUARANTINED && q_len < q_events.len() {
+                        q_events[q_len] = (gid, link, raw);
+                        q_len += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+            assert_eq!(devs[0].exhausted_mask, 1 << 3);
+            assert_eq!(devs[1].exhausted_mask, 1 << 3);
+            assert_eq!(q_len, 2);
+            assert!(q_events[..q_len].contains(&(0x100, 3, STAGE_ACTIVE_TIMEOUT)));
+            assert!(q_events[..q_len].contains(&(0x200, 3, STAGE_ACTIVE_TIMEOUT)));
+
+            // Probe 3: GPU C arrives on L4 and B's timeout clears; A.L3 (which was left in
+            // HW ACTIVE after drop) must NOT send ACTIVE->SAFE or write AN0.
+            devs[1].active_timeout_mask = 0;
+            devs[2].ready = true;
+            devs[0].an0_rx[4] = Some((0x300, 4));
+            devs[2].an0_rx[4] = Some((0x100, 4));
+            let safe_a_before = devs[0].safe_req_count[3];
+            let an0_a_before = devs[0].an0_tx_count[3];
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(devs[0].links[4].active && devs[2].links[4].active);
+            assert!(!devs[0].links[3].active && !devs[1].links[3].active);
+            assert_eq!(devs[0].safe_req_count[3], safe_a_before);
+            assert_eq!(devs[0].an0_tx_count[3], an0_a_before);
+
+            simulate_single_gpu_reset_for_reprobe(&mut devs, reset_gid);
+            let idx = if reset_gid == 0x100 { 0 } else { 1 };
+            devs[idx].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+            devs[idx].safe_requested_mask = 0;
+            assert_eq!(devs[0].exhausted_mask, 0);
+            assert_eq!(devs[1].exhausted_mask, 0);
+
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(
+                devs[0].links[3].active && devs[1].links[3].active,
+                "resetting GPU 0x{reset_gid:x} must recover both ends after peer-only ACTIVE_TIMEOUT"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_only_sublink_verify_failure_quarantines_both_ends_and_either_reset_recovers() {
+        for &reset_gid in &[0x100u32, 0x200u32] {
+            // Only GPU B (0x200) reports non-HS TX SLSM on link 3 while GPU A reports HS.
+            let mut g_a = MockTrainGpu::new(0x100);
+            let mut g_b = MockTrainGpu::new(0x200);
+            let mut g_c = MockTrainGpu::new(0x300);
+            g_c.ready = false;
+
+            g_a.an0_rx[0] = Some((0x200, 0));
+            g_b.an0_rx[0] = Some((0x100, 0));
+            g_a.an0_rx[3] = Some((0x200, 3));
+            g_b.an0_rx[3] = Some((0x100, 3));
+            g_b.tx_slsm[3] = 0x05;
+
+            let mut devs = [g_a, g_b, g_c];
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert_eq!(devs[0].fail_once_mask, 1 << 3);
+            assert_eq!(devs[1].fail_once_mask, 1 << 3);
+
+            let mut q_events = [(0u32, 0u32, 0u32); 4];
+            let mut q_len = 0usize;
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |gid, link, stage, raw| {
+                    if stage == STAGE_LINK_QUARANTINED && q_len < q_events.len() {
+                        q_events[q_len] = (gid, link, raw);
+                        q_len += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+            assert_eq!(devs[0].exhausted_mask, 1 << 3);
+            assert_eq!(devs[1].exhausted_mask, 1 << 3);
+            assert_eq!(q_len, 2);
+            assert!(q_events[..q_len].contains(&(0x100, 3, STAGE_SUBLINK_VERIFY)));
+            assert!(q_events[..q_len].contains(&(0x200, 3, STAGE_SUBLINK_VERIFY)));
+
+            // Probe 3: GPU C arrives on L4 and B's SLSM recovers; quarantined A.L3 must
+            // neither issue SAFE nor write AN0.
+            devs[1].tx_slsm[3] = SUBLINK_STATE_HS;
+            devs[2].ready = true;
+            devs[0].an0_rx[4] = Some((0x300, 4));
+            devs[2].an0_rx[4] = Some((0x100, 4));
+            let safe_a_before = devs[0].safe_req_count[3];
+            let an0_a_before = devs[0].an0_tx_count[3];
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(devs[0].links[4].active && devs[2].links[4].active);
+            assert!(!devs[0].links[3].active && !devs[1].links[3].active);
+            assert_eq!(devs[0].safe_req_count[3], safe_a_before);
+            assert_eq!(devs[0].an0_tx_count[3], an0_a_before);
+
+            simulate_single_gpu_reset_for_reprobe(&mut devs, reset_gid);
+            let idx = if reset_gid == 0x100 { 0 } else { 1 };
+            devs[idx].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+            devs[idx].safe_requested_mask = 0;
+            assert_eq!(devs[0].exhausted_mask, 0);
+            assert_eq!(devs[1].exhausted_mask, 0);
+
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(
+                devs[0].links[3].active && devs[1].links[3].active,
+                "resetting GPU 0x{reset_gid:x} must recover both ends after peer-only SUBLINK_VERIFY"
+            );
+        }
+    }
+
+    #[test]
+    fn alternating_endpoint_failures_quarantine_after_two_probes() {
+        // Probe 1: only A fails HS; Probe 2: only B fails HS. Both ends must be quarantined
+        // after Probe 2, with NO 3rd training attempt on Probe 3.
+        let mut g_a = MockTrainGpu::new(0x100);
+        let mut g_b = MockTrainGpu::new(0x200);
+        let mut g_c = MockTrainGpu::new(0x300);
+        g_c.ready = false;
+
+        g_a.an0_rx[0] = Some((0x200, 0));
+        g_b.an0_rx[0] = Some((0x100, 0));
+        g_a.an0_rx[3] = Some((0x200, 3));
+        g_b.an0_rx[3] = Some((0x100, 3));
+        g_a.hs_fault_remaining[3] = 3;
+
+        let mut devs = [g_a, g_b, g_c];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].fail_once_mask, 1 << 3);
+        assert_eq!(devs[1].fail_once_mask, 1 << 3);
+        assert_eq!(devs[0].exhausted_mask, 0);
+        assert_eq!(devs[1].exhausted_mask, 0);
+
+        // Probe 2: A is healthy, only B fails HS.
+        devs[0].hs_fault_remaining[3] = 0;
+        devs[1].hs_fault_remaining[3] = 3;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].exhausted_mask, 1 << 3);
+        assert_eq!(devs[1].exhausted_mask, 1 << 3);
+
+        // Probe 3: both healthy and GPU C probes online -> NO 3rd training attempt on L3.
+        devs[1].hs_fault_remaining[3] = 0;
+        devs[2].ready = true;
+        devs[0].an0_rx[4] = Some((0x300, 4));
+        devs[2].an0_rx[4] = Some((0x100, 4));
+        let hs_a_before = devs[0].hs_starts[3];
+        let hs_b_before = devs[1].hs_starts[3];
+        let safe_a_before = devs[0].safe_req_count[3];
+        let an0_a_before = devs[0].an0_tx_count[3];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[4].active && devs[2].links[4].active);
+        assert!(!devs[0].links[3].active && !devs[1].links[3].active);
+        assert_eq!(devs[0].hs_starts[3], hs_a_before);
+        assert_eq!(devs[1].hs_starts[3], hs_b_before);
+        assert_eq!(devs[0].safe_req_count[3], safe_a_before);
+        assert_eq!(devs[0].an0_tx_count[3], an0_a_before);
+    }
+
+    #[test]
+    fn asymmetric_prior_failure_pair_drop_quarantines_both_ends_and_stops_peer_an0() {
+        for &hs_fail_idx in &[0usize, 1usize] {
+            // Probe 1: A.L5 hits a local Stage 1a REFCLK timeout (A.fail_once_mask |= 1<<5),
+            // while B.L5 reaches SWCFG with zero failures (no reciprocal discovery).
+            // Probe 2: A.L5 REFCLK recovers, A.L5 <-> B.L5 reciprocally discover each other,
+            // and HS fails on the pair. A reaches its 2nd failure and is quarantined; B MUST
+            // be quarantined together with A (one quarantine warning each), so on Probe 3
+            // B.L5 no longer writes AN0.
+            let mut g_a = MockTrainGpu::new(0x100);
+            let mut g_b = MockTrainGpu::new(0x200);
+            let mut g_c = MockTrainGpu::new(0x300);
+            g_c.ready = false;
+
+            g_a.an0_rx[0] = Some((0x200, 0));
+            g_b.an0_rx[0] = Some((0x100, 0));
+            g_a.an0_rx[5] = Some((0x200, 5));
+            g_b.an0_rx[5] = Some((0x100, 5));
+            g_a.refclk_busy_mask = 1 << 5;
+
+            let mut devs = [g_a, g_b, g_c];
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(devs[0].links[0].active && devs[1].links[0].active);
+            assert_eq!(devs[0].fail_once_mask, 1 << 5);
+            assert_eq!(devs[0].exhausted_mask, 0);
+            assert_eq!(devs[1].fail_once_mask, 0);
+            assert_eq!(devs[1].exhausted_mask, 0);
+            assert_eq!(devs[1].state[5], LINK_STATE_SWCFG);
+
+            // Probe 2: A.L5 REFCLK clears, pair reciprocally confirms, then HS fails.
+            devs[0].refclk_busy_mask = 0;
+            devs[hs_fail_idx].hs_fault_remaining[5] = 20;
+            let mut q_events = [(0u32, 0u32, 0u32); 4];
+            let mut q_len = 0usize;
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |gid, link, stage, raw| {
+                    if stage == STAGE_LINK_QUARANTINED && q_len < q_events.len() {
+                        q_events[q_len] = (gid, link, raw);
+                        q_len += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+            assert_eq!(devs[0].exhausted_mask, 1 << 5);
+            assert_eq!(
+                devs[1].exhausted_mask,
+                1 << 5,
+                "peer B.L5 must be quarantined together with A.L5 on dropped pair (hs_fail_idx={hs_fail_idx})"
+            );
+            assert_eq!(q_len, 2);
+            assert!(q_events[..q_len].contains(&(0x100, 5, STAGE_SUBLINK_HS)));
+            assert!(q_events[..q_len].contains(&(0x200, 5, STAGE_SUBLINK_HS)));
+
+            // Probe 3: HS fault clears and GPU C probes online on L2. Neither A.L5 nor B.L5
+            // may write AN0 or issue SAFE, and no duplicate quarantine warning may fire.
+            devs[hs_fail_idx].hs_fault_remaining[5] = 0;
+            devs[2].ready = true;
+            devs[0].an0_rx[2] = Some((0x300, 2));
+            devs[2].an0_rx[2] = Some((0x100, 2));
+            let an0_a_before = devs[0].an0_tx_count[5];
+            let an0_b_before = devs[1].an0_tx_count[5];
+            let safe_a_before = devs[0].safe_req_count[5];
+            let safe_b_before = devs[1].safe_req_count[5];
+            let mut q3_len = 0usize;
+            train_gv100_nvlink_devices(
+                &mut devs,
+                |_| {},
+                |_, _, stage, _| {
+                    if stage == STAGE_LINK_QUARANTINED {
+                        q3_len += 1;
+                    }
+                },
+                |_, _, _, _, _, _| {},
+            );
+            assert!(devs[0].links[2].active && devs[2].links[2].active);
+            assert!(!devs[0].links[5].active && !devs[1].links[5].active);
+            assert_eq!(devs[0].an0_tx_count[5], an0_a_before);
+            assert_eq!(devs[1].an0_tx_count[5], an0_b_before);
+            assert_eq!(devs[0].safe_req_count[5], safe_a_before);
+            assert_eq!(devs[1].safe_req_count[5], safe_b_before);
+            assert_eq!(q3_len, 0);
+        }
+    }
+
+    #[test]
+    fn asymmetric_pair_quarantine_recovers_after_resetting_either_endpoint() {
+        for &reset_gid in &[0x100u32, 0x200u32] {
+            let mut g_a = MockTrainGpu::new(0x100);
+            let mut g_b = MockTrainGpu::new(0x200);
+
+            g_a.an0_rx[0] = Some((0x200, 0));
+            g_b.an0_rx[0] = Some((0x100, 0));
+            g_a.an0_rx[5] = Some((0x200, 5));
+            g_b.an0_rx[5] = Some((0x100, 5));
+            g_a.refclk_busy_mask = 1 << 5;
+
+            let mut devs = [g_a, g_b];
+            // Probe 1: A.L5 REFCLK timeout; B.L5 reaches SWCFG with 0 failures.
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert_eq!(devs[0].fail_once_mask, 1 << 5);
+            assert_eq!(devs[1].fail_once_mask, 0);
+
+            // Probe 2: A.L5 REFCLK clears, pair discovers, HS fails -> both ends quarantined.
+            devs[0].refclk_busy_mask = 0;
+            devs[0].hs_fault_remaining[5] = 20;
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert_eq!(devs[0].exhausted_mask, 1 << 5);
+            assert_eq!(devs[1].exhausted_mask, 1 << 5);
+
+            // Clear fault and reset either GPU A or GPU B: both ends clear and train ACTIVE.
+            devs[0].hs_fault_remaining[5] = 0;
+            simulate_single_gpu_reset_for_reprobe(&mut devs, reset_gid);
+            let idx = if reset_gid == 0x100 { 0 } else { 1 };
+            devs[idx].state = [LINK_STATE_INIT; GV100_MAX_LINKS];
+            devs[idx].safe_requested_mask = 0;
+            assert_eq!(devs[0].fail_once_mask, 0);
+            assert_eq!(devs[0].exhausted_mask, 0);
+            assert_eq!(devs[1].fail_once_mask, 0);
+            assert_eq!(devs[1].exhausted_mask, 0);
+
+            train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+            assert!(
+                devs[0].links[5].active && devs[1].links[5].active,
+                "resetting GPU 0x{reset_gid:x} must clear asymmetric pair quarantine and recover L5"
+            );
+        }
+    }
+
+    #[test]
+    fn first_pair_drop_from_zero_failures_does_not_quarantine_either_endpoint() {
+        // Reverse protection: when both endpoints start with 0 failures, a first pair drop
+        // must only set fail_once_mask on both sides (neither quarantined) so Probe 2 retries.
+        let mut g_a = MockTrainGpu::new(0x100);
+        let mut g_b = MockTrainGpu::new(0x200);
+
+        g_a.an0_rx[5] = Some((0x200, 5));
+        g_b.an0_rx[5] = Some((0x100, 5));
+        g_a.hs_fault_remaining[5] = 20;
+
+        let mut devs = [g_a, g_b];
+        let mut q_len = 0usize;
+        train_gv100_nvlink_devices(
+            &mut devs,
+            |_| {},
+            |_, _, stage, _| {
+                if stage == STAGE_LINK_QUARANTINED {
+                    q_len += 1;
+                }
+            },
+            |_, _, _, _, _, _| {},
+        );
+        assert_eq!(q_len, 0);
+        assert_eq!(devs[0].fail_once_mask, 1 << 5);
+        assert_eq!(devs[1].fail_once_mask, 1 << 5);
+        assert_eq!(devs[0].exhausted_mask, 0);
+        assert_eq!(devs[1].exhausted_mask, 0);
+        assert!(!devs[0].links[5].active && !devs[1].links[5].active);
+
+        // Probe 2: HS fault clears -> pair retries and reaches ACTIVE.
+        devs[0].hs_fault_remaining[5] = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[5].active && devs[1].links[5].active);
+        assert_eq!(devs[0].fail_once_mask, 0);
+        assert_eq!(devs[1].fail_once_mask, 0);
+        assert_eq!(devs[0].exhausted_mask, 0);
+        assert_eq!(devs[1].exhausted_mask, 0);
     }
 }
