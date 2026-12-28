@@ -1246,6 +1246,13 @@ void fixture_gsp_read_fails_once(u64 offset, int rc)
     gsp_read_fail_offset = offset;
     gsp_read_fail_rc = rc;
 }
+static u64 gsp_write_fail_offset;
+static int gsp_write_fail_rc;
+void fixture_gsp_write_fails_once(u64 offset, int rc)
+{
+    gsp_write_fail_offset = offset;
+    gsp_write_fail_rc = rc;
+}
 static bool tlb_inv_stuck;
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
@@ -1511,6 +1518,11 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     if (gsp_regs_removed(pci))
         return -ENODEV;
     if (gsp_regs_on) {
+        if (gsp_write_fail_rc && offset == gsp_write_fail_offset) {
+            int rc = gsp_write_fail_rc;
+            gsp_write_fail_rc = 0;
+            return rc;
+        }
         log_access('w', offset, value);
         /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
         if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)

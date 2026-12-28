@@ -2919,14 +2919,14 @@ impl Ga10xMem {
         slot_off: u64,
         big_pt: u64,
         tracking_error: Option<i32>,
-    ) -> Result<u64, i32> {
+    ) -> Result<u64, (i32, bool)> {
         if let Err(e) = self.flush_pt_writes() {
             self.free(big_pt, 0x1000);
-            return Err(e);
+            return Err((e, false));
         }
         let big_pt = self
             .record_or_free_vas_page(root, big_pt)
-            .map_err(|err| tracking_error.unwrap_or(err))?;
+            .map_err(|err| (tracking_error.unwrap_or(err), false))?;
         let slot = pd0 + slot_off;
         if self.zero_fb {
             self.wr64(slot, pde_vid(big_pt));
@@ -2939,7 +2939,7 @@ impl Ga10xMem {
                 entry.pages.pop();
                 self.free(big_pt, 0x1000);
             }
-            return Err(err);
+            return Err((err, stored));
         }
         Ok(big_pt)
     }
@@ -2958,6 +2958,7 @@ impl Ga10xMem {
             }
         }
         self.publish_new_big_pt(root, pd0, slot_off, big_pt, None)
+            .map_err(|(err, _)| err)
     }
 
     /// Demotes one valid 64 KiB Big-PT entry (`big_idx` in `0..32`) into 16 × 4 KiB Small-PT entries.
@@ -3211,8 +3212,8 @@ impl Ga10xMem {
     }
 
     /// Like [`Self::map4k_range_vram_flags`], returning `Err((errno, written_pages))` on failure
-    /// where `written_pages` is the exact count of 4 KiB-equivalent pages whose PTEs were written
-    /// before the error (0 if the first writer call rejected before modifying any PTE).
+    /// where `written_pages` counts 4 KiB-equivalent pages written before the error.
+    /// Include the whole chunk if a partial PDE store may have exposed a new Big-PT.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn map4k_range_vram_flags_tracked(
@@ -3305,7 +3306,9 @@ impl Ga10xMem {
                     // Publish the populated Big-PT only after its PTEs are written and flushed,
                     // preventing concurrent walkers from observing transient sparse/zero entries.
                     self.publish_new_big_pt(root, pd0, slot_off, new_big_pt, Some(ENOMEM))
-                        .map_err(|e| (e, done))?;
+                        .map_err(|(err, stored)| {
+                            (err, if stored { done + n_big * 16 } else { done })
+                        })?;
                 }
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
@@ -4312,6 +4315,7 @@ mod tests {
         /// Whether the fixture's register at `offset` was read or written since the window was last switched on.
         fn fixture_gsp_reg_touched(offset: u64) -> bool;
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+        fn fixture_gsp_write_fails_once(offset: u64, rc: i32);
         fn fixture_bar1_read_fails(rc: i32);
         fn fixture_bar1_write64_fails_once(rc: i32);
     }
@@ -5801,7 +5805,7 @@ mod tests {
             // Reject the PDE store and the fallback window lookup after the drain.
             // SAFETY: one-shot errors in the single-threaded fixture.
             unsafe {
-                fixture_bar1_write64_fails_once(-19);
+                fixture_bar1_write64_fails_once(-5);
                 fixture_gsp_read_fails_once(u64::from(PBUS_BAR0_WINDOW), -19);
             }
             assert_eq!(
@@ -5812,13 +5816,36 @@ mod tests {
             assert_eq!(mem.int_used, used_before);
             assert_eq!(mem.test_vas_page_count(root), pages_before);
 
-            // Keep the existing tree but remove its tracking list.
-            mem.clear_vas_pages();
+            // Hide the list during the checks, then restore it for fixture cleanup.
+            let index = mem.vas_pages.iter().position(|e| e.root == root).unwrap();
+            mem.vas_pages[index].root = 0;
             assert_eq!(
                 mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 16, 6, false, false),
                 Err((ENOMEM, 0))
             );
             assert_eq!(mem.demote_2m_to_64k(root, pd0, 48), Err(EINVAL));
+            mem.vas_pages[index].root = root;
+
+            // The fixture logs PRAMIN stores separately from BAR1 memory.
+            let low = u64::from(PRAMIN) + (slot4 & 0xffff);
+            // SAFETY: reset the single-threaded log and inject one failure per aperture.
+            unsafe {
+                fixture_gsp_regs(true);
+                fixture_bar1_write64_fails_once(-5);
+                fixture_gsp_write_fails_once(low + 4, -19);
+            }
+            assert_eq!(
+                mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 32, 6, false, false),
+                Err((-19, 32))
+            );
+            assert_eq!(mem.test_vas_page_count(root), pages_before.map(|n| n + 1));
+            let writes = fixture_log::accesses();
+            let &(_, _, pde) = writes
+                .iter()
+                .find(|&&(kind, offset, _)| kind == b'w' && offset == low)
+                .unwrap();
+            let big = mem.pde_target(u64::from(pde)).unwrap();
+            assert!(mem.vas_page_tracked(root, big));
         });
     }
 }
