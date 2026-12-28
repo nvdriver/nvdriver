@@ -506,6 +506,7 @@ impl GpuTable {
         };
         let dst = &mut self.pbl_entries[slot];
         dst.status = entries.status;
+        dst.confirmed_absent = entries.confirmed_absent;
         dst.count = entries.count;
         let mut i = 0usize;
         while i < INFOROM_PBL_MAX_ENTRIES {
@@ -527,6 +528,13 @@ impl GpuTable {
     pub fn pbl_status(&self, gpu_id: u32) -> NvStatus {
         self.slot_of_gpu(gpu_id)
             .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)
+    }
+    /// True when `gpu_id`'s retired-page state is verified safe for VRAM carving: either a valid
+    /// `PBL` object was applied (`status == OK`) or the activation scan cleanly confirmed no `PBL`
+    /// exists on this board.
+    pub fn pbl_carve_verified(&self, gpu_id: u32) -> bool {
+        self.slot_of_gpu(gpu_id)
+            .is_some_and(|slot| self.pbl_entries[slot].is_carve_verified())
     }
     pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
         Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])

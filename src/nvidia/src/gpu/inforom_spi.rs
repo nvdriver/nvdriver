@@ -352,29 +352,58 @@ impl Default for InfoRomScanScratch {
     }
 }
 
+const fn has_pci_rom_signature(w0: u32) -> bool {
+    (w0 & 0xffff) == 0xaa55
+}
+
+enum PromDirScan {
+    Found(usize, usize),
+    Absent,
+    Error,
+}
+
 #[inline(never)]
 fn find_prom_dir_base_with_buf<R: RegisterIo>(
     regs: &mut R,
     hdr_buf: &mut [u8; 256],
-) -> Option<(usize, usize)> {
+) -> PromDirScan {
+    let Ok(first_w0) = regs.read32(NV_PROM_DATA_BASE as u32) else {
+        return PromDirScan::Error;
+    };
+    let saw_pci_rom = has_pci_rom_signature(first_w0);
     let mut off = 0usize;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
-        let w0 = regs.read32((NV_PROM_DATA_BASE + off) as u32).ok()?;
+        let w0 = if off == 0 {
+            first_w0
+        } else {
+            match regs.read32((NV_PROM_DATA_BASE + off) as u32) {
+                Ok(v) => v,
+                Err(_) => return PromDirScan::Error,
+            }
+        };
         if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
-            let w1 = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32).ok()?;
+            let Ok(w1) = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32) else {
+                return PromDirScan::Error;
+            };
             let sz = ((w1 >> 8) & 0xffff) as usize;
-            if sz >= 16
-                && sz <= hdr_buf.len()
-                && off + sz <= NV_PROM_WINDOW_BYTES
-                && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
-                && inforom_verify_checksum(&hdr_buf[..sz])
-            {
-                return Some((off, sz));
+            if sz >= 16 && sz <= hdr_buf.len() && off + sz <= NV_PROM_WINDOW_BYTES {
+                if !read_prom_bytes(regs, off, &mut hdr_buf[..sz]) {
+                    return PromDirScan::Error;
+                }
+                if inforom_verify_checksum(&hdr_buf[..sz]) {
+                    return PromDirScan::Found(off, sz);
+                }
             }
         }
         off += 256;
     }
-    None
+    if !saw_pci_rom {
+        return PromDirScan::Error;
+    }
+    match regs.read32(NV_PROM_DATA_BASE as u32) {
+        Ok(end_w0) if has_pci_rom_signature(end_w0) => PromDirScan::Absent,
+        _ => PromDirScan::Error,
+    }
 }
 
 use crate::le::idx::copy as copy_bytes_novecc;
@@ -487,8 +516,12 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch.pbl.clear();
     scratch.ecc_v41_valid = false;
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
-        Some(v) => v,
-        None => return,
+        PromDirScan::Found(base, dir_sz) => (base, dir_sz),
+        PromDirScan::Absent => {
+            scratch.pbl.confirmed_absent = true;
+            return;
+        }
+        PromDirScan::Error => return,
     };
 
     if !read_prom_bytes(regs, base, &mut scratch.dir_buf[..dir_sz])
@@ -502,8 +535,10 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch.info.valid = true;
     scratch.info.rom_offset = base as u32;
     let mut count = 0u8;
+    let mut saw_pbl_entry = false;
+    let mut dir_walk_complete = true;
     let mut pos = 14usize;
-    while pos + 5 <= dir_sz && (count as usize) < 19 {
+    while pos + 5 <= dir_sz {
         let tag = [
             scratch.dir_buf[pos],
             scratch.dir_buf[pos + 1],
@@ -512,9 +547,18 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
             break;
         }
+        if (count as usize) >= 19 {
+            // Directory has more entries than the 19-entry scan cap; cannot prove PBL absent.
+            dir_walk_complete = false;
+            break;
+        }
+        let is_pbl = crate::le::idx::eq(&tag, b"PBL");
+        if is_pbl {
+            saw_pbl_entry = true;
+        }
         let rel_off = crate::le::idx::u16(&scratch.dir_buf, pos + 3);
         let obj_off = base.saturating_add(rel_off as usize);
-        let obj_buf_len = if crate::le::idx::eq(&tag, b"PBL") {
+        let obj_buf_len = if is_pbl {
             scratch.obj_buf.len().min(1536)
         } else {
             scratch.obj_buf.len()
@@ -532,6 +576,14 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         pos += 5;
     }
     scratch.info.object_count = count;
+    if dir_walk_complete
+        && !saw_pbl_entry
+        && regs
+            .read32((NV_PROM_DATA_BASE + base) as u32)
+            .is_ok_and(|w| (w & 0x00ff_ffff) == 0x004d_4f52)
+    {
+        scratch.pbl.confirmed_absent = true;
+    }
 }
 
 /// Scans live BAR0 `NV_PROM_DATA` (`0x300000..0x3fffff`) for the InfoROM `ROM` directory
@@ -542,8 +594,8 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
     let mut obj_buf = [0u8; 512];
     info.clear();
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut dir_buf) {
-        Some(v) => v,
-        None => return,
+        PromDirScan::Found(base, dir_sz) => (base, dir_sz),
+        PromDirScan::Absent | PromDirScan::Error => return,
     };
     if !read_prom_bytes(regs, base, &mut dir_buf[..dir_sz])
         || !inforom_verify_checksum(&dir_buf[..dir_sz])
@@ -804,7 +856,118 @@ mod tests {
         assert!(scratch.info.valid);
         assert!(scratch.info.pbl.is_none());
         assert_eq!(scratch.pbl.count, 0);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
         assert!(scratch.ecc_v41_valid);
         assert_eq!(scratch.ecc_v41_entries[0][0], 7);
+    }
+
+    #[test]
+    fn flat_prom_pbl_absence_requires_live_pci_rom_and_zero_errors() {
+        struct MockProm {
+            rom: [u8; 4096],
+            fail_at: Option<usize>,
+            flip_sig_on_second_zero: bool,
+            zero_reads: usize,
+        }
+        impl RegisterIo for MockProm {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+                if self.fail_at == Some(rel) {
+                    return Err(nv_rs_abi::NvStatus(0x25));
+                }
+                if rel == 0 {
+                    self.zero_reads += 1;
+                    if self.flip_sig_on_second_zero && self.zero_reads > 1 {
+                        return Ok(u32::MAX);
+                    }
+                }
+                if rel + 4 > self.rom.len() {
+                    return Ok(u32::MAX);
+                }
+                Ok(u32::from_le_bytes([
+                    self.rom[rel],
+                    self.rom[rel + 1],
+                    self.rom[rel + 2],
+                    self.rom[rel + 3],
+                ]))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        // Clean consumer PCI ROM (`0x55 0xaa` header + erased 0xff tail, no InfoROM) -> confirmed absent.
+        let mut clean = MockProm {
+            rom: [0xff; 4096],
+            fail_at: None,
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        clean.rom[0] = 0x55;
+        clean.rom[1] = 0xaa;
+        let mut scratch = InfoRomScanScratch::new();
+        scan_inforom_from_prom_with_scratch(&mut clean, &mut scratch);
+        assert!(!scratch.info.valid);
+        assert_eq!(
+            scratch.pbl.status,
+            crate::gpu::vbios_devinit::PblEntries::NOT_READ
+        );
+        assert!(scratch.pbl.confirmed_absent);
+        assert!(scratch.pbl.is_carve_verified());
+
+        // Unmapped PROM (`0xffffffff` at offset 0) -> fail closed.
+        let mut unmapped = MockProm {
+            rom: [0xff; 4096],
+            fail_at: None,
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        scan_inforom_from_prom_with_scratch(&mut unmapped, &mut scratch);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
+
+        // Mid-scan BAR0 read failure -> fail closed.
+        let mut io_err = MockProm {
+            rom: [0xff; 4096],
+            fail_at: Some(0x200),
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        io_err.rom[0] = 0x55;
+        io_err.rom[1] = 0xaa;
+        scan_inforom_from_prom_with_scratch(&mut io_err, &mut scratch);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
+
+        // Mid-scan GPU removal (0x55 0xaa turns into 0xffffffff before scan ends) -> fail closed.
+        let mut removed = MockProm {
+            rom: [0xff; 4096],
+            fail_at: None,
+            flip_sig_on_second_zero: true,
+            zero_reads: 0,
+        };
+        removed.rom[0] = 0x55;
+        removed.rom[1] = 0xaa;
+        scan_inforom_from_prom_with_scratch(&mut removed, &mut scratch);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
+
+        // Valid ROM directory without a PBL entry -> confirmed absent.
+        let mut dir_no_pbl = MockProm {
+            rom: [0xff; 4096],
+            fail_at: None,
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        let mut dir = [0u8; 0x20];
+        dir[0x0e..0x11].copy_from_slice(b"IMG");
+        dir[0x11..0x13].copy_from_slice(&0x40u16.to_le_bytes());
+        finish_obj(&mut dir, b"ROM", 1, 0);
+        dir_no_pbl.rom[0x100..0x120].copy_from_slice(&dir);
+        scan_inforom_from_prom_with_scratch(&mut dir_no_pbl, &mut scratch);
+        assert!(scratch.info.valid);
+        assert!(scratch.pbl.confirmed_absent);
+        assert!(scratch.pbl.is_carve_verified());
     }
 }

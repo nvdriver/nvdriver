@@ -1453,6 +1453,11 @@ pub struct PblEntries {
     /// `OK` once a list was read, also one without pages. Otherwise what stock's
     /// `FB_GET_OFFLINED_PAGES` returns for the reason that there is none.
     pub status: NvStatus,
+    /// True only when activation's PROM/InfoROM scan completed with zero read errors on a live
+    /// PROM image and confirmed that no `PBL` object exists on this board (e.g. consumer GeForce
+    /// and P106 cards without an InfoROM). Always `false` before scanning, on PROM/BAR0 read
+    /// failures, or when a `PBL` object is present but unreadable/corrupt.
+    pub confirmed_absent: bool,
     /// Number of valid entries in each array (stock's `validEntries`).
     pub count: usize,
     /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
@@ -1472,6 +1477,7 @@ impl PblEntries {
     pub const NOT_READ: NvStatus = NvStatus::NOT_SUPPORTED;
     pub const EMPTY: Self = Self {
         status: Self::NOT_READ,
+        confirmed_absent: false,
         count: 0,
         ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
         ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
@@ -1486,7 +1492,15 @@ impl PblEntries {
     /// Forgets the list; the arrays past `count` are never read.
     pub fn clear(&mut self) {
         self.status = Self::NOT_READ;
+        self.confirmed_absent = false;
         self.count = 0;
+    }
+    /// True when retired-page state is verified safe for VRAM carving: either a valid `PBL`
+    /// object was parsed (`status == OK`), or the activation scan cleanly confirmed no `PBL`
+    /// exists on this board (`confirmed_absent` with `count == 0`).
+    pub const fn is_carve_verified(&self) -> bool {
+        self.status.0 == NvStatus::OK.0
+            || (self.status.0 == Self::NOT_READ.0 && self.count == 0 && self.confirmed_absent)
     }
 }
 
@@ -1581,6 +1595,7 @@ pub fn parse_inforom_pbl_entries_with_checksum(
     }
     out.count = valid;
     out.status = NvStatus::OK;
+    out.confirmed_absent = false;
     Ok((header, valid))
 }
 
