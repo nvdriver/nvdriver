@@ -176,7 +176,7 @@ impl LockGuard {
     }
 
     #[inline(always)]
-    unsafe fn try_acquire() -> Option<Self> {
+    pub(crate) unsafe fn try_acquire() -> Option<Self> {
         if unsafe { nv_rs_rm_api_trylock() } {
             Some(Self)
         } else {

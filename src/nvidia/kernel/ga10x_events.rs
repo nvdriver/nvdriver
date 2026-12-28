@@ -1652,10 +1652,10 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
         crate::modeset_ffi::dispatch_irq(kind, pm.gpu_id, head_or_dpy, unplug_mask, Some(vblank_edges));
         true
     });
-    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
-        crate::gsp_route::dispatch_fast_disp_awaken(pm.gpu_id, g.events());
-        g.events().dispatch_kernel_cbs();
-    }
+    let _ = crate::ga10x::with_active_events_irq(pm.gpu_id, |events| {
+        crate::gsp_route::dispatch_fast_disp_awaken(pm.gpu_id, events);
+        events.dispatch_kernel_cbs();
+    });
     if SEMSURF_KCB.has_pending() {
         SEMSURF_KCB.dispatch();
     }

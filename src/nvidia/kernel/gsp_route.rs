@@ -13873,9 +13873,16 @@ struct PendingDispAwakenFree {
 /// and cleared on refusal or exit in `post(0x29)`.
 static mut PENDING_DISP_AWAKEN_FREE: Option<PendingDispAwakenFree> = None;
 
-/// Protected by `nv_rs_rmapi_lock`: written in `cancel_kernel_event()` (`flush_disp_awaken_on_free`),
-/// taken by `modeset_op_locked` right before releasing `nv_rs_rmapi_lock`.
-static mut PENDING_FLUSHED_AWAKEN: Option<FlushedDispAwaken> = None;
+/// Deliver older queued work before the newly observed channel completion.
+pub(crate) struct FlushedAwakenBatch {
+    queued: Option<FlushedDispAwaken>,
+    fast: bool,
+    fired: bool,
+    cb: FlushedDispAwaken,
+}
+
+/// Protected by `nv_rs_rmapi_lock` until `modeset_op_locked` takes the batch.
+static mut PENDING_FLUSHED_AWAKEN: Option<FlushedAwakenBatch> = None;
 
 #[inline]
 fn clear_pending_disp_awaken_free() {
@@ -13906,7 +13913,7 @@ fn clear_flushed_disp_awaken() {
 /// Steals any display AWAKEN callback flushed during the just-executed `RM_FREE`
 /// (caller holds `nv_rs_rmapi_lock`).
 #[inline]
-pub(crate) fn take_flushed_disp_awaken() -> Option<FlushedDispAwaken> {
+pub(crate) fn take_flushed_disp_awaken() -> Option<FlushedAwakenBatch> {
     // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_FLUSHED_AWAKEN`.
     unsafe { (*core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN)).take() }
 }
@@ -13914,7 +13921,20 @@ pub(crate) fn take_flushed_disp_awaken() -> Option<FlushedDispAwaken> {
 /// Invokes a display AWAKEN kernel callback (`0x78`/`0x7e`) strictly outside all RM locks
 /// and spinlocks.
 #[inline(never)]
-pub(crate) fn invoke_flushed_disp_awaken(cb: FlushedDispAwaken) {
+pub(crate) fn invoke_flushed_disp_awaken(batch: FlushedAwakenBatch) {
+    if let Some(queued) = batch.queued {
+        invoke_disp_awaken(queued);
+    }
+    if batch.fast {
+        invoke_disp_awaken(batch.cb);
+    }
+    if batch.fired {
+        invoke_disp_awaken(batch.cb);
+    }
+}
+
+#[inline(never)]
+fn invoke_disp_awaken(cb: FlushedDispAwaken) {
     crate::ga10x_events::invoke_kernel_cb_args(
         cb.class,
         cb.h_event,
@@ -13930,7 +13950,16 @@ pub(crate) fn invoke_flushed_disp_awaken(cb: FlushedDispAwaken) {
 /// Resolves an event's source object on `gpu` as an NVDisplay Window (`(false, win_inst)`) or
 /// Core (`(true, 0)`) channel. Returns `None` for non-display or out-of-range sources.
 #[inline]
-fn disp_awaken_channel(node: &Node, gpu: u32, client: u32, source: u32) -> Option<(bool, u32)> {
+fn disp_awaken_channel(
+    node: &Node,
+    gpu: u32,
+    client: u32,
+    source: u32,
+    notify_index: u32,
+) -> Option<(bool, u32)> {
+    if notify_index & 0xffff != 0 {
+        return None;
+    }
     let m_src = find(client, source)?;
     if m_src.gpu != gpu {
         return None;
@@ -13960,6 +13989,16 @@ fn is_fast_disp_awaken_published(gpu: u32, client: u32, handle: u32) -> bool {
         .any(|s| s.active && s.gpu == gpu && s.client == client && s.handle == handle)
 }
 
+#[inline]
+fn is_awaken_callback(class: u32, callback_fn: u64) -> bool {
+    callback_fn != 0
+        && matches!(
+            class,
+            nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK
+                | nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX
+        )
+}
+
 /// Recomputes `FAST_DISP_AWAKEN_HAS_NONFAST` and `FAST_DISP_AWAKEN_OVERFLOW` whenever
 /// `node.classes.events` changes (caller holds `nv_rs_rmapi_lock`). Any live display
 /// Window/Core AWAKEN registration missing from `FAST_DISP_AWAKEN` keeps fast dispatch
@@ -13972,21 +14011,12 @@ fn sync_fast_disp_awaken_flags(node: &Node) {
     let mut has_nonfast = false;
     let mut missing_fast = false;
     for e in node.classes.events.events.iter().flatten() {
-        if (e.notify_index & 0xffff) != 0 {
-            continue;
-        }
-        if disp_awaken_channel(node, e.gpu_id, e.client, e.source).is_none()
+        if disp_awaken_channel(node, e.gpu_id, e.client, e.source, e.notify_index).is_none()
             || ga10x::get(e.gpu_id).is_none()
         {
             continue;
         }
-        if e.callback_fn == 0
-            || !matches!(
-                e.class,
-                nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK
-                    | nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX
-            )
-        {
+        if !is_awaken_callback(e.class, e.callback_fn) {
             has_nonfast = true;
             continue;
         }
@@ -14008,19 +14038,15 @@ fn maybe_publish_fast_disp_awaken(node: &Node, gpu: u32, client: u32, handle: u3
     let Some(ev) = node.classes.events.event(client, handle) else {
         return;
     };
-    if ev.gpu_id != gpu || (ev.notify_index & 0xffff) != 0 {
+    if ev.gpu_id != gpu {
         return;
     }
-    let Some((is_core, src_inst)) = disp_awaken_channel(node, gpu, client, ev.source) else {
+    let Some((is_core, src_inst)) =
+        disp_awaken_channel(node, gpu, client, ev.source, ev.notify_index)
+    else {
         return;
     };
-    if ev.callback_fn == 0
-        || !matches!(
-            ev.class,
-            nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK
-                | nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX
-        )
-    {
+    if !is_awaken_callback(ev.class, ev.callback_fn) {
         FAST_DISP_AWAKEN_HAS_NONFAST.store(true, Ordering::Release);
         return;
     }
@@ -14215,21 +14241,24 @@ pub(crate) fn dispatch_fast_disp_awaken(gpu: u32, ev: &crate::ga10x_events::Even
             }
         }
     }
-    for idx in 0..MAX_FAST_DISP_AWAKEN {
-        let cb = {
-            let _guard = FastSemSurfLockGuard::acquire();
-            // SAFETY: the fast lock protects the slot through the transition to execution.
-            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
-            let e = &mut table[idx];
-            if !e.active || e.gpu != gpu || !e.queued {
-                continue;
-            }
-            e.queued = false;
-            FAST_DISP_AWAKEN_INFLIGHT[idx].fetch_add(1, Ordering::AcqRel);
-            e.as_flushed()
-        };
-        invoke_flushed_disp_awaken(cb);
-        FAST_DISP_AWAKEN_INFLIGHT[idx].fetch_sub(1, Ordering::Release);
+    for (idx, inflight) in FAST_DISP_AWAKEN_INFLIGHT.iter().enumerate() {
+        loop {
+            let cb = {
+                let _guard = FastSemSurfLockGuard::acquire();
+                // SAFETY: the fast lock protects the slot through the transition to execution.
+                let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_DISP_AWAKEN) };
+                let e = &mut table[idx];
+                if !e.active || e.gpu != gpu || !e.queued || inflight.load(Ordering::Acquire) != 0 {
+                    break;
+                }
+                e.queued = false;
+                inflight.fetch_add(1, Ordering::AcqRel);
+                e.as_flushed()
+            };
+            invoke_disp_awaken(cb);
+            inflight.fetch_sub(1, Ordering::Release);
+            // A competing dispatcher may have queued another completion during the call.
+        }
     }
 }
 
@@ -14261,27 +14290,20 @@ fn snapshot_disp_awaken_free(node: &Node, owner: u64, client: u32, object: u32) 
     let Some(ev) = node.classes.events.event(client, object) else {
         return;
     };
-    if ev.callback_fn == 0
-        || (ev.notify_index & 0xffff) != 0
-        || !matches!(
-            ev.class,
-            nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK
-                | nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX
-        )
-    {
+    if !is_awaken_callback(ev.class, ev.callback_fn) {
         return;
     }
-    let Some((is_core, src_inst)) = disp_awaken_channel(node, ev.gpu_id, client, ev.source) else {
+    let Some((is_core, src_inst)) =
+        disp_awaken_channel(node, ev.gpu_id, client, ev.source, ev.notify_index)
+    else {
         return;
     };
     let other_listener = node.classes.events.events.iter().flatten().any(|o| {
-        if (o.client, o.handle) == (client, object)
-            || o.gpu_id != ev.gpu_id
-            || (o.notify_index & 0xffff) != 0
-        {
+        if (o.client, o.handle) == (client, object) || o.gpu_id != ev.gpu_id {
             return false;
         }
-        disp_awaken_channel(node, ev.gpu_id, o.client, o.source) == Some((is_core, src_inst))
+        disp_awaken_channel(node, ev.gpu_id, o.client, o.source, o.notify_index)
+            == Some((is_core, src_inst))
     });
     // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_DISP_AWAKEN_FREE`.
     unsafe {
@@ -14334,7 +14356,7 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
     run_test_disp_awaken_flush_hook(gpu_id, events);
 
     // Take the innermost IRQ lock last and retain it through retirement.
-    let (wait_mask, hw_fired, fired) = {
+    let (wait_mask, hw_fired, fired, fast) = {
         let guard = FastSemSurfLockGuard::acquire();
         let (_irq, hw_fired) = events.poll_and_clear_awaken_hw(is_core, src_inst);
         let mut fired = hw_fired;
@@ -14358,11 +14380,11 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
         let mask = deactivate_fast_disp_awaken_locked(&guard, |e| {
             e.gpu == gpu_id && e.client == client && e.handle == object
         });
-        if mask != 0 {
+        let fast = mask != 0 && {
             // SAFETY: the fast lock and reuse pin protect the retiring slot.
             let table = unsafe { &*core::ptr::addr_of!(FAST_DISP_AWAKEN) };
-            fired |= table[mask.trailing_zeros() as usize].queued;
-        }
+            table[mask.trailing_zeros() as usize].queued
+        };
         if hw_fired && other_listener {
             if is_core {
                 events.requeue_awaken_core(1);
@@ -14370,7 +14392,7 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
                 events.requeue_awaken_win(1u32 << src_inst);
             }
         }
-        (mask, hw_fired, fired)
+        (mask, hw_fired, fired, fast)
     };
 
     // 4. Wait outside `FastSemSurfLockGuard` for any in-flight `dispatch_fast_disp_awaken`
@@ -14388,8 +14410,8 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
     let taken_ring = events.take_kernel_cb_and_sync(gpu_id, client, object);
 
     let queued = taken_ring.or(taken_deferred);
-    if (fired || queued.is_some()) && !events.kcb_is_stopped() {
-        let cb = queued.map_or(cb, |entry| FlushedDispAwaken {
+    if (fired || fast || queued.is_some()) && !events.kcb_is_stopped() {
+        let queued = queued.map(|entry| FlushedDispAwaken {
             class: entry.class,
             h_event: entry.h_event,
             callback_fn: entry.callback_fn,
@@ -14401,7 +14423,12 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
         });
         // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_FLUSHED_AWAKEN`.
         unsafe {
-            *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = Some(cb);
+            *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = Some(FlushedAwakenBatch {
+                queued,
+                fast,
+                fired,
+                cb,
+            });
         }
     }
 }
@@ -32631,7 +32658,6 @@ mod tests {
         use nv_rs_abi::{CardInfo, PciInfo};
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::client::UserWrites;
-        use nv_rs_core::rmapi::escape;
         use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
         use nv_rs_core::rmapi::gpu::GpuFacts;
         use nv_rs_core::rmapi::node::Call;
@@ -32667,7 +32693,12 @@ mod tests {
             data: u32,
             status: u32,
         ) {
-            if h_event == 0xe000_0005 {
+            // SAFETY: nonblocking probes follow RM lock order and drop on this task.
+            unsafe {
+                let _api = crate::modeset_ffi::LockGuard::try_acquire().expect("RM API lock held");
+                let _node = crate::rmapi_node::RmapiNodeLockGuard::try_acquire().expect("node lock held");
+            }
+            if h_event == 0xe000_0005 && !ev.is_null() {
                 assert_eq!((data, status), (7, 9));
                 assert!(!ev.is_null());
                 // SAFETY: the extended callback receives a live notification buffer.
@@ -32696,8 +32727,10 @@ mod tests {
             pinned: false,
         };
 
-        let make_node = || {
-            let mut node = std::boxed::Box::new(Node::new());
+        let live = crate::rmapi_node::test_rmapi_node();
+        // SAFETY: the serialized fixture owns the live node throughout this test.
+        let mut node = unsafe { &mut *live.node };
+        {
             // Ada AD103 (`0x1930_00a1`) supporting NvDisplay `0xc770`, Core `0xc77d`, Win `0xc67e`.
             let pci_id = (0x2705u32 << 16) | 0x10de;
             let facts = GpuFacts::new(0x1930_00a1, pci_id, pci_id, 0xa1);
@@ -32730,8 +32763,7 @@ mod tests {
                 })
                 .unwrap();
             node.gpu_open(0).unwrap();
-            node
-        };
+        }
 
         let alloc_kernel = |node: &mut Node,
                             cli: u32,
@@ -32773,59 +32805,22 @@ mod tests {
             rd(&top, 40)
         };
 
-        let free_kernel_like_modeset = |node: &mut Node, cli: u32, par: u32, h: u32| -> u32 {
-            let mut top = [0u8; 16];
-            wr(&mut top, 0, cli);
-            wr(&mut top, 4, par);
-            wr(&mut top, 8, h);
-            let mut os = crate::rmapi_node::memory_os::KernelOs;
-            let mut engine = NoEngine;
-            let mut writes = UserWrites::default();
-            let call = Call {
-                caller,
-                escape: escape::RM_FREE,
-                control_node: true,
-            };
-            let pre_res = pre(
-                node,
-                &mut engine,
-                owner,
-                true,
-                escape::RM_FREE,
-                &mut top,
-                &mut [],
-                &mut [],
-            );
-            assert!(pre_res.is_none());
-            let val = node.execute_full_kernel(
-                &mut os,
-                &mut engine,
-                &call,
-                &mut top,
-                &mut [],
-                &mut [],
-                &mut writes,
-            );
-            post(
-                node,
-                &mut os,
-                &mut engine,
-                escape::RM_FREE,
-                &mut top,
-                &mut [],
-                owner,
-                val,
-            );
-            let flushed = take_flushed_disp_awaken();
-            // Exactly mirrors `modeset_op_locked`: invoke synchronously outside RM locks
-            // BEFORE returning from `nvRmApiFree` to `nvidia-modeset.ko`.
-            if let Some(cb) = flushed {
-                invoke_flushed_disp_awaken(cb);
+        let free_kernel_like_modeset = |cli: u32, par: u32, h: u32| -> u32 {
+            let mut op = [
+                nv_rs_core::gpu::display::display_channels::RmKernelOp::Free as u32,
+                0,
+                cli,
+                par,
+                h,
+                u32::MAX,
+            ];
+            // SAFETY: the aligned operation contains the complete inline NVOS00 block.
+            unsafe {
+                crate::modeset_ffi::nv_rs_modeset_op(core::ptr::null_mut(), op.as_mut_ptr().cast());
             }
-            rd(&top, 12)
+            op[5]
         };
 
-        let mut node = make_node();
         let mut root_top = [0u8; 48];
         let mut os = crate::rmapi_node::memory_os::KernelOs;
         let mut engine = NoEngine;
@@ -32934,7 +32929,7 @@ mod tests {
                 g.events().requeue_awaken_win((1 << 0) | (1 << 1));
 
                 // `nvRmApiFree(head 0)` wins `nv_rs_rmapi_lock` BEFORE `ga10x_thread` runs!
-                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win0, ev_h0_a), 0);
+                assert_eq!(free_kernel_like_modeset(client, h_win0, ev_h0_a), 0);
                 // Head 0 callback MUST have fired synchronously before `nvRmApiFree` returned.
                 assert_eq!(ctx_h0_a.count.load(Ordering::Acquire), 1);
                 assert_eq!(ctx_h0_a.last_event.load(Ordering::Acquire), ev_h0_a);
@@ -32952,7 +32947,7 @@ mod tests {
                 // SAFETY: `node` is exclusively owned by this serialized test.
                 unsafe {
                     nv_rs_gpu_events(
-                        (&mut *node as *mut Node).cast(),
+                        live.node.cast(),
                         gpu,
                         1 << crate::ga10x_events::SLOT_DISP,
                     );
@@ -32962,10 +32957,12 @@ mod tests {
                 assert_eq!(ctx_h0_a.count.load(Ordering::Acquire), 1);
 
                 // Clean up Head 1 before Case B.
-                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win1, ev_h1_a), 0);
+                assert_eq!(free_kernel_like_modeset(client, h_win1, ev_h1_a), 0);
                 ctx_h1_a.freed.store(true, Ordering::Release);
 
                 // === CASE B: `g.events().kcb` (ring) + `DEFERRED_KCBS` enqueued before `nvRmApiFree` ===
+                // SAFETY: the previous FFI call has returned and released the live node.
+                let mut node = unsafe { &mut *live.node };
                 reg_kcb_ex(&mut node, h_win0, ev_h0_b, 0, &ctx_h0_b);
                 reg_kcb_ex(&mut node, h_win1, ev_h1_b, 0, &ctx_h1_b);
                 reg_kcb_ex(&mut node, h_core, ev_core_b, 0, &ctx_core_b);
@@ -32980,7 +32977,7 @@ mod tests {
                 // SAFETY: `node` is exclusively owned by this serialized test.
                 unsafe {
                     nv_rs_gpu_events(
-                        (&mut *node as *mut Node).cast(),
+                        live.node.cast(),
                         gpu,
                         1 << crate::ga10x_events::SLOT_DISP,
                     );
@@ -33028,19 +33025,21 @@ mod tests {
                     },
                 ));
 
-                // Free Head 0 (ring KCB), Core (deferred KCB), and non-display subdevice event.
-                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win0, ev_h0_b), 0);
-                assert_eq!(ctx_h0_b.count.load(Ordering::Acquire), 1);
+                // A second completion arrives after the older ring and deferred entries.
+                g.events().requeue_awaken_win(1);
+                g.events().requeue_awaken_core(1);
+                assert_eq!(free_kernel_like_modeset(client, h_win0, ev_h0_b), 0);
+                assert_eq!(ctx_h0_b.count.load(Ordering::Acquire), 2);
                 assert_eq!(ctx_h0_b.last_event.load(Ordering::Acquire), ev_h0_b);
                 ctx_h0_b.freed.store(true, Ordering::Release);
 
-                assert_eq!(free_kernel_like_modeset(&mut node, client, h_core, ev_core_b), 0);
-                assert_eq!(ctx_core_b.count.load(Ordering::Acquire), 1);
+                assert_eq!(free_kernel_like_modeset(client, h_core, ev_core_b), 0);
+                assert_eq!(ctx_core_b.count.load(Ordering::Acquire), 2);
                 assert_eq!(ctx_core_b.last_event.load(Ordering::Acquire), ev_core_b);
                 ctx_core_b.freed.store(true, Ordering::Release);
 
                 // Negative control: non-display `0x2080` `0x7e` event MUST remain cancelled, NOT flushed!
-                assert_eq!(free_kernel_like_modeset(&mut node, client, h_sub, ev_sub), 0);
+                assert_eq!(free_kernel_like_modeset(client, h_sub, ev_sub), 0);
                 assert_eq!(ctx_sub.count.load(Ordering::Acquire), 0);
                 ctx_sub.freed.store(true, Ordering::Release);
 
@@ -33049,16 +33048,16 @@ mod tests {
                 assert!(flush_deferred_kcbs(g, gpu));
                 dispatch_fast_disp_awaken(gpu, g.events());
                 g.events().dispatch_kernel_cbs();
-                assert_eq!(ctx_h0_b.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_h0_b.count.load(Ordering::Acquire), 2);
                 assert_eq!(ctx_h0_b.uaf_hits.load(Ordering::Acquire), 0);
-                assert_eq!(ctx_core_b.count.load(Ordering::Acquire), 1);
+                assert_eq!(ctx_core_b.count.load(Ordering::Acquire), 2);
                 assert_eq!(ctx_core_b.uaf_hits.load(Ordering::Acquire), 0);
                 assert_eq!(ctx_sub.count.load(Ordering::Acquire), 0);
                 assert_eq!(ctx_sub.uaf_hits.load(Ordering::Acquire), 0);
                 assert_eq!(ctx_h1_b.count.load(Ordering::Acquire), 1);
                 assert_eq!(ctx_h1_b.last_event.load(Ordering::Acquire), ev_h1_b);
 
-                assert_eq!(free_kernel_like_modeset(&mut node, client, h_win1, ev_h1_b), 0);
+                assert_eq!(free_kernel_like_modeset(client, h_win1, ev_h1_b), 0);
                 unpublish_fast_disp_awaken_gpu(gpu);
                 purge_deferred_kcbs_gpu(gpu);
                 kcb_track_remove_all_gpu(gpu);
@@ -33071,8 +33070,17 @@ mod tests {
     fn fast_awaken_callback_can_cancel_next_listener() {
         use core::sync::atomic::Ordering;
 
-        extern "C" fn cancel_next(_: *mut core::ffi::c_void) {
-            unpublish_fast_disp_awaken_event(1, 2, 4);
+        static CALLS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+        extern "C" fn cancel_next(arg: *mut core::ffi::c_void) {
+            if CALLS.fetch_add(1, Ordering::AcqRel) == 0 {
+                unpublish_fast_disp_awaken_event(1, 2, 4);
+                // SAFETY: the fixture keeps Events alive through both dispatches.
+                let ev = unsafe { &*arg.cast::<crate::ga10x_events::Events>() };
+                ev.requeue_awaken_win(1);
+                dispatch_fast_disp_awaken(1, ev);
+                assert_eq!(CALLS.load(Ordering::Acquire), 1);
+            }
         }
         extern "C" fn cancelled(_: *mut core::ffi::c_void) {
             panic!("cancelled listener invoked");
@@ -33095,6 +33103,7 @@ mod tests {
                     handle,
                     class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
                     callback_fn: callback as usize as u64,
+                    callback_arg: core::ptr::from_ref(&ev) as usize as u64,
                     ..FastDispAwaken::EMPTY
                 };
             }
@@ -33102,6 +33111,7 @@ mod tests {
         }
         ev.requeue_awaken_win(1);
         dispatch_fast_disp_awaken(1, &ev);
+        assert_eq!(CALLS.load(Ordering::Acquire), 2);
         assert_eq!(FAST_DISP_AWAKEN_COUNT.load(Ordering::Acquire), 1);
         unpublish_fast_disp_awaken_gpu(1);
     }
