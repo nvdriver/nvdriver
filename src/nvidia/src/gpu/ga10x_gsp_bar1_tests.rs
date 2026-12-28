@@ -639,7 +639,7 @@ fn ada_bar1_root_rebinds_and_invalidates_like_ga10x_while_hopper_stays_generic()
         let chip = BootId::from_pmc_boot(boot0, boot0 & 0xffff_0000);
         let ad = Bar1Invalidate::from_boot(chip);
         assert_eq!(ad, Bar1Invalidate::Ampere, "boot0={boot0:#x}");
-        let mut dynamic = Mock::new(&[]);
+        let dynamic = Mock::new(&[]);
         assert_eq!(ad.for_dynamic_mapping(chip).issue(&dynamic, ROOT), Ok(()));
         assert_eq!(
             rebind_and_invalidate_writes(&dynamic),
