@@ -4441,10 +4441,7 @@ pub(crate) fn pre_for_file(
             }
         }
         nv_rs_core::rmapi::ctrl_ext6::CMD_CE_2A01
-            if m.class == 0x2080
-                && !g.gmc()
-                && Node::r580_ce_caps_v1(top)
-                && node.negotiated_major_for(file_owner, owner).is_none_or(|major| major == 580) =>
+            if m.class == 0x2080 && !g.gmc() && node.r580_ce_caps_v1_for_file(file_owner, owner, top) =>
         {
             return ce_get_caps_v1_gsp(g, client, object, top, params, nested);
         }
@@ -5722,7 +5719,7 @@ fn ce_get_caps_v1_gsp(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
-    let Some(table) = Node::nested_plan(top, params).and_then(|plan| nested.get_mut(..plan.len)) else {
+    let Some(table) = Node::ce_caps_v1_nested(top, params).and_then(|plan| nested.get_mut(..plan.len)) else {
         // Stock 580.178.04 clears capsTbl only for the zero-size probe.
         if rd(params, 4) == 0 {
             wr64(params, 8, 0);
@@ -25903,7 +25900,6 @@ mod tests {
     fn ce_caps_v1_r580_stages_only_two_bytes_and_uses_the_v2_lookup() {
         use nv_rs_core::rmapi::ctrl_ext6::CMD_CE_2A01 as CMD;
         use nv_rs_core::rmapi::gpu::CMD_CE_ALL_CAPS as ALL;
-        use nv_rs_core::rmapi::node::Nested;
         const PTR: u64 = 0x1234_5678_9000;
         let (gpu, owner, client, sub) = (0x0007_2a01, 0x0007_2a01, 0xc1e0_2a01, 0x2080_0a01);
         // Stock 580.178.04 on TU102 and AD102: COPY0 and COMP_DECOMP_COPY0 both return e3 03.
@@ -25927,6 +25923,26 @@ mod tests {
                 let mut top = [0u8; 32];
                 wr(&mut top, 8, CMD);
                 wr(&mut top, 24, 16);
+                let plan = |node: *mut Node, file_owner, top: &[u8], params: &[u8]| {
+                    let (mut input, mut output, mut len) = (0, 0, 0);
+                    // SAFETY: node is null or the fixture's exclusive node, and every buffer is local.
+                    let step = unsafe {
+                        crate::rmapi_node::nv_rs_rmapi_nested_plan(
+                            node,
+                            owner,
+                            file_owner,
+                            top.as_ptr(),
+                            top.len(),
+                            params.as_ptr(),
+                            params.len(),
+                            &mut input,
+                            &mut output,
+                            &mut len,
+                        )
+                    };
+                    (step, input, output, len)
+                };
+                let unlocked = core::ptr::null_mut();
                 for (engine, size, ptr, available, expected) in [
                     (9, 0, PTR, 0, ST_INVALID_ARGUMENT),
                     (9, 1, PTR, 0, ST_INVALID_ARGUMENT),
@@ -25943,8 +25959,14 @@ mod tests {
                     wr(&mut params, 0, engine);
                     wr(&mut params, 4, size);
                     wr64(&mut params, 8, ptr);
-                    let plan = (size == 2 && ptr != 0).then_some(Nested { input: PTR, output: PTR, len: 2 });
-                    assert_eq!(Node::nested_plan(&top, &params), plan);
+                    assert_eq!(Node::nested_plan(&top, &params), None, "kernel caller");
+                    let first = plan(unlocked, owner, &top, &params);
+                    if size == 2 && ptr != 0 {
+                        assert_eq!(first, (2, 0, 0, 0));
+                        assert_eq!(plan(&mut node, owner, &top, &params), (1, PTR, PTR, 2));
+                    } else {
+                        assert_eq!(first, (0, 0, 0, 0));
+                    }
                     let mut table = [0xa5; 3];
                     let result = control_through_pre(
                         &mut node,
@@ -25960,9 +25982,10 @@ mod tests {
                     assert_eq!(table, if expected == 0 { [0xe3, 3, 0xa5] } else { [0xa5; 3] });
                     wr(&mut top, 28, expected);
                     assert_eq!(Node::nested_copy_out(&top), expected == 0);
-                    if size == 0 || expected == 0 {
-                        assert!(Node::params_copy_out(0x2a, &top));
-                    }
+                    assert_eq!(
+                        Node::params_copy_out_for_block(0x2a, &top, &params),
+                        size == 0 || expected == 0
+                    );
                 }
                 let mut params = [0u8; 16];
                 wr(&mut params, 0, 9);
@@ -25970,12 +25993,19 @@ mod tests {
                 wr64(&mut params, 8, PTR);
                 wr(&mut top, 12, nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED);
                 wr(&mut top, 28, ST_INVALID_ARGUMENT);
-                assert_eq!(Node::nested_plan(&top, &params), None);
-                assert!(!Node::params_copy_out(0x2a, &top));
+                assert_eq!(plan(unlocked, owner, &top, &params), (0, 0, 0, 0));
+                assert!(!Node::params_copy_out_for_block(0x2a, &top, &params));
                 // R620 userspace on R580 firmware keeps the original fallback.
+                wr(&mut top, 12, 0);
                 let mut version = [0u8; 72];
                 version[8..17].copy_from_slice(b"620.85.02");
-                assert_eq!(node.check_version_str(owner, &mut version), 0);
+                let mut negotiated = version;
+                let file = owner + 1;
+                assert_eq!(node.check_version_str(file, &mut version), 0);
+                assert_eq!(plan(&mut node, file, &top, &params), (0, 0, 0, 0));
+                assert_eq!(plan(&mut node, owner, &top, &params), (1, PTR, PTR, 2));
+                assert_eq!(node.check_version_str(owner, &mut negotiated), 0);
+                assert_eq!(plan(&mut node, owner + 2, &top, &params), (0, 0, 0, 0));
                 let mut table = [0xa5; 2];
                 let result = control_through_pre(&mut node, (client, owner), sub, CMD, &mut params, &mut table);
                 assert_eq!(result, (None, 0));

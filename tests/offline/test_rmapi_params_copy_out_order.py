@@ -90,9 +90,11 @@ static bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length)
 {
     return top_length >= 32 && status(top) == OK;
 }
-static bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length)
+static bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length,
+                                        const u8 *params, size_t params_length)
 {
     u32 cmd;
+    assert(params && params_length == sizeof(user_params));
     memcpy(&cmd, top + 8, 4);
     return escape != RM_CONTROL || top_length < 32 || status(top) == OK || cmd == COPYOUT_ON_ERROR_CMD;
 }

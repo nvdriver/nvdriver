@@ -1300,12 +1300,34 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// R580 NV2080_CTRL_CMD_CE_GET_CAPS carries a native 16-byte header with an embedded NvP64.
-    pub fn r580_ce_caps_v1(top: &[u8]) -> bool {
+    fn r580_ce_caps_v1(top: &[u8]) -> bool {
         top.len() == 0x20
             && word(top, 8) == crate::rmapi::ctrl_ext6::CMD_CE_2A01
             && word(top, 12) & server::CONTROL_FLAG_SERIALIZED == 0
             && word(top, 24) == 16
             && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
+    }
+
+    /// The same file's ABI must admit both the embedded copy and the subsequent dispatch.
+    pub fn r580_ce_caps_v1_for_file(&self, file_owner: u64, owner: u64, top: &[u8]) -> bool {
+        owner != server::KERNEL_MODESET_OWNER
+            && Self::r580_ce_caps_v1(top)
+            && self.negotiated_major_for(file_owner, owner).is_none_or(|major| major == 580)
+    }
+
+    /// Candidate userspace table only. The adapter must check the issuing file's release before
+    /// using it. Leave the stateless planner (also used for kernel pointers) unchanged.
+    pub fn ce_caps_v1_nested(top: &[u8], params: &[u8]) -> Option<Nested> {
+        if params.len() != 16 || !Self::r580_ce_caps_v1(top) {
+            return None;
+        }
+        // ctrl2080ce.h: ceEngineType, capsTblSize, capsTbl. Only the two-byte table is valid.
+        let ptr = quad(params, 8);
+        (word(params, 4) == 2 && ptr != 0).then_some(Nested {
+            input: ptr,
+            output: ptr,
+            len: 2,
+        })
     }
 
     /// Whether the adapter copies the parameter block of the request `top` (escape `escape`) back out.
@@ -1320,13 +1342,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(offset) = status_offset(escape, top.len()) else {
             return true;
         };
-        let st = word(top, offset);
-        st == 0
-            // Stock 580.178.04 TU102 and AD102 return the CE_GET_CAPS header with capsTbl cleared
-            // on a zero-size request despite INVALID_ARGUMENT. The nested copy stays success-only.
-            || (st == status::INVALID_ARGUMENT.0 && Self::r580_ce_caps_v1(top))
+        word(top, offset) == 0
             || server::control_info(word(top, 8))
                 .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
+    }
+
+    /// Stock 580.178.04 TU102 and AD102 return the CE_GET_CAPS header with capsTbl cleared
+    /// on a zero-size request despite INVALID_ARGUMENT. The nested copy stays success-only.
+    pub fn params_copy_out_for_block(escape: u32, top: &[u8], params: &[u8]) -> bool {
+        Self::params_copy_out(escape, top)
+            || (Self::r580_ce_caps_v1(top)
+                && word(top, 28) == status::INVALID_ARGUMENT.0
+                && params.len() == 16
+                && word(params, 4) == 0
+                && quad(params, 8) == 0)
     }
 
     /// The nested buffers of a control request, when the command has some: 0x80170d
@@ -1395,15 +1424,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
-            });
-        }
-        if params.len() == 16 && Self::r580_ce_caps_v1(top) {
-            // ctrl2080ce.h: ceEngineType, capsTblSize, capsTbl. Only the two-byte table is valid.
-            let ptr = quad(params, 8);
-            return (word(params, 4) == 2 && ptr != 0).then_some(Nested {
-                input: ptr,
-                output: ptr,
-                len: 2,
             });
         }
         if matches!(cmd, 0x80_1102 | 0x80_1301 | 0x80_1401 | 0x80_1701) && params.len() == 16 {

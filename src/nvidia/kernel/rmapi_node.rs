@@ -15424,11 +15424,16 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
 }
 
 /// Returns 1 and fills `(input, output, length)` when the control carries a nested buffer.
+/// A stateless query (null node) returns 2 when it needs a retry with the file's negotiated ABI.
 ///
 /// # Safety
 /// `top` and `params` are readable for their lengths; output pointers are writable.
+/// A non-null node is initialized and the caller holds the RM API node mutex.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
+    node: *mut Node,
+    owner: u64,
+    file_owner: u64,
     top: *const u8,
     top_length: usize,
     params: *const u8,
@@ -15437,6 +15442,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
     output: *mut u64,
     length: *mut usize,
 ) -> i32 {
+    // SAFETY: the adapter owns the copied buffers and out pointers and holds the node lock on retry.
     unsafe {
         if (top.is_null() && top_length != 0)
             || (params.is_null() && params_length != 0)
@@ -15456,7 +15462,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
         } else {
             slice::from_raw_parts(params, params_length)
         };
-        match Node::nested_plan(top_slice, params_slice) {
+        let plan = if let Some(table) = Node::ce_caps_v1_nested(top_slice, params_slice) {
+            if node.is_null() {
+                return 2;
+            }
+            if !valid(node) {
+                return EINVAL;
+            }
+            (&*node).r580_ce_caps_v1_for_file(file_owner, owner, top_slice).then_some(table)
+        } else {
+            Node::nested_plan(top_slice, params_slice)
+        };
+        match plan {
             Some(plan) => {
                 ptr::write(input, plan.input);
                 ptr::write(output, plan.output);
@@ -18376,19 +18393,27 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_copy_out(top: *const u8, top_length:
     unsafe { !top.is_null() && Node::nested_copy_out(slice::from_raw_parts(top, top_length)) }
 }
 
-/// Whether the parameter block is copied back out; see `ControlNode::params_copy_out`.
+/// Whether the parameter block is copied back out; see `ControlNode::params_copy_out_for_block`.
 ///
 /// # Safety
-/// `top` holds `top_length` bytes.
+/// `top` and `params` hold their declared lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_params_copy_out(
     escape: u32,
     top: *const u8,
     top_length: usize,
+    params: *const u8,
+    params_length: usize,
 ) -> bool {
-    // SAFETY: the adapter passes its kernel copy of the request block, `top_length` bytes long.
+    // SAFETY: the adapter passes its kernel copies of the request and parameter blocks.
     unsafe {
-        !top.is_null() && Node::params_copy_out(escape, slice::from_raw_parts(top, top_length))
+        !top.is_null()
+            && !params.is_null()
+            && Node::params_copy_out_for_block(
+                escape,
+                slice::from_raw_parts(top, top_length),
+                slice::from_raw_parts(params, params_length),
+            )
     }
 }
 
