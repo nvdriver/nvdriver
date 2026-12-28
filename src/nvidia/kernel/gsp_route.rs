@@ -4440,7 +4440,7 @@ pub(crate) fn pre_for_file(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 B: ceEngineType at +0, capsTbl[4] at +4):
+        // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 B: ceEngineType at +0, capsTbl[2] at +4):
         // GSP-RM serves CE_GET_ALL_CAPS (0x20802a0a, 136 B); translate through it + objs::kernel_view
         // so exposed CEs report exact 580.178.04 `subdeviceCtrlCmdCeGetCapsV2_IMPL` caps.
         0x2080_2a03 if m.class == 0x2080 && params.len() >= 6 => {
@@ -5705,9 +5705,8 @@ fn userd_location_r620_on_580(
 }
 
 /// Translates `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B: `ceEngineType` at `+0`,
-/// `capsTbl[4]` at `+4`) via GSP-RM `0x2080_2a0a` (`CE_GET_ALL_CAPS`, 136 B) + `objs::kernel_view`.
-/// Verified against 580.178.04 `_nv057482rm`/`_nv057483rm`: COPY0..COPY9 (`9..19`) check the
-/// `present` bitmask at `+0x80`; absent or out-of-range engines zero `capsTbl` and return `ST_NOT_SUPPORTED`.
+/// `capsTbl[2]` at `+4`) via GSP-RM `0x2080_2a0a` (`CE_GET_ALL_CAPS`, 136 B) + `objs::kernel_view`.
+/// R580 accepts both names for a copy engine and preserves the trailing padding.
 #[inline(never)]
 fn ce_get_caps_v2_gsp(
     g: &mut Ga10xGpu,
@@ -5717,38 +5716,37 @@ fn ce_get_caps_v2_gsp(
     params: &mut [u8],
 ) -> Option<i32> {
     let eng = rd(params, 0);
-    let caps_end = params.len().min(8);
-    if !(9..19).contains(&eng) {
-        for b in &mut params[4..caps_end] {
-            unsafe { core::ptr::write_volatile(b, 0) };
+    let gmc = g.gmc();
+    let supported = if gmc {
+        (9..19).contains(&eng)
+    } else {
+        nv_rs_core::rmapi::gpu::ce_caps_v2_index(eng).is_some()
+    };
+    let st = if supported {
+        let all = scratch(0x88);
+        if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_2a0a, all) {
+            let r = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_2a0a, all));
+            if r != Ok(0) {
+                wr(top, 28, status(r));
+                return Some(0);
+            }
+            objs::kernel_view(g, 0x2080_2a0a, all);
+            g.rm_ctrl_cache
+                .note_answer(0x2080, 0x2080_2a0a, None, 0, Some(all));
         }
-        wr(top, 28, ST_NOT_SUPPORTED);
+        nv_rs_core::rmapi::gpu::ce_caps_v2(all, params).0
+    } else {
+        ST_NOT_SUPPORTED
+    };
+    if gmc {
+        // Preserve the existing GMC padding and refusal behavior.
+        let start = if st == 0 { 6 } else { 4 };
+        let end = params.len().min(8);
+        nv_rs_core::le::idx::zero(&mut params[start..end]);
+    }
+    if st != 0 {
+        wr(top, 28, st);
         return Some(0);
-    }
-    let idx = (eng - 9) as usize;
-    let all = scratch(0x88);
-    if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_2a0a, all) {
-        let r = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_2a0a, all));
-        if r != Ok(0) {
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        objs::kernel_view(g, 0x2080_2a0a, all);
-        g.rm_ctrl_cache
-            .note_answer(0x2080, 0x2080_2a0a, None, 0, Some(all));
-    }
-    let present = u64::from(rd(all, 0x80)) | (u64::from(rd(all, 0x84)) << 32);
-    if present & (1u64 << idx) == 0 {
-        for b in &mut params[4..caps_end] {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-        wr(top, 28, ST_NOT_SUPPORTED);
-        return Some(0);
-    }
-    params[4] = all[2 * idx];
-    params[5] = all[2 * idx + 1];
-    for b in &mut params[6..caps_end] {
-        unsafe { core::ptr::write_volatile(b, 0) };
     }
     wr(top, 28, 0);
     trace(
@@ -25864,6 +25862,60 @@ mod tests {
         // GSP-RM without an OBJVBIOS answers NOT_SUPPORTED; that is the reply, not the CPU-side record.
         assert!(gsp_not_supported_is_final(0x2080, CMD));
         assert!(!gsp_not_supported_is_final(0x0080, CMD));
+    }
+
+    #[test]
+    fn ce_caps_v2_r580_aliases_keep_the_aggregate_word_and_padding() {
+        // R580 stock TU102 and AD102 CE_GET_ALL_CAPS words. Supply an already
+        // shaped aggregate to isolate the per-engine query from CE assignment.
+        let tu102 = [0x03e3u16, 0x03e3, 0x03e4, 0x03ea, 0x03f2];
+        let ad102 = [0x03e3u16, 0x03e3, 0x03e2, 0x03e2];
+        for (gmc, words) in [(false, &tu102[..]), (false, &ad102[..]), (true, &ad102[..])] {
+            let mut all = [0u8; 0x88];
+            for (i, word) in words.iter().enumerate() {
+                all[2 * i..2 * i + 2].copy_from_slice(&word.to_le_bytes());
+            }
+            wr(&mut all, 0x80, (1 << words.len()) - 1);
+            let reply = control_reply(0x2080_2a0a, 0, &all);
+            let replies = [(fw::function::GSP_RM_CONTROL, reply.as_slice())];
+            // The mock queue speaks R580. Start the GMC case with a cache hit.
+            let queued = if gmc { &replies[..0] } else { &replies[..] };
+            crate::ga10x_gsp::with_test_rm_replies(queued, |gsp| {
+                let gpu = 0x0007_2a03;
+                gsp.gmc = gmc;
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    if gmc {
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_2a0a, None, 0, Some(&mut all));
+                    }
+                    let mut query = |engine| {
+                        let mut top = [0u8; 32];
+                        let mut params = [0, 0, 0, 0, 0xef, 0xbe, 0xa5, 0x5a];
+                        wr(&mut params, 0, engine);
+                        let rc = ce_get_caps_v2_gsp(g, 1, 2, &mut top, &mut params);
+                        assert_eq!(rc, Some(0));
+                        assert_eq!(rd(&params, 0), engine);
+                        (rd(&top, 28), rd(&params, 4))
+                    };
+                    // A non-copy type is refused even if that number could
+                    // otherwise index a word in the aggregate.
+                    let pad = if gmc { 0 } else { 0x5aa5_0000 };
+                    let refused = (ST_NOT_SUPPORTED, if gmc { 0 } else { 0x5aa5_beef });
+                    assert_eq!(query(0x13), refused);
+                    for (i, &word) in words.iter().enumerate() {
+                        let expected = (0, u32::from(word) | pad);
+                        let alias = if gmc { refused } else { expected };
+                        assert_eq!(query(0x40 + i as u32), alias);
+                        assert_eq!(query(9 + i as u32), expected);
+                    }
+                    // Absent in the supplied report, with either name.
+                    for engine in [9 + words.len() as u32, 0x40 + words.len() as u32] {
+                        assert_eq!(query(engine), refused);
+                    }
+                });
+                assert_eq!(gsp.test_cmdq_writes(), u32::from(!gmc));
+            });
+        }
     }
 
     #[test]

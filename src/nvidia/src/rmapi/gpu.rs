@@ -7311,25 +7311,29 @@ fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     }
 }
 
+/// The R580 COPY0..9 and COMP_DECOMP_COPY0..9 names of the ten slots
+/// retained by [`crate::gpu::gsp_split_turing::filter_ce_caps`].
+pub fn ce_caps_v2_index(engine: u32) -> Option<usize> {
+    let rm = crate::gpu::ga10x_gsp::nv2080_to_rm_engine_type(engine)?;
+    let slot = crate::gpu::kchan::copy_engine_index_from_rm(rm as u32)?;
+    (slot < 10).then_some(slot as usize)
+}
+
 /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (0x20802a03): `ceEngineType` at 0, `capsTbl[2]` at 4, taken
-/// from `all`, the `GET_ALL_CAPS` reply. Stock 580.178.04 takes COPY0.. (9) and
-/// COMP_DECOMP_COPY0.. (0x40); any other type, and an engine that is not present, is
-/// NOT_SUPPORTED with nothing written.
-fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
+/// from `all`, the `GET_ALL_CAPS` reply. Stock 580.178.04 leaves bytes 6 and 7 alone
+/// on both COPY and COMP_DECOMP_COPY queries. A refusal writes nothing.
+pub fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 || all.len() < 0x88 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let lce = match get(params, 0) {
-        engine @ 9..29 => engine - 9,
-        engine @ 0x40..0x54 => engine - 0x40,
-        _ => return status::NOT_SUPPORTED,
+    let Some(lce) = ce_caps_v2_index(get(params, 0)) else {
+        return status::NOT_SUPPORTED;
     };
-    if lce >= 8 || all[0x80] & (1 << lce) == 0 {
+    if quad(all, 0x80) & (1 << lce) == 0 {
         return status::NOT_SUPPORTED;
     }
-    // two bytes: stock leaves the two bytes after `capsTbl` as they were
-    params[4] = all[2 * lce as usize];
-    params[5] = all[2 * lce as usize + 1];
+    params[4] = all[2 * lce];
+    params[5] = all[2 * lce + 1];
     status::OK
 }
 
