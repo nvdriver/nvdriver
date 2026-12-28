@@ -10,8 +10,6 @@ use super::{
 };
 use crate::fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT};
 
-pub const XID_PMU_FAULT: u32 = 62;
-
 /// Result of [`stop_runlists`].
 pub struct Stopped {
     pub pause: RunlistPause,

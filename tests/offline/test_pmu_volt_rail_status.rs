@@ -636,7 +636,6 @@ mod rmapi_node {
     thread_local! { static FAULT_HELD: Cell<bool> = const { Cell::new(false) }; }
     pub fn hold_sched_for_fault(_: u32) -> bool { !FAULT_HELD.replace(true) }
     pub fn sched_fault_held(_: u32) -> bool { FAULT_HELD.get() }
-    pub fn recover_running_groups(_: u32, xid: u32) { assert_eq!(xid, 62); }
     pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
         use nv_rs_core::rmapi::nvml_ctrl::{VbiosThermalPolicy, read_prom_vbios_thermal_policy_into};
         let mut policy = VbiosThermalPolicy::EMPTY;

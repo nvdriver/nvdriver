@@ -11606,13 +11606,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             let had_gsp_session = crate::gsp_bringup::has_live_session(gpu_id);
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
-                if sched_fault_held(gpu_id)
-                    && let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
-                {
-                    let _ = node.classes.channels.notify_retiring_fault_groups(
-                        engine, &mut KernelOs, gpu_id, nv_rs_core::gpu::fault_stop::XID_PMU_FAULT,
-                    );
-                }
                 if node
                     .classes
                     .retire_eviction(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id)
@@ -14066,19 +14059,6 @@ unsafe fn rc_recover_fault_inner(
                 return u32::from(second);
             }
         }
-        let same_runtime = |eng: &crate::rmapi_engine::LiveEngine| {
-            expected_runtime_gen != 0 && eng.runtime_gen == expected_runtime_gen
-        };
-        if deferred && xid_code == nv_rs_core::gpu::fault_stop::XID_PMU_FAULT
-            && (!sched_fault_held(gpu_id)
-                || !(&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some_and(same_runtime)
-                || !(*ptr).classes.channels.fault_rc_pending(gpu_id, inst_ptr, xid_code))
-        {
-            if !stale_out.is_null() {
-                ptr::write(stale_out, true);
-            }
-            return 0;
-        }
         // The interrupt could only guess the group of a context-switch timeout. Under this one hold
         // of the RMAPI lock neither the instance nor the hardware group id changes its owner
         // between the check and the teardown. SAFETY: the lock serializes the node and the engine
@@ -14126,7 +14106,7 @@ unsafe fn rc_recover_fault_inner(
                 return 0;
             };
             let pre_reset_in_flight = crate::rmapi_engine::is_gr_reset_in_flight(eng.pci);
-            if deferred && !same_runtime(eng) {
+            if deferred && (expected_runtime_gen == 0 || eng.runtime_gen != expected_runtime_gen) {
                 (
                     true,
                     eng.runtime_gen,

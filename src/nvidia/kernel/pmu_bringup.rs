@@ -5549,7 +5549,6 @@ fn stop_runtime_on_fault(
             nv_rs_os_busy_us(us)
         });
     }
-    let _ = crate::rmapi_node::recover_running_groups(gpu_id, fault_stop::XID_PMU_FAULT);
 }
 
 #[cfg(not(nv_rs_edu_guest))]

@@ -6057,14 +6057,13 @@ impl<A: RmAlloc> Table<A> {
         self.live_instance_tsg(gpu, instance_address).is_some()
     }
 
-    /// Visits one running or unconfirmed live channel per uncovered group on `gpu`.
+    /// Visits one enabled live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
     pub fn each_running_group(&mut self, gpu: u32, xid: u32, visit: &mut dyn FnMut(u64) -> bool) {
         let live = |c: &Channel| Self::is_live_rc_channel(c, gpu, c.instance.address);
-        let needs_stop = |c: &Channel| c.enabled || c.recovery_unconfirmed;
         for idx in 0..self.channels.len() {
             let Some((cl, gr, inst)) = self.channels.as_slice()[idx]
                 .as_ref()
-                .filter(|c| live(c) && needs_stop(c))
+                .filter(|c| c.enabled && live(c))
                 .map(|c| (c.client, c.group, c.instance.address))
             else {
                 continue;
@@ -6073,7 +6072,7 @@ impl<A: RmAlloc> Table<A> {
                 s.as_ref().is_some_and(|o| {
                     live(o)
                         && (o.client, o.group) == (cl, gr)
-                        && (o.fault_rc_queued.is_some() || (needs_stop(o) && i < idx))
+                        && (o.fault_rc_queued.is_some() || (o.enabled && i < idx))
                 })
             });
             if !covered
@@ -6087,13 +6086,6 @@ impl<A: RmAlloc> Table<A> {
 
     fn fault_rc_matches(c: &Channel, gpu: u32, instance: u64, xid: u32) -> bool {
         Self::is_live_rc_channel(c, gpu, instance) && c.fault_rc_queued == Some(xid)
-    }
-
-    pub fn fault_rc_pending(&self, gpu: u32, instance: u64, xid: u32) -> bool {
-        self.channels
-            .iter()
-            .flatten()
-            .any(|c| Self::fault_rc_matches(c, gpu, instance, xid))
     }
 
     /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
@@ -6450,18 +6442,9 @@ impl<A: RmAlloc> Table<A> {
                     status::INVALID_STATE
                 }
             } else {
-                let preserve = xid_code == crate::gpu::fault_stop::XID_PMU_FAULT
-                    && ch.pending_xid.is_some_and(|pending| pending != xid);
-                if preserve {
-                    Self::retry_channel_xid(os, ch, notifier);
-                }
-                if preserve && ch.pending_xid.is_some() {
-                    status::INVALID_STATE
-                } else {
-                    let st = xid.write(os, gpu, notifier);
-                    ch.pending_xid = (st == status::BUSY_RETRY).then_some(xid);
-                    st
-                }
+                let st = xid.write(os, gpu, notifier);
+                ch.pending_xid = (st == status::BUSY_RETRY).then_some(xid);
+                st
             };
             let count = match st {
                 status::OK => &mut delivery.written,
@@ -6472,16 +6455,12 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn retry_channel_xid(os: &mut dyn OsMemory, ch: &mut Channel, notifier: Notifier) {
-        ch.pending_xid = ch
-            .pending_xid
-            .filter(|record| record.write(os, ch.gpu, notifier) == status::BUSY_RETRY);
-    }
-
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
         for ch in self.channels.iter_mut().flatten() {
-            if let Some(notifier) = ch.notifier {
-                Self::retry_channel_xid(os, ch, notifier);
+            if let (Some(record), Some(notifier)) = (ch.pending_xid, ch.notifier) {
+                if record.write(os, ch.gpu, notifier) != status::BUSY_RETRY {
+                    ch.pending_xid = None;
+                }
             }
         }
     }
@@ -8447,29 +8426,6 @@ mod unit_tests {
             );
             assert!(os.stored.is_empty());
 
-            for code in [31, 62] {
-                let old = XidNotification {
-                    time: [19, 41],
-                    code,
-                    engine_type: 1,
-                };
-                let ch = table.channel_mut(client, handle).unwrap();
-                ch.pending_xid = Some(old);
-                ch.fault_rc_queued = Some(62);
-                os.stored.clear();
-                os.busy_write = code == 31;
-                os.busy_once = code == 62;
-                let out = table.notify_retiring_fault_groups(&mut engine, &mut os, 0, 62);
-                assert_eq!((out.failed, os.stored.is_empty()), (1, true));
-                let pending = table.channel(client, handle).unwrap().pending_xid;
-                assert_eq!(pending, Some(old));
-                os.busy_write = false;
-                table.channel_mut(client, handle).unwrap().fault_rc_queued = Some(62);
-                let delivered = table.notify_retiring_fault_groups(&mut engine, &mut os, 0, 62);
-                assert_eq!(delivered.written, 1);
-                assert!(table.channel(client, handle).unwrap().pending_xid.is_none());
-            }
-            os.stored.clear();
             let sibling = table.channel(client, handle).unwrap();
             let slot = table.channels.alloc_slot().unwrap();
             table.channels[slot] = Some(Channel {
@@ -10200,8 +10156,6 @@ mod unit_tests {
         t.mark_stopped(1, 0x11);
         assert!(!t.clear_fault_rc_queued(0, 0x1000, 13) && run(&mut t, true).1 == 0);
         assert!(t.clear_fault_rc_queued(0, 0x1000, 62));
-        t.mark_stopped(1, 0x12);
-        t.channel_mut(1, 0x12).unwrap().recovery_unconfirmed = true;
         assert_eq!(
             (run(&mut t, true), run(&mut t, true).1),
             (([0x2000, 0, 0, 0], 1), 0)

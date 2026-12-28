@@ -25,19 +25,17 @@ Existing entries keep their original numbers.
 
 ## PMU and FBQ
 
-### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
+### SD-3224: a GV100 fault hold keeps scheduling paused through close
 
-- **Stock:** 580.178.04 reports Xid 62 for a halted power management unit (`_nv052650rm`, `0xa1875a`). It has no such
-  hold.
-- **nvdriver:** a per-GPU flag refuses channel enables and keeps the paused runlists disabled through engine close and
-  memory clock restore, and a helper queues one recovery per running channel group. The runtime neither sets the flag nor
-  calls the helper until a fault timestamp is supplied. The fault tick pauses and preempts runlists,
-  downclocks with the P0 baseline reserved, and queues Xid 62. Close drains those notifications.
-  Reopen verifies the runlist release once the PMU is ready and the old runtime has retired.
+- **Stock:** 580.178.04 reports Xid 62 for a halted PMU (`_nv052650rm`, `0xa1875a`).
+- **nvdriver:** the fault tick refuses new enables, pauses and preempts runlists, and saves the P0 baseline before
+  downclocking. It keeps scheduling paused through engine close and memory-clock restore. Reopen verifies runlist release
+  after PMU readiness and retirement of the old runtime. Only the offline fixture supplies the fault timestamp. A live
+  PMU halt does not activate this path. Channel Xid 62 delivery for this fault is deferred.
 - **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `recover_running_groups`), comment `stock
+- **Suspect it when:** a live PMU halt produces no channel Xid 62, or enables return INVALID_STATE during fault recovery.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `release_runtime_fault_hold`), comment `stock
   divergence SD-3224`.
 - **Status:** open.
 

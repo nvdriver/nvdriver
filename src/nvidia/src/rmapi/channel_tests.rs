@@ -718,7 +718,6 @@ pub(super) struct TestOs {
     tokens: u64,
     pub stored: BTreeMap<(OsToken, u64), Vec<u8>>,
     pub busy_write: bool,
-    pub busy_once: bool,
     pub write_error: Option<NvStatus>,
     /// Where the doorbell page is in BAR1; `None`: only in BAR0.
     pub bar1_doorbell: Option<u64>,
@@ -880,7 +879,7 @@ impl OsMemory for TestOs {
             .ok_or(status::NOT_SUPPORTED)
     }
     fn kernel_write(&mut self, _: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {
-        if self.busy_write || core::mem::take(&mut self.busy_once) {
+        if self.busy_write {
             return status::BUSY_RETRY;
         }
         if let Some(st) = self.write_error {
