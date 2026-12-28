@@ -2502,6 +2502,13 @@ impl Ga10xGpu {
         core::mem::replace(&mut self.gsp, gsp)
     }
 
+    /// Seed the shutdown reading independently of a client's event query.
+    #[cfg(test)]
+    pub(crate) fn test_set_shutdown_mc(&mut self, mc: i32) {
+        self.hwmon_disc.temp_crit_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+        self.hwmon_temp_crit_mc = mc;
+    }
+
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
     #[cfg(test)]
     pub(crate) fn test_report_engine(&mut self, engine: usize) {
