@@ -2718,9 +2718,9 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
                 pages,
                 writable,
                 gpu_cacheable,
+                pte_kind,
                 ..
-                // no kind recorded, also for a block linear or depth layout (stock divergence SD-52)
-            } => (false, pages, 0, !writable, gpu_cacheable),
+            } => (false, pages, pte_kind, !writable, gpu_cacheable),
             Backing::Video {
                 offset, pte_kind, ..
             } => (true, offset, pte_kind, false, true),
@@ -11901,6 +11901,7 @@ pub(crate) fn check_uvm_kinds(
         pages: PAGES,
         writable: true,
         gpu_cacheable: false,
+        pte_kind: 0,
     };
     let system = |pte_kind| Backing::System {
         pages: PAGES,
@@ -19635,14 +19636,15 @@ mod dmabuf_hybrid_bar1_tests {
         const USER_PAGES: u32 = 0x100;
         let node = test_rmapi_node();
         for gpu in [GSP, VOLTA] {
-            // handle: the GPU and the recorded kind; pinned user memory records none
-            for kind in [0, 1, 6, 0x11, 0xfe, USER_PAGES] {
-                let backing = if kind == USER_PAGES {
+            // Bit 8 distinguishes pinned pages from ordinary system memory.
+            for kind in [0, 1, 6, 0x11, 0xfe, USER_PAGES, USER_PAGES | 1] {
+                let backing = if kind & USER_PAGES != 0 {
                     Backing::UserPages {
                         lock: 1,
                         pages: 1,
                         writable: true,
                         gpu_cacheable: false,
+                        pte_kind: kind as u8,
                     }
                 } else {
                     Backing::System {
@@ -19685,8 +19687,8 @@ mod dmabuf_hybrid_bar1_tests {
                     // target 0: the mapping GPU is not known, the owner's kind
                     for target in [GSP, 0] {
                         assert_eq!(
-                            [0, 1, 6, 0xfe, USER_PAGES].map(|k| on(target, GSP, k)),
-                            [6, z16, 6, 6, 6],
+                            [0, 1, 6, 0xfe, USER_PAGES, USER_PAGES | 1].map(|k| on(target, GSP, k)),
+                            [6, z16, 6, 6, 6, z16],
                             "{boot0:#x} on {target}"
                         );
                     }

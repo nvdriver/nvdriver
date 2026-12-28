@@ -13628,6 +13628,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // R580 os_desc_mem.c selects the layout from the OS descriptor before
+        // publishing it. NVOS32 function 27 supplies the type and attributes.
+        // Ordinary NVOS02 imports and external DMA-BUFs keep the default kind.
+        let alloc_type = get(params, 0);
+        let pte_kind = if matches!(alloc_type, 1 | 16)
+            && attr >> 12 & 3 == 0
+            && self
+                .gpus
+                .facts(device.gpu_id)
+                .is_some_and(|gpu| matches!(gpu.arch()[0], 0x160 | 0x170 | 0x190))
+        {
+            choose_turing_vram_kind(alloc_type, attr)
+        } else {
+            0
+        };
         let count = 1 + limit / 0x1000;
         let pages =
             match self
@@ -13649,6 +13664,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     pages,
                     writable: attr2 & 0x40_0000 == 0,
                     gpu_cacheable: memory::attr2_gpu_cacheable(attr2),
+                    pte_kind,
                 },
                 p2p: 0,
                 device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
@@ -13794,13 +13810,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Backing::UserPages {
                 pages,
                 gpu_cacheable,
+                pte_kind,
                 ..
             } => match self.system_page_dma_at(mem.gpu, pages, offset) {
                 Ok((base, address)) => (
                     base,
                     address,
                     1,
-                    0,
+                    u32::from(pte_kind),
                     if gpu_cacheable { 1 } else { 2 },
                     false,
                 ),
