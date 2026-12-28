@@ -16,6 +16,7 @@ enforces that `kernel-open/` contains:
 """
 
 from pathlib import Path
+import itertools
 import re
 import shutil
 import subprocess
@@ -34,7 +35,7 @@ _BRACE_OR_LITERAL_RE = re.compile(
 )
 _C_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|[{}()\[\];,*=]")
 _C_DIRECTIVE_RE = re.compile(r"^[ \t]*#[ \t]*([A-Za-z_]\w*)(.*)$")
-_C_CDEV_INIT_RE = re.compile(r"\bcdev_init\s*\(")
+_C_CDEV_INIT_RE = re.compile(r"\bcdev_init\s*(?:\)\s*)*\(")
 
 _C_TYPE_QUALIFIERS = frozenset(
     {
@@ -112,7 +113,7 @@ def _skip_qualifiers_and_attrs(tokens: list[str], idx: int) -> int:
     return idx
 
 
-def _expand_macro(tokens, index, macros):
+def _expand_macro(tokens, index, macros, disabled):
     name = tokens[index]
     alternatives = macros[name]
     end = index + 1
@@ -146,12 +147,73 @@ def _expand_macro(tokens, index, macros):
                 expanded.extend(values.get(tok, [tok]))
         else:
             expanded.append(name)
+    expanded = _rescan(expanded, macros, disabled | {name})
     if len(alternatives) > 1:
         expanded = [_TOK_IF, *expanded, _TOK_ENDIF]
     return expanded, end
 
 
-def _tokenize_c_with_directives(source: str) -> list[str]:
+def _rescan(tokens, macros, disabled=frozenset()):
+    result = []
+    i = 0
+    while i < len(tokens):
+        if tokens[i] in macros and tokens[i] not in disabled:
+            expansion, i = _expand_macro(tokens, i, macros, disabled)
+            result.extend(expansion)
+        else:
+            result.append(tokens[i])
+            i += 1
+    return result
+
+
+def _tokenize_c_with_directives(source):
+    # Replay repeated conditions that control definitions with a consistent
+    # choice. Other branches can still be merged by the declarator scanner.
+    lines = _strip_c_comments_and_literals(source).splitlines()
+    conditions = set()
+    repeated = set()
+    controlling = set()
+    with_elif = set()
+    stack = []
+    relevant = {"cdev"}
+    definitions = []
+    for line in lines:
+        m = _C_DIRECTIVE_RE.match(line)
+        if not m:
+            continue
+        directive, rest = m.groups()
+        if directive in ("if", "ifdef", "ifndef"):
+            key = (directive, rest.strip())
+            if key in conditions:
+                repeated.add(key)
+            conditions.add(key)
+            stack.append(key)
+        elif directive == "elif" and stack:
+            with_elif.add(stack[-1])
+        elif directive == "endif" and stack:
+            stack.pop()
+        elif directive in ("define", "undef"):
+            words = _C_TOKEN_RE.findall(rest)
+            if words:
+                definitions.append((words[0], set(words[1:]), tuple(stack)))
+
+    # Limit rescanning to macros that can introduce the tag, including wrappers.
+    changed = True
+    while changed:
+        changed = False
+        for name, body, _ in definitions:
+            if name not in relevant and body & relevant:
+                relevant.add(name)
+                changed = True
+    for name, _, guards in definitions:
+        if name in relevant:
+            controlling.update(guards)
+    keys = sorted(repeated & controlling - with_elif)
+    for choices in itertools.product((False, True), repeat=len(keys)):
+        yield _tokenize_path(lines, relevant, dict(zip(keys, choices)))
+
+
+def _tokenize_path(lines, relevant, choices):
     """Keep macro bodies separate and retain possible definitions across branches."""
     tokens = []
     bodies = []
@@ -159,20 +221,32 @@ def _tokenize_c_with_directives(source: str) -> list[str]:
     branches = []
     pending = []
 
-    for line in [*_strip_c_comments_and_literals(source).splitlines(), "#"]:
+    selected = []
+    for line in [*lines, "#"]:
+        directive_match = _C_DIRECTIVE_RE.match(line)
+        if directive_match:
+            kind, rest = directive_match.groups()
+            if kind in ("if", "ifdef", "ifndef"):
+                choice = choices.get((kind, rest.strip()))
+                selected.append(choice)
+                if choice is not None:
+                    continue
+            elif kind in ("else", "elif", "endif") and selected:
+                choice = selected[-1]
+                if kind == "endif":
+                    selected.pop()
+                elif choice is not None:
+                    selected[-1] = not choice if kind == "else" else False
+                if choice is not None:
+                    continue
+        if False in selected:
+            continue
         m = _C_DIRECTIVE_RE.match(line)
         if not m and line != "#":
             pending.extend(_C_TOKEN_RE.findall(line))
             continue
 
-        i = 0
-        while i < len(pending):
-            if pending[i] in macros:
-                expansion, i = _expand_macro(pending, i, macros)
-                tokens.extend(expansion)
-            else:
-                tokens.append(pending[i])
-                i += 1
+        tokens.extend(_rescan(pending, macros))
         pending.clear()
         if not m:
             continue
@@ -185,7 +259,7 @@ def _tokenize_c_with_directives(source: str) -> list[str]:
                 body = _C_TOKEN_RE.findall(replacement)
                 bodies.extend([*body, _TOK_MACRO_BOUNDARY])
                 macros.pop(name, None)
-                if any(body[i:i + 2] == ["struct", "cdev"] for i in range(len(body))):
+                if name in relevant:
                     if params is not None:
                         params = tuple(_C_TOKEN_RE.findall(params)[1:-1:2])
                     macros[name] = {(params, tuple(body))}
@@ -213,11 +287,12 @@ def _tokenize_c_with_directives(source: str) -> list[str]:
     return tokens + [_TOK_MACRO_BOUNDARY] + bodies
 
 
-def _has_non_pointer_declarator(tokens, start, in_params, in_macro):
+def _has_non_pointer_declarator(tokens, start, in_params, in_macro, enclosing):
     """Check each alternative, merging identical declaration states at #endif."""
     # Negative depth expects a pointer and counts open declarator parentheses.
     states = {(-1, False)}
-    branches = []
+    # The tag only exists on the current arm of each enclosing conditional.
+    branches = [(set(), set(), False) for _ in range(enclosing)]
     i = start
     while i < len(tokens) and (states or branches):
         tok = tokens[i]
@@ -266,7 +341,13 @@ def _has_non_pointer_declarator(tokens, start, in_params, in_macro):
 
 
 def _find_non_pointer_struct_cdev(source: str) -> list[str]:
-    tokens = _tokenize_c_with_directives(source)
+    if "cdev" not in _C_LINE_CONT_RE.sub("", source):
+        return []
+    return [hit for tokens in _tokenize_c_with_directives(source)
+            for hit in _scan_declarations(tokens)]
+
+
+def _scan_declarations(tokens):
     hits = []
     in_macro = False
     # A statement expression starts a fresh declaration scope inside parentheses.
@@ -301,7 +382,7 @@ def _find_non_pointer_struct_cdev(source: str) -> list[str]:
         if tok in (_TOK_IF, _TOK_ELIF_ELSE, _TOK_ELSE, _TOK_ENDIF):
             continue
         if tok == "cdev" and after_struct:
-            if _has_non_pointer_declarator(tokens, i + 1, bool(levels[-1]), in_macro):
+            if _has_non_pointer_declarator(tokens, i + 1, bool(levels[-1]), in_macro, len(branches)):
                 hits.append("struct " + " ".join(tokens[i:i + 11]))
         after_struct = tok == "struct"
     return hits
@@ -355,7 +436,11 @@ class RmapiCdevDynamicTests(unittest.TestCase):
         )
 
     def test_struct_cdev_detector_enforces_pointer_only_invariant(self):
+        conditional_type = "#if A\n#define CD struct cdev *\n#else\n#define CD int\n#endif\n"
         forbidden_cases = [
+            "#define CD struct cdev *\n#define DECL(x) x\nDECL(({ CD p, object; 0; }));",
+            "#define CDP struct cdev *\n#define WRAP CDP\nstatic WRAP p, object;",
+            conditional_type + "#if A\nstatic CD p, object;\n#else\nstatic CD q;\n#endif",
             "#if A\n#define CD struct cdev *\n#else\n#define CD int\n#endif\nstatic CD p, object;",
             "#define CD struct cdev *\n#if A\n#undef CD\n#endif\nstatic CD p, object;",
             "#define DECL_PTR(name) static struct cdev *name\nDECL_PTR(p), object;",
@@ -405,6 +490,9 @@ class RmapiCdevDynamicTests(unittest.TestCase):
                 )
 
         allowed_cases = [
+            conditional_type + "#if A\nstatic CD p;\n#else\nstatic CD q;\n#endif",
+            "#define CDP struct cdev *\n#define WRAP CDP\nstatic WRAP p, *q;",
+            "#define CD struct cdev *\n#define DECL(x) x\nDECL(({ CD p, *q; 0; }));",
             "#if A\n#define CD struct cdev *\n#else\n#define CD int\n#endif\nstatic CD p, *object;",
             "#define CD struct cdev *\n#if A\n#undef CD\n#endif\nstatic CD p, *object;",
             "#define DECL_PTR(name) static struct cdev *name\nDECL_PTR(p), *object;",
@@ -441,6 +529,8 @@ class RmapiCdevDynamicTests(unittest.TestCase):
                 )
 
     def test_cdev_init_detector_ignores_comments_and_string_literals(self):
+        self.assertTrue(_has_cdev_init_call("(cdev_init)(p, ops);"))
+        self.assertTrue(_has_cdev_init_call("((cdev_init))(p, ops);"))
         self.assertTrue(_has_cdev_init_call("cdev_init(&c, &fops);"))
         self.assertFalse(_has_cdev_init_call('const char *s = "cdev_init(x)";'))
         self.assertFalse(_has_cdev_init_call("/* cdev_init(&c, &fops); */"))

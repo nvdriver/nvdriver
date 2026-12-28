@@ -1541,21 +1541,23 @@ int nv_rs_chrdev_add(struct cdev **out_cdev, const struct file_operations *fops,
     }
     cdev = cdev_alloc();
     if (!cdev) {
-        if (name)
-            unregister_chrdev_region(*devno, minors);
-        return -ENOMEM;
+        rc = -ENOMEM;
+        goto fail_region;
     }
     cdev->ops = fops;
     cdev->owner = THIS_MODULE;
     rc = cdev_add(cdev, *devno, served);
     if (rc) {
         kobject_put(&cdev->kobj);
-        if (name)
-            unregister_chrdev_region(*devno, minors);
-        return rc;
+        goto fail_region;
     }
     *out_cdev = cdev;
     return 0;
+
+fail_region:
+    if (name)
+        unregister_chrdev_region(*devno, minors);
+    return rc;
 }
 
 void nv_rs_chrdev_del(struct cdev **cdev)
