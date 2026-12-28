@@ -79,6 +79,8 @@ unsafe extern "C" {
     fn nv_rs_version_lock();
     #[cfg(not(test))]
     fn nv_rs_version_unlock();
+    #[cfg(test)]
+    pub(crate) fn fixture_hwmon_update_sample_calls() -> u32;
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
@@ -982,6 +984,15 @@ fn handle_host_nvpcf_013b(
     );
     crate::ga10x_gsp::free(raw);
     st
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_hwmon_sample(
+    gpu_id: u32,
+    sample: &nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+) {
+    // SAFETY: The adapter copies the live repr(C) sample synchronously and checks the GPU slot.
+    unsafe { nv_rs_hwmon_update_sample(gpu_id, sample) };
 }
 
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
@@ -8277,7 +8288,6 @@ fn gp102_hwmon_poll_admits_all_gp102_boards_including_p40_and_fails_closed() {
         fn fixture_mmio_set(offset: u64, value: u32);
         fn fixture_mmio_fail_read_nth(offset: u64, nth: u32);
         fn fixture_hwmon_update_sample_reset();
-        fn fixture_hwmon_update_sample_calls() -> u32;
         fn fixture_hwmon_update_sample_last(
             gpu_id: *mut u32,
             valid_mask: *mut u32,
