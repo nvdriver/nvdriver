@@ -119,8 +119,11 @@ cargo test -p nv-rs-core --test composed_future_chip --locked
 cargo test -p nv-rs-core --lib gpu::class_list_gmc::tests --locked
 cargo test -p nv-rs-core --lib gpu::engine_set::tests --locked
 cargo clippy -p nv-rs-core --lib --tests --locked -- -D warnings
-python3 -B -m unittest discover -s tests/offline -p 'test_qualify_composable_hardware.py'
+python3 -B tests/offline/test_qualify_composable_hardware.py
 ```
+
+The Python command runs the qualification test file directly so a missing
+file fails instead of reporting a successful run with zero tests.
 
 The combined fixture `src/nvidia/tests/composed_future_chip.rs` exercises the
 existing class list, manifest, EngineSet and dispatcher with simulated callbacks.
