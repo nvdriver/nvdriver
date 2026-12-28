@@ -102,6 +102,26 @@ def _compare(stock_report, stock_log, rust_report, rust_log):
 
 
 class VfioParityDiffTests(unittest.TestCase):
+    def test_gsp_init_time_requires_success_on_the_first_result(self) -> None:
+        prefix = "ga10x: GSP-RM up: ms after booter-load, result "
+        failed = prefix + "1e5 40 0 0"
+        explicit = "ga10x: GSP-RM init failed: elapsed ms, result "
+        passed = prefix + "334 0 0 0"
+        for log, elapsed, status in (
+            (failed, None, 0x40),
+            (explicit + "1e5 40 0 0\n" + passed, None, 0x40),
+            (explicit + "1e5 0 0 0", None, 0),
+            (failed + "\n" + passed, None, 0x40),
+            (passed + "\n" + failed, 820, 0),
+            (prefix + "1e5\n0 0 0", None, None),
+            (prefix + "1e5 0?\n" + passed, None, None),
+            ("", None, None),
+        ):
+            with self.subTest(log=log):
+                metrics = vdiff.extract_telemetry_metrics({}, {}, {}, log)
+                self.assertEqual(metrics["gsp_init_ms"], elapsed)
+                self.assertEqual(metrics["gsp_init_status"], status)
+
     def test_compare_artifacts_ignores_volatile_fields_and_passes(self) -> None:
         stock_log = "\n".join([
             "PASS nvml_identity RTX 4060",
@@ -381,6 +401,26 @@ class VfioParityDiffTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):  # a second run can never reuse or overwrite the first one's files
                     vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
                 self.assertEqual(len(seen), 1)
+    def test_live_mode_stops_after_failed_stock_verdict(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            repo = self._fake_repo_with_rust_ko(td)
+            out = Path(td) / "o"
+
+            def arm(driver, *args, phase, **kwargs):
+                self.assertEqual(driver, "stock")
+                phase["guest"] = True
+                return {"state": "failed", "passed": False}, ""
+
+            with mock.patch.object(vdiff, "ROOT", repo), mock.patch.object(rvg, "root_refusal", return_value=None), \
+                    mock.patch.object(vdiff, "run_vfio_arm", arm):
+                with self.assertRaisesRegex(RuntimeError, r"stock workload failed; see stock/report\.json"):
+                    vdiff.main(["--bdf", "0000:fe:00.0", "--cmd", "true", "--out-dir", str(out)])
+            report = json.loads((out / "parity.json").read_text())
+            self.assertEqual((report["state"], report["passed"]), ("errored", False))
+            self.assertIn("stock/report.json", report["error"])
+            self.assertFalse((out / "rust").exists())
+
     def test_parity_publishes_started_before_the_first_arm(self) -> None:
         rvg = vdiff._rvg()
         with tempfile.TemporaryDirectory() as td:

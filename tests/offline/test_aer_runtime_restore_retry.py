@@ -55,6 +55,7 @@ static int deadline_checks;
 static unsigned long msecs_to_jiffies(unsigned int ms) { return ms / 10; }
 static int nv_rs_bar1_gpu_slot(u32 gpu_id) { (void)gpu_id; return test_slot; }
 static u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return test_seq; }
+static void nv_rs_rmapi_restore_native_dmabufs_seq(u32 gpu_id, u64 expected_seq) { (void)gpu_id; (void)expected_seq; }
 
 static void check_fresh_deadline(unsigned long deadline)
 {

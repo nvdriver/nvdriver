@@ -5,8 +5,9 @@ Runs the exact same workload inside disposable QEMU/KVM VFIO VMs on the same GPU
 under `--driver stock` and `--driver rust` via `tools/vm/run_vfio_guest.py`,
 collects `nvidia-smi -q -x`, `/sys/class/hwmon`, VRAM overhead, power, and workload
 results, and diffs the fields into a JSON report. `gsp_init_ms` is read from the
-Rust driver's `ga10x: GSP-RM up` line only (first GPU, and only on the code path
-that prints it); no stock figure is compared.
+Rust driver's first GSP-RM result line only if the initialization status
+is zero. `gsp_init_status` carries the numeric status even on failure. Neither
+metric is compared to stock.
 
 Supports `--compare-only` to diff previously captured VFIO guest logs/reports
 offline without touching any GPU.
@@ -41,7 +42,8 @@ HWMON_END = "NV_PARITY_HWMON_END"
 # Custom workloads can also report `NAME: FAIL ...`.
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
-GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
+GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
+GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
 PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
@@ -201,8 +203,12 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             n = occurrences[name] = occurrences.get(name, 0) + 1
             key = name if n == 1 else f"{name}#{n}"
             checks[key] = {"status": status, "detail": detail}
-    gsp_match = GSP_UP_RE.search(log_text)
-    gsp_init_ms = int(gsp_match.group(1), 16) if gsp_match else None
+    gsp_match = GSP_INIT_RE.search(log_text)
+    # Older logs used "up" even on failure. Require both the success label
+    # and a zero GSP_INIT_DONE status, without falling through to another GPU.
+    result = GSP_RESULT_RE.search(gsp_match.group()) if gsp_match else None
+    gsp_status = int(result.group(2), 16) if result else None
+    gsp_init_ms = int(result.group(1), 16) if gsp_match and gsp_match[1] == "up" and result and gsp_status == 0 else None
     return {
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
@@ -211,6 +217,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
         "suite_failed": not rvg.suites_passed(suite_jsons),
         "checks": checks,
         "gsp_init_ms": gsp_init_ms,
+        "gsp_init_status": gsp_status,
         "counts": {
             "pass": sum(1 for v in checks.values() if v["status"] == "PASS"),
             "fail": sum(1 for v in checks.values() if v["status"] == "FAIL"),
@@ -335,6 +342,7 @@ def extract_telemetry_metrics(
     return {
         "elapsed_ms": report.get("elapsed_ms"),
         "gsp_init_ms": summary["gsp_init_ms"],
+        "gsp_init_status": summary["gsp_init_status"],
         "reserved_vram_mib": _parse_num_unit(fb.get("reserved")),
         "total_vram_mib": _parse_num_unit(fb.get("total")),
         "power_draw_w": _power_w(pwr),
@@ -1251,6 +1259,8 @@ def _main(argv: list[str] | None, flag: Any) -> int:
                     with_companions=args.with_companions, modparams=args.modparams, pass_audio=args.pass_audio, arm_dir=run_dir / driver,
                     allow_stock_version=args.allow_stock_version if driver == "stock" else False, flag=flag, phase=phase,
                     require_uvm=args.cmd is None)
+                if driver == "stock" and not arms[driver][0]["passed"]:
+                    raise RuntimeError("stock workload failed; see stock/report.json in the parity directory")
             (s_rep, s_log), (r_rep, r_log) = arms["stock"], arms["rust"]
             return {**compare_artifacts(s_rep, s_log, r_rep, r_log, same_invocation=True), **stock_fields(s_rep)}
 

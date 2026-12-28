@@ -12,8 +12,16 @@
 
 /* Minimal no-op adapters for the first-open stage fixture. */
 u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
-u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
-int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
+int nv_rs_pci_upstream_get_target_gen(void *pci)
+{
+    return pci ? 0 : -EINVAL;
+}
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen)
+{
+    if (!pci || gen < 1 || gen > 5)
+        return -EINVAL;
+    return 0;
+}
 bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
 {
     (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
@@ -127,6 +135,56 @@ void nv_rs_live_fan_lock_acquire(void)
 void nv_rs_live_fan_lock_release(void)
 {
     if (pthread_mutex_unlock(&live_fan_lock))
+        abort();
+}
+
+static pthread_mutex_t live_irq_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t irq_top_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t deferred_irq_table_lock = PTHREAD_MUTEX_INITIALIZER;
+
+size_t nv_rs_deferred_irq_lock(void)
+{
+    if (pthread_mutex_lock(&deferred_irq_table_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_deferred_irq_unlock(size_t flags)
+{
+    (void)flags;
+    if (pthread_mutex_unlock(&deferred_irq_table_lock))
+        abort();
+}
+
+void nv_rs_live_irq_state_lock_acquire(u32 slot)
+{
+    (void)slot;
+    if (pthread_mutex_lock(&live_irq_state_lock))
+        abort();
+}
+
+void nv_rs_live_irq_state_lock_release(u32 slot)
+{
+    (void)slot;
+    if (pthread_mutex_unlock(&live_irq_state_lock))
+        abort();
+}
+
+size_t nv_rs_irq_top_lock(void *irq)
+{
+    if (!irq)
+        return 0;
+    if (pthread_mutex_lock(&irq_top_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_irq_top_unlock(void *irq, size_t flags)
+{
+    (void)flags;
+    if (!irq)
+        return;
+    if (pthread_mutex_unlock(&irq_top_lock))
         abort();
 }
 
@@ -311,8 +369,16 @@ u64 fixture_ga10x_error_code(void)
     return ga10x_error_code;
 }
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
-bool nv_rs_ga10x_events_enabled(void) { return false; }
+/* While set, GA10x events are on and the hard interrupt's register accesses go to this model of a test. */
+typedef int (*fixture_irq_regs_fn)(void *pci, u64 offset, u32 *value, bool write);
+static fixture_irq_regs_fn irq_regs;
+void fixture_irq_regs(fixture_irq_regs_fn model) { irq_regs = model; }
+bool nv_rs_ga10x_events_enabled(void) { return irq_regs != NULL; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
+static const char *ga10x_nvlink = "off";
+const char *nv_rs_ga10x_nvlink(void) { return ga10x_nvlink; }
+void fixture_set_ga10x_nvlink(const char *value);
+void fixture_set_ga10x_nvlink(const char *value) { ga10x_nvlink = value; }
 static pthread_mutex_t uvm_kchan_lock[8] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
@@ -454,6 +520,7 @@ int nv_rs_rmapi_quiesce_runtime_bar1(u32) { return 0; }
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32, u64 *out_seq) { if (out_seq) *out_seq = 0; return 0; }
 void nv_rs_rmapi_runtime_userd_ready_seq(u32, u64) {}
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32, u64) {}
+void nv_rs_rmapi_revoke_native_dmabufs(u32) {}
 u64 nv_rs_rmapi_commit_runtime_bar1(u32) { return 0; }
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32) {}
 void nv_rs_rmapi_schedule_revoke_lost(u32) {}
@@ -890,9 +957,7 @@ void nv_rs_rmapi_os_put_pid(u64 handle)
 }
 u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle) { return (u32)handle; }
 long nv_rs_test_pid_refs(void) { return test_pid_refs; }
-void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
-void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 static _Thread_local bool fail_next_uvm_procfs_add;
 static _Thread_local bool skip_uvm_procfs_add;
@@ -1182,39 +1247,311 @@ int nv_rs_irq_prepare(void *pci, u32 allowed, u32 max_vectors, const struct nv_r
         *out = &fixture_gp102_irq_sentinel;
     return fixture_gp102_irq_prepare_rc;
 }
-int nv_rs_irq_arm(void *irq)
+/* The interrupt as a test with a model (`irq_regs`) binds and arms it; the test is the interrupt. */
+struct fixture_irq_ops { int (*mask)(void *); int (*unmask)(void *); u32 (*top)(void *, u32); void (*thread)(void *, u32); };
+static const struct fixture_irq_ops *irq_ops;
+static void *irq_ctx;
+u32 fixture_irq_top(void) { return irq_ops->top(irq_ctx, 0); }
+void fixture_irq_thread(void) { irq_ops->thread(irq_ctx, 0); }
+struct nv_rs_test_irq_slot {
+    bool allocated;
+    bool armed;
+    bool mask_required;
+    bool all_bank_fail_closed;
+    bool closing;
+    struct nv_rs_irq_ops ops;
+    void *context;
+};
+#define NV_RS_TEST_IRQ_SLOTS 40u
+static struct nv_rs_test_irq_slot test_irq_slots[NV_RS_TEST_IRQ_SLOTS];
+
+static struct nv_rs_test_irq_slot *as_test_irq(void *ptr)
 {
-    if (!fixture_gp102_irq_on) {
-        fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
-        abort();
+    for (unsigned i = 0; i < NV_RS_TEST_IRQ_SLOTS; i++) {
+        if (&test_irq_slots[i] == ptr && test_irq_slots[i].allocated)
+            return &test_irq_slots[i];
     }
-    if (irq != &fixture_gp102_irq_sentinel)
+    abort();
+}
+
+void *nv_rs_test_irq_alloc(void)
+{
+    for (unsigned i = 0; i < NV_RS_TEST_IRQ_SLOTS; i++) {
+        if (!test_irq_slots[i].allocated) {
+            test_irq_slots[i] = (struct nv_rs_test_irq_slot){ .allocated = true };
+            return &test_irq_slots[i];
+        }
+    }
+    abort();
+}
+
+void nv_rs_test_irq_free_raw(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    *s = (struct nv_rs_test_irq_slot){ 0 };
+}
+
+bool nv_rs_test_irq_is_armed(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    return s->armed;
+}
+
+bool nv_rs_test_irq_mask_required(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    return s->mask_required;
+}
+
+static int test_irq_bind_fail_once;
+
+void fixture_irq_bind_fail_once(int rc)
+{
+    test_irq_bind_fail_once = rc;
+}
+
+int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
+{
+    if (irq_regs) {
+        (void)ptr;
+        irq_ops = (const void *)ops;
+        irq_ctx = context;
+        return 0;
+    }
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (!ops || !context || !ops->mask || !ops->unmask || !ops->top || !ops->thread)
         return -EINVAL;
-    fixture_gp102_irq_arms++;
-    if (fixture_gp102_irq_arm_rc != 0)
-        return fixture_gp102_irq_arm_rc;
-    if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->unmask) {
-        fixture_gp102_irq_unmasks++;
-        return fixture_gp102_irq_ops->unmask(fixture_gp102_irq_ctx);
+    if (test_irq_bind_fail_once) {
+        int err = test_irq_bind_fail_once;
+        test_irq_bind_fail_once = 0;
+        return err;
     }
+    if (s->closing)
+        return -ENODEV;
+    if (s->context)
+        return -EBUSY;
+    int err = ops->mask(context);
+    if (!err) {
+        s->ops = *ops;
+        s->context = context;
+        if (!s->all_bank_fail_closed)
+            s->mask_required = false;
+    }
+    return err;
+}
+
+/*
+ * Host-fixture IRQ state-machine mirror (AGENTS.md §4 exception: this standalone
+ * kernel-unit C fixture compiles without Linux kernel headers and defines its own
+ * `nv_rs_pci_*` host stubs that collide with `tests/irq-mock/irq_mock.h`, so it
+ * cannot directly `#include "irq_adapter.c"`). Transitions here are kept aligned
+ * with production `kernel-open/nvidia/irq_adapter.c` (unified fail-closed disarm +
+ * `mask_required = true` on `nv_rs_irq_arm_with` rollback mask failures, `-ESTALE`
+ * first-mask disarm -> `-EIO`, rollback unmask failures, `top_lock` serialization
+ * on matching temporary unmask callbacks, and `all_bank_fail_closed`).
+ */
+int nv_rs_irq_arm_with(void *ptr, int (*bound)(void *), int (*unmask)(void *))
+{
+    if (irq_regs) {
+        if (unmask && bound == irq_ops->unmask) {
+            size_t flags = nv_rs_irq_top_lock(ptr);
+            int err = unmask(irq_ctx);
+            nv_rs_irq_top_unlock(ptr, flags);
+            return err;
+        }
+        return irq_ops->unmask(irq_ctx);
+    }
+    if (fixture_gp102_irq_on && ptr == &fixture_gp102_irq_sentinel) {
+        fixture_gp102_irq_arms++;
+        if (fixture_gp102_irq_arm_rc != 0)
+            return fixture_gp102_irq_arm_rc;
+        if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->unmask) {
+            fixture_gp102_irq_unmasks++;
+            if (unmask && bound == fixture_gp102_irq_ops->unmask) {
+                size_t flags = nv_rs_irq_top_lock(ptr);
+                int err = unmask(fixture_gp102_irq_ctx);
+                nv_rs_irq_top_unlock(ptr, flags);
+                return err;
+            }
+            return fixture_gp102_irq_ops->unmask(fixture_gp102_irq_ctx);
+        }
+        return 0;
+    }
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->closing)
+        return -ENODEV;
+    if (s->armed)
+        return -EBUSY;
+    if (!s->context)
+        return -EOPNOTSUPP;
+    if (s->all_bank_fail_closed)
+        return -EIO;
+    s->armed = true;
+    int err;
+    if (unmask && bound == s->ops.unmask) {
+        size_t flags = nv_rs_irq_top_lock(ptr);
+        err = unmask(s->context);
+        nv_rs_irq_top_unlock(ptr, flags);
+    } else {
+        err = s->ops.unmask(s->context);
+    }
+    if (!err) {
+        s->mask_required = false;
+        return 0;
+    }
+    int merr = s->ops.mask(s->context);
+    if (merr) {
+        s->armed = false;
+        s->mask_required = true;
+        return merr;
+    }
+    s->armed = false;
+    merr = s->ops.mask(s->context);
+    if (merr) {
+        s->mask_required = true;
+        return merr;
+    }
+    if (s->all_bank_fail_closed)
+        s->mask_required = true;
+    else
+        s->mask_required = false;
+    return err;
+}
+
+int nv_rs_irq_quiesce(void *ptr)
+{
+    if (irq_regs) {
+        (void)ptr;
+        return irq_ops->mask(irq_ctx);
+    }
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->closing)
+        return -ENODEV;
+    bool was_armed = s->armed;
+    bool need_mask = was_armed || s->mask_required;
+    if (need_mask) {
+        if (!s->context || !s->ops.mask) {
+            s->armed = false;
+            s->mask_required = true;
+            return -EIO;
+        }
+        int err = s->ops.mask(s->context);
+        if (err) {
+            if (err == -ESTALE) {
+                s->armed = false;
+                s->mask_required = true;
+                return -EIO;
+            }
+            if (!was_armed)
+                s->armed = false;
+            s->mask_required = true;
+            return err;
+        }
+    }
+    s->armed = false;
+    if (need_mask) {
+        int err = s->ops.mask(s->context);
+        if (err) {
+            if (!was_armed) {
+                s->mask_required = true;
+                return err;
+            }
+            s->armed = true;
+            if (s->ops.unmask(s->context) != 0) {
+                if (s->ops.mask(s->context) == 0) {
+                    s->armed = false;
+                    if (s->ops.mask(s->context) == 0) {
+                        if (s->all_bank_fail_closed) {
+                            s->mask_required = true;
+                            return -EIO;
+                        }
+                        s->mask_required = false;
+                        return 0;
+                    }
+                    s->armed = true;
+                    if (s->ops.unmask(s->context) != 0) {
+                        s->armed = false;
+                        s->mask_required = true;
+                    }
+                } else {
+                    s->armed = false;
+                    s->mask_required = true;
+                }
+            }
+            return err;
+        }
+    }
+    if (s->all_bank_fail_closed) {
+        s->mask_required = true;
+        return -EIO;
+    }
+    s->mask_required = false;
     return 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
-int nv_rs_irq_close(void *irq)
+int nv_rs_irq_arm(void *ptr) { return nv_rs_irq_arm_with(ptr, NULL, NULL); }
+int nv_rs_irq_fail_closed(void *ptr)
 {
-    if (!fixture_gp102_irq_on) {
-        fputs("unexpected kernel call: nv_rs_irq_close\n", stderr);
-        abort();
+    if (irq_regs) {
+        (void)ptr;
+        return -EIO;
     }
-    if (irq != &fixture_gp102_irq_sentinel)
-        return -EINVAL;
-    fixture_gp102_irq_closes++;
-    if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->mask) {
-        fixture_gp102_irq_masks++;
-        (void)fixture_gp102_irq_ops->mask(fixture_gp102_irq_ctx);
-    }
-    return fixture_gp102_irq_close_rc;
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->closing)
+        return -ENODEV;
+    s->armed = false;
+    s->mask_required = true;
+    s->all_bank_fail_closed = true;
+    return -EIO;
 }
+
+void nv_rs_irq_clear_all_bank_fail_closed(void *ptr)
+{
+    if (irq_regs) {
+        (void)ptr;
+        return;
+    }
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    s->all_bank_fail_closed = false;
+}
+
+bool nv_rs_irq_is_all_bank_fail_closed(void *ptr)
+{
+    if (irq_regs) {
+        (void)ptr;
+        return false;
+    }
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    return s->all_bank_fail_closed;
+}
+
+int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))
+{
+    if (fixture_gp102_irq_on && ptr == &fixture_gp102_irq_sentinel) {
+        fixture_gp102_irq_closes++;
+        if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->mask) {
+            fixture_gp102_irq_masks++;
+            (void)fixture_gp102_irq_ops->mask(fixture_gp102_irq_ctx);
+        }
+        if (fixture_gp102_irq_close_rc == 0 && retire)
+            retire(ptr);
+        return fixture_gp102_irq_close_rc;
+    }
+    int err = nv_rs_irq_quiesce(ptr);
+    if (err)
+        return err;
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    s->closing = true;
+    if (retire)
+        retire(ptr);
+    *s = (struct nv_rs_test_irq_slot){ 0 };
+    return 0;
+}
+
+int nv_rs_irq_close(void *ptr)
+{
+    return nv_rs_irq_close_notify(ptr, NULL);
+}
+
 int nv_rs_irq_close_lost(void *irq)
 {
     if (!fixture_gp102_irq_on) {
@@ -1226,7 +1563,6 @@ int nv_rs_irq_close_lost(void *irq)
     fixture_gp102_irq_closes_lost++;
     return fixture_gp102_irq_close_rc;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
@@ -1247,15 +1583,30 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 static bool gsp_regs_on;
 /* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
 static void *gsp_regs_pci;
-/* One failing register read (`fixture_gsp_read_fails_once`): the next read of that offset returns the code. */
+/* One failing register read (`fixture_gsp_read_fails_nth` / `_once`): after `skip` reads of `offset`, the next read returns `rc`. */
 static u64 gsp_read_fail_offset;
+static unsigned gsp_read_fail_skip;
 static int gsp_read_fail_rc;
-void fixture_gsp_read_fails_once(u64 offset, int rc)
+void fixture_gsp_read_fails_nth(u64 offset, unsigned skip, int rc)
 {
     gsp_read_fail_offset = offset;
+    gsp_read_fail_skip = skip;
     gsp_read_fail_rc = rc;
 }
+void fixture_gsp_read_fails_once(u64 offset, int rc)
+{
+    fixture_gsp_read_fails_nth(offset, 0, rc);
+}
+/* The GPU's DMA is revoked right after the next read of this register (`fixture_gsp_read_loses_gpu`). */
+static u64 gsp_read_loss_offset;
+void fixture_gsp_read_loses_gpu(u64 offset) { gsp_read_loss_offset = offset; }
 static bool tlb_inv_stuck;
+static bool pmc_en_set_ignored;
+void fixture_pmc_en_set_ignored(bool ignored);
+void fixture_pmc_en_set_ignored(bool ignored)
+{
+    pmc_en_set_ignored = ignored;
+}
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
@@ -1332,6 +1683,8 @@ void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
     tlb_inv_stuck = false;
+    pmc_en_set_ignored = false;
+    test_irq_bind_fail_once = 0;
     gsp_reg_count = 0;
     access_count = 0;
     if (!on)
@@ -1479,6 +1832,8 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (irq_regs)
+        return irq_regs(pci, offset, value, false);
     if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -1486,12 +1841,20 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     if (gsp_regs_removed(pci))
         return -ENODEV;
     if (gsp_read_fail_rc && offset == gsp_read_fail_offset) {
-        int rc = gsp_read_fail_rc;
-        gsp_read_fail_rc = 0;
-        return rc;
+        if (gsp_read_fail_skip) {
+            gsp_read_fail_skip--;
+        } else {
+            int rc = gsp_read_fail_rc;
+            gsp_read_fail_rc = 0;
+            return rc;
+        }
     }
     *value = *gsp_reg(offset);
     log_access('r', offset, *value);
+    if (gsp_read_loss_offset && offset == gsp_read_loss_offset) {
+        gsp_read_loss_offset = 0;
+        fixture_suspend_dma_revoke(true);
+    }
     return 0;
 }
 /* The VF invalidate lock (pci_adapter.c): the unit tests run one thread on a fake adapter. */
@@ -1505,6 +1868,8 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (irq_regs)
+        return irq_regs(pci, offset, &value, true);
     if (gsp_regs_refuse(pci))
         abort();
     if (gsp_regs_removed(pci))
@@ -1516,6 +1881,12 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)
             value &= ~(1u << 31);
+        else if (offset == 0x00000160u && !pmc_en_set_ignored)
+            *gsp_reg(0x00000140u) |= value;
+        else if (offset == 0x00000180u)
+            *gsp_reg(0x00000140u) &= ~value;
+        else if (offset == 0x00000184u)
+            *gsp_reg(0x00000144u) &= ~value;
         *gsp_reg(offset) = value;
         return 0;
     }
@@ -1810,3 +2181,61 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+u32 nv_rs_os_context(void) { return 0; }
+void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
+u32 nv_rs_registry_msi_options(const char **global, const char **per_device)
+{
+    if (global)
+        *global = NULL;
+    if (per_device)
+        *per_device = NULL;
+    return 0;
+}
+/* Cold-PCI registration fixture: aborts by default unless a test enables
+ * `fixture_cold_irq_set(true, err)` to exercise `ColdRegistration` ->
+ * `PublishedColdIrq` -> `LiveEngine` arm/refresh/teardown end to end. */
+static bool fixture_cold_irq_enabled;
+static int fixture_cold_irq_error;
+void fixture_cold_irq_set(bool enabled, int register_error)
+{
+    fixture_cold_irq_enabled = enabled;
+    fixture_cold_irq_error = register_error;
+}
+int nv_rs_irq_cold_capabilities(void *pci, bool query_msix, u32 *msix_vectors,
+    bool *msi_capable, bool *legacy_irq_present)
+{
+    (void)pci;
+    (void)query_msix;
+    if (!fixture_cold_irq_enabled)
+        abort();
+    if (!msix_vectors || !msi_capable || !legacy_irq_present)
+        return -EINVAL;
+    *msix_vectors = 0;
+    *msi_capable = true;
+    *legacy_irq_present = true;
+    return 0;
+}
+int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vectors,
+    bool msi_capable, bool legacy_irq_present, void **out)
+{
+    (void)pci;
+    (void)msi_config;
+    (void)admitted_msix_vectors;
+    (void)msi_capable;
+    (void)legacy_irq_present;
+    if (!fixture_cold_irq_enabled)
+        abort();
+    if (!out)
+        return -EINVAL;
+    if (fixture_cold_irq_error) {
+        *out = NULL;
+        return fixture_cold_irq_error;
+    }
+    *out = nv_rs_test_irq_alloc();
+    return 0;
+}
+void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
+{
+    (void)pci;
+    (void)progress;
+}
