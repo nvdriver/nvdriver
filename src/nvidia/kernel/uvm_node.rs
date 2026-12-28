@@ -6783,8 +6783,8 @@ impl Backend for KernelUvmBackend {
             return Ok(status::INVALID_ADDRESS);
         }
         let pages = length / PAGE_4K;
-        // A one-page request needs one range lookup and the same two DMA
-        // translations as the general preflight/write path.
+        // The only page is also the last preflight check. Its range and
+        // DMA mapping stay live under nv_rs_uvm_lock through the PTE write.
         if pages == 1 {
             let Some(range) = table.iter().find(|r| {
                 r.active
@@ -6798,12 +6798,16 @@ impl Backend for KernelUvmBackend {
             if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
                 return Ok(status::INVALID_ADDRESS);
             }
+            // SAFETY: the active range owns the checked page slot under the UVM lock.
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
-            if cpu.is_null() || unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) } == 0 {
+            if cpu.is_null() {
                 return Ok(status::INVALID_ADDRESS);
             }
-            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            // SAFETY: the backing page remains owned until unmap under the same lock.
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
+            if phys == 0 {
+                return Ok(status::INVALID_ADDRESS);
+            }
             if !tree.map_page_4k(base, phys, false, Protection::ReadWriteAtomic, false) {
                 return Ok(status::NO_MEMORY);
             }
@@ -10571,6 +10575,10 @@ mod tests {
         fn nv_rs_test_uvm_procfs_last_gpu_id() -> u32;
         fn nv_rs_test_uvm_procfs_added_retained(slot: u32) -> u64;
         fn nv_rs_test_uvm_cached_dma_prefix_cap(cap: u32);
+        #[cfg(not(nv_rs_edu_guest))]
+        fn nv_rs_test_uvm_dma_translations() -> u64;
+        #[cfg(not(nv_rs_edu_guest))]
+        fn nv_rs_test_fail_next_cpu_dma();
     }
 
     /// Every UUID is on a device (`gpu_id` 0).
@@ -18404,14 +18412,27 @@ mod tests {
             push_managed_page(ranges, OWNER, BASE_PREFETCH).0
         };
         cleanup.track_owned_active_slot(prefetch_slot);
+        // SAFETY: the mock DMA counter and one-shot failure flag are thread-local.
+        let translations = || unsafe { nv_rs_test_uvm_dma_translations() };
+        let before = translations();
         assert_eq!(
             backend.managed_prefetch_gpu(TOK_HELD, BASE_PREFETCH, PAGE_4K),
             Ok(status::BUSY_RETRY)
         );
+        assert_eq!(translations(), before);
+        // SAFETY: inject failure into this thread's next translation only.
+        unsafe { nv_rs_test_fail_next_cpu_dma() };
+        assert_eq!(
+            backend.managed_prefetch_gpu(TOK_HEALTHY, BASE_PREFETCH, PAGE_4K),
+            Ok(status::INVALID_ADDRESS)
+        );
+        assert_eq!(translations(), before + 1);
+        assert_eq!(read_pte_4k_in_tree(1, BASE_PREFETCH), 0);
         assert_eq!(
             backend.managed_prefetch_gpu(TOK_HEALTHY, BASE_PREFETCH, PAGE_4K),
             Ok(status::OK)
         );
+        assert_eq!(translations(), before + 2);
 
         // 4) External VRAM mapping.
         let caller = nv_rs_core::rmapi::server::Caller {
