@@ -693,9 +693,11 @@ enum PblBlocksAudit {
     IoError,
 }
 
-/// Verifies that every current `PBL` block in `(base, size)` has valid payload length and passes
-/// `prom.read_block` (skipping obsolete `!h.current()` blocks), distinguishing a PROM transport
-/// read failure (`IoError`) from a corrupt current block (`Corrupt`).
+/// Verifies that every current block in `(base, size)` passes `prom.read_block` (so a newer
+/// current `PBL` block whose tag byte was corrupted with checksum enabled cannot hide behind an
+/// older intact copy) and that every current `PBL`-tagged block has valid payload length,
+/// skipping obsolete `!h.current()` blocks. Distinguishes a PROM transport read failure
+/// (`IoError`) from a corrupt current block (`Corrupt`).
 fn pbl_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
@@ -706,8 +708,9 @@ fn pbl_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
         let Some(h) = prom.header(block) else {
             return PblBlocksAudit::IoError;
         };
-        if h.current() && same_bytes(&h.tag, b"PBL") {
-            if h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER {
+        if h.current() {
+            if same_bytes(&h.tag, b"PBL") && (h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER)
+            {
                 return PblBlocksAudit::Corrupt;
             }
             match prom.read_block(block, h.words) {
@@ -1829,6 +1832,19 @@ mod tests {
                 },
                 &mut buf
             ),
+            BlockFsPblRead::FoundFallback(336)
+        );
+
+        // Corrupting only the newest current PBL block's tag (leaving checksum stale and state
+        // bit 3 clear) must demote recovery of the older intact copy to FoundFallback(336).
+        let mut im_bad_tag = Image::new(0x4_0000);
+        im_bad_tag.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_bad_tag.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_bad_tag.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let bad_tag_blk = im_bad_tag.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        im_bad_tag.bytes[bad_tag_blk + 1] ^= 0x01; // damage tag byte without recomputing checksum
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_bad_tag.dword(addr), &mut buf),
             BlockFsPblRead::FoundFallback(336)
         );
     }

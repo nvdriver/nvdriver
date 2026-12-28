@@ -9191,6 +9191,21 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
                 .retired_pages()
                 .contains(&(gpu_id, 0x0012_3400u64 << 12))
         );
+
+        // Corrupting only the newest current PBL block's tag (leaving checksum stale and state
+        // bit 3 clear) must also demote to fallback (`pbl_carve_verified == false`).
+        assert!(run_scan(node, &clean_same_jffs));
+        assert!(node.gpus.pbl_carve_verified(gpu_id));
+        let mut bad_tag_jffs = build_jffs_pbl_rom(0x0012_3400, true);
+        let bad_seq2 = area + 4 * 0x80;
+        bad_tag_jffs[bad_seq2 + 8] = 0;
+        let seq2_sum = bad_tag_jffs[bad_seq2..bad_seq2 + 0x80]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        bad_tag_jffs[bad_seq2 + 8] = 0u8.wrapping_sub(seq2_sum);
+        bad_tag_jffs[bad_seq2 + 1] ^= 0x01; // damage tag byte only, leaving checksum stale
+        assert!(!run_scan(node, &bad_tag_jffs));
+        assert!(!node.gpus.pbl_carve_verified(gpu_id));
         // Clean same-list restores carve, then failed reactivation (unmapped PROM -> status != OK)
         // revokes carve eligibility while preserving retained `OK` status and retired page.
         assert!(run_scan(node, &clean_same_jffs));
