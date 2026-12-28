@@ -51,6 +51,30 @@ On Fedora/Nobara, running the QEMU EDU and sandboxed offline steps in
 `guest_build` fails linking `rmapi_user_test` with `cannot find -lc`),
 `busybox`, `qemu-system-x86-core`, and `bubblewrap`.
 
+On Debian/Ubuntu the same steps need `qemu-system-x86`, `busybox-static` and
+`bubblewrap`. Debian 12 also needs `libdrm-dev`, because its kernel headers
+package leaves out `drm/drm.h`.
+
+RHEL 9 and its rebuilds (checked on Rocky Linux 9) can run the offline check
+too, with four differences from Fedora:
+
+- The tools need Python 3.10 or newer and the default `python3` is 3.9: install
+  `python3.12`
+- `glibc-static` is in the CRB repository and `busybox` in EPEL
+- The QEMU package is `qemu-kvm`, and its program is `/usr/libexec/qemu-kvm`
+- The scripts call `python3` and `qemu-system-x86_64`, so put both names first
+  in `PATH`:
+
+```sh
+sudo dnf install -y epel-release
+sudo dnf install -y --enablerepo=crb \
+  python3.12 libasan libubsan glibc-static busybox qemu-kvm bubblewrap
+mkdir -p ~/nvdriver-bin
+ln -s /usr/bin/python3.12 ~/nvdriver-bin/python3
+ln -s /usr/libexec/qemu-kvm ~/nvdriver-bin/qemu-system-x86_64
+PATH=~/nvdriver-bin:$PATH bash tools/validate_all.sh --offline
+```
+
 ### NixOS
 
 NixOS does not populate `/lib/modules/$(uname -r)/build` or writable `/lib/modules` / `/etc/modprobe.d` paths like conventional FHS distributions. Enter a build shell that includes the matching kernel development tree (replace `linuxPackages` with your configured `boot.kernelPackages` attribute, e.g. `linuxPackages_latest`):
