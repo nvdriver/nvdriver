@@ -28,6 +28,7 @@ struct Model {
     /// The bus function at OBJBUS+220 runs `bus_stage::load_slot_220` instead
     /// of leaving the oracle's token.
     real_bus: bool,
+    inherited_mask: u32,
 }
 impl Model {
     fn new() -> Self {
@@ -39,6 +40,7 @@ impl Model {
             policy: None,
             events: Vec::new(),
             real_bus: false,
+            inherited_mask: 0,
         }
     }
     fn pop(list: &mut Vec<u32>, default: u32) -> u32 {
@@ -248,6 +250,10 @@ impl lpwr::Services for Model {
     }
 }
 impl Services for Model {
+    fn inherited_sched_mask(&self) -> u32 {
+        self.inherited_mask
+    }
+
     fn timeout_start(&mut self, microseconds: u32) -> Result<(), NvStatus> {
         self.events.push(format!("ts:{microseconds:x}:0"));
         Ok(())
@@ -652,8 +658,16 @@ fn compare_original_fifo_load() {
                 assert_eq!(runlist_count(&records), Ok(13));
             }
             "L" | "V" => {
+                let mut held = case(&records, &fields);
+                held.model.inherited_mask = u32::MAX;
                 let mut case = case(&records, &fields);
                 let (result, stored) = run(&records, &mut case);
+                if result == Ok(NvStatus::OK) && case.inputs_flags & 1 == 0 {
+                    assert_eq!(run(&records, &mut held).0, result);
+                    let mut events = held.model.events.iter();
+                    assert!(events.any(|event| event.starts_with("w:2a0c:")));
+                    assert!(!events.any(|event| event.starts_with("w:2630:")));
+                }
                 let expected: Vec<u32> = words(fields[14]).iter().map(|v| *v as u32).collect();
                 let expected_events: Vec<&str> = fields[16].split(' ').collect();
                 let first = case

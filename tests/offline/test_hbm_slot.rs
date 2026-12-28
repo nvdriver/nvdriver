@@ -46,6 +46,10 @@ fn a_zero_pci_key_owns_a_slot_and_reclaims_it_on_removal() {
     unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
     assert!(hbm_clock_unknown(0));
     assert_eq!(hbm_instability_epoch(0), 0);
+    let next = HBM_INSTABILITY_SLOTS as u32;
+    assert!(reserve_fault_sched_slot(next).is_some());
+    assert!(!has_hbm_instability_slot(next));
+    reset_hbm_instability_slot(next);
     assert!(!reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
 
     set_hbm_clock_unknown(0, false);

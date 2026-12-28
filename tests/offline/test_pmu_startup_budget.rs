@@ -36,6 +36,10 @@ struct Registers {
     stage_ns: u64,
     fail: bool,
     reject_fecs: bool,
+    fault: bool,
+    irq_pending: bool,
+    transport_failed: bool,
+    release_attempted: bool,
     accesses: Vec<u32>,
     calls: Vec<u64>,
     writes: Vec<(u32, u32)>,
@@ -43,7 +47,34 @@ struct Registers {
     unloaded: bool,
 }
 impl Registers {
-    fn pci_token(&self) {}
+    fn pci_token(&self) -> u32 {
+        u32::from(self.fault)
+    }
+}
+
+unsafe fn nv_rs_pci_gpu_id(id: u32) -> u32 {
+    id
+}
+
+fn pmu_transport_unavailable(failed: &bool) -> bool {
+    *failed
+}
+
+mod bar1_bringup {
+    pub enum RuntimeHoldError {
+        Startup(i32),
+    }
+}
+
+mod rmapi_node {
+    pub fn sched_fault_held(id: u32) -> bool {
+        id != 0
+    }
+
+    pub fn release_runtime_fault_hold(_: u32, regs: &mut super::Registers) -> bool {
+        regs.release_attempted = true;
+        !regs.irq_pending
+    }
 }
 impl RegisterIo for Registers {
     fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
@@ -135,6 +166,7 @@ struct Persist {
     sec2: Sec2,
     budget: Option<level_guard::Budget>,
     nvdec_pending: bool,
+    transport: bool,
 }
 struct Fixed {
     default_us: u32,
@@ -205,6 +237,7 @@ fn run(mut regs: Registers, wpr: Option<u64>) -> Registers {
         sec2: Sec2,
         budget: None,
         nvdec_pending: false,
+        transport: regs.transport_failed,
     };
     let mut parts = Parts {
         persist: NonNull::from(&mut state),
@@ -240,6 +273,11 @@ fn run(mut regs: Registers, wpr: Option<u64>) -> Registers {
         );
         return regs;
     }
+    if regs.fault {
+        assert_eq!(regs.release_attempted, !regs.transport_failed);
+        assert_eq!(regs.runtime, !regs.transport_failed && !regs.irq_pending);
+        return regs;
+    }
     assert!(regs.runtime);
     assert_eq!(regs.other_checks, 2);
     assert_eq!(
@@ -247,6 +285,18 @@ fn run(mut regs: Registers, wpr: Option<u64>) -> Registers {
         STEPS_ALL
     );
     regs
+}
+
+#[test]
+fn fault_reopen_requires_transport_and_irq_retirement() {
+    for (transport_failed, irq_pending) in [(true, false), (false, true), (false, false)] {
+        run(Registers {
+            fault: true,
+            transport_failed,
+            irq_pending,
+            ..Default::default()
+        }, None);
+    }
 }
 
 #[test]

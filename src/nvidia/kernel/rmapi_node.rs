@@ -6707,7 +6707,20 @@ mod recovery_tests {
         let engine = engines.test_engine();
         engine.gpu_id = 7;
         engine.irq_handle = core::ptr::dangling_mut();
-        assert!(engines.has_runtime_or_recovery(7));
+        struct NoSchedulerIo;
+        impl nv_rs_core::gpu::registers::RegisterIo for NoSchedulerIo {
+            fn read32(&mut self, _: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                panic!("scheduler read before IRQ retirement")
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                panic!("scheduler write before IRQ retirement")
+            }
+        }
+
+        assert!(super::hold_sched_for_fault(7));
+        assert!(!super::release_retired_fault_hold(&engines, 7, &mut NoSchedulerIo));
+        assert!(super::clear_sched_fault_hold(7));
+        super::reset_hbm_instability_slot(7);
     }
 
     #[cfg(feature = "host")]
@@ -13281,6 +13294,12 @@ fn live_ecc_counts_publish_via_leaf_lock_and_sync_to_facts() {
     unsafe { release_live_ecc_slot(gpu_id) };
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn fifo_sched_mask(pci: *mut core::ffi::c_void) -> u32 {
+    // SAFETY: FIFO load holds the live PCI token under the register guard.
+    hbm_sched_held_mask(unsafe { nv_rs_pci_gpu_id(pci) })
+}
+
 /// Per-GPU monotonic instability counters incremented on genuine memory-subsystem instability
 /// events (FBPA DRAM ECC SBE/DBE, ECC poison Xids, or CE scrub timeout) so GV100's adaptive
 /// HBM2 auto-backoff steps down only the affected GPU and logs the exact trigger reason (#160, #260).
@@ -13319,6 +13338,10 @@ impl HbmInstabilitySlot {
 
 const HBM_INSTABILITY_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
 static HBM_INSTABILITY_EPOCHS: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
+    [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
+// Removed GPUs may retain HBM obligations. Keep room for every registered GPU's
+// scheduler reservation even when those obligations fill the HBM table.
+static SCHED_OVERFLOW: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
     [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
 static HBM_SLOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -13359,7 +13382,7 @@ fn reserve_fault_sched_slot(gpu_id: u32) -> Option<&'static HbmInstabilitySlot> 
 fn instability_slot(gpu_id: u32, hbm: Option<bool>) -> Option<&'static HbmInstabilitySlot> {
     let key = hbm_instability_key(gpu_id)?;
     let _guard = lock_hbm_slots();
-    for slot in &HBM_INSTABILITY_EPOCHS {
+    for slot in HBM_INSTABILITY_EPOCHS.iter().chain(&SCHED_OVERFLOW) {
         if slot.key.load(Ordering::Acquire) == key {
             if hbm == Some(true) {
                 slot.hbm_owned.store(true, Ordering::Release);
@@ -13370,7 +13393,8 @@ fn instability_slot(gpu_id: u32, hbm: Option<bool>) -> Option<&'static HbmInstab
     if hbm.is_none() {
         return None;
     }
-    for slot in &HBM_INSTABILITY_EPOCHS {
+    let overflow = SCHED_OVERFLOW.iter().filter(|_| hbm == Some(false));
+    for slot in HBM_INSTABILITY_EPOCHS.iter().chain(overflow) {
         if slot.key.load(Ordering::Acquire) == 0 {
             slot.hbm_owned.store(hbm == Some(true), Ordering::Relaxed);
             slot.key.store(key, Ordering::Release);
@@ -13385,7 +13409,7 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
         return;
     };
     let _guard = lock_hbm_slots();
-    for slot in &HBM_INSTABILITY_EPOCHS {
+    for slot in HBM_INSTABILITY_EPOCHS.iter().chain(&SCHED_OVERFLOW) {
         if slot.key.load(Ordering::Acquire) == key {
             // Preserve the slot whenever teardown left the HBM clock unverified or
             // PFIFO scheduler bits unrestored: without a verified restore or hardware
@@ -13534,6 +13558,15 @@ pub(crate) fn release_runtime_fault_hold(
     };
     // SAFETY: The node guard serializes access to the engine pool.
     let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    release_retired_fault_hold(engines, gpu_id, regs)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn release_retired_fault_hold(
+    engines: &LiveEnginePool,
+    gpu_id: u32,
+    regs: &mut impl nv_rs_core::gpu::registers::RegisterIo,
+) -> bool {
     !engines.has_runtime_or_recovery(gpu_id)
         && nv_rs_core::gpu::fault_stop::release_runlists(regs, hbm_sched_non_fault_held_mask(gpu_id))
         && clear_sched_fault_hold(gpu_id)

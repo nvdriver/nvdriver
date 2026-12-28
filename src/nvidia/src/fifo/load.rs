@@ -276,6 +276,9 @@ pub trait Services: mc_reset::Services + clock_gating::Services + lpwr::Services
     /// _nv059509rm(gpu+1e08, record, microseconds, 0). Zero asks for the
     /// GPU's default interval. Only the last started record is checked.
     fn timeout_start(&mut self, microseconds: u32) -> Result<(), NvStatus>;
+    fn inherited_sched_mask(&self) -> u32 {
+        0
+    }
     /// _nv059505rm(gpu+1e08, record, line): the executed status.
     fn timeout_check(&mut self, line: u32) -> Result<NvStatus, NvStatus>;
     /// _nv047869rm(module, location, ...).
@@ -529,6 +532,9 @@ fn program_context_switch_timeout<S: Services>(
     for index in 0..engines {
         let (runlist, _, _) = row(inputs.records, index)?;
         restricted(services, &inputs.gpu, runlist)?;
+        if services.inherited_sched_mask() & (1 << (runlist & 0x1f)) != 0 {
+            continue;
+        }
         let status = set_scheduling(services, inputs, &mut state.lpwr, runlist, false)?;
         if status != NvStatus::OK {
             services.log(LOG_ENGINES, 0xcfe_1000)?;
