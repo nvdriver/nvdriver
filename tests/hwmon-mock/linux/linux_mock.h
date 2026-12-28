@@ -41,7 +41,10 @@ static unsigned int mock_smp_rmb_skip __attribute__((unused));
 #endif
 #define IS_ENABLED(config) (config)
 
-#define HZ 1000
+/* Default to 1000 Hz. Allow CLOCK_MONOTONIC to advance within a tick
+ * and its millisecond boundaries to differ from tick boundaries. */
+static unsigned long mock_tick_ms __attribute__((unused)) = 1;
+static u64 mock_clock_offset_ns __attribute__((unused));
 static unsigned long mock_jiffies __attribute__((unused)); /* unused without CONFIG_HWMON */
 /* Optional one-shot hook fired when jiffies is read during sample preparation. */
 static void (*mock_on_jiffies)(void) __attribute__((unused));
@@ -55,11 +58,10 @@ static inline unsigned long mock_read_jiffies(void)
     return mock_jiffies;
 }
 #define jiffies mock_read_jiffies()
-#define msecs_to_jiffies(ms) ((unsigned long)(ms) * HZ / 1000)
+#define msecs_to_jiffies(ms) (((unsigned long)(ms) + mock_tick_ms - 1) / mock_tick_ms)
 #define NSEC_PER_MSEC 1000000ULL
 #define MSEC_PER_SEC 1000UL
-/* CLOCK_MONOTONIC advances with the mock jiffies (HZ 1000: one per ms). */
-#define ktime_get_ns() ((u64)mock_jiffies * NSEC_PER_MSEC)
+#define ktime_get_ns() ((u64)mock_jiffies * mock_tick_ms * NSEC_PER_MSEC + mock_clock_offset_ns)
 static inline u64 div_u64(u64 dividend, u32 divisor) { return dividend / divisor; }
 #define time_before(a, b) ((long)(b) - (long)(a) > 0)
 #define time_after(a, b) time_before(b, a)
