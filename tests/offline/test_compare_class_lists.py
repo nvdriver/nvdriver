@@ -45,10 +45,22 @@ class ClassLists(unittest.TestCase):
                     self.assertEqual(result["v2"][seed]["classes"]["first_difference"], 0)
 
     def test_matching_corruption_is_not_a_pass(self):
-        sample = capture()
-        sample["v2"][2].update(tail_unchanged=False, tail_preserved=787)
-        for pair in ((capture(), sample), (sample, capture()), (sample, sample)):
-            self.assertFalse(report.compare(*pair)["passed"])
+        seeds = ("0xa5", "0x5a", "0x3c")
+        intact = dict(tail_bytes=788, tail_preserved=788, tail_zero=0, tail_unchanged=True)
+        for i, seed in enumerate(seeds):
+            damaged = dict(tail_bytes=788, tail_preserved=786 - i, tail_zero=i + 1,
+                           tail_unchanged=False)
+            sample = capture()
+            sample["v2"][i].update(damaged)
+            for sides in (("stock",), ("candidate",), ("stock", "candidate")):
+                with self.subTest(seed=seed, sides=sides):
+                    pair = [sample if side in sides else capture() for side in ("stock", "candidate")]
+                    result = report.compare(*pair)
+                    self.assertFalse(result["passed"])
+                    for fill in seeds:
+                        for side in ("stock", "candidate"):
+                            expected = damaged if fill == seed and side in sides else intact
+                            self.assertEqual(result["v2"][fill][side], expected)
 
     def test_reject_inconsistent_or_unpaired_inputs(self):
         for field, value in (("model", "ad102"), ("version", "620.0"), ("v1_count", 3.0),

@@ -19,8 +19,7 @@ import evidence_json
 
 
 def require(ok, field):
-    if not ok:
-        raise ValueError(f"invalid {field}")
+    evidence_json.require(ok, f"invalid {field}")
 
 
 def uint(value, limit, field):
