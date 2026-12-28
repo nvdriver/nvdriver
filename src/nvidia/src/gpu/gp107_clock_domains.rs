@@ -133,7 +133,7 @@ impl<'a> ClockDomains<'a> {
             .ok_or_else(invalid)?
             .try_into()
             .map_err(|_| invalid())?;
-        let address = u32::from_le_bytes(pointer) as usize;
+        let address = rom_bit::table_offset(rom, u32::from_le_bytes(pointer));
         let table = rom
             .get(address..)
             .filter(|_| address != 0)

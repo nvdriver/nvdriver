@@ -265,6 +265,25 @@ pub(super) fn walk_gv100<const N: usize>(data: &[u8], allow_tail: bool) -> Resul
     }
 }
 
+/// An image chain longer than this yields no pointer expansion here.
+const POINTER_IMAGE_CAPACITY: usize = 8;
+
+/// `(expansion, base)`: the OBJVBIOS table-pointer words `_nv059989rm`
+/// computes for the image chain. `base` is +1250, the length of the first
+/// image of code type 0; `expansion` is +124c, the offset of an image of code
+/// type 0xe0 less the length of the legacy image. Both are zero when the chain
+/// does not parse, which leaves a table pointer unchanged.
+pub fn vbios_expansion_pointers(rom: &[u8]) -> (u32, u32) {
+    let Ok(Walk::Complete(list)) = walk_gv100::<POINTER_IMAGE_CAPACITY>(rom, false) else {
+        return (0, 0);
+    };
+    crate::gpu::gr_level::vbios_expansion(
+        list.entries()
+            .iter()
+            .map(|entry| (entry.relative_offset, entry.bytes, entry.code_type)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

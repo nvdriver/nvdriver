@@ -30,7 +30,7 @@ fn invalid() -> NvStatus {
 
 fn thermal_table<'a>(rom: &'a [u8], token: &[u8], pointer: usize) -> Result<&'a [u8], NvStatus> {
     let p = token.get(pointer..pointer + 4).ok_or_else(invalid)?;
-    let offset = u32::from_le_bytes([p[0], p[1], p[2], p[3]]) as usize;
+    let offset = rom_bit::table_offset(rom, u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
     rom.get(offset..)
         .filter(|_| offset != 0)
         .ok_or_else(invalid)

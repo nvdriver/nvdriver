@@ -1,4 +1,5 @@
 //! BIT discovery `_nv000892rm` and header checksum `_nv000890rm`.
+use super::rom_descriptors;
 use super::rom_validate::SafetyError;
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,6 +468,21 @@ pub fn find_bit_token(
         }
     }
     Ok(None)
+}
+
+/// Resolves a table pointer field of a version 2 BIT token the way the stock
+/// VBIOS object's getters do (`_nv060094rm` and its siblings): a value above
+/// the length of the first legacy image (`OBJVBIOS+1250`) names a table in the
+/// firmware image at `OBJVBIOS+124c` after the UEFI image, so it gains the
+/// expansion. A value at or below that length, and a ROM whose image chain
+/// does not parse, is returned unchanged.
+pub fn table_offset(rom: &[u8], field: u32) -> usize {
+    let (expansion, base) = rom_descriptors::vbios_expansion_pointers(rom);
+    if field > base {
+        field.saturating_add(expansion) as usize
+    } else {
+        field as usize
+    }
 }
 
 /// Decodes a BIT `'B'` (`0x42`) BIOSDATA record at `tok.data_ptr`.
@@ -1590,5 +1606,49 @@ mod tests {
         let p = parse_bit_perf_ptrs(&data, &tok).unwrap();
         assert_eq!(p.thermal_table_ptr, 0x5000);
         assert_eq!(p.voltage_table_ptr, 0x4000);
+    }
+
+    /// One 512-byte image per code type: legacy x86 (`0`), UEFI (`3`), and the
+    /// firmware image (`0xe0`). The chain gives +1250 = 0x200 and +124c = 0x200.
+    fn image_chain() -> [u8; 0x600] {
+        let mut rom = [0u8; 0x600];
+        for (index, code_type) in [0u8, 3, 0xe0].into_iter().enumerate() {
+            let off = index * 0x200;
+            rom[off..off + 2].copy_from_slice(&0xaa55u16.to_le_bytes());
+            rom[off + 0x18..off + 0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+            rom[off + 0x40..off + 0x44].copy_from_slice(&0x5249_4350u32.to_le_bytes());
+            rom[off + 0x50..off + 0x52].copy_from_slice(&1u16.to_le_bytes());
+            rom[off + 0x54] = code_type;
+            rom[off + 0x55] = if index == 2 { 0x80 } else { 0 };
+            let sum = rom[off..off + 0x1ff]
+                .iter()
+                .fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+            rom[off + 0x1ff] = 0u8.wrapping_sub(sum);
+        }
+        rom
+    }
+
+    /// `_nv060094rm` and its siblings: a token pointer above +1250 gains +124c.
+    #[test]
+    fn table_pointer_follows_the_legacy_image_length() {
+        let rom = image_chain();
+        assert_eq!(
+            rom_descriptors::vbios_expansion_pointers(&rom),
+            (0x200, 0x200)
+        );
+        assert_eq!(table_offset(&rom, 0x100), 0x100);
+        assert_eq!(table_offset(&rom, 0x200), 0x200);
+        assert_eq!(table_offset(&rom, 0x201), 0x401);
+        assert_eq!(table_offset(&rom, 0x1000), 0x1200);
+        assert_eq!(table_offset(&rom, 0), 0);
+    }
+
+    /// A ROM whose image chain does not parse leaves the pointer unchanged.
+    #[test]
+    fn table_pointer_is_unchanged_without_a_chain() {
+        assert_eq!(table_offset(&[], 0x1000), 0x1000);
+        let mut rom = image_chain();
+        rom[0] = 0;
+        assert_eq!(table_offset(&rom, 0x1000), 0x1000);
     }
 }

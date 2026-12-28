@@ -130,7 +130,7 @@ impl<'a> ClockVfe<'a> {
             .ok_or_else(invalid)?
             .try_into()
             .map_err(|_| invalid())?;
-        let table = table(rom, u32::from_le_bytes(pointer) as usize)?;
+        let table = table(rom, rom_bit::table_offset(rom, u32::from_le_bytes(pointer)))?;
         let &[0x30, 7, 0x19, variables, 0x18, equations, polling_period_ms, ..] = table else {
             return Err(unsupported());
         };

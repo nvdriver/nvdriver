@@ -74,7 +74,7 @@ impl<'a> ClockPrograms<'a> {
         else {
             return Err(NvStatus::NOT_SUPPORTED);
         };
-        let address = clock_programming_ptr as usize;
+        let address = rom_bit::table_offset(rom, clock_programming_ptr);
         let table = rom
             .get(address..)
             .filter(|_| address != 0)

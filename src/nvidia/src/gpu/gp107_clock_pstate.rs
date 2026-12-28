@@ -56,7 +56,8 @@ fn invalid() -> NvStatus {
 
 fn table<'a>(rom: &'a [u8], power: &[u8], pointer: usize) -> Result<&'a [u8], NvStatus> {
     let address = power.get(pointer..pointer + 4).ok_or_else(invalid)?;
-    let address = u32::from_le_bytes(address.try_into().map_err(|_| invalid())?) as usize;
+    let field = u32::from_le_bytes(address.try_into().map_err(|_| invalid())?);
+    let address = rom_bit::table_offset(rom, field);
     rom.get(address..)
         .filter(|_| address != 0)
         .ok_or_else(invalid)

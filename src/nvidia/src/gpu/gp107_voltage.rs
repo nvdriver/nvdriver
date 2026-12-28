@@ -146,13 +146,14 @@ pub(super) fn table_v10<'a>(
     min_header: usize,
     min_record: usize,
 ) -> Result<(&'a [u8], &'a [u8], usize), NvStatus> {
-    let address = u32::from_le_bytes(
+    let field = u32::from_le_bytes(
         power
             .get(pointer..pointer + 4)
             .ok_or_else(invalid)?
             .try_into()
             .map_err(|_| invalid())?,
-    ) as usize;
+    );
+    let address = rom_bit::table_offset(rom, field);
     let data = rom
         .get(address..)
         .filter(|_| address != 0)
