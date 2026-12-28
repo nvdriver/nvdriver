@@ -110,11 +110,13 @@ class ManagedAccessTest(unittest.TestCase):
             self.assertEqual(row["readback_GBps"], probe.SIZE / 4000)
 
     def test_failed_warmup_is_fatal_and_releases_quiescent_allocation(self):
-        for fault in ("miss", "overrun", "skip_copy"):
+        for fault, allocations in (("miss", 1), ("overrun", 1), ("skip_copy", 2)):
             cu = HostCuda(fault)
-            with self.subTest(fault=fault), self.assertRaisesRegex(probe.cuda.ProbeError, "incorrect_data"):
-                probe.managed_access(cu, 1)
-            self.assertEqual(cu.events[-2:], ["cuMemFree_v2", "cuCtxDestroy_v2"])
+            with self.subTest(fault=fault):
+                with self.assertRaisesRegex(probe.cuda.ProbeError, "incorrect_data"):
+                    probe.managed_access(cu, 1)
+                self.assertEqual(cu.events.count("cuMemAllocManaged"), allocations)
+                self.assertEqual(cu.events[-2:], ["cuMemFree_v2", "cuCtxDestroy_v2"])
 
     def test_failed_drain_disarms_release(self):
         cu = HostCuda("sync")
