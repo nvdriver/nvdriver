@@ -95,6 +95,8 @@ FUNCTIONS = [
     "runtime_pmu_clk_load_groups",
     "pmu_read_vf_status",
     "runtime_pmu_perf_load",
+    "pmu_send_clock_notice",
+    "runtime_pmu_clock_notice",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",

@@ -233,6 +233,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_sample_rings_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_vf_curve_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_service_binary.py
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_clock_notice_binary.py --check
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_unload:: -- --include-ignored

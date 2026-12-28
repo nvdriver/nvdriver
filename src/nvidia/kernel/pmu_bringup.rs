@@ -676,6 +676,13 @@ struct Persist {
     /// The PMU accepted `PERF LOAD` (`0x13/0x02`) and returned a valid class-5 V/F status curve.
     #[cfg(not(nv_rs_edu_guest))]
     perf_loaded: bool,
+    /// P0 VPSTATE rank and DISP MHz, notice state (0=off, 1=started, 2=change logged), and last GPC word.
+    #[cfg(not(nv_rs_edu_guest))]
+    clock_notice_p0: Option<(u8, u16)>,
+    #[cfg(not(nv_rs_edu_guest))]
+    clock_notice_state: u8,
+    #[cfg(not(nv_rs_edu_guest))]
+    clock_notice_word: u32,
     /// Who owns the fan. `cleanup` clears it once the PMU is confirmed stopped.
     #[cfg(not(nv_rs_edu_guest))]
     fan: Option<FanSession>,
@@ -746,6 +753,9 @@ impl Persist {
                 (&raw mut (*place).volt_standard_loaded).write(false);
                 (&raw mut (*place).clk_groups_loaded).write(false);
                 (&raw mut (*place).perf_loaded).write(false);
+                (&raw mut (*place).clock_notice_p0).write(None);
+                (&raw mut (*place).clock_notice_state).write(0);
+                (&raw mut (*place).clock_notice_word).write(0);
                 (&raw mut (*place).fan).write(None);
                 (&raw mut (*place).hbm_ecc).write(core::mem::MaybeUninit::uninit());
             }
@@ -5135,6 +5145,15 @@ fn run_runtime_engines(
                                         // runtime worker.
                                         unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
                                     }
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        let mut pio = PmuIo {
+                                            registers: &mut *regs,
+                                            // SAFETY: `parts_ptr` stays valid for the hold; no other borrow is live.
+                                            parts: unsafe { &mut *parts_ptr },
+                                        };
+                                        runtime_pmu_clock_notice(&mut pio, Some(this_gpu_id), tick_aux.live_mclk_khz);
+                                    }
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5348,6 +5367,10 @@ fn runtime_init_tick_aux(
     poll_and_publish_ecc(io.registers, history, true);
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
+    #[cfg(not(nv_rs_edu_guest))]
+    if goes_on {
+        runtime_pmu_clock_notice(io, None, hbm_session.current_khz);
+    }
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
@@ -6781,6 +6804,9 @@ fn cleanup(
         (*persist).volt_standard_loaded = false;
         (*persist).clk_groups_loaded = false;
         (*persist).perf_loaded = false;
+        (*persist).clock_notice_p0 = None;
+        (*persist).clock_notice_state = 0;
+        (*persist).clock_notice_word = 0;
         // stock divergence SD-135: a PMU that may still run keeps its fan session.
         if pmu_stopped {
             (*persist).fan = None;
@@ -7164,6 +7190,7 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
 // Stage 27 (step, status, detail): GV100 power-balance groundwork (step 1 = startup VOLT
 // groups and VOLT_LOAD without a raise; step 2 = CLK groups 1..5 SET; step 3 = PERF LOAD and class-5 V/F).
+// Step 4 is the PERF 0x0a clock notice.
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -7925,6 +7952,8 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     *field!(io, volt_standard_loaded) = false;
     *field!(io, clk_groups_loaded) = false;
     *field!(io, perf_loaded) = false;
+    *field!(io, clock_notice_state) = 0;
+    *field!(io, clock_notice_word) = 0;
     field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false);
     true
 }
@@ -9681,9 +9710,54 @@ fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
         pmu_read_vf_status(io, gpu_id)
     };
     *field!(io, perf_loaded) = st == 0;
+    // stock divergence SD-219: keep the startup P0 rank and nominal DISP across clock steps.
+    *field!(io, clock_notice_p0) = if st == 0 {
+        field!(io, pmu_vbios).as_ref().and_then(PmuVbios::tables).and_then(|vb| gv100_pmu_tables::p0_clock_notice(&vb))
+    } else { None };
     *field!(io, budget) = saved_budget;
     // SAFETY: the logger consumes only scalar diagnostic values.
     unsafe { nv_rs_pmu_power_log(gpu_id, 27, 3, st, detail) };
+}
+
+/// Sends `PERF 0x0a` with NAFLL and MCLK readings, P0 DISP, and fixed HUB/PWR/PCIe/HOST.
+/// Refuses zero clock domains that could halt the PMU at `0x20628`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_send_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: u32, mclk_khz: u32, gpc_word: u32) -> u32 {
+    let decode = |w: u32| nv_rs_core::gpu::nafll_clock::decode_nafll_khz_with_min(0x1400_00a1, w, 18).unwrap_or(0);
+    let mut nafll = |reg: u32| decode(io.registers.read32(reg).unwrap_or(0));
+    let live @ [gpc, xbar, mclk, sys, nvd] = [decode(gpc_word), nafll(0x13_6458), mclk_khz, nafll(0x13_6e58), nafll(0x13_6658)];
+    if live.contains(&0) { return 0x207; }
+    let Some((level, disp)) = *field!(io, clock_notice_p0) else { return 0x208; };
+    if disp == 0 { return 0x207; }
+    let khz = [gpc, xbar, mclk, sys, 540_000, nvd, 540_000, u32::from(disp) * 1_000, 3, 571_000];
+    let mut rpc = nv_rs_core::gpu::pmu_vfe::build_gv100_clock_notice_rpc(level, &khz);
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = Some(level_guard::Budget::lasting(crate::clock::LinuxClock.monotonic_ns(), 300_000));
+    let st = pmu_exec_clean_rpc(io, gpu_id, &mut rpc);
+    *field!(io, budget) = saved_budget;
+    if st != 0 { st } else if field!(io, transport).has_failed() { 0x20a } else { 0 }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: Option<u32>, mclk_khz: u32) {
+    // stock divergence SD-219: clock notices start only after opt-in PERF LOAD and V/F readback.
+    let startup = gpu_id.is_none();
+    let state = *field!(io, clock_notice_state);
+    let ready = if startup { *field!(io, perf_loaded) } else { state != 0 };
+    if !ready || field!(io, transport).has_failed() { return; }
+    let gpu_id = gpu_id.unwrap_or_else(|| {
+        // SAFETY: the locked registers retain the active GPU's live PCI token.
+        unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) }
+    });
+    let word = io.registers.read32(nv_rs_core::gpu::gv100_p0_boost::NAFLL_GPC + nv_rs_core::gpu::gv100_p0_boost::NAFLL_OFF_SW_FREQ_REQ).unwrap_or(0);
+    if !startup && (word == 0 || word == *field!(io, clock_notice_word)) { return; }
+    let st = pmu_send_clock_notice(io, gpu_id, mclk_khz, word);
+    *field!(io, clock_notice_word) = word;
+    *field!(io, clock_notice_state) = if st != 0 { 0 } else if startup { 1 } else { 2 };
+    // SAFETY: scalar diagnostic values only.
+    if startup || state == 1 || st != 0 { unsafe { nv_rs_pmu_power_log(gpu_id, 27, 4, st, word) }; }
 }
 
 #[cfg(not(nv_rs_edu_guest))]

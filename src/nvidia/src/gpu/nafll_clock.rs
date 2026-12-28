@@ -18,6 +18,11 @@ pub const MAX_NAFLL_NDIV: u16 = 300;
 
 /// Decode a raw NAFLL request/status word (`+0x58`) into 1x clock kHz.
 pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
+    decode_nafll_khz_with_min(boot0, raw_reg, 40)
+}
+
+/// Decode a raw NAFLL request/status word (`+0x58`), with caller-selected GV100+ minimum NDIV.
+pub fn decode_nafll_khz_with_min(boot0: u32, raw_reg: u32, min_ndiv: u32) -> Option<u32> {
     if (raw_reg >> 20) == 0xbad || raw_reg == u32::MAX {
         return None;
     }
@@ -30,7 +35,7 @@ pub fn decode_nafll_khz(boot0: u32, raw_reg: u32) -> Option<u32> {
         // The VBIOS FLL table has a 405 MHz reference and MDIV 16 [D], so one step
         // of the 1x clock is 405 MHz / 32 [I].
         Some(ndiv.saturating_mul(405_000) / 32)
-    } else if ndiv >= 40 {
+    } else if ndiv >= min_ndiv {
         Some(ndiv.saturating_mul(7_500))
     } else {
         None
@@ -55,6 +60,7 @@ mod tests {
         assert_eq!(decode_nafll_khz(GP107, 96 << 4), Some(1_215_000));
         // GV100 keeps the 7.5 MHz step.
         assert_eq!(decode_nafll_khz(GV100, 100 << 4), Some(750_000));
+        assert_eq!(decode_nafll_khz(GV100, 39 << 4), None);
     }
 
     #[test]
@@ -86,6 +92,7 @@ mod tests {
         assert_eq!(decode_nafll_khz(GP102, u32::MAX), None);
         assert_eq!(decode_nafll_khz(GP100, 0 << 4), None);
         assert_eq!(decode_nafll_khz(GP100, 301 << 4), None);
+        assert_eq!(decode_nafll_khz_with_min(GV100, 17 << 4, 18), None);
     }
 
     #[test]

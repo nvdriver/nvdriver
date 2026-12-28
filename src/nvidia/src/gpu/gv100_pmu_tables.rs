@@ -1931,7 +1931,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         // here such a row stays, with level 0. None is known on a GV100.
         let id = vb.b(rec)?;
         if id != 0 && id <= 0x0f {
-            o.u8(e + 6, vpstate_level(vb, id)?)?;
+            o.u8(e + 6, vpstate_row(vb, id)?.0)?;
         }
         let mut mask = 0u32;
         let mut d = 0;
@@ -2041,7 +2041,7 @@ fn pstate_flags(rom: u8) -> u32 {
 /// Level (rank among the valid P-states, lowest first) a VPSTATE row belongs to: the first
 /// level at least as fast as the row's P-state, or the last level when there is none
 /// (`_nv013055rm` 0x27ed35..0x27ed95; its bound `group+0x190` is the last level's index).
-fn vpstate_level(vb: &Vbios<'_>, id: u8) -> Option<u8> {
+fn vpstate_row(vb: &Vbios<'_>, id: u8) -> Option<(u8, Option<usize>)> {
     let number = pstate_number(id)?;
     let t = vb.table(0x00)?;
     let (hs, bs, n, ss, sn) = (
@@ -2054,16 +2054,24 @@ fn vpstate_level(vb: &Vbios<'_>, id: u8) -> Option<u8> {
     let (mut fit, mut levels) = (None, 0u8);
     let mut i = 0;
     while i < n {
-        let row = vb.b(t + hs + i * (bs + ss * sn))?;
+        let rec = t + hs + i * (bs + ss * sn);
+        let row = vb.b(rec)?;
         if row != 0xff {
             if fit.is_none() && pstate_number(row)? <= number {
-                fit = Some(levels);
+                let disp = (row == id && bs >= 3 && ss >= 6 && sn > 7).then_some(rec + bs + 7 * ss);
+                fit = Some((levels, disp));
             }
             levels += 1;
         }
         i += 1;
     }
-    Some(fit.unwrap_or(levels.saturating_sub(1)))
+    Some(fit.unwrap_or((levels.saturating_sub(1), None)))
+}
+
+/// P0 VPSTATE rank and the PSTATE row's nominal DISP in MHz (domain 7).
+pub fn p0_clock_notice(vb: &Vbios<'_>) -> Option<(u8, u16)> {
+    let (level, disp) = vpstate_row(vb, 0x0f)?;
+    Some((level, vb.u16(disp?)?))
 }
 
 // ------------------------------------------------------------------- PMGR
