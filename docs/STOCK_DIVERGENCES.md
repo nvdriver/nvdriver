@@ -209,14 +209,15 @@ Existing entries keep their original numbers.
 
 - **Stock:** 580.178.04 `_nv058650rm` asks the PMU for its thermal event records, and puts in the reply the mask of
   the supported events and 16 bytes for each of them.
-- **nvdriver:** gives the mask, and zeros for the records. On GM107 the mask comes from `NV_THERM_USE_A`
-  (`gm107_thermal_events`). GP100 gives the word that stock gave on a Tesla P100, `0x004c3406`. Other GPUs get the
-  GV100 word `0x00cc3404`.
-- **Why:** nvdriver does not ask the PMU for thermal events. A recording of stock on a GTX 750 Ti has zeros in every
-  record. The masks of the other chips have other event numbers and other PMU flags, which were not derived.
+- **nvdriver:** gives the mask, and zeros for the records. On Maxwell, Pascal, and GV100 the mask comes from
+  `NV_THERM_USE_A` (`pre_gsp_thermal_events`), matching stock's chip-specific HAL mapping and PMU bit-9 flag.
+  When `NV_THERM_USE_A` is unread, Pascal falls back to `0x004c3406` (observed on Tesla P100 and Tesla P4) and
+  GV100/other GPUs fall back to `0x00cc3404`.
+- **Why:** nvdriver does not ask the PMU for thermal events. A recording of stock on a GTX 750 Ti and Tesla P4 has
+  zeros in every record.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** NVML reports no thermal slowdown time on a GPU that was throttled, or a GPU other than GM107, GP100
-  or GV100 shows a thermal slowdown reason as supported that stock shows as N/A.
+- **Suspect it when:** NVML reports no thermal slowdown time on a GPU that was throttled, or `NV_THERM_USE_A` could
+  not be read so the architecture fallback mask was used instead of the board's live mask.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_event_stats`, comment `stock divergence SD-188`).
 - **Status:** open.
 
@@ -3154,22 +3155,22 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
 - **Status:** open, until the allocator has the stock classes.
 
-### SD-253: `GPU_GET_PIDS` lists the processes in the order of nvdriver's object tables, not of the clients
+### SD-253: `GPU_GET_PIDS` suppresses duplicate PIDs in the caller's namespace
 
-- **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) walks the clients in the
-  order they were allocated: `rmclientConstruct_IMPL` appends to the list behind `serverutilGetFirstClientUnderLock`.
-  For `MPS_COMPUTE` it looks for a client with the root-child MPS object and a device on the queried GPU.
-- **nvdriver:** walks the object mirrors on GPUs with GSP-RM and the class entries on others. A new object can take a
-  slot that was freed in front of older ones, so a process that starts after another one ended can come before older
-  processes. Both stop at 950 PIDs (`GET_PIDS_MAX`). nvdriver lists each PID once. Stock looks for duplicates with the
-  global `ProcID`, so a caller in another PID namespace can get a process twice or miss one.
-- **Why:** these tables know the GPU of an object, and one pass over them answers the query.
-- **Stock's likely reason:** not applicable (its objects hang below the clients).
-- **Suspect it when:** `nvidia-smi` or a monitor shows the processes in another order than stock, or other ones in a
-  container or with more than 950 processes.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`) and `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`), comments
-  `stock divergence SD-253`.
-- **Status:** open.
+- **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) checks the
+  client's global `ProcID` against the PIDs already returned in the caller's namespace. A caller in another
+  namespace can get a process twice or miss one.
+- **nvdriver:** translates each matching process into the caller's namespace before checking for duplicates.
+  Invisible processes are omitted and each visible PID is listed once.
+- **Why:** the response contains the translated PIDs, so the duplicate check uses those same values.
+- **Stock's likely reason:** unknown. The R580 source does not explain why it compares PIDs across namespaces.
+- **Suspect it when:** the process list differs from stock inside a PID namespace.
+- **No longer different:** both paths visit matching clients in allocation order, including after client or
+  object slot reuse. Both stop at 950 PIDs (`GET_PIDS_MAX`). For `MPS_COMPUTE` a client needs the root-child
+  MPS object and a device on the GPU. A subdevice is unnecessary for that client.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`), `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`)
+  and `src/nvidia/src/rmapi/server.rs` (`finish_pid_query`).
+- **Status:** open for namespace duplicate handling.
 
 ## Failed teardown
 
