@@ -554,12 +554,21 @@ impl Gp10xTelemetryTable {
         None
     }
 
+    /// Process-context-only writer entry point (never call from IRQ/non-preemptible context).
+    /// Brackets the slot mutation with `slot_gen` odd/even seqlock so lock-free `snapshot()`
+    /// observes `(power_mw, volt_uv, boost3_active, vid_*)` as one atomic publication.
     fn with_claimed_slot(&self, gpu_id: u32, write: impl FnOnce(&Gp10xTelemetrySlot)) -> bool {
         let _guard = self.lock_writers();
         let Some(slot) = self.find_or_claim_locked(gpu_id) else {
             return false;
         };
+        let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
+        slot.slot_gen
+            .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
         write(slot);
+        slot.slot_gen
+            .store(prev_gen.wrapping_add(2), Ordering::Release);
         true
     }
 
@@ -650,6 +659,23 @@ impl Gp10xTelemetryTable {
             Self::commit_power(slot, power_mw, now_ns, |gap| {
                 between(Self::read_power(gap, now_ns));
             });
+            Self::store_rail(slot, volt_uv, power_cap_mw);
+        })
+    }
+
+    #[cfg(test)]
+    fn publish_power_volt_split_rail(
+        &self,
+        gpu_id: u32,
+        volt_uv: u32,
+        power_mw: u32,
+        power_cap_mw: u32,
+        now_ns: u64,
+        between_power_and_rail: impl FnOnce(),
+    ) -> bool {
+        self.with_claimed_slot(gpu_id, |slot| {
+            Self::commit_power(slot, power_mw, now_ns, |_| {});
+            between_power_and_rail();
             Self::store_rail(slot, volt_uv, power_cap_mw);
         })
     }
@@ -958,22 +984,31 @@ pub fn serialize_pmgr_pwr_device_group(cfg: Ina3221Config, out: &mut [u8]) -> Re
     Ok(())
 }
 
+fn init_pmgr_channel_header(
+    cfg: Ina3221Config,
+    out: &mut [u8],
+    expected_len: usize,
+) -> Result<(u32, u32), NvStatus> {
+    if out.len() != expected_len {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    let (mask, slots) = cfg.validated_channels()?;
+    le::idx::zero(out);
+    le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
+    le::idx::put_u32(out, 0x04, slots);
+    le::idx::put_u32(out, 0x08, mask);
+    Ok((mask, slots))
+}
+
 /// Serialize `PMGR` class `0x28` (`PWR_CHANNEL`) with 3 INA3221 sensor channels (slots 0..2).
 pub fn serialize_pmgr_pwr_channel_group(
     cfg: Ina3221Config,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
-    if out.len() != PMGR_PWR_CHANNEL_BYTES {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let (mask, slots) = cfg.validated_channels()?;
-    le::idx::zero(out);
+    let (mask, _slots) = init_pmgr_channel_header(cfg, out, PMGR_PWR_CHANNEL_BYTES)?;
     // Header (+0x00..+0x30): type=1, class=0x28, PMGR_PWR_MONITOR_TYPE_2X (0x02),
     // samplingPeriodms=20 (INA3221 0x7407 16-avg x 140us x 6 = 13.44 ms/cycle; stock divergence
     // SD-3973), sampleCount=1.
-    le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
-    le::idx::put_u32(out, 0x04, slots);
-    le::idx::put_u32(out, 0x08, mask);
     out[0x0c] = 0x02;
     le::idx::put_u16(out, 0x12, 20);
     le::idx::put_u32(out, 0x14, 1);
@@ -1119,14 +1154,7 @@ pub fn init_pmgr_channel_status_request(
     cfg: Ina3221Config,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
-    if out.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
-    let (mask, slots) = cfg.validated_channels()?;
-    le::idx::zero(out);
-    le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
-    le::idx::put_u32(out, 0x04, slots);
-    le::idx::put_u32(out, 0x08, mask);
+    let _ = init_pmgr_channel_header(cfg, out, PMGR_PWR_CHANNEL_STATUS_BYTES)?;
     le::idx::copy(&mut out[0x0c10..0x0c14], &[0x01, 0xff, 0xff, 0x00]);
     Ok(())
 }
@@ -1338,20 +1366,22 @@ impl Boost3Governor {
                 power_limit_unmet_entered: false,
             };
         }
-        let has_fault = fault != Boost3FaultKind::None || temp_c.is_none() || power_mw.is_none();
-        if has_fault {
-            let newly_latched =
-                self.record_fault_state(safe_idx, fault == Boost3FaultKind::TransitionError);
-            return Boost3StepOutcome {
-                target_idx: safe_idx,
-                fail_closed: true,
-                latched: self.latched_rated,
-                newly_latched,
-                recovered: false,
-                power_limit_unmet: false,
-                power_limit_unmet_entered: false,
-            };
-        }
+        let (temp_c, power_mw) = match (fault, temp_c, power_mw) {
+            (Boost3FaultKind::None, Some(t), Some(p)) => (t, p),
+            _ => {
+                let newly_latched =
+                    self.record_fault_state(safe_idx, fault == Boost3FaultKind::TransitionError);
+                return Boost3StepOutcome {
+                    target_idx: safe_idx,
+                    fail_closed: true,
+                    latched: self.latched_rated,
+                    newly_latched,
+                    recovered: false,
+                    power_limit_unmet: false,
+                    power_limit_unmet_entered: false,
+                };
+            }
+        };
         // After the fault accounting above: a fault seen while the ladder has one point, or
         // while the thermal guard denies boost, still counts toward the latch. A clean tick
         // is not one of those faults, so it breaks the consecutive streak. The session
@@ -1363,7 +1393,7 @@ impl Boost3Governor {
             self.ramp_up_div = 0;
             self.ema_power_mw = 0;
             let over_on_single_point =
-                !thermal_denied && ladder_len == 1 && power_mw.is_some_and(|p| p > power_limit_mw);
+                !thermal_denied && ladder_len == 1 && power_mw > power_limit_mw;
             let (power_limit_unmet, power_limit_unmet_entered) =
                 self.update_power_limit_unmet(over_on_single_point);
             return Boost3StepOutcome {
@@ -1376,21 +1406,6 @@ impl Boost3Governor {
                 power_limit_unmet_entered,
             };
         }
-
-        let (Some(temp_c), Some(power_mw)) = (temp_c, power_mw) else {
-            self.current_idx = safe_idx;
-            self.floor_over_limit_ticks = 0;
-            self.power_limit_unmet = false;
-            return Boost3StepOutcome {
-                target_idx: safe_idx,
-                fail_closed: true,
-                latched: self.latched_rated,
-                newly_latched: false,
-                recovered: false,
-                power_limit_unmet: false,
-                power_limit_unmet_entered: false,
-            };
-        };
 
         self.consecutive_failures = 0;
         let mut recovered = false;
@@ -1414,8 +1429,11 @@ impl Boost3Governor {
             recovered = true;
         }
 
-        let cap = cap_idx.clamp(rated, max_idx);
+        let cap = cap_idx.clamp(floor, max_idx);
         let cur = self.current_idx.min(max_idx);
+        // Never step clocks upward during an active power or thermal violation if `floor`
+        // rose above `cur` (e.g., when a restrictive user override is removed while over cap).
+        let backoff_floor = floor.min(cur);
         self.ema_power_mw = if self.ema_power_mw == 0 {
             power_mw
         } else {
@@ -1426,27 +1444,27 @@ impl Boost3Governor {
             self.cap_holdoff_ticks = BOOST3_CAP_HOLDOFF_TICKS;
             self.ramp_up_div = 0;
             if cur > rated {
-                rated
+                rated.min(cap)
             } else {
                 let over_mw = power_mw - power_limit_mw;
                 let drop_bins = ((over_mw / 3_000) as usize).clamp(4, 8);
-                cur.saturating_sub(drop_bins).max(floor).min(cap)
+                cur.saturating_sub(drop_bins).max(backoff_floor).min(cap)
             }
         } else if power_mw > power_limit_mw {
             self.cap_holdoff_ticks = BOOST3_CAP_HOLDOFF_TICKS;
             self.ramp_up_div = 0;
             let over_mw = power_mw - power_limit_mw;
             let drop_bins = ((over_mw / 3_000) as usize).clamp(2, 6);
-            cur.saturating_sub(drop_bins).max(floor).min(cap)
+            cur.saturating_sub(drop_bins).max(backoff_floor).min(cap)
         } else if temp_c >= thermal_target_c {
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_SOFT_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
-            cur.saturating_sub(2).max(floor).min(cap)
+            cur.saturating_sub(2).max(backoff_floor).min(cap)
         } else if power_mw > power_limit_mw.saturating_sub(4_000) && cur > floor {
             // Proactive 1-bin soft brake within 4 W of the power cap to catch rising prefill bursts.
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_SOFT_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
-            cur.saturating_sub(1).max(floor).min(cap)
+            cur.saturating_sub(1).max(backoff_floor).min(cap)
         } else if cur > cap {
             cap
         } else if cur < floor {
@@ -3517,5 +3535,105 @@ mod tests {
             assert_eq!(o.power_limit_unmet_entered, expected);
         }
         assert!(gov.is_power_limit_unmet());
+    }
+
+    #[test]
+    fn below_rated_cap_idx_is_honored_without_climbing_to_rated() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        // ladder_len=47, rated_idx=25, floor_idx=0, cap_idx=10: light load must not climb past 10.
+        for _ in 0..5 {
+            let o = gov.step_with_floor(
+                Some(50),
+                Some(100_000),
+                Boost3FaultKind::None,
+                47,
+                25,
+                0,
+                10,
+                250_000,
+                84,
+                false,
+            );
+            assert_eq!(o.target_idx, 10);
+        }
+        // Starting above a below-rated cap pulls straight down to cap=10.
+        gov.reset_at(20);
+        let pulled = gov.step_with_floor(
+            Some(50),
+            Some(100_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            0,
+            10,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(pulled.target_idx, 10);
+    }
+
+    #[test]
+    fn power_and_thermal_backoff_never_step_up_when_floor_rises_above_cur() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        // Floor jumped back to rated=25, but power is 270 W > 250 W: must not jump upward to 25.
+        let p_over = gov.step_with_floor(
+            Some(60),
+            Some(270_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(p_over.target_idx, 10);
+
+        // Same while over thermal target (85 C >= 84 C): must not jump upward to 25.
+        let t_over = gov.step_with_floor(
+            Some(85),
+            Some(180_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(t_over.target_idx, 10);
+    }
+
+    #[test]
+    fn snapshot_rejects_mid_publish_power_volt_pair() {
+        let table = Gp10xTelemetryTable::new();
+        assert!(table.publish_power_volt(0x01, 900_000, 120_000, 0, 100));
+
+        let mut mid = Gp10xTelemetrySnapshot {
+            power_mw: 1,
+            ..Gp10xTelemetrySnapshot::default()
+        };
+        assert!(table.publish_power_volt_split_rail(
+            0x01,
+            1_050_000,
+            240_000,
+            250_000,
+            200,
+            || {
+                mid = table.snapshot(0x01, 200);
+            }
+        ));
+        // Mid-publication snapshot sees odd slot_gen and rejects rather than pairing 240 W with old 900 mV.
+        assert_eq!(mid, Gp10xTelemetrySnapshot::default());
+
+        let after = table.snapshot(0x01, 200);
+        assert_eq!(after.power_mw, 240_000);
+        assert_eq!(after.volt_uv, 1_050_000);
+        assert!(after.boost3_active);
     }
 }
