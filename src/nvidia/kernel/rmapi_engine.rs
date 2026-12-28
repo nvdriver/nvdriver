@@ -766,24 +766,21 @@ impl LiveIrqContext {
         if pci.is_null() || healthy == 0 || pci_is_removed(pci) {
             return -5;
         }
-        let owner = (!top_lock_held).then(|| {
-            let ptr = self.irq_owner.load(Ordering::Acquire);
-            // SAFETY: `ptr` is null (no-op) or the live `nv_rs_irq` owner kept alive until retire.
-            (ptr, unsafe { nv_rs_irq_top_lock(ptr) })
-        });
+        let owner = if top_lock_held { core::ptr::null_mut() } else { self.irq_owner.load(Ordering::Acquire) };
+        // SAFETY: `owner` is null (no-op) or the live `nv_rs_irq` owner kept alive until retire.
+        let flags = unsafe { nv_rs_irq_top_lock(owner) };
         self.armed.store(true, Ordering::SeqCst);
+        let mut refused = -5;
         let res = Self::enable_managed_stall_locked(pci, healthy);
         if res.is_err() {
-            if !pci_is_removed(pci) {
-                let _ = StormGuardedServicer::mask_stall(&mut IrqTopIo(pci), healthy);
+            if !pci_is_removed(pci) && StormGuardedServicer::mask_stall(&mut IrqTopIo(pci), healthy).is_err() {
+                refused = STALL_CLEAR_UNVERIFIED;
             }
             self.armed.store(false, Ordering::SeqCst);
         }
-        if let Some((ptr, flags)) = owner {
-            // SAFETY: matches `nv_rs_irq_top_lock(ptr)` above.
-            unsafe { nv_rs_irq_top_unlock(ptr, flags) };
-        }
-        if res.is_ok() { 0 } else { -5 }
+        // SAFETY: matches `nv_rs_irq_top_lock(owner)` above.
+        unsafe { nv_rs_irq_top_unlock(owner, flags) };
+        if res.is_ok() { 0 } else { refused }
     }
 
     fn sync_from_engine(
@@ -1401,6 +1398,8 @@ pub(crate) fn mask_all_pmc_irqs_on_pci(pci: *mut c_void) -> i32 {
 /// restoring `active_mask` also fails, instructing `irq_adapter.c::irq_quiesce`
 /// to disarm and synchronize Linux IRQ vectors and latch `mask_required = true`.
 const IRQ_MASK_RESTORE_FAILED: i32 = -116; // -ESTALE
+/// `-EREMOTEIO`: a stall enable was refused and its clear did not verify, so the C adapter has to roll back the whole owner.
+pub(crate) const STALL_CLEAR_UNVERIFIED: i32 = -121;
 
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
     if ctx.is_null() {
@@ -17261,6 +17260,7 @@ mod tests {
                 // SAFETY: the fixture passes a valid word.
                 let v = unsafe { &mut *v };
                 if write && offset == FAILED_WRITE.load(Ordering::Relaxed) { return -19 }
+                if write && offset == FAILED_WRITE.load(Ordering::Relaxed) & !3 { MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().read_seq.insert(0x140, vec![u32::MAX; FAILED_WRITE.load(Ordering::Relaxed) as usize & 3].into())); } // `+ n`: it arrives, then `n` reads of `0x140` fail
                 // SAFETY: reads a counter of the fixture.
                 if write && offset == 0x2100 { POSTS_AT_ACK.store(unsafe { nv_rs_test_fast_nonstall_posted_count(1) }, Ordering::Relaxed) }
                 if write { mock_pci_write32(pci, offset, *v).unwrap().unwrap() } else { *v = mock_pci_read32(pci, offset).unwrap().unwrap() }
@@ -17453,10 +17453,10 @@ mod tests {
         assert!(!eng.refresh_pgraph_irq_servicer(false, &mut batch) && (ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire)) == (0, both));
         clear_gr_reset_deferred(eng.gpu_id); LIVE_PCI_IRQ.store(false, Ordering::Relaxed); assert!(eng.disarm_pgraph_irq()); drop(mock);
         let (irq, ctx) = (Gv100Irq::with_stall(0, Some(&LIVE_IRQ_CONTEXTS[slot])), &LIVE_IRQ_CONTEXTS[slot]); ctx.irq_owner.store(Gv100Irq::OWNER, Ordering::Release);
-        for (fail, prior, active) in [(set_reg, 0, PMC_BIT_PGRAPH), (eoi, 0, PMC_BIT_PGRAPH), (set_reg, both, both), (0, 0, PMC_BIT_PGRAPH)] {
-            ctx.armed.store(false, Ordering::SeqCst); ctx.active_mask.store(active, Ordering::Release); ctx.stuck_mask.store(both ^ active, Ordering::Release); irq.pfifo(|p| p.enabled[0] = prior); FAILED_WRITE.store(fail, Ordering::Relaxed);
+        for (fail, prior, active, stall, rc, on) in [(set_reg, 0, PMC_BIT_PGRAPH, -5, STALL_ARM_REFUSED, both), (eoi, 0, PMC_BIT_PGRAPH, -5, -19, 0), (set_reg, both, both, -5, STALL_ARM_REFUSED, both), (set_reg + 1, 0, both, -5, STALL_ARM_REFUSED, both), (set_reg + 2, 0, both, STALL_CLEAR_UNVERIFIED, STALL_CLEAR_UNVERIFIED, 0), (set_reg + 3, 0, both, STALL_CLEAR_UNVERIFIED, -5, 0), (0, 0, PMC_BIT_PGRAPH, 0, 0, both)] {
+            ctx.armed.store(false, Ordering::SeqCst); ctx.active_mask.store(active, Ordering::Release); ctx.stuck_mask.store(both ^ active, Ordering::Release); irq.pfifo(|p| p.enabled = [prior, 0]); FAILED_WRITE.store(fail, Ordering::Relaxed);
             // SAFETY: the bound fixture pins the callback context and its PCI model.
-            assert_eq!((unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) }, ctx.armed.load(Ordering::Acquire), irq.pfifo(|p| p.enabled[0])), if fail == 0 { (0, true, active) } else { (-5, false, 0) });
+            assert_eq!(unsafe { (live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()), ctx.armed.load(Ordering::Acquire), irq.pfifo(|p| p.enabled[0]), rearm_irq_handle(Gv100Irq::OWNER), irq.pfifo(|p| p.enabled)) }, (stall, fail == 0, if fail == 0 { active } else { 0 }, rc, [if fail == 0 { active } else { 0 }, on]), "{fail:#x}");
         }
         ctx.sync_from_engine(irq.0.pci(), 7, 1, StormGuardedServicer { active_mask: PMC_BIT_PFIFO, stuck_mask: PMC_BIT_PGRAPH, ..ctx.load_servicer() });
         irq.pfifo(|p| p.pending = 1); STALL_ARRIVAL.store(u64::MAX, Ordering::Relaxed); irq.reopen(); assert_eq!(STALL_ARRIVAL.swap(0, Ordering::Relaxed), u64::from(WAKE_THREAD));
@@ -17465,7 +17465,7 @@ mod tests {
         assert_eq!((irq.acknowledged(), irq.pfifo(|p| (p.pending, p.enabled[0]))), (Some(1), (0, PMC_BIT_PFIFO)));
         let mut arm_eng = LiveEngine::new(); (arm_eng.active, arm_eng.gpu_id, arm_eng.pci, arm_eng.irq_ctx_slot, arm_eng.runtime_gen, arm_eng.arch_mode) = (true, 7, irq.0.pci(), slot as u8, 1, EngineArchMode::VoltaGv100);
         set_cold_irq_handle(arm_eng.pci, Gv100Irq::OWNER); LIVE_PCI_IRQ.store(true, Ordering::Relaxed);
-        for (mask_fail, partial, drain_fail, refused, want) in [(true, false, false, 0, [0, 0]), (false, true, true, 0, [0, 0]), (false, true, false, 0, [PMC_BIT_PFIFO, both]), (false, false, false, set_reg, [0, both]), (false, false, false, 0, [both; 2])] {
+        for (mask_fail, partial, drain_fail, refused, want) in [(true, false, false, 0, [0, 0]), (false, true, true, 0, [0, 0]), (false, true, false, 0, [PMC_BIT_PFIFO, both]), (false, false, false, set_reg, [0, both]), (false, false, false, set_reg + 2, [0, 0]), (false, false, false, 0, [both; 2])] {
             irq.0.with(|m| m.fail_reg_writes.clear());
             // SAFETY: quiesces the live fixture owner before re-arming through `LiveEngine`.
             unsafe { nv_rs_irq_quiesce(Gv100Irq::OWNER) };
@@ -17479,10 +17479,10 @@ mod tests {
             unsafe {
                 *(*crate::rmapi_node::test_engine_pool()).test_engine() = core::mem::replace(&mut arm_eng, LiveEngine::new());
                 for step in 0..13u32 {
-                    let refused = matches!(step, 1 | 4..=6 | 10); FAILED_WRITE.store(if refused { set_reg } else { 0 }, Ordering::Relaxed); // the stall arm, on top of the failed capture before step 9
+                    let refused = matches!(step, 1 | 4..=6 | 10); FAILED_WRITE.store(if step == 5 { set_reg + 2 } else if refused { set_reg } else { 0 }, Ordering::Relaxed); // the stall arm, on top of the failed capture before step 9; at step 5 its clear does not verify
                     if step == 9 { irq.0.with(|m| m.plain_regs.extend([(0x40_0100, 0), (0x40_0108, 0), (0x40_0118, 0)])); } if step == 12 { ctx.active_mask.store(0, Ordering::Release); ctx.stuck_mask.store(both, Ordering::Release); } // quarantined, not refused
                     crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(7);
-                    assert_eq!(irq.pfifo(|p| p.enabled), [match step { _ if refused => 0, 0..9 => PMC_BIT_PFIFO, 12 => 0, _ => both }, both], "{step}");
+                    assert_eq!(irq.pfifo(|p| p.enabled), [match step { _ if refused => 0, 0..9 => PMC_BIT_PFIFO, 12 => 0, _ => both }, if step == 5 { 0 } else { both }], "{step}");
                 }
                 arm_eng = core::mem::replace((*crate::rmapi_node::test_engine_pool()).test_engine(), LiveEngine::new());
             }

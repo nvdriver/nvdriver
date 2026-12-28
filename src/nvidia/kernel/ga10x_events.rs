@@ -2984,12 +2984,13 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool, top_locked: bool)
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
+        if rc == crate::rmapi_engine::STALL_CLEAR_UNVERIFIED { return rc; } // a stall source may be on: nobody would serve it
         let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
         if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
             || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
         {
             // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
-            // A refused stall arm is no error here: the C adapter would mask these sources too (`STALL_ARM_REFUSED`).
+            // A refused stall arm with a verified clear is no error: the C adapter would mask these sources too (`STALL_ARM_REFUSED`).
             rc = e.unmask_hw(owner_arm);
         }
         rc
