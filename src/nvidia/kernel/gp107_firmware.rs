@@ -982,6 +982,14 @@ fn run_falcon_bootloader(
         }
         unsafe { nv_rs_os_schedule_tick() };
     }
+    let cpuctl = guard.read(base + 0x100).unwrap_or(u32::MAX);
+    let state = guard.read(base + 0x0dc).unwrap_or(u32::MAX);
+    let irq = guard.read(base + 0x008).unwrap_or(u32::MAX);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0235, cpuctl);
+        nv_rs_bringup_note(pci, 0x4c47_0236, state);
+        nv_rs_bringup_note(pci, 0x4c47_0237, irq);
+    }
     Err(-110)
 }
 
@@ -2632,23 +2640,59 @@ impl ActiveAcrCycle {
         board: Option<&RuntimeClockBoard>,
         encoder: Option<&EncoderFirmware>,
     ) -> Result<(), pmu::StartError> {
-        self.load_acr(aperture).map_err(pmu::StartError::Init)?;
+        self.load_acr(aperture).map_err(|error| {
+            unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_0221, error as u32) };
+            pmu::StartError::Init(error)
+        })?;
         let session = if let Some(board) = board {
             let session = self.pmu.as_mut().ok_or(pmu::StartError::Init(-22))?.get();
-            session.start(aperture)?;
+            session.start(aperture).map_err(|error| {
+                let value = match error {
+                    pmu::StartError::Init(value) | pmu::StartError::Stop(value) => value,
+                };
+                unsafe {
+                    nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_0222, value as u32)
+                };
+                error
+            })?;
             self.pmu_running = true;
-            self.clock = Some(session.start_runtime_clock(aperture, &board.0)?);
+            self.clock = Some(session.start_runtime_clock(aperture, &board.0).map_err(
+                |error| {
+                    let value = match error {
+                        pmu::StartError::Init(value) | pmu::StartError::Stop(value) => value,
+                    };
+                    unsafe {
+                        nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_0223, value as u32)
+                    };
+                    error
+                },
+            )?);
             Some(session)
         } else {
             None
         };
-        start_graphics(aperture, graphics, self.scratch, &mut self.state, session)
-            .map_err(pmu::StartError::Init)?;
+        start_graphics(aperture, graphics, self.scratch, &mut self.state, session).map_err(
+            |error| {
+                unsafe {
+                    nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_0224, error as u32)
+                };
+                pmu::StartError::Init(error)
+            },
+        )?;
         if self.state.context_bytes == 0 || self.state.channel.is_none() {
+            unsafe {
+                nv_rs_bringup_note(
+                    aperture.guard.pci_token(),
+                    0x4c47_0225,
+                    self.state.context_bytes as u32,
+                )
+            };
             return Err(pmu::StartError::Init(-5));
         }
-        self.detach_scratch(aperture.guard)
-            .map_err(pmu::StartError::Init)?;
+        self.detach_scratch(aperture.guard).map_err(|error| {
+            unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_0226, error as u32) };
+            pmu::StartError::Init(error)
+        })?;
         if let Some((encoder, address)) = encoder.zip(self.encoder_address) {
             let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
                 read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
@@ -2919,11 +2963,23 @@ fn start_acr_transaction(
     state.touched_sec2 = true;
     masked_write(aperture.guard, PMC_ENABLE, sec2_mask, sec2_mask)?;
     let _ = aperture.guard.read(PMC_ENABLE)?;
-    reset_falcon(aperture.guard, SEC2)?;
-    bind_falcon_instance(aperture.guard, instance)?;
-    stage_falcon_bootloader(aperture.guard, SEC2, acr)?;
+    reset_falcon(aperture.guard, SEC2).map_err(|error| {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0231, error as u32) };
+        error
+    })?;
+    bind_falcon_instance(aperture.guard, instance).map_err(|error| {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0232, error as u32) };
+        error
+    })?;
+    stage_falcon_bootloader(aperture.guard, SEC2, acr).map_err(|error| {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0233, error as u32) };
+        error
+    })?;
     state.started = true;
-    run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0)?;
+    run_falcon_bootloader(aperture.guard, SEC2, acr.boot_address, 0).map_err(|error| {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0234, error as u32) };
+        error
+    })?;
 
     let [(lo, hi), _] = wpr_bounds(aperture.guard)?;
     let expected = shadow + wpr_image.size as u64;

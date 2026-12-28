@@ -302,10 +302,18 @@ impl BoardGroups {
         unsafe {
             let image = Self::acquire_board_rom(pci)?;
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
-            gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-            gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
+            gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(
+                |error| {
+                    nv_rs_bringup_note(pci, 0x4c47_0211, error.0);
+                    errno(error)
+                },
+            )?;
+            gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(|error| {
+                nv_rs_bringup_note(pci, 0x4c47_0212, error.0);
+                errno(error)
+            })?;
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses)?,
+                groups: Self::make_clock_groups(pci, image.bytes(), fuses)?,
                 rom: image,
             };
             Ok(Self { voltage, clock })
@@ -406,49 +414,69 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn make_clock_groups(rom: &[u8], fuses: &gp107_clock_vin::Fuses) -> Result<ImageBuffer, i32> {
-        let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
-        let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
+    fn make_clock_groups(
+        pci: *mut c_void,
+        rom: &[u8],
+        fuses: &gp107_clock_vin::Fuses,
+    ) -> Result<ImageBuffer, i32> {
+        let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(|error| {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0213, error.0) };
+            errno(error)
+        })?;
+        let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(|error| {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0214, error.0) };
+            errno(error)
+        })?;
         let vfe_bytes = VFE_GROUPS.iter().map(|group| group.bytes).sum();
         let thermal_bytes = THERMAL_GROUPS.iter().map(|group| group.bytes).sum();
         let clock_bytes: usize = CLOCK_GROUPS.iter().map(|group| group.bytes).sum();
         let mut groups = ImageBuffer::allocate(vfe_bytes + thermal_bytes + clock_bytes)?;
         let (vfe, rest) = groups.bytes_mut().split_at_mut(vfe_bytes);
         let (thermal, mut rest) = rest.split_at_mut(thermal_bytes);
-        Self::make_vfe_groups(rom, &programs, vfe)?;
-        Self::make_thermal_groups(rom, thermal)?;
+        Self::make_vfe_groups(pci, rom, &programs, vfe)?;
+        Self::make_thermal_groups(pci, rom, thermal)?;
         for group in &CLOCK_GROUPS {
             let (payload, tail) = rest.split_at_mut(group.bytes);
             rest = tail;
-            match group.class {
+            let result = match group.class {
                 1 => domains.serialize_group(payload),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
                 3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
-                4 => {
-                    gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
+                4 => gp107_clock_fll::serialize_group(rom, &domains, payload).and_then(|()| {
                     for (domain, id) in FLL_READBACK {
-                        gp107_clock_fll::frequency_scale(payload, domain, Some(id))
-                            .map_err(errno)?;
+                        gp107_clock_fll::frequency_scale(payload, domain, Some(id))?;
                     }
                     Ok(())
-                }
+                }),
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
                 6 => gp107_clock_control::serialize_group(rom, &domains, payload),
                 _ => Err(INVALID_STATE),
-            }
-            .map_err(errno)?;
+            };
+            result.map_err(|error| {
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_0215, (u32::from(group.class) << 16) | error.0)
+                };
+                errno(error)
+            })?;
         }
         Ok(groups)
     }
 
     #[inline(never)]
     fn make_vfe_groups(
+        pci: *mut c_void,
         rom: &[u8],
         programs: &gp107_clock_programs::ClockPrograms<'_>,
         groups: &mut [u8],
     ) -> Result<(), i32> {
-        let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(errno)?;
-        programs.validate_vfe(&vfe).map_err(errno)?;
+        let vfe = gp107_clock_vfe::ClockVfe::from_rom(rom).map_err(|error| {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0216, error.0) };
+            errno(error)
+        })?;
+        programs.validate_vfe(&vfe).map_err(|error| {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0217, error.0) };
+            errno(error)
+        })?;
         let (variables, equations) = groups.split_at_mut(gp107_clock_vfe::VARIABLE_GROUP_BYTES);
         // Variable dependencies walk the complete equation graph, rejecting
         // missing or unsupported branch targets before any group is submitted.
@@ -457,8 +485,11 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn make_thermal_groups(rom: &[u8], groups: &mut [u8]) -> Result<(), i32> {
-        let thermal = gp107_clock_thermal::ClockThermal::from_rom(rom).map_err(errno)?;
+    fn make_thermal_groups(pci: *mut c_void, rom: &[u8], groups: &mut [u8]) -> Result<(), i32> {
+        let thermal = gp107_clock_thermal::ClockThermal::from_rom(rom).map_err(|error| {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0218, error.0) };
+            errno(error)
+        })?;
         let (devices, channels) = groups.split_at_mut(gp107_clock_thermal::DEVICE_GROUP_BYTES);
         thermal.serialize_devices(devices).map_err(errno)?;
         thermal.serialize_channels(channels).map_err(errno)

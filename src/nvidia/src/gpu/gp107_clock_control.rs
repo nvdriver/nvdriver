@@ -26,10 +26,21 @@ pub fn serialize_group(
         return Err(bit.status);
     }
     let clock = gp107_voltage::token_v2(rom, bit.offset, rom_bit::BitTokenId::Clock)?;
-    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, 42)?;
-    if header.len() != 6 || stride != 42 {
+    // Two record layouts exist in the field: the 42-byte one carries the
+    // 0x22/0x26 bytes, the 34-byte one (this GTX 1050 Ti VBIOS, header
+    // [0x10, 6, 0x22, 9, ...]) stops before them. Fields past the record tail
+    // read as zero.
+    let (header, records, stride) = gp107_voltage::table_v10(rom, clock, 0x18, 6, 28)?;
+    if header.len() != 6 || !(28..=64).contains(&stride) {
         return Err(NvStatus::NOT_SUPPORTED);
     }
+    let field = |record: &[u8], offset: usize| -> u8 {
+        if offset < stride {
+            record[offset]
+        } else {
+            0
+        }
+    };
     let zero = core::hint::black_box(0);
     for byte in out.iter_mut() {
         *byte = core::hint::black_box(zero);
@@ -69,11 +80,11 @@ pub fn serialize_group(
         for (byte, value) in row[8..12].iter_mut().zip(domain.api_mask.to_le_bytes()) {
             *byte = core::hint::black_box(value);
         }
-        row[0xc] = record[0x1a];
-        row[0xd] = record[0x1b];
+        row[0xc] = field(record, 0x1a);
+        row[0xd] = field(record, 0x1b);
         row[0x39] = record[5];
-        row[0x3a] = record[0x22];
-        row[0x3e] = record[0x26];
+        row[0x3a] = field(record, 0x22);
+        row[0x3e] = field(record, 0x26);
         mask |= 1 << index;
     }
     if mask == 0 {
@@ -91,6 +102,17 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    #[ignore = "requires the board ROM"]
+    fn gp107_clock_control_parses_the_board_rom() {
+        let rom = std::fs::read(std::env::var("GP107_BOARD_ROM").unwrap()).unwrap();
+        let slice = &rom[..0x3e800.min(rom.len())];
+        let domains = ClockDomains::from_rom(slice).unwrap();
+        let mut actual = [0u8; GROUP_BYTES];
+        serialize_group(slice, &domains, &mut actual).unwrap();
+        assert!(actual.iter().any(|&b| b != 0));
+    }
 
     #[test]
     #[ignore = "requires the board ROM and the NVIDIA PMU controller group"]
