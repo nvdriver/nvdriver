@@ -3303,7 +3303,7 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
     // SAFETY: both GV100 owners bind a static Gv100. The chained stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let rc = match e.inner {
+        let mut rc = match e.inner {
             Some(_) if !owner_arm && e.inner_is_live_irq => {
                 crate::rmapi_engine::live_irq_unmask_under_top_lock(e.inner_ctx)
             }
@@ -3314,18 +3314,19 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
         let has_events = e.mask.load(Ordering::Acquire) != 0 || retry_pfifo;
         let refused = rc == crate::rmapi_engine::STALL_ARM_REFUSED
             || (rc == -5 && e.inner_is_live_irq);
-        if (rc != 0 && (!refused || !has_events)) || (owner_arm && e.inner.is_some() && !has_events) {
-            return rc;
-        }
-        match e.unmask_hw(owner_arm) {
-            0 if refused => {
+        if (rc == 0 || refused)
+            && (has_events || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0))
+        {
+            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
+            rc = e.unmask_hw(owner_arm);
+            if rc == 0 && refused {
                 // Default arm and quiesce rollback run outside the top lock.
                 #[cfg(not(nv_rs_edu_guest))]
                 if owner_arm { crate::rmapi_engine::defer_partial_stall_arm(e.owner); }
-                crate::rmapi_engine::IRQ_ARM_PARTIAL
+                return crate::rmapi_engine::IRQ_ARM_PARTIAL;
             }
-            rc => rc,
         }
+        rc
     }
 }
 

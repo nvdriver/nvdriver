@@ -1288,6 +1288,7 @@ pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+// Caller serializes lookup and publication with DeferredTableGuard.
 fn mark_gr_reset_deferred(gpu_id: u32, pci: *mut c_void, bits: u32) {
     if gpu_id == 0 || pci.is_null() || bits == 0 {
         return;
@@ -1313,16 +1314,19 @@ fn mark_gr_reset_deferred(gpu_id: u32, pci: *mut c_void, bits: u32) {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn mark_irq_rearm_after_gr_reset(gpu_id: u32, pci: *mut c_void) {
-    mark_gr_reset_deferred(gpu_id, pci, GR_RESET_DEFER_POLL | GR_RESET_DEFER_IRQ_REARM);
+    let _guard = crate::irq::DeferredTableGuard::lock();
+    mark_gr_reset_deferred(gpu_id, pci, GR_RESET_DEFER_IRQ_REARM);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn mark_poll_after_gr_reset(gpu_id: u32, pci: *mut c_void) {
+    let _guard = crate::irq::DeferredTableGuard::lock();
     mark_gr_reset_deferred(gpu_id, pci, GR_RESET_DEFER_POLL);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32) -> bool {
+    let _guard = crate::irq::DeferredTableGuard::lock();
     if gpu_id == 0 {
         return false;
     }
@@ -1369,6 +1373,7 @@ fn increment_irq_refresh_retry(gpu_id: u32) -> Option<u32> {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reset_irq_refresh_retries(gpu_id: u32) {
+    let _guard = crate::irq::DeferredTableGuard::lock();
     if gpu_id == 0 || irq_refresh_owed(gpu_id) {
         return;
     }
@@ -1388,10 +1393,15 @@ pub(crate) fn reset_irq_refresh_retries(gpu_id: u32) {
 /// recover automatically without hot-spinning.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
+    let guard = crate::irq::DeferredTableGuard::lock();
     if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) || irq_refresh_owed(gpu_id) {
         return;
     }
-    mark_irq_rearm_after_gr_reset(gpu_id, pci);
+    mark_gr_reset_deferred(gpu_id, pci, GR_RESET_DEFER_IRQ_REARM);
+    if !irq_refresh_owed(gpu_id) {
+        return;
+    }
+    drop(guard);
     if is_gr_reset_in_flight(pci) {
         // Re-check in case the GR reset finished right before the flag store.
         if !is_gr_reset_in_flight(pci) {
@@ -1412,6 +1422,8 @@ pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
 }
 
 fn clear_gr_reset_deferred(gpu_id: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    let _guard = crate::irq::DeferredTableGuard::lock();
     if gpu_id == 0 {
         return;
     }
@@ -3441,23 +3453,24 @@ impl LiveEngine {
             }
         };
         let mut batch = follow_up;
-        let drained = loop {
-            let ok = run(self, &mut servicer, outcome, &mut batch);
+        let mut drained = run(self, &mut servicer, outcome, &mut batch);
+        loop {
             match outcome.error_source_mask {
-                PMC_BIT_PFIFO if !ok => {
+                PMC_BIT_PFIFO if !drained => {
                     servicer.active_mask &= !PMC_BIT_PFIFO;
                     servicer.stuck_mask |= PMC_BIT_PFIFO;
                 }
-                PMC_BIT_PGRAPH if short_retries != 0 && (ok || outcome.pgraph_clear_failed) => {
+                PMC_BIT_PGRAPH if short_retries != 0 && (drained || outcome.pgraph_clear_failed) => {
                     short_retries -= 1;
                     servicer.active_mask |= PMC_BIT_PGRAPH;
                     servicer.stuck_mask &= !PMC_BIT_PGRAPH;
                     // SAFETY: bounded wait with the IRQ owner quiesced.
                     unsafe { nv_rs_os_busy_us(50) };
                 }
-                _ => break ok,
+                _ => break,
             }
-        };
+            drained = run(self, &mut servicer, outcome, &mut batch);
+        }
         if !drained {
             // A failed drain must not turn an unrelated error into persistent HUB quarantine.
             servicer.stuck_mask |= servicer.active_mask & !PMC_BIT_HUB;

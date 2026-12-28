@@ -2588,8 +2588,11 @@ impl StormGuardedServicer {
                 if pgraph_deferred_for_batch {
                     remaining &= !PMC_BIT_PGRAPH;
                 } else {
-                    let read = read_pri_retry(io, PGRAPH_INTR, &mut outcome.pgraph_pri_fault);
-                    let fresh_gr = Self::tag_err(read, outcome, PMC_BIT_PGRAPH)?;
+                    let fresh_gr = Self::tag_err(
+                        read_pri_retry(io, PGRAPH_INTR, &mut outcome.pgraph_pri_fault),
+                        outcome,
+                        PMC_BIT_PGRAPH,
+                    )?;
                     if is_pri_fault_word(fresh_gr) {
                         if pgraph_budget == 0 {
                             outcome.error_source_mask |= PMC_BIT_PGRAPH;
