@@ -2936,19 +2936,22 @@ Existing entries keep their original numbers.
 
 ### SD-273: ThirdPartyP2P registration used to accept overlapping ranges on different handles
 - **Stock:** 580.178.04 `third_party_p2p_ctrl.c` and `third_party_p2p.c` keep registrations by memory handle and in
-  a tree of their virtual address ranges. A range that overlaps another on the same ThirdPartyP2P object gives
-  INSERT_DUPLICATE_NAME.
+  a tree of their virtual address ranges per ThirdPartyP2P object. Siblings on the same device can register
+  the same memory handle and VA. Overlap within one owner gives INSERT_DUPLICATE_NAME
+  (`src/nvidia/src/libraries/containers/btree/btree.c:403-421`).
 - **nvdriver:** `0x503c0104` checks the device, backing, 64 KiB alignment, nonzero size, both sums and allocation
-  bounds before checking duplicate handles and overlapping ranges. The address index sorts memory slots by client,
-  ThirdPartyP2P handle and inclusive last address. A registration ends on unregister or destruction of either object.
+  bounds before checking duplicates. Each memory handle links its registrations. A separate index orders them
+  by client, ThirdPartyP2P handle and inclusive last address. Unregister and owner destruction affect only that
+  owner. Memory destruction removes all its registrations before the slot can be reused.
 - **Why:** the old implementation discarded the range because `nv_rs_p2p_get_pages` takes a BAR1 offset. That
   interface is unchanged. A sorted vector permits binary search without adding a tree allocator. Insertion and
   removal in the middle still move the following slot numbers.
 - **Stock's likely reason (guess):** a lookup by virtual address needs to identify a unique registration.
-- **Suspect it when:** two aliases can register overlapping ranges or adjacent ranges conflict.
+- **Suspect it when:** two aliases can register overlapping ranges, adjacent ranges conflict, or a sibling
+  registration hides a malformed request or prevents a valid registration.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`p2p_video_memory`), `src/nvidia/src/rmapi/memory.rs`
   (`Table::register_p2p_range`, `Table::end_p2p_registrations`).
-- **Status:** **Closed** by the commit that indexes ThirdPartyP2P registrations by virtual address.
+- **Status:** **Closed** for per-owner handle and virtual range checks, including sibling registrations.
 
 ### SD-121: a scheduled channel stays on the runlist while its timeslice is written
 - **Stock:** `0x0080170f` disables and preempts a scheduled channel, takes it off the runlist and unbinds it. Then it
