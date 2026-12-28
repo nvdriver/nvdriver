@@ -521,14 +521,17 @@ impl Gp10xTelemetryTable {
             .map(|_| TelemetryWriteGuard(&self.write_lock))
     }
 
-    fn with_slot_gen(slot: &Gp10xTelemetrySlot, write: impl FnOnce()) {
-        let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
-        slot.slot_gen
-            .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
+    /// Brackets a writer critical section with an odd/even seqlock generation counter.
+    fn with_seqlock(seq: &AtomicU32, write: impl FnOnce()) {
+        let prev = seq.load(Ordering::Relaxed);
+        seq.store(prev.wrapping_add(1), Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::SeqCst);
         write();
-        slot.slot_gen
-            .store(prev_gen.wrapping_add(2), Ordering::Release);
+        seq.store(prev.wrapping_add(2), Ordering::Release);
+    }
+
+    fn with_slot_gen(slot: &Gp10xTelemetrySlot, write: impl FnOnce()) {
+        Self::with_seqlock(&slot.slot_gen, write);
     }
 
     fn find(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
@@ -593,14 +596,12 @@ impl Gp10xTelemetryTable {
         self.with_claimed_slot(gpu_id, |slot| {
             // Odd `vid_seq` brackets the calibration update so concurrent readers reject
             // torn base/scale pairs even when `period` is unchanged across publications.
-            let seq = slot.vid_seq.load(Ordering::Relaxed);
-            slot.vid_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-            core::sync::atomic::fence(Ordering::SeqCst);
-            slot.vid_period.store(period, Ordering::Relaxed);
-            slot.vid_base_uv.store(base_uv, Ordering::Relaxed);
-            between(slot);
-            slot.vid_scale_uv.store(scale_uv, Ordering::Relaxed);
-            slot.vid_seq.store(seq.wrapping_add(2), Ordering::Release);
+            Self::with_seqlock(&slot.vid_seq, || {
+                slot.vid_period.store(period, Ordering::Relaxed);
+                slot.vid_base_uv.store(base_uv, Ordering::Relaxed);
+                between(slot);
+                slot.vid_scale_uv.store(scale_uv, Ordering::Relaxed);
+            });
         })
     }
 
@@ -699,13 +700,11 @@ impl Gp10xTelemetryTable {
         now_ns: u64,
         between: impl FnOnce(&Gp10xTelemetrySlot),
     ) {
-        let seq = slot.power_seq.load(Ordering::Relaxed);
-        slot.power_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        slot.power_ns.store(now_ns, Ordering::Relaxed);
-        between(slot);
-        slot.power_mw.store(power_mw, Ordering::Relaxed);
-        slot.power_seq.store(seq.wrapping_add(2), Ordering::Release);
+        Self::with_seqlock(&slot.power_seq, || {
+            slot.power_ns.store(now_ns, Ordering::Relaxed);
+            between(slot);
+            slot.power_mw.store(power_mw, Ordering::Relaxed);
+        });
     }
 
     fn read_power(slot: &Gp10xTelemetrySlot, now_ns: u64) -> u32 {
@@ -1253,12 +1252,16 @@ impl Boost3Governor {
         self.reset_at(0);
     }
 
-    fn clear_damping_and_unmet(&mut self) {
+    fn clear_unmet_and_ramp(&mut self) {
         self.floor_over_limit_ticks = 0;
         self.power_limit_unmet = false;
-        self.cap_holdoff_ticks = 0;
         self.ramp_up_div = 0;
         self.ema_power_mw = 0;
+    }
+
+    fn clear_damping_and_unmet(&mut self) {
+        self.clear_unmet_and_ramp();
+        self.cap_holdoff_ticks = 0;
     }
 
     fn record_fault_state(&mut self, safe_idx: usize, force_latch: bool) -> bool {
@@ -1267,7 +1270,9 @@ impl Boost3Governor {
         self.session_failures = self.session_failures.saturating_add(1);
         self.good_since_failure = 0;
         self.in_recovery = true;
-        self.clear_damping_and_unmet();
+        // Preserve `cap_holdoff_ticks` across transient sensor/RPC faults so a single fault tick
+        // cannot drop an active post-over-cap holdoff guard.
+        self.clear_unmet_and_ramp();
         let newly_latched = !self.latched_rated
             && (force_latch
                 || self.consecutive_failures >= BOOST3_MAX_CONSECUTIVE_FAILURES
@@ -1325,11 +1330,11 @@ impl Boost3Governor {
 
     /// Record a clock/voltage transition RPC error and latch the current context at rated.
     pub fn record_transition_failure(&mut self) {
-        self.record_transition_failure_at(0);
+        self.record_transition_failure_at(0, 0);
     }
 
-    pub fn record_transition_failure_at(&mut self, rated_idx: usize) {
-        let safe_idx = self.current_idx.min(rated_idx);
+    pub fn record_transition_failure_at(&mut self, rated_idx: usize, cap_idx: usize) {
+        let safe_idx = self.current_idx.min(rated_idx).min(cap_idx);
         let _ = self.record_fault_state(safe_idx, true);
     }
 
@@ -1390,7 +1395,8 @@ impl Boost3Governor {
         if ladder_len <= 1 || thermal_denied {
             self.consecutive_failures = 0;
             self.current_idx = safe_idx;
-            self.cap_holdoff_ticks = 0;
+            // Preserve `cap_holdoff_ticks` across thermal denials or single-point ticks so a
+            // transient denial cannot strip an active post-over-cap holdoff guard.
             self.ramp_up_div = 0;
             self.ema_power_mw = 0;
             let over_on_single_point =
@@ -1467,10 +1473,9 @@ impl Boost3Governor {
             cur.saturating_sub(1).max(backoff_floor).min(cap)
         } else if cur > cap {
             cap
-        } else if cur < floor && self.cap_holdoff_ticks == 0 {
-            floor
         } else if power_mw > power_limit_mw.saturating_sub(18_000) {
-            // Hysteresis deadband (within 18 W of cap): hold steady without stepping up.
+            // Hysteresis deadband (within 18 W of cap): hold steady without stepping up
+            // (including when `cur < floor`, so a below-floor point near the cap never jumps).
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_DEADBAND_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
             cur
@@ -1508,8 +1513,9 @@ impl Boost3Governor {
             cur
         };
 
-        let (power_limit_unmet, power_limit_unmet_entered) = self
-            .update_power_limit_unmet(cur == floor && next == floor && power_mw > power_limit_mw);
+        let (power_limit_unmet, power_limit_unmet_entered) = self.update_power_limit_unmet(
+            cur <= floor && next == backoff_floor && power_mw > power_limit_mw,
+        );
 
         self.current_idx = next;
         Boost3StepOutcome {
@@ -3099,8 +3105,10 @@ mod tests {
         assert!(denied_below.fail_closed);
         assert_eq!(denied_below.target_idx, 12);
 
+        // Below floor while inside the 18 W deadband (245 W vs 250 W cap) holds steady instead
+        // of jumping straight to `floor`, then climbs smoothly once headroom returns.
         gov.reset_at(10);
-        let restored = gov.step_with_floor(
+        let deadband_hold = gov.step_with_floor(
             Some(65),
             Some(245_000),
             Boost3FaultKind::None,
@@ -3112,7 +3120,22 @@ mod tests {
             84,
             false,
         );
-        assert_eq!(restored.target_idx, rated_idx);
+        assert_eq!(deadband_hold.target_idx, 10);
+
+        gov.reset_at(10);
+        let bounded_climb = gov.step_with_floor(
+            Some(65),
+            Some(150_000),
+            Boost3FaultKind::None,
+            full_len,
+            rated_idx,
+            rated_idx,
+            cap_idx,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(bounded_climb.target_idx, 12);
 
         gov.reset_at(2);
         let mut entered_count = 0u32;
@@ -3149,7 +3172,7 @@ mod tests {
 
         // Transition failure latches at rated; a re-raise while still latched keeps the latch
         // and fault counters and keeps fast tick off.
-        gov.record_transition_failure_at(rated_idx);
+        gov.record_transition_failure_at(rated_idx, usize::MAX);
         assert!(gov.is_latched());
         assert!(!gov.on_raise_at(rated_idx));
         assert!(gov.is_latched());
@@ -3734,5 +3757,157 @@ mod tests {
         assert!(!pmgr.requires_falcon_reset());
         // Unhealthy transport still blocks legacy fallback without falsely claiming PMGR ownership.
         assert_eq!(pmgr.resolve_setup_fallback(true, err), Err(err));
+    }
+
+    #[test]
+    fn below_floor_near_cap_holds_and_climbs_bounded_with_headroom() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        // 249 W vs 250 W cap with cur=10 < floor=25 must hold at 10 (inside soft-brake/deadband).
+        let near_cap = gov.step_with_floor(
+            Some(60),
+            Some(249_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(near_cap.target_idx, 10);
+
+        // Fresh below-floor state with ample headroom (150 W vs 250 W) climbs by +2, never jumping 10 -> 25.
+        gov.reset_at(10);
+        let climb = gov.step_with_floor(
+            Some(60),
+            Some(150_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(climb.target_idx, 12);
+    }
+
+    #[test]
+    fn cap_holdoff_survives_fault_recovery_and_thermal_denial() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        // Over-cap tick arms 48-tick holdoff and holds at 10.
+        let over = gov.step_with_floor(
+            Some(60),
+            Some(270_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(over.target_idx, 10);
+
+        // Transient PowerRpcError + thermal denial must not zero cap_holdoff_ticks.
+        let fault = gov.step_with_floor(
+            Some(60),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert!(fault.fail_closed);
+        assert_eq!(fault.target_idx, 10);
+
+        let denied = gov.step_with_floor(
+            Some(60),
+            Some(150_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            true,
+        );
+        assert!(denied.fail_closed);
+        assert_eq!(denied.target_idx, 10);
+
+        // First good sample stays in recovery; second exits recovery into regulating path, where
+        // the preserved holdoff must still block climbing at 150 W (and deadband holds at 240 W).
+        let rec1 = gov.step_with_floor(
+            Some(60),
+            Some(150_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert!(!rec1.recovered);
+        assert_eq!(rec1.target_idx, 10);
+
+        let rec2 = gov.step_with_floor(
+            Some(60),
+            Some(150_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert!(rec2.recovered);
+        assert_eq!(rec2.target_idx, 10);
+    }
+
+    #[test]
+    fn over_cap_hold_below_floor_reports_unmet_after_five_ticks() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        for tick in 1..=6 {
+            let out = gov.step_with_floor(
+                Some(60),
+                Some(270_000),
+                Boost3FaultKind::None,
+                47,
+                25,
+                25,
+                46,
+                250_000,
+                84,
+                false,
+            );
+            assert_eq!(out.target_idx, 10);
+            assert_eq!(out.power_limit_unmet, tick >= 5);
+            assert_eq!(out.power_limit_unmet_entered, tick == 5);
+        }
+        assert!(gov.is_power_limit_unmet());
+    }
+
+    #[test]
+    fn record_transition_failure_clamps_to_cap_idx() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(30);
+        gov.record_transition_failure_at(25, 10);
+        assert!(gov.is_latched());
+        assert_eq!(gov.current_idx(), 10);
     }
 }
