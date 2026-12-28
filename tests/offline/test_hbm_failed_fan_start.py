@@ -52,6 +52,14 @@ class HbmFailedFanStartTests(unittest.TestCase):
             'pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(',
             "pub(crate) fn hbm_clock_unknown(",
             "pub(crate) fn set_hbm_clock_unknown(",
+            "pub(crate) fn set_hbm_sched_guard_mask(",
+            "pub(crate) fn set_hbm_sched_pause_mask(",
+            "pub(crate) fn hbm_sched_non_fault_held_mask(",
+            "fn hbm_sched_mask_inner(",
+            "pub(crate) fn hbm_sched_held_mask(",
+            "pub(crate) fn hold_sched_for_fault(",
+            "pub(crate) fn clear_sched_fault_hold(",
+            "pub(crate) fn sched_fault_held(",
         )]
         compile_and_run(fixture.replace("/* SLOTS */", source[start:end] + "\n".join(helpers)),
                         "hbm_slot", test_args=("--test-threads=1",))
