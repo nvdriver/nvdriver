@@ -4258,7 +4258,8 @@ int main(void)
         )
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
         unresolved_fn = extract_function(source, "static bool kms_scanout_vram_unresolved(")
-        head_defines = "\n".join(line for line in source.splitlines() if line.startswith("#define NVDISP_HEAD_"))
+        head_defines = "\n".join(line for line in source.splitlines()
+                                 if line.startswith(("#define NVDISP_HEAD_", "#define NVDISP_CORE_HEAD_BASE ")))
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -4283,7 +4284,6 @@ typedef int32_t s32;
 #define NVDISP_SOR_PROTO_DP_A 8U
 #define NVDISP_SOR_PROTO_DP_B 9U
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
-#define NVDISP_CORE_HEAD_BASE 0x2000U
 #define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
 #define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x04U
@@ -4413,22 +4413,24 @@ static void clear_logs(void) {{
 }}
 /* The core was sent a method n times, the last time with d. The count tells a method sent as 0 from one never sent. */
 static bool core_sent(u32 m, u32 n, u32 d) {{ return core_log[m / 4U].n == n && core_log[m / 4U].d == d; }}
-/* The cursor methods of one core update; ctrl_n counts the control word of a detach before it as well. */
+/* The offsets here and in the class matrix below are written out from NVIDIA's class headers (580.178.04, clc37d.h to
+ * clca7d.h, NVxxxD_HEAD_SET_*), not taken from the driver's macros: a wrong macro must not move the expectation too.
+ * The cursor methods of one core update; ctrl_n counts the control word of a detach before it as well. */
 static void check_cursor_methods(u32 hbase, u32 cls, bool cursor, u32 ctrl_n) {{
     bool c9 = cls >= 0xc97dU;
     u32 ctx_n = c9 ? 0U : 1U, addr_n = c9 && cursor ? 1U : 0U;
     u32 ctx = !c9 && cursor ? 0x77U : 0U;
 
-    assert(core_sent(hbase + NVDISP_HEAD_SET_CTRL_CURSOR, ctrl_n,
+    assert(core_sent(hbase + 0x09cU /* CONTROL_CURSOR */, ctrl_n,
                      cursor ? 0x800001cfU : cls == 0xc37dU ? 0U : 0xcfU));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_CTRL_CURSOR_COMP, 1U, 0x000072ffU));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_STORAGE_CURSOR, cursor ? 1U : 0U, 0U));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_CTX_CURSOR0, ctx_n, ctx));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_CTX_CURSOR1, ctx_n, ctx));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_OFF_CURSOR0, ctx_n, 0U));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_OFF_CURSOR1, ctx_n, 0U));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_CUR_ADDR_HI, addr_n, addr_n ? 0x1U : 0U));
-    assert(core_sent(hbase + NVDISP_HEAD_SET_CUR_ADDR_LO, addr_n, addr_n ? 0x23456005U : 0U));
+    assert(core_sent(hbase + 0x0a0U /* CONTROL_CURSOR_COMPOSITION */, 1U, 0x000072ffU));
+    assert(core_sent(hbase + 0x098U /* PRESENT_CONTROL_CURSOR */, cursor ? 1U : 0U, 0U));
+    assert(core_sent(hbase + 0x088U /* CONTEXT_DMA_CURSOR(0) */, ctx_n, ctx));
+    assert(core_sent(hbase + 0x08cU /* CONTEXT_DMA_CURSOR(1) */, ctx_n, ctx));
+    assert(core_sent(hbase + 0x090U /* OFFSET_CURSOR(0) */, ctx_n, 0U));
+    assert(core_sent(hbase + 0x094U /* OFFSET_CURSOR(1) */, ctx_n, 0U));
+    assert(core_sent(hbase + 0x170U /* SURFACE_ADDRESS_HI_CURSOR */, addr_n, addr_n ? 0x1U : 0U));
+    assert(core_sent(hbase + 0x178U /* SURFACE_ADDRESS_LO_CURSOR */, addr_n, addr_n ? 0x23456005U : 0U));
 }}
 /* The window was sent exactly a window-off, up to its UPDATE. */
 static bool win_log_is_off(bool addr) {{
@@ -5090,8 +5092,8 @@ int main(void) {{
             for (bits = 0; bits < 8U; bits++) {{
                 bool dsc = bits & 1U, cursor = bits & 2U, fb10 = bits & 4U;
                 u32 has_dsc = cls != 0xc37dU ? 1U : 0U, pps_n = dsc ? has_dsc : 0U;
-                u32 head = route == 2U ? 1U : 0U;
-                u32 hbase = NVDISP_CORE_HEAD_BASE + head * 0x800U;
+                u32 head = route == 1U ? 0U : 1U;
+                u32 hbase = 0x2000U + head * (cls >= 0xc97dU ? 0x800U : 0x400U);
 
                 memset(dev.heads, 0, sizeof(dev.heads));
                 dev.dsc_teardown_sink_mask = dev.dsc_teardown_fec_mask = dev.dsc_teardown_fec_ready_mask = 0U;
@@ -5116,14 +5118,14 @@ int main(void) {{
                 core_room = 0U;
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
                 assert(core_log[NVDISP_CORE_UPDATE / 4U].n == (route == 1U ? 2U : 1U)); /* with the detach */
-                assert(core_log[(hbase + NVDISP_HEAD_SET_DISPLAY_ID0) / 4U].d == c.dpy_id);
+                assert(core_log[(hbase + 0x020U) / 4U].d == c.dpy_id); /* DISPLAY_ID(0) */
 
                 /* DSC control and PPS as planned; Volta has no DSC methods, and without DSC no PPS words are sent */
-                assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_CONTROL, has_dsc, pps_n ? 0xd5c0U : 0U));
-                assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_PPS_CTRL, has_dsc, pps_n ? 0xd5c1U : 0U));
-                assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_PPS_HEAD, pps_n, pps_n ? 0xd5c2U : 0U));
+                assert(core_sent(hbase + 0x2d4U /* DSC_CONTROL */, has_dsc, pps_n ? 0xd5c0U : 0U));
+                assert(core_sent(hbase + 0x2d8U /* DSC_PPS_CONTROL */, has_dsc, pps_n ? 0xd5c1U : 0U));
+                assert(core_sent(hbase + 0x2dcU /* DSC_PPS_HEAD */, pps_n, pps_n ? 0xd5c2U : 0U));
                 for (k = 0; k < NVDISP_HEAD_DSC_PPS_DWORDS; k++)
-                    assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_PPS_DATA0 + k * 4U, pps_n, pps_n ? 0x9900U + k : 0U));
+                    assert(core_sent(hbase + 0x2e0U /* DSC_PPS_DATA0 */ + k * 4U, pps_n, pps_n ? 0x9900U + k : 0U));
 
                 check_cursor_methods(hbase, cls, cursor, route == 1U ? 2U : 1U); /* with the detach */
 
@@ -5139,7 +5141,7 @@ int main(void) {{
                 core_room = 0U;
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
                 assert(core_log[NVDISP_CORE_UPDATE / 4U].n == 1U);
-                assert(core_log[(hbase + NVDISP_HEAD_SET_DISPLAY_ID0) / 4U].n == 0U);
+                assert(core_log[(hbase + 0x020U) / 4U].n == 0U);
                 check_cursor_methods(hbase, cls, !cursor, 1U);
             }}
         }}
