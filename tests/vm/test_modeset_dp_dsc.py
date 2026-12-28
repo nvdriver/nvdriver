@@ -4411,6 +4411,25 @@ static void clear_logs(void) {{
     win_log_n = kick_log_n = win_kick_put = poll_sleeps = warnings = 0U;
     memset(core_log, 0, sizeof(core_log));
 }}
+/* The core was sent a method n times, the last time with d. The count tells a method sent as 0 from one never sent. */
+static bool core_sent(u32 m, u32 n, u32 d) {{ return core_log[m / 4U].n == n && core_log[m / 4U].d == d; }}
+/* The cursor methods of one core update; ctrl_n counts the control word of a detach before it as well. */
+static void check_cursor_methods(u32 hbase, u32 cls, bool cursor, u32 ctrl_n) {{
+    bool c9 = cls >= 0xc97dU;
+    u32 ctx_n = c9 ? 0U : 1U, addr_n = c9 && cursor ? 1U : 0U;
+    u32 ctx = !c9 && cursor ? 0x77U : 0U;
+
+    assert(core_sent(hbase + NVDISP_HEAD_SET_CTRL_CURSOR, ctrl_n,
+                     cursor ? 0x800001cfU : cls == 0xc37dU ? 0U : 0xcfU));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_CTRL_CURSOR_COMP, 1U, 0x000072ffU));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_STORAGE_CURSOR, cursor ? 1U : 0U, 0U));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_CTX_CURSOR0, ctx_n, ctx));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_CTX_CURSOR1, ctx_n, ctx));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_OFF_CURSOR0, ctx_n, 0U));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_OFF_CURSOR1, ctx_n, 0U));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_CUR_ADDR_HI, addr_n, addr_n ? 0x1U : 0U));
+    assert(core_sent(hbase + NVDISP_HEAD_SET_CUR_ADDR_LO, addr_n, addr_n ? 0x23456005U : 0U));
+}}
 /* The window was sent exactly a window-off, up to its UPDATE. */
 static bool win_log_is_off(bool addr) {{
     return win_log_n == 3U &&
@@ -5070,7 +5089,7 @@ int main(void) {{
 
             for (bits = 0; bits < 8U; bits++) {{
                 bool dsc = bits & 1U, cursor = bits & 2U, fb10 = bits & 4U;
-                bool c9 = cls >= 0xc97dU;
+                u32 has_dsc = cls != 0xc37dU ? 1U : 0U, pps_n = dsc ? has_dsc : 0U;
                 u32 head = route == 2U ? 1U : 0U;
                 u32 hbase = NVDISP_CORE_HEAD_BASE + head * 0x800U;
 
@@ -5099,25 +5118,14 @@ int main(void) {{
                 assert(core_log[NVDISP_CORE_UPDATE / 4U].n == (route == 1U ? 2U : 1U)); /* with the detach */
                 assert(core_log[(hbase + NVDISP_HEAD_SET_DISPLAY_ID0) / 4U].d == c.dpy_id);
 
-                /* DSC control and PPS as planned; Volta has no DSC methods */
-                assert(core_log[(hbase + NVDISP_HEAD_SET_DSC_CONTROL) / 4U].n == (cls != 0xc37dU));
-                if (cls != 0xc37dU) {{
-                    assert(core_log[(hbase + NVDISP_HEAD_SET_DSC_CONTROL) / 4U].d == (dsc ? 0xd5c0U : 0U));
-                    assert(core_log[(hbase + NVDISP_HEAD_SET_DSC_PPS_CTRL) / 4U].d == (dsc ? 0xd5c1U : 0U));
-                    assert(core_log[(hbase + NVDISP_HEAD_SET_DSC_PPS_HEAD) / 4U].d == (dsc ? 0xd5c2U : 0U));
-                }}
+                /* DSC control and PPS as planned; Volta has no DSC methods, and without DSC no PPS words are sent */
+                assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_CONTROL, has_dsc, pps_n ? 0xd5c0U : 0U));
+                assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_PPS_CTRL, has_dsc, pps_n ? 0xd5c1U : 0U));
+                assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_PPS_HEAD, pps_n, pps_n ? 0xd5c2U : 0U));
                 for (k = 0; k < NVDISP_HEAD_DSC_PPS_DWORDS; k++)
-                    assert(core_log[(hbase + NVDISP_HEAD_SET_DSC_PPS_DATA0) / 4U + k].d ==
-                           (dsc && cls != 0xc37dU ? 0x9900U + k : 0U));
+                    assert(core_sent(hbase + NVDISP_HEAD_SET_DSC_PPS_DATA0 + k * 4U, pps_n, pps_n ? 0x9900U + k : 0U));
 
-                assert(core_log[(hbase + NVDISP_HEAD_SET_CTRL_CURSOR) / 4U].d ==
-                       (cursor ? 0x800001cfU : cls == 0xc37dU ? 0U : 0xcfU));
-                if (cursor && c9) {{
-                    assert(core_log[(hbase + NVDISP_HEAD_SET_CUR_ADDR_HI) / 4U].d == 0x1U);
-                    assert(core_log[(hbase + NVDISP_HEAD_SET_CUR_ADDR_LO) / 4U].d == 0x23456005U);
-                }} else if (!c9) {{
-                    assert(core_log[(hbase + NVDISP_HEAD_SET_CTX_CURSOR0) / 4U].d == (cursor ? 0x77U : 0U));
-                }}
+                check_cursor_methods(hbase, cls, cursor, route == 1U ? 2U : 1U); /* with the detach */
 
                 /* NVCA7D_HEAD_SET_DITHER_CONTROL: only with ca_rgb8, and on only for a 10 bpc framebuffer */
                 assert(core_log[(hbase + 0x18U) / 4U].n == (route != 0U));
@@ -5132,8 +5140,7 @@ int main(void) {{
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == 0);
                 assert(core_log[NVDISP_CORE_UPDATE / 4U].n == 1U);
                 assert(core_log[(hbase + NVDISP_HEAD_SET_DISPLAY_ID0) / 4U].n == 0U);
-                assert(core_log[(hbase + NVDISP_HEAD_SET_CTRL_CURSOR) / 4U].d ==
-                       (!cursor ? 0x800001cfU : cls == 0xc37dU ? 0U : 0xcfU));
+                check_cursor_methods(hbase, cls, !cursor, 1U);
             }}
         }}
         core_pb_watch = NULL;
