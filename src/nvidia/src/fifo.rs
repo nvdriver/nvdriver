@@ -104,7 +104,7 @@ pub fn initialize_ramfc(
     {
         return Err(Error::Argument);
     }
-    memory[..0x200].fill(0);
+    crate::le::idx::zero(&mut memory[..0x200]);
     put(memory, 0x48, p.gpfifo_va as u32);
     put(
         memory,
