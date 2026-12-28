@@ -4215,7 +4215,7 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
     nv_rs_rmapi_gpu_negotiate_dma_width(gpu_id, bits, false);
 }
 
-static void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
+void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
 {
     nv_rs_rmapi_gpu_negotiate_dma_width(gpu_id, 0, true);
 }

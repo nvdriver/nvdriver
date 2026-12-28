@@ -621,8 +621,10 @@ static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    /* On each CPU page's first DMA map, check the current mask and the GPU's
+     * default width in the same locked lookup. */
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
+        nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
     return dev;
 }
 
