@@ -3928,6 +3928,11 @@ pub(crate) fn pre_for_file(
     if cmd == 0x0080_0201 && m.is_device() && params.len() >= 16 {
         return class_list_v1_gsp(g, client, object, top, params, nested);
     }
+    // HOST stays on the CPU while GR, FB and FIFO use inline GSP controls.
+    // Normalize the shared userspace header before these paths diverge.
+    if m.is_device() && !g.gmc() {
+        node.clear_empty_device_caps_v1(file_owner, owner, top, params);
+    }
     // Deprecated v1 GET_CAPS pointer controls on Device (0x80): NEVER forward raw user pointers
     // into GSP-RM (which would panic GSP RISC-V); translate through their inline V2 counterparts.
     if m.is_device()
@@ -25983,7 +25988,7 @@ mod tests {
                     wr(&mut top, 28, expected);
                     assert_eq!(Node::nested_copy_out(&top), expected == 0);
                     assert_eq!(
-                        Node::params_copy_out_for_block(0x2a, &top, &params),
+                        Node::params_copy_out_for_block(0x2a, &top, &params, ptr != 0),
                         size == 0 || expected == 0
                     );
                 }
@@ -25994,7 +25999,7 @@ mod tests {
                 wr(&mut top, 12, nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED);
                 wr(&mut top, 28, ST_INVALID_ARGUMENT);
                 assert_eq!(plan(unlocked, owner, &top, &params), (0, 0, 0, 0));
-                assert!(!Node::params_copy_out_for_block(0x2a, &top, &params));
+                assert!(!Node::params_copy_out_for_block(0x2a, &top, &params, true));
                 // R620 userspace on R580 firmware keeps the original fallback.
                 wr(&mut top, 12, 0);
                 let mut version = [0u8; 72];
@@ -28295,6 +28300,90 @@ mod tests {
         reply
     }
 
+    /// A zero-size Device GET_CAPS probe is a header-only reply on TU102 and AD102.
+    /// HOST falls through to the CPU handler, the other three are refused here.
+    #[test]
+    fn device_caps_v1_returns_only_the_cleared_r580_header() {
+        use nv_rs_core::rmapi::{channel::NoEngine, server::CONTROL_FLAG_SERIALIZED};
+        let (gpu, owner, client, dev) = (0x0007_1401, 0x7714, 0xc1e0_1401, 0x0080_1401);
+        let file = owner + 1;
+        let mut node = Node::new();
+        let mut version = [0u8; 72];
+        version[8..17].copy_from_slice(b"620.85.02");
+        assert_eq!(node.check_version_str(file, &mut version), 0);
+        let mut header = [0u8; 16];
+        wr(&mut header, 4, 0xa5a5_5a5a); // padding, not CE's capsTblSize
+        wr64(&mut header, 8, 0x1234_5678_9000);
+        let mut top = [0u8; 32];
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, dev);
+        wr(&mut top, 24, 16);
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror { gpu, owner, client, parent: client, object: dev, class: 0x80, ..EMPTY }));
+                for cmd in [0x0080_1102, 0x0080_1301, 0x0080_1401, 0x0080_1701] {
+                    wr(&mut top, 8, cmd);
+                    for (fd, flags, clear) in [
+                        (file, 0, false),
+                        (owner, CONTROL_FLAG_SERIALIZED, false),
+                        (owner, 0, true),
+                    ] {
+                        wr(&mut top, 12, flags);
+                        wr(&mut top, 28, ST_BUSY_RETRY);
+                        let mut p = header;
+                        assert_eq!(Node::nested_plan(&top, &p), None);
+                        let handled = pre_for_file(
+                            &mut node, &mut NoEngine, owner, fd, true, 0x2a, &mut top, &mut p, &mut [],
+                        );
+                        if cmd == 0x0080_1401 {
+                            assert_eq!(handled, None);
+                            // The native HOST converter rejects this size (gpu_tests.rs).
+                            wr(&mut top, 28, ST_INVALID_ARGUMENT);
+                        } else {
+                            assert_eq!((handled, rd(&top, 28)), (Some(0), ST_INVALID_ARGUMENT));
+                        }
+                        assert_eq!(&p[..8], &header[..8]);
+                        assert_eq!(rd64(&p, 8), if clear { 0 } else { rd64(&header, 8) });
+                        assert_eq!(Node::params_copy_out_for_block(0x2a, &top, &p, true), clear);
+                        assert!(!Node::params_copy_out_for_block(0x2a, &top, &p, false));
+                        assert!(!Node::nested_copy_out(&top));
+                        wr(&mut top, 28, ST_NOT_SUPPORTED);
+                        assert!(!Node::params_copy_out_for_block(0x2a, &top, &p, true));
+                    }
+                }
+                drop_client(gpu, client);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 0);
+        });
+
+        // No device exception for kernel pointers, wrong lengths, CE or MSENC.
+        wr(&mut top, 28, ST_INVALID_ARGUMENT);
+        for (cmd, caller, declared, actual, size) in [
+            (0x0080_1401, KERNEL_MODESET_OWNER, 16, 16, 0),
+            (0x0080_1401, owner, 16, 16, 3),
+            (0x0080_1401, owner, 15, 16, 0),
+            (0x0080_1401, owner, 16, 15, 0),
+            (0x0080_1401, owner, 16, 17, 0),
+            (0x2080_2a01, owner, 16, 16, 0),
+            (0x0080_1b01, owner, 16, 16, 0),
+        ] {
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 24, declared);
+            let mut p = header.to_vec();
+            p.resize(actual, 0);
+            wr(&mut p, 0, size);
+            let before = p.clone();
+            node.clear_empty_device_caps_v1(caller, caller, &top, &mut p);
+            assert_eq!(p, before);
+            assert!(!Node::params_copy_out_for_block(0x2a, &top, &p, true));
+            if caller == owner {
+                p[8..].fill(0);
+                assert!(!Node::params_copy_out_for_block(0x2a, &top, &p, true));
+            }
+        }
+    }
+
     /// The deprecated v1 `NV0080_CTRL_CMD_{GR,FB,FIFO}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
     /// `0x0080_1701`) converters require the exact caps table size for the command (23, 3, 2 bytes:
     /// stock `ctrlparamAcquire` / `legacy_caps_table`), returning `NV_ERR_INVALID_ARGUMENT` before
@@ -28361,6 +28450,8 @@ mod tests {
                     (res, gsp.test_cmdq_writes())
                 });
                 assert_eq!(res, Some(0), "{cmd:#x} size {req_len}");
+                assert_eq!(rd64(&params, 8), if req_len == 0 { 0 } else { 0x1000 });
+                assert_eq!(Node::params_copy_out_for_block(0x2a, &top, &params, true), req_len == 0);
                 assert_eq!(writes, 0, "{cmd:#x} size {req_len} must send no RPC");
                 assert_eq!(
                     rd(&top, 28),

@@ -18404,6 +18404,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_params_copy_out(
     top_length: usize,
     params: *const u8,
     params_length: usize,
+    had_nonzero_tail: bool,
 ) -> bool {
     // SAFETY: the adapter passes its kernel copies of the request and parameter blocks.
     unsafe {
@@ -18413,6 +18414,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_params_copy_out(
                 escape,
                 slice::from_raw_parts(top, top_length),
                 slice::from_raw_parts(params, params_length),
+                had_nonzero_tail,
             )
     }
 }

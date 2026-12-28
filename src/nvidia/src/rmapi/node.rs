@@ -1299,22 +1299,59 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
     }
 
-    /// R580 NV2080_CTRL_CMD_CE_GET_CAPS carries a native 16-byte header with an embedded NvP64.
-    fn r580_ce_caps_v1(top: &[u8]) -> bool {
+    fn device_caps_v1(cmd: u32) -> bool {
+        use crate::rmapi::ctrl_ext3::{
+            CMD_DEV_FB_1301, CMD_DEV_FIFO_1701, CMD_DEV_GR_1102, CMD_DEV_HOST_1401,
+        };
+        matches!(
+            cmd,
+            CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
+        )
+    }
+
+    /// Native R580 GET_CAPS uses a 16-byte header with an embedded NvP64.
+    fn r580_caps_v1_header(top: &[u8]) -> bool {
         top.len() == 0x20
-            && word(top, 8) == crate::rmapi::ctrl_ext6::CMD_CE_2A01
             && word(top, 12) & server::CONTROL_FLAG_SERIALIZED == 0
             && word(top, 24) == 16
             && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
     }
 
-    /// The same file's ABI must admit both the embedded copy and the subsequent dispatch.
-    pub fn r580_ce_caps_v1_for_file(&self, file_owner: u64, owner: u64, top: &[u8]) -> bool {
+    fn r580_caps_v1_user(&self, file_owner: u64, owner: u64) -> bool {
         owner != server::KERNEL_MODESET_OWNER
-            && Self::r580_ce_caps_v1(top)
             && self
                 .negotiated_major_for(file_owner, owner)
                 .is_none_or(|major| major == 580)
+    }
+
+    fn r580_ce_caps_v1(top: &[u8]) -> bool {
+        Self::r580_caps_v1_header(top) && word(top, 8) == crate::rmapi::ctrl_ext6::CMD_CE_2A01
+    }
+
+    /// The same file's ABI must admit both the embedded copy and the subsequent dispatch.
+    pub fn r580_ce_caps_v1_for_file(&self, file_owner: u64, owner: u64, top: &[u8]) -> bool {
+        Self::r580_ce_caps_v1(top) && self.r580_caps_v1_user(file_owner, owner)
+    }
+
+    fn empty_device_caps_v1(top: &[u8], params: &[u8]) -> bool {
+        params.len() == 16
+            && word(params, 0) == 0
+            && Self::r580_caps_v1_header(top)
+            && Self::device_caps_v1(word(top, 8))
+    }
+
+    /// Stock R580 clears the embedded pointer on zero-size GR, FB, HOST and FIFO
+    /// requests. The individual handlers still decide the control status.
+    pub fn clear_empty_device_caps_v1(
+        &self,
+        file_owner: u64,
+        owner: u64,
+        top: &[u8],
+        params: &mut [u8],
+    ) {
+        if Self::empty_device_caps_v1(top, params) && self.r580_caps_v1_user(file_owner, owner) {
+            set_quad(params, 8, 0);
+        }
     }
 
     /// Candidate userspace table only. The adapter must check the issuing file's release before
@@ -1349,15 +1386,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .is_some_and(|method| method.flags & server::RMCTRL_COPYOUT_ON_ERROR != 0)
     }
 
-    /// Stock 580.178.04 TU102 and AD102 return the CE_GET_CAPS header with capsTbl cleared
-    /// on a zero-size request despite INVALID_ARGUMENT. The nested copy stays success-only.
-    pub fn params_copy_out_for_block(escape: u32, top: &[u8], params: &[u8]) -> bool {
+    /// Stock 580.178.04 TU102 and AD102 return the cleared GET_CAPS header despite
+    /// INVALID_ARGUMENT. Only copy a device header when the pointer actually changed:
+    /// an already-null table may belong to another release. CE has its size at +4.
+    pub fn params_copy_out_for_block(
+        escape: u32,
+        top: &[u8],
+        params: &[u8],
+        had_nonzero_tail: bool,
+    ) -> bool {
         Self::params_copy_out(escape, top)
-            || (Self::r580_ce_caps_v1(top)
-                && word(top, 28) == status::INVALID_ARGUMENT.0
-                && params.len() == 16
-                && word(params, 4) == 0
-                && quad(params, 8) == 0)
+            || (params.len() == 16
+                && quad(params, 8) == 0
+                && ((had_nonzero_tail && Self::empty_device_caps_v1(top, params))
+                    || (Self::r580_ce_caps_v1(top) && word(params, 4) == 0))
+                && word(top, 28) == status::INVALID_ARGUMENT.0)
     }
 
     /// The nested buffers of a control request, when the command has some: 0x80170d
@@ -1428,7 +1471,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if matches!(cmd, 0x80_1102 | 0x80_1301 | 0x80_1401 | 0x80_1701) && params.len() == 16 {
+        if Self::device_caps_v1(cmd) && params.len() == 16 {
             // NV0080_CTRL_CMD_{GR,FB,HOST,FIFO}_GET_CAPS: { u32 capsTblSize; u32 pad; NvP64 capsTbl; }
             let len = word(params, 0);
             let ptr = quad(params, 8);
