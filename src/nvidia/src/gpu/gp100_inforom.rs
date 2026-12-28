@@ -705,31 +705,20 @@ fn has_any_alt_dir_chunk<F: FnMut(u64) -> Option<u32>>(
     Some(false)
 }
 
-/// Outcome of verifying every current block (optionally filtered by `tag`) in a JFFS area.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BlockIntegrity {
-    AllIntact,
-    CorruptOrUnreadablePayload,
-    HeaderReadError,
-}
-
 /// Checks that every current block matching `tag` (or every current block in the JFFS area when
-/// `tag` is `None`) has valid payload length (`1..=BLOCK - BLOCK_HEADER`) and passes
-/// `prom.read_block`.
-///
-/// Stops on the first failed PROM read so no further dwords are read after a transport failure.
-/// Header read failures return `HeaderReadError`; a bad length, checksum failure, or payload read
-/// failure returns `CorruptOrUnreadablePayload`.
+/// `tag` is `None`) has a readable header, valid payload length (`1..=BLOCK - BLOCK_HEADER`), and
+/// passes `prom.read_block`. Stops on the first failed read or invalid block so no further dwords
+/// are read after a transport failure.
 fn check_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
     tag: Option<&[u8; 3]>,
-) -> BlockIntegrity {
+) -> bool {
     let mut block = base + BLOCK;
     while block < base + size {
         let Some(h) = prom.header(block) else {
-            return BlockIntegrity::HeaderReadError;
+            return false;
         };
         if h.current()
             && tag.is_none_or(|wanted| same_bytes(&h.tag, wanted))
@@ -737,11 +726,11 @@ fn check_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
                 || u32::from(h.len) > BLOCK - BLOCK_HEADER
                 || prom.read_block(block, h.words) != Some(true))
         {
-            return BlockIntegrity::CorruptOrUnreadablePayload;
+            return false;
         }
         block += BLOCK;
     }
-    BlockIntegrity::AllIntact
+    true
 }
 
 /// Verifies via the JFFS `"ROM"` directory object that `tag` is intentionally absent from this
@@ -761,7 +750,7 @@ fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     if has_any_alt_dir_chunk(prom, base, size) != Some(false) {
         return false;
     }
-    if check_current_blocks_intact(prom, base, size, None) != BlockIntegrity::AllIntact {
+    if !check_current_blocks_intact(prom, base, size, None) {
         return false;
     }
     let mut saw_bad_rom = false;
@@ -861,13 +850,13 @@ fn read_object_inner(
     if !verify_integrity {
         return BlockFsObjectRead::FoundClean(obj_len);
     }
-    if saw_bad_current {
-        return BlockFsObjectRead::FoundFallback(obj_len);
-    }
-    match check_current_blocks_intact(&mut prom, base, size, Some(tag)) {
-        BlockIntegrity::AllIntact => BlockFsObjectRead::FoundClean(obj_len),
-        BlockIntegrity::CorruptOrUnreadablePayload => BlockFsObjectRead::FoundFallback(obj_len),
-        BlockIntegrity::HeaderReadError => BlockFsObjectRead::Error,
+    // `buf[..obj_len]` already holds a complete assembled object; keep its retired pages
+    // (`FoundFallback`) even if the post-reassembly carve check hits a corrupt block or read
+    // error, while failing closed for VRAM carving.
+    if !saw_bad_current && check_current_blocks_intact(&mut prom, base, size, Some(tag)) {
+        BlockFsObjectRead::FoundClean(obj_len)
+    } else {
+        BlockFsObjectRead::FoundFallback(obj_len)
     }
 }
 
@@ -2226,6 +2215,26 @@ mod tests {
                 &mut buf
             ),
             None
+        );
+
+        // 20. If assembly succeeds (3 header passes for offsets 0, 112, 224) and a header reread
+        //     only fails during the post-reassembly carve-integrity pass, preserve the assembled
+        //     PBL as `FoundFallback(336)` instead of discarding retired pages as `Error`.
+        let mut header_reads = 0u32;
+        assert_eq!(
+            read_pbl_checked(
+                |addr| {
+                    if addr == stale_header_word {
+                        header_reads += 1;
+                        if header_reads > 3 {
+                            return None;
+                        }
+                    }
+                    im_stale_payload_err.dword(addr)
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::FoundFallback(336)
         );
     }
 }
