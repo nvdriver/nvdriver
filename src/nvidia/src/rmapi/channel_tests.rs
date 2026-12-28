@@ -948,12 +948,16 @@ impl World {
         world
     }
 
-    /// Device, subdevice, address space, USERD block and notifier under `client`.
-    fn populate(&mut self, client: u32) {
+    fn alloc_device(&mut self, client: u32) {
         let mut device = [0u8; 56];
         put(&mut device, 4, client);
         device[48] = 2;
         assert_eq!(self.alloc_in(client, client, DEVICE, 0x80, &device).0, 0);
+    }
+
+    /// Device, subdevice, address space, USERD block and notifier under `client`.
+    fn populate(&mut self, client: u32) {
+        self.alloc_device(client);
         assert_eq!(
             self.alloc_in(client, DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0,
             0
@@ -8986,6 +8990,30 @@ fn get_pids_and_pid_info_answer_in_the_callers_pid_namespace() {
     let mut got = [word(&pids, 12), word(&pids, 16)];
     got.sort();
     assert_eq!((word(&pids, 8), got), (2, [100, 200]));
+}
+
+#[test]
+fn mps_compute_get_pids_needs_a_device_but_no_subdevice() {
+    use super::pid_info as pi;
+    let mut world = World::new();
+    // The observer owns the subdevice used for GET_PIDS. The MPS client never opens one.
+    let observer = world.who;
+    world.who.pid = 4242;
+    let client = world.root(0x3000);
+    world.who = observer;
+    let mps = gpu::CLASS_MPS_COMPUTE;
+    assert_eq!(world.alloc_in(client, client, 0x5c00_9001, mps, &[]).0, 0);
+
+    let query = |world: &mut World| {
+        let mut pids = vec![0u8; pi::GET_PIDS_PARAMS];
+        put(&mut pids, 4, mps);
+        let (st, reply) = world.control(SUBDEVICE, pi::CMD_GET_PIDS, &pids);
+        assert_eq!(st, 0);
+        (word(&reply, 8), word(&reply, 12))
+    };
+    assert_eq!(query(&mut world).0, 0);
+    world.alloc_device(client);
+    assert_eq!(query(&mut world), (1, 4242));
 }
 
 #[test]

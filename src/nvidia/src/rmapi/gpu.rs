@@ -10692,6 +10692,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn has_user_shared_data_poll_room(&self) -> bool {
         self.user_shared_data_polls.has_room()
     }
+    /// `MPS_COMPUTE` hangs from the root client. For `GET_PIDS`, the caller checks the
+    /// device's GPU separately (`gpuGetProcWithObject_IMPL`, R580 `gpu_rmapi.c:699`).
+    pub fn client_has_mps_compute(&self, client: u32) -> bool {
+        self.entries()
+            .any(|e| e.client == client && e.kind == Kind::MpsCompute)
+    }
     /// Whether `client` holds a live `AMPERE_SMC_CONFIG_SESSION` (`0xc639`) object
     /// (`_rmclientIsCapable(..., NV_RM_CAP_SYS_SMC_CONFIG)`, `client.c:857-891`).
     pub fn client_has_smc_config(&self, client: u32) -> bool {
