@@ -7,8 +7,9 @@
 //! - [`Model`] behind [`Planner`], which visits only the waiters of the memory slots a notification named, and scans
 //!   all slots whenever that might not be enough.
 //!
-//! Compared: emitted waiters and their order, the waiter table by slot, and all bytes of the surfaces (payload,
-//! threshold, maxSubmitted). The slot a new waiter gets is copied from the driver's table, not modelled.
+//! Compared: all fields of the emitted waiters and their order, the waiter table by slot, and all bytes of the surfaces
+//! (payload, threshold, maxSubmitted, and the unused ones). The slot a new waiter gets is copied from the driver's
+//! table, not modelled.
 //!
 //! Not covered: kernel concurrency, GPU or DMA visibility, the fast waiter table of `gsp_route.rs`, callback queue
 //! reservations, OS-event files, and whether any real provider reports every changed slot. That last one is an input
@@ -28,6 +29,9 @@ const BYTES: usize = SLOTS * SEMSURF_STRIDE as usize;
 /// The 32-bit surface counts across a wrap of its payload.
 const WRAP: u64 = 0xffff_fffe;
 const CLIENT: u32 = 1;
+const CALLBACK: u64 = 0xcafe_0000;
+/// Fills the bytes of a slot that nothing may write: `+0x08..+0x10`, and `+0x04..+0x08` of a 32-bit payload.
+const UNUSED: u8 = 0xa5;
 
 /// Pages of the surfaces. A busy memory refuses every read or write with `BUSY_RETRY`.
 struct Pages {
@@ -163,6 +167,23 @@ struct Waiter {
     pending: bool,
 }
 
+/// The handle that the waiter `tag` is registered with: another one for each.
+fn handle_of(tag: u64) -> u32 {
+    0x5000_0000 | tag as u32
+}
+
+/// What the driver has to emit for the waiter `tag` of `gpu`.
+fn event_of(gpu: u32, tag: u64) -> FiredSemWaiter {
+    FiredSemWaiter {
+        gpu,
+        client: CLIENT,
+        handle: handle_of(tag),
+        callback_fn: CALLBACK,
+        callback_arg: tag,
+        os_file: 0,
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Cell {
     payload: u64,
@@ -173,7 +194,7 @@ struct Cell {
 /// What a poll left behind that no later notification will name.
 #[derive(Default)]
 struct Outcome {
-    fired: Vec<(u32, u64)>,
+    fired: Vec<FiredSemWaiter>,
     visited: usize,
     debt: bool,
 }
@@ -210,7 +231,7 @@ impl Model {
             cell.payload = value;
         } else {
             cell.max = cell.max.max(value);
-            cell.payload = value & 0xffff_ffff;
+            cell.payload = cell.payload >> 32 << 32 | value & 0xffff_ffff;
         }
     }
 
@@ -293,7 +314,7 @@ impl Model {
                     touched.push((s, w.index));
                 }
                 if w.callback {
-                    end.fired.push((w.gpu, w.tag));
+                    end.fired.push(event_of(w.gpu, w.tag));
                 }
             }
             for (s, index) in touched {
@@ -412,8 +433,8 @@ struct World {
 impl World {
     fn new(rules: Rules) -> Self {
         let model = || {
-            let cell = |monitored| Cell {
-                payload: 0,
+            let cell = |monitored, payload| Cell {
+                payload,
                 threshold: if monitored { u64::MAX } else { 0 },
                 max: 0,
             };
@@ -421,9 +442,9 @@ impl World {
                 surfaces: Vec::new(),
                 waiters: BTreeMap::new(),
                 cells: [
-                    [cell(true); SLOTS],
-                    [cell(false); SLOTS],
-                    [cell(true); SLOTS],
+                    [cell(true, 0); SLOTS],
+                    [cell(false, 0); SLOTS],
+                    [cell(true, u64::from_le_bytes([UNUSED; 8]) >> 32 << 32); SLOTS],
                 ],
                 busy_read: [false; MEMORIES],
                 busy_write: [false; MEMORIES],
@@ -447,9 +468,15 @@ impl World {
             next_tag: 1,
             counts: Counts::default(),
         };
-        for memory in [0, 2] {
-            for slot in world.pages.bytes[memory].chunks_mut(SEMSURF_STRIDE as usize) {
-                slot[0x10..0x18].fill(0xff);
+        for (memory, bytes) in world.pages.bytes.iter_mut().enumerate() {
+            for slot in bytes.chunks_mut(SEMSURF_STRIDE as usize) {
+                slot[0x08..0x10].fill(UNUSED);
+                if memory != SURFACES[PLAIN].0 {
+                    slot[0x10..0x18].fill(0xff);
+                }
+                if memory == SURFACES[NARROW].0 {
+                    slot[0x04..0x08].fill(UNUSED);
+                }
             }
         }
         for position in 0..SURFACES.len() {
@@ -519,12 +546,12 @@ impl World {
             semsurf_id: s.id,
             gpu,
             client: CLIENT,
-            handle: 0,
+            handle: handle_of(tag),
             index,
             wait_val: wait,
             new_val: advance,
             notify_handle: 0,
-            callback_fn: u64::from(callback),
+            callback_fn: if callback { CALLBACK } else { 0 },
             callback_arg: tag,
             os_record: 0,
             order: 0,
@@ -607,10 +634,7 @@ impl World {
         let count = self
             .classes
             .poll_semsurf_waiters(gpu, &mut self.pages, &mut out[..room]);
-        let fired: Vec<(u32, u64)> = out[..count]
-            .iter()
-            .map(|f| (f.gpu, f.callback_arg))
-            .collect();
+        let fired = &out[..count];
 
         let scan = self.scan.poll(gpu, room, None);
         assert_eq!(scan.fired, fired, "the full-scan model and the driver");
@@ -635,6 +659,10 @@ impl World {
         let table = self.classes.semsurf_waiters.iter().enumerate();
         let waiters = table.filter_map(|(slot, w)| {
             let w = (*w)?;
+            // the same for all waiters, or given by the tag
+            assert_eq!((w.client, w.handle), (CLIENT, handle_of(w.callback_arg)));
+            assert!(w.callback_fn == 0 || w.callback_fn == CALLBACK);
+            assert_eq!((w.notify_handle, w.os_record), (0, 0));
             let waiter = Waiter {
                 surface: w.semsurf_id,
                 gpu: w.gpu,
@@ -653,6 +681,7 @@ impl World {
                 let slots = bytes.chunks(SEMSURF_STRIDE as usize);
                 cells.iter().zip(slots).all(|(cell, slot)| {
                     slot[..8] == cell.payload.to_le_bytes()
+                        && slot[0x08..0x10] == [UNUSED; 8]
                         && slot[0x10..0x18] == cell.threshold.to_le_bytes()
                         && slot[0x18..] == cell.max.to_le_bytes()
                 })
@@ -839,6 +868,20 @@ fn threshold_overflow_and_the_pass_limit_agree() {
     assert_eq!(world.counts.fired, 4);
     assert!(world.run(&[]));
     assert_eq!(world.counts.fired, 7);
+}
+
+/// A change of any byte of a slot is noticed.
+#[test]
+fn every_byte_of_a_slot_is_compared() {
+    let mut world = World::new(SAFE);
+    assert!(world.agrees(&world.scan));
+    for memory in 0..MEMORIES {
+        for at in 0..BYTES {
+            world.pages.bytes[memory][at] ^= 1;
+            assert!(!world.agrees(&world.scan), "byte {at:#x} of {memory}");
+            world.pages.bytes[memory][at] ^= 1;
+        }
+    }
 }
 
 /// Each rule of the planner is needed: without it, a waiter that is ready stays in the table.
