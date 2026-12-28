@@ -1143,26 +1143,26 @@ impl Ga10xMem {
     /// Checked 64-bit VRAM page-table write using single-store `pt_wc` when mapped, else
     /// BAR0/PRAMIN; returns `(status, may_have_stored)` on failure.
     pub fn try_wr64(&self, fb: u64, value: u64) -> Result<(), (nv_rs_abi::NvStatus, bool)> {
-        use nv_rs_core::rmapi::status;
+        self.try_write_vid64(fb, value, false)
+            .map_err(|(_, stored)| (nv_rs_core::rmapi::status::INVALID_STATE, stored))
+    }
+
+    fn try_write_vid64(&self, fb: u64, value: u64, fallback: bool) -> Result<(), (i32, bool)> {
         if (fb & 7) == 0
             && let Some(rel) = self.pt_wc_off(fb, 8)
         {
             // SAFETY: `rel` is 8-byte aligned and validated within the mapped BAR1 WC PT window by `pt_wc_off`.
-            return if unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, value) } == 0 {
-                Ok(())
-            } else {
-                Err((status::INVALID_STATE, false))
-            };
+            let rc = unsafe { nv_rs_pci_bar1_wc_write64(self.regs.0, rel, value) };
+            if rc == 0 {
+                return Ok(());
+            }
+            if !fallback {
+                return Err((rc, false));
+            }
         }
-        let a = self
-            .try_window(fb)
-            .map_err(|_| (status::INVALID_STATE, false))?;
-        self.regs
-            .try_wr(a, value as u32)
-            .map_err(|_| (status::INVALID_STATE, true))?;
-        self.regs
-            .try_wr(a + 4, (value >> 32) as u32)
-            .map_err(|_| (status::INVALID_STATE, true))?;
+        let a = self.try_window(fb).map_err(|e| (e, false))?;
+        self.regs.try_wr(a, value as u32).map_err(|e| (e, true))?;
+        self.regs.try_wr(a + 4, (value >> 32) as u32).map_err(|e| (e, true))?;
         Ok(())
     }
 
@@ -2918,13 +2918,29 @@ impl Ga10xMem {
         pd0: u64,
         slot_off: u64,
         big_pt: u64,
+        tracking_error: Option<i32>,
     ) -> Result<u64, i32> {
         if let Err(e) = self.flush_pt_writes() {
             self.free(big_pt, 0x1000);
             return Err(e);
         }
-        let big_pt = self.record_or_free_vas_page(root, big_pt)?;
-        self.wr64(pd0 + slot_off, pde_vid(big_pt));
+        let big_pt = self
+            .record_or_free_vas_page(root, big_pt)
+            .map_err(|err| tracking_error.unwrap_or(err))?;
+        let slot = pd0 + slot_off;
+        if self.zero_fb {
+            self.wr64(slot, pde_vid(big_pt));
+        } else if let Err((err, stored)) = self.try_write_vid64(slot, pde_vid(big_pt), true) {
+            // A partial PRAMIN store may already expose the table. Only undo the
+            // just-appended entry when publication failed before either word.
+            if !stored
+                && let Some(entry) = self.vas_pages.iter_mut().find(|e| e.root == root)
+            {
+                entry.pages.pop();
+                self.free(big_pt, 0x1000);
+            }
+            return Err(err);
+        }
         Ok(big_pt)
     }
 
@@ -2941,7 +2957,7 @@ impl Ga10xMem {
                 return Err(e);
             }
         }
-        self.publish_new_big_pt(root, pd0, slot_off, big_pt)
+        self.publish_new_big_pt(root, pd0, slot_off, big_pt, None)
     }
 
     /// Demotes one valid 64 KiB Big-PT entry (`big_idx` in `0..32`) into 16 × 4 KiB Small-PT entries.
@@ -3288,7 +3304,7 @@ impl Ga10xMem {
                 if new_big_pt != 0 {
                     // Publish the populated Big-PT only after its PTEs are written and flushed,
                     // preventing concurrent walkers from observing transient sparse/zero entries.
-                    self.publish_new_big_pt(root, pd0, slot_off, new_big_pt)
+                    self.publish_new_big_pt(root, pd0, slot_off, new_big_pt, Some(ENOMEM))
                         .map_err(|e| (e, done))?;
                 }
                 if (high >> 1) & 3 != 0 {
@@ -4297,6 +4313,7 @@ mod tests {
         fn fixture_gsp_reg_touched(offset: u64) -> bool;
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
         fn fixture_bar1_read_fails(rc: i32);
+        fn fixture_bar1_write64_fails_once(rc: i32);
     }
 
     /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 8 KiB headroom) with nothing lent.
@@ -5761,6 +5778,9 @@ mod tests {
             let slot4 = pd0 + 64;
             let used_before = mem.int_used;
             let pages_before = mem.test_vas_page_count(root);
+            // SAFETY: reset the single-threaded fixture log before the failing map.
+            unsafe { fixture_gsp_regs(true) };
+            test_reset_pt_counters();
             mem.try_window(0x1234_0000).unwrap();
             // SAFETY: fixture switch with plain arguments; tests run single-threaded.
             unsafe { fixture_gsp_read_fails_once(u64::from(PRAMIN), -19) };
@@ -5768,9 +5788,37 @@ mod tests {
                 mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 16, 6, false, false),
                 Err((-19, 0))
             );
+            assert!(!fixture_log::accesses().iter().any(|&(kind, offset, _)| {
+                (kind == b'Q' && offset == slot4 - floor)
+                    || (kind == b'w' && offset == u64::from(PRAMIN) + (slot4 & 0xffff))
+            }));
+            assert_eq!(test_free_calls(), 1);
+            assert_eq!(test_double_free_calls(), 0);
             assert_eq!(mem.rd64(slot4), 0, "PD0 slot must stay unpublished on flush error");
             assert_eq!(mem.int_used, used_before, "new Big-PT page must be freed on flush error");
             assert_eq!(mem.test_vas_page_count(root), pages_before);
+
+            // Reject the PDE store and the fallback window lookup after the drain.
+            // SAFETY: one-shot errors in the single-threaded fixture.
+            unsafe {
+                fixture_bar1_write64_fails_once(-19);
+                fixture_gsp_read_fails_once(u64::from(PBUS_BAR0_WINDOW), -19);
+            }
+            assert_eq!(
+                mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 16, 6, false, false),
+                Err((-19, 0))
+            );
+            assert_eq!(mem.rd64(slot4), 0);
+            assert_eq!(mem.int_used, used_before);
+            assert_eq!(mem.test_vas_page_count(root), pages_before);
+
+            // Keep the existing tree but remove its tracking list.
+            mem.clear_vas_pages();
+            assert_eq!(
+                mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 16, 6, false, false),
+                Err((ENOMEM, 0))
+            );
+            assert_eq!(mem.demote_2m_to_64k(root, pd0, 48), Err(EINVAL));
         });
     }
 }

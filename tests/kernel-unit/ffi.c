@@ -1361,8 +1361,18 @@ int nv_rs_pci_bar1_wc_read_block(void *pci, u64 rel_off, u64 *vals, u32 count)
     log_access('B', rel_off, count);
     return 0;
 }
+static int bar1_write64_fail_rc;
+void fixture_bar1_write64_fails_once(int rc)
+{
+    bar1_write64_fail_rc = rc;
+}
 int nv_rs_pci_bar1_wc_write64(void *pci, u64 rel_off, u64 value)
 {
+    if (bar1_write64_fail_rc) {
+        int rc = bar1_write64_fail_rc;
+        bar1_write64_fail_rc = 0;
+        return rc;
+    }
     bar1_check("nv_rs_pci_bar1_wc_write64", pci, rel_off, 8);
     bar1_put(rel_off, &value, 8);
     log_access('Q', rel_off, (u32)value);
