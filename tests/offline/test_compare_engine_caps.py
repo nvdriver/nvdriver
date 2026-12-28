@@ -55,6 +55,22 @@ class CompareCaps(unittest.TestCase):
         self.assertEqual([r["bytes"] for r in diff["CE4"]], ["f203", "e003"])
         self.assertTrue(all(not row["shared_mismatch"] for rows in diff.values() for row in rows))
 
+    def test_unsupported_copy_engines_with_class_rows(self):
+        for engine in range(0x34, 0x3e):
+            with self.subTest(engine=engine):
+                doc = report()
+                doc["engines"].append(engine)
+                doc["classes"].append(dict(doc["classes"][0], engine=engine))
+                self.run_pair(doc, doc, 2)
+
+    def test_peer_only_change_and_valid_sharing_mismatch(self):
+        trial = report((2, 8, 4, 2, 2))
+        self.assertTrue(trial["pce"]["routes"][1]["shared_mismatch"])
+        self.assertEqual(self.run_pair(trial, trial, 0), {})
+        diff = self.run_pair(report(), trial, 1)
+        self.assertEqual([r["peers"] for r in diff["CE0"]], [[4], [3, 4]])
+        self.assertTrue(diff["CE1"][1]["shared_mismatch"])
+
     def test_class_order_is_observable_but_record_order_is_irrelevant(self):
         trial = report()
         trial["classes"].reverse()

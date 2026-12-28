@@ -63,6 +63,7 @@ def read(path):
     require(isinstance(engines, list) and 1 <= len(engines) <= 16
             and all(number(e) and 0 < e < 0xffffffff for e in engines)
             and len(set(engines)) == len(engines) and 1 in engines, "engine inventory")
+    require(not any(0x34 <= e <= 0x3d for e in engines), "unsupported COPY10–COPY19")
     classes = {}
     for engine, row in indexed(data["classes"], "engine", engines).items():
         words = row["classes"]
