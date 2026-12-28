@@ -359,6 +359,20 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         Some((first_w0, None, saw_malformed_jffs))
     }
 
+    /// Confirms that no block boundary after `base..base + size` carries `"JFFS"` magic
+    /// (neither a malformed header nor a second JFFS area that could hold the requested tag).
+    /// Returns `None` on PROM read failure.
+    fn no_other_jffs_after(&mut self, base: u32, size: u32) -> Option<bool> {
+        let mut off = base.saturating_add(size);
+        while off + BLOCK <= PROM_WINDOW {
+            if self.word(off)? == MAGIC {
+                return Some(false);
+            }
+            off += BLOCK;
+        }
+        Some(true)
+    }
+
     /// Looks for the area header on a block boundary.
     fn find_area(&mut self) -> Option<(u32, u32)> {
         self.find_area_checked()?.1
@@ -721,6 +735,7 @@ pub fn read_object_checked(
             return match has_any_current_tag_chunk(&mut prom, base, size, tag) {
                 Some(false)
                     if !saw_malformed_jffs
+                        && prom.no_other_jffs_after(base, size) == Some(true)
                         && jffs_rom_confirms_tag_absent(&mut prom, base, size, tag, buf) =>
                 {
                     BlockFsObjectRead::Absent
@@ -1852,6 +1867,20 @@ mod tests {
         im_malformed_then_valid.block(0x02, b"IMG", 0, 1, &img);
         assert_eq!(
             read_pbl_checked(|addr| im_malformed_then_valid.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+
+        // 11. Valid JFFS area at 0x40000 without PBL followed by a malformed JFFS v3 header at
+        //     0x50000 -> Error (trailing malformed/extra JFFS candidates must fail closed).
+        let mut im_valid_then_malformed = Image::new(0x4_0000);
+        im_valid_then_malformed.bytes[0] = 0x55;
+        im_valid_then_malformed.bytes[1] = 0xaa;
+        im_valid_then_malformed.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
+        im_valid_then_malformed.block(0x02, b"IMG", 0, 1, &img);
+        im_valid_then_malformed.bytes[0x5_0000..0x5_0004].copy_from_slice(&MAGIC.to_le_bytes());
+        im_valid_then_malformed.bytes[0x5_0004..0x5_0008].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            read_pbl_checked(|addr| im_valid_then_malformed.dword(addr), &mut buf),
             BlockFsObjectRead::Error
         );
     }
