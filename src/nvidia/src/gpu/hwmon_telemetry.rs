@@ -395,18 +395,13 @@ pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> 
         return None;
     }
     let mask = rd32(buf, 0x04)?;
-    let idx = match ch {
-        Some(c) => {
-            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
-                c as usize
-            } else {
-                return None;
-            }
-        }
-        None if mask != 0 => mask.trailing_zeros() as usize,
-        None => return None,
-    };
-    let base = 0x28 + idx * 0x38;
+    // Discovery identifies the sensor, but only the status mask identifies
+    // fresh readings. An empty mask selects no slots, even for a known channel.
+    let idx = ch.unwrap_or_else(|| mask.trailing_zeros() as u8);
+    if !super::gv100_pmu_tables::e32_contains(mask, idx) {
+        return None;
+    }
+    let base = 0x28 + usize::from(idx) * 0x38;
     temp_millic(rd32(buf, base + 4)? as i32)
 }
 
@@ -1228,6 +1223,44 @@ mod tests {
         assert_eq!(ev[0], 0x0d);
         wr32(&mut ev, 0x04, 87 << 8);
         assert_eq!(decode_thermal_event_temp(&ev), Some(87_000));
+    }
+
+    #[test]
+    fn thermal_status_only_reports_selected_channels() {
+        // Seed every slot used by the TU102 and AD102 layouts, then vary only
+        // the reply mask so unselected slots still contain plausible readings.
+        let mut status = [0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_mask_req(&mut status, 0x83));
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::thermal_channel_status(42, &mut status),
+            nv_rs_abi::NvStatus::OK
+        );
+        for (vram_junc, memory_bit) in [(None, 0), (Some(7), VALID_TEMP_MEM)] {
+            let map = ThermalChannelMap {
+                gpu_edge: Some(0),
+                gpu_hotspot: Some(1),
+                vram_junc,
+            };
+            for (mask, expected) in [
+                (0, 0),
+                (1, VALID_TEMP),
+                (2, VALID_TEMP_HOTSPOT),
+                (0x80, memory_bit),
+                (0x83, VALID_TEMP | VALID_TEMP_HOTSPOT | memory_bit),
+            ] {
+                wr32(&mut status, 4, mask);
+                let mut sample = HwmonSample::default().with_pstate(8);
+                let hit = mirror_control_reply_with_channels(
+                    CMD_THERMAL_CHANNEL_GET_STATUS,
+                    &status,
+                    map,
+                    None,
+                    &mut sample,
+                );
+                assert_eq!(sample.valid_mask, VALID_PSTATE | expected, "mask {mask:#x}");
+                assert_eq!(hit, expected != 0);
+            }
+        }
     }
 
     #[test]
