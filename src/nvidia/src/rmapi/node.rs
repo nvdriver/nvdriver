@@ -1312,7 +1312,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     pub fn r580_ce_caps_v1_for_file(&self, file_owner: u64, owner: u64, top: &[u8]) -> bool {
         owner != server::KERNEL_MODESET_OWNER
             && Self::r580_ce_caps_v1(top)
-            && self.negotiated_major_for(file_owner, owner).is_none_or(|major| major == 580)
+            && self
+                .negotiated_major_for(file_owner, owner)
+                .is_none_or(|major| major == 580)
     }
 
     /// Candidate userspace table only. The adapter must check the issuing file's release before
