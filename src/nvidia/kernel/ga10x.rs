@@ -2502,11 +2502,10 @@ impl Ga10xGpu {
         core::mem::replace(&mut self.gsp, gsp)
     }
 
-    /// Seed the shutdown reading independently of a client's event query.
+    /// Start with only thermal limit discovery pending.
     #[cfg(test)]
-    pub(crate) fn test_set_shutdown_mc(&mut self, mc: i32) {
-        self.hwmon_disc.temp_crit_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
-        self.hwmon_temp_crit_mc = mc;
+    pub(crate) fn test_pending_thermal_limits(&mut self) {
+        self.hwmon_disc = tests::pending_thermal_limits();
     }
 
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
@@ -8388,7 +8387,7 @@ mod tests {
         PM_QUARANTINE_PERMANENT,
     };
 
-    fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+    pub(super) fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         ht::HwmonDiscovery {
             therm_ch_state: ht::PROBE_UNSUPPORTED,

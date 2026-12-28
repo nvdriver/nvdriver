@@ -5202,9 +5202,7 @@ pub(crate) fn pre_for_file(
         && matches!(r, Ok((ST_NOT_SUPPORTED, _)))
     {
         let event = thermal_event;
-        if event == 0x16
-            || (event == 0x15 && node.negotiated_major_for(file_owner, owner) != Some(580))
-        {
+        if event == 0x15 || event == 0x16 {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
             let shutdown = g.thermal_shutdown_mc(&mut sample);
             // Passive hwmon needs the fresh slowdown limit even if shutdown is unavailable.
@@ -5215,7 +5213,10 @@ pub(crate) fn pre_for_file(
                     nv_rs_hwmon_update_sample(m.gpu, &sample);
                 }
             }
-            if let Some(tc_mc) = shutdown {
+            // Passive hwmon still needs discovery when the caller sees the refusal.
+            let preserve_refusal =
+                event == 0x15 && node.negotiated_major_for(file_owner, owner) == Some(580);
+            if let Some(tc_mc) = shutdown.filter(|_| !preserve_refusal) {
                 if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
                     params,
                     event,
@@ -24374,22 +24375,32 @@ mod tests {
         let (gpu, owner, client, subdev) = (0x580c_a015, 0x580c_0015, 0xc1e5_8015, 0x2080_8015);
         let cmd = 0x2080_8546;
         let refused = control_reply(cmd, ST_NOT_SUPPORTED, &[]);
-        // Same cached limit, different callers. A refused R580 event must retain
-        // the entire request, including the offset selector and dirty output.
+        let limit = |event, degrees| {
+            let mut reply = [0u8; 24];
+            reply[0] = event;
+            wr(&mut reply, 4, degrees << 8);
+            control_reply(cmd, 0, &reply)
+        };
+        let slowdown = limit(0x0d, 99u32);
+        let shutdown = limit(0x16, 104u32);
+        // Discover on the first refusal and reuse the limits on the second.
+        // A refused R580 event must retain the entire request, including
+        // the offset selector and dirty output.
         for (version, event, want) in [
             (&b"580.178.04"[..], 0x15, ST_NOT_SUPPORTED),
             (b"610.43.02", 0x15, 0),
             (b"620.85.02", 0x15, 0),
             (b"580.178.04", 0x16, 0),
         ] {
-            let replies = [(fw::function::GSP_RM_CONTROL, &refused[..]); 2];
+            let replies = [&refused, &slowdown, &shutdown, &refused]
+                .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
             crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     let mut node = Node::new();
                     let mut request = [0u8; 72];
                     request[8..8 + version.len()].copy_from_slice(version);
                     assert_eq!(node.check_version_str(owner, &mut request), 0);
-                    ga10x::get(gpu).unwrap().test_set_shutdown_mc(104_000);
+                    ga10x::get(gpu).unwrap().test_pending_thermal_limits();
                     for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
                         assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
                     }
@@ -24412,7 +24423,11 @@ mod tests {
                     }
                     drop_client(gpu, client);
                 });
-                assert_eq!(gsp.test_cmdq_writes(), 2);
+                assert_eq!(gsp.test_cmdq_writes(), 4);
+                let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                for (i, id) in (0u32..).zip([event, 0x0d, 0x16, event]) {
+                    assert_eq!(gsp.test_cmdq_payload(i, h + 24)[h], id);
+                }
             });
         }
     }
