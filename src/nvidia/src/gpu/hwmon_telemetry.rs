@@ -200,6 +200,16 @@ impl HwmonSample {
         }
     }
 
+    /// Apply a verified PMGR limit. An invalid reply leaves any earlier reading intact.
+    pub fn apply_pwr_policy_limit(&mut self, reply: &[u8]) -> bool {
+        let Some(uw) = decode_pwr_policy_limit(reply) else {
+            return false;
+        };
+        self.power_cap_uw = uw;
+        self.valid_mask |= VALID_POWER_CAP;
+        true
+    }
+
     /// Adds rail voltage in millivolts from a microvolt reading when `>= 1 mV`.
     pub fn with_volt_uv(mut self, volt_uv: u32) -> Self {
         if volt_uv >= 1000 {
@@ -1052,13 +1062,7 @@ pub fn mirror_control_reply_with_rails(
             }
             return hit;
         }
-        CMD_PMGR_PWR_POLICY_LIMIT_GET => {
-            if let Some(uw) = decode_pwr_policy_limit(params) {
-                out.power_cap_uw = uw;
-                out.valid_mask |= VALID_POWER_CAP;
-                return true;
-            }
-        }
+        CMD_PMGR_PWR_POLICY_LIMIT_GET => return out.apply_pwr_policy_limit(params),
         CMD_CLK_GET_INFO_V2 => {
             let (gpc, mem) = decode_clk_get_info_v2(params);
             let mut hit = false;

@@ -3231,7 +3231,10 @@ impl Ga10xGpu {
     /// separately, backing off on transient failures, and stopping immediately on a GSP
     /// transport failure (`returns false`) so a hung RPC does not serialize further timeouts.
     #[inline(never)]
-    fn probe_hwmon_static(&mut self) -> bool {
+    fn probe_hwmon_static(
+        &mut self,
+        sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+    ) -> bool {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let mut progress = false;
 
@@ -3479,7 +3482,9 @@ impl Ga10xGpu {
                     },
                 ) {
                     Ok(rsp) => {
-                        if ht::decode_pwr_policy_limit(rsp).is_some() {
+                        // Publish the cap with the policy switch. A passive thermal query
+                        // or a later transport error can leave this as the only reading.
+                        if sample.apply_pwr_policy_limit(rsp) {
                             chosen = Some(cand);
                             break;
                         }
@@ -3633,7 +3638,7 @@ impl Ga10xGpu {
             || (self.hwmon_disc.temp_crit_state != ht::PROBE_READY
                 && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING);
         if pending && self.hwmon_disc.should_probe() {
-            self.probe_hwmon_static();
+            self.probe_hwmon_static(sample);
         }
         // A successful slowdown probe is not repeated if shutdown fails.
         self.sample_thermal_limits(sample, !had_slowdown);
@@ -4038,12 +4043,8 @@ impl Ga10xGpu {
         if self.gmc() {
             return unsafe { crate::rmapi_node::ga10x_rusd_hwmon_sample(self) };
         }
-        let transport_ok = if self.hwmon_disc.should_probe() {
-            self.probe_hwmon_static()
-        } else {
-            true
-        };
         let mut s = ht::HwmonSample::default();
+        let transport_ok = !self.hwmon_disc.should_probe() || self.probe_hwmon_static(&mut s);
         self.sample_thermal_limits(&mut s, true);
         if !transport_ok {
             return s;
@@ -4109,10 +4110,7 @@ impl Ga10xGpu {
                     },
                 ) {
                     Ok(rsp) => {
-                        if let Some(uw) = ht::decode_pwr_policy_limit(rsp) {
-                            s.power_cap_uw = uw;
-                            s.valid_mask |= ht::VALID_POWER_CAP;
-                        }
+                        s.apply_pwr_policy_limit(rsp);
                     }
                     Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
                     Err(_) => {}
@@ -8406,6 +8404,17 @@ mod tests {
         }
     }
 
+    fn seed_pending_power_policy(g: &mut Ga10xGpu) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        g.hwmon_disc.pwr_pol_info_state = ht::PROBE_READY;
+        g.hwmon_disc.pwr_pol_limit_state = ht::PROBE_PENDING;
+        g.hwmon_pwr_policy_hint = 1;
+        assert_eq!(g.hwmon_power_policy(), None);
+        g.pwr_tgp_policy_idx = 8;
+        g.pwr_tgp_valid = true;
+        assert_eq!(g.hwmon_power_policy(), Some(8));
+    }
+
     #[test]
     fn hwmon_power_policy_prefers_confirmed_limit() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
@@ -8413,17 +8422,70 @@ mod tests {
             let id = 0x0007_0a02;
             with_test_control_gpu(id, gsp, || {
                 let g = get(id).unwrap();
-                g.hwmon_disc.pwr_pol_info_state = ht::PROBE_READY;
-                g.hwmon_pwr_policy_hint = 1;
-                assert_eq!(g.hwmon_power_policy(), None);
-                g.pwr_tgp_policy_idx = 8;
-                g.pwr_tgp_valid = true;
-                assert_eq!(g.hwmon_power_policy(), Some(8));
+                seed_pending_power_policy(g);
                 g.hwmon_pwr_policy_idx = 3;
                 g.hwmon_disc.pwr_pol_limit_state = ht::PROBE_READY;
                 assert_eq!(g.hwmon_power_policy(), Some(3));
             });
         });
+    }
+
+    fn check_discovered_cap(active: bool) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut shutdown = [0u8; RM_CONTROL_HEADER_BYTES + ht::LEN_THERMAL_EVENT_TEMP];
+        fw::wr32(&mut shutdown, h + 4, 99 << 8).unwrap();
+        let mut limit = [0u8; RM_CONTROL_HEADER_BYTES + ht::LEN_PMGR_PWR_POLICY_LIMIT_GET];
+        fw::wr32(&mut limit, h + 4, 250_000).unwrap();
+        let rpc = function::GSP_RM_CONTROL;
+        let replies: [(u32, &[u8]); 2] = [(rpc, &shutdown), (rpc, &limit)];
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = pending_thermal_limits();
+                g.hwmon_disc.temp_max_state = ht::PROBE_UNSUPPORTED;
+                g.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                seed_pending_power_policy(g);
+
+                let sample = if active {
+                    // The next discovery request (voltage) times out before live polling.
+                    g.hwmon_disc.volt_rail_state = ht::PROBE_PENDING;
+                    g.poll_hwmon()
+                } else {
+                    let mut first = ht::HwmonSample::default();
+                    assert_eq!(g.thermal_shutdown_mc(&mut first), Some(99_000));
+                    // A cached shutdown threshold must never replay an old cap.
+                    let mut again = ht::HwmonSample::default();
+                    assert_eq!(g.thermal_shutdown_mc(&mut again), Some(99_000));
+                    assert_eq!(again.valid_mask, ht::VALID_TEMP_CRIT);
+                    first
+                };
+                assert_eq!(g.hwmon_power_policy(), Some(1));
+                assert_eq!(sample.valid_mask, ht::VALID_TEMP_CRIT | ht::VALID_POWER_CAP);
+                assert_eq!(sample.temp_crit_mc, 99_000);
+                assert_eq!(sample.power_cap_uw, 250_000_000);
+            });
+            let req = gsp.test_cmdq_payload(1, h + ht::LEN_PMGR_PWR_POLICY_LIMIT_GET);
+            assert_eq!(
+                fw::rd32(&req, 8).unwrap(),
+                ht::CMD_PMGR_PWR_POLICY_LIMIT_GET
+            );
+            assert_eq!(req[h], 1);
+            assert_eq!(gsp.test_cmdq_writes(), if active { 3 } else { 2 });
+            assert_eq!(gsp.rpc_timeouts(), u8::from(active));
+        });
+    }
+
+    #[test]
+    fn shutdown_discovery_publishes_verified_cap_once() {
+        check_discovered_cap(false);
+    }
+
+    #[test]
+    fn hwmon_discovery_keeps_verified_cap_across_voltage_timeout() {
+        check_discovered_cap(true);
     }
 
     #[test]
