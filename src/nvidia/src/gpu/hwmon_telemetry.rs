@@ -316,13 +316,14 @@ fn find_therm_ch_by_type(
     mask: u32,
     wanted: Option<u8>,
     skip: &[Option<u8>],
+    require_local: bool,
 ) -> Option<u8> {
     let mut i = 0u8;
     while i < 32 {
         if (mask & (1u32 << i)) != 0 && !skip.contains(&Some(i)) {
             let off = THERM_INFO_CHANNELS_OFF + usize::from(i) * THERM_INFO_CHANNEL_STRIDE;
             let kind = (off + 2 <= buf.len() && buf[off] != 0).then(|| buf[off + 1]);
-            if kind == wanted {
+            if kind == wanted && (!require_local || buf.get(off + 2) == Some(&0)) {
                 return Some(i);
             }
         }
@@ -347,15 +348,24 @@ pub fn parse_thermal_channels(buf: &[u8]) -> ThermalChannelMap {
     let pri_board = valid_therm_ch(buf[0x26], mask);
     let pri_mem = valid_therm_ch(buf[0x27], mask);
     let pri_power = buf.get(0x28).and_then(|&ch| valid_therm_ch(ch, mask));
-    let non_gpu = [pri_board, pri_mem, pri_power];
-    let find = |kind, skip: &[Option<u8>]| find_therm_ch_by_type(buf, mask, kind, skip);
+    let reserved = [pri_max, pri_board, pri_mem, pri_power];
+    let find = |kind, skip: &[Option<u8>]| find_therm_ch_by_type(buf, mask, kind, skip, false);
 
+    // Only a distinct local AVG (tgtGpu at descriptor +2) can displace a
+    // primary MAX from the edge reading and leave it available as hotspot.
     let gpu_edge = pri_avg
+        .or_else(|| {
+            let avg = Some(THERM_CH_TYPE_GPU_AVG);
+            if pri_max.is_some() {
+                find_therm_ch_by_type(buf, mask, avg, &reserved, true)
+            } else {
+                find(avg, &[])
+            }
+        })
         .or(pri_max)
-        .or_else(|| find(Some(THERM_CH_TYPE_GPU_AVG), &[]))
-        .or_else(|| find(Some(THERM_CH_TYPE_GPU_MAX), &non_gpu))
+        .or_else(|| find(Some(THERM_CH_TYPE_GPU_MAX), &reserved))
         // Only fall back to an unlabelled sensor after trying both GPU types.
-        .or_else(|| find(None, &non_gpu));
+        .or_else(|| find(None, &reserved));
 
     let gpu_hotspot = pri_max
         .filter(|&c| Some(c) != gpu_edge)
@@ -1893,6 +1903,66 @@ mod tests {
         // Keep the mask-only fallback for a different, unlabelled channel.
         wr32(&mut info, 4, (1 << 2) | (1 << 4));
         assert_eq!(parse_thermal_channel_info(&info), Some(4));
+    }
+
+    #[test]
+    fn thermal_edge_uses_average_descriptor_before_primary_max() {
+        use crate::rmapi::nvml_ctrl::{thermal_channel_info_with_tables, VbiosThermalChannel};
+
+        // Synthetic TU102 and AD102 layouts. Only the average primary is
+        // missing on rediscovery. The labelled channel is still advertised.
+        for memory in [None, Some(7)] {
+            let expected = ThermalChannelMap {
+                gpu_edge: Some(0),
+                gpu_hotspot: Some(1),
+                vram_junc: memory,
+            };
+            let mut channels = VbiosThermalChannel::EMPTY;
+            channels.channel_mask = expected.poll_mask();
+            channels.pri_ch_idx = [0, 1, 0xff, memory.unwrap_or(0xff), 0xff];
+            for (idx, kind) in [
+                (0, THERM_CH_TYPE_GPU_AVG),
+                (1, THERM_CH_TYPE_GPU_MAX),
+                (7, THERM_CH_TYPE_MEMORY),
+            ] {
+                channels.entries[idx].ch_type = 1;
+                channels.entries[idx].rel_loc = kind;
+            }
+            let mut info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+            assert_eq!(
+                thermal_channel_info_with_tables(Some(&channels), None, None, &mut info),
+                nv_rs_abi::NvStatus::OK
+            );
+            assert_eq!(parse_thermal_channels(&info), expected);
+            info[0x24] = 0xff;
+            assert_eq!(parse_thermal_channels(&info), expected);
+            let target = THERM_INFO_CHANNELS_OFF + 2;
+            assert_eq!(parse_thermal_channel_info(&info[..target]), Some(1));
+
+            // A conflicting primary board assignment excludes a stale AVG descriptor.
+            info[0x26] = 0;
+            assert_eq!(parse_thermal_channel_info(&info), Some(1));
+            info[0x26] = 0xff;
+
+            // Without a selected average, the maximum remains the sole GPU reading.
+            wr32(&mut info, 4, channels.channel_mask & !1);
+            let map = parse_thermal_channels(&info);
+            assert_eq!(map.gpu_edge, Some(1));
+            assert_eq!(map.gpu_hotspot, None);
+            assert_eq!(map.vram_junc, memory);
+
+            // Skip a remote average and keep scanning for a local one.
+            info[target] = 1;
+            wr32(&mut info, 4, channels.channel_mask);
+            assert_eq!(parse_thermal_channels(&info), map);
+            let local = THERM_INFO_CHANNELS_OFF + 2 * THERM_INFO_CHANNEL_STRIDE;
+            info[local] = 1;
+            info[local + 1] = THERM_CH_TYPE_GPU_AVG;
+            wr32(&mut info, 4, channels.channel_mask | (1 << 2));
+            let local_map = parse_thermal_channels(&info);
+            assert_eq!(local_map.gpu_edge, Some(2));
+            assert_eq!(local_map.gpu_hotspot, Some(1));
+        }
     }
 
     #[test]
