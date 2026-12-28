@@ -64,6 +64,8 @@ class DeviceClassTail(unittest.TestCase):
     def test_three_distinct_tails_and_v1_agree(self):
         d = self.capture()
         self.assertEqual(d["v1"], list(self.words))
+        self.assertTrue(all(v["matches_v1"] for v in d["v2"]))
+        self.assertEqual([v["tail_hex"] for v in d["v2"]], [seed * 788 for seed in ("a5", "5a", "3c")])
         self.assertTrue(d["lists_equal"])
         self.assertEqual([v["tail_preserved"] for v in d["v2"]], [788] * 3)
         self.assertTrue(all(v["tail_unchanged"] and v["tail_zero"] == 0 for v in d["v2"]))
@@ -76,6 +78,7 @@ class DeviceClassTail(unittest.TestCase):
         self.fault = "order"
         d = self.capture()
         self.assertFalse(d["lists_equal"])
+        self.assertEqual([v["matches_v1"] for v in d["v2"]], [True, False, True])
         self.assertTrue(all(v["tail_unchanged"] for v in d["v2"]))
 
     def test_bad_reply_stops_before_another_control(self):
@@ -89,7 +92,14 @@ class DeviceClassTail(unittest.TestCase):
 
     def test_cleanup_failure_suppresses_output(self):
         out = io.StringIO()
-        with patch.object(probe.rm, "run_r580_guest_probe", side_effect=RuntimeError("cleanup")) as run:
+        def fail_cleanup(model, query, *, target_device):
+            data = {"rm_api_version": "580.178.04"}
+            with patch.object(probe.rm, "control", self.control):
+                self.assertEqual(query(1, 2, 3, data), 0)
+            self.assertIn("capture", data)
+            raise RuntimeError("cleanup")
+
+        with patch.object(probe.rm, "run_r580_guest_probe", side_effect=fail_cleanup) as run:
             with patch.object(sys, "argv", ["probe", "--capture", "ad102"]):
                 with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(out):
                     self.assertEqual(probe.main(), 1)
