@@ -4,7 +4,7 @@ Stock libcuda checks /sys/module/nvidia_uvm/initstate during cuInit. When nvidia
 major-195 nodes (registration or compat_chardev_major), the link must be present without asking
 the user to pass uvm_sysfs_compat=1; the parameter stays as an opt-out (=0).
 
-Under the same condition /dev/nvidia-rs-uvm is minor 0 of a two-minor region "nvidia-uvm", as stock's
+Under the same condition /dev/nvidia-uvm is minor 0 of a two-minor region "nvidia-uvm", as stock's
 uvm_chardev_create makes it: NVML and libcuda compare /dev/nvidia-uvm with that major in /proc/devices and start the
 setuid nvidia-modprobe when it does not match. In every other case, and when a step fails, it is a misc device.
 
@@ -133,7 +133,7 @@ static struct device *device_create(struct class *class, struct device *parent, 
                                     const char *fmt, const char *name)
 {
     assert(class == &fixture_class && class->devnode == nv_rs_compat_devnode && !parent && !data);
-    assert(dev == 237u << 20 && !strcmp(fmt, "%%s") && !strcmp(name, "nvidia-rs-uvm"));
+    assert(dev == 237u << 20 && !strcmp(fmt, "%%s") && !strcmp(name, "nvidia-uvm"));
     assert(live == (REGION | CDEV));
     if (fails())
         return ERR_PTR(-ENOMEM);
@@ -173,6 +173,7 @@ int main(int argc, char **argv)
         uvm_sysfs_compat = false;
     fixture_module.mkobj.kobj.parent = &fixture_parent;
     int rc = nv_rs_uvm_node_init();
+    assert(!strcmp(nv_rs_uvm_device.name, fixture_owns && !disable ? "nvidia-uvm" : "nvidia-rs-uvm"));
     printf("rc=%%d linked=%%d calls=%%d param=%%d mode=0o%%o\n", rc,
            (int)nv_rs_sysfs_nvidia_uvm_linked, fixture_link_calls, (int)uvm_sysfs_compat,
            (unsigned int)nv_rs_uvm_device.mode);

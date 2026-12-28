@@ -965,6 +965,38 @@ fn freed_channel_line_names_the_process_its_allocation_captured() {
 }
 
 #[test]
+fn consumed_halves_cannot_pair_twice_and_dropped_text_allows_fallback() {
+    let rc = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
+    let empty = log_payload(31, 0, 8, b"");
+    let log = OsErrorLog::parse(&empty).unwrap();
+    for rc_first in [true, false] {
+        let mut q = XidQueue::new();
+        if rc_first {
+            q.push_rc_triggered(&rc);
+            q.pop();
+            q.push_os_error_log(&log);
+        } else {
+            q.push_os_error_log(&log);
+            q.pop();
+            q.push_rc_triggered(&rc);
+            q.pop();
+        }
+        assert_eq!(q.total, 1);
+        assert!(q.push_rc_triggered(&rc));
+        assert_eq!(q.total, 2);
+    }
+    let mut q = XidQueue::new();
+    for chid in 0..RING as u32 {
+        q.push_rc_triggered(&RcTriggered::parse(&rc_payload(69, chid, 0)).unwrap());
+    }
+    let text = log_payload(31, 0, 8, STOCK_MMU_TEXT);
+    assert_eq!(q.push_os_error_log(&OsErrorLog::parse(&text).unwrap()), LogPush::Full);
+    q.pop();
+    assert!(q.push_rc_triggered(&rc));
+    assert_eq!(q.total, RING as u32 + 1);
+}
+
+#[test]
 fn paired_xid_notifications_count_once_and_repeat_errors_count_separately() {
     let rc31 = RcTriggered::parse(&rc_payload(31, 8, 0)).unwrap();
     let log31 = log_payload(31, 0, 8, STOCK_MMU_TEXT);
@@ -1045,8 +1077,11 @@ fn paired_xid_notifications_count_once_and_repeat_errors_count_separately() {
     for chid in 0..(RING as u32 + 3) {
         let lp = log_payload(31, 0, chid, STOCK_MMU_TEXT);
         let rc = RcTriggered::parse(&rc_payload(31, chid, 0)).unwrap();
-        let _ = q.push_os_error_log(&OsErrorLog::parse(&lp).unwrap());
+        let result = q.push_os_error_log(&OsErrorLog::parse(&lp).unwrap());
         assert!(!q.push_rc_triggered(&rc));
+        if result == LogPush::Full {
+            assert_eq!(q.total, chid + 1);
+        }
     }
     assert_eq!(q.total, RING as u32 + 3);
     // Overflow in RC -> OS_ERROR_LOG order too.

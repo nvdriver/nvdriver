@@ -52,6 +52,9 @@ pub const POLL_PROC_UTIL: u64 = 0x80;
 /// Full kernel telemetry mask for native R620 RUSD (zero-RPC hwmon + LLM health introspection).
 pub const KERNEL_TELEMETRY_MASK: u64 =
     POLL_CLOCK | POLL_PERF | POLL_MEMORY | POLL_POWER | POLL_THERMAL | POLL_PCI | POLL_FAN;
+// Core R620 sensors required when the expanded subscription is unanswered.
+const CORE_TELEMETRY_MASK: u64 = POLL_CLOCK | POLL_PERF | POLL_POWER | POLL_THERMAL;
+
 fn profile() -> &'static crate::profile::Rusd {
     &crate::profile::current().rusd
 }
@@ -559,36 +562,18 @@ fn read_r620_telemetry_with_filter(
     if let Some((seq, [gfx, mem, vid])) = read_seqlock_words::<3>(io, 72)
         && allow(0, seq)
     {
-        let gpc_target = gfx as u32;
-        let gpc_actual = (gfx >> 32) as u32;
-        let gpc = if gpc_actual != 0 {
-            gpc_actual / 1000
-        } else {
-            gpc_target
+        let clock = |word: u64| {
+            let actual = (word >> 32) as u32;
+            let mhz = if actual == 0 || actual == u32::MAX {
+                word as u32
+            } else {
+                actual / 1000
+            };
+            (mhz != 0 && mhz != u32::MAX).then_some(mhz)
         };
-        if gpc != 0 {
-            out.gpc_mhz = Some(gpc);
-        }
-        let mem_target = mem as u32;
-        let mem_actual = (mem >> 32) as u32;
-        let mclk = if mem_actual != 0 {
-            mem_actual / 1000
-        } else {
-            mem_target
-        };
-        if mclk != 0 {
-            out.mem_mhz = Some(mclk);
-        }
-        let vid_target = vid as u32;
-        let vid_actual = (vid >> 32) as u32;
-        let vclk = if vid_actual != 0 {
-            vid_actual / 1000
-        } else {
-            vid_target
-        };
-        if vclk != 0 {
-            out.video_mhz = Some(vclk);
-        }
+        out.gpc_mhz = clock(gfx);
+        out.mem_mhz = clock(mem);
+        out.video_mhz = clock(vid);
     }
 
     // clkThrottleInfo @ 112: reasonMask @ +8.
@@ -691,11 +676,7 @@ fn read_r620_telemetry_with_filter(
         && allow(10, seq)
     {
         let raw_gen = w0 as u32;
-        let link_gen = if raw_gen == 0 {
-            0
-        } else {
-            ((raw_gen >> 16) & 0xf) + 1
-        };
+        let link_gen = ((raw_gen >> 16) & 0xf) + 1;
         let corr = ((w0 >> 32) as u32)
             .saturating_add(w1 as u32)
             .saturating_add((w1 >> 32) as u32)
@@ -939,7 +920,7 @@ impl<A: RmAlloc> Table<A> {
     /// does not take that request, the update stays pending for [`Self::reconcile`], as a failed one of freed objects.
     /// The kernel side's subscription starts here. Without live objects its bits go in that first request, so the
     /// link sends one request, as without them: a refused one is followed by the empty one (no kernel subscription
-    /// then), an unanswered one leaves the subscription in doubt until the next link.
+    /// then). An unanswered expanded telemetry request schedules a core retry on reconciliation.
     pub fn link(
         &mut self,
         gpu: u32,
@@ -998,6 +979,14 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         if in_doubt && st == status::OK {
+            // Retry the core subscription on the next reconciliation pass, without
+            // issuing another RPC during the timed-out link.
+            if kernel & KERNEL_TELEMETRY_MASK == KERNEL_TELEMETRY_MASK {
+                if let Some(b) = self.buffer_mut(gpu) {
+                    b.kernel_mask = CORE_TELEMETRY_MASK;
+                    b.dirty = true;
+                }
+            }
             return UNCONFIRMED;
         }
         st
@@ -1258,10 +1247,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn reconcile(&mut self, mut send: impl FnMut(u32, PollRequest) -> NvStatus) {
         for i in 0..self.buffers.len() {
             let gpu = match self.buffers.as_mut_slice()[i].as_mut() {
-                Some(b) if b.dirty => {
-                    b.dirty = false;
-                    b.gpu
-                }
+                Some(b) if b.dirty => b.gpu,
                 _ => continue,
             };
             let st = self.helper(gpu, &mut send);
@@ -1316,7 +1302,10 @@ impl<A: RmAlloc> Table<A> {
     /// object left (the last one freed) the objects' union is stock's empty mask, sent after a refused or an
     /// unanswered kernel mask, so neither can keep GSP-RM on freed objects' bits.
     fn helper(&mut self, gpu: u32, send: impl FnMut(u32, PollRequest) -> NvStatus) -> NvStatus {
-        self.update(gpu, send, false)
+        let retry_core = self.buffer(gpu).is_some_and(|b| {
+            b.dirty && b.kernel_mask == CORE_TELEMETRY_MASK && b.kernel_mask & !b.last_mask != 0
+        });
+        self.update(gpu, send, retry_core)
     }
 
     /// [`Self::helper`]. `all_kernel` sends the whole kernel mask (a link) instead of the bits GSP-RM confirmed.
@@ -1364,7 +1353,9 @@ impl<A: RmAlloc> Table<A> {
         // With no object left on the GPU an unanswered request falls back too: nobody else would correct a
         // subscription GSP-RM may keep for freed objects' bits, and the empty mask is stock's request here.
         let no_objects = !self.objects.iter().flatten().any(|o| o.gpu == gpu);
-        if st != status::OK && (st != UNCONFIRMED || no_objects) && union.mask & !objects.mask != 0
+        if st != status::OK
+            && (st != UNCONFIRMED || (no_objects && !(all_kernel && kernel == CORE_TELEMETRY_MASK)))
+            && union.mask & !objects.mask != 0
         {
             st = self.send_rpc(gpu, objects, &mut send, false);
             if st == status::OK {

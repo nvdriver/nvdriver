@@ -1313,7 +1313,21 @@ static int nv_rs_hwmon_write(struct device *dev,
     nv_rs_rmapi_node_lock();
     /* Rust reads back firmware's arbitrated limit and publishes via nv_rs_hwmon_set_limits
      * while holding nv_rs_rmapi_node_lock(), preventing stale post-unlock overwrites. */
-    rc = nv_rs_ga10x_set_power_limit_mw(gpu_id, limit_mw);
+    {
+        unsigned long flags;
+        s64 previous;
+
+        spin_lock_irqsave(&slot->sample_lock, flags);
+        previous = atomic64_read(&slot->power_cap_uw);
+        atomic64_set(&slot->power_cap_uw, 0);
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        rc = nv_rs_ga10x_set_power_limit_mw(gpu_id, limit_mw);
+        if (rc) {
+            spin_lock_irqsave(&slot->sample_lock, flags);
+            atomic64_set(&slot->power_cap_uw, previous);
+            spin_unlock_irqrestore(&slot->sample_lock, flags);
+        }
+    }
     nv_rs_rmapi_node_unlock();
     mutex_unlock(&slot->poll_lock);
     return rc;
@@ -1628,7 +1642,8 @@ static ssize_t power_rails_show(struct device *dev,
         len += sysfs_emit_at(buf, len, "%sext12v_mw=%u ext12v_ma=%u ext12v_mv=%u",
                              len ? " " : "", d.ext12v_mw, d.ext12v_ma, d.ext12v_mv);
     if ((d.valid_mask & (NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_EXT12V)) ==
-        (NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_EXT12V)) {
+        (NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_EXT12V) &&
+        d.pex12v_mv && d.ext12v_mv) {
         int dv_mv = (int)d.pex12v_mv - (int)d.ext12v_mv;
 
         len += sysfs_emit_at(buf, len, "%sdv_mv=%d", len ? " " : "", dv_mv);

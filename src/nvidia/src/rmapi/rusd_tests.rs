@@ -854,6 +854,18 @@ fn shadow_gsp_dma_is_where_refresh_shadow_reads_for_any_page_size() {
 }
 
 #[test]
+fn unanswered_expanded_link_retries_core_on_reconcile() {
+    let mut t = table();
+    let core = CORE_TELEMETRY_MASK;
+    t.add_kernel_mask(GPU, KERNEL_TELEMETRY_MASK);
+    assert_eq!(t.link(GPU, |_, _| UNCONFIRMED), UNCONFIRMED);
+    let mut gsp = Gsp::new();
+    t.reconcile(gsp.send());
+    assert_eq!(gsp.sent, [(GPU, req(core, 500))]);
+    assert!(t.kernel_subscribed(GPU, core));
+}
+
+#[test]
 fn the_kernel_poll_mask_joins_every_request() {
     let mut t = table();
     let mut gsp = Gsp::new();
@@ -1200,6 +1212,14 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     assert_eq!(got.pcie_fatal_errors, Some(0));
     assert_eq!(got.fan_rpm_0, Some(1450));
     assert_eq!(got.fan_rpm_1, Some(1420));
+
+    p.0[2544 / 8] = 0;
+    p.0[80 / 8] = u64::MAX;
+    p.0[88 / 8] = u64::from(u32::MAX);
+    p.0[96 / 8] = u64::from(u32::MAX) << 32;
+    let got = read_r620_telemetry(&p);
+    assert_eq!(got.pcie_gen, Some(1));
+    assert_eq!((got.gpc_mhz, got.mem_mhz, got.video_mhz), (None, None, None));
 
     // Actual fatal counter (data[7], upper 32 bits of word at +32) is reported on its own.
     p.0[2568 / 8] = (3u64 << 32) | 1u64;

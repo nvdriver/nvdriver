@@ -394,13 +394,7 @@ impl XidQueue {
         }
         let Some(i) = queued.or_else(|| self.alloc()) else {
             if new_error && has_channel {
-                if !e.text.is_empty() {
-                    self.texted = true;
-                    self.texted_xid = e.xid;
-                    self.texted_chid = e.chid;
-                } else {
-                    self.log_counted.remember(e.xid, e.chid);
-                }
+                self.log_counted.remember(e.xid, e.chid);
             }
             return LogPush::Full;
         };
@@ -416,6 +410,7 @@ impl XidQueue {
         r.text_len = e.text.len().min(TEXT_BYTES) as u16;
         if queued.is_none() {
             r.new_lifetime();
+            r.logged = !new_error;
         }
         if new_error && !e.text.is_empty() {
             // A new report: its RC is still to come and adds no line. A replaced RC report already was that RC.
@@ -451,7 +446,7 @@ impl XidQueue {
         if texted || self.log_printed.take(rc.xid, rc.chid) {
             return false;
         }
-        let empty_log = self.queued(rc.xid, rc.chid, |r| !r.from_rc && r.text_len == 0);
+        let empty_log = self.queued(rc.xid, rc.chid, |r| !r.from_rc && !r.logged && r.text_len == 0);
         let new_error = empty_log.is_none() && !self.log_counted.take(rc.xid, rc.chid);
         if new_error {
             self.total = self.total.saturating_add(1);
@@ -467,9 +462,8 @@ impl XidQueue {
         if empty_log.is_none() {
             r.prev_xid = 0;
             r.new_lifetime();
-        } else {
-            r.logged = true;
         }
+        r.logged = !new_error;
         r.xid = rc.xid;
         r.chid = rc.chid;
         r.has_channel = rc.gfid == 0;
@@ -550,7 +544,7 @@ impl XidQueue {
             return false;
         }
         let r = &mut self.ring[usize::from(self.head)];
-        if r.from_rc || r.text_len != 0 || !r.has_channel || r.reused {
+        if r.from_rc || r.logged || r.text_len != 0 || !r.has_channel || r.reused {
             return false;
         }
         if !r.held {
@@ -576,12 +570,12 @@ impl XidQueue {
                 if r.printed {
                     if r.from_rc && !r.logged {
                         self.rc_printed.remember(r.xid, r.chid);
-                    } else if !r.from_rc && r.text_len == 0 && r.has_channel {
+                    } else if !r.from_rc && !r.logged && r.text_len == 0 && r.has_channel {
                         self.log_printed.remember(r.xid, r.chid);
                     }
                 } else if r.from_rc && !r.logged {
                     self.rc_counted.remember(r.xid, r.chid);
-                } else if !r.from_rc && r.text_len == 0 && r.has_channel {
+                } else if !r.from_rc && !r.logged && r.text_len == 0 && r.has_channel {
                     self.log_counted.remember(r.xid, r.chid);
                 }
             }
