@@ -707,14 +707,11 @@ fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     }
 }
 
-/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
-/// into caller-supplied scratch `buf`, distinguishing a cleanly confirmed absent object from a
-/// PROM read error or corrupt/incomplete object chunks.
-#[inline(never)]
-pub fn read_object_checked(
+fn read_object_checked_inner(
     rd32: impl FnMut(u64) -> Option<u32>,
     tag: &[u8; 3],
     buf: &mut [u8],
+    strict_current_blocks: bool,
 ) -> BlockFsObjectRead {
     let mut prom = Prom::new(rd32);
     let Some((first_w0, area, saw_malformed_jffs)) = prom.find_area_checked() else {
@@ -731,6 +728,11 @@ pub fn read_object_checked(
             BlockFsObjectRead::Error
         };
     };
+    if strict_current_blocks
+        && all_current_tag_blocks_intact(&mut prom, base, size, tag) != Some(true)
+    {
+        return BlockFsObjectRead::Error;
+    }
     let first_chunk = match pick_chunk_covering(&mut prom, base, size, tag, 0) {
         None => return BlockFsObjectRead::Error,
         Some(Some(chunk)) => chunk,
@@ -757,6 +759,20 @@ pub fn read_object_checked(
 }
 
 /// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
+/// into caller-supplied scratch `buf`, distinguishing a cleanly confirmed absent object from a
+/// PROM read error or corrupt/incomplete object chunks. For `b"PBL"`, fails closed if any
+/// current `PBL` block has an invalid length or block checksum instead of falling back to an
+/// older copy.
+#[inline(never)]
+pub fn read_object_checked(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> BlockFsObjectRead {
+    read_object_checked_inner(rd32, tag, buf, same_bytes(tag, b"PBL"))
+}
+
+/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
 /// into caller-supplied scratch `buf`. Reassembles iteratively by byte offset so any valid chunk
 /// length (`1..=112` bytes) is supported without fixed-size chunk arrays. Returns `Some(obj_size)`
 /// when a complete object was reassembled.
@@ -766,7 +782,7 @@ pub fn read_object_into(
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<usize> {
-    match read_object_checked(rd32, tag, buf) {
+    match read_object_checked_inner(rd32, tag, buf, false) {
         BlockFsObjectRead::Found(len) => Some(len),
         BlockFsObjectRead::Absent | BlockFsObjectRead::Error => None,
     }
@@ -1900,6 +1916,23 @@ mod tests {
         assert_eq!(
             read_pbl_checked(|addr| im_overlapping.dword(addr), &mut buf),
             BlockFsObjectRead::Error
+        );
+
+        // 13. Older intact current PBL + newer corrupt current PBL -> read_pbl_checked fails
+        //     closed (Error) while read_pbl_into keeps its fallback to the older intact copy.
+        let mut im_corrupt_newer_pbl = Image::new(0x4_0000);
+        im_corrupt_newer_pbl.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_corrupt_newer_pbl.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_corrupt_newer_pbl.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let newer_pbl_at = im_corrupt_newer_pbl.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        im_corrupt_newer_pbl.bytes[newer_pbl_at + 20] ^= 0xff; // corrupt seq-2 checksum
+        assert_eq!(
+            read_pbl_checked(|addr| im_corrupt_newer_pbl.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+        assert_eq!(
+            read_pbl_into(|addr| im_corrupt_newer_pbl.dword(addr), &mut buf),
+            Some(336)
         );
     }
 }
