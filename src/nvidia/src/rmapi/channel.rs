@@ -337,6 +337,16 @@ pub trait Engine {
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
 
+    /// Does this R580 GSP client advertise the indexed engine and retain its class row?
+    /// No live report means the caller must keep its existing fallback.
+    fn r580_class_engine_kept(
+        &mut self,
+        _gpu: u32,
+        _engine: crate::gpu::class_list_gmc::Eng,
+    ) -> bool {
+        false
+    }
+
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.

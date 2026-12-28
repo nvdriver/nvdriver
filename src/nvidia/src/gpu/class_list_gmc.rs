@@ -54,6 +54,17 @@ pub enum Eng {
     Reported(ReportedEngine),
 }
 
+impl Eng {
+    /// Indexed engines with a live topology check for R580 GET_ENGINE_CLASSLIST.
+    /// GR0 and SW have unconditional rows. Other engine queries keep their fallback.
+    pub fn r580_class_query_instance(self) -> Option<u32> {
+        match self {
+            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Ofa(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
 /// Known GSP report sources for class-list filtering, not activation evidence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReportedEngine {
