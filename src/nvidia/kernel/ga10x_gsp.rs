@@ -5418,21 +5418,17 @@ impl Ga10xGsp {
             INIT_DONE_TIMEOUT_MS,
         ) {
             Ok((res, _)) => {
-                self.note(
-                    b"GSP-RM up: ms after booter-load, result\0",
-                    (now_ns() - t0) / 1_000_000,
-                    u64::from(res),
-                    0,
-                    0,
-                );
+                let elapsed_ms = (now_ns() - t0) / 1_000_000;
                 // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
                 // no RPC afterwards, so the first one would only time out
                 if res != 0 {
+                    self.error(b"GSP-RM init failed: elapsed ms, result\0", elapsed_ms, u64::from(res), 0, 0);
                     self.running = false;
                     self.dump(b"GSP_INIT_DONE reported an error\0");
                     self.dump_libos_logs();
                     return Err(EIO);
                 }
+                self.note(b"GSP-RM up: ms after booter-load, result\0", elapsed_ms, 0, 0, 0);
             }
             Err(e) => {
                 self.running = false;

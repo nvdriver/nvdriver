@@ -105,9 +105,12 @@ class VfioParityDiffTests(unittest.TestCase):
     def test_gsp_init_time_requires_success_on_the_first_result(self) -> None:
         prefix = "ga10x: GSP-RM up: ms after booter-load, result "
         failed = prefix + "1e5 40 0 0"
+        explicit = "ga10x: GSP-RM init failed: elapsed ms, result "
         passed = prefix + "334 0 0 0"
         for log, elapsed, status in (
             (failed, None, 0x40),
+            (explicit + "1e5 40 0 0\n" + passed, None, 0x40),
+            (explicit + "1e5 0 0 0", None, 0),
             (failed + "\n" + passed, None, 0x40),
             (passed + "\n" + failed, 820, 0),
             (prefix + "1e5\n0 0 0", None, None),
