@@ -3354,6 +3354,34 @@ mod tests {
     }
 
     #[test]
+    fn uvm_cpu_dma_ledger_growth_clears_only_old_heads() {
+        use alloc::vec::Vec;
+
+        // A 64 MiB managed mapping on one GPU, with one record per 4 KiB page.
+        const PAGES: usize = 16_384;
+        let mut ledger = UvmCpuDmaLedger::new();
+        let mut slots = Vec::new();
+        let record = |i: usize| UvmCpuDmaRecord {
+            cpu_ptr: i << 12,
+            page: i,
+            gpu_id: 1,
+            dev: 1,
+            dma: (i as u64) << 12,
+        };
+        for i in 1..=PAGES {
+            test_push_uvm_dma_rec(&mut ledger, &mut slots, record(i));
+            if i.is_power_of_two() {
+                // Each doubling clears the previous bucket count, starting at zero.
+                assert_eq!(ledger.heads_cleared, i - 1);
+            }
+        }
+        for i in 1..=PAGES {
+            let rec = record(i);
+            assert_eq!(ledger.find(&slots, rec.cpu_ptr, rec.gpu_id), Some(rec.dma));
+        }
+    }
+
+    #[test]
     fn uvm_cpu_dma_ledger_chains_stay_short_as_it_grows_and_shrinks() {
         extern crate alloc;
         use alloc::vec;
@@ -3403,6 +3431,12 @@ mod tests {
         assert_eq!(ledger.compact_into(&slots, &mut small), Some(100));
         small.truncate(100);
         assert_eq!(ledger.bucket_count, 64);
+        // A compacted slab has live records above its last bucket. Reusing
+        // such a slot must leave its future bucket head clear until growth.
+        let tail = small[99].rec;
+        assert_eq!(ledger.pop_for_cpu(&mut small, tail.cpu_ptr), Some(tail));
+        test_push_uvm_dma_rec(&mut ledger, &mut small, tail);
+        assert!(small[64..].iter().all(|slot| slot.head == 0));
         assert!(longest_uvm_dma_chain(&ledger, &small) <= 8);
         for i in 1..=1000 {
             test_push_uvm_dma_rec(&mut ledger, &mut small, rec(i, 2));
@@ -5443,6 +5477,8 @@ impl UvmCpuDmaSlot {
 pub struct UvmCpuDmaLedger {
     /// Buckets in use, heads in `slots[..bucket_count]`: a power of two, or 0 with no slab.
     bucket_count: usize,
+    #[cfg(test)]
+    heads_cleared: usize,
     /// Every bucket below this one is empty, so a drain does not rescan them.
     first_bucket: usize,
     free_head: u32,
@@ -5474,6 +5510,8 @@ impl UvmCpuDmaLedger {
     pub const fn new() -> Self {
         Self {
             bucket_count: 0,
+            #[cfg(test)]
+            heads_cleared: 0,
             first_bucket: 0,
             free_head: 0,
             live_count: 0,
@@ -5617,12 +5655,23 @@ impl UvmCpuDmaLedger {
 
     /// Relinks every occupied slot into as many buckets as `slots` can hold heads for. Free and
     /// detached slots are not occupied and keep their links.
-    #[inline(never)]
     fn rehash(&mut self, slots: &mut [UvmCpuDmaSlot]) {
+        // Compaction builds a different slab. Clear the entire live prefix,
+        // including any slots beyond the last power-of-two bucket.
+        let heads = slots.len();
+        self.rehash_clearing(slots, heads);
+    }
+
+    #[inline(never)]
+    fn rehash_clearing(&mut self, slots: &mut [UvmCpuDmaSlot], heads: usize) {
         self.bucket_count = slots.len().checked_ilog2().map_or(0, |bits| 1 << bits);
         self.first_bucket = self.bucket_count;
-        for slot in slots.iter_mut() {
+        for slot in slots.iter_mut().take(heads) {
             slot.head = 0;
+            #[cfg(test)]
+            {
+                self.heads_cleared += 1;
+            }
         }
         for idx in 0..slots.len() {
             if slots[idx].occupied {
@@ -5721,8 +5770,8 @@ impl UvmCpuDmaLedger {
 
     /// Links a freshly appended slot at `idx` into its hash bucket in O(1) amortized time: when
     /// the slab has doubled since the last time, every record is relinked into twice the buckets.
-    /// Caller must have already verified via [`Self::insert_reusing`] that no duplicate exists
-    /// and that `idx < u32::MAX as usize`.
+    /// Caller must append [`UvmCpuDmaSlot::new_pending`] after verifying via [`Self::insert_reusing`]
+    /// that no duplicate exists and that `idx < u32::MAX as usize`.
     pub fn link_appended(&mut self, slots: &mut [UvmCpuDmaSlot], idx: usize) -> bool {
         if idx >= slots.len() || idx >= (u32::MAX as usize) {
             return false;
@@ -5732,7 +5781,10 @@ impl UvmCpuDmaLedger {
         }
         slots[idx].occupied = true;
         if slots.len() / 2 >= self.bucket_count {
-            self.rehash(slots);
+            // Only old buckets can have heads. Slots above them started
+            // with zero heads at append or compaction. Recycling and
+            // detaching update the record and next link, never those heads.
+            self.rehash_clearing(slots, self.bucket_count);
         } else {
             self.link(slots, idx);
         }
