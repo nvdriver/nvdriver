@@ -1,12 +1,18 @@
-"""Verify loadable kernel-open modules never embed static struct cdev in .bss.
+"""Verify loadable kernel-open modules never allocate non-dynamic struct cdev.
 
-Embedding a static `struct cdev` (via `cdev_init()`) places a `struct kobject`
-inside module `.bss`. When `cdev_del()` drops the final reference during
-`rmmod`, delayed `kobject_release()` under `CONFIG_DEBUG_KOBJECT_RELEASE=y`
-dereferences that kobject after `free_module()` has unmapped `.bss`, causing a
-fatal page fault in `run_timer_softirq()`. Dynamic `cdev_alloc()` uses core
-`ktype_cdev_dynamic` (`kfree()` in `fs/char_dev.c`) and remains valid after
-module unload.
+Embedding a `struct cdev` by value (in module `.bss`, inside a struct, or on
+the stack) and initializing it via `cdev_init()` attaches a `struct kobject`
+whose backing storage does not outlive module unload. Under
+`CONFIG_DEBUG_KOBJECT_RELEASE=y`, delayed `kobject_release()` then faults in
+`run_timer_softirq()` after `free_module()` unmaps the module.
+
+Every character device in `kernel-open/` must therefore be heap-allocated via
+`cdev_alloc()` (which uses core `ktype_cdev_dynamic`). Accordingly, this test
+enforces that `kernel-open/` contains:
+  1. zero `cdev_init()` calls, and
+  2. only `struct cdev;` forward declarations and `struct cdev *` pointer uses
+     (no direct `struct cdev` objects, non-pointer declarators in comma lists,
+     `sizeof(struct cdev)`, `typedef struct cdev`, or type-alias macros).
 """
 
 from pathlib import Path
@@ -16,19 +22,18 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 KERNEL_OPEN = ROOT / "kernel-open"
 
+_C_LINE_CONT_RE = re.compile(r"\\\r?\n")
 _C_COMMENT_OR_LITERAL_RE = re.compile(
     r"//[^\n]*|/\*[\s\S]*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'"
 )
 _BRACE_OR_LITERAL_RE = re.compile(
     r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[{}]"
 )
-
-
 _C_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|[{}()\[\];,*=]")
-_C_LINE_CONT_RE = re.compile(r"\\\r?\n")
 _C_DIRECTIVE_RE = re.compile(r"^[ \t]*#[ \t]*([A-Za-z_]\w*)(.*)$")
-_C_DEFINE_BODY_RE = re.compile(r"^[ \t]+[A-Za-z_]\w*(?:\([^)]*\)|[ \t]+|$)(.*)$")
+_C_DEFINE_BODY_RE = re.compile(r"^[ \t]+[A-Za-z_]\w*(?:\([^)]*\))?(.*)$")
 _C_CDEV_INIT_RE = re.compile(r"\bcdev_init\s*\(")
+
 _C_TYPE_QUALIFIERS = frozenset(
     {
         "const",
@@ -55,6 +60,12 @@ _C_ATTR_TAKING_ARGS = frozenset(
         "_Alignas",
     }
 )
+
+_TOK_MACRO_BOUNDARY = "<MACRO>"
+_TOK_IF = "<IF>"
+_TOK_ELIF_ELSE = "<ELIF_ELSE>"
+_TOK_ELSE = "<ELSE>"
+_TOK_ENDIF = "<ENDIF>"
 
 
 def _strip_c_comments(source: str) -> str:
@@ -99,219 +110,216 @@ def _skip_qualifiers_and_attrs(tokens: list[str], idx: int) -> int:
     return idx
 
 
-def _step_nesting(tok: str, paren: int, bracket: int, brace: int) -> tuple[int, int, int]:
-    if tok == "(":
-        return paren + 1, bracket, brace
-    if tok == ")":
-        return max(0, paren - 1), bracket, brace
-    if tok == "[":
-        return paren, bracket + 1, brace
-    if tok == "]":
-        return paren, max(0, bracket - 1), brace
-    if tok == "{":
-        return paren, bracket, brace + 1
-    if tok == "}":
-        return paren, bracket, max(0, brace - 1)
-    return paren, bracket, brace
+def _tokenize_c_with_directives(source: str) -> list[str]:
+    """Tokenize C after stripping comments/literals, preserving #define bodies and #if structure."""
+    tokens: list[str] = []
+    for line in _strip_c_comments_and_literals(source).splitlines():
+        m = _C_DIRECTIVE_RE.match(line)
+        if not m:
+            tokens.extend(_C_TOKEN_RE.findall(line))
+            continue
+
+        directive = m.group(1)
+        rest = m.group(2)
+        if directive == "define":
+            dm = _C_DEFINE_BODY_RE.match(rest)
+            if dm and dm.group(1).strip():
+                tokens.append(_TOK_MACRO_BOUNDARY)
+                tokens.extend(_C_TOKEN_RE.findall(dm.group(1)))
+                tokens.append(_TOK_MACRO_BOUNDARY)
+        elif directive in ("if", "ifdef", "ifndef"):
+            tokens.append(_TOK_IF)
+        elif directive == "elif":
+            tokens.append(_TOK_ELIF_ELSE)
+        elif directive == "else":
+            tokens.append(_TOK_ELSE)
+        elif directive == "endif":
+            tokens.append(_TOK_ENDIF)
+    return tokens
 
 
-def _declarator_is_object(tokens: list[str]) -> bool:
-    """Return True when a C declarator declares a direct object/array (not pointer/function)."""
-    # Strip initializer (`= ...`) at depth 0.
-    decl: list[str] = []
-    paren = bracket = brace = 0
-    for tok in tokens:
-        if tok == "=" and paren == 0 and bracket == 0 and brace == 0:
+def _comma_list_has_non_pointer(tokens: list[str], star_idx: int) -> bool:
+    """Return True if a declaration starting at `struct cdev *` has any non-pointer comma declarator.
+
+    Tracks `#if`/`#elif`/`#else`/`#endif` branches so a declaration split across
+    conditional alternatives (e.g., `static struct cdev *p` followed by `, *q`
+    in one branch and `, obj` in another) checks every branch's declarators.
+    """
+    n = len(tokens)
+    rel_p = rel_b = rel_c = 0
+    in_init = False
+    done = False
+    expect_ptr = False
+    # Stack entries: (saved_state, any_branch_still_active, any_expect_ptr, saw_else)
+    cond_stack: list[
+        tuple[tuple[int, int, int, bool, bool, bool], bool, bool, bool]
+    ] = []
+
+    i = star_idx + 1
+    while i < n:
+        tok = tokens[i]
+        if tok == _TOK_MACRO_BOUNDARY:
             break
-        paren, bracket, brace = _step_nesting(tok, paren, bracket, brace)
-        decl.append(tok)
+        if tok == _TOK_IF:
+            cond_stack.append(
+                ((rel_p, rel_b, rel_c, in_init, done, expect_ptr), False, False, False)
+            )
+            i += 1
+            continue
+        if tok in (_TOK_ELIF_ELSE, _TOK_ELSE):
+            if cond_stack:
+                saved, any_active, any_expect_ptr, saw_else = cond_stack.pop()
+                any_active = any_active or (not done)
+                any_expect_ptr = any_expect_ptr or (not done and expect_ptr)
+                saw_else = saw_else or (tok == _TOK_ELSE)
+                cond_stack.append((saved, any_active, any_expect_ptr, saw_else))
+                rel_p, rel_b, rel_c, in_init, done, expect_ptr = saved
+            i += 1
+            continue
+        if tok == _TOK_ENDIF:
+            if cond_stack:
+                saved, any_active, any_expect_ptr, saw_else = cond_stack.pop()
+                any_active = any_active or (not done)
+                any_expect_ptr = any_expect_ptr or (not done and expect_ptr)
+                if not saw_else:
+                    any_active = any_active or (not saved[4])
+                    any_expect_ptr = any_expect_ptr or (not saved[4] and saved[5])
+                if not any_active:
+                    done = True
+                    expect_ptr = False
+                    if not cond_stack:
+                        break
+                else:
+                    if done:
+                        rel_p, rel_b, rel_c, in_init, _, _ = saved
+                        done = False
+                    expect_ptr = any_expect_ptr
+            i += 1
+            continue
 
-    idx = _skip_qualifiers_and_attrs(decl, 0)
-    if idx >= len(decl):
-        return False
-    tok = decl[idx]
-    if tok == "*":
-        return False
-    if tok == "(":
-        depth = 0
-        close = -1
-        for pos in range(idx, len(decl)):
-            if decl[pos] == "(":
-                depth += 1
-            elif decl[pos] == ")":
-                depth -= 1
-                if depth == 0:
-                    close = pos
+        if done:
+            i += 1
+            continue
+
+        if expect_ptr:
+            k = _skip_qualifiers_and_attrs(tokens, i)
+            if k > i:
+                i = k
+                continue
+            if tok != "*":
+                return True
+            expect_ptr = False
+            i += 1
+            continue
+
+        if rel_p == 0 and rel_b == 0 and rel_c == 0:
+            if tok == ";":
+                done = True
+                if not cond_stack:
                     break
-        if close < 0:
-            return False
-        after = _skip_qualifiers_and_attrs(decl, close + 1)
-        if after < len(decl) and decl[after] == "(":
-            return False
-        return _declarator_is_object(decl[idx + 1 : close])
-    if tok[0].isalpha() or tok[0] == "_":
-        after = _skip_qualifiers_and_attrs(decl, idx + 1)
-        if after < len(decl) and decl[after] == "(":
-            return False
-        return True
+                i += 1
+                continue
+            if tok == "{" and not in_init:
+                # Start of a function body returning `struct cdev *`.
+                done = True
+                if not cond_stack:
+                    break
+                i += 1
+                continue
+            if tok == "}":
+                done = True
+                if not cond_stack:
+                    break
+                i += 1
+                continue
+            if tok == "=":
+                in_init = True
+                i += 1
+                continue
+            if tok == ",":
+                in_init = False
+                expect_ptr = True
+                i += 1
+                continue
+
+        if tok == "(":
+            rel_p += 1
+        elif tok == ")":
+            if rel_p == 0:
+                done = True
+                if not cond_stack:
+                    break
+            else:
+                rel_p -= 1
+        elif tok == "[":
+            rel_b += 1
+        elif tok == "]":
+            rel_b = max(0, rel_b - 1)
+        elif tok == "{":
+            rel_c += 1
+        elif tok == "}":
+            rel_c = max(0, rel_c - 1)
+        i += 1
+
     return False
 
 
-def _collect_statements(lines: list[str]) -> list[tuple[int, list[str]]]:
-    """Parse C statements while tracking brace depth separately across #if/#else/#endif branches."""
-    statements: list[tuple[int, list[str]]] = []
-    cur: list[str] = []
-    brace_depth = 0
-    paren_depth = 0
-    bracket_depth = 0
-    init_brace_depth = 0
-    in_init = False
-    stmt_depth = 0
-    # Stack of (entry_state, completed_branch_states, saw_else)
-    cond_stack: list[tuple[tuple, list[tuple], bool]] = []
-
-    def _snapshot() -> tuple:
-        return (
-            brace_depth,
-            paren_depth,
-            bracket_depth,
-            init_brace_depth,
-            in_init,
-            list(cur),
-            stmt_depth,
-        )
-
-    def _restore(state: tuple) -> None:
-        nonlocal brace_depth, paren_depth, bracket_depth, init_brace_depth, in_init, cur, stmt_depth
-        (
-            brace_depth,
-            paren_depth,
-            bracket_depth,
-            init_brace_depth,
-            in_init,
-            saved_cur,
-            stmt_depth,
-        ) = state
-        cur = list(saved_cur)
-
-    for line in lines:
-        dmatch = _C_DIRECTIVE_RE.match(line)
-        if dmatch:
-            directive = dmatch.group(1)
-            rest = dmatch.group(2)
-            if directive in ("if", "ifdef", "ifndef"):
-                cond_stack.append((_snapshot(), [], False))
-            elif directive in ("elif", "else") and cond_stack:
-                entry, branches, saw_else = cond_stack[-1]
-                branches.append(_snapshot())
-                cond_stack[-1] = (entry, branches, saw_else or directive == "else")
-                _restore(entry)
-            elif directive == "endif" and cond_stack:
-                entry, branches, saw_else = cond_stack.pop()
-                branches.append(_snapshot())
-                # Pick the branch with minimum brace depth so mutually exclusive branches never
-                # inflate scope depth; if there is no #else and entry depth is strictly smaller,
-                # preserve the untaken path's shallower depth.
-                best = min(branches, key=lambda st: st[0])
-                if not saw_else and entry[0] < best[0]:
-                    best = entry
-                _restore(best)
-            elif directive == "define":
-                bmatch = _C_DEFINE_BODY_RE.match(rest)
-                if bmatch:
-                    body = bmatch.group(1).strip()
-                    if body:
-                        # Scan macro replacement lists in isolation (depth 0) so declarations
-                        # inside macros are caught without unbalanced macro braces corrupting
-                        # the enclosing file's scope tracking.
-                        macro_stmts = _collect_statements([body if body.endswith(";") else f"{body};"])
-                        statements.extend(macro_stmts)
-            continue
-
-        for tok in _C_TOKEN_RE.findall(line):
-            if not cur:
-                stmt_depth = brace_depth
-            if tok == "{":
-                if in_init or init_brace_depth > 0 or paren_depth > 0 or bracket_depth > 0:
-                    init_brace_depth += 1
-                    cur.append(tok)
-                else:
-                    cur = []
-                    in_init = False
-                    brace_depth += 1
-            elif tok == "}":
-                if init_brace_depth > 0:
-                    init_brace_depth -= 1
-                    cur.append(tok)
-                else:
-                    cur = []
-                    in_init = False
-                    brace_depth = max(0, brace_depth - 1)
-            elif tok == "=" and paren_depth == 0 and bracket_depth == 0 and init_brace_depth == 0:
-                in_init = True
-                cur.append(tok)
-            elif tok == "," and paren_depth == 0 and bracket_depth == 0 and init_brace_depth == 0:
-                in_init = False
-                cur.append(tok)
-            elif tok == ";" and paren_depth == 0 and bracket_depth == 0 and init_brace_depth == 0:
-                if cur:
-                    statements.append((stmt_depth, cur))
-                cur = []
-                in_init = False
-            else:
-                paren_depth, bracket_depth, _ = _step_nesting(tok, paren_depth, bracket_depth, 0)
-                cur.append(tok)
-
-    return statements
-
-
-def _find_static_struct_cdev_objects(source: str) -> list[str]:
-    """Return offending static/file-scope `struct cdev` object declarations in C source."""
-    logical_lines = _strip_c_comments_and_literals(source).splitlines()
-    statements = _collect_statements(logical_lines)
-
+def _find_non_pointer_struct_cdev(source: str) -> list[str]:
+    """Return every `struct cdev` use that is not a forward decl (`struct cdev;`) or pointer (`struct cdev *`)."""
+    tokens = _tokenize_c_with_directives(source)
+    n = len(tokens)
     hits: list[str] = []
-    for depth, stmt in statements:
-        # Locate `struct cdev` at top level of the declaration specifiers (before any `=` or `,`).
-        p_depth = b_depth = c_depth = 0
-        struct_idx = -1
-        prefix_top: list[str] = []
-        for i, tok in enumerate(stmt):
-            if p_depth == 0 and b_depth == 0 and c_depth == 0:
-                if tok in ("=", ","):
-                    break
-                if tok == "struct" and i + 1 < len(stmt) and stmt[i + 1] == "cdev":
-                    struct_idx = i
-                    break
-                prefix_top.append(tok)
-            p_depth, b_depth, c_depth = _step_nesting(tok, p_depth, b_depth, c_depth)
-        if struct_idx < 0:
+
+    paren_depth = 0
+    saved_paren = 0
+    in_macro = False
+    paren_stack: list[int] = []
+
+    for i, tok in enumerate(tokens):
+        if tok == _TOK_MACRO_BOUNDARY:
+            if not in_macro:
+                saved_paren = paren_depth
+                paren_depth = 0
+                in_macro = True
+            else:
+                paren_depth = saved_paren
+                in_macro = False
             continue
-        if "extern" in prefix_top or "typedef" in prefix_top:
+        if tok == _TOK_IF:
+            paren_stack.append(paren_depth)
             continue
-        if depth > 0 and "static" not in prefix_top:
+        if tok in (_TOK_ELIF_ELSE, _TOK_ELSE):
+            if paren_stack:
+                paren_depth = paren_stack[-1]
+            continue
+        if tok == _TOK_ENDIF:
+            if paren_stack:
+                paren_stack.pop()
             continue
 
-        rest_start = _skip_qualifiers_and_attrs(stmt, struct_idx + 2)
-        if rest_start >= len(stmt):
+        if tok == "(":
+            paren_depth += 1
+            continue
+        if tok == ")":
+            paren_depth = max(0, paren_depth - 1)
             continue
 
-        # Split comma-separated declarators at depth 0.
-        declarators: list[list[str]] = []
-        chunk: list[str] = []
-        p_depth = b_depth = c_depth = 0
-        for tok in stmt[rest_start:]:
-            if tok == "," and p_depth == 0 and b_depth == 0 and c_depth == 0:
-                declarators.append(chunk)
-                chunk = []
-                continue
-            p_depth, b_depth, c_depth = _step_nesting(tok, p_depth, b_depth, c_depth)
-            chunk.append(tok)
-        if chunk:
-            declarators.append(chunk)
+        if tok != "struct" or i + 1 >= n or tokens[i + 1] != "cdev":
+            continue
 
-        if any(_declarator_is_object(d) for d in declarators):
-            hits.append(" ".join(stmt))
+        j = _skip_qualifiers_and_attrs(tokens, i + 2)
+        nxt = tokens[j] if j < n else ""
+
+        # Allow `struct cdev;` forward declarations outside macros, and `struct cdev *` pointers.
+        if nxt == ";" and not in_macro and paren_depth == 0:
+            continue
+        if nxt == "*":
+            if paren_depth == 0 and _comma_list_has_non_pointer(tokens, j):
+                hits.append(" ".join(tokens[max(0, i - 1) : min(n, j + 12)]))
+            continue
+
+        hits.append(" ".join(tokens[max(0, i - 1) : min(n, j + 4)]))
+
     return hits
 
 
@@ -344,25 +352,25 @@ def _extract_c_function_body(source: str, name: str) -> str:
 
 
 class RmapiCdevDynamicTests(unittest.TestCase):
-    def test_no_static_struct_cdev_or_cdev_init_in_kernel_open(self):
-        static_hits = []
+    def test_no_non_pointer_struct_cdev_or_cdev_init_in_kernel_open(self):
+        cdev_hits = []
         init_hits = []
         for pattern in ("*.c", "*.h"):
             for path in sorted(KERNEL_OPEN.rglob(pattern)):
                 raw = path.read_text(encoding="utf-8")
                 rel = str(path.relative_to(ROOT))
-                if _find_static_struct_cdev_objects(raw):
-                    static_hits.append(rel)
+                if _find_non_pointer_struct_cdev(raw):
+                    cdev_hits.append(rel)
                 if _has_cdev_init_call(raw):
                     init_hits.append(rel)
         self.assertEqual(
-            static_hits, [], f"static/file-scope struct cdev in module .bss: {static_hits}"
+            cdev_hits, [], f"non-pointer struct cdev use in kernel-open: {cdev_hits}"
         )
         self.assertEqual(
             init_hits, [], f"cdev_init() on non-dynamic cdev: {init_hits}"
         )
 
-    def test_static_struct_cdev_detector_handles_qualifiers_lists_and_arrays(self):
+    def test_struct_cdev_detector_enforces_pointer_only_invariant(self):
         forbidden_cases = [
             "static struct cdev c;",
             "struct cdev c;",
@@ -377,23 +385,31 @@ class RmapiCdevDynamicTests(unittest.TestCase):
             "static struct cdev (paren_obj)[2];",
             "static struct cdev c __read_mostly;",
             "void f(void) { static struct cdev local_obj; }",
+            "void f(void) { struct cdev stack_obj; }",
+            "struct wrapper { struct cdev embedded; };",
+            "typedef struct cdev cdev_alias_t;",
+            "extern struct cdev ext_obj;",
+            "size_t n = sizeof(struct cdev);",
+            "#define CDEV_T struct cdev\nstatic CDEV_T foo;\n",
             "#define DECLARE_CDEV \\\nstatic struct cdev node;\nDECLARE_CDEV\n",
             "#define DEFINE_CDEV(name) \\\n    static struct cdev name\nDEFINE_CDEV(node);\n",
+            "#define DECLARE_LOCAL struct cdev local\nvoid f(void) { DECLARE_LOCAL; }\n",
             "#if ONE\nvoid f(void) {\n#else\nvoid g(void) {\n#endif\n}\nstruct cdev node;\n",
-            (
-                "#if A\nvoid f(void) {\n#elif B\n#ifdef C\nvoid g1(void) {\n"
-                "#else\nvoid g2(void) {\n#endif\n#else\nvoid h(void) {\n#endif\n}\n"
-                "struct cdev node;\n"
-            ),
-            "#if FEATURE\nvoid f(void) {\n#endif\nstruct cdev maybe_global;\n",
+            "static struct cdev *p\n#if ONE\n, *q\n#else\n, object\n#endif\n;\n",
+            "static struct cdev *p\n#if ONE\n, object\n#else\n, *q\n#endif\n;\n",
+            "static struct cdev *p,\n#if ONE\n*q\n#else\nobject\n#endif\n;\n",
+            "static struct cdev *p,\n#if ONE\nobject\n#else\n*q\n#endif\n;\n",
+            "static struct cdev *p\n#if ONE\n= NULL;\n#else\n, object;\n#endif\n",
+            "static struct cdev *p\n#if ONE\n, object;\n#else\n= NULL;\n#endif\n",
             "static struct cdev *p\n#if ONE\n, bad_obj\n#endif\n;\n",
             "#define DECLARE_CDEV \\\n/* multi\nline */ \\\nstatic struct cdev node;\n",
+            "#define OPEN_CALL foo(\nstatic struct cdev *p, obj;\n",
         ]
         for snippet in forbidden_cases:
             with self.subTest(forbidden=snippet):
                 self.assertTrue(
-                    _find_static_struct_cdev_objects(snippet),
-                    f"expected detector to reject forbidden declaration: {snippet}",
+                    _find_non_pointer_struct_cdev(snippet),
+                    f"expected detector to reject forbidden struct cdev use: {snippet}",
                 )
 
         allowed_cases = [
@@ -401,29 +417,26 @@ class RmapiCdevDynamicTests(unittest.TestCase):
             "static const struct cdev *const p;",
             "static struct cdev const *p;",
             "static struct cdev *a, *b;",
+            "static struct cdev *a = NULL, *b = NULL;",
             "static struct cdev *arr[2][2];",
-            "static struct cdev (*ptr)[2];",
+            "static struct cdev *arr[2] = { NULL, NULL }, *other = NULL;",
             "struct cdev;",
-            "extern struct cdev ext_obj;",
-            "typedef struct cdev cdev_alias_t;",
             "int nv_rs_chrdev_add(struct cdev **out_cdev, const struct file_operations *fops);",
-            "static struct cdev make_cdev(void);",
+            "static struct cdev *get_cdev(int a, int b) { int x, y; return NULL; }",
             "/* static struct cdev commented; */",
             'static const char *msg = "static struct cdev in_string;";',
             "struct wrapper { struct cdev *ptr; };",
             "#define DECLARE_CDEV_PTR(name) \\\nstatic struct cdev *name;\nDECLARE_CDEV_PTR(p)\n",
-            "#define OPEN_BLOCK {\nstruct wrapper { struct cdev *ptr; };\n",
-            (
-                "void f(void) {\n#if ONE\n    int a = 1;\n#else\n    int b = 2;\n"
-                "#endif\n    struct cdev local_non_static;\n    struct wrapper { struct cdev *p; };\n}\n"
-            ),
+            "static struct cdev *p\n#if ONE\n= NULL;\n#else\n= get_cdev();\n#endif\nint a, b;\n",
+            "static struct cdev *p\n#if ONE\n, *q\n#else\n, *r\n#endif\n;\n",
+            "static struct cdev *p,\n#if ONE\n*q\n#else\n*r\n#endif\n;\n",
         ]
         for snippet in allowed_cases:
             with self.subTest(allowed=snippet):
                 self.assertEqual(
-                    _find_static_struct_cdev_objects(snippet),
+                    _find_non_pointer_struct_cdev(snippet),
                     [],
-                    f"expected detector to allow declaration: {snippet}",
+                    f"expected detector to allow pointer/forward-decl use: {snippet}",
                 )
 
     def test_cdev_init_detector_ignores_comments_and_string_literals(self):
