@@ -37,6 +37,7 @@ import ctypes
 import fcntl
 import json
 import os
+from pathlib import Path
 import signal
 import struct
 import sys
@@ -102,12 +103,31 @@ def main() -> int:
         print(json.dumps(out, indent=1))
 
 
-def run_subdevice_probe(index, out, query, *, required_version=None, required_bdf=None):
+R580_GUEST_BDF = "0000:01:00.0"
+R580_GUEST_DEVICES = {"tu102": "0x1e30", "ad102": "0x2684"}
+
+
+def run_r580_guest_probe(model, query, *, target_device=False):
+    """Require the selected model at the measured guest slot before opening RM."""
+    slot = Path("/sys/bus/pci/devices") / R580_GUEST_BDF
+    if ((slot / "vendor").read_text().strip(), (slot / "device").read_text().strip()) != (
+        "0x10de", R580_GUEST_DEVICES[model]
+    ):
+        raise RuntimeError("unexpected PCI device")
+    out = {}
+    if run_subdevice_probe(None, out, query, required_version=b"580.178.04",
+                           required_bdf=R580_GUEST_BDF, target_device=target_device):
+        raise RuntimeError("RM setup failed")
+    return out
+
+
+def run_subdevice_probe(index, out, query, *, required_version=None, required_bdf=None, target_device=False):
     """Run query(ctl, client, sub, out) with a live client. None as index requires a single GPU.
 
     A version-pinned probe must see that exact version before registration,
     confirm the accepted version and check client cleanup before reporting success.
     An optional PCI address check precedes opening the GPU's device node.
+    For NV0080 controls, target_device passes the allocated device handle instead of the subdevice.
     """
     def release_client(ctl, client):
         try:
@@ -193,7 +213,7 @@ def run_subdevice_probe(index, out, query, *, required_version=None, required_bd
         if allocation_failed(sub, st):
             out["error"] = f"subdevice alloc {st:#x}"
             return 1
-        return query(ctl, client, sub, out)
+        return query(ctl, client, device if target_device else sub, out)
     finally:
         with ExitStack() as cleanup:
             cleanup.callback(os.close, ctl)

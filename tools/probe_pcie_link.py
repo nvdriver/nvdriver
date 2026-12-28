@@ -16,7 +16,6 @@ capture, including any mismatches. No link retraining or settings changes.
 """
 import argparse
 import json
-from pathlib import Path
 import re
 import struct
 import subprocess
@@ -26,10 +25,7 @@ import time
 import probe_fb_stats as rm
 
 
-BDF = "0000:01:00.0"
-DEVICES = {"tu102": "0x1e30", "ad102": "0x2684"}
-VERSION = b"580.178.04"
-SETPCI = ("/usr/bin/setpci", "-s", BDF, "CAP_EXP+0c.L", "CAP_EXP+10.L")
+SETPCI = ("/usr/bin/setpci", "-s", rm.R580_GUEST_BDF, "CAP_EXP+0c.L", "CAP_EXP+10.L")
 # First list from cuda_nvdec_nvenc_nvlink_parity.c. The second exercises
 # the link aliases, DMA flags and GART size resolved by cpu_rm_info.rs.
 MIXED = (0, 2, 3, 6, 7, 11, 15, 16, 44, 45)
@@ -88,17 +84,10 @@ def link_queries(ctl, client, sub, out):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
-    parser.add_argument("--capture", required=True, choices=DEVICES, help="open the sole matching GPU")
+    parser.add_argument("--capture", required=True, choices=rm.R580_GUEST_DEVICES, help="open the sole matching GPU")
     args = parser.parse_args(argv)
-    out = {}
     try:
-        slot = Path("/sys/bus/pci/devices") / BDF
-        if ((slot / "vendor").read_text().strip(), (slot / "device").read_text().strip()) != (
-            "0x10de", DEVICES[args.capture]
-        ):
-            raise RuntimeError("unexpected PCI device")
-        if rm.run_subdevice_probe(None, out, link_queries, required_version=VERSION, required_bdf=BDF):
-            raise RuntimeError("RM setup failed")
+        out = rm.run_r580_guest_probe(args.capture, link_queries)
     except (OSError, RuntimeError, struct.error, subprocess.SubprocessError) as error:
         print(f"probe_pcie_link: {error}", file=sys.stderr)
         return 1
