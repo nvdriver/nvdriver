@@ -1209,7 +1209,7 @@ impl Ga10xMem {
             }
         }
         let a = self.try_window(fb).map_err(|e| (e, false))?;
-        self.regs.try_wr(a, value as u32).map_err(|e| (e, true))?;
+        self.regs.try_wr(a, value as u32).map_err(|e| (e, false))?;
         self.regs.try_wr(a + 4, (value >> 32) as u32).map_err(|e| (e, true))?;
         Ok(())
     }
@@ -5873,16 +5873,32 @@ mod tests {
 
             // Hide the list during the checks, then restore it for fixture cleanup.
             let index = mem.vas_pages.iter().position(|e| e.root == root).unwrap();
-            mem.vas_pages[index].root = 0;
+            mem.vas_pages.as_mut_slice()[index].root = 0;
             assert_eq!(
                 mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 16, 6, false, false),
                 Err((ENOMEM, 0))
             );
             assert_eq!(mem.demote_2m_to_64k(root, pd0, 48), Err(EINVAL));
-            mem.vas_pages[index].root = root;
+            mem.vas_pages.as_mut_slice()[index].root = root;
 
             // The fixture logs PRAMIN stores separately from BAR1 memory.
             let low = u64::from(PRAMIN) + (slot4 & 0xffff);
+            test_reset_pt_counters();
+            // SAFETY: reset the single-threaded log and reject both writes before any store.
+            unsafe {
+                fixture_gsp_regs(true);
+                fixture_bar1_write64_fails_once(-5);
+                fixture_gsp_write_fails_once(low, -19);
+            }
+            assert_eq!(
+                mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 16, 6, false, false),
+                Err((-19, 0))
+            );
+            assert_eq!(mem.test_vas_page_count(root), pages_before);
+            assert_eq!(mem.int_used, used_before);
+            assert_eq!(test_free_calls(), 1);
+            assert_eq!(test_double_free_calls(), 0);
+
             // SAFETY: reset the single-threaded log and inject one failure per aperture.
             unsafe {
                 fixture_gsp_regs(true);
