@@ -3548,7 +3548,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         // Check embedded lists at the same point. Each row gives the count offset and entry size.
         let list = match request.cmd {
-            crate::rmapi::ctrl_ext7::CMD_DEV_0201 | ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
+            // Serialized GET_CLASSLIST bytes are opaque. The admission check handles them.
+            crate::rmapi::ctrl_ext7::CMD_DEV_0201
+                if request.flags & CONTROL_FLAG_SERIALIZED == 0 =>
+            {
+                Some((0, 4))
+            }
+            ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
             ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
             ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
             _ => None,

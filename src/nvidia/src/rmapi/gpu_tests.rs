@@ -37793,16 +37793,21 @@ fn serialized_device_class_list_skips_the_embedded_copy() {
     req[8..12].copy_from_slice(&CMD_DEV_0201.to_le_bytes());
     req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     req[24..28].copy_from_slice(&16u32.to_le_bytes());
-    for count in [1u32, 200, 201, 0x4_0000] {
+    for count in [1u32, 200, 201, 0x4_0000, 0x4_0001, u32::MAX] {
         let mut params = std::vec![0u8; 16];
         params[..4].copy_from_slice(&count.to_le_bytes());
         params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
         req[12..16].fill(0);
-        let plan = Node::nested_plan(&req, &params).unwrap();
-        assert_eq!(
-            (plan.input, plan.output, plan.len),
-            (0x2000, 0x2000, 4 * count as usize)
-        );
+        let plan = Node::nested_plan(&req, &params);
+        if count <= super::abi::EMBEDDED_WORDS_MAX {
+            let plan = plan.unwrap();
+            assert_eq!(
+                (plan.input, plan.output, plan.len),
+                (0x2000, 0x2000, 4 * count as usize)
+            );
+        } else {
+            assert!(plan.is_none());
+        }
         req[12..16].copy_from_slice(&CONTROL_FLAG_SERIALIZED.to_le_bytes());
         assert!(
             Node::nested_plan(&req, &params).is_none(),
