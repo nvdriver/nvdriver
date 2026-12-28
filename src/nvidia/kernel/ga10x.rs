@@ -3539,6 +3539,7 @@ impl Ga10xGpu {
         &mut self,
         map: nv_rs_core::gpu::hwmon_telemetry::ThermalChannelMap,
     ) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
         let mut bits = 0u8;
         if let Some(ch) = map.gpu_edge {
             if ch < 32 {
@@ -3558,9 +3559,13 @@ impl Ga10xGpu {
                 bits |= 1 << 2;
             }
         }
+        self.hwmon_therm_valid_bits = bits;
         if bits != 0 {
-            self.hwmon_therm_valid_bits = bits;
-            self.hwmon_disc.therm_ch_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+            self.hwmon_disc.therm_ch_state = ht::PROBE_READY;
+        } else if self.hwmon_disc.therm_ch_state == ht::PROBE_READY {
+            // A client's discovery can withdraw the last GPU sensor.
+            // Stop using it now and let the next active probe check for support.
+            self.hwmon_disc.therm_ch_state = ht::PROBE_PENDING;
         }
     }
 
@@ -8526,6 +8531,48 @@ mod tests {
             });
             assert_eq!(gsp.test_cmdq_writes(), 2);
             assert_eq!(gsp.rpc_timeouts(), 1);
+        });
+    }
+
+    #[test]
+    fn hwmon_rechecks_thermal_channels_after_losing_the_last_slot() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut info = std::vec![0; h + ht::LEN_THERMAL_CHANNEL_GET_INFO];
+        fw::wr32(&mut info, h + 4, 1 << 7).unwrap();
+        info[h + 0x24..=h + 0x28].fill(0xff);
+        info[h + 0x24] = 7; // The new GPU edge slot.
+        let mut reading = std::vec![0; h + ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+        fw::wr32(&mut reading, h + 4, 1 << 7).unwrap();
+        fw::wr32(&mut reading, h + 0x2c + 7 * 0x38, 42 << 8).unwrap();
+        let replies = [&info, &reading].map(|r| (function::GSP_RM_CONTROL, r.as_slice()));
+        // End the poll at the following clocks request.
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = pending_thermal_limits();
+                g.hwmon_disc.temp_max_state = ht::PROBE_UNSUPPORTED;
+                g.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+                g.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                g.record_hwmon_therm_map(ht::ThermalChannelMap {
+                    gpu_edge: Some(0),
+                    gpu_hotspot: Some(1),
+                    vram_junc: Some(7),
+                });
+                assert!(!g.hwmon_disc.should_probe());
+                g.record_hwmon_therm_map(ht::ThermalChannelMap::default());
+                assert!(g.hwmon_disc.should_probe());
+                let sample = g.poll_hwmon();
+                assert_eq!(g.hwmon_therm_map().poll_mask(), 1 << 7);
+                assert_eq!(g.hwmon_therm_map().gpu_edge, Some(7));
+                assert_eq!(sample.temp_mc, 42_000);
+                assert_eq!(sample.valid_mask & ht::VALID_TEMP_MEM, 0);
+                assert!(!g.hwmon_disc.should_probe());
+            });
+            let req = gsp.test_cmdq_payload(0, h);
+            assert_eq!(fw::rd32(&req, 8).unwrap(), ht::CMD_THERMAL_CHANNEL_GET_INFO);
         });
     }
 

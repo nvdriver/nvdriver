@@ -5365,8 +5365,7 @@ pub(crate) fn pre_for_file(
     if mirror_hwmon {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         if cmd == ht::CMD_THERMAL_CHANNEL_GET_INFO {
-            let map = ht::parse_thermal_channels(params);
-            if !map.is_empty() {
+            if let Some(map) = thermal_channel_reply(params) {
                 g.record_hwmon_therm_map(map);
             }
         } else if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
@@ -5603,13 +5602,8 @@ fn forward_r620_resized_gsp(
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
                 r620_pwr_rails =
                     Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
-            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
-                && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
-            {
-                // Record channel discovery from the translated R580 reply, as the
-                // non-translated route does before mirroring the same control.
-                r620_therm_map =
-                    Some(nv_rs_core::gpu::hwmon_telemetry::parse_thermal_channels(v580));
+            } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO {
+                r620_therm_map = thermal_channel_reply(v580);
             }
             let st = match r620::decode_single_reply(cmd, v580, params) {
                 Ok(()) => 0,
@@ -5667,9 +5661,7 @@ fn forward_r620_resized_gsp(
         g.record_hwmon_pwr_rails(rails);
     }
     if let Some(map) = r620_therm_map {
-        if !map.is_empty() {
-            g.record_hwmon_therm_map(map);
-        }
+        g.record_hwmon_therm_map(map);
     }
     // `st == 0`: GSP-RM succeeded and its reply was translated into `params`
     if let Some(gsp_status) = gsp_status {
@@ -6301,6 +6293,15 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
         }
         let _ = (gpu_id, sample);
     }
+}
+
+/// R580 GET_INFO is output-only. A complete reply replaces the channel map
+/// even when no supported sensors remain. Short replies cannot.
+fn thermal_channel_reply(
+    params: &[u8],
+) -> Option<nv_rs_core::gpu::hwmon_telemetry::ThermalChannelMap> {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
+    (params.len() == ht::LEN_THERMAL_CHANNEL_GET_INFO).then(|| ht::parse_thermal_channels(params))
 }
 
 /// The `FB_GET_INFO_V2` indices the host answers without GSP-RM; [`patch_fb_info_v2_heap`] writes their values.
@@ -16122,6 +16123,77 @@ mod tests {
             (0x16, 0x5e80, full - 1),
         ] {
             assert_eq!(mirror(event, raw, len), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn hwmon_thermal_rediscovery_retires_a_withdrawn_slot() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::rmapi::r620_translate as r620;
+        let (gpu, owner, client, subdev) = (0x0007_0a04, 0x7794, 0xc1e0_0f05, 0x2080_0f05);
+        let info = ht::CMD_THERMAL_CHANNEL_GET_INFO;
+        let status = ht::CMD_THERMAL_CHANNEL_GET_STATUS;
+        // Even after GET_INFO withdraws slot zero, a caller can still ask
+        // for it and receive a plausible temperature in GET_STATUS.
+        let discovery = |present: bool| {
+            let mut p = [0; ht::LEN_THERMAL_CHANNEL_GET_INFO];
+            p[0x24..=0x28].fill(0xff);
+            if present {
+                wr(&mut p, 4, 1);
+                p[0x24] = 0;
+            }
+            // The primaries fit, but the descriptor table is missing.
+            assert_eq!(thermal_channel_reply(&p[..0x29]), None);
+            control_reply(info, 0, &p)
+        };
+        let edge = discovery(true);
+        let empty = discovery(false);
+        let mut request = [0; ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(ht::encode_thermal_channel_status_req(&mut request, 0));
+        let mut reading = request;
+        wr(&mut reading, 0x2c, 42 << 8);
+        let temp = control_reply(status, 0, &reading);
+        let replies = [&edge, &temp, &empty, &temp, &edge, &temp]
+            .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        for size in [
+            ht::LEN_THERMAL_CHANNEL_GET_INFO,
+            r620::SIZE_610_THERMAL_CHANNEL_INFO,
+            r620::SIZE_620_THERMAL_CHANNEL_INFO,
+        ] {
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    for (object, parent, class) in [(client, 0, CLASS_ROOT), (subdev, client, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, object, parent, class, ..EMPTY }));
+                    }
+                    let mut node = Node::new();
+                    let mut ask = |cmd, p: &mut [u8]| {
+                        control_through_pre(&mut node, (client, owner), subdev, cmd, p, &mut [])
+                    };
+                    for (primary, valid) in [(0, ht::VALID_TEMP), (0xff, 0), (0, ht::VALID_TEMP)] {
+                        let mut p = std::vec![0xff; size];
+                        assert_eq!(ask(info, &mut p), (Some(0), 0));
+                        assert_eq!(p[0x24], primary);
+                        let mut req = request;
+                        assert_eq!(ask(status, &mut req), (Some(0), 0));
+                        assert_eq!(req, reading);
+                        // The host fixture omits the C adapter. Check the same
+                        // mirror inputs the route would publish after copyback.
+                        let map = ga10x::get(gpu).unwrap().hwmon_therm_map();
+                        let mut sample = ht::HwmonSample::default();
+                        let hit = ht::mirror_control_reply_with_channels(
+                            status, &req, map, None, &mut sample,
+                        );
+                        assert_eq!((hit, sample.valid_mask), (valid != 0, valid), "size {size}");
+                    }
+                    // No reply to the final GET_INFO. A timeout supplies no new map.
+                    let mut p = std::vec![0xff; size];
+                    assert_eq!(ask(info, &mut p), (Some(0), ST_INVALID_STATE));
+                    assert_eq!(ga10x::get(gpu).unwrap().hwmon_therm_map().gpu_edge, Some(0));
+                    drop_client(gpu, client);
+                });
+                assert_eq!(gsp.rpc_timeouts(), 1);
+            });
         }
     }
 
