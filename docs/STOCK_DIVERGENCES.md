@@ -4643,7 +4643,13 @@ Existing entries keep their original numbers.
   `disp_common_ctrl_acpi.c` (behind `0x00730117`) send them to GSP-RM on Turing and later. On Maxwell to Volta the
   physical handlers run in the same module (`_nv057596rm`, `_nv057595rm`, `_nv057993rm`): `NOT_SUPPORTED` without a
   display object (`gpu+0x1f70`), else the static information from the display HAL (`disp+0x16a8`), the IP version
-  from the display HAL (vtable +0x6e0), or `OK` after the display's ACPI pass (`_nv024892rm`).
+  from the GPU's HAL (`gpu+0x6e0`), or `OK` after the display's ACPI pass (`_nv024892rm`). With a display object
+  `0x20800a4b` always returns `OK`, and the value depends on the chip (HAL index 0x18 GM107 to 0x23 GV100):
+  - GM108 (0x19): 0, without a register read (`_nv031098rm`).
+  - All others: `_nv031099rm`, or `_nv031100rm` through `disp+0x1170` on GV100, reach `_nv024198rm` / `_nv024200rm`.
+    These ask the fuse object (`gpu+0x1e78`, `+0x150`, `_nv028946rm`) for display fuse 0xff00003b. If the query
+    succeeds and the display is fused off, the value is 0xffffffff. Otherwise it is display register `0x610018`,
+    read through the display's own register interface.
 - **nvdriver:** user callers get stock's answer (`ControlMethod::caller_check`, `gsp_route::validate`). nvdriver's
   in-kernel callers (stock `nvidia-modeset.ko` through the bridge, the integrated UVM) pass the INTERNAL check. Without
   GSP-RM they get the headless answer (`NOT_SUPPORTED`, nothing written) on every chip, also on a board with display
@@ -4651,7 +4657,8 @@ Existing entries keep their original numbers.
   offline; on a GA102 with display outputs it should be the display's).
 - **Why:** nvdriver's own kernel code stands where RM's own calls stand and needs INTERNAL controls on the GSP-RM route.
   The physical handlers of a pre-GSP display are not modelled: they need the display unit's capability registers and
-  the display object of the closed driver, and nothing in nvdriver calls them.
+  the display object of the closed driver, and nothing in nvdriver calls them. For `0x20800a4b` nvdriver has the fuse
+  (`DisplayFuse`), but no read of `0x610018`; that read needs a check on a pre-GSP board with a display first.
 - **Stock's likely reason:** INTERNAL controls are the protocol between CPU-RM and the physical RM, not an API.
 - **Suspect it when:** a kernel module gets `OK` (Turing and later) where stock gives `0x56`. No client of the stock
   driver sends these controls: `nvidia-modeset` does not name them, and the command numbers are not in the code of the
