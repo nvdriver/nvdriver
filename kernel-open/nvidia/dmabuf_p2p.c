@@ -2992,7 +2992,7 @@ void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev)
 
 void nv_rs_dmabuf_restore_unblocked_pdev(struct pci_dev *pdev)
 {
-    nv_rs_dmabuf_restore_reason(pdev, 0);
+    nv_rs_dmabuf_restore_reason(pdev, NV_RS_DMABUF_BLOCK_RUNTIME);
 }
 
 void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long deadline,

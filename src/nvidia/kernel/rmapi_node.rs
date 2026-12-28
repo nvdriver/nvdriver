@@ -1901,8 +1901,10 @@ pub(crate) unsafe fn revoke_runtime_bar1(gpu_id: u32, pm_lost: bool) -> i32 {
                 nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(gpu_id, quiesce_seq);
             }
         }
-        with_uvm_backing(|engines, _| engines.mark_retirement_pending(gpu_id));
-        crate::ga10x::mark_retirement_pending(gpu_id);
+        with_uvm_backing(|engines, _| {
+            engines.mark_retirement_pending(gpu_id);
+            crate::ga10x::mark_retirement_pending(gpu_id);
+        });
         return err;
     }
     unsafe {

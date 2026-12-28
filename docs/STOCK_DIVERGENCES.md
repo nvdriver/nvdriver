@@ -2602,9 +2602,9 @@ Existing entries keep their original numbers.
 ### SD-15: SET_FLIPLOCK_GROUP is refused
 - **Stock:** 580 command 60 validates ownership and active heads, checks channel idleness, and replaces overlapping requests. A request can succeed before a matching hardware lock group exists. The Linux wrapper maps a false dispatch result to `-EPERM`. See the [binary analysis and oracle](../analysis/closed-driver-580/fliplock.md).
 - **nvdriver:** returns `-EINVAL` for every request, with a one-time warning for a non-null address and size 328. Both success and rejection differ from stock.
-- **Why:** nothing in `nvidia_rs_modeset` drives fliplock yet. 620 changed the layout (328 -> 72 bytes), so 620 clients are refused before the handler.
+- **Why:** nothing in `nvidia_rs_modeset` drives fliplock yet.
 - **Stock's likely reason:** guess: fliplock keeps multi-head flips from tearing across CRTCs that share a swap group.
-- **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips; dmesg shows "SET_FLIPLOCK_GROUP ... refused" (580 client) or "620 NVKMS cmd 58 (size 72) ... not ported" (620 client; logged once per command).
+- **Suspect it when:** a multi-head or framelock client (nvidia-settings, a VR compositor) fails to lock flips; dmesg shows "SET_FLIPLOCK_GROUP ... refused".
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_set_fliplock_group`).
 - **Status:** open.
 
@@ -2614,7 +2614,27 @@ Existing entries keep their original numbers.
 - **Why:** the 620 `GET_NEXT_EVENT` layout is not ported. If a subscription were accepted, the first hotplug would leave `poll()` readable for ever. For the same reason interest that a client declared before its first `ALLOC_DEVICE` queues nothing once that call selects the 620 ABI.
 - **Stock's likely reason:** not applicable, this is a missing port.
 - **Suspect it when:** a 620 client does not notice a monitor being plugged in or removed; dmesg shows "620 NVKMS cmd 15" or "cmd 32 ... not ported".
-- **Code:** `src/nvidia/src/nvkms/mod.rs` (`CMD_620_TO_580`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_broadcast_hotplug_event`).
+- **Code:** `src/nvidia/src/nvkms/mod.rs` (`CMD_615_TO_580`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_broadcast_hotplug_event`).
+- **Status:** **Closed** by commit 884f1b0417ce (#3536): every release queues events, and
+  `nv_rs_modeset_get_next_event` returns them in the layout of the client's release.
+
+### SD-3536: a mode is valid only with RGB output at 8 or 10 bits
+
+- **Stock:** since 615, `VALIDATE_MODE` and `VALIDATE_MODE_INDEX` take a `dpyOutputColor` (color format and bits per
+  component). A mode is invalid when the output cannot have that color (615.71.09 `nvkms-modepool.c`:
+  `GetDpyOutputColor`, `ValidateDpyOutputColor`). Stock's outputs can be RGB with 6 to 12 bits, YCbCr 4:2:2 and
+  YCbCr 4:4:4.
+- **nvdriver:** checks a request the same way against the outputs it has: RGB with 8 or 10 bits, as far as the EDID
+  says that the display takes the depth and a DisplayPort link carries the mode with it. YCbCr, 6 and 12 bits are
+  never valid, and on a display that takes 6 bits only neither is RGB without a depth, which stock answers with 6 bits.
+  The depth comes from the EDID's base block and its HDMI vendor block, not from a DisplayID 2.0 block.
+  Whether an HDMI link carries a mode at 10 bits is not looked at, as without a color.
+- **Why:** a client that is told a mode is valid with YCbCr would get RGB.
+- **Stock's likely reason:** not applicable, the other outputs are a missing port.
+- **Suspect it when:** a 615 or later client offers no mode with YCbCr, none with 10 bits on a monitor that has them, or
+  none at all on a 6-bit DisplayPort panel.
+- **Code:** `src/nvidia/src/nvkms/modes.rs` (`requested_output_bpc`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c`
+  (`nv_rs_modeset_output_color_valid`), comment `stock divergence SD-3536`.
 - **Status:** open.
 
 ### SD-99: the surface of a vblank semaphore control is imported when the control is enabled

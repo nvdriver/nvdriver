@@ -154,8 +154,9 @@ void nv_rs_dmabuf_drop_pdev_pins(struct pci_dev *pdev);
 void nv_rs_dmabuf_removal_done(struct nv_rs_dmabuf_removal *removal);
 #define NV_RS_DMABUF_BLOCK_AER            (1u << 0)
 #define NV_RS_DMABUF_BLOCK_PM             (1u << 1)
-#define NV_RS_DMABUF_BLOCK_ALL            (NV_RS_DMABUF_BLOCK_AER | NV_RS_DMABUF_BLOCK_PM)
 #define NV_RS_DMABUF_BLOCK_AER_DISCONNECT (1u << 2)
+#define NV_RS_DMABUF_BLOCK_RUNTIME        (1u << 3)
+#define NV_RS_DMABUF_BLOCK_ALL            (NV_RS_DMABUF_BLOCK_AER | NV_RS_DMABUF_BLOCK_PM | NV_RS_DMABUF_BLOCK_RUNTIME)
 
 int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev);
 void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev);

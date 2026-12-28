@@ -14804,7 +14804,10 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
             nv_rs_dmabuf_flush_unpins();
         } else if (op == NV_RS_BAR1_OP_QUIESCE_RUNTIME) {
             unsigned long rt_deadline = has_deadline ? deadline : jiffies + 10 * HZ;
-            int native_err = nv_rs_dmabuf_quiesce_pdev_bounded(pdev, rt_deadline, false);
+            int native_err;
+
+            nv_rs_dmabuf_block_pdev_reason(pdev, NV_RS_DMABUF_BLOCK_RUNTIME, true);
+            native_err = nv_rs_dmabuf_quiesce_pdev_bounded(pdev, rt_deadline, false);
 
             if (native_err) {
                 nv_rs_dmabuf_restore_unblocked_pdev(pdev);
