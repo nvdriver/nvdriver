@@ -55,15 +55,15 @@ fn overlapping_partial_unmaps_retire_each_page_once() {
 
 #[test]
 fn splitting_a_peer_leaf_keeps_dma_address_and_protections() {
-    use nv_rs_core::uvm::mmu_v2::split_2m_leaf;
-    for (v3, shift, flags) in [(false, 8, 0x3du64), (true, 12, 0xcdu64)] {
-        let leaf = (0x1234_5600 << (shift + 9)) | flags;
-        assert_eq!(split_2m_leaf(leaf, 511, v3), Some(leaf | (511 << shift)));
-        assert_eq!(split_2m_leaf(leaf, 512, v3), None);
-        assert_eq!(split_2m_leaf(leaf & !1, 1, v3), None);
-        assert_eq!(split_2m_leaf(leaf | (1 << shift), 1, v3), None);
+    use nv_rs_core::uvm::{mmu_v2, mmu_v3};
+    let v2 = (0x1234_5600u64 << 17) | 0x3d;
+    let v3 = (0x1234_5600u64 << 21) | 0xcd;
+    for page in 0..512 {
+        assert_eq!(mmu_v2::split_2m_pte(v2, page), v2 | ((page as u64) << 8));
+        assert_eq!(mmu_v3::split_2m_pte(v3, page), v3 | ((page as u64) << 12));
     }
 }
+
 #[test]
 fn tu116_read_window_never_enables_write_or_atomics() {
     use nv_rs_core::uvm::mmu_v2::*;
@@ -75,8 +75,8 @@ fn tu116_read_window_never_enables_write_or_atomics() {
         | PTE_ATOMIC_DISABLE_TRUE
         | PTE_APERTURE_SYSTEM_NON_COHERENT_MEMORY;
     for i in [0, 1, 511] {
-        let small = split_2m_leaf(leaf, i, false).unwrap();
+        let small = split_2m_pte(leaf, i);
         assert_eq!(small & 0xff, required);
-        assert_eq!((small >> 8) << 12, 0x20_0000 + u64::from(i) * 4096);
+        assert_eq!((small >> 8) << 12, 0x20_0000 + i as u64 * 4096);
     }
 }

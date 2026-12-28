@@ -1,6 +1,7 @@
 //! R615/R620 ForceP2P=0 denies PCIe access. Local GPUs and active NVLink pairs remain independent.
 use nv_rs_core::rmapi::client::{
-    p2p_caps_matrix, p2p_get_caps_v2, AttachedGpu, IdFlags, ProbedGpu, SystemView,
+    p2p_caps_matrix, p2p_get_caps_v2, p2p_peer_id_tables, AttachedGpu, IdFlags, ProbedGpu,
+    SystemView,
 };
 use nv_rs_core::rmapi::status;
 
@@ -65,9 +66,13 @@ fn explicit_off_matches_the_released_pcie_override_in_both_user_queries() {
                 assert_eq!(&query[0x90..0x99], &[4, 4, 5, 5, 5, 5, 5, 5, 5]);
                 assert_eq!(read(&query, 0x88) | read(&query, 0x8c), 0);
                 if size == 8348 {
-                    for idx in [1, 32] {
+                    // The extended ioctl fills two dense gpuCount × gpuCount tables.
+                    // No live peer objects and no EGM support in this fixture.
+                    query[0x9c..].fill(0xa5);
+                    p2p_peer_id_tables(&pair, &mut query, |_, _| None);
+                    for idx in [1, 2] {
                         assert_eq!(read(&query, 0x9c + 4 * idx), u32::MAX);
-                        assert_eq!(read(&query, 0x109c + 4 * idx), u32::MAX);
+                        assert_eq!(read(&query, 0x109c + 4 * idx), 0);
                     }
                 }
             }
