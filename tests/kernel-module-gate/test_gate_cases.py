@@ -411,7 +411,7 @@ class KernelModuleGate(unittest.TestCase):
 
             # Exercise the real modules recipe without compiling or loading a module.
             (repo / "src/nvidia/Makefile").write_text(
-                'all:\n\t@echo "$(realpath $(KERNEL_OUTPUT))" > ../../kernel-open/rust.path\n',
+                'all:\n\t@echo "$(KERNEL_OUTPUT)" > ../../kernel-open/rust.path\n',
                 encoding="utf-8",
             )
             (repo / "tools/check_kernel_module.py").write_text(
@@ -424,7 +424,8 @@ class KernelModuleGate(unittest.TestCase):
 
             source_config = b"CONFIG_X86_KERNEL_IBT=y\n"
             output_config = b"# CONFIG_X86_KERNEL_IBT is not set\nCONFIG_DRM=m\n"
-            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config)):
+            for directory, config in (("kernel-source", source_config), ("kernel-output", output_config),
+                                      ("kernel-output build", output_config)):
                 kernel = work / directory
                 kernel.mkdir()
                 (kernel / ".config").write_bytes(config)
@@ -458,13 +459,15 @@ class KernelModuleGate(unittest.TestCase):
                 (alias, output_config, "HWMON", "a", 3),
                 (alias, output_config, "HWMON", "b", 4),
                 (alias, output_config, "HWMON", "b", 4),
-                (source, source_config, "HWMON", "b", 5),
+                (("KERNEL_OUTPUT=kernel-output build",), output_config, "HWMON", "b", 5),
+                (source, source_config, "HWMON", "b", 6),
             )
             for options, config, feature, release, builds in cases:
                 with self.subTest(options=options, feature=feature, release=release, builds=builds):
                     # A restored header tree can have the same path, file sizes
                     # and mtimes. Change each compiled input independently.
-                    kernel = work / ("kernel-source" if config == source_config else "kernel-output")
+                    directory = "kernel-output" if options == alias else options[-1].split("=", 1)[1]
+                    kernel = work / directory
                     headers = {
                         "autoconf.h": f"#define CONFIG_{feature} 1\n",
                         "utsrelease.h": f'#define UTS_RELEASE "6.12-{release}"\n',
@@ -474,7 +477,7 @@ class KernelModuleGate(unittest.TestCase):
                         path.write_text(content, encoding="utf-8")
                         os.utime(path, (1, 1))
                     result = _run(
-                        ["make", "-f", str(repo / "Makefile"), "modules", "KCFLAGS=-Wall -Wextra", *options],
+                        ["make", "-f", str(repo / "Makefile"), "modules", "KCFLAGS=-Wall -Wextra -include $(CURDIR)/extra.h", *options],
                         cwd=work,
                         env=env,
                         capture_output=True,
@@ -484,11 +487,11 @@ class KernelModuleGate(unittest.TestCase):
                     self.assertEqual((output / "built-with.config").read_bytes(), config)
                     self.assertEqual((output / "built-with.headers").read_text(), "".join(headers.values()))
                     self.assertEqual((output / "audited.config").read_bytes(), config)
-                    self.assertIn("-Wall -Wextra", (output / "saved.cmd").read_text())
+                    self.assertIn(f"-Wall -Wextra -include {kernel}/extra.h", (output / "saved.cmd").read_text())
                     self.assertEqual((output / "log").read_text().splitlines(), ["build"] * builds)
                     self.assertEqual((output / "nvidia_rs_drm.ko").exists(), config == output_config)
                     rust_output = Path((output / "rust.path").read_text().strip())
-                    self.assertTrue(rust_output.is_absolute())
+                    self.assertEqual(rust_output, kernel)
                     self.assertEqual((rust_output / ".config").read_bytes(), config)
 
     def test_default_validation_requires_the_module(self):

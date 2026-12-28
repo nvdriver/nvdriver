@@ -7,7 +7,7 @@ TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STO
 # same selection plus NV_RS_TARGET_STOCK_ABI, validated by tools/stock_abi.py.
 
 # Resolve relative paths before changing directory for the Rust submake.
-NV_RS_KERNEL_DIR := $(or $(realpath $(KERNEL_OUTPUT)),$(abspath $(KERNEL_OUTPUT)))
+NV_RS_KERNEL_DIR := $(shell CDPATH= cd -P $(call nv_rs_shell_quote,$(KERNEL_OUTPUT)) && pwd -P)
 # Kbuild records relative generated-header dependencies in the shared M= tree.
 # Switching between older header trees can otherwise reuse both the adapters
 # and .module-common.o (vermagic). Header packages can also replace a tree in
@@ -27,7 +27,7 @@ NV_RS_KERNEL_KEY = $(shell cd $(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) && \
 # An unused -U flag in KCFLAGS reaches the final module pass too.
 NV_RS_KERNEL_TAG = -UNV_RS_KERNEL_DIR_$(or $(NV_RS_KERNEL_KEY),$(error Cannot compute kernel output key))
 NV_RS_KBUILD_ARGS = -C $(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) $(if $(LLVM),LLVM=$(LLVM)) \
-	KCFLAGS=$(call nv_rs_shell_quote,$(KCFLAGS) $(NV_RS_KERNEL_TAG))
+	KCFLAGS=$(call nv_rs_shell_quote,$(value KCFLAGS) $(NV_RS_KERNEL_TAG))
 
 .PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
