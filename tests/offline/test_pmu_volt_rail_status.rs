@@ -6098,20 +6098,21 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             run.p0_state.boost_dirty = true;
             if rail.is_some() {
                 assert!(io.registers.phase_writes.contains(&("thermal", 172, 750_000)), "{case}");
+                let mut thermal = io.registers.phase_writes.iter().filter(|w| w.0 == "thermal");
+                assert!(thermal.all(|w| w.1 <= 172), "{case}");
             }
             io.registers.phase_writes.clear();
             while run.p0_state.boost_dirty {
                 tick_once(io, &mut run);
             }
             // Only the unknown-rail row descends in retune. The power step brings it back to a ceiling of 180.
-            // The retune went down to the capped clock and replaced the saved ceiling. The power step of the same tick
-            // measures the rail and goes up again, within the power ceiling of the hot spell. The target is kept.
             let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
-            let mut retune = io.registers.phase_writes.iter().filter(|w| w.0 == "retune");
+            let mut retune = io.registers.phase_writes.iter().filter(|w| w.0 == "retune").peekable();
             if rail.is_some() {
                 assert!(retune.next().is_none(), "{case}");
             } else {
-                assert!(retune.any(|w| w.1 <= 172), "{case}");
+                assert!(retune.peek().is_some(), "{case}");
+                assert!(retune.all(|w| w.1 <= 172), "{case}");
             }
             assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
             io.copy_out_power = vec![(0, 100_000)];
