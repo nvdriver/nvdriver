@@ -351,7 +351,7 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         while off + BLOCK <= PROM_WINDOW {
             let w0 = if off == 0 { first_w0 } else { self.word(off)? };
             match self.area_header_from_first(off, w0, None)? {
-                Ok(size) => return Some((first_w0, Some((off, size)), false)),
+                Ok(size) => return Some((first_w0, Some((off, size)), saw_malformed_jffs)),
                 Err(malformed) => saw_malformed_jffs |= malformed,
             }
             off += BLOCK;
@@ -719,7 +719,10 @@ pub fn read_object_checked(
         Some(Some(chunk)) => chunk,
         Some(None) => {
             return match has_any_current_tag_chunk(&mut prom, base, size, tag) {
-                Some(false) if jffs_rom_confirms_tag_absent(&mut prom, base, size, tag, buf) => {
+                Some(false)
+                    if !saw_malformed_jffs
+                        && jffs_rom_confirms_tag_absent(&mut prom, base, size, tag, buf) =>
+                {
                     BlockFsObjectRead::Absent
                 }
                 _ => BlockFsObjectRead::Error,
@@ -1837,6 +1840,18 @@ mod tests {
         im_corrupt_newer_rom.block(0x02, b"IMG", 0, 1, &img);
         assert_eq!(
             read_pbl_checked(|addr| im_corrupt_newer_rom.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+
+        // 10. Earlier malformed JFFS candidate (v3) followed by valid JFFS area without PBL
+        //     -> Error (malformed JFFS header must still fail closed on absence).
+        let mut im_malformed_then_valid = Image::new(0x4_0000);
+        im_malformed_then_valid.bytes[0x3_0000..0x3_0004].copy_from_slice(&MAGIC.to_le_bytes());
+        im_malformed_then_valid.bytes[0x3_0004..0x3_0008].copy_from_slice(&3u32.to_le_bytes());
+        im_malformed_then_valid.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
+        im_malformed_then_valid.block(0x02, b"IMG", 0, 1, &img);
+        assert_eq!(
+            read_pbl_checked(|addr| im_malformed_then_valid.dword(addr), &mut buf),
             BlockFsObjectRead::Error
         );
     }
