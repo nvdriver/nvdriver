@@ -4093,7 +4093,14 @@ fn dp_set_msa_properties_v1_control_info_and_nested_plan_match_openrm() {
     // Non-null pFeatureDebugValues at +56 -> 26-byte NV0073_CTRL_DP_MSA_PROPERTIES_VALUES nested plan.
     let ptr = 0x7fff_1234_5678u64;
     params[56..64].copy_from_slice(&ptr.to_le_bytes());
-    let plan = ControlNode::<4, 16>::nested_plan(&top, &params).expect("debug nested plan");
+    use crate::rmapi::escape;
+    let plan = ControlNode::<4, 16>::ioctl_nested_plan(escape::RM_CONTROL, &top, &params)
+        .expect("debug nested plan");
+
+    // A fabric-import allocation can use the command ID as its new handle.
+    top[12..16].copy_from_slice(&0xf9u32.to_le_bytes());
+    top[24..28].copy_from_slice(&64u32.to_le_bytes());
+    assert!(ControlNode::<4, 16>::ioctl_nested_plan(escape::RM_ALLOC, &top, &params).is_none());
     assert_eq!(plan.input, ptr);
     assert_eq!(plan.output, ptr);
     assert_eq!(plan.len, 26);

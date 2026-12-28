@@ -1412,6 +1412,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 && word(top, 28) == status::INVALID_ARGUMENT.0)
     }
 
+    /// RM_ALLOC stores an object handle at the control command offset.
+    pub fn ioctl_nested_plan(escape: u32, top: &[u8], params: &[u8]) -> Option<Nested> {
+        if escape != escape::RM_CONTROL {
+            return None;
+        }
+        Self::nested_plan(top, params)
+    }
+
     /// The nested buffers of a control request, when the command has some: 0x80170d
     /// `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` carries `numChannels` handles at
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`

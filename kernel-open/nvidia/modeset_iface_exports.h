@@ -8,7 +8,7 @@ struct pci_dev;
 struct device;
 
 #ifdef __KERNEL__
-unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
 						   struct device **devs,
 						   unsigned int max_devs);
 void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,

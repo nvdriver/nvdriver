@@ -201,13 +201,14 @@ static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references-
 static struct device mock_hda_codec;
 static unsigned int mock_hda_codec_refs;
 
-static unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda,
+static int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda,
                                                           struct device **devs,
                                                           unsigned int max_devs)
 {
     assert(hda->dev.power.runtime_usage > 0 && max_devs > 0);
-    if (pm_runtime_resume_and_get(&mock_hda_codec))
-        return 0;
+    int rc = pm_runtime_resume_and_get(&mock_hda_codec);
+    if (rc < 0)
+        return rc;
     mock_hda_codec_refs++;
     devs[0] = &mock_hda_codec;
     return 1;

@@ -40,7 +40,7 @@
 #include <asm/unaligned.h>
 #endif
 /* The standalone EDU guest has no modeset module or HDA codecs. */
-unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
                                                   struct device **devs,
                                                   unsigned int max_devs)
 {

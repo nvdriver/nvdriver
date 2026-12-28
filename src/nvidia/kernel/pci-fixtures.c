@@ -409,6 +409,16 @@ int main(void){
      CHECK(nv_rs_pci_audio_dynamic_power(NULL, false) == -ENODEV);
      CHECK(!nv_rs_pci_open(&p, &lease));
 
+     mock_hda_codec.power.runtime_resume_error = -EIO;
+     CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == -EIO);
+     CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+     CHECK(lease->audio_pm_refs == 0 && lease->audio_pm_dev == NULL);
+     CHECK(mock_hda_codec_refs == 0 && mock_hda_codec.power.runtime_usage == 0);
+     mock_hda_codec.power.runtime_resume_error = 0;
+     hda.dev.power.runtime_resume_calls = 0;
+     hda.dev.power.runtime_put_autosuspend_calls = 0;
+     hda.dev.power.runtime_mark_last_busy_calls = 0;
+
      /* Normal wake -> release balanced on 0<->1. */
      CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
      CHECK(hda.dev.power.runtime_usage == 1 && hda.dev.power.runtime_resume_calls == 1);

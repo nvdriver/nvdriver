@@ -965,6 +965,7 @@ struct nv_rs_hda_wake_ctx {
 static int nv_rs_wake_hda_child(struct device *child, void *data)
 {
 	struct nv_rs_hda_wake_ctx *ctx = data;
+	int rc;
 
 	if (!child->bus || !child->bus->name ||
 	    strcmp(child->bus->name, "hdaudio") != 0)
@@ -972,14 +973,16 @@ static int nv_rs_wake_hda_child(struct device *child, void *data)
 	if (ctx->count >= ctx->max_devs)
 		return 1;
 	get_device(child);
-	if (pm_runtime_resume_and_get(child) == 0)
-		ctx->devs[ctx->count++] = child;
-	else
+	rc = pm_runtime_resume_and_get(child);
+	if (rc < 0) {
 		put_device(child);
+		return rc;
+	}
+	ctx->devs[ctx->count++] = child;
 	return 0;
 }
 
-unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
 						   struct device **devs,
 						   unsigned int max_devs)
 {
@@ -1007,9 +1010,15 @@ unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
 	}
 	device_unlock(&hda_pdev->dev);
 
-	if (hda_ready)
-		(void)device_for_each_child(&hda_pdev->dev, &ctx,
-					    nv_rs_wake_hda_child);
+	if (hda_ready) {
+		int rc = device_for_each_child(&hda_pdev->dev, &ctx,
+					       nv_rs_wake_hda_child);
+
+		if (rc < 0) {
+			nv_rs_modeset_audio_dynamic_power_put(devs, ctx.count);
+			return rc;
+		}
+	}
 
 	return ctx.count;
 }

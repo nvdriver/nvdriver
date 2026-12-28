@@ -27003,6 +27003,7 @@ mod tests {
                             node,
                             owner,
                             file_owner,
+                            nv_rs_core::rmapi::escape::RM_CONTROL,
                             top.as_ptr(),
                             top.len(),
                             params.as_ptr(),
@@ -32247,7 +32248,7 @@ mod tests {
         // 1) OK reply: 0x0073_012d forwards as 0x0073_0401 and copies flags/hotPlug/hotUnplug back.
         let mut params = [0u8; 16];
         wr(&mut params, 0, 0); // subDeviceInstance
-        wr(&mut params, 4, 0x0000_0001); // flags
+        wr(&mut params, 4, 0x0000_0000); // flags
         wr(&mut params, 8, 0xaaaa_aaaa);
         wr(&mut params, 12, 0xbbbb_bbbb);
         let want_in = params;

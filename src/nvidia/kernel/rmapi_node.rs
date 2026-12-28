@@ -16603,6 +16603,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
     node: *mut Node,
     owner: u64,
     file_owner: u64,
+    escape: u32,
     top: *const u8,
     top_length: usize,
     params: *const u8,
@@ -16631,16 +16632,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
         } else {
             slice::from_raw_parts(params, params_length)
         };
-        let plan = if let Some(table) = Node::ce_caps_v1_nested(top_slice, params_slice) {
+        let plan = if escape != nv_rs_core::rmapi::escape::RM_CONTROL {
+            None
+        } else if let Some(table) = Node::ce_caps_v1_nested(top_slice, params_slice) {
             if node.is_null() {
                 return 2;
             }
             if !valid(node) {
                 return EINVAL;
             }
-            (&*node).r580_ce_caps_v1_for_file(file_owner, owner, top_slice).then_some(table)
+            (&*node)
+                .r580_ce_caps_v1_for_file(file_owner, owner, top_slice)
+                .then_some(table)
         } else {
-            Node::nested_plan(top_slice, params_slice)
+            Node::ioctl_nested_plan(escape, top_slice, params_slice)
         };
         match plan {
             Some(plan) => {

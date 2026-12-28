@@ -152,7 +152,7 @@ extern int nv_rs_rmapi_prepare(void *node, u64 owner, u64 file_owner, bool admin
                                u64 *address, size_t *length, int *result);
 extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t top_length,
                                      u64 *address, size_t *length);
-extern int nv_rs_rmapi_nested_plan(void *node, u64 owner, u64 file_owner,
+extern int nv_rs_rmapi_nested_plan(void *node, u64 owner, u64 file_owner, u32 escape,
                                    const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
 extern bool nv_rs_rmapi_os_desc_request(u32 escape, const u8 *top, size_t len, bool control_node,
@@ -13383,8 +13383,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         /* The copy-out policy can distinguish a cleared field from an unchanged zero. */
         if (length == 16)
             memcpy(&original_tail, params + 8, sizeof(original_tail));
-        step = nv_rs_rmapi_nested_plan(NULL, owner, file_owner, top, request.size, params,
-                                       length, &nested_in, &nested_out, &nested_len);
+        step = nv_rs_rmapi_nested_plan(NULL, owner, file_owner, request.command, top,
+                                       request.size, params, length, &nested_in, &nested_out,
+                                       &nested_len);
         /* 2 requests a locked retry before following a release-specific user pointer. */
         if (step == 2 && request.command == 0x2a) {
             if (nv_rs_rmapi_lock_for_plan(context, &owner)) {
@@ -13392,13 +13393,12 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
                 goto out;
             }
             owner_resolved = true;
-            step = nv_rs_rmapi_nested_plan(nv_rs_rmapi_state, owner, file_owner, top,
-                                           request.size, params, length, &nested_in,
+            step = nv_rs_rmapi_nested_plan(nv_rs_rmapi_state, owner, file_owner, request.command,
+                                           top, request.size, params, length, &nested_in,
                                            &nested_out, &nested_len);
             mutex_unlock(&nv_rs_rmapi_lock);
         }
         if (step == 1 && nested_len) {
-            nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
