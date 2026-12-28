@@ -21,18 +21,12 @@ from pathlib import Path
 import re
 import sys
 
+import evidence_json
+
 
 def require(ok, label):
     if not ok:
         raise ValueError(label)
-
-
-def unique_fields(items):
-    result = {}
-    for key, value in items:
-        require(key not in result, f"duplicate field {key}")
-        result[key] = value
-    return result
 
 
 def number(value):
@@ -57,7 +51,7 @@ def indexed(rows, field, expected):
 
 def read(path):
     with path.open(encoding="utf-8") as src:
-        data = json.load(src, object_pairs_hook=unique_fields)
+        data = evidence_json.loads(src.read())
     require(data["rm_api_version"] == "580.178.04", "expected RM 580.178.04")
     engines = data["engines"]
     require(isinstance(engines, list) and 1 <= len(engines) <= 16

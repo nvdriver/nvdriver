@@ -107,7 +107,12 @@ class CompareCaps(unittest.TestCase):
                 part[path[-1]] = value
                 self.run_pair(doc, doc, 2)
         self.run_pair(report(), "{", 2)
-        self.run_pair('{"a":0,"a":0}', report(), 2)
+        valid = report()
+        fields = json.dumps(valid)[1:]
+        self.run_pair('{"unused":0,"unused":0,' + fields, valid, 2)
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                self.run_pair('{"unused":' + token + ',' + fields, valid, 2)
         short = report()
         short["ce"].pop()
         self.run_pair(short, report(), 2)
