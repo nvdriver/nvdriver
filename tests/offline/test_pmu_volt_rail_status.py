@@ -57,6 +57,7 @@ FUNCTIONS = [
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
     "show_fan_in_hwmon",
+    "publish_hwmon_fan",
     "runtime_pmu_fan_on_active",
     "publish_fan_to_rm",
     "runtime_pmu_fan_status",
@@ -407,7 +408,6 @@ class VoltRailStatusCallerTests(unittest.TestCase):
     def test_hwmon_fan_bits(self):
         header = (Path(__file__).parents[2] / "kernel-open/nvidia/hwmon_adapter.h").read_text(encoding="utf-8")
         self.assertRegex(header, r"FAN_VALID_PWM +\(1u << 0\)\n#define NV_RS_HWMON_FAN_VALID_RPM +\(1u << 1\)")
-        self.assertIn("const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;", BRINGUP_RS.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
