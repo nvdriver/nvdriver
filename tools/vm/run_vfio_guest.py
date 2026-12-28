@@ -612,7 +612,8 @@ def target_gpu_dev_nodes(
     and its DRM nodes from `/sys/bus/pci/devices/<bdf>/drm` and `/dev/dri/by-path/pci-<bdf>-*`,
     avoiding false rejections when another GPU on a multi-GPU host is busy. Shared control nodes
     (`/dev/nvidiactl`, `/dev/nvidia-modeset`, `/dev/nvidia-uvm*`) are included only when `bdf` is
-    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop).
+    the sole NVIDIA GPU under `/proc/driver/nvidia/gpus` (e.g. an Optimus laptop). When the minor
+    cannot be resolved, every `/dev/nvidia*` node is included instead.
     """
     nodes: list[str] = []
     seen: set[str] = set()
@@ -653,15 +654,16 @@ def target_gpu_dev_nodes(
         for p in sorted(by_path.glob(f"pci-{bdf}-*")):
             add_node(p)
 
-    # Include shared NVIDIA control/modeset nodes only when this is the sole NVIDIA GPU
-    # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
-    if len(gpu_dirs) == 1 and target_info is not None:
-        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
-            add_node(dev_root / shared)
-    elif not minor_found and not gpu_dirs and dev_root.exists():
-        # Procfs unavailable: fall back conservatively to all nvidia* nodes if no minor was resolved.
+    if not minor_found:
+        # Which /dev/nvidia<minor> is the target's is unknown (no procfs, no `information` or no minor in it):
+        # check every nvidia* node, so a client of the target is never missed. Another GPU's client refuses too.
         for p in sorted(dev_root.glob("nvidia*")):
             add_node(p)
+    elif len(gpu_dirs) == 1:
+        # Shared control/modeset nodes only when this is the sole NVIDIA GPU
+        # (on multi-GPU hosts, another GPU's client legitimately holds /dev/nvidiactl).
+        for shared in ("nvidiactl", "nvidia-modeset", "nvidia-uvm", "nvidia-uvm-tools"):
+            add_node(dev_root / shared)
 
     return nodes
 
@@ -2542,20 +2544,29 @@ def companion_bdfs_for(bdf: str, sys_root: Path = Path("/sys")) -> List[str]:
     return [m for m in bindable_members(bdf, members) if m != bdf]
 
 
+# Keep teardown evidence even when a later kernel dump pushes it out of the
+# guest's 120-line tail. A successful rmmod cannot clear a DMA quarantine.
+RUST_UNLOAD_ERRORS = (
+    "unload: falcon reset failed",
+    "unload: GSP mailbox0",
+    "unload: BAR0 reads all-ones",
+    "GSP-RM not confirmed stopped",
+    "GSP-RM slot quarantined",
+    "quarantined DMA context",
+    "booter-unload: failed",
+    "booter-unload: transport failed",
+    "booter-unload: WPR2 still up",
+)
+
+
 def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     """Checks whether the guest driver unloaded cleanly across GV100, Maxwell/Pascal, and GSP-RM."""
     if any(tok in serial_log for tok in ("BUG:", "Oops:", "Kernel panic")):
         return False
     if driver != "rust":
         return True
-    for bad in (
-        "unload: falcon reset failed",
-        "unload: GSP mailbox0",
-        "unload: BAR0 reads all-ones",
-        "GSP-RM not confirmed stopped",
-    ):
-        if bad in serial_log:
-            return False
+    if any(bad in serial_log for bad in RUST_UNLOAD_ERRORS):
+        return False
     if "NV_RS_VFIO_RMMOD_OK" not in serial_log:
         return False
     # Only enforce GV100 GR teardown sentinel `4752001a 00000000` when GV100 GR bring-up ran.
@@ -2852,7 +2863,7 @@ mark "NV_RS_VFIO_RUN_START"
 RC=$?
 mark "NV_RS_VFIO_RUN_END rc=$RC"
 {unload_block}
-dmesg | grep -E 'unload: (falcon reset failed|GSP mailbox0|BAR0 reads all-ones)|GSP-RM not confirmed stopped|4752001a|BUG:|Oops:|Kernel panic' || true
+dmesg | grep -F {" ".join("-e " + shlex.quote(token) for token in RUST_UNLOAD_ERRORS)} -e 4752001a -e BUG: -e Oops: -e 'Kernel panic' || true
 dmesg | grep -E 'nvidia_rs|ga10x|NVRM|4752001a|BUG|Oops' | tail -n 120
 sync
 if dmesg | grep -q 'Waking up from system sleep state S3'; then
@@ -3124,8 +3135,10 @@ def run_qemu_streaming(
                 written = log_f.write(view)
                 if not written:
                     raise OSError("short write (0 bytes) persisting QEMU serial log")
+                chunk = bytes(view[:written])
+                chunks.append(chunk)  # only bytes that reached the log
                 if digest is not None:
-                    digest.update(view[:written])  # only bytes that reached the log
+                    digest.update(chunk)  # only bytes that reached the log
                 view = view[written:]
             os.fsync(log_f.fileno())
 
@@ -3143,7 +3156,6 @@ def run_qemu_streaming(
                 data = os.read(fd, 4096)
                 if not data:
                     return False
-                chunks.append(data)
                 _write_all(data)
                 wait_s = 0.0
 
@@ -3168,12 +3180,15 @@ def run_qemu_streaming(
                 late += data[:max(0, STOP_LOG_BUFFER_MAX - len(late))]
                 wait_s = 0.0
 
+        pending_late = bytearray()
+        pending_drain = [False]
+
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
             """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only. Output printed
-            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped (or KILLed
-            and waited for): the TERM and KILL deadlines never wait for log storage."""
-            late = bytearray()
+            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped: the TERM
+            and KILL deadlines never wait for log storage, and a surviving QEMU is reported without blocking on it."""
             stop_tried[0] = True
+            pending_drain[0] = drain_output
             if p.stdout is None:
                 raise RuntimeError("QEMU was started without a serial pipe")
             if p.poll() is None:
@@ -3185,11 +3200,14 @@ def run_qemu_streaming(
                 while p.poll() is None and time.monotonic() < term_deadline:
                     if drain_output:
                         try:
-                            if not _read_late(p.stdout.fileno(), late, min(0.1, max(0.0, term_deadline - time.monotonic())),
+                            if not _read_late(p.stdout.fileno(), pending_late,
+                                              min(0.1, max(0.0, term_deadline - time.monotonic())),
                                               term_deadline):
                                 drain_output = False  # serial closed: keep the TERM grace, wait on the process
+                                pending_drain[0] = False
                         except OSError:
                             drain_output = False  # unreadable pipe: keep stopping, stop reading
+                            pending_drain[0] = False
                     else:
                         try:
                             p.wait(timeout=max(0.0, term_deadline - time.monotonic()))
@@ -3204,17 +3222,6 @@ def run_qemu_streaming(
                 try:
                     p.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
-                    pass
-            if drain_output:
-                try:
-                    _read_late(p.stdout.fileno(), late, 0.0, None)
-                except OSError:
-                    pass
-            if late:  # QEMU is reaped or abandoned: only now may the log write block
-                try:
-                    chunks.append(bytes(late))
-                    _write_all(bytes(late))
-                except OSError:
                     pass
 
         try:
@@ -3247,7 +3254,6 @@ def run_qemu_streaming(
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    chunks.append(data)
                     _write_all(data)
                 elif proc.poll() is not None:
                     _drain_available(fd, 0.0)
@@ -3274,9 +3280,23 @@ def run_qemu_streaming(
             if proc is not None:
                 if proc.poll() is None and not stop_tried[0]:
                     _stop(proc, drain_output=False)
+                exited = proc.poll() is not None
+                if exited and (pending_drain[0] or pending_late):  # QEMU is reaped: only now may the log write block
+                    if pending_drain[0] and proc.stdout is not None:
+                        try:
+                            _read_late(proc.stdout.fileno(), pending_late, 0.0, None)
+                        except OSError:
+                            pass
+                    if pending_late:
+                        try:
+                            _write_all(bytes(pending_late))
+                        except OSError:
+                            pass
+                    pending_late.clear()
+                    pending_drain[0] = False
                 if proc.stdout is not None:
                     proc.stdout.close()
-                if proc.poll() is None:  # KILL did not take: report it, never claim QEMU is gone
+                if not exited:  # KILL did not take: report it, never claim QEMU is gone
                     raise QemuStillRunning(proc.pid)
     return b"".join(chunks).decode(errors="replace"), rc, timed_out
 

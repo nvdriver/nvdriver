@@ -170,6 +170,24 @@ class ModulePairTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("cannot read the modules", result.stderr)
 
+    def test_timeout_returns_read_error_status_2(self):
+        with (
+            mock.patch.dict(sys.modules),
+            mock.patch.object(sys, "path", [str(ROOT / "tools"), *sys.path]),
+        ):
+            sys.modules.pop("check_module_pair", None)
+            import check_module_pair
+
+            with (
+                mock.patch.object(sys, "argv", ["check_module_pair.py", "a.ko", "b.ko"]),
+                mock.patch.object(
+                    check_module_pair,
+                    "pair_problems",
+                    side_effect=subprocess.TimeoutExpired(["readelf"], 60),
+                ),
+            ):
+                self.assertEqual(check_module_pair.main(), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

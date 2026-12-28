@@ -335,6 +335,9 @@ step ga10x_firmware_request python3 tools/test_ga10x_firmware_request.py src/nvi
 step ga10x_parity_cleanup python3 tests/vm/test_ga10x_core_parity_cleanup.py
 step gsp_radix3_adapter python3 tests/offline/test_gsp_radix3_adapter.py
 step sleep_buffer_adapter python3 tests/offline/test_sleep_buffer.py
+step nano_timer_adapter python3 tests/offline/test_nano_timer_adapter.py
+step sriov_reveal_adapter python3 tests/offline/test_sriov_reveal.py
+step thread_state_adapter python3 tests/offline/test_thread_state_adapter.py
 step ga10x_cmdq_push python3 tools/test_ga10x_cmdq_push.py src/nvidia/kernel/ga10x_gsp.rs src/nvidia/src/gpu/ga10x_gsp.rs
 secs=15 step test_dev_reload python3 tests/offline/test_dev_loop_and_fw_extractor.py TestDevLoopScripts
 cpus=0 secs=100 skip77_step ac_unplug_helpers bash tests/vm/test_ac_unplug_log_helpers.sh # exit 77 = parts skipped (no user systemd 254, noexec tmp); a syntax error (2) is a FAIL
@@ -345,6 +348,7 @@ needs=kernel_rlibs secs=7 step test_capture_verdict_tools python3 tests/offline/
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
 step connector_edid python3 tests/vm/test_connector_edid.py
 step drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step drm_prime_after_removal python3 tests/vm/test_drm_prime_after_removal.py
 step nvkms_boot_displays python3 tests/vm/test_nvkms_boot_displays.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
