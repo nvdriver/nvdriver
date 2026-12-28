@@ -452,6 +452,9 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 probe = probe.wrapping_add(4);
                 checked += 1;
             }
+            if checked != 4 {
+                return false;
+            }
         }
         true
     }
