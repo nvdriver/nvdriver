@@ -4622,9 +4622,9 @@ Existing entries keep their original numbers.
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
   lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
-- **nvdriver:** `INVALID_ARGUMENT` for a kernel caller too. On Turing and later `0x20800123` also still refuses a
-  count without a list and a list without a count from a kernel caller, because the GSP-RM route answers it before
-  the server and does not know the caller.
+- **nvdriver:** a non-null list above 1 MiB still returns `INVALID_ARGUMENT` for a kernel caller. For
+  unserialized `0x20800123`, the GSP-RM route handles a kernel caller's null list as a count query and checks a non-null
+  list against the actual engine count, as in R580 `subdevice_ctrl_gpu_kernel.c:1278–1304`.
 - **Why:** the plan of the list copy does not know the caller. A plan for a longer list would give a user with a bad
   pointer a copy fault in place of `INVALID_ARGUMENT`.
 - **Stock's likely reason:** not applicable: it trusts kernel callers.
