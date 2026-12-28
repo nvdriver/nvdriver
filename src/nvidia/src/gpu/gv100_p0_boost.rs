@@ -721,7 +721,7 @@ pub struct SavedP0State {
     pub fabric_cap: u16,
     /// A thermal step left one of the four clocks behind, so XBAR, NVD and SYS may not match the GPC clock.
     pub fabric_pending: bool,
-    /// The explicit limit left a reduction pending. A stable tick can only lower followers.
+    /// The explicit limit left a reduction pending. The retry cannot raise any clock.
     pub fabric_retry_lower_only: bool,
 }
 
@@ -1456,7 +1456,7 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     hold_rail: bool,
     delay_us: D,
 ) -> bool {
-    if state.fabric_pending {
+    if state.fabric_pending && !state.fabric_retry_lower_only {
         let low = state.max_gpc_ndiv.min(state.tier.max_gpc_ndiv());
         refresh_thermal_gpc(regs, state, low, state.cur_gpc_ndiv);
     }
@@ -1589,11 +1589,19 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     let (temp_c, next_tier) = read_gv100_thermal_tier(regs, state.tier)?;
     let tier_changed = next_tier != state.tier;
     state.record_thermal_tier(next_tier, false);
-    let next_ndiv = state.max_gpc_ndiv.min(next_tier.max_gpc_ndiv());
+    let thermal_ndiv = state.max_gpc_ndiv.min(next_tier.max_gpc_ndiv());
+    let retry_lower = state.fabric_retry_lower_only;
+    // Keep the last thermal target through a cap-only retry. A lower GPC sample
+    // cannot authorize a raise, and a new recovery waits for the reduction.
+    let next_ndiv = if retry_lower {
+        thermal_ndiv.min(state.cur_gpc_ndiv)
+    } else {
+        thermal_ndiv
+    };
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let skip_pwm = hold_rail || state.cur_vid_duty == next_duty;
     let live = ramp_ndiv(rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ))?;
-    if live < next_ndiv && state.cur_gpc_ndiv == next_ndiv {
+    if live < next_ndiv && state.cur_gpc_ndiv == next_ndiv && !retry_lower {
         // A lower live request alone does not schedule a thermal raise.
         return None;
     }
@@ -1607,20 +1615,23 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         let followed = lower_fabric(regs, next_ndiv, state.fabric_cap, &mut delay_us);
         state.fabric_pending = true;
         // SD-200: a tighter limit can fail after the ordinary descent would have completed.
-        state.fabric_retry_lower_only =
+        state.fabric_retry_lower_only |=
             !followed && fabric_cap_requires_reduction(next_ndiv, state.fabric_cap, [u16::MAX; 3]);
-        if live < next_ndiv || !ramp_single_gpc(regs, live, next_ndiv, &mut delay_us) {
+        if (live < next_ndiv && !retry_lower)
+            || !ramp_single_gpc(regs, live, live.min(next_ndiv), &mut delay_us)
+        {
             refresh_thermal_gpc(regs, state, next_ndiv, live);
             return None;
         }
         state.cur_gpc_ndiv = next_ndiv;
         state.fabric_pending = !followed;
+        state.fabric_retry_lower_only &= !followed;
         if !skip_pwm {
             lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
         }
-    } else if at_target && (!skip_pwm || state.fabric_retry_lower_only) {
-        let followed = lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
-        if state.fabric_retry_lower_only {
+    } else if retry_lower || (at_target && !skip_pwm) {
+        let followed = lower_fabric(regs, next_ndiv, state.fabric_cap, &mut delay_us);
+        if retry_lower {
             state.fabric_pending = !followed;
             state.fabric_retry_lower_only = !followed;
         }
@@ -1670,8 +1681,12 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         state.fabric_pending = false;
         state.fabric_retry_lower_only = false;
     }
+    if next_ndiv < thermal_ndiv {
+        return None;
+    }
     state.tier = next_tier;
-    (tier_changed || live != next_ndiv).then_some((temp_c, ndiv_to_khz(next_ndiv)))
+    (tier_changed || live > next_ndiv || (!retry_lower && live < next_ndiv))
+        .then_some((temp_c, ndiv_to_khz(next_ndiv)))
 }
 
 /// Lowers any GV100 NAFLL domain currently above `saved.orig_ndiv` down to `saved.orig_ndiv`
@@ -4188,6 +4203,7 @@ mod tests {
     fn fabric_follows_the_gpc_clock() {
         // The 1x MHz arithmetic of stock: 1290 -> 1225, 1161, 1199 MHz -> 163, 154, 159.
         assert_eq!(fabric_ndiv_for_gpc(172, u16::MAX), [163, 154, 159]);
+        assert!(!fabric_cap_requires_reduction(74, 74, [u16::MAX; 3]));
         assert_eq!(fabric_ndiv_for_gpc(179, u16::MAX), [169, 161, 166]); // 95 % of the divider would be 170.
         for gpc in MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV {
             let max = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV].map(|max| max.min(gpc));
@@ -4273,9 +4289,14 @@ mod tests {
         struct Readback {
             io: Written,
             reads_until_fault: usize,
+            gpc_sample: Option<u32>,
         }
+        const GPC: u32 = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
         impl RegisterIo for Readback {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if let Some(word) = self.gpc_sample.take_if(|_| offset == GPC) {
+                    return Ok(word);
+                }
                 if offset == NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ && self.reads_until_fault != 0 {
                     self.reads_until_fault -= 1;
                     if self.reads_until_fault == 0 {
@@ -4293,16 +4314,20 @@ mod tests {
         let nvd = NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ;
         let (_, duty) = pwm_for(750_000);
         // Independent faults on hot descent, a cap-only reduction on cool recovery, and a success control.
-        for (cool, refuse, inconsistent, start) in [
-            (false, true, false, 141),
-            (false, false, true, 139),
-            (true, true, false, 163),
-            (false, false, false, 141),
+        for (cool, refuse, inconsistent, start, sample, drift) in [
+            (false, true, false, 141, None, None),
+            (false, false, true, 139, None, None),
+            (true, true, false, 163, None, None),
+            (true, true, false, 163, Some(170), None),
+            (true, true, false, 163, None, Some(170)),
+            (true, true, false, 163, None, Some(171)),
+            (false, false, false, 141, None, None),
         ] {
             for pwm1 in [duty | VID_PWM_TRIGGER, duty] {
                 let mut io = Readback {
                     io: Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0),
                     reads_until_fault: 0,
+                    gpc_sample: None,
                 };
                 let P0BoostStatus::Boosted { mut saved, .. } =
                     boost_gv100_p0_capped(&mut io, 172, 140, false, |_| {})
@@ -4333,30 +4358,54 @@ mod tests {
                     .regs
                     .insert(nvd, (139 << 4) | NAFLL_SW_OVERRIDE_NDIV);
                 io.io.0.regs.insert(VID0_PWM_1, pwm1);
+                let fixed = |ndiv: u32| (ndiv << 4) | NAFLL_SW_OVERRIDE_NDIV;
+                if let Some(ndiv) = drift {
+                    io.io.0.regs.insert(GPC, fixed(ndiv));
+                }
                 if refuse {
                     io.io.1.clear();
+                    io.io.0.fail_read = Some(GPC);
                     assert_eq!(tick(&mut io), (gpc, true));
-                    assert!(io.io.1.iter().all(|&(reg, _)| reg == xbar));
+                    assert!(io.io.1.is_empty());
+                    io.io.0.fail_read = None;
+                    io.gpc_sample = sample.map(fixed);
+                    assert_eq!(tick(&mut io), (gpc, true));
+                    assert_eq!(io.io.1, [(xbar, fixed(if cool { 147 } else { 140 }))]);
                 }
                 io.io.2 = 0;
                 io.io.1.clear();
+                io.gpc_sample = sample.map(fixed);
                 assert_eq!(tick(&mut io), (gpc, false));
                 assert_eq!(
                     requested(&mut io.io.0),
-                    [if inconsistent { 139 } else { 140 }, 139, 140, gpc.into()]
+                    [
+                        if inconsistent { 139 } else { 140 },
+                        139,
+                        140,
+                        drift.unwrap_or(gpc.into()),
+                    ]
                 );
                 assert_eq!(io.io.0.regs[&VID0_PWM_1], pwm1);
-                let writes = if refuse {
-                    if cool {
-                        2
-                    } else {
-                        1
-                    }
+                let reductions = [(xbar, fixed(147)), (xbar, fixed(140))];
+                let writes = if !refuse {
+                    &reductions[2..]
+                } else if cool {
+                    &reductions[..]
                 } else {
-                    0
+                    &reductions[1..]
                 };
-                assert_eq!(io.io.1.len(), writes);
-                assert!(io.io.1.iter().all(|&(reg, _)| reg == xbar));
+                assert_eq!(io.io.1, writes);
+                io.io.1.clear();
+                assert_eq!(tick(&mut io), (gpc, false));
+                assert!(io.io.1.is_empty());
+                if cool {
+                    io.io.0.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+                    assert_eq!(tick(&mut io), (160, false));
+                    io.io.0.regs.insert(THERM_TEMP_C, 50);
+                    io.io.0.regs.insert(VID0_PWM_1, duty);
+                    assert_eq!(tick(&mut io), (172, false));
+                    assert_eq!(requested(&mut io.io.0), [140, 140, 140, 172]);
+                }
             }
         }
     }
