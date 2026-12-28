@@ -2482,12 +2482,19 @@ struct nv_rs_kms_mem_entry {
     struct nv_rs_kms_device *bar1_put_dev;
     unsigned int bar1_deferred_puts;
     bool bar1_put_queued;
+    u32 quarantine_gpu_id;
+    u32 quarantine_h_client;
 };
 static int nv_rs_kms_disowned_lock;
 static int nv_rs_kms_quarantined_lock;
 static struct list_head nv_rs_kms_quarantined_vidmem = {
     &nv_rs_kms_quarantined_vidmem, &nv_rs_kms_quarantined_vidmem
 };
+static bool kms_quarantine_exiting;
+static void *nv_rs_kms_wq;
+static int kms_quarantine_work;
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define queue_delayed_work(wq, w, d) do { (void)(wq); (void)(w); (void)(d); } while (0)
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
     bool rm_disp_ready; bool hw_channels_ready;
@@ -3141,8 +3148,13 @@ static int nv_rs_gem_zap_mappings_bounded(struct drm_gem_object *obj,
     nv_rs_gem_zap_mappings(obj);
     return 0;
 }
-static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem) {
+static int nv_rs_gem_unmap_bar1_wc_until(struct nv_rs_gem_object *nv_gem,
+                                         bool has_deadline,
+                                         unsigned long deadline) {
     (void)nv_gem;
+    (void)has_deadline;
+    (void)deadline;
+    return 0;
 }
 static struct dma_buf *drm_gem_prime_export(struct drm_gem_object *obj, int flags) {
     (void)obj; (void)flags;

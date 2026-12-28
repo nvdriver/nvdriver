@@ -143,6 +143,7 @@ struct nv_rs_dmabuf_removal {
  * (nv_rs_dmabuf_drop_pdev_pins(), which never waits), and once the device is gone end the
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
+void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *pdev);
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
 /* Whether an export of any GPU exists. */
 bool nv_rs_dmabuf_any_live(void);
@@ -168,6 +169,7 @@ int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *pdev, unsigned long deadli
 void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev);
 int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long deadline);
 void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev);
+void nv_rs_dmabuf_restore_unblocked_pdev(struct pci_dev *pdev);
 void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long deadline,
                                        u64 expected_pm_gen);
 void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev);

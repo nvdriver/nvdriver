@@ -850,6 +850,8 @@ struct nv_rs_kms_mem_entry {
 	struct nv_rs_kms_device *bar1_put_dev;
 	unsigned int bar1_deferred_puts;
 	bool bar1_put_queued;
+	u32 quarantine_gpu_id;
+	u32 quarantine_h_client;
 };
 
 static DEFINE_SPINLOCK(nv_rs_kms_disowned_lock);
@@ -3692,6 +3694,95 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 
 static DEFINE_SPINLOCK(nv_rs_kms_quarantined_lock);
 static LIST_HEAD(nv_rs_kms_quarantined_vidmem);
+static bool kms_quarantine_exiting;
+static void kms_quarantine_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(kms_quarantine_work, kms_quarantine_work_fn);
+
+static void kms_quarantine_reclaim_one_drained(struct nv_rs_kms_mem_entry *entry)
+{
+	void __iomem *kmap_io = NULL;
+
+	mutex_lock(&entry->mem.bar1_lock);
+	if (entry->mem.kmap_addr) {
+		kmap_io = (void __iomem __force *)entry->mem.kmap_addr;
+		entry->mem.kmap_addr = NULL;
+	}
+	mutex_unlock(&entry->mem.bar1_lock);
+	if (kmap_io)
+		iounmap(kmap_io);
+	if (entry->quarantine_gpu_id && entry->mem.bar1_cookie) {
+		nv_rs_modeset_bar1_unmap(entry->quarantine_gpu_id, entry->mem.bar1_cookie);
+		entry->mem.bar1_cookie = 0;
+		entry->mem.bar1_phys = 0;
+	}
+	if (entry->quarantine_h_client) {
+		u32 h_ctx = entry->mem.rm_ctxdma_handle ?
+			    entry->mem.rm_ctxdma_handle :
+			    entry->unconfirmed_ctxdma_handle;
+
+		if (h_ctx && kms_rm_free_confirmed(entry->quarantine_h_client,
+						   NV_KMS_H_DEVICE, h_ctx)) {
+			entry->mem.rm_ctxdma_handle = 0;
+			entry->unconfirmed_ctxdma_handle = 0;
+		}
+		if (entry->mem.rm_mem_handle &&
+		    kms_rm_free_confirmed(entry->quarantine_h_client,
+					  NV_KMS_H_DEVICE,
+					  entry->mem.rm_mem_handle)) {
+			entry->mem.rm_mem_handle = 0;
+		}
+	}
+	if (entry->quarantine_gpu_id && entry->mem.vram_token &&
+	    !entry->mem.rm_mem_handle && !entry->mem.rm_ctxdma_handle &&
+	    !entry->unconfirmed_ctxdma_handle) {
+		nv_rs_modeset_vram_free(entry->quarantine_gpu_id, entry->mem.vram_token);
+		entry->mem.vram_token = 0;
+	}
+}
+
+static void kms_quarantine_work_fn(struct work_struct *work)
+{
+	LIST_HEAD(pending);
+	LIST_HEAD(still_busy);
+	struct nv_rs_kms_mem_entry *entry, *tmp;
+	unsigned long flags;
+	bool requeue = false;
+
+	(void)work;
+	spin_lock_irqsave(&nv_rs_kms_quarantined_lock, flags);
+	list_splice_init(&nv_rs_kms_quarantined_vidmem, &pending);
+	spin_unlock_irqrestore(&nv_rs_kms_quarantined_lock, flags);
+
+	list_for_each_entry_safe(entry, tmp, &pending, link) {
+		list_del_init(&entry->link);
+		if (!entry->mem.bar1_phys || entry->mem.bar1_zap_done ||
+		    kms_zap_mem_bar1_revokers_until(&entry->mem, jiffies + HZ,
+						    true) == 0) {
+			entry->mem.bar1_zap_done = true;
+			entry->mem.bar1_drain_failed = false;
+			kms_quarantine_reclaim_one_drained(entry);
+			if (!entry->mem.bar1_cookie && !entry->mem.rm_mem_handle &&
+			    !entry->mem.rm_ctxdma_handle &&
+			    !entry->unconfirmed_ctxdma_handle &&
+			    !entry->mem.vram_token) {
+				kms_destroy_mem_entry_sync(entry);
+				kfree(entry);
+				continue;
+			}
+		}
+		list_add_tail(&entry->link, &still_busy);
+	}
+
+	if (!list_empty(&still_busy)) {
+		spin_lock_irqsave(&nv_rs_kms_quarantined_lock, flags);
+		list_splice_tail(&still_busy, &nv_rs_kms_quarantined_vidmem);
+		requeue = !kms_quarantine_exiting && nv_rs_kms_wq != NULL;
+		if (requeue)
+			queue_delayed_work(nv_rs_kms_wq, &kms_quarantine_work,
+					   msecs_to_jiffies(1000));
+		spin_unlock_irqrestore(&nv_rs_kms_quarantined_lock, flags);
+	}
+}
 
 static void kms_quarantined_vidmem_free_all(void)
 {
@@ -3699,14 +3790,26 @@ static void kms_quarantined_vidmem_free_all(void)
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	unsigned long flags;
 
-	/* At module exit all DRM/NVKMS consumers are gone, so reclaim any
-	 * quarantined vidmem descriptors instead of abandoning the list head. */
+	/* At module exit all DRM/NVKMS consumers are gone; attempt a final drain
+	 * before reclaiming descriptors, and warn if a backing remained undrained. */
 	spin_lock_irqsave(&nv_rs_kms_quarantined_lock, flags);
 	list_splice_init(&nv_rs_kms_quarantined_vidmem, &reclaim);
 	spin_unlock_irqrestore(&nv_rs_kms_quarantined_lock, flags);
 
 	list_for_each_entry_safe(entry, tmp, &reclaim, link) {
 		list_del_init(&entry->link);
+		if (entry->mem.bar1_phys && !entry->mem.bar1_zap_done &&
+		    kms_zap_mem_bar1_revokers_until(&entry->mem,
+						    jiffies + 2 * HZ,
+						    true) == 0) {
+			entry->mem.bar1_zap_done = true;
+			entry->mem.bar1_drain_failed = false;
+		}
+		if (entry->mem.bar1_zap_done || !entry->mem.bar1_phys)
+			kms_quarantine_reclaim_one_drained(entry);
+		else
+			pr_err("nvidia_rs_modeset: unloading with undrained quarantined BAR1/VRAM handle 0x%llx on GPU 0x%08x\n",
+			       entry->mem.handle_id, entry->quarantine_gpu_id);
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 	}
@@ -3763,8 +3866,13 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			 * its BAR1 window is still live. */
 			pr_err("nvidia_rs_modeset: retaining undrained BAR1/VRAM backing for handle 0x%llx on GPU 0x%08x\n",
 			       entry->mem.handle_id, dev ? dev->gpu_id : 0U);
+			entry->quarantine_gpu_id = dev ? dev->gpu_id : 0U;
+			entry->quarantine_h_client = dev ? dev->h_client : 0U;
 			spin_lock_irqsave(&nv_rs_kms_quarantined_lock, qflags);
 			list_add_tail(&entry->link, &nv_rs_kms_quarantined_vidmem);
+			if (!kms_quarantine_exiting && nv_rs_kms_wq)
+				queue_delayed_work(nv_rs_kms_wq, &kms_quarantine_work,
+						   msecs_to_jiffies(250));
 			spin_unlock_irqrestore(&nv_rs_kms_quarantined_lock, qflags);
 		}
 		return;
@@ -13486,7 +13594,10 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
 static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 						 const struct nv_rs_nvkms_mode_timing *mt)
 {
-	u64 pclk_hz = (u64)mt->pixel_clock_khz * 1000ULL;
+	/* R580 stores pclk in 10 kHz units after computing refresh from
+	 * the 1 kHz clock (DisplayID Type VII). */
+	u64 pclk_hz = (u64)((mt->pixel_clock_khz + 5u) / 10u) * 10000ULL;
+	u32 refresh_mhz = mt->refresh_mhz;
 	u16 hv = (u16)mt->hdisplay;
 	u16 hss = (u16)mt->hsync_start;
 	u16 hse = (u16)mt->hsync_end;
@@ -13495,10 +13606,23 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	u16 vss = (u16)mt->vsync_start;
 	u16 vse = (u16)mt->vsync_end;
 	u16 vt = (u16)mt->vtotal;
+	u8 interlaced = (mt->flags & 0x10u) ? 1u : 0u;
 
+	/* R580 NVT_TIMINGtoNvModeTimings doubles the whole lines per field.
+	 * Keep the half-lines in the timing used for refresh calculations. */
+	if (interlaced)
+		vt &= ~1u;
+	/* IsEdid640x480_60_NVT_TIMING restores the precise VGA clock. */
+	if (pclk_hz == 25180000ULL && (mt->flags & 0x1fu) == 0x0au &&
+	    hv == 640 && hss == 656 && hse == 752 && ht == 800 &&
+	    vv == 480 && vss == 490 && vse == 492 && vt == 525 &&
+	    (refresh_mhz == 60000u || refresh_mhz == 59940u)) {
+		pclk_hz = 25175000ULL;
+		refresh_mhz = 59940u;
+	}
 	memset(dst, 0, 48);
 	memcpy(dst + 0u, &pclk_hz, 8);
-	memcpy(dst + 8u, &mt->refresh_mhz, 4);
+	memcpy(dst + 8u, &refresh_mhz, 4);
 	memcpy(dst + 12u, &hv, 2);
 	memcpy(dst + 14u, &hss, 2);
 	memcpy(dst + 16u, &hse, 2);
@@ -13508,7 +13632,7 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	memcpy(dst + 26u, &vse, 2);
 	memcpy(dst + 28u, &vt, 2);
 	memcpy(dst + 30u, mt->image_size_mm, sizeof(mt->image_size_mm));
-	dst[34] = (mt->flags & 0x10u) ? 1u : 0u; /* interlaced */
+	dst[34] = interlaced;
 	dst[36] = (mt->flags & 0x01u) ? 1u : 0u; /* hSyncPos */
 	dst[37] = (mt->flags & 0x02u) ? 1u : 0u; /* hSyncNeg */
 	dst[38] = (mt->flags & 0x04u) ? 1u : 0u; /* vSyncPos */
@@ -16084,6 +16208,14 @@ static void __exit nv_rs_modeset_exit(void)
 		nv_rs_modeset_compat_registered = false;
 	}
 	misc_deregister(&nv_rs_modeset_misc);
+	{
+		unsigned long qflags;
+
+		spin_lock_irqsave(&nv_rs_kms_quarantined_lock, qflags);
+		kms_quarantine_exiting = true;
+		spin_unlock_irqrestore(&nv_rs_kms_quarantined_lock, qflags);
+	}
+	cancel_delayed_work_sync(&kms_quarantine_work);
 	if (nv_rs_kms_wq) {
 		destroy_workqueue(nv_rs_kms_wq);
 		nv_rs_kms_wq = NULL;

@@ -728,20 +728,31 @@ static void nv_rs_gem_zap_mappings(struct drm_gem_object *obj)
 			    obj->size, 1);
 }
 
+static bool nv_rs_drm_mutex_lock_until(struct mutex *lock, bool has_deadline,
+				       unsigned long deadline);
+
 /* Ends the write-combined registration of the object's BAR1 range (nv_rs_gem_mmap). */
-static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
+static int nv_rs_gem_unmap_bar1_wc_until(struct nv_rs_gem_object *nv_gem,
+					 bool has_deadline, unsigned long deadline)
 {
 	struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 	void __iomem *io;
 
 	if (!mem)
-		return;
-	mutex_lock(&mem->bar1_lock);
+		return 0;
+	if (!nv_rs_drm_mutex_lock_until(&mem->bar1_lock, has_deadline, deadline))
+		return -EBUSY;
 	io = nv_gem->bar1_wc;
 	nv_gem->bar1_wc = NULL;
 	mutex_unlock(&mem->bar1_lock);
 	if (io)
 		iounmap(io);
+	return 0;
+}
+
+static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
+{
+	(void)nv_rs_gem_unmap_bar1_wc_until(nv_gem, false, 0);
 }
 
 /* Run unmap_mapping_range() off the AER thread so i_mmap rwsem contention
@@ -1079,19 +1090,28 @@ static int nv_rs_gem_restore_bar1(struct nv_rs_kms_bar1_revoker *rev,
 	return 0;
 }
 
-static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem)
+static int nv_rs_prime_fence_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
+					      bool has_deadline,
+					      unsigned long deadline)
 {
 	struct nv_rs_kms_memory *mem = nv_gem ? nv_gem->kms_mem : NULL;
 	void __iomem *io;
 
 	if (!mem)
-		return;
-	mutex_lock(&mem->bar1_lock);
+		return 0;
+	if (!nv_rs_drm_mutex_lock_until(&mem->bar1_lock, has_deadline, deadline))
+		return -EBUSY;
 	io = nv_gem->prime_bar1_io;
 	nv_gem->prime_bar1_io = NULL;
 	mutex_unlock(&mem->bar1_lock);
 	if (io)
 		iounmap(io);
+	return 0;
+}
+
+static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem)
+{
+	(void)nv_rs_prime_fence_unmap_bar1_until(nv_gem, false, 0);
 }
 
 static int nv_rs_prime_fence_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
@@ -1100,9 +1120,8 @@ static int nv_rs_prime_fence_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
 	struct nv_rs_gem_object *nv_gem =
 		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
 
-	(void)deadline;
 	if (permanent)
-		nv_rs_prime_fence_unmap_bar1(nv_gem);
+		return nv_rs_prime_fence_unmap_bar1_until(nv_gem, true, deadline);
 	return 0;
 }
 
@@ -1113,10 +1132,9 @@ static int nv_rs_prime_fence_commit_bar1(struct nv_rs_kms_bar1_revoker *rev,
 	struct nv_rs_gem_object *nv_gem =
 		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
 
-	(void)has_deadline;
-	(void)deadline;
 	if (permanent)
-		nv_rs_prime_fence_unmap_bar1(nv_gem);
+		return nv_rs_prime_fence_unmap_bar1_until(nv_gem, has_deadline,
+							  deadline);
 	return 0;
 }
 
@@ -1138,7 +1156,9 @@ static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 
 	if (!nv_gem || !nv_gem->is_fbdev_client)
 		return 0;
-	mutex_lock(&nv_gem->fbdev_vmap_lock);
+	if (!nv_rs_drm_mutex_lock_until(&nv_gem->fbdev_vmap_lock, has_deadline,
+					deadline))
+		return -EBUSY;
 	nv_gem->fbdev_vmap_revoked = true;
 	mutex_unlock(&nv_gem->fbdev_vmap_lock);
 
@@ -1153,16 +1173,20 @@ static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 			if (!permanent) {
 				struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
-				mutex_lock(&nv_gem->fbdev_vmap_lock);
-				if (mem) {
-					mutex_lock(&mem->bar1_lock);
-					if (!mem->bar1_revoked)
+				if (nv_rs_drm_mutex_lock_until(&nv_gem->fbdev_vmap_lock,
+							       true, deadline)) {
+					if (mem) {
+						if (nv_rs_drm_mutex_lock_until(&mem->bar1_lock,
+									       true, deadline)) {
+							if (!mem->bar1_revoked && !mem->bar1_suspended)
+								nv_gem->fbdev_vmap_revoked = false;
+							mutex_unlock(&mem->bar1_lock);
+						}
+					} else {
 						nv_gem->fbdev_vmap_revoked = false;
-					mutex_unlock(&mem->bar1_lock);
-				} else {
-					nv_gem->fbdev_vmap_revoked = false;
+					}
+					mutex_unlock(&nv_gem->fbdev_vmap_lock);
 				}
-				mutex_unlock(&nv_gem->fbdev_vmap_lock);
 			}
 			return -EBUSY;
 		}
@@ -1170,7 +1194,9 @@ static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 		wait_event(nv_rs_fbdev_vmap_wq, nv_rs_fbdev_vmap_is_idle(nv_gem));
 	}
 
-	mutex_lock(&nv_gem->fbdev_vmap_lock);
+	if (!nv_rs_drm_mutex_lock_until(&nv_gem->fbdev_vmap_lock, has_deadline,
+					deadline))
+		return -EBUSY;
 	io = nv_gem->fbdev_bar1_io;
 	nv_gem->fbdev_bar1_io = NULL;
 	mutex_unlock(&nv_gem->fbdev_vmap_lock);
@@ -1194,7 +1220,8 @@ static int nv_rs_fbdev_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
 		return 0;
 	if (nv_rs_gem_zap_mappings_bounded(&nv_gem->base, deadline))
 		return -EBUSY;
-	nv_rs_gem_unmap_bar1_wc(nv_gem);
+	if (nv_rs_gem_unmap_bar1_wc_until(nv_gem, true, deadline))
+		return -EBUSY;
 	return nv_rs_fbdev_unmap_bar1_until(nv_gem, true, true, deadline);
 }
 
@@ -1211,8 +1238,9 @@ static int nv_rs_fbdev_commit_bar1(struct nv_rs_kms_bar1_revoker *rev,
 	} else {
 		nv_rs_gem_zap_mappings(&nv_gem->base);
 	}
-	if (permanent)
-		nv_rs_gem_unmap_bar1_wc(nv_gem);
+	if (permanent && nv_rs_gem_unmap_bar1_wc_until(nv_gem, has_deadline,
+						       deadline))
+		return -EBUSY;
 	return nv_rs_fbdev_unmap_bar1_until(nv_gem, permanent, has_deadline,
 					    deadline);
 }
@@ -1519,7 +1547,7 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 				return -ENODEV;
 			}
 			mutex_lock(&mem->bar1_lock);
-			if (mem->bar1_revoked || !mem->bar1_phys) {
+			if (mem->bar1_revoked || mem->bar1_suspended || !mem->bar1_phys) {
 				mutex_unlock(&mem->bar1_lock);
 				mutex_unlock(&nv_gem->fbdev_vmap_lock);
 				return -ENODEV;
@@ -2190,15 +2218,28 @@ static int nv_rs_vidmem_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struc
 		return -ENODEV;
 	}
 	mem_size = mem->size;
-	nv_rs_kms_exit(idx);
 	/* Shared mappings only: a private mapping may allow COW, which
 	 * vmf_insert_pfn() rejects with BUG(). */
-	if (!(vma->vm_flags & VM_SHARED))
+	if (!(vma->vm_flags & VM_SHARED)) {
+		nv_rs_kms_exit(idx);
 		return -EINVAL;
+	}
 	req_off = (u64)vma->vm_pgoff << PAGE_SHIFT;
 	req_len = (u64)(vma->vm_end - vma->vm_start);
-	if (req_len == 0 || req_off >= mem_size || req_len > mem_size - req_off)
+	if (req_len == 0 || req_off >= mem_size || req_len > mem_size - req_off) {
+		nv_rs_kms_exit(idx);
 		return -EINVAL;
+	}
+	/* On x86 vmf_insert_pfn() takes the memory type registered for the range, not
+	 * vm_page_prot; mirror nv_rs_gem_mmap() so PRIME CPU writes are write-combined. */
+	mutex_lock(&mem->bar1_lock);
+	if (!nv_gem->bar1_wc && !mem->bar1_revoked && !mem->bar1_suspended && mem->bar1_phys) {
+		nv_gem->bar1_wc = ioremap_wc(mem->bar1_phys, mem->size);
+		if (!nv_gem->bar1_wc)
+			pr_warn_ratelimited("nvidia_rs_drm: no write-combined BAR1 mapping, framebuffer writes will be slow\n");
+	}
+	mutex_unlock(&mem->bar1_lock);
+	nv_rs_kms_exit(idx);
 
 	/* Map with node-relative vma->vm_pgoff so unmap_mapping_range() in
 	 * nv_rs_gem_revoke_bar1 (on shared GEM inode mapping) zaps every PTE,
@@ -5380,15 +5421,24 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		return 0;
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
-	/* A commit takes the cursor image from NVKMS memory only and would show no cursor for an import. Stock refuses
-	 * it too (nvidia-drm-crtc.c:299-302). */
-	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    nv_rs_has_window(to_nv_drm_dev(plane->dev)) &&
-	    to_nv_fb(new_state->fb)->nv_gem->kind != NV_RS_GEM_NVKMS)
-		return -EINVAL;
-	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
-	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
-		return -EINVAL;
+	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+		const struct drm_framebuffer *fb = new_state->fb;
+		const struct nv_rs_gem_object *gem = to_nv_fb(new_state->fb)->nv_gem;
+		u32 w = fb->width;
+
+		if (new_state->crtc_w > 256 || new_state->crtc_h > 256)
+			return -EINVAL;
+		if (nv_rs_has_window(to_nv_drm_dev(plane->dev))) {
+			/* The cursor uses the whole NVKMS image. R580
+			 * nvEvoGetHeadSetControlCursorValueC3 requires a square
+			 * hardware size and 256-byte rows even for 32x32. */
+			if (gem->kind != NV_RS_GEM_NVKMS || w != fb->height ||
+			    (w != 32 && w != 64 && w != 128 && w != 256) ||
+			    new_state->crtc_w != w || new_state->crtc_h != w ||
+			    gem->base.size < (w == 32 ? 8192 : w * w * 4))
+				return -EINVAL;
+		}
+	}
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
 		if (!nv_rs_pitch_aligned_64b(new_state->fb->pitches[0]))
 			return -EINVAL;

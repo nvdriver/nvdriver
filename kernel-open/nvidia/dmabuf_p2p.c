@@ -1867,6 +1867,13 @@ void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal 
     nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_ALL, 0);
 }
 
+void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *pdev)
+{
+    if (!pdev)
+        return;
+    nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_ALL, 0);
+}
+
 void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev)
 {
     if (!pdev)
@@ -2484,6 +2491,7 @@ struct nv_rs_dmabuf_inv_work {
     struct nv_rs_dmabuf_priv *priv;
     bool permanent;
     bool aborted;
+    bool needs_rerun;
 };
 
 static void nv_rs_dmabuf_inv_free(struct kref *ref)
@@ -2499,6 +2507,7 @@ static void nv_rs_dmabuf_inv_work_fn(struct work_struct *work)
     bool locked, permanent_seen = false;
 
 retry:
+    WRITE_ONCE(iw->needs_rerun, false);
     locked = false;
     while (!READ_ONCE(nv_rs_dmabuf_aer_exiting)) {
         if (!READ_ONCE(iw->permanent) && iw->priv &&
@@ -2535,9 +2544,10 @@ retry:
         }
         /* Clear pending_inv before releasing dmabuf->resv so any later quiesce
          * after restore + re-map creates fresh work rather than reusing this
-         * completed decision. */
+         * completed decision, and re-run if another caller attached mid-flight. */
         spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
-        if (READ_ONCE(iw->permanent) && !permanent_seen &&
+        if ((READ_ONCE(iw->needs_rerun) ||
+             (READ_ONCE(iw->permanent) && !permanent_seen)) &&
             !READ_ONCE(nv_rs_dmabuf_aer_exiting)) {
             spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
             dma_resv_unlock(iw->dmabuf->resv);
@@ -2549,7 +2559,8 @@ retry:
         dma_resv_unlock(iw->dmabuf->resv);
     } else {
         spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
-        if (READ_ONCE(iw->permanent) && !READ_ONCE(nv_rs_dmabuf_aer_exiting)) {
+        if ((READ_ONCE(iw->needs_rerun) || READ_ONCE(iw->permanent)) &&
+            !READ_ONCE(nv_rs_dmabuf_aer_exiting)) {
             spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
             goto retry;
         }
@@ -2587,6 +2598,7 @@ static int nv_rs_dmabuf_invalidate_bounded(struct dma_buf *dmabuf,
         iw = priv->pending_inv;
         if (permanent)
             WRITE_ONCE(iw->permanent, true);
+        WRITE_ONCE(iw->needs_rerun, true);
         kref_get(&iw->ref);
     }
     spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
@@ -2613,6 +2625,7 @@ static int nv_rs_dmabuf_invalidate_bounded(struct dma_buf *dmabuf,
             iw = priv->pending_inv;
             if (permanent)
                 WRITE_ONCE(iw->permanent, true);
+            WRITE_ONCE(iw->needs_rerun, true);
             kref_get(&iw->ref);
             spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
             kfree(cand);
@@ -2977,6 +2990,11 @@ void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev)
     nv_rs_dmabuf_restore_reason(pdev, NV_RS_DMABUF_BLOCK_PM);
 }
 
+void nv_rs_dmabuf_restore_unblocked_pdev(struct pci_dev *pdev)
+{
+    nv_rs_dmabuf_restore_reason(pdev, 0);
+}
+
 void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long deadline,
                                        u64 expected_pm_gen)
 {
@@ -3288,7 +3306,18 @@ int nv_rs_dmabuf_ext_revoke_bar1(struct nv_rs_dmabuf_priv *priv,
             pr_warn("nvidia_rs: dma-buf bar1 revoke: timed out waiting for %u importer mapping(s)\n",
                     READ_ONCE(priv->mapped));
         fences_done = (fence_rc > 0) || (nv_rs_dmabuf_resv_wait(dmabuf, 0) > 0);
-        if (READ_ONCE(priv->mapped) > 0 || !fences_done)
+        if (READ_ONCE(priv->mapped) > 0 || !fences_done) {
+            ret = -EBUSY;
+        } else if (nv_rs_dmabuf_mutex_lock_until(&priv->lock, deadline)) {
+            if (!priv->mapped)
+                priv->peer_mapped = false;
+            mutex_unlock(&priv->lock);
+        }
+    } else if (!priv && dmabuf->resv) {
+        unsigned long rem = nv_rs_dmabuf_rem_jiffies(deadline, 5 * HZ);
+        long fence_rc = nv_rs_dmabuf_resv_wait(dmabuf, (long)rem);
+
+        if (fence_rc == 0 && nv_rs_dmabuf_resv_wait(dmabuf, 0) <= 0)
             ret = -EBUSY;
     }
     return ret;

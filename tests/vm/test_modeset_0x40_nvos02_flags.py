@@ -219,12 +219,19 @@ struct nv_rs_kms_mem_entry {
     struct nv_rs_kms_device *bar1_put_dev;
     unsigned int bar1_deferred_puts;
     bool bar1_put_queued;
+    u32 quarantine_gpu_id;
+    u32 quarantine_h_client;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
 static spinlock_t nv_rs_kms_quarantined_lock;
 static struct list_head nv_rs_kms_quarantined_vidmem = {
     &nv_rs_kms_quarantined_vidmem, &nv_rs_kms_quarantined_vidmem
 };
+static bool kms_quarantine_exiting;
+static void *nv_rs_kms_wq;
+static int kms_quarantine_work;
+#define msecs_to_jiffies(ms) ((unsigned long)(ms))
+#define queue_delayed_work(wq, w, d) do { (void)(wq); (void)(w); (void)(d); } while (0)
 static unsigned long jiffies = 0;
 #define HZ 250UL
 #define pr_err(...) do { } while (0)

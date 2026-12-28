@@ -91,7 +91,18 @@ static bool nv_rs_mutex_lock_until(struct mutex *m, unsigned long deadline)
     return true;
 }
 
-static void nv_rs_rmapi_revoke_userd_locked(struct nv_rs_rmapi_file *f) { (void)f; }
+static int nv_rs_rmapi_revoke_userd_locked_until(struct nv_rs_rmapi_file *f,
+                                                 bool has_deadline,
+                                                 unsigned long deadline,
+                                                 bool *userd_locked)
+{
+    (void)f;
+    (void)has_deadline;
+    (void)deadline;
+    if (userd_locked)
+        *userd_locked = true;
+    return 0;
+}
 
 static int nv_rs_rmapi_revoke_dyn_bar1_matching_locked_until(bool check_gen, u32 gpu_id, u64 gen,
                                                              bool has_slot, int slot, u32 target_gen,
@@ -111,6 +122,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_matching_locked_until(bool check_gen, u32
 static struct pci_dev *pci_dev_get(struct pci_dev *pdev) { return pdev; }
 static void pci_dev_put(struct pci_dev *pdev) { (void)pdev; }
 static void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev) { (void)pdev; revoke_dyn_calls++; }
+static void nv_rs_dmabuf_revoke_all_pdev(struct pci_dev *pdev) { (void)pdev; revoke_dyn_calls++; }
 static void nv_rs_dmabuf_flush_unpins(void) {}
 
 static int nv_rs_notify_modeset_bar1_op_until(u32 gpu_id, u32 op,

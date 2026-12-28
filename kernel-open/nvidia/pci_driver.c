@@ -66,6 +66,7 @@ extern bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+static void nv_rs_pm_queue_modeset_resume(u32 gpu_id);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -744,7 +745,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
                                                  nv_rs_gpu_owner_runtime_active(owner),
                                                  rmapi_pm_gen, rmapi_runtime_seq);
             nv_rs_gpu_pm_suspend_rollback(gpu);
-            nv_rs_modeset_notify_resume(gpu_id);
+            nv_rs_pm_queue_modeset_resume(gpu_id);
             if (diagnostic_locked)
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
             return -EBUSY;
@@ -759,7 +760,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
                      gpu_id, error);
             nv_rs_pm_revoke_lost_bus_master(pdev, owner, gpu_id);
             nv_rs_gpu_pm_suspend_rollback(gpu);
-            nv_rs_modeset_notify_resume(gpu_id);
+            nv_rs_pm_queue_modeset_resume(gpu_id);
             if (diagnostic_locked)
                 nv_rs_gpu_owner_unlock_diagnostic_open(owner);
             return -EBUSY;
@@ -1127,6 +1128,56 @@ static int nv_rs_pm_resume_saved(struct device *dev, struct pci_dev *pdev, struc
 static void nv_rs_pm_restart_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(nv_rs_pm_restart_work, nv_rs_pm_restart_fn);
 
+static DEFINE_SPINLOCK(nv_rs_pm_resume_lock);
+#define NV_RS_PM_RESUME_SLOTS 32U
+static u32 nv_rs_pm_resume_gpus[NV_RS_PM_RESUME_SLOTS];
+static unsigned int nv_rs_pm_resume_count;
+static void nv_rs_pm_resume_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_pm_resume_work, nv_rs_pm_resume_work_fn);
+
+static void nv_rs_pm_resume_work_fn(struct work_struct *work)
+{
+    unsigned long flags;
+    u32 gpus[NV_RS_PM_RESUME_SLOTS];
+    unsigned int i, n;
+
+    (void)work;
+    spin_lock_irqsave(&nv_rs_pm_resume_lock, flags);
+    n = nv_rs_pm_resume_count;
+    for (i = 0; i < n; i++)
+        gpus[i] = nv_rs_pm_resume_gpus[i];
+    nv_rs_pm_resume_count = 0;
+    spin_unlock_irqrestore(&nv_rs_pm_resume_lock, flags);
+    for (i = 0; i < n; i++)
+        nv_rs_modeset_notify_resume(gpus[i]);
+}
+
+static void nv_rs_pm_queue_modeset_resume(u32 gpu_id)
+{
+    unsigned long flags;
+    unsigned int i;
+    bool present = false, queued = false;
+
+    spin_lock_irqsave(&nv_rs_pm_resume_lock, flags);
+    for (i = 0; i < nv_rs_pm_resume_count; i++) {
+        if (nv_rs_pm_resume_gpus[i] == gpu_id) {
+            present = true;
+            break;
+        }
+    }
+    if (!present && nv_rs_pm_resume_count < NV_RS_PM_RESUME_SLOTS) {
+        nv_rs_pm_resume_gpus[nv_rs_pm_resume_count++] = gpu_id;
+        queued = true;
+    } else if (present) {
+        queued = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_pm_resume_lock, flags);
+    if (queued)
+        queue_work(system_freezable_wq, &nv_rs_pm_resume_work);
+    else
+        pr_warn("nvidia_rs: modeset resume rollback queue full (gpu_id=0x%08x)\n", gpu_id);
+}
+
 static void nv_rs_pm_restart_later(void)
 {
     queue_delayed_work(system_freezable_wq, &nv_rs_pm_restart_work, msecs_to_jiffies(5000));
@@ -1269,8 +1320,10 @@ static int nv_rs_pm_notify(struct notifier_block *block, unsigned long event, vo
 
     (void)block;
     (void)data;
-    if (prepare)
+    if (prepare) {
         cancel_delayed_work_sync(&nv_rs_pm_restart_work);
+        cancel_work_sync(&nv_rs_pm_resume_work);
+    }
     else if (event != PM_POST_SUSPEND && event != PM_POST_HIBERNATION)
         return NOTIFY_DONE;
     error = driver_for_each_device(&nv_rs_driver.driver, NULL, prepare ? &nv_rs_driver : NULL, nv_rs_pm_quiesce);
@@ -2041,6 +2094,7 @@ void nv_rs_pci_driver_unregister(void)
 #ifdef CONFIG_PM
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
     cancel_delayed_work_sync(&nv_rs_pm_restart_work);
+    cancel_work_sync(&nv_rs_pm_resume_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();

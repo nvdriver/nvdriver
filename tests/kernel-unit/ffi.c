@@ -451,6 +451,9 @@ void nv_rs_test_pci_gpu_id_set(u32 gpu_id) { test_pci_gpu_id = gpu_id; }
 u32 nv_rs_pci_gpu_id(void *) { return test_pci_gpu_id; }
 int nv_rs_rmapi_revoke_runtime_userd(u32, bool) { return 0; }
 int nv_rs_rmapi_quiesce_runtime_bar1(u32) { return 0; }
+int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32, u64 *out_seq) { if (out_seq) *out_seq = 0; return 0; }
+void nv_rs_rmapi_runtime_userd_ready_seq(u32, u64) {}
+void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32, u64) {}
 u64 nv_rs_rmapi_commit_runtime_bar1(u32) { return 0; }
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32) {}
 void nv_rs_rmapi_schedule_revoke_lost(u32) {}
