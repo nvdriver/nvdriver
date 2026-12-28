@@ -1246,7 +1246,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 } else if (reveal_target <= 0) {
                     /* Stock 580.178.04 nv_resize_pcie_bars() never makes BAR1 smaller than the
                      * firmware did. Only a GA10x PF opted in through sriov_bdfs, whose SR-IOV
-                     * capability is hidden until then, trades BAR1 for VF BAR space. */
+                     * capability is hidden until then, trades BAR1 for VF BAR space
+                     * (stock divergence SD-3860). */
                     dev_info(&pdev->dev,
                              "nvidia_rs: SR-IOV VF BARs not all assigned; keeping firmware BAR1 size\n");
                 } else if (had_bar1 &&
