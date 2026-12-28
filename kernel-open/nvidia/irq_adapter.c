@@ -5,6 +5,7 @@
 #else
 #include <linux/pci.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
 #include <linux/kthread.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -84,10 +85,16 @@ static irqreturn_t nv_rs_irq_top(int number, void *cookie)
         NV_RS_IRQ_BUMP(nv_rs_irq_none, v->index);
         return IRQ_NONE;
     }
-    /* Serialize vectors, including forced IRQ threads on PREEMPT_RT.  The accounting below
-     * stays outside the lock: it is per-vector and atomic, and the vblank provenance is what
-     * tells a display session that never raised DISP from one whose top half dropped it. */
+    /* Serialize vectors, including forced IRQ threads on PREEMPT_RT / threadirqs.  Recheck
+     * armed inside the serialization boundary so nv_rs_irq_quiesce_hardirq_lost() drains any
+     * in-flight primary callback (hardirq or forced thread) without waiting on the secondary
+     * thread.  The accounting below stays outside the lock: it is per-vector and atomic. */
     spin_lock_irqsave(&owner->top_lock, flags);
+    if (!READ_ONCE(owner->armed) || nv_rs_pci_is_removed(owner->pci)) {
+        spin_unlock_irqrestore(&owner->top_lock, flags);
+        NV_RS_IRQ_BUMP(nv_rs_irq_none, v->index);
+        return IRQ_NONE;
+    }
     result = owner->ops.top(owner->context, v->index);
     spin_unlock_irqrestore(&owner->top_lock, flags);
     if (result == NV_RS_IRQ_HANDLED) {
@@ -113,9 +120,16 @@ static void nv_rs_irq_bh_work(struct kthread_work *work)
 {
     struct nv_rs_irq_vector *v = container_of(work, struct nv_rs_irq_vector, bh_work);
     struct nv_rs_irq *owner = v->owner;
+    struct irq_data *data;
+
     NV_RS_IRQ_BUMP(nv_rs_irq_threads, v->index);
     if (!smp_load_acquire(&owner->armed) || nv_rs_pci_is_removed(owner->pci))
         return;
+    /* Follow affinity changes in sleepable context before each callback. */
+    data = irq_get_irq_data(v->linux_irq);
+
+    if (data)
+        set_cpus_allowed_ptr(v->bh_worker->task, irq_data_get_effective_affinity_mask(data));
     owner->ops.thread(owner->context, v->index);
 }
 /* Dumped from the modeset teardown so the counters land next to the vblank
@@ -618,6 +632,36 @@ done:
 int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
     return irq_quiesce(owner, true, false);
+}
+/* Primary-handler-only quiesce for a lost GPU before D3hot: clears armed under
+ * owner->top_lock (synchronizing with nv_rs_irq_top even when Linux forced IRQ
+ * threading runs the primary handler in a thread), disables dedicated MSI/MSI-X
+ * lines without waiting for the secondary threaded handler, and synchronizes
+ * hardirqs. Safe to call while holding locks that a running secondary IRQ-thread
+ * callback may acquire; follow with nv_rs_irq_close_lost() outside those locks
+ * to join the secondary IRQ thread and free handlers/vectors. */
+int nv_rs_irq_quiesce_hardirq_lost(struct nv_rs_irq *owner)
+{
+    unsigned int i;
+    unsigned long flags;
+    if (!owner) return -EINVAL;
+    mutex_lock(&owner->transition);
+    if (owner->closing) {
+        mutex_unlock(&owner->transition);
+        return -ENODEV;
+    }
+    spin_lock_irqsave(&owner->top_lock, flags);
+    smp_store_release(&owner->armed, false);
+    spin_unlock_irqrestore(&owner->top_lock, flags);
+    if (owner->lines_enabled) {
+        for (i = 0; i < owner->count; i++)
+            disable_irq_nosync(owner->vectors[i].linux_irq);
+        owner->lines_enabled = false;
+    }
+    for (i = 0; i < owner->count; i++)
+        synchronize_hardirq(owner->vectors[i].linux_irq);
+    mutex_unlock(&owner->transition);
+    return 0;
 }
 int nv_rs_irq_fail_closed(struct nv_rs_irq *owner)
 {

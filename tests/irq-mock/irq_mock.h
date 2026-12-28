@@ -31,10 +31,22 @@ typedef int irqreturn_t;
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define IS_ERR(p) ((uintptr_t)(p) >= (uintptr_t)-4095)
-struct task_struct { int sched_fifo; };
+struct task_struct { int sched_fifo; unsigned int affinity; };
+struct irq_data { unsigned int effective; };
+static struct irq_data irq_data[2];
+static struct irq_data *irq_get_irq_data(int irq) { return &irq_data[irq - 100]; }
+static const unsigned int *irq_data_get_effective_affinity_mask(struct irq_data *data)
+{
+    return &data->effective;
+}
+static int set_cpus_allowed_ptr(struct task_struct *task, const unsigned int *mask)
+{
+    task->affinity = *mask;
+    return 0;
+}
 struct kthread_work;
 typedef void (*kthread_work_func_t)(struct kthread_work *work);
-struct kthread_work { kthread_work_func_t func; bool queued; };
+struct kthread_work { kthread_work_func_t func; bool queued; struct kthread_worker *worker; };
 struct kthread_worker { struct task_struct task_storage; struct task_struct *task; struct kthread_work *pending; };
 static int workers_alive, fail_worker = -1, queued_works, flushed_works;
 static struct kthread_worker *kthread_create_worker(unsigned int flags, const char *fmt, int irq)
@@ -54,22 +66,32 @@ static bool kthread_queue_work(struct kthread_worker *w, struct kthread_work *wo
     assert(w && work && work->func);
     if (work->queued) return false;
     work->queued = true;
+    assert(!w->pending);
+    work->worker = w;
     w->pending = work;
     queued_works++;
     return true;
+}
+static void run_pending(struct kthread_worker *worker)
+{
+    struct kthread_work *work = worker->pending;
+    assert(work && work->queued && work->worker == worker);
+    worker->pending = NULL;
+    work->queued = false;
+    work->func(work);
 }
 static void kthread_flush_work(struct kthread_work *work)
 {
     assert(work);
     flushed_works++;
     if (work->queued) {
-        work->queued = false;
-        work->func(work);
+        assert(work->worker->pending == work);
+        run_pending(work->worker);
     }
 }
 static void kthread_destroy_worker(struct kthread_worker *w)
 {
-    assert(w && workers_alive > 0);
+    assert(w && workers_alive > 0 && !w->pending);
     workers_alive--;
     free(w);
 }
@@ -79,10 +101,18 @@ static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
 /* This standalone host fixture cannot use the kernel spinlock header. */
 typedef struct { bool locked; } spinlock_t;
+static int top_lock_acquires;
+static void (*top_lock_hook)(spinlock_t *lock);
 static void spin_lock_init(spinlock_t *lock) { lock->locked = false; }
 #define spin_lock_irqsave(lock, flags) do { \
+    if (top_lock_hook) { \
+        void (*hook_fn)(spinlock_t *) = top_lock_hook; \
+        top_lock_hook = NULL; \
+        hook_fn(lock); \
+    } \
     assert(!(lock)->locked); \
     (lock)->locked = true; \
+    top_lock_acquires++; \
     (flags) = 0; \
 } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { \
@@ -94,7 +124,7 @@ struct device {int unused;};
 struct pci_dev {struct device dev;bool msix_enabled,msi_enabled;};
 struct nv_rs_pci {struct pci_dev pdev;bool removed;int refs;};
 static struct pci_dev*to_pci_dev(struct device*d){return (struct pci_dev*)d;}
-static int module_refs,allocated_vectors,requested_handlers,syncs,enables,disables,intx_disabled,intx_enabled;
+static int module_refs,allocated_vectors,requested_handlers,syncs,hard_syncs,enables,disables,nosync_disables,intx_disabled,intx_enabled;
 static int fail_alloc,fail_request=-1,vector_result=2,choose_mode=PCI_IRQ_MSIX,module_available=1;
 static bool runtime_kthread;
 static void (*on_enable_irq)(int irq);
@@ -128,7 +158,9 @@ static void pci_free_irq_vectors(struct pci_dev*p){(void)p;assert(requested_hand
 static int pci_irq_vector(struct pci_dev*p,unsigned int i){(void)p;return 100+(int)i;}
 static int request_irq(int irq,irqreturn_t(*top)(int,void*),unsigned long flags,const char*name,void*cookie){(void)name;int i=irq-100;if(i==fail_request)return -EBUSY;assert(!((flags&IRQF_SHARED)&&(flags&IRQF_NO_AUTOEN)));handlers[i]=(struct handler){top,NULL,cookie,flags,true};requested_handlers++;return 0;}
 static void synchronize_irq(int irq){(void)irq;syncs++;}
+static void synchronize_hardirq(int irq){(void)irq;hard_syncs++;}
 static void free_irq(int irq,void*cookie){int i=irq-100;assert(handlers[i].used&&handlers[i].cookie==cookie);handlers[i].used=false;requested_handlers--;}
 static void enable_irq(int irq){assert(handlers[irq-100].used);enables++;if(on_enable_irq)on_enable_irq(irq);}
 static void disable_irq(int irq){assert(handlers[irq-100].used);disables++;}
+static void disable_irq_nosync(int irq){assert(handlers[irq-100].used);nosync_disables++;}
 #endif
