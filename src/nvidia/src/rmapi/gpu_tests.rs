@@ -26899,19 +26899,21 @@ mod pr10_tests {
                 status::INSERT_DUPLICATE_NAME.0
             );
             assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p, p2p);
-            assert_eq!(
-                capability_control(
-                    &mut node,
-                    &mut eng,
-                    &call,
-                    [cl, foreign],
-                    memory::CMD_P2P_UNREGISTER_VIDMEM,
-                    &mut h.to_le_bytes(),
-                    &mut []
-                ),
-                status::OBJECT_NOT_FOUND.0
-            );
-            assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p, p2p);
+            for target in [sibling, foreign] {
+                assert_eq!(
+                    capability_control(
+                        &mut node,
+                        &mut eng,
+                        &call,
+                        [cl, target],
+                        memory::CMD_P2P_UNREGISTER_VIDMEM,
+                        &mut h.to_le_bytes(),
+                        &mut []
+                    ),
+                    status::OBJECT_NOT_FOUND.0
+                );
+                assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p, p2p);
+            }
         }
     }
 
@@ -26979,10 +26981,22 @@ mod pr10_tests {
         assert_eq!(control(&mut rig, peer, peer, 0x3d06, &import), 0);
         let head = [peer, PEER_DEVICE, DUPLICATE, source, original];
         assert_eq!(send(&mut rig, escape::RM_DUP_OBJECT, 28, &head, &[]), 0);
-        for (copy, address) in [(DUPLICATE, 0x40_0000), (IMPORT, 0x60_0000)] {
-            assert_eq!(unregister(&mut rig, peer, copy), NOT_REGISTERED);
-            assert_eq!(register(&mut rig, peer, copy, address), 0);
+        // The same VA is independent across clients. Within one ThirdPartyP2P the two
+        // aliases may be adjacent but may not overlap, even by a single 64 KiB page.
+        assert_eq!(unregister(&mut rig, peer, DUPLICATE), NOT_REGISTERED);
+        assert_eq!(register(&mut rig, peer, DUPLICATE, 0x20_0000), 0);
+        for va in [0x1f_0000, 0x20_0000, 0x21_0000] {
+            assert_eq!(
+                register(&mut rig, peer, IMPORT, va),
+                status::INSERT_DUPLICATE_NAME.0
+            );
+            assert_eq!(unregister(&mut rig, peer, IMPORT), NOT_REGISTERED);
         }
+        assert_eq!(register(&mut rig, peer, IMPORT, 0x22_0000), 0);
+        assert_eq!(unregister(&mut rig, peer, DUPLICATE), 0);
+        assert_eq!(register(&mut rig, peer, DUPLICATE, 0x24_0000), 0);
+        assert_eq!(unregister(&mut rig, peer, IMPORT), 0);
+        assert_eq!(register(&mut rig, peer, IMPORT, 0x20_0000), 0);
 
         // The ThirdPartyP2P object itself has no copy, in no client and in no file descriptor (`resCanCopy_IMPL`).
         for client in [source, peer] {
@@ -26999,9 +27013,12 @@ mod pr10_tests {
         assert_eq!(send(&mut rig, escape::RM_FREE, 16, &head, &[]), 0);
         create(&mut rig, [source, SUBDEV, P2P, 0x503c], &[1]);
         assert_eq!(register(&mut rig, source, original, 0x20_0000), 0);
-        for copy in [DUPLICATE, IMPORT] {
-            assert_eq!(unregister(&mut rig, peer, copy), 0);
-        }
+        // Freeing the registered memory first releases just its range.
+        let head = [peer, PEER_DEVICE, DUPLICATE];
+        assert_eq!(send(&mut rig, escape::RM_FREE, 16, &head, &[]), 0);
+        assert_eq!(unregister(&mut rig, peer, IMPORT), 0);
+        assert_eq!(register(&mut rig, peer, IMPORT, 0x24_0000), 0);
+        assert_eq!(unregister(&mut rig, peer, IMPORT), 0);
     }
 
     #[test]

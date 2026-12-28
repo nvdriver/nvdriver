@@ -12209,8 +12209,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if self.p2p_live > 0 {
             for idx in 0..self.p2p.len() {
                 if self.p2p[idx].is_some_and(|entry| entry.client == client)
-                    && self.p2p.clear_slot(idx).is_some()
+                    && let Some(entry) = self.p2p.clear_slot(idx)
                 {
+                    self.memory.end_p2p_registrations(client, entry.handle);
                     self.p2p_live = self.p2p_live.saturating_sub(1);
                 }
             }
@@ -13852,15 +13853,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INVALID_OBJECT_PARENT;
         };
         if !register {
-            // Removal only looks up an existing registration on this ThirdPartyP2P.
-            let Some(entry) = self.classes.memory.find_mut(client, handle) else {
-                return status::OBJECT_NOT_FOUND;
-            };
-            if entry.p2p != object.handle {
-                return status::OBJECT_NOT_FOUND;
-            }
-            entry.p2p = 0;
-            return status::OK;
+            return self
+                .classes
+                .memory
+                .unregister_p2p_range(client, object.handle, handle);
         }
 
         // memGetByHandleAndDevice compares device handles, even on the same GPU.
@@ -13880,7 +13876,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(entry) = self.classes.memory.find_mut(client, handle) else {
             return status::INVALID_OBJECT;
         };
-        // Only a registration owned by this object can be a duplicate (SD-273).
+        // Only a registration owned by this object can be a duplicate.
         if entry.p2p != 0 && entry.p2p != object.handle {
             return status::OBJECT_NOT_FOUND;
         }
@@ -13901,11 +13897,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        if entry.p2p == object.handle {
-            return status::INSERT_DUPLICATE_NAME;
-        }
-        entry.p2p = object.handle;
-        status::OK
+        self.classes.memory.register_p2p_range(
+            client,
+            object.handle,
+            handle,
+            memory::Extent {
+                base: address,
+                last: address + size - 1,
+            },
+        )
     }
 
     /// The device above the parent of a channel-class object, when its GPU is one the
