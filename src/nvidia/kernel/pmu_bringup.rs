@@ -5177,7 +5177,7 @@ fn run_runtime_engines(
                                             }
                                             runtime_clock_notice(&mut pio, this_gpu_id, tick_aux.live_mclk_khz, false);
                                         }
-                                        // Either request can find the PMU halted.
+                                        // The query can find the PMU halted.
                                         clear_pmu_volt_if_transport_failed(
                                             parts_ptr,
                                             &mut p0_state.pmu_volt_loaded,
@@ -7176,7 +7176,7 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
 // Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
 // Stage 27 (step, status, detail): GV100 power-balance groundwork (step 1 = startup VOLT
-// groups and VOLT_LOAD without a raise; step 2 = CLK groups 1..5 SET; step 3 = PERF LOAD and class-5 V/F; step 4 = clock notice).
+// groups and VOLT_LOAD without a raise; step 2 = CLK groups 1..5 SET; step 3 = PERF LOAD and class-5 V/F).
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -9712,7 +9712,7 @@ fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
 struct ClockNotice {
     rank: u8,
     disp_khz: u32,
-    word: u32,
+    word: u32, // Last acknowledged GPC request, or zero before the first notice.
     changed: bool,
 }
 
@@ -9723,8 +9723,8 @@ fn runtime_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: u32, mclk_khz: u32, star
     if !*field!(io, perf_loaded) {
         return;
     }
-    let mut notice = *field!(io, clock_notice);
-    if !startup && notice.is_none_or(|state| state.word == 0) {
+    let notice = *field!(io, clock_notice);
+    if !startup && notice.is_none() {
         return;
     }
     let saved = *field!(io, budget);
@@ -9737,28 +9737,27 @@ fn runtime_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: u32, mclk_khz: u32, star
     if !startup && (word == 0 || notice.is_some_and(|state| state.word == word)) {
         return;
     }
-    let mut log = true;
-    let status = if let Some(state) = notice.as_mut() {
+    let (status, log) = if let Some(mut state) = notice {
         let [gpc, xbar, sys, nvd] = [word, read(NAFLL_XBAR), read(NAFLL_SYS), read(NAFLL_NVD)]
             .map(|raw| ramp_ndiv(raw).map_or(0, ndiv_to_khz));
         // Stock divergence SD-219: use the P0 rank, nominal DISP and fixed auxiliary domains.
         let clocks = [gpc, xbar, mclk_khz, sys, 540_000, nvd, 540_000, state.disp_khz, 3, 571_000];
         if clocks.contains(&0) {
-            0x207
+            (0x207, startup)
         } else {
             let mut rpc = nv_rs_core::gpu::pmu_vfe::gv100_clock_notice(state.rank, clocks);
             *field!(io, budget) = Some(wait);
             let status = pmu_exec_clean_rpc(io, gpu_id, &mut rpc);
             *field!(io, budget) = saved;
-            log = startup || !state.changed || status != 0;
-            state.changed |= !startup;
+            let log = startup || !state.changed || status != 0;
+            state.changed |= !startup && state.word != 0;
             state.word = word;
-            status
+            *field!(io, clock_notice) = (status == 0).then_some(state);
+            (status, log)
         }
     } else {
-        0x208
+        (0x208, true)
     };
-    *field!(io, clock_notice) = if status == 0 { notice } else { None };
     if log {
         // SAFETY: the logger consumes only scalar diagnostic values.
         unsafe { nv_rs_pmu_power_log(gpu_id, 27, 4, status, word) };
