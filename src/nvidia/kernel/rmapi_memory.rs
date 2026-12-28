@@ -62,6 +62,7 @@ unsafe extern "C" {
         caching: u32,
         area_size: u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_register_window(gpu: u32, offset: u64, retire: bool) -> bool;
     fn nv_rs_rmapi_os_map_register(
         gpu_id: u32,
         offset: u64,
@@ -948,6 +949,14 @@ impl OsMemory for KernelOs {
             0 => Ok(address),
             error => Err(NvStatus(error)),
         }
+    }
+    fn register_window_busy(&mut self, gpu: u32, offset: u64) -> bool {
+        // SAFETY: The node mutex is held and the OS receives only scalar values.
+        unsafe { nv_rs_rmapi_os_register_window(gpu, offset, false) }
+    }
+    fn retire_register_window(&mut self, gpu: u32, offset: u64) {
+        // SAFETY: The node mutex is held and the OS receives only scalar values.
+        unsafe { nv_rs_rmapi_os_register_window(gpu, offset, true) };
     }
     fn unmap_register(&mut self, _: u32, _: u64) {}
     fn kernel_write(&mut self, gpu: u32, pages: OsToken, offset: u64, bytes: &[u8]) -> NvStatus {

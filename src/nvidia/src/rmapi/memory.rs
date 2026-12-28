@@ -3378,6 +3378,11 @@ pub trait OsMemory {
     ) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// A writable BAR0 mapping can survive its RM handle.
+    fn register_window_busy(&mut self, _gpu: u32, _offset: u64) -> bool {
+        false
+    }
+    fn retire_register_window(&mut self, _gpu: u32, _offset: u64) {}
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping

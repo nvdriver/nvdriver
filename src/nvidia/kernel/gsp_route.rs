@@ -22648,7 +22648,7 @@ mod tests {
                 _: u32,
                 _: u64,
                 _: u64,
-                _: bool,
+                _: nv_rs_core::rmapi::memory::RegisterAccess,
                 _: i32,
             ) -> Result<u64, NvStatus> {
                 Err(status::NOT_SUPPORTED)

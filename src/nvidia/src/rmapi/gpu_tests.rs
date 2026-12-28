@@ -22477,6 +22477,8 @@ mod pr10_tests {
         acquired_caps: Vec<(u32, i32, u64)>,
         released_caps: Vec<u64>,
         register_access: Option<memory::RegisterAccess>,
+        mapped_windows: Vec<(u32, u64)>,
+        retired_windows: Vec<(u32, u64)>,
     }
 
     impl OsMemory for TestOs {
@@ -22605,14 +22607,21 @@ mod pr10_tests {
         fn unmap_video(&mut self, _: u32, _: u64) {}
         fn map_register(
             &mut self,
-            _: u32,
+            gpu: u32,
             offset: u64,
             _: u64,
             access: memory::RegisterAccess,
             _: i32,
         ) -> Result<u64, nv_rs_abi::NvStatus> {
+            self.mapped_windows.push((gpu, offset));
             self.register_access = Some(access);
             Ok(0x60_0000_0000 + offset)
+        }
+        fn retire_register_window(&mut self, gpu: u32, offset: u64) {
+            self.retired_windows.push((gpu, offset));
+        }
+        fn register_window_busy(&mut self, gpu: u32, offset: u64) -> bool {
+            self.mapped_windows.contains(&(gpu, offset))
         }
         fn retain_shared_pages(&mut self, pages: OsToken) -> nv_rs_abi::NvStatus {
             if self.fail_retain_shared {
@@ -34618,7 +34627,7 @@ mod pr10_tests {
                 _: u32,
                 _: u64,
                 _: u64,
-                _: bool,
+                _: memory::RegisterAccess,
                 _: i32,
             ) -> Result<u64, NvStatus> {
                 Ok(0x1000)
@@ -37614,7 +37623,7 @@ mod pr10_tests {
         // RM_BIND_CONTEXT_DMA delegates EVO OBJDISP (0x9870) and EVO channels to the runtime provider.
         let mut os = TestOs::default();
         let mut no_eng = NoEngine;
-        for (handle, offset) in [(h_sf, 0x69_0000), (h_core, 0x64_0000)] {
+        for (handle, offset) in [(h_sf, 0x69_0000), (h_core, 0x64_0000), (h_base0, 0x64_1000)] {
             let mut map = [0u8; 0x38];
             map[0..4].copy_from_slice(&cl.to_le_bytes());
             map[4..8].copy_from_slice(&dev0.to_le_bytes());
@@ -37735,6 +37744,13 @@ mod pr10_tests {
         dev0_p2[0..4].copy_from_slice(&0u32.to_le_bytes());
         let (st, dev0_2) = alloc_for_client(&mut node, &who2, cl2, cl2, CLASS_DEVICE, &dev0_p2);
         assert_eq!(st, status::OK.0);
+        let (st, sub0_2) =
+            alloc_for_client(&mut node, &who2, cl2, dev0_2, CLASS_SUBDEVICE, &[0u8; 4]);
+        assert_eq!(st, status::OK.0);
+        assert_eq!(
+            alloc_for_client(&mut node, &who2, cl2, sub0_2, 0x9571, &[]).0,
+            status::STATE_IN_USE.0
+        );
         let (st, h_disp_2) = alloc_for_client(&mut node, &who2, cl2, dev0_2, 0x9870, &[]);
         assert_eq!(st, status::OK.0);
         let alloc_inst2 = |node: &mut Node, class: u32, inst: u32| -> (u32, u32) {
@@ -37770,6 +37786,25 @@ mod pr10_tests {
             ),
             status::OK.0
         );
+        assert!(os.retired_windows.contains(&(id0, 0x64_1000)));
+        let mut retry = [0u8; 0x30];
+        retry[0..4].copy_from_slice(&cl2.to_le_bytes());
+        retry[4..8].copy_from_slice(&h_disp_2.to_le_bytes());
+        retry[12..16].copy_from_slice(&0x927cu32.to_le_bytes());
+        retry[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut no_eng,
+                who2,
+                escape::RM_ALLOC,
+                &mut retry,
+                &mut [0u8; 40],
+            ),
+            status::STATE_IN_USE.0
+        );
+        os.mapped_windows.retain(|window| *window != (id0, 0x64_1000));
         let (st, h_base0_2) = alloc_inst2(&mut node, 0x927c, 0);
         assert_eq!(st, status::OK.0);
         assert!(matches!(

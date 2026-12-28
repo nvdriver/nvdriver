@@ -9418,9 +9418,23 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         size: u64,
         backing: Backing,
     ) {
+        if let Backing::Register {
+            offset,
+            bytes,
+            access,
+            ..
+        } = backing
+        {
+            if access == memory::RegisterAccess::ReadWrite
+                && !self.memory.has_register_window(gpu, offset, bytes)
+            {
+                os.retire_register_window(gpu, offset);
+            }
+            return;
+        }
         if matches!(
             backing,
-            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. } | Backing::Register { .. }
+            Backing::Virtual { .. } | Backing::QuarantinedVirtual { .. }
         ) {
             return;
         }
@@ -13505,6 +13519,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         else {
             return status::INVALID_OBJECT_PARENT;
         };
+        use crate::gpu::display::DisplayProfile;
+        if (DisplayProfile::is_evo_sf_user_class(object.class)
+            || DisplayProfile::is_evo_channel_class(object.class))
+            && (self.classes.memory.has_register_window(device.gpu_id, offset, bytes)
+                || self.os.register_window_busy(device.gpu_id, offset))
+        {
+            return status::STATE_IN_USE;
+        }
         // Allow usermode / subdevice-master register windows on all real NVIDIA architectures.
         if !self
             .gpus
@@ -16003,12 +16025,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     Ok(a) if a.size != 0 => {
                         let off = u64::from(a.offset);
                         let sz = u64::from(a.size);
-                        if is_evo
-                            && !is_gsp
-                            && self.classes.memory.has_register_window(d.gpu_id, off, sz)
-                        {
-                            return status::STATE_IN_USE;
-                        }
                         self.register_window(
                             object,
                             off,
