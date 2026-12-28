@@ -646,6 +646,22 @@ pub(crate) struct VfDevice {
 }
 
 impl VfDevice {
+    pub fn clock_mhz(&self, domain: crate::profile::ClockDomain) -> Option<u32> {
+        let clock = match domain {
+            crate::profile::ClockDomain::Gpc => 0, // NVML_CLOCK_GRAPHICS
+            crate::profile::ClockDomain::Hbm => 2, // NVML_CLOCK_MEM
+            crate::profile::ClockDomain::None => return None,
+        };
+        // SAFETY: The retained session owns the handle and symbol. NVML writes
+        // one unsigned int to the live output pointer.
+        unsafe {
+            let get: unsafe extern "C" fn(*mut c_void, c_uint, *mut c_uint) -> c_int =
+                self._api._lib.load_sym(c"nvmlDeviceGetClockInfo")?;
+            let mut mhz = 0;
+            (get(self.dev, clock, &mut mhz) == 0).then_some(mhz)
+        }
+    }
+
     pub fn open(gpu: &crate::gpu::DiscoveredGpu) -> Option<Self> {
         let api = NvmlApi::open()?;
         let dev = api.device_by_bdf(&gpu.bdf)?;

@@ -474,6 +474,16 @@ impl LinuxBackend {
         let clk_bdf = gpu.bdf.clone();
         let is_busy = || probe_busy_guard(&proc_root, &sys_pci, &bdf, minor, my_pid);
         let boost = matches!(goal, bench::ClockGoal::Boost(_));
+        // Boost evidence comes directly from NVML during the event wait.
+        // Busy checks can refresh the shared hwmon cache between slices.
+        let vf = if boost {
+            let Some(dev) = bench::VfDevice::open(gpu) else {
+                return ProbeOutcome::Unavailable;
+            };
+            Some(dev)
+        } else {
+            None
+        };
         let duration = |configured: Duration| {
             if boost {
                 configured.max(Duration::from_secs(3))
@@ -488,7 +498,10 @@ impl LinuxBackend {
                 goal,
                 is_busy,
                 || self.check_gpu_fault(&bdf, ClockDomain::Hbm, multi_gv100),
-                || read_hwmon_sample(&clk_sys_pci, &clk_bdf).mem_clock_mhz,
+                || match &vf {
+                    Some(dev) => dev.clock_mhz(domain),
+                    None => read_hwmon_sample(&clk_sys_pci, &clk_bdf).mem_clock_mhz,
+                },
             ),
             ClockDomain::Gpc => bench::run_sm_probe(
                 &bdf,
@@ -496,7 +509,10 @@ impl LinuxBackend {
                 goal,
                 is_busy,
                 || self.check_gpu_fault(&bdf, ClockDomain::Gpc, multi_gv100),
-                || read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpc_clock_mhz,
+                || match &vf {
+                    Some(dev) => dev.clock_mhz(domain),
+                    None => read_hwmon_sample(&clk_sys_pci, &clk_bdf).gpc_clock_mhz,
+                },
             ),
             ClockDomain::None => ProbeOutcome::Unavailable,
         }
@@ -1572,6 +1588,24 @@ pub fn reset_profiles<B: TuneBackend>(
     filter: Option<&str>,
 ) -> io::Result<usize> {
     let discovered = backend.discover_gpus();
+    if let Some(path) = state_path {
+        let mut dirty = false;
+        for p in store.profiles.values_mut() {
+            if matches_profile_filter(p, &discovered, filter)
+                && !discovered.iter().any(|g| g.id == p.id)
+            {
+                if let Some(vf) = &mut p.vf {
+                    vf.pending = true;
+                    p.status = ProfileStatus::Failed;
+                    p.updated_epoch = now_epoch();
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            store.save_atomic(path)?;
+        }
+    }
     let mut vf_error = None;
     for gpu in &discovered {
         if gpu.family == GpuFamily::Tu102 && matches_gpu_filter(gpu, filter) {
@@ -1836,8 +1870,7 @@ fn restore_after_interrupt<B: TuneBackend>(
 
 /// Drains queued kmsg events before a probe step so pre-existing faults are processed by the live
 /// ratchet instead of discarded, while leaving post-write settle faults intact for the probe.
-/// If a fault demotion cannot be delivered to sysfs (or fails before save), preserves all
-/// unprocessed events back on the backend queue and defers probing.
+/// The watcher defers individual VF failures. Other errors preserve the remaining batch.
 fn flush_kmsg_before_probe<B: TuneBackend>(
     backend: &mut B,
     store: &mut ProfileStore,
@@ -1846,26 +1879,37 @@ fn flush_kmsg_before_probe<B: TuneBackend>(
 ) -> io::Result<()> {
     let events = backend.drain_kmsg_events();
     let mut iter = events.into_iter();
+    let mut deferred = Vec::new();
     while let Some(ev) = iter.next() {
-        match handle_fault_event_detailed(backend, store, state_path, &ev, filter_gpu) {
+        let devices = backend.discover_gpus();
+        let gpu = resolve_fault_gpu(&devices, &ev);
+        match handle_resolved_fault(backend, store, state_path, &ev, filter_gpu, gpu) {
             Ok(FaultApplyOutcome::Applied | FaultApplyOutcome::Unchanged) => {}
             Ok(FaultApplyOutcome::DurablePendingSync(e)) => {
                 // Already durably committed: do NOT requeue `ev`, only preserve remaining events.
-                let remaining: Vec<FaultEvent> = iter.collect();
-                if !remaining.is_empty() {
-                    backend.requeue_kmsg_events(remaining);
+                deferred.extend(iter);
+                if !deferred.is_empty() {
+                    backend.requeue_kmsg_events(deferred);
                 }
                 return Err(e);
             }
             Err(e) => {
-                // Failed before durable commit: preserve `ev` AND all remaining events.
-                let mut remaining = Vec::with_capacity(1 + iter.len());
-                remaining.push(ev);
-                remaining.extend(iter);
-                backend.requeue_kmsg_events(remaining);
+                if backend.watching()
+                    && gpu.is_some_and(|gpu| gpu.family == GpuFamily::Tu102)
+                {
+                    eprintln!("nvdriver-tune: VF fault rollback deferred: {e}");
+                    deferred.push(ev);
+                    continue;
+                }
+                deferred.push(ev);
+                deferred.extend(iter);
+                backend.requeue_kmsg_events(deferred);
                 return Err(e);
             }
         }
+    }
+    if !deferred.is_empty() {
+        backend.requeue_kmsg_events(deferred);
     }
     Ok(())
 }
@@ -2578,6 +2622,17 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
         Some(id) => gpus.iter().find(|g| g.id == id),
         None => resolve_fault_gpu(&gpus, event),
     };
+    handle_resolved_fault(backend, store, state_path, event, filter_gpu, gpu)
+}
+
+fn handle_resolved_fault<B: TuneBackend>(
+    backend: &mut B,
+    store: &mut ProfileStore,
+    state_path: Option<&Path>,
+    event: &FaultEvent,
+    filter_gpu: Option<&str>,
+    gpu: Option<&DiscoveredGpu>,
+) -> io::Result<FaultApplyOutcome> {
     let Some(gpu) = gpu else {
         return Ok(FaultApplyOutcome::Unchanged);
     };
@@ -3112,7 +3167,7 @@ mod tests {
             if i == 1 && delta == 50 {
                 self.vf.half_memory_probed.set(true);
             }
-            if delta > 0 && self.yield_on_hbm {
+            if i == 1 && delta > 0 && self.yield_on_hbm {
                 return ProbeOutcome::YieldedBusy;
             }
             *peak = 1500 + u32::from(delta);
@@ -3386,6 +3441,10 @@ mod tests {
                 kmsg_ts_us: None,
                 kind: FaultKind::SmFault { xid: 13 },
             }).collect();
+            flush_kmsg_before_probe(b, s, Some(path), None).unwrap();
+            assert_eq!(b.kmsg.len(), 1);
+            assert_eq!(b.kmsg[0].bdf.as_ref(), Some(&b.gpus[0].bdf));
+            assert_eq!(b.other_vf.live.get(), [0, 0]);
             let mut queue = VecDeque::new();
             drain_and_stamp_faults(b, s, &mut queue, None);
             process_retry_events(b, s, Some(path), &mut queue, &mut false, None);
@@ -3398,7 +3457,7 @@ mod tests {
     }
 
     #[test]
-    fn tu102_restart_preserves_unconfirmed_memory_intent() {
+    fn tu102_restart_restores_matching_unconfirmed_memory() {
         with_tu102(|b, s, path, id| {
             calibrate_gpus(b, s, Some(path), None, false).unwrap();
             let vf = s.profiles.get_mut(id).unwrap().vf.as_mut().unwrap();
@@ -3406,9 +3465,9 @@ mod tests {
             vf.uncertain = Some(1);
             s.save_atomic(path).unwrap();
             *s = ProfileStore::load(path).unwrap();
-            assert!(reconcile_and_apply(b, s, Some(path)).is_err());
-            assert_eq!(b.vf.live.get(), [0, 100]);
-            assert!(s.profiles[id].vf.as_ref().unwrap().pending);
+            reconcile_and_apply(b, s, Some(path)).unwrap();
+            assert_eq!(b.vf.live.get(), [0, 0]);
+            assert!(s.profiles[id].vf.is_none());
         });
     }
 
@@ -3447,6 +3506,22 @@ mod tests {
             assert_eq!(b.vf.writes.get(), 4);
             assert_eq!(b.vf.live.get(), [0, 0]);
             assert_eq!(ProfileStore::load(path).unwrap().profiles[id].status, ProfileStatus::Failed);
+        });
+    }
+
+    #[test]
+    fn tu102_offline_reset_prevents_replay() {
+        with_tu102(|b, s, path, id| {
+            calibrate_gpus(b, s, Some(path), None, false).unwrap();
+            let devices = std::mem::take(&mut b.gpus);
+            assert!(reset_profiles(b, s, Some(path), Some(id)).is_err());
+            *s = ProfileStore::load(path).unwrap();
+            assert!(s.profiles[id].vf.as_ref().unwrap().pending);
+            b.gpus = devices;
+            b.vf.live.set([0, 0]);
+            reconcile_and_apply(b, s, Some(path)).unwrap();
+            assert_eq!(b.vf.live.get(), [0, 0]);
+            assert!(s.profiles[id].vf.is_none());
         });
     }
 

@@ -368,18 +368,9 @@ fn manage_board<B: TuneBackend>(
                 // A previous rename may have failed directory sync.
                 store.save_atomic(path)?;
             }
-            let mut owned = vf.mhz;
-            if let Some(i) = vf.uncertain {
-                owned[i] = 0;
-            }
-            restore(dev, owned)?;
-            if let Some(i) = vf.uncertain {
-                if readback(dev, i)? != 0 {
-                    return Err(io::Error::other(
-                        "unconfirmed VF setter requires manual reset",
-                    ));
-                }
-            }
+            // Under exclusive control the journal covers a setter interrupted
+            // before confirmation. restore still refuses a different live value.
+            restore(dev, vf.mhz)?;
             let status = if cleanup || recovering {
                 ProfileStatus::Demoted
             } else {
