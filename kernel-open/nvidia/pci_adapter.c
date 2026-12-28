@@ -1194,22 +1194,23 @@ int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
             goto out;
         }
         /* Revalidate sibling identity: if fn1 was removed or re-enumerated as a new pci_dev,
-         * release the stale binding before resuming the replacement sibling. */
+         * release the stale hardware hold while preserving outstanding logical wake counts. */
         if (p->audio_pm_dev) {
             struct pci_dev *old = p->audio_pm_dev;
 
             p->audio_pm_dev = NULL;
-            if (p->audio_pm_refs > 0) {
-                p->audio_pm_refs = 0;
+            if (p->audio_pm_refs > 0)
                 nv_rs_pci_hda_pm_put(old);
-            } else {
+            else
                 pci_dev_put(old);
-            }
-        } else {
-            p->audio_pm_refs = 0;
         }
         if (!hda)
             goto out;
+        if (p->audio_pm_refs >= NV_RS_PCI_AUDIO_PM_MAX_REFS) {
+            pci_dev_put(hda);
+            rc = -EBUSY;
+            goto out;
+        }
 #if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PCI_HOST_FIXTURE)
         if (hda->dev.power.is_suspended) {
             pci_dev_put(hda);
@@ -1228,7 +1229,7 @@ int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
             goto out;
         }
         p->audio_pm_dev = hda;
-        p->audio_pm_refs = 1;
+        p->audio_pm_refs++;
     } else if (p->audio_pm_refs > 0) {
         p->audio_pm_refs--;
         if (p->audio_pm_refs == 0 && p->audio_pm_dev) {
