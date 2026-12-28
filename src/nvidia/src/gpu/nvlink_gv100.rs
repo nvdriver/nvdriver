@@ -109,8 +109,21 @@ pub const DLPL_LINK_CONFIG: u32 = 0x0018;
 pub const DLPL_CLK_CTRL: u32 = 0x001c;
 pub const DLPL_LINK_CHANGE: u32 = 0x0040;
 pub const DLPL_SUBLINK_CHANGE: u32 = 0x0044;
+/// `NV_PNVL_SL0_SLSM_STATUS_TX` (`_nv038130rm`: primary state in bits `[7:4]`, `0 = HS`).
+pub const DLPL_TX_SLSM_STATUS_TX: u32 = 0x2024;
+/// `NV_PNVL_SL1_SLSM_STATUS_RX` (`_nv038094rm`: primary state in bits `[7:4]`, `0 = HS`).
+pub const DLPL_RX_SLSM_STATUS_RX: u32 = 0x3014;
 pub const DLPL_RXCAL_CTRL: u32 = 0x281c;
 pub const DLPL_RXCAL_STATUS: u32 = 0x2838;
+
+/// Decoded `DLPL_SUBLINK_CHANGE` status (`bits [1:0]`, `_nv038539rm`).
+pub const SUBLINK_CHANGE_STATUS_DONE: u32 = 0;
+pub const SUBLINK_CHANGE_STATUS_BUSY: u32 = 1;
+pub const SUBLINK_CHANGE_STATUS_FAULT: u32 = 2;
+pub const SUBLINK_CHANGE_STATUS_ABORT: u32 = 3;
+
+/// Decoded `DLPL_TX/RX_SLSM_STATUS` primary state (`(val >> 4) & 0xf`, `_nv038130rm`/`_nv038094rm`).
+pub const SUBLINK_STATE_HS: u8 = 0x00;
 const DLPL_TX_AN0_CTRL: u32 = 0x2140;
 const DLPL_TX_AN0_DATA0: u32 = 0x2150;
 const DLPL_TX_AN0_DATA1: u32 = 0x2154;
@@ -255,8 +268,9 @@ pub fn link_state<R: RegisterIo>(regs: &mut R, link: u8) -> u8 {
     (rd(regs, dlpl_base(link) + DLPL_LINK_STATE) & 0xff) as u8
 }
 
-/// Starts a non-blocking TX/RX sublink transition to `SAFE` (`_nv038539rm` line 139:
-/// `DLPL+0x44 = (rd & 0xffff_0f03) | 0x64`). Both ends must issue this before polling.
+/// Starts a non-blocking TX/RX sublink transition to `SAFE` (`_nv038539rm` `0x7e0ff9`:
+/// `DLPL+0x44 = (rd & 0xffff_0f03) | 0x64`, preserving hardware status bits `[1:0]`).
+/// Both ends must issue this before polling.
 pub fn start_sublink_safe<R: RegisterIo>(regs: &mut R, link: u8) {
     if usize::from(link) >= GV100_MAX_LINKS {
         return;
@@ -266,8 +280,9 @@ pub fn start_sublink_safe<R: RegisterIo>(regs: &mut R, link: u8) {
     wr(regs, reg, (cur & 0xffff_0f03) | 0x0000_0064);
 }
 
-/// Starts a non-blocking TX/RX sublink transition from `SAFE` to `HS` (`_nv038539rm` line 117:
-/// `DLPL+0x44 = (rd & 0xffff_0f03) | 0x04`). Both ends must issue this before polling.
+/// Starts a non-blocking TX/RX sublink transition from `SAFE` to `HS` (`_nv038539rm` `0x7e1250`:
+/// `DLPL+0x44 = (rd & 0xffff_0f03) | 0x04`, preserving hardware status bits `[1:0]`).
+/// Both ends must issue this before polling.
 pub fn start_sublink_hs<R: RegisterIo>(regs: &mut R, link: u8) {
     if usize::from(link) >= GV100_MAX_LINKS {
         return;
@@ -277,12 +292,28 @@ pub fn start_sublink_hs<R: RegisterIo>(regs: &mut R, link: u8) {
     wr(regs, reg, (cur & 0xffff_0f03) | 0x0000_0004);
 }
 
-/// Reads `DLPL + 0x44` (`SUBLINK_CHANGE`) status (`0=DONE, 1=BUSY, 2=FAULT`).
+/// Reads `DLPL + 0x44` (`SUBLINK_CHANGE`) status (`0=DONE, 1=BUSY, 2=FAULT, 3=ABORT`).
 pub fn sublink_change_status<R: RegisterIo>(regs: &mut R, link: u8) -> u32 {
     if usize::from(link) >= GV100_MAX_LINKS {
         return 0;
     }
     rd(regs, dlpl_base(link) + DLPL_SUBLINK_CHANGE)
+}
+
+/// Reads TX SLSM primary state (`(DLPL + 0x2024 >> 4) & 0xf`, `0 = HS`, `_nv038130rm`).
+pub fn tx_sublink_primary_state<R: RegisterIo>(regs: &mut R, link: u8) -> u8 {
+    if usize::from(link) >= GV100_MAX_LINKS {
+        return 0xff;
+    }
+    ((rd(regs, dlpl_base(link) + DLPL_TX_SLSM_STATUS_TX) >> 4) & 0xf) as u8
+}
+
+/// Reads RX SLSM primary state (`(DLPL + 0x3014 >> 4) & 0xf`, `0 = HS`, `_nv038094rm`).
+pub fn rx_sublink_primary_state<R: RegisterIo>(regs: &mut R, link: u8) -> u8 {
+    if usize::from(link) >= GV100_MAX_LINKS {
+        return 0xff;
+    }
+    ((rd(regs, dlpl_base(link) + DLPL_RX_SLSM_STATUS_RX) >> 4) & 0xf) as u8
 }
 
 /// Requests `INIT -> SAFE (SWCFG)` (`0xf0014`) or `ACTIVE -> SAFE (SWCFG)` (`0xf0024`)
@@ -340,28 +371,62 @@ pub fn wait_link_state<R: RegisterIo, D: FnMut(u32)>(
     link_state(regs, link) == target
 }
 
-/// Sends one MINION DLCMD to `link` and waits for `READY` (`_nv038318rm`, `_nv038230rm`).
-pub fn send_dlcmd<R: RegisterIo, D: FnMut(u32)>(
+/// Decoded completion status for a MINION DLCMD register (`0x00a0_6900 + link * 4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DlcmdStatus {
+    Busy,
+    Ok,
+    Fault(u32),
+}
+
+/// Reads the raw `MINION_DL_CMD(link)` register.
+pub fn dlcmd_raw<R: RegisterIo>(regs: &mut R, link: u8) -> u32 {
+    if usize::from(link) >= GV100_MAX_LINKS {
+        return 0;
+    }
+    rd(regs, MINION_DL_CMD_BASE + (link as u32) * 4)
+}
+
+/// Polls `MINION_DL_CMD(link)` checking BOTH `READY` (bit 31) and `FAULT` (bit 30).
+pub fn dlcmd_poll<R: RegisterIo>(regs: &mut R, link: u8) -> DlcmdStatus {
+    if usize::from(link) >= GV100_MAX_LINKS {
+        return DlcmdStatus::Ok;
+    }
+    let v = dlcmd_raw(regs, link);
+    if (v & DL_CMD_READY) == 0 {
+        DlcmdStatus::Busy
+    } else if (v & DL_CMD_FAULT) != 0 {
+        DlcmdStatus::Fault(v)
+    } else {
+        DlcmdStatus::Ok
+    }
+}
+
+/// Sends one MINION DLCMD to `link` and waits for `READY`, returning `Err(raw_reg)` on
+/// `DL_CMD_FAULT` (bit 30) or timeout (`_nv038318rm`, `_nv038230rm`).
+pub fn send_dlcmd_checked<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     link: u8,
     cmd: u32,
     mut delay_us: D,
-) -> bool {
+) -> Result<(), u32> {
     if usize::from(link) >= GV100_MAX_LINKS {
-        return false;
+        return Err(0xffff_ffff);
     }
     let reg = MINION_DL_CMD_BASE + (link as u32) * 4;
     // Wait for prior command to complete (bit 31 = READY).
     let mut ready = false;
+    let mut last = 0u32;
     for _ in 0..5000u32 {
-        if (rd(regs, reg) & DL_CMD_READY) != 0 {
+        last = rd(regs, reg);
+        if (last & DL_CMD_READY) != 0 {
             ready = true;
             break;
         }
         delay_us(10);
     }
     if !ready {
-        return false;
+        return Err(last);
     }
     // Issue command (bit 30 clears any prior fault bit, low byte is opcode).
     wr(regs, reg, (cmd & 0xff) | DL_CMD_FAULT);
@@ -369,11 +434,26 @@ pub fn send_dlcmd<R: RegisterIo, D: FnMut(u32)>(
     for _ in 0..10_000u32 {
         let v = rd(regs, reg);
         if (v & DL_CMD_READY) != 0 {
-            return (v & DL_CMD_FAULT) == 0;
+            return if (v & DL_CMD_FAULT) == 0 {
+                Ok(())
+            } else {
+                Err(v)
+            };
         }
+        last = v;
         delay_us(10);
     }
-    false
+    Err(last)
+}
+
+/// Sends one MINION DLCMD to `link` and waits for `READY` (`_nv038318rm`, `_nv038230rm`).
+pub fn send_dlcmd<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    link: u8,
+    cmd: u32,
+    delay_us: D,
+) -> bool {
+    send_dlcmd_checked(regs, link, cmd, delay_us).is_ok()
 }
 
 /// Exact GV100 GPU-to-GPU NVLTLC reginit table (`_nv047373rm` / `_nv047567rm` at `0xfdd220`,
@@ -486,13 +566,36 @@ pub fn init_tlc<R: RegisterIo>(regs: &mut R, link: u8) {
     wr(regs, dlpl + 0x2008, (d2008 & 0xffff_0000) | 0x7f28);
     wr(regs, dlpl + 0x0058, 0x1011_0134);
     wr(regs, dlpl + 0x3284, 0x0602_0602);
+    // Unfreeze GV100 DLPL RX flit/lane CRC error counters (`_nv037954rm`:
+    // `DLPL+0x3280` bits `[9:8]` = `0x300` freeze; clearing enables counting).
+    let d3280 = rd(regs, dlpl + 0x3280);
+    wr(regs, dlpl + 0x3280, d3280 & !0x0000_0300);
+}
+
+/// Writes `desired` to `offset`, skipping the MMIO write when `skip_if_unchanged` is set
+/// and the register already reads back `desired`.
+#[inline]
+fn write_reg_if_needed<R: RegisterIo>(
+    regs: &mut R,
+    offset: u32,
+    cur: u32,
+    desired: u32,
+    skip_if_unchanged: bool,
+) {
+    if !(skip_if_unchanged && cur == desired) {
+        wr(regs, offset, desired);
+    }
+}
+
+fn enable_ioctrl_pll_clk_checked<R: RegisterIo>(regs: &mut R, skip_if_unchanged: bool) {
+    let cur = rd(regs, IOCTRL_PLL_CLK_EN);
+    write_reg_if_needed(regs, IOCTRL_PLL_CLK_EN, cur, cur | 0x40, skip_if_unchanged);
 }
 
 /// Enables IOCTRL PLL clock output (`_nv037939rm`: `IOCTRL+0x800 |= 0x40`), called by
 /// `_nv038279rm` between `INITPLL` (0x21) and `TXCLKSWITCH_PLL` (0x14).
 pub fn enable_ioctrl_pll_clk<R: RegisterIo>(regs: &mut R) {
-    let cur = rd(regs, IOCTRL_PLL_CLK_EN);
-    wr(regs, IOCTRL_PLL_CLK_EN, cur | 0x40);
+    enable_ioctrl_pll_clk_checked(regs, false);
 }
 
 /// Pre-MINION IOCTRL & MIF initialization (`_nv038149rm` + `_nv038156rm`), called by
@@ -508,43 +611,873 @@ pub fn init_ioctrl_pre_minion<R: RegisterIo>(regs: &mut R) {
     wr(regs, MIF_INIT_REG, 0x3);
 }
 
-/// Enables GV100 NVLink PLL reference clocks (`_nv021147rm` / `clkNvlinkInitPll_GV100`):
-/// 1. `0x132410 |= 0x1000`
-/// 2. `0x022424 = (rd & 0xffff_c3f8) | 0x1c17` (enables all 3 master PLL refclks 0, 2, 4)
-/// 3. For links `0..6`: `0x132420 + link*0x10 &= !1`
-/// 4. Poll `(rd(0x132424 + link*0x10) & 0x20) == 0` for links `0..6` (up to 30 ms).
-pub fn enable_nvlink_refclk<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, mut delay_us: D) {
+#[must_use]
+fn enable_nvlink_refclk_mask_checked<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    link_mask: u8,
+    skip_if_unchanged: bool,
+    mut delay_us: D,
+) -> u8 {
+    let mask = link_mask & 0x3f;
+    if mask == 0 {
+        return 0;
+    }
     let ctrl = rd(regs, PTRIM_SYS_NVLINK_PLL_CTRL);
-    wr(regs, PTRIM_SYS_NVLINK_PLL_CTRL, ctrl | 0x0000_1000);
+    write_reg_if_needed(
+        regs,
+        PTRIM_SYS_NVLINK_PLL_CTRL,
+        ctrl,
+        ctrl | 0x0000_1000,
+        skip_if_unchanged,
+    );
 
     let refclk = rd(regs, PTOP_NVLINK_REFCLK_CFG);
-    wr(
+    write_reg_if_needed(
         regs,
         PTOP_NVLINK_REFCLK_CFG,
+        refclk,
         (refclk & 0xffff_c3f8) | 0x0000_1c17,
+        skip_if_unchanged,
     );
 
     for link in 0..(GV100_MAX_LINKS as u32) {
-        let reg = PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE;
-        let cur = rd(regs, reg);
-        wr(regs, reg, cur & !1u32);
+        if (mask & (1u8 << link)) != 0 {
+            let reg = PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE;
+            let cur = rd(regs, reg);
+            wr(regs, reg, cur & !1u32);
+        }
     }
 
-    let mut pending = 0x3fu32;
+    let mut pending = mask;
     for _ in 0..300u32 {
         for link in 0..(GV100_MAX_LINKS as u32) {
-            if (pending & (1 << link)) != 0 {
+            let bit = 1u8 << link;
+            if (pending & bit) != 0 {
                 let sts_reg =
                     PTRIM_SYS_NVLINK_LINK_CLK_BASE + link * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE + 4;
                 if (rd(regs, sts_reg) & 0x20) == 0 {
-                    pending &= !(1 << link);
+                    pending &= !bit;
                 }
             }
         }
         if pending == 0 {
-            break;
+            return 0;
         }
         delay_us(100);
+    }
+    pending
+}
+
+/// Enables GV100 NVLink PLL reference clocks (`_nv021147rm` / `clkNvlinkInitPll_GV100`)
+/// scoped strictly to links in `link_mask` (bits `0..6`):
+/// 1. `0x132410 |= 0x1000`
+/// 2. `0x022424 = (rd & 0xffff_c3f8) | 0x1c17` (enables master PLL refclks 0, 2, 4)
+/// 3. For each link in `link_mask`: `0x132420 + link*0x10 &= !1`
+/// 4. Poll `(rd(0x132424 + link*0x10) & 0x20) == 0` for links in `link_mask` (up to 30 ms).
+///
+/// Returns the bitmask of links in `link_mask` whose busy bit 5 remained set after timeout
+/// (`0` means every requested link switched cleanly).
+#[must_use]
+pub fn enable_nvlink_refclk_mask<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    link_mask: u8,
+    delay_us: D,
+) -> u8 {
+    enable_nvlink_refclk_mask_checked(regs, link_mask, false, delay_us)
+}
+
+/// Enables GV100 NVLink PLL reference clocks across all 6 links, returning `true` when every
+/// link clears busy bit 5 before the 30 ms timeout.
+#[must_use]
+pub fn enable_nvlink_refclk<R: RegisterIo, D: FnMut(u32)>(regs: &mut R, delay_us: D) -> bool {
+    enable_nvlink_refclk_mask(regs, 0x3f, delay_us) == 0
+}
+
+/// Training warning stage codes reported via the caller's diagnostic callback.
+pub const STAGE_INITRXTERM: u32 = 1;
+pub const STAGE_INITPLL: u32 = 2;
+pub const STAGE_REFCLK: u32 = 3;
+pub const STAGE_INITPHY: u32 = 5;
+pub const STAGE_RXCAL: u32 = 6;
+pub const STAGE_INITLANEENABLE: u32 = 7;
+pub const STAGE_INITDLPL: u32 = 8;
+pub const STAGE_SUBLINK_HS: u32 = 13;
+pub const STAGE_ACTIVE_TIMEOUT: u32 = 14;
+pub const STAGE_SUBLINK_VERIFY: u32 = 15;
+
+/// Maximum number of GPUs tracked simultaneously in [`train_gv100_nvlink_devices`].
+pub const MAX_NVL_TRAIN_ENGINES: usize = 16;
+
+/// Per-GPU NVLink training state exposed by a live engine or host test mock.
+pub trait NvlinkTrainDevice: RegisterIo {
+    fn is_nvlink_ready(&self) -> bool;
+    fn gpu_id(&self) -> u32;
+    fn pll_init_mask(&self) -> u8;
+    fn set_pll_init_mask(&mut self, mask: u8);
+    fn refclk_init_mask(&self) -> u8;
+    fn set_refclk_init_mask(&mut self, mask: u8);
+    fn phy_init_mask(&self) -> u8;
+    fn set_phy_init_mask(&mut self, mask: u8);
+    fn tlc_init_mask(&self) -> u8;
+    fn set_tlc_init_mask(&mut self, mask: u8);
+    fn links(&self) -> &[crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS];
+    fn links_mut(&mut self) -> &mut [crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS];
+}
+
+/// Symmetrically drops every failed link and its peer from `cand` and clears both
+/// endpoints' link metadata so HSHUB never receives asymmetric peer masks.
+#[inline(never)]
+fn drop_failed_pairs<D: NvlinkTrainDevice>(
+    devices: &mut [D],
+    cand: &mut [u8; MAX_NVL_TRAIN_ENGINES],
+    failed: &[u8; MAX_NVL_TRAIN_ENGINES],
+) {
+    let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+    let mut peer_drops = [0u8; MAX_NVL_TRAIN_ENGINES];
+    for ei in 0..n {
+        if failed[ei] == 0 {
+            continue;
+        }
+        let local_gid = devices[ei].gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            if (failed[ei] & (1u8 << link)) == 0 {
+                continue;
+            }
+            let info = devices[ei].links()[usize::from(link)];
+            if info.remote_gpu_id != 0 && usize::from(info.remote_link) < GV100_MAX_LINKS {
+                for pj in 0..n {
+                    if devices[pj].is_nvlink_ready() && devices[pj].gpu_id() == info.remote_gpu_id {
+                        let pinfo = devices[pj].links()[usize::from(info.remote_link)];
+                        if !pinfo.active
+                            && pinfo.remote_gpu_id == local_gid
+                            && pinfo.remote_link == link
+                        {
+                            peer_drops[pj] |= 1u8 << info.remote_link;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for ei in 0..n {
+        let drop_m = failed[ei] | peer_drops[ei];
+        if drop_m == 0 {
+            continue;
+        }
+        cand[ei] &= !drop_m;
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            if (drop_m & (1u8 << link)) != 0 {
+                let slot = &mut devices[ei].links_mut()[usize::from(link)];
+                slot.active = false;
+                slot.remote_gpu_id = 0;
+                slot.remote_link = 0;
+            }
+        }
+    }
+}
+
+/// Stage 1 (`INITRXTERM -> INITPLL + refclk -> INITPHY -> RXCAL -> INITLANEENABLE -> INITDLPL
+/// -> init_tlc/init_mif -> SWCFG/SAFE`) across all ready GV100 devices.
+///
+/// Any link that fails an early stage is recorded in `init_failed` and excluded from all
+/// subsequent stages (`INITPHY`, `TLC`, `SAFE`, and discovery). Shared PLL initialization
+/// (`pll_init_mask`) is tracked separately from per-link refclk completion (`refclk_init_mask`),
+/// so a slave link whose refclk timed out (or whose master was already in `SWCFG`/`ACTIVE`)
+/// retries only its own refclk on subsequent probes without re-issuing `INITPLL`, and no link
+/// without `refclk_init_mask` set may advance to `INITPHY` or later stages.
+#[inline(never)]
+fn init_gv100_links_to_safe<D, F, W>(
+    devices: &mut [D],
+    delay_us: &mut F,
+    warn: &mut W,
+) -> [u8; MAX_NVL_TRAIN_ENGINES]
+where
+    D: NvlinkTrainDevice,
+    F: FnMut(u32),
+    W: FnMut(u32, u32, u32, u32),
+{
+    let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+    let mut init_failed = [0u8; MAX_NVL_TRAIN_ENGINES];
+
+    // 1a. Per-link INITRXTERM + PLL master INITPLL + PTRIM refclk switch.
+    //     NOTE: Stock 580.178.04 `_nv005900rm` binds GV100 (bit 3) slot `0x728` to
+    //     `_nv038543rm` (`enable_nvlink_refclk`), NOT `_nv038544rm` (`DLCMD 0x14`,
+    //     TU102/TU104 only); GV100 MINION ucode returns `0xc000_0014` (`FAULT`) on `0x14`.
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if !dev.is_nvlink_ready() {
+            continue;
+        }
+        let gid = dev.gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (dev.phy_init_mask() & bit) != 0 {
+                continue;
+            }
+            if link_state(dev, link) == LINK_STATE_INIT {
+                if let Err(raw) = send_dlcmd_checked(dev, link, DLCMD_INITRXTERM, &mut *delay_us) {
+                    warn(gid, u32::from(link), STAGE_INITRXTERM, raw);
+                    init_failed[ei] |= bit;
+                }
+            }
+        }
+
+        let mut pll_pending = 0u8;
+        let mut refclk_step_mask = 0u8;
+        let mut has_active_link = false;
+        for &master in &GV100_PLL_MASTER_LINKS {
+            let mbit = 1u8 << master;
+            let slave = master + 1;
+            let sbit = 1u8 << slave;
+            let pair_bits = mbit | sbit;
+            let st_m = link_state(dev, master);
+            let st_s = link_state(dev, slave);
+            if dev.links()[usize::from(master)].active
+                || dev.links()[usize::from(slave)].active
+                || st_m == LINK_STATE_ACTIVE
+                || st_s == LINK_STATE_ACTIVE
+            {
+                has_active_link = true;
+            }
+            let m_clocked = st_m == LINK_STATE_SWCFG || st_m == LINK_STATE_ACTIVE;
+            let s_clocked = st_s == LINK_STATE_SWCFG || st_s == LINK_STATE_ACTIVE;
+
+            // Reloaded links already in hardware SWCFG/ACTIVE already have a live refclk.
+            let mut hw_refclk = 0u8;
+            if m_clocked {
+                hw_refclk |= mbit;
+            }
+            if s_clocked {
+                hw_refclk |= sbit;
+            }
+            if hw_refclk != 0 {
+                dev.set_refclk_init_mask(dev.refclk_init_mask() | hw_refclk);
+            }
+
+            if (dev.pll_init_mask() & mbit) == 0 {
+                if !(m_clocked || s_clocked) {
+                    if (init_failed[ei] & pair_bits) == pair_bits {
+                        continue;
+                    }
+                    match send_dlcmd_checked(dev, master, DLCMD_INITPLL, &mut *delay_us) {
+                        Ok(()) => {
+                            pll_pending |= mbit;
+                            refclk_step_mask |= mbit | (sbit & !init_failed[ei]);
+                        }
+                        Err(raw) => {
+                            warn(gid, u32::from(master), STAGE_INITPLL, raw);
+                            init_failed[ei] |= pair_bits;
+                        }
+                    }
+                    continue;
+                }
+                // At least one link on this shared PLL is already in hardware SWCFG/ACTIVE:
+                // mark the shared PLL initialized without re-issuing INITPLL, then fall
+                // through so an unclocked sibling still switches its own refclk.
+                dev.set_pll_init_mask(dev.pll_init_mask() | mbit);
+            }
+
+            // Shared PLL is already initialized (from a prior probe or an already-clocked
+            // sibling): switch refclk only for pair member(s) that have not yet succeeded.
+            let need_refclk = pair_bits & !dev.refclk_init_mask() & !init_failed[ei];
+            refclk_step_mask |= need_refclk;
+        }
+        if refclk_step_mask != 0 {
+            // While any link on this GPU is already ACTIVE, avoid redundant MMIO writes to the
+            // three card-wide clock/PLL registers when read-back already matches the target
+            // bits; if no link is ACTIVE (initial bring-up or SAFE re-train) or any value
+            // differs, write unconditionally.
+            enable_ioctrl_pll_clk_checked(dev, has_active_link);
+            let refclk_failed = enable_nvlink_refclk_mask_checked(
+                dev,
+                refclk_step_mask,
+                has_active_link,
+                &mut *delay_us,
+            );
+            for &master in &GV100_PLL_MASTER_LINKS {
+                let mbit = 1u8 << master;
+                let slave = master + 1;
+                let sbit = 1u8 << slave;
+                let pair_bits = mbit | sbit;
+                let stepped = refclk_step_mask & pair_bits;
+                if stepped == 0 {
+                    continue;
+                }
+                let pair_failed = refclk_failed & stepped;
+                if (pll_pending & mbit) != 0 {
+                    if (pair_failed & mbit) != 0 {
+                        // Shared PLL master failed refclk switch: exclude both links on this
+                        // PLL pair and leave both `pll_init_mask` and `refclk_init_mask` unset
+                        // so the next probe retries, while preserving other healthy PLL pairs.
+                        warn(gid, u32::from(master), STAGE_REFCLK, u32::from(pair_failed));
+                        init_failed[ei] |= pair_bits;
+                    } else {
+                        dev.set_pll_init_mask(dev.pll_init_mask() | mbit);
+                        dev.set_refclk_init_mask(dev.refclk_init_mask() | (stepped & !pair_failed));
+                        if (pair_failed & sbit) != 0 {
+                            // Master switched cleanly while only its slave link timed out on
+                            // refclk: mark the shared PLL and master refclk initialized, and
+                            // leave slave's `refclk_init_mask` bit clear so the next probe
+                            // retries only the slave's refclk without re-issuing INITPLL.
+                            warn(gid, u32::from(slave), STAGE_REFCLK, u32::from(pair_failed));
+                            init_failed[ei] |= sbit;
+                        }
+                    }
+                } else {
+                    // Retrying refclk on an already-initialized shared PLL (e.g., slave retry
+                    // after an earlier timeout, or sibling of an already-SWCFG/ACTIVE link).
+                    dev.set_refclk_init_mask(dev.refclk_init_mask() | (stepped & !pair_failed));
+                    for link in [master, slave] {
+                        let bit = 1u8 << link;
+                        if (pair_failed & bit) != 0 {
+                            warn(gid, u32::from(link), STAGE_REFCLK, u32::from(pair_failed));
+                            init_failed[ei] |= bit;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // INITPHY across links whose RXTERM/PLL/refclk succeeded.
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if !dev.is_nvlink_ready() {
+            continue;
+        }
+        let gid = dev.gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (dev.phy_init_mask() & bit) != 0
+                || (dev.refclk_init_mask() & bit) == 0
+                || (init_failed[ei] & bit) != 0
+            {
+                continue;
+            }
+            if link_state(dev, link) == LINK_STATE_INIT {
+                match send_dlcmd_checked(dev, link, DLCMD_INITPHY, &mut *delay_us) {
+                    Ok(()) => {
+                        dev.set_phy_init_mask(dev.phy_init_mask() | bit);
+                    }
+                    Err(raw) => {
+                        warn(gid, u32::from(link), STAGE_INITPHY, raw);
+                        init_failed[ei] |= bit;
+                    }
+                }
+            } else {
+                dev.set_phy_init_mask(dev.phy_init_mask() | bit);
+            }
+        }
+    }
+
+    // 1b. Re-run RXCAL (`_nv038447rm`), INITLANEENABLE (3), and INITDLPL (4) across every
+    //     non-active link with healthy refclk and PHY not yet in SWCFG/ACTIVE.
+    let mut pending_safe_mask = [0u8; MAX_NVL_TRAIN_ENGINES];
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if !dev.is_nvlink_ready() {
+            continue;
+        }
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if dev.links()[usize::from(link)].active
+                || (init_failed[ei] & bit) != 0
+                || (dev.refclk_init_mask() & bit) == 0
+                || (dev.phy_init_mask() & bit) == 0
+            {
+                continue;
+            }
+            let st = link_state(dev, link);
+            if st != LINK_STATE_SWCFG && st != LINK_STATE_ACTIVE {
+                pending_safe_mask[ei] |= bit;
+                start_rxcal(dev, link);
+            }
+        }
+    }
+    if pending_safe_mask.iter().any(|&m| m != 0) {
+        delay_us(200);
+    }
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if pending_safe_mask[ei] == 0 {
+            continue;
+        }
+        let gid = dev.gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (pending_safe_mask[ei] & bit) != 0 && !wait_rxcal_done(dev, link, 20, &mut *delay_us)
+            {
+                warn(gid, u32::from(link), STAGE_RXCAL, 0);
+                pending_safe_mask[ei] &= !bit;
+                init_failed[ei] |= bit;
+            }
+        }
+    }
+
+    // 1c. TX_DATA_READY (`_nv037898rm`): INITLANEENABLE (3) -> INITDLPL (4), excluding failures.
+    for &(cmd, stage) in &[
+        (DLCMD_INITLANEENABLE, STAGE_INITLANEENABLE),
+        (DLCMD_INITDLPL, STAGE_INITDLPL),
+    ] {
+        for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+            if pending_safe_mask[ei] == 0 {
+                continue;
+            }
+            let gid = dev.gpu_id();
+            for link in 0..(GV100_MAX_LINKS as u8) {
+                let bit = 1u8 << link;
+                if (pending_safe_mask[ei] & bit) != 0 {
+                    if let Err(raw) = send_dlcmd_checked(dev, link, cmd, &mut *delay_us) {
+                        warn(gid, u32::from(link), stage, raw);
+                        pending_safe_mask[ei] &= !bit;
+                        init_failed[ei] |= bit;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1d. Per-link NVLTLC (`_nv038166rm`) + NVLMIF (`_nv038151rm`), then request SWCFG/SAFE,
+    //     skipping any link that failed an earlier initialization stage.
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if !dev.is_nvlink_ready() {
+            continue;
+        }
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (init_failed[ei] & bit) != 0
+                || (dev.refclk_init_mask() & bit) == 0
+                || (dev.phy_init_mask() & bit) == 0
+            {
+                continue;
+            }
+            if (dev.tlc_init_mask() & bit) == 0 {
+                init_tlc(dev, link);
+                init_mif(dev, link);
+                dev.set_tlc_init_mask(dev.tlc_init_mask() | bit);
+            }
+            if !dev.links()[usize::from(link)].active {
+                let st = link_state(dev, link);
+                if st == LINK_STATE_ACTIVE {
+                    request_active_to_safe(dev, link);
+                    pending_safe_mask[ei] |= bit;
+                } else if st != LINK_STATE_SWCFG {
+                    request_safe_state(dev, link);
+                    pending_safe_mask[ei] |= bit;
+                }
+            }
+        }
+    }
+    if pending_safe_mask.iter().any(|&m| m != 0) {
+        for _ in 0..100u32 {
+            let mut all_swcfg = true;
+            for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+                if pending_safe_mask[ei] == 0 {
+                    continue;
+                }
+                for link in 0..(GV100_MAX_LINKS as u8) {
+                    if (pending_safe_mask[ei] & (1u8 << link)) != 0
+                        && link_state(dev, link) != LINK_STATE_SWCFG
+                    {
+                        all_swcfg = false;
+                    }
+                }
+            }
+            if all_swcfg {
+                break;
+            }
+            delay_us(1000);
+        }
+    }
+
+    init_failed
+}
+
+/// Stages 2–3: Exchange AN0 discovery tokens on healthy non-active SWCFG links and admit
+/// only mutually confirmed reciprocal link pairs into `cand_mask`.
+#[inline(never)]
+fn discover_reciprocal_an0_pairs<D, F>(
+    devices: &mut [D],
+    init_failed: &[u8; MAX_NVL_TRAIN_ENGINES],
+    delay_us: &mut F,
+) -> [u8; MAX_NVL_TRAIN_ENGINES]
+where
+    D: NvlinkTrainDevice,
+    F: FnMut(u32),
+{
+    let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+    let mut wrote_any = false;
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if !dev.is_nvlink_ready() {
+            continue;
+        }
+        let gid = dev.gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (init_failed[ei] & bit) != 0
+                || (dev.refclk_init_mask() & bit) == 0
+                || (dev.tlc_init_mask() & bit) == 0
+            {
+                continue;
+            }
+            if !dev.links()[usize::from(link)].active && link_state(dev, link) == LINK_STATE_SWCFG {
+                let tok = make_discovery_token(gid, link);
+                let _ = write_discovery_token(dev, link, tok, &mut *delay_us);
+                wrote_any = true;
+            }
+        }
+    }
+    if wrote_any {
+        for _ in 0..20u32 {
+            delay_us(1000);
+        }
+    }
+
+    let mut raw_cand_mask = [0u8; MAX_NVL_TRAIN_ENGINES];
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if !dev.is_nvlink_ready() {
+            continue;
+        }
+        let gid = dev.gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (init_failed[ei] & bit) != 0
+                || (dev.refclk_init_mask() & bit) == 0
+                || (dev.tlc_init_mask() & bit) == 0
+            {
+                continue;
+            }
+            if !dev.links()[usize::from(link)].active && link_state(dev, link) == LINK_STATE_SWCFG {
+                if let Some(tok) = read_discovery_token(dev, link, &mut *delay_us) {
+                    if let Some((rem_gpu, rem_link)) = parse_discovery_token(tok) {
+                        if rem_gpu != gid && usize::from(rem_link) < GV100_MAX_LINKS {
+                            let slot = &mut dev.links_mut()[usize::from(link)];
+                            slot.remote_gpu_id = rem_gpu;
+                            slot.remote_link = rem_link;
+                            raw_cand_mask[ei] |= bit;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Require reciprocal confirmation (`A -> B` AND `B -> A`) before admitting any endpoint
+    // to HS training; clear any one-sided or unconfirmed discovery record immediately.
+    let mut cand_mask = [0u8; MAX_NVL_TRAIN_ENGINES];
+    for ei in 0..n {
+        if raw_cand_mask[ei] == 0 {
+            continue;
+        }
+        let local_gid = devices[ei].gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (raw_cand_mask[ei] & bit) == 0 {
+                continue;
+            }
+            let info = devices[ei].links()[usize::from(link)];
+            let mut reciprocal = false;
+            if info.remote_gpu_id != 0 && usize::from(info.remote_link) < GV100_MAX_LINKS {
+                for pj in 0..n {
+                    if pj == ei || !devices[pj].is_nvlink_ready() {
+                        continue;
+                    }
+                    if devices[pj].gpu_id() == info.remote_gpu_id {
+                        let rbit = 1u8 << info.remote_link;
+                        let pinfo = devices[pj].links()[usize::from(info.remote_link)];
+                        if (raw_cand_mask[pj] & rbit) != 0
+                            && !pinfo.active
+                            && pinfo.remote_gpu_id == local_gid
+                            && pinfo.remote_link == link
+                        {
+                            reciprocal = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if reciprocal {
+                cand_mask[ei] |= bit;
+            }
+        }
+    }
+    for ei in 0..n {
+        let drop_m = raw_cand_mask[ei] & !cand_mask[ei];
+        if drop_m == 0 {
+            continue;
+        }
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            if (drop_m & (1u8 << link)) != 0 {
+                let slot = &mut devices[ei].links_mut()[usize::from(link)];
+                slot.remote_gpu_id = 0;
+                slot.remote_link = 0;
+            }
+        }
+    }
+    cand_mask
+}
+
+/// Stages 4–6: Train reciprocal candidates `SAFE -> HS -> ACTIVE`, with bounded 3x symmetric
+/// HS retry restricted to confirmed reciprocal candidates and symmetric final pair drop on
+/// either `ACTIVE` timeout or `TX/RX SLSM != HS`.
+#[inline(never)]
+fn train_reciprocal_pairs_to_active<D, F, W, L>(
+    devices: &mut [D],
+    cand_mask: &mut [u8; MAX_NVL_TRAIN_ENGINES],
+    delay_us: &mut F,
+    warn: &mut W,
+    link_log: &mut L,
+) where
+    D: NvlinkTrainDevice,
+    F: FnMut(u32),
+    W: FnMut(u32, u32, u32, u32),
+    L: FnMut(u32, u32, u32, u32, u32, u32),
+{
+    let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+
+    // 4a. Non-blocking sublink SAFE -> HS (0x04) with bounded 3x symmetric retry.
+    //     Stock 580.178.04 `_nv005898rm` binds GV100 `ioctrlSetLinkMode` to `_nv038501rm`
+    //     (not GA100+ `_nv038499rm`); GV100 MINION ucode does not implement GA100 opcodes
+    //     `0x0d/0x0e/0x0f`, so proceed directly to `SUBLINK_CHANGE` SAFE -> HS (`_nv038539rm`).
+    let mut hs_todo = *cand_mask;
+    for attempt in 0..3u8 {
+        if !hs_todo.iter().any(|&m| m != 0) {
+            break;
+        }
+        for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+            if hs_todo[ei] == 0 {
+                continue;
+            }
+            for link in 0..(GV100_MAX_LINKS as u8) {
+                if (hs_todo[ei] & (1u8 << link)) != 0 {
+                    start_sublink_hs(dev, link);
+                }
+            }
+        }
+        let mut hs_done = [0u8; MAX_NVL_TRAIN_ENGINES];
+        let mut hs_fail = [0u8; MAX_NVL_TRAIN_ENGINES];
+        for _ in 0..500u32 {
+            let mut all_settled = true;
+            for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+                if hs_todo[ei] == 0 {
+                    continue;
+                }
+                let gid = dev.gpu_id();
+                for link in 0..(GV100_MAX_LINKS as u8) {
+                    let bit = 1u8 << link;
+                    if (hs_todo[ei] & bit) == 0 || (hs_done[ei] & bit) != 0 {
+                        continue;
+                    }
+                    let raw = sublink_change_status(dev, link);
+                    match raw & 0x3 {
+                        SUBLINK_CHANGE_STATUS_DONE => {
+                            hs_done[ei] |= bit;
+                        }
+                        SUBLINK_CHANGE_STATUS_FAULT => {
+                            hs_done[ei] |= bit;
+                            hs_fail[ei] |= bit;
+                            warn(gid, u32::from(link), STAGE_SUBLINK_HS, raw);
+                        }
+                        _ => {
+                            all_settled = false;
+                        }
+                    }
+                }
+            }
+            if all_settled {
+                break;
+            }
+            delay_us(1000);
+        }
+        for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+            if hs_todo[ei] == 0 {
+                continue;
+            }
+            let timed_out = hs_todo[ei] & !hs_done[ei];
+            if timed_out != 0 {
+                let gid = dev.gpu_id();
+                hs_fail[ei] |= timed_out;
+                for link in 0..(GV100_MAX_LINKS as u8) {
+                    if (timed_out & (1u8 << link)) != 0 {
+                        let raw = sublink_change_status(dev, link);
+                        warn(gid, u32::from(link), STAGE_SUBLINK_HS, raw);
+                    }
+                }
+            }
+        }
+        if !hs_fail.iter().any(|&m| m != 0) {
+            break;
+        }
+        if attempt < 2 {
+            // Symmetrically collect both ends of any failing pair for retry, restricted to
+            // confirmed reciprocal non-active candidates in `cand_mask`.
+            let mut retry_mask = [0u8; MAX_NVL_TRAIN_ENGINES];
+            for ei in 0..n {
+                retry_mask[ei] = hs_fail[ei] & cand_mask[ei];
+            }
+            for ei in 0..n {
+                if hs_fail[ei] == 0 {
+                    continue;
+                }
+                let local_gid = devices[ei].gpu_id();
+                for link in 0..(GV100_MAX_LINKS as u8) {
+                    if (hs_fail[ei] & (1u8 << link)) == 0 {
+                        continue;
+                    }
+                    let info = devices[ei].links()[usize::from(link)];
+                    if info.remote_gpu_id != 0 && usize::from(info.remote_link) < GV100_MAX_LINKS {
+                        let rbit = 1u8 << info.remote_link;
+                        for pj in 0..n {
+                            if devices[pj].is_nvlink_ready()
+                                && devices[pj].gpu_id() == info.remote_gpu_id
+                                && (cand_mask[pj] & rbit) != 0
+                            {
+                                let pinfo = devices[pj].links()[usize::from(info.remote_link)];
+                                if !pinfo.active
+                                    && pinfo.remote_gpu_id == local_gid
+                                    && pinfo.remote_link == link
+                                {
+                                    retry_mask[pj] |= rbit;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            hs_todo = retry_mask;
+            for _ in 0..5u32 {
+                delay_us(1000);
+            }
+        } else {
+            drop_failed_pairs(devices, cand_mask, &hs_fail);
+        }
+    }
+
+    if !cand_mask.iter().any(|&m| m != 0) {
+        return;
+    }
+
+    // 4b. Issue NON-BLOCKING link SAFE -> ACTIVE (0xf0034) on surviving reciprocal candidates.
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if cand_mask[ei] == 0 {
+            continue;
+        }
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            if (cand_mask[ei] & (1u8 << link)) != 0 {
+                request_active_state(dev, link);
+            }
+        }
+    }
+
+    // 5. Poll up to 500 ms until surviving candidates reach ACTIVE (state == 3).
+    for _ in 0..500u32 {
+        let mut all_up = true;
+        for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+            if cand_mask[ei] == 0 {
+                continue;
+            }
+            for link in 0..(GV100_MAX_LINKS as u8) {
+                if (cand_mask[ei] & (1u8 << link)) != 0
+                    && link_state(dev, link) != LINK_STATE_ACTIVE
+                {
+                    all_up = false;
+                }
+            }
+        }
+        if all_up {
+            break;
+        }
+        delay_us(1000);
+    }
+
+    // 6. Symmetrically validate ACTIVE + TX/RX SLSM HS across both endpoints BEFORE
+    //    publishing `active = true` on either side, so HSHUB never sees asymmetric masks.
+    let mut final_fail = [0u8; MAX_NVL_TRAIN_ENGINES];
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if cand_mask[ei] == 0 {
+            continue;
+        }
+        let gid = dev.gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            let bit = 1u8 << link;
+            if (cand_mask[ei] & bit) == 0 {
+                continue;
+            }
+            let st = link_state(dev, link);
+            let tx_sl = tx_sublink_primary_state(dev, link);
+            let rx_sl = rx_sublink_primary_state(dev, link);
+            if st != LINK_STATE_ACTIVE {
+                warn(
+                    gid,
+                    u32::from(link),
+                    STAGE_ACTIVE_TIMEOUT,
+                    (u32::from(st) << 16) | (u32::from(tx_sl) << 8) | u32::from(rx_sl),
+                );
+                final_fail[ei] |= bit;
+            } else if tx_sl != SUBLINK_STATE_HS || rx_sl != SUBLINK_STATE_HS {
+                warn(
+                    gid,
+                    u32::from(link),
+                    STAGE_SUBLINK_VERIFY,
+                    (u32::from(tx_sl) << 8) | u32::from(rx_sl),
+                );
+                final_fail[ei] |= bit;
+            }
+        }
+    }
+    drop_failed_pairs(devices, cand_mask, &final_fail);
+    for (ei, dev) in devices.iter_mut().take(n).enumerate() {
+        if cand_mask[ei] == 0 {
+            continue;
+        }
+        let gid = dev.gpu_id();
+        for link in 0..(GV100_MAX_LINKS as u8) {
+            if (cand_mask[ei] & (1u8 << link)) != 0 {
+                let slot = &mut dev.links_mut()[usize::from(link)];
+                slot.active = true;
+                let remote_gid = slot.remote_gpu_id;
+                let remote_link = slot.remote_link;
+                link_log(
+                    gid,
+                    u32::from(link),
+                    remote_gid,
+                    u32::from(remote_link),
+                    u32::from(LINK_STATE_ACTIVE),
+                    u32::from(LINK_STATE_ACTIVE),
+                );
+            }
+        }
+    }
+}
+
+/// Discovers and trains all GV100 NVLink 2.0 peer links across all currently ready GPUs.
+#[inline(never)]
+pub fn train_gv100_nvlink_devices<D, F, W, L>(
+    devices: &mut [D],
+    mut delay_us: F,
+    mut warn: W,
+    mut link_log: L,
+) where
+    D: NvlinkTrainDevice,
+    F: FnMut(u32),
+    W: FnMut(u32, u32, u32, u32),
+    L: FnMut(u32, u32, u32, u32, u32, u32),
+{
+    let n = devices.len().min(MAX_NVL_TRAIN_ENGINES);
+    let ready_count = devices
+        .iter()
+        .take(n)
+        .filter(|d| d.is_nvlink_ready())
+        .count();
+    if ready_count < 2 {
+        return;
+    }
+    let init_failed = init_gv100_links_to_safe(devices, &mut delay_us, &mut warn);
+    let mut cand_mask = discover_reciprocal_an0_pairs(devices, &init_failed, &mut delay_us);
+    if cand_mask.iter().any(|&m| m != 0) {
+        train_reciprocal_pairs_to_active(
+            devices,
+            &mut cand_mask,
+            &mut delay_us,
+            &mut warn,
+            &mut link_log,
+        );
     }
 }
 
@@ -2122,5 +3055,943 @@ mod tests {
             Ok(target.expose_ce_mask)
         );
         assert_eq!(regs.pmc & PMC_ENABLE_ALL_CE, PMC_ENABLE_ALL_CE);
+    }
+
+    #[test]
+    fn sublink_change_preserves_0xffff0f03_and_tlc_unfreezes_rx_crc() {
+        struct MockTrainRegs {
+            sublink: u32,
+            dlcmd: [u32; GV100_MAX_LINKS],
+            rx_err_ctrl: [u32; GV100_MAX_LINKS],
+            refclk_busy: bool,
+        }
+        impl RegisterIo for MockTrainRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                if offset == dlpl_base(1) + DLPL_SUBLINK_CHANGE {
+                    return Ok(self.sublink);
+                }
+                for link in 0..GV100_MAX_LINKS {
+                    if offset == MINION_DL_CMD_BASE + (link as u32) * 4 {
+                        return Ok(self.dlcmd[link]);
+                    }
+                    if offset == dlpl_base(link as u8) + 0x3280 {
+                        return Ok(self.rx_err_ctrl[link]);
+                    }
+                    if offset
+                        == PTRIM_SYS_NVLINK_LINK_CLK_BASE
+                            + (link as u32) * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE
+                            + 4
+                    {
+                        return Ok(if self.refclk_busy { 0x20 } else { 0 });
+                    }
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                if offset == dlpl_base(1) + DLPL_SUBLINK_CHANGE {
+                    self.sublink = value;
+                }
+                for link in 0..GV100_MAX_LINKS {
+                    if offset == dlpl_base(link as u8) + 0x3280 {
+                        self.rx_err_ctrl[link] = value;
+                    }
+                    if offset == MINION_DL_CMD_BASE + (link as u32) * 4 {
+                        if link == 2 {
+                            self.dlcmd[link] = DL_CMD_READY | DL_CMD_FAULT | (value & 0xff);
+                        } else {
+                            self.dlcmd[link] = DL_CMD_READY | (value & 0xff);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mut regs = MockTrainRegs {
+            sublink: 0x1234_0502,
+            dlcmd: [DL_CMD_READY; GV100_MAX_LINKS],
+            rx_err_ctrl: [0x0000_0301; GV100_MAX_LINKS],
+            refclk_busy: true,
+        };
+
+        start_sublink_hs(&mut regs, 1);
+        assert_eq!(regs.sublink, 0x1234_0506);
+
+        regs.sublink = 0xabcd_0a02;
+        start_sublink_safe(&mut regs, 1);
+        assert_eq!(regs.sublink, 0xabcd_0a66);
+
+        // `init_tlc` must unfreeze RX CRC counters (`DLPL+0x3280 &= ~0x300`, `_nv037954rm`).
+        init_tlc(&mut regs, 1);
+        assert_eq!(regs.rx_err_ctrl[1], 0x0000_0001);
+
+        assert!(!enable_nvlink_refclk(&mut regs, |_| {}));
+        regs.refclk_busy = false;
+        assert!(enable_nvlink_refclk(&mut regs, |_| {}));
+
+        assert!(send_dlcmd_checked(&mut regs, 0, DLCMD_INITPHY, |_| {}).is_ok());
+        assert!(send_dlcmd_checked(&mut regs, 2, DLCMD_INITPHY, |_| {}).is_err());
+        assert_eq!(dlcmd_poll(&mut regs, 0), DlcmdStatus::Ok);
+        assert_eq!(
+            dlcmd_poll(&mut regs, 2),
+            DlcmdStatus::Fault(DL_CMD_READY | DL_CMD_FAULT | DLCMD_INITPHY)
+        );
+        regs.dlcmd[3] = 0;
+        assert_eq!(dlcmd_poll(&mut regs, 3), DlcmdStatus::Busy);
+    }
+
+    struct MockTrainGpu {
+        gid: u32,
+        ready: bool,
+        pll_mask: u8,
+        refclk_mask: u8,
+        phy_mask: u8,
+        tlc_mask: u8,
+        links: [crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS],
+        state: [u8; GV100_MAX_LINKS],
+        rxcal_done: [bool; GV100_MAX_LINKS],
+        refclk_busy_mask: u8,
+        refclk_switched_mask: u8,
+        refclk_switch_count: [u32; GV100_MAX_LINKS],
+        initpll_count: [u32; GV100_MAX_LINKS],
+        initphy_count: [u32; GV100_MAX_LINKS],
+        ioctrl_pll_clk_en: u32,
+        ioctrl_pll_clk_en_writes: u32,
+        ptrim_pll_ctrl: u32,
+        ptrim_pll_ctrl_writes: u32,
+        ptop_refclk_cfg: u32,
+        ptop_refclk_cfg_writes: u32,
+        safe_polls_remaining: [u8; GV100_MAX_LINKS],
+        dlcmd_fault: [(u8, u32); 8],
+        dlcmd_fault_len: usize,
+        dlcmd_reg: [u32; GV100_MAX_LINKS],
+        sublink_sts: [u32; GV100_MAX_LINKS],
+        hs_fault_remaining: [u8; GV100_MAX_LINKS],
+        hs_starts: [u8; GV100_MAX_LINKS],
+        active_timeout_mask: u8,
+        tx_slsm: [u8; GV100_MAX_LINKS],
+        rx_slsm: [u8; GV100_MAX_LINKS],
+        an0_rx: [Option<(u32, u8)>; GV100_MAX_LINKS],
+        tlc_inited_mask: u8,
+        safe_requested_mask: u8,
+    }
+
+    impl MockTrainGpu {
+        fn new(gid: u32) -> Self {
+            Self {
+                gid,
+                ready: true,
+                pll_mask: 0,
+                refclk_mask: 0,
+                phy_mask: 0,
+                tlc_mask: 0,
+                links: [crate::gpu::nvlink::NvlinkLiveLinkInfo::default(); GV100_MAX_LINKS],
+                state: [LINK_STATE_INIT; GV100_MAX_LINKS],
+                rxcal_done: [true; GV100_MAX_LINKS],
+                refclk_busy_mask: 0,
+                refclk_switched_mask: 0,
+                refclk_switch_count: [0; GV100_MAX_LINKS],
+                initpll_count: [0; GV100_MAX_LINKS],
+                initphy_count: [0; GV100_MAX_LINKS],
+                ioctrl_pll_clk_en: 0,
+                ioctrl_pll_clk_en_writes: 0,
+                ptrim_pll_ctrl: 0,
+                ptrim_pll_ctrl_writes: 0,
+                ptop_refclk_cfg: 0,
+                ptop_refclk_cfg_writes: 0,
+                safe_polls_remaining: [0; GV100_MAX_LINKS],
+                dlcmd_fault: [(0, 0); 8],
+                dlcmd_fault_len: 0,
+                dlcmd_reg: [DL_CMD_READY; GV100_MAX_LINKS],
+                sublink_sts: [SUBLINK_CHANGE_STATUS_DONE; GV100_MAX_LINKS],
+                hs_fault_remaining: [0; GV100_MAX_LINKS],
+                hs_starts: [0; GV100_MAX_LINKS],
+                active_timeout_mask: 0,
+                tx_slsm: [SUBLINK_STATE_HS; GV100_MAX_LINKS],
+                rx_slsm: [SUBLINK_STATE_HS; GV100_MAX_LINKS],
+                an0_rx: [None; GV100_MAX_LINKS],
+                tlc_inited_mask: 0,
+                safe_requested_mask: 0,
+            }
+        }
+
+        fn add_dlcmd_fault(&mut self, link: u8, cmd: u32) {
+            self.dlcmd_fault[self.dlcmd_fault_len] = (link, cmd);
+            self.dlcmd_fault_len += 1;
+        }
+    }
+
+    impl RegisterIo for MockTrainGpu {
+        fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+            if offset == IOCTRL_PLL_CLK_EN {
+                return Ok(self.ioctrl_pll_clk_en);
+            }
+            if offset == PTRIM_SYS_NVLINK_PLL_CTRL {
+                return Ok(self.ptrim_pll_ctrl);
+            }
+            if offset == PTOP_NVLINK_REFCLK_CFG {
+                return Ok(self.ptop_refclk_cfg);
+            }
+            for link in 0..GV100_MAX_LINKS {
+                let l = link as u8;
+                if offset == MINION_DL_CMD_BASE + (link as u32) * 4 {
+                    return Ok(self.dlcmd_reg[link]);
+                }
+                if offset
+                    == PTRIM_SYS_NVLINK_LINK_CLK_BASE
+                        + (link as u32) * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE
+                        + 4
+                {
+                    return Ok(if (self.refclk_busy_mask & (1u8 << link)) != 0 {
+                        0x20
+                    } else {
+                        0
+                    });
+                }
+                let db = dlpl_base(l);
+                if offset == db + DLPL_LINK_STATE {
+                    if self.safe_polls_remaining[link] > 0 {
+                        self.safe_polls_remaining[link] -= 1;
+                        if self.safe_polls_remaining[link] == 0 {
+                            self.state[link] = LINK_STATE_SWCFG;
+                        }
+                    }
+                    return Ok(u32::from(self.state[link]));
+                }
+                if offset == db + DLPL_RXCAL_STATUS {
+                    return Ok(if self.rxcal_done[link] { 0x4 } else { 0 });
+                }
+                if offset == db + DLPL_SUBLINK_CHANGE {
+                    return Ok(self.sublink_sts[link]);
+                }
+                if offset == db + DLPL_TX_SLSM_STATUS_TX {
+                    return Ok(u32::from(self.tx_slsm[link]) << 4);
+                }
+                if offset == db + DLPL_RX_SLSM_STATUS_RX {
+                    return Ok(u32::from(self.rx_slsm[link]) << 4);
+                }
+                if offset == db + DLPL_TX_AN0_CTRL {
+                    return Ok(0x0100_0008);
+                }
+                if offset == db + DLPL_RX_AN0_CTRL {
+                    return Ok(0x0100_0008);
+                }
+                if offset == db + DLPL_RX_AN0_RDATA0 {
+                    return Ok(match self.an0_rx[link] {
+                        Some((rg, rl)) => make_discovery_token(rg, rl) as u32,
+                        None => 0,
+                    });
+                }
+                if offset == db + DLPL_RX_AN0_RDATA1 {
+                    return Ok(match self.an0_rx[link] {
+                        Some((rg, rl)) => (make_discovery_token(rg, rl) >> 32) as u32,
+                        None => 0,
+                    });
+                }
+            }
+            Ok(0)
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+            if offset == IOCTRL_PLL_CLK_EN {
+                self.ioctrl_pll_clk_en = value;
+                self.ioctrl_pll_clk_en_writes = self.ioctrl_pll_clk_en_writes.saturating_add(1);
+                return Ok(());
+            }
+            if offset == PTRIM_SYS_NVLINK_PLL_CTRL {
+                self.ptrim_pll_ctrl = value;
+                self.ptrim_pll_ctrl_writes = self.ptrim_pll_ctrl_writes.saturating_add(1);
+                return Ok(());
+            }
+            if offset == PTOP_NVLINK_REFCLK_CFG {
+                self.ptop_refclk_cfg = value;
+                self.ptop_refclk_cfg_writes = self.ptop_refclk_cfg_writes.saturating_add(1);
+                return Ok(());
+            }
+            for link in 0..GV100_MAX_LINKS {
+                let l = link as u8;
+                if offset == MINION_DL_CMD_BASE + (link as u32) * 4 {
+                    let cmd = value & 0xff;
+                    if cmd == DLCMD_INITPLL {
+                        self.initpll_count[link] = self.initpll_count[link].saturating_add(1);
+                    } else if cmd == DLCMD_INITPHY {
+                        self.initphy_count[link] = self.initphy_count[link].saturating_add(1);
+                    }
+                    let fault = self.dlcmd_fault[..self.dlcmd_fault_len]
+                        .iter()
+                        .any(|&(fl, fc)| fl == l && fc == cmd);
+                    self.dlcmd_reg[link] = if fault {
+                        DL_CMD_READY | DL_CMD_FAULT | cmd
+                    } else {
+                        DL_CMD_READY | cmd
+                    };
+                    return Ok(());
+                }
+                if offset
+                    == PTRIM_SYS_NVLINK_LINK_CLK_BASE
+                        + (link as u32) * PTRIM_SYS_NVLINK_LINK_CLK_STRIDE
+                {
+                    self.refclk_switched_mask |= 1u8 << link;
+                    self.refclk_switch_count[link] =
+                        self.refclk_switch_count[link].saturating_add(1);
+                    return Ok(());
+                }
+                let tb = tlc_base(l);
+                if offset == tb + 0x0c00 && value == 1 {
+                    self.tlc_inited_mask |= 1u8 << link;
+                    return Ok(());
+                }
+                let db = dlpl_base(l);
+                if offset == db + DLPL_LINK_CHANGE {
+                    if value == 0x000f_0014 || value == 0x000f_0024 {
+                        self.safe_requested_mask |= 1u8 << link;
+                        if self.safe_polls_remaining[link] == 0 {
+                            self.state[link] = LINK_STATE_SWCFG;
+                        }
+                    } else if value == 0x000f_0034
+                        && (self.active_timeout_mask & (1u8 << link)) == 0
+                    {
+                        self.state[link] = LINK_STATE_ACTIVE;
+                    }
+                    return Ok(());
+                }
+                if offset == db + DLPL_SUBLINK_CHANGE {
+                    self.hs_starts[link] = self.hs_starts[link].saturating_add(1);
+                    if self.hs_fault_remaining[link] > 0 {
+                        self.hs_fault_remaining[link] -= 1;
+                        self.sublink_sts[link] = SUBLINK_CHANGE_STATUS_FAULT;
+                    } else {
+                        self.sublink_sts[link] = SUBLINK_CHANGE_STATUS_DONE;
+                    }
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl NvlinkTrainDevice for MockTrainGpu {
+        fn is_nvlink_ready(&self) -> bool {
+            self.ready
+        }
+        fn gpu_id(&self) -> u32 {
+            self.gid
+        }
+        fn pll_init_mask(&self) -> u8 {
+            self.pll_mask
+        }
+        fn set_pll_init_mask(&mut self, mask: u8) {
+            self.pll_mask = mask;
+        }
+        fn refclk_init_mask(&self) -> u8 {
+            self.refclk_mask
+        }
+        fn set_refclk_init_mask(&mut self, mask: u8) {
+            self.refclk_mask = mask;
+        }
+        fn phy_init_mask(&self) -> u8 {
+            self.phy_mask
+        }
+        fn set_phy_init_mask(&mut self, mask: u8) {
+            self.phy_mask = mask;
+        }
+        fn tlc_init_mask(&self) -> u8 {
+            self.tlc_mask
+        }
+        fn set_tlc_init_mask(&mut self, mask: u8) {
+            self.tlc_mask = mask;
+        }
+        fn links(&self) -> &[crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS] {
+            &self.links
+        }
+        fn links_mut(&mut self) -> &mut [crate::gpu::nvlink::NvlinkLiveLinkInfo; GV100_MAX_LINKS] {
+            &mut self.links
+        }
+    }
+
+    #[test]
+    fn init_failures_exclude_links_and_refclk_timeout_leaves_pll_mask_unset() {
+        // Test 1: Refclk timeout after successful INITPLL must NOT mark pll_init_mask and
+        // must exclude those links from TLC/SAFE, allowing a clean retry on the next probe.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.refclk_busy_mask = 0x3f;
+        g0.an0_rx[0] = Some((0x200, 0));
+        g1.an0_rx[0] = Some((0x100, 0));
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].pll_mask, 0);
+        assert_eq!(devs[0].tlc_inited_mask, 0);
+        assert_eq!(devs[0].safe_requested_mask, 0);
+        assert!(!devs[0].links[0].active);
+        assert!(!devs[1].links[0].active);
+
+        // Once refclk clears, the second probe retries PLL/refclk and trains link 0 cleanly.
+        devs[0].refclk_busy_mask = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].pll_mask, 0b01_0101);
+        assert!(devs[0].links[0].active);
+        assert!(devs[1].links[0].active);
+
+        // Test 2: Individual early-stage failures on GPU 0 exclude only the affected links:
+        // L0: INITRXTERM fault; L1: INITPHY fault; L2/L3: INITPLL fault on master L2;
+        // L4: RXCAL timeout; L5: INITLANEENABLE fault (on a 2nd run, INITDLPL fault).
+        let mut a = MockTrainGpu::new(0x300);
+        let mut b = MockTrainGpu::new(0x400);
+        a.add_dlcmd_fault(0, DLCMD_INITRXTERM);
+        a.add_dlcmd_fault(1, DLCMD_INITPHY);
+        a.add_dlcmd_fault(2, DLCMD_INITPLL);
+        a.rxcal_done[4] = false;
+        a.add_dlcmd_fault(5, DLCMD_INITLANEENABLE);
+        for l in 0..GV100_MAX_LINKS {
+            a.an0_rx[l] = Some((0x400, l as u8));
+            b.an0_rx[l] = Some((0x300, l as u8));
+        }
+        let mut pair = [a, b];
+        train_gv100_nvlink_devices(&mut pair, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(pair[0].tlc_inited_mask, 0);
+        assert_eq!(pair[0].safe_requested_mask, 0);
+        assert_eq!(pair[0].pll_mask & (1 << 2), 0);
+        for l in 0..GV100_MAX_LINKS {
+            assert!(!pair[0].links[l].active);
+            assert!(!pair[1].links[l].active);
+        }
+
+        // INITDLPL failure on link 5 must likewise exclude link 5 from TLC/SAFE/active while
+        // allowing healthy link 0 to come up.
+        let mut c = MockTrainGpu::new(0x500);
+        let mut d = MockTrainGpu::new(0x600);
+        c.add_dlcmd_fault(5, DLCMD_INITDLPL);
+        c.an0_rx[0] = Some((0x600, 0));
+        d.an0_rx[0] = Some((0x500, 0));
+        c.an0_rx[5] = Some((0x600, 5));
+        d.an0_rx[5] = Some((0x500, 5));
+        let mut pair2 = [c, d];
+        train_gv100_nvlink_devices(&mut pair2, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(pair2[0].tlc_inited_mask & (1 << 5), 0);
+        assert_eq!(pair2[0].safe_requested_mask & (1 << 5), 0);
+        assert!(!pair2[0].links[5].active);
+        assert!(!pair2[1].links[5].active);
+        assert!(pair2[0].links[0].active);
+        assert!(pair2[1].links[0].active);
+    }
+
+    #[test]
+    fn asymmetric_discovery_is_rejected_and_hs_retry_never_trains_unconfirmed_peer() {
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        // Link 0 on GPU 0 sees GPU 1 link 0, but GPU 1 link 0 does NOT see GPU 0 link 0.
+        g0.an0_rx[0] = Some((0x200, 0));
+        g1.an0_rx[0] = None;
+        // Link 1 on GPU 0 sees GPU 1 link 2, which is already ACTIVE to another peer!
+        g0.an0_rx[1] = Some((0x200, 2));
+        g1.links[2].active = true;
+        g1.links[2].remote_gpu_id = 0x999;
+        g1.links[2].remote_link = 2;
+        g1.state[2] = LINK_STATE_ACTIVE;
+        // Link 3 <-> Link 3 is reciprocally confirmed, with a transient HS FAULT on attempt 0.
+        g0.an0_rx[3] = Some((0x200, 3));
+        g1.an0_rx[3] = Some((0x100, 3));
+        g0.hs_fault_remaining[3] = 1;
+
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        // Unconfirmed / asymmetric endpoints never issue HS and have remote metadata cleared.
+        assert_eq!(devs[0].hs_starts[0], 0);
+        assert_eq!(devs[1].hs_starts[0], 0);
+        assert_eq!(devs[0].links[0].remote_gpu_id, 0);
+        assert_eq!(devs[0].hs_starts[1], 0);
+        assert_eq!(devs[1].hs_starts[2], 0);
+        assert_eq!(devs[0].links[1].remote_gpu_id, 0);
+        assert!(devs[1].links[2].active);
+        assert_eq!(devs[1].links[2].remote_gpu_id, 0x999);
+
+        // Reciprocal link 3 <-> 3 retried both ends symmetrically (2 HS starts) and succeeded.
+        assert_eq!(devs[0].hs_starts[3], 2);
+        assert_eq!(devs[1].hs_starts[3], 2);
+        assert!(devs[0].links[3].active);
+        assert!(devs[1].links[3].active);
+    }
+
+    #[test]
+    fn step6_active_timeout_and_sublink_hs_mismatch_symmetrically_drop_both_ends() {
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        // Pair 0<->0: healthy sibling link (must become ACTIVE on both sides).
+        g0.an0_rx[0] = Some((0x200, 0));
+        g1.an0_rx[0] = Some((0x100, 0));
+        // Pair 1<->1: GPU 0 reaches ACTIVE+HS, GPU 1 times out in SWCFG -> BOTH must drop.
+        g0.an0_rx[1] = Some((0x200, 1));
+        g1.an0_rx[1] = Some((0x100, 1));
+        g1.active_timeout_mask |= 1u8 << 1;
+        // Pair 2<->2: both reach ACTIVE, but GPU 1 RX SLSM is stuck in SAFE (not HS) -> BOTH must drop.
+        g0.an0_rx[2] = Some((0x200, 2));
+        g1.an0_rx[2] = Some((0x100, 2));
+        g1.rx_slsm[2] = 0x06; // SAFE, not HS
+
+        let mut devs = [g0, g1];
+        let mut logged = [(0u32, 0u32); 16];
+        let mut logged_len = 0usize;
+        train_gv100_nvlink_devices(
+            &mut devs,
+            |_| {},
+            |_, _, _, _| {},
+            |gid, link, _, _, _, _| {
+                if logged_len < logged.len() {
+                    logged[logged_len] = (gid, link);
+                    logged_len += 1;
+                }
+            },
+        );
+
+        assert!(devs[0].links[0].active);
+        assert!(devs[1].links[0].active);
+        // Only surviving pair 0<->0 may be logged as ACTIVE; dropped pairs 1 and 2 must NOT be.
+        assert_eq!(logged_len, 2);
+        assert!(logged[..logged_len].contains(&(0x100, 0)));
+        assert!(logged[..logged_len].contains(&(0x200, 0)));
+
+        // Neither GPU 0 nor GPU 1 may publish link 1 or link 2.
+        for bad in [1usize, 2usize] {
+            assert!(!devs[0].links[bad].active, "gpu0 link {bad} leaked active");
+            assert!(!devs[1].links[bad].active, "gpu1 link {bad} leaked active");
+            assert_eq!(devs[0].links[bad].remote_gpu_id, 0);
+            assert_eq!(devs[1].links[bad].remote_gpu_id, 0);
+        }
+    }
+
+    #[test]
+    fn refclk_failure_and_initpll_fault_isolate_failed_pll_pair_without_disabling_healthy_links() {
+        // Case A: Single stuck slave refclk (L5) must NOT disable healthy L0..L4.
+        let mut a = MockTrainGpu::new(0x100);
+        let mut b = MockTrainGpu::new(0x200);
+        a.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            a.an0_rx[l] = Some((0x200, l as u8));
+            b.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [a, b];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        for l in 0..5 {
+            assert!(devs[0].links[l].active, "healthy link {l} should train");
+            assert!(
+                devs[1].links[l].active,
+                "peer healthy link {l} should train"
+            );
+        }
+        assert!(!devs[0].links[5].active);
+        assert!(!devs[1].links[5].active);
+
+        // Case B: Master L2 faults INITPLL while L2/L3 refclk stays busy: `enable_nvlink_refclk_mask`
+        // must NOT switch or poll L2/L3, and healthy pairs (0,1) + (4,5) must train cleanly.
+        let mut c = MockTrainGpu::new(0x300);
+        let mut d = MockTrainGpu::new(0x400);
+        c.add_dlcmd_fault(2, DLCMD_INITPLL);
+        c.refclk_busy_mask = (1u8 << 2) | (1u8 << 3);
+        for l in 0..GV100_MAX_LINKS {
+            c.an0_rx[l] = Some((0x400, l as u8));
+            d.an0_rx[l] = Some((0x300, l as u8));
+        }
+        let mut pair = [c, d];
+        train_gv100_nvlink_devices(&mut pair, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(
+            pair[0].refclk_switched_mask & ((1u8 << 2) | (1u8 << 3)),
+            0,
+            "failed INITPLL pair L2/L3 must not have PTRIM clock switched"
+        );
+        assert_eq!(pair[0].pll_mask, (1u8 << 0) | (1u8 << 4));
+        for l in [0usize, 1, 4, 5] {
+            assert!(pair[0].links[l].active, "healthy link {l} must train");
+            assert!(pair[1].links[l].active, "peer healthy link {l} must train");
+        }
+        for l in [2usize, 3] {
+            assert!(!pair[0].links[l].active);
+            assert!(!pair[1].links[l].active);
+        }
+
+        // Case C: Shared PLL master L4 times out on refclk -> both L4 and slave L5 excluded,
+        // `pll_mask` bit 4 stays clear for retry, while L0..L3 train cleanly.
+        let mut e = MockTrainGpu::new(0x500);
+        let mut f = MockTrainGpu::new(0x600);
+        e.refclk_busy_mask = 1u8 << 4;
+        for l in 0..GV100_MAX_LINKS {
+            e.an0_rx[l] = Some((0x600, l as u8));
+            f.an0_rx[l] = Some((0x500, l as u8));
+        }
+        let mut pair3 = [e, f];
+        train_gv100_nvlink_devices(&mut pair3, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(pair3[0].pll_mask, (1u8 << 0) | (1u8 << 2));
+        for l in 0..4 {
+            assert!(pair3[0].links[l].active);
+            assert!(pair3[1].links[l].active);
+        }
+        for l in [4usize, 5] {
+            assert!(!pair3[0].links[l].active);
+            assert!(!pair3[1].links[l].active);
+        }
+    }
+
+    #[test]
+    fn reloaded_hardware_active_links_wait_for_swcfg_before_discovery() {
+        // Fails before fix: links already in hardware ACTIVE with cleared software metadata
+        // received `request_active_to_safe` without being added to `pending_safe_mask`, so
+        // the post-1d SWCFG poll was skipped and discovery missed asynchronous transitions.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        for l in 0..GV100_MAX_LINKS {
+            g0.state[l] = LINK_STATE_ACTIVE;
+            g1.state[l] = LINK_STATE_ACTIVE;
+            // Require 4 LINK_STATE reads after `request_active_to_safe` before reaching SWCFG.
+            g0.safe_polls_remaining[l] = 4;
+            g1.safe_polls_remaining[l] = 4;
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        for l in 0..GV100_MAX_LINKS {
+            assert!(
+                devs[0].links[l].active && devs[1].links[l].active,
+                "reloaded hardware-ACTIVE link {l} must wait for SWCFG and re-train to ACTIVE"
+            );
+        }
+    }
+
+    #[test]
+    fn second_probe_rearms_previously_unpaired_link_without_disturbing_active_links() {
+        // Probe 1: GPU 0 & GPU 1 ready (link 0<->0 active), GPU 2 not ready yet (link 1 unpaired).
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        let mut g2 = MockTrainGpu::new(0x300);
+        g2.ready = false;
+        g0.an0_rx[0] = Some((0x200, 0));
+        g1.an0_rx[0] = Some((0x100, 0));
+        // Link 1 on GPU 0 stays stuck in HWCFG while GPU 2 is offline.
+        g0.state[1] = LINK_STATE_HWCFG;
+
+        let mut devs = [g0, g1, g2];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[0].active);
+        assert!(devs[1].links[0].active);
+        assert!(!devs[0].links[1].active);
+
+        // Probe 2: GPU 2 comes online paired with GPU 0 link 1.
+        devs[2].ready = true;
+        devs[0].state[1] = LINK_STATE_HWCFG;
+        devs[0].an0_rx[1] = Some((0x300, 1));
+        devs[2].an0_rx[1] = Some((0x100, 1));
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert!(devs[0].links[0].active);
+        assert_eq!(devs[0].hs_starts[0], 1); // already-active link 0 undisturbed
+        assert!(devs[0].links[1].active);
+        assert!(devs[2].links[1].active);
+        assert_eq!(devs[0].links[1].remote_gpu_id, 0x300);
+        assert_eq!(devs[2].links[1].remote_gpu_id, 0x100);
+    }
+
+    #[test]
+    fn slave_refclk_timeout_retries_only_slave_on_next_probe_without_disturbing_master() {
+        // Probe 1: Master L4 refclk succeeds while slave L5 refclk times out.
+        // L4 must train ACTIVE; L5 must stay excluded from INITPHY and remain inactive.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(!devs[0].links[5].active && !devs[1].links[5].active);
+        assert_eq!(devs[0].initpll_count[4], 1);
+        assert_eq!(devs[0].refclk_switch_count[4], 1);
+        assert_eq!(devs[0].refclk_switch_count[5], 1);
+        assert_eq!(devs[0].initphy_count[4], 1);
+        assert_eq!(devs[0].initphy_count[5], 0);
+        assert_eq!(devs[0].hs_starts[4], 1);
+
+        // Probe 2: Slave L5 refclk clears. Must retry ONLY L5 refclk, never re-send INITPLL
+        // or refclk/INITPHY/HS on healthy master L4, and bring L5 cleanly to ACTIVE.
+        devs[0].refclk_busy_mask = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert_eq!(
+            devs[0].initpll_count[4], 1,
+            "healthy master L4 must not receive a second INITPLL"
+        );
+        assert_eq!(
+            devs[0].refclk_switch_count[4], 1,
+            "healthy master L4 must not re-switch refclk"
+        );
+        assert_eq!(
+            devs[0].refclk_switch_count[5], 2,
+            "slave L5 must retry refclk on Probe 2"
+        );
+        assert_eq!(devs[0].initphy_count[4], 1);
+        assert_eq!(devs[0].initphy_count[5], 1);
+        assert_eq!(devs[0].hs_starts[4], 1);
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(devs[0].links[5].active && devs[1].links[5].active);
+    }
+
+    #[test]
+    fn persistent_slave_refclk_timeout_keeps_slave_out_of_initphy_and_inactive() {
+        // Slave L5 refclk stays busy across Probe 1 and Probe 2.
+        // L5 must never enter INITPHY, TLC, SAFE, or ACTIVE on either probe.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[4].active);
+        assert!(!devs[0].links[5].active);
+        assert_eq!(devs[0].initphy_count[5], 0);
+
+        // Probe 2 with L5 still busy: retry L5 refclk only, do NOT bypass refclk into INITPHY.
+        let mut warns = [(0u32, 0u32); 16];
+        let mut warn_len = 0usize;
+        train_gv100_nvlink_devices(
+            &mut devs,
+            |_| {},
+            |_, link, stage, _| {
+                if warn_len < warns.len() {
+                    warns[warn_len] = (link, stage);
+                    warn_len += 1;
+                }
+            },
+            |_, _, _, _, _, _| {},
+        );
+
+        assert_eq!(devs[0].initpll_count[4], 1);
+        assert_eq!(devs[0].refclk_switch_count[4], 1);
+        assert_eq!(devs[0].refclk_switch_count[5], 2);
+        assert_eq!(
+            devs[0].initphy_count[5], 0,
+            "slave L5 whose refclk still failed must never enter INITPHY"
+        );
+        assert_eq!(devs[0].tlc_inited_mask & (1u8 << 5), 0);
+        assert_eq!(devs[0].safe_requested_mask & (1u8 << 5), 0);
+        assert!(!devs[0].links[5].active);
+        assert!(!devs[1].links[5].active);
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(warns[..warn_len].contains(&(5, STAGE_REFCLK)));
+    }
+
+    #[test]
+    fn master_already_active_switches_and_gates_unclocked_slave_refclk() {
+        // Master L4 is already hardware ACTIVE while slave L5 starts in LINK_STATE_INIT.
+        // Shared PLL is already in use, so L4 must never receive INITPLL or a refclk switch,
+        // while unclocked slave L5 must still run and pass refclk before entering INITPHY.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.state[4] = LINK_STATE_ACTIVE;
+        g1.state[4] = LINK_STATE_ACTIVE;
+        g0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+
+        // Probe 1: L5 refclk is busy -> L5 attempts refclk, fails, and stays out of INITPHY.
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(
+            devs[0].initpll_count[4], 0,
+            "hardware-ACTIVE master L4 must not receive INITPLL"
+        );
+        assert_eq!(
+            devs[0].refclk_switch_count[4], 0,
+            "hardware-ACTIVE master L4 must not re-switch refclk"
+        );
+        assert_eq!(
+            devs[0].refclk_switch_count[5], 1,
+            "unclocked slave L5 must attempt refclk even when master L4 is already ACTIVE"
+        );
+        assert_eq!(
+            devs[0].initphy_count[5], 0,
+            "slave L5 must not enter INITPHY while its refclk timed out"
+        );
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(!devs[0].links[5].active && !devs[1].links[5].active);
+
+        // Probe 2: L5 refclk clears -> retries ONLY L5 refclk, still zero INITPLL on L4,
+        // and trains L5 cleanly to ACTIVE.
+        devs[0].refclk_busy_mask = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(devs[0].initpll_count[4], 0);
+        assert_eq!(devs[0].refclk_switch_count[4], 0);
+        assert_eq!(devs[0].refclk_switch_count[5], 2);
+        assert_eq!(devs[0].initphy_count[5], 1);
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(devs[0].links[5].active && devs[1].links[5].active);
+    }
+
+    #[test]
+    fn reloaded_swcfg_and_active_links_skip_pll_and_refclk_and_retrain() {
+        // Driver reload: L0..L2 already hardware SWCFG, L3..L5 already hardware ACTIVE.
+        // None may be blocked by refclk tracking, and none may receive INITPLL or refclk writes.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        for l in 0..3 {
+            g0.state[l] = LINK_STATE_SWCFG;
+            g1.state[l] = LINK_STATE_SWCFG;
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        for l in 3..GV100_MAX_LINKS {
+            g0.state[l] = LINK_STATE_ACTIVE;
+            g1.state[l] = LINK_STATE_ACTIVE;
+            g0.safe_polls_remaining[l] = 4;
+            g1.safe_polls_remaining[l] = 4;
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert_eq!(devs[0].initpll_count, [0; GV100_MAX_LINKS]);
+        assert_eq!(devs[0].refclk_switch_count, [0; GV100_MAX_LINKS]);
+        assert_eq!(devs[0].initphy_count, [0; GV100_MAX_LINKS]);
+        for l in 0..GV100_MAX_LINKS {
+            assert!(
+                devs[0].links[l].active && devs[1].links[l].active,
+                "reloaded link {l} must not be blocked and must train ACTIVE"
+            );
+        }
+    }
+
+    #[test]
+    fn active_card_slave_refclk_retry_skips_unchanged_shared_pll_writes() {
+        // Probe 1 (no ACTIVE link on the card yet): master L4 trains ACTIVE while slave L5
+        // refclk times out. All three card-wide shared registers must be written once.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(!devs[0].links[5].active && !devs[1].links[5].active);
+        assert_eq!(devs[0].ioctrl_pll_clk_en_writes, 1);
+        assert_eq!(devs[0].ptrim_pll_ctrl_writes, 1);
+        assert_eq!(devs[0].ptop_refclk_cfg_writes, 1);
+        assert_eq!(devs[0].ioctrl_pll_clk_en, 0x0000_0040);
+        assert_eq!(devs[0].ptrim_pll_ctrl, 0x0000_1000);
+        assert_eq!(devs[0].ptop_refclk_cfg, 0x0000_1c17);
+
+        // Probe 2: master L4 is already ACTIVE and all three card-wide registers already hold
+        // their target values. Retrying only slave L5 must NOT re-write any of the three
+        // card-wide registers, must still write L5's per-link clock register, and must train
+        // L5 cleanly to ACTIVE.
+        devs[0].refclk_busy_mask = 0;
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert_eq!(
+            devs[0].ioctrl_pll_clk_en_writes, 1,
+            "IOCTRL_PLL_CLK_EN (0x00a0_0800) must not be re-written while a link is ACTIVE and value matches"
+        );
+        assert_eq!(
+            devs[0].ptrim_pll_ctrl_writes, 1,
+            "PTRIM_SYS_NVLINK_PLL_CTRL (0x0013_2410) must not be re-written while a link is ACTIVE and value matches"
+        );
+        assert_eq!(
+            devs[0].ptop_refclk_cfg_writes, 1,
+            "PTOP_NVLINK_REFCLK_CFG (0x0002_2424) must not be re-written while a link is ACTIVE and value matches"
+        );
+        assert_eq!(devs[0].refclk_switch_count[4], 1);
+        assert_eq!(devs[0].refclk_switch_count[5], 2);
+        assert_eq!(devs[0].hs_starts[4], 1);
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(devs[0].links[5].active && devs[1].links[5].active);
+
+        // Contrast case: when NO link on the card is ACTIVE (initial bring-up), even if the
+        // three shared registers already read back target values, all three writes still run.
+        let mut cold0 = MockTrainGpu::new(0x300);
+        let mut cold1 = MockTrainGpu::new(0x400);
+        cold0.ioctrl_pll_clk_en = 0x0000_0040;
+        cold0.ptrim_pll_ctrl = 0x0000_1000;
+        cold0.ptop_refclk_cfg = 0x0000_1c17;
+        cold0.an0_rx[0] = Some((0x400, 0));
+        cold1.an0_rx[0] = Some((0x300, 0));
+        let mut cold = [cold0, cold1];
+        train_gv100_nvlink_devices(&mut cold, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert_eq!(cold[0].ioctrl_pll_clk_en_writes, 1);
+        assert_eq!(cold[0].ptrim_pll_ctrl_writes, 1);
+        assert_eq!(cold[0].ptop_refclk_cfg_writes, 1);
+        assert!(cold[0].links[0].active && cold[1].links[0].active);
+    }
+
+    #[test]
+    fn active_card_slave_refclk_retry_rewrites_modified_shared_pll_regs() {
+        // Probe 1: master L4 trains ACTIVE while slave L5 refclk times out; all three shared
+        // registers are programmed once.
+        let mut g0 = MockTrainGpu::new(0x100);
+        let mut g1 = MockTrainGpu::new(0x200);
+        g0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            g0.an0_rx[l] = Some((0x200, l as u8));
+            g1.an0_rx[l] = Some((0x100, l as u8));
+        }
+        let mut devs = [g0, g1];
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        assert!(devs[0].links[4].active && !devs[0].links[5].active);
+        assert_eq!(devs[0].ioctrl_pll_clk_en_writes, 1);
+        assert_eq!(devs[0].ptrim_pll_ctrl_writes, 1);
+        assert_eq!(devs[0].ptop_refclk_cfg_writes, 1);
+
+        // Mutate all three shared registers before Probe 2 (including stray bit 13 on
+        // PTOP_NVLINK_REFCLK_CFG which must be cleared by `& 0xffff_c3f8`).
+        devs[0].ioctrl_pll_clk_en = 0;
+        devs[0].ptrim_pll_ctrl = 0;
+        devs[0].ptop_refclk_cfg = 0x0000_2000 | 0x0000_1c07;
+        devs[0].refclk_busy_mask = 0;
+
+        // Probe 2: because every shared register differs from its target value, all three must
+        // be re-written even though L4 is ACTIVE, restoring target bits and training L5 ACTIVE.
+        train_gv100_nvlink_devices(&mut devs, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert_eq!(devs[0].ioctrl_pll_clk_en_writes, 2);
+        assert_eq!(devs[0].ptrim_pll_ctrl_writes, 2);
+        assert_eq!(devs[0].ptop_refclk_cfg_writes, 2);
+        assert_eq!(devs[0].ioctrl_pll_clk_en, 0x0000_0040);
+        assert_eq!(devs[0].ptrim_pll_ctrl, 0x0000_1000);
+        assert_eq!(devs[0].ptop_refclk_cfg, 0x0000_1c17);
+        assert_eq!(devs[0].hs_starts[4], 1);
+        assert!(devs[0].links[4].active && devs[1].links[4].active);
+        assert!(devs[0].links[5].active && devs[1].links[5].active);
+
+        // Single-register drift check: only PTOP_NVLINK_REFCLK_CFG differs on a second card
+        // where L4 is already ACTIVE and L5 retries refclk -> only PTOP_NVLINK_REFCLK_CFG is
+        // re-written; the other two unchanged registers are skipped.
+        let mut h0 = MockTrainGpu::new(0x500);
+        let mut h1 = MockTrainGpu::new(0x600);
+        h0.refclk_busy_mask = 1u8 << 5;
+        for l in 0..GV100_MAX_LINKS {
+            h0.an0_rx[l] = Some((0x600, l as u8));
+            h1.an0_rx[l] = Some((0x500, l as u8));
+        }
+        let mut pair = [h0, h1];
+        train_gv100_nvlink_devices(&mut pair, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+        pair[0].ptop_refclk_cfg = 0x0000_2000 | 0x0000_1c17; // stray bit 13 only
+        pair[0].refclk_busy_mask = 0;
+        train_gv100_nvlink_devices(&mut pair, |_| {}, |_, _, _, _| {}, |_, _, _, _, _, _| {});
+
+        assert_eq!(pair[0].ioctrl_pll_clk_en_writes, 1);
+        assert_eq!(pair[0].ptrim_pll_ctrl_writes, 1);
+        assert_eq!(pair[0].ptop_refclk_cfg_writes, 2);
+        assert_eq!(pair[0].ptop_refclk_cfg, 0x0000_1c17);
+        assert!(pair[0].links[5].active && pair[1].links[5].active);
     }
 }
