@@ -296,6 +296,7 @@ impl Vas {
 #[derive(Clone, Copy)]
 struct UnretiredGrBacking {
     root: u64,
+    falcon_va: u64,
     pages: [u64; 3],
     sizes: [u64; 3],
 }
@@ -1157,6 +1158,7 @@ pub(crate) fn has_any_device_default_vas(g: &Ga10xGpu) -> bool {
 
 #[cfg(test)]
 std::thread_local! {
+    static TEST_FAIL_MEDIA_INVALIDATE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static TEST_TLB_INVAL_OK: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
     static TEST_TLB_INVAL_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
 }
@@ -1461,6 +1463,7 @@ pub(crate) fn vas_dup(
 fn record_unretired_gr_backing(
     g: &mut Ga10xGpu,
     root: u64,
+    falcon_va: u64,
     pages: [u64; 3],
     sizes: [u64; 3],
 ) -> bool {
@@ -1470,7 +1473,7 @@ fn record_unretired_gr_backing(
     // `retire_vas(root)` frees these buffers after a confirmed TLB invalidation and before `root` can be recycled.
     // A root that no VA-space entry holds any more (`keep_kernel_vas`) is not retired: its buffers wait for
     // `release_all`.
-    let entry = UnretiredGrBacking { root, pages, sizes };
+    let entry = UnretiredGrBacking { root, falcon_va, pages, sizes };
     for slot in g.objs.unretired_gr_backing.iter_mut() {
         if slot.root == 0 {
             *slot = entry;
@@ -1646,7 +1649,7 @@ fn unmap_falcon(g: &mut Ga10xGpu, root: u64, va: u64, len: u64, pages: (u64, u64
     if root == 0 || unmap_ctx_bufs(g, root, &[va], &[len], root) {
         return pages;
     }
-    let _ = record_unretired_gr_backing(g, root, [pages.0, 0, 0], [pages.1, 0, 0]);
+    let _ = record_unretired_gr_backing(g, root, va, [pages.0, 0, 0], [pages.1, 0, 0]);
     (0, 0)
 }
 
@@ -1831,7 +1834,7 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     }
     let backing_transferred =
         release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true)
-            || record_unretired_gr_backing(g, ctx_map_root, ctx, ctx_size);
+            || record_unretired_gr_backing(g, ctx_map_root, 0, ctx, ctx_size);
     if backing_transferred {
         g.objs.tsg[i].clear_gr_backing();
         g.objs.shrink_tsg_end();
@@ -2695,7 +2698,7 @@ fn internal_gr_channel_run(
             off += 0x1000;
         }
     }
-    g.fb_flush()?;
+    g.flush_pt_writes()?;
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
@@ -3182,6 +3185,15 @@ pub(crate) fn media_object_alloc(
             let ch = &g.objs.chan[c];
             (ch.flcn_ctx_pa, ch.flcn_ctx_root, ch.flcn_ctx_va, ch.flcn_ctx_size)
         } else {
+            let va = if vas_root == 0 {
+                0
+            } else {
+                FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE)
+            };
+            // A failed rollback can leave this VA mapped even across channel reuse.
+            if va != 0 && g.objs.unretired_gr_backing.iter().any(|b| b.root == vas_root && b.falcon_va == va) {
+                return Err(EBUSY);
+            }
             // Room for the buffer in case its unmap fails later, as for a TSG's (`gr_object_alloc`).
             if vas_root != 0 && !g.objs.reserve_unretired_gr_backing_slot() {
                 return Err(ENOMEM);
@@ -3189,9 +3201,7 @@ pub(crate) fn media_object_alloc(
             let Some(pa) = alloc_ctx_zeroed(g, sz) else {
                 return Ok(ST_NO_MEMORY);
             };
-            let mut va = 0u64;
             if vas_root != 0 {
-                va = FLCN_CTX_VA_BASE + (u64::from(chid) * FLCN_CTX_VA_STRIDE);
                 let mut off = 0u64;
                 let mut map_err = None;
                 while off < sz {
@@ -3202,8 +3212,14 @@ pub(crate) fn media_object_alloc(
                     off += 0x1000;
                 }
                 let publish_err = map_err.or_else(|| {
-                    g.fb_flush()
-                        .and_then(|()| g.mem.tlb_invalidate(vas_root))
+                    g.flush_pt_writes()
+                        .and_then(|()| {
+                            #[cfg(test)]
+                            if TEST_FAIL_MEDIA_INVALIDATE.with(|c| c.replace(false)) {
+                                return Err(ga10x_gsp::EIO);
+                            }
+                            g.mem.tlb_invalidate(vas_root)
+                        })
                         .err()
                 });
                 if let Some(err) = publish_err {
@@ -8267,11 +8283,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// Both `media_object_alloc` and `internal_gr_channel_run` must flush posted page-table writes
-    /// to FB before invalidating the GPU MMU TLB, and fail closed without TLB invalidation when
-    /// the FB flush fails.
+    /// Order page-table writes before invalidation and reclaim failed media mappings only after rollback.
     #[test]
-    fn internal_gr_channel_and_media_object_flush_fb_before_tlb_invalidate() {
+    fn internal_gr_channel_and_media_object_flush_pt_before_tlb_invalidate() {
         let ok_alloc = [0u8; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
         let ok_ctrl = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
         let mut rejected_ctrl = [0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
@@ -8281,7 +8295,7 @@ pub(crate) mod tests {
             let _regs = TestGspRegsGuard::enable();
             g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
 
-            // 1. `media_object_alloc`: FB flush strictly precedes TLB invalidate.
+            // 1. Legacy page-table publication needs no UFLUSH write.
             let (client, vas_h) = (0xc1d0_5015u32, 0x5015_0001u32);
             let root = g
                 .mem
@@ -8293,34 +8307,32 @@ pub(crate) mod tests {
                 alloc_video_object(g, 0, client, vas_h, &VIDEO_OBJECT_OK),
                 Ok(0)
             );
-            assert_eq!(take_cache_ops(), [FB_FLUSH, TLB_INVALIDATE]);
+            assert_eq!(take_cache_ops(), [TLB_INVALIDATE]);
 
-            // 2. `media_object_alloc`: failed GspControl FB flush skips TLB invalidate and rolls back.
+            // 2. Only rollback invalidates, after its own successful GSP flush.
             g.mem.flush_mode = fw::SysmembarFlush::GspControl;
             TEST_TLB_INVAL_OK.with(|c| c.set(None));
-            let _ = take_cache_ops();
-            assert_eq!(
-                alloc_video_object(
-                    g,
-                    1,
-                    client,
-                    vas_h,
-                    &[(fw::function::GSP_RM_CONTROL, &rejected_ctrl)],
-                ),
-                Err(ga10x_gsp::EIO)
-            );
-            assert!(
-                take_cache_ops().is_empty(),
-                "failed fb_flush must not issue TLB invalidate"
-            );
-            assert_eq!(
-                g.mem
-                    .probe4k(root, FLCN_CTX_VA_BASE + FLCN_CTX_VA_STRIDE)
-                    .1
-                    & 1,
-                0,
-                "rolled-back Falcon context VA must be unmapped"
-            );
+            let used = g.mem.int_used;
+            let rejected = (fw::function::GSP_RM_CONTROL, &rejected_ctrl[..]);
+            let ok = (fw::function::GSP_RM_CONTROL, &ok_ctrl[..]);
+            for (publication, fail_invalidate) in [(rejected, false), (ok, true)] {
+                TEST_FAIL_MEDIA_INVALIDATE.with(|c| c.set(fail_invalidate));
+                let _ = take_cache_ops();
+                assert_eq!(
+                    alloc_video_object(g, 1, client, vas_h, &[publication, ok]),
+                    Err(ga10x_gsp::EIO)
+                );
+                assert_eq!(take_cache_ops(), [TLB_INVALIDATE]);
+                assert_eq!(g.mem.probe4k(root, FLCN_CTX_VA_BASE + FLCN_CTX_VA_STRIDE).1 & 1, 0);
+                assert_eq!(g.mem.int_used, used);
+                assert!(g.objs.unretired_gr_backing.is_empty());
+            }
+
+            // A second flush failure pins one buffer until the root retires.
+            assert_eq!(alloc_video_object(g, 1, client, vas_h, &[rejected, rejected]), Err(ga10x_gsp::EIO));
+            assert_eq!(g.mem.int_used, used + 0x1000);
+            assert_eq!(alloc_video_object(g, 1, client, vas_h, &[ok, ok]), Err(EBUSY));
+            assert_eq!(g.mem.int_used, used + 0x1000);
             g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
             client_free(g, client);
             assert_eq!(g.mem.int_used, 0);
@@ -8364,8 +8376,8 @@ pub(crate) mod tests {
                 (fw::function::GSP_RM_ALLOC, &ok_alloc[..]),
             ];
             assert_eq!(run_golden(g, &golden_replies), Ok(()));
-            // First FB_FLUSH is in `vas_kernel_side`; second is after `map4k`, right before TLB_INVALIDATE.
-            assert_eq!(take_cache_ops(), [FB_FLUSH, FB_FLUSH, TLB_INVALIDATE]);
+            // Only `vas_kernel_side` issues FB_FLUSH.
+            assert_eq!(take_cache_ops(), [FB_FLUSH, TLB_INVALIDATE]);
             release_kernel_vas(g, GOLD.client, GOLD.vas);
 
             // 4. `internal_gr_channel_run`: failed post-map FB flush propagates error and skips TLB invalidate.
