@@ -421,3 +421,21 @@ fn the_captured_v100_image_gives_a_table_without_entries() {
         vbios_overrides(image, pointers)
     );
 }
+
+/// The GTX 1050 Ti (GP107) board ROM chain: image offsets, lengths and code
+/// types read from the 512 KiB PROM dump. Six images end at 0x3E800; +1250 is
+/// the first legacy image length (0xF000) and +124c the 0xe0 offset above it
+/// (0x1F800 - 0xF000 = 0x10800), so the Perf/Clock tables land above the
+/// 129024 B pci_map_rom extent.
+#[test]
+fn the_gp107_six_image_chain_expands_at_124c() {
+    let images = [
+        (0x0000_0000u32, 0x0000_f000u32, 0x00u8),
+        (0x0000_f000, 0x0001_0800, 0x03),
+        (0x0001_f800, 0x0000_dc00, 0xe0),
+        (0x0002_d400, 0x0000_b600, 0xe0),
+        (0x0003_8a00, 0x0000_0a00, 0x70),
+        (0x0003_9400, 0x0000_5400, 0x70),
+    ];
+    assert_eq!(vbios_expansion(images.iter().copied()), (0x10800, 0xf000));
+}

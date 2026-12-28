@@ -321,10 +321,11 @@ impl BoardGroups {
                     acpi: *mut bool,
                 ) -> i32;
                 fn nv_rs_gsp_read_vbios(
-                    pci: *mut c_void,
+                    pci: *mut core::ffi::c_void,
                     dst: *mut u8,
                     capacity: usize,
                     copied: *mut usize,
+                    from_prom: *mut i32,
                 ) -> i32;
             }
             let mut device = 0;
@@ -349,11 +350,23 @@ impl BoardGroups {
                 let capacity = nv_rs_core::gpu::rom_acpi::CAPACITY;
                 let mut image = ImageBuffer::allocate(capacity)?;
                 let mut copied = 0;
-                let rc =
-                    nv_rs_gsp_read_vbios(pci, image.bytes_mut().as_mut_ptr(), capacity, &mut copied);
+                let mut from_prom = 0;
+                let rc = nv_rs_gsp_read_vbios(
+                    pci,
+                    image.bytes_mut().as_mut_ptr(),
+                    capacity,
+                    &mut copied,
+                    &mut from_prom,
+                );
                 if rc != 0 {
+                    nv_rs_bringup_note(pci, 0x4c47_01d4, rc as u32);
                     return Err(rc);
                 }
+                // 0x1d2 = copied bytes, 0x1d3 = 1 when the PROM aperture walk
+                // succeeded and 0 when the reader fell back to pci_map_rom
+                // (which stops at the UEFI last-image bit: 129024 B here).
+                nv_rs_bringup_note(pci, 0x4c47_01d2, copied as u32);
+                nv_rs_bringup_note(pci, 0x4c47_01d3, from_prom as u32);
                 let bytes = image.bytes().get(..copied).ok_or(-22)?;
                 let size = Self::board_rom_size(bytes, device)?;
                 if size > copied {

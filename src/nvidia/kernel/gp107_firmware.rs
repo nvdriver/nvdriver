@@ -6,12 +6,12 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{Limits, Role},
     gp107_acr::{self, AcrFirmware, StockLoad},
-    legacy_hal::pre_gsp_boot::wpr_address,
     gp107_pmu_init::Framebuffer,
     gp107_sec2::{self, GP107_SEC2 as SEC2},
     gp107_wpr::{
         self, AuxiliaryWprClients, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware,
     },
+    legacy_hal::pre_gsp_boot::wpr_address,
 };
 
 use crate::{
@@ -133,25 +133,33 @@ struct EncoderFirmware {
 
 impl EncoderFirmware {
     unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
-        let loaded = unsafe { LoadedPack::request_named(pci, b"nvidia-rs/580.178.04/gp107-nvenc.fw\0") }
-            .map_err(|error| match error {
-                firmware_pack::Error::Request(errno) => errno,
-                firmware_pack::Error::Format(_) => -22,
-            })?;
+        let loaded =
+            unsafe { LoadedPack::request_named(pci, b"nvidia-rs/580.178.04/gp107-nvenc.fw\0") }
+                .map_err(|error| match error {
+                    firmware_pack::Error::Request(errno) => errno,
+                    firmware_pack::Error::Format(_) => -22,
+                })?;
         let pack = loaded.pack().map_err(|_| -22)?;
         let image = decode_firmware_record(&pack, 0x114aca0)?;
         let layout = decode_firmware_record(&pack, 0x114add8)?;
-        let bytes = layout.bytes().filter(|bytes| bytes.len() >= 16).ok_or(-22)?;
-        let sections = [(get_word(bytes), get_word(&bytes[4..])),
-                        (get_word(&bytes[8..]), get_word(&bytes[12..]))];
+        let bytes = layout
+            .bytes()
+            .filter(|bytes| bytes.len() >= 16)
+            .ok_or(-22)?;
+        let sections = [
+            (get_word(bytes), get_word(&bytes[4..])),
+            (get_word(&bytes[8..]), get_word(&bytes[12..])),
+        ];
         let size = image.bytes().ok_or(-22)?.len();
         // The PRAMIN upload and readback both operate on complete words.
         if !size.is_multiple_of(4) {
             return Err(-22);
         }
         for (offset, count) in sections {
-            if count == 0 || (offset | count) & 255 != 0
-                || offset.checked_add(count).ok_or(-22)? as usize > size {
+            if count == 0
+                || (offset | count) & 255 != 0
+                || offset.checked_add(count).ok_or(-22)? as usize > size
+            {
                 return Err(-22);
             }
         }
@@ -187,7 +195,11 @@ impl EncoderFirmware {
             }
         }
         regs.write(BASE + 0x104, 0)?;
-        let start = if read_pri_status(regs, BASE + 0x100)? & 0x40 != 0 { 0x130 } else { 0x100 };
+        let start = if read_pri_status(regs, BASE + 0x100)? & 0x40 != 0 {
+            0x130
+        } else {
+            0x100
+        };
         regs.write(BASE + start, 2)?;
         masked_write(regs, BASE + 0x48, 3, 3)
     }
@@ -1150,7 +1162,8 @@ fn context_method(
     let start = clock.monotonic_ns();
     loop {
         let reply = guard.read(FECS_MAILBOX0)?;
-        if reply == done || reply == failed
+        if reply == done
+            || reply == failed
             || clock.monotonic_ns().wrapping_sub(start) >= 2_000_000_000
         {
             unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_0050 | method, reply) };
@@ -1755,13 +1768,27 @@ fn verify_context_transfer(
     let interrupt = aperture.guard.read(FECS_HOST_INTERRUPT_ENABLE)?;
     unsafe { nv_rs_bringup_note(pci, 0x4c47_006e, interrupt) };
     let instance_word = inst_block_word_vidmem(channel.instance);
-    context_method(aperture.guard, FECS_METHOD_BIND, instance_word, 0x10, 0x21, 0x30)?;
+    context_method(
+        aperture.guard,
+        FECS_METHOD_BIND,
+        instance_word,
+        0x10,
+        0x21,
+        0x30,
+    )?;
     aperture.write(channel.data + 0x1c, 1)?;
     if aperture.read(channel.data + 0x1c)? != 1 {
         return Err(-5);
     }
     graphics.initialize_context(aperture.guard, GRAPHICS_VA + GOLDEN_BUFFER_OFFSET as u64)?;
-    context_method(aperture.guard, FECS_METHOD_GOLDEN_SAVE, instance_word, 1, 2, 3)?;
+    context_method(
+        aperture.guard,
+        FECS_METHOD_GOLDEN_SAVE,
+        instance_word,
+        1,
+        2,
+        3,
+    )?;
     masked_write(aperture.guard, FECS + 0xb00, 0x8000_0000, 0)?;
 
     let mut changed = 0;
@@ -1981,7 +2008,9 @@ fn pci_bdf(pci: *mut c_void) -> Option<(u16, u8, u8, u8)> {
 pub(crate) fn is_quarantined(pci: *mut c_void) -> bool {
     pci_bdf(pci).is_some_and(|bdf| {
         with_reservations(|slots| {
-            slots.iter().any(|slot| slot.bdf == Some(bdf) && slot.quarantined())
+            slots
+                .iter()
+                .any(|slot| slot.bdf == Some(bdf) && slot.quarantined())
         })
     })
 }
@@ -2000,7 +2029,10 @@ impl FirmwareReservation {
             if slots.iter().any(|slot| slot.bdf == Some(bdf)) {
                 return Err(-16);
             }
-            let index = slots.iter().position(|slot| slot.bdf.is_none()).ok_or(-16)?;
+            let index = slots
+                .iter()
+                .position(|slot| slot.bdf.is_none())
+                .ok_or(-16)?;
             if !unsafe { nv_rs_gpu_module_get() } {
                 return Err(-19);
             }
@@ -2104,7 +2136,9 @@ impl RuntimeClockControl<'_, '_> {
                     .map_or(0, |status| status.0);
             }
         }
-        if self.aperture_to_restore.is_some() || (request.is_some() && self.clock.has_pending_rollback()) {
+        if self.aperture_to_restore.is_some()
+            || (request.is_some() && self.clock.has_pending_rollback())
+        {
             return 0x40;
         }
         unsafe extern "C" {
@@ -2234,7 +2268,10 @@ impl PreparedFirmware {
                 None
             }
         };
-        let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
+        let encoder_bytes = encoder
+            .as_ref()
+            .and_then(|fw| fw.image.bytes())
+            .map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
         let pmu_baseline = if board.is_some() {
@@ -2270,13 +2307,19 @@ impl PreparedFirmware {
         let started = cycle.start(&mut aperture, graphics, board, encoder.as_ref());
         let early_failure = match started {
             Ok(()) => None,
-            Err(pmu::StartError::Init(error)) => Some(
-                cycle
-                    .restore(&mut aperture)
-                    .map_err(Fatal)
-                    .and(Err(Fallback(error))),
-            ),
-            Err(pmu::StartError::Stop(error)) => Some(Err(Fatal(error))),
+            Err(pmu::StartError::Init(error)) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0204, error as u32) };
+                Some(
+                    cycle
+                        .restore(&mut aperture)
+                        .map_err(Fatal)
+                        .and(Err(Fallback(error))),
+                )
+            }
+            Err(pmu::StartError::Stop(error)) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0205, error as u32) };
+                Some(Err(Fatal(error)))
+            }
         };
         if let Err(error) = aperture.close() {
             reservation.retain(allocation);
@@ -2604,7 +2647,8 @@ impl ActiveAcrCycle {
         if self.state.context_bytes == 0 || self.state.channel.is_none() {
             return Err(pmu::StartError::Init(-5));
         }
-        self.detach_scratch(aperture.guard).map_err(pmu::StartError::Init)?;
+        self.detach_scratch(aperture.guard)
+            .map_err(pmu::StartError::Init)?;
         if let Some((encoder, address)) = encoder.zip(self.encoder_address) {
             let prepare = engine_pmc_mask(aperture.guard, 0xe).and_then(|mask| {
                 read_pri_status(aperture.guard, PMC_ENABLE).map(|enabled| (mask, enabled))
@@ -2622,8 +2666,10 @@ impl ActiveAcrCycle {
                         reset_falcon(aperture.guard, 0x1c8000).map_err(pmu::StartError::Stop)?;
                         masked_write(aperture.guard, PMC_ENABLE, mask, previous)
                             .map_err(pmu::StartError::Stop)?;
-                        if read_pri_status(aperture.guard, PMC_ENABLE).map_err(pmu::StartError::Stop)?
-                            & mask != previous
+                        if read_pri_status(aperture.guard, PMC_ENABLE)
+                            .map_err(pmu::StartError::Stop)?
+                            & mask
+                            != previous
                         {
                             return Err(pmu::StartError::Stop(-5));
                         }
@@ -2634,7 +2680,9 @@ impl ActiveAcrCycle {
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
-                unsafe { nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01d1, error as u32) };
+                unsafe {
+                    nv_rs_bringup_note(aperture.guard.pci_token(), 0x4c47_01d1, error as u32)
+                };
             }
         }
         Ok(())

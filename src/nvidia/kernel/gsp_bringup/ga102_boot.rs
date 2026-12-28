@@ -165,6 +165,7 @@ unsafe extern "C" {
         dst: *mut u8,
         max_bytes: usize,
         out_bytes: *mut usize,
+        from_prom: *mut i32,
     ) -> i32;
     fn nv_rs_gsp_log(pci: *mut c_void, stage: u32, a: u32, b: u32);
 }
@@ -1634,6 +1635,7 @@ pub(crate) fn ensure_wpr2_frts_ga102(
             vbios_buf.as_mut_slice().as_mut_ptr(),
             VBIOS_MAX_BYTES,
             &mut vbios_len,
+            core::ptr::null_mut(),
         )
     };
     if rc != 0 || vbios_len < 512 {
@@ -1743,6 +1745,7 @@ pub(crate) fn run_fwsec_sb_ga102(
             vbios_buf.as_mut_slice().as_mut_ptr(),
             VBIOS_MAX_BYTES,
             &mut vbios_len,
+            core::ptr::null_mut(),
         )
     };
     if rc != 0 || vbios_len < 512 {

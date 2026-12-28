@@ -532,12 +532,14 @@ static bool is_vbios_rom_sig(u16 sig)
  * skips NVGI v1/v2/v3 (IFR/RFRD) prefix in BAR0 PROM (0x300000), walks PCIR/NPDS/RGIS +
  * NPDE sub-image descriptors, and copies the VBIOS image starting at `bios_start`. */
 int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
-			 size_t *out_bytes)
+			 size_t *out_bytes, int *from_prom)
 {
 	u16 sig16 = 0;
 	size_t bios_start = 0, off = 0, total = 0;
 	int err, img;
 
+	if (from_prom)
+		*from_prom = 0;
 	if (!pci || !dst || max_bytes < 512 || !out_bytes)
 		return -EINVAL;
 	*out_bytes = 0;
@@ -678,6 +680,8 @@ int nv_rs_gsp_read_vbios(struct nv_rs_pci *pci, u8 *dst, size_t max_bytes,
 		dst[off + 3] = (u8)((val >> 24) & 0xff);
 	}
 	*out_bytes = off;
+	if (from_prom)
+		*from_prom = 1;
 	return 0;
 
 fallback_rom: {

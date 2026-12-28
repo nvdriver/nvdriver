@@ -2628,6 +2628,7 @@ fn serve_gp107_runtime(
             Some(resources),
             golden.as_ref().map(|buf| buf.bytes()),
         ) {
+            nv_rs_bringup_note(pci, 0x4c47_0201, error as u32);
             return if crate::rmapi_node::legacy_bar1_retained(pci) {
                 Err(Gp107RuntimeError::Uncertain(error))
             } else {
@@ -2636,9 +2637,19 @@ fn serve_gp107_runtime(
         }
         drop(golden);
         nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
-        let stopped = park_legacy_runtime(pci, clock);
-        crate::rmapi_node::deactivate_runtime_checked(pci, stopped == Ok(false))
-            .map_err(Gp107RuntimeError::Uncertain)?;
+        let stopped = match park_legacy_runtime(pci, clock) {
+            Ok(stopped) => Ok(stopped),
+            Err(error) => {
+                nv_rs_bringup_note(pci, 0x4c47_0202, error as u32);
+                Err(error)
+            }
+        };
+        crate::rmapi_node::deactivate_runtime_checked(pci, stopped == Ok(false)).map_err(
+            |error| {
+                nv_rs_bringup_note(pci, 0x4c47_0203, error as u32);
+                Gp107RuntimeError::Uncertain(error)
+            },
+        )?;
         stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
     }
 }
@@ -2732,7 +2743,8 @@ fn try_gp107_signed_runtime(
             gp107_firmware::read_pri_status(&mut guard, 0x8_7408)? & 0x0010_0000 != 0,
         )
     };
-    let mut fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    let mut fb_bytes =
+        nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
     if fb_bytes == 0 {
         // A board the system BIOS never POSTed (secondary display, VFIO reset) reports no
         // usable VRAM until the Pascal Devinit has run; the signed layout cannot be sized

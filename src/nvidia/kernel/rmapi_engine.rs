@@ -9395,6 +9395,7 @@ impl LiveEngine {
         if self.pt_quiescence_unconfirmed {
             self.active = false;
             self.pci = core::ptr::null_mut();
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0209, 0) };
             return Err(-16);
         }
         self.golden_shadow.clear_and_free();
@@ -9425,6 +9426,7 @@ impl LiveEngine {
         if graphics.is_some() && self.vram_cursor <= floor {
             self.pci = core::ptr::null_mut();
             self.gpu_id = 0;
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_020a, self.vram_cursor as u32) };
             return Err(-12);
         }
         if vram_probed {
@@ -12152,6 +12154,7 @@ impl LiveEnginePool {
             return Ok(());
         }
         if self.pt_quiescence_unconfirmed(gpu_id) || self.has_unretired_gp107(gpu_id) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0206, 0) };
             return Err(-16);
         }
         // A failed retirement retains the binding and GPU identity, but no
@@ -12170,6 +12173,7 @@ impl LiveEnginePool {
             };
             engine.pci = core::ptr::null_mut();
             if !restored {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0207, 0) };
                 return Err(-16);
             }
             engine.pascal_userd_bar1 = None;
@@ -12180,11 +12184,13 @@ impl LiveEnginePool {
             }
             engine.gpu_id = 0;
         }
-        let engine = self
-            .engines
-            .iter_mut()
-            .find(|e| e.available())
-            .ok_or(-28)?;
+        let engine = match self.engines.iter_mut().find(|e| e.available()) {
+            Some(engine) => engine,
+            None => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0208, self.engines.len() as u32) };
+                return Err(-28);
+            }
+        };
         engine.activate_legacy(
             gpu_id,
             pci,
