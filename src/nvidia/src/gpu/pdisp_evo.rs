@@ -53,10 +53,12 @@ pub mod regs {
     /// Base of EVO Core channel ARMED state mirror (`head` block at `+0x400 + head * 0x300`).
     pub const NV_UDISP_DSI_CHN_ARMED_CORE_HEAD_BASE: u32 = 0x0066_0400;
     pub const NV_UDISP_DSI_CHN_ARMED_CORE_HEAD_STRIDE: u32 = 0x0000_0300;
-    pub const ARMED_HEAD_RASTER_SIZE_OFF: u32 = 0x14;
-    pub const ARMED_HEAD_PIXEL_CLK_OFF: u32 = 0x50;
-    pub const ARMED_HEAD_VIEWPORT_IN_OFF: u32 = 0xb8;
-    pub const ARMED_HEAD_VIEWPORT_OUT_OFF: u32 = 0xc4;
+    pub use crate::gpu::evo_pushbuf::methods::{
+        EVO_HEAD_SET_PIXEL_CLOCK_FREQ as ARMED_HEAD_PIXEL_CLK_OFF,
+        EVO_HEAD_SET_RASTER_SIZE as ARMED_HEAD_RASTER_SIZE_OFF,
+        EVO_HEAD_SET_VIEWPORT_SIZE_IN as ARMED_HEAD_VIEWPORT_IN_OFF,
+        EVO_HEAD_SET_VIEWPORT_SIZE_OUT as ARMED_HEAD_VIEWPORT_OUT_OFF,
+    };
 }
 
 /// `NV_PDISP_DSI_INST_MEM0` (`0x610010`) bitfield definitions.
@@ -90,14 +92,18 @@ pub enum EvoInstTarget {
 }
 
 /// Encodes `NV_PDISP_DSI_INST_MEM0` (`0x610010`) for a 64 KiB-aligned `DisplayInstanceMemory`
-/// physical base address below 1 TiB (`phys_addr < 2^40`).
+/// physical base address below 1 TiB (`phys_addr < 2^40`), excluding PRI fault encodings.
 ///
 /// Verified against `[O]` 8 GiB GP104 (`0x1_fffe_0000`, `VidMem` -> `0x01ff_fe09`).
 pub const fn encode_inst_mem0(phys_addr: u64, target: EvoInstTarget) -> Option<u32> {
     if (phys_addr & 0xffff) != 0 || (phys_addr >> 40) != 0 {
         return None;
     }
-    Some(((phys_addr >> 8) as u32) | (target as u32) | INST_MEM0_STATUS_VALID)
+    let word = ((phys_addr >> 8) as u32) | (target as u32) | INST_MEM0_STATUS_VALID;
+    if is_pri_fault_word(word) {
+        return None;
+    }
+    Some(word)
 }
 
 /// Decodes a valid `NV_PDISP_DSI_INST_MEM0` (`0x610010`) register word into
@@ -477,6 +483,7 @@ mod tests {
         assert_eq!(decode_inst_mem0(0x01ff_fe19), None);
         assert_eq!(decode_inst_mem0(u32::MAX), None);
         assert_eq!(decode_inst_mem0(0xbadf_0009), None);
+        assert_eq!(encode_inst_mem0(0xbad0_0000_00, EvoInstTarget::VidMem), None);
 
         let mut bar0 = MockBar0::new();
         assert_eq!(
@@ -759,7 +766,8 @@ mod tests {
         bar0.set(0x66_0d14, 0x0465_0898)
             .set(0x66_0d50, 0x08d9_ee20)
             .set(0x66_0db8, 0x0438_0780)
-            .set(0x66_0dc4, 0x0438_0780);
+            .set(0x66_0dc0, 0x0438_0780)
+            .set(0x66_0dc4, 0x02d0_0500);
 
         let mode = EvoArmedHeadMode::read(&mut bar0, 3).unwrap();
         assert!(mode.is_active());

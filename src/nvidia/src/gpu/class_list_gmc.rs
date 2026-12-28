@@ -109,10 +109,7 @@ pub fn boot_class_list_probe(
     let Some(b) = reply.filter(|_| status == 0) else {
         return Ok(None);
     };
-    let word = |i: usize| {
-        b.get(4 * i..4 * i + 4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-    };
+    let word = |i: usize| crate::le::get::u32(b, 4 * i);
     let n = (word(0).unwrap_or(0) as usize).min(CLASSLIST_MAX);
     Ok(Some((1..=n).any(|i| word(i) == Some(PMU_CLASS))))
 }
@@ -295,6 +292,13 @@ pub fn ad10x_db_580(implementation: u32) -> Option<&'static [(u32, Eng)]> {
     chip_db(&super::class_db_580::CHIPS, 0x190, implementation)
 }
 
+/// Whether the 580 class database of AD10x `implementation` has a SEC2 class (0xb6b9 / 0x95a1): the engine is then
+/// exposed in GET_ENGINES_V2 on the boards `class_list_580_boot` (kernel `ga10x`) admits, also when its boot query
+/// fails and GSP-RM's class list is kept ([O] AD106M; per-chip membership of the other AD10x implementations is the
+/// shared database's, not separately observed).
+pub fn ad10x_580_has_sec2(implementation: u32) -> bool {
+    ad10x_db_580(implementation).is_some_and(|db| db.iter().any(|&(_, e)| matches!(e, Eng::Sec2)))
+}
 #[cfg(test)]
 #[path = "class_list_gmc_tests.rs"]
 mod tests;

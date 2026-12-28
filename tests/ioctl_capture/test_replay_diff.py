@@ -94,6 +94,29 @@ class ReplayDiffTests(unittest.TestCase):
             self.assertEqual(rd.main(args), 0)
             self.assertEqual(json.loads(report.read_text())["fixed"], data["divergences"])
 
+    def test_update_baseline_requires_success_companion_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            gold, ours, baseline = (Path(td) / name for name in ("g", "o", "b"))
+            record = json.dumps(_rm_control_rec(0x20800102, 2, 0, b"\x00\x00"))
+            gold.write_text(record)
+            ours.write_text(record)
+            verdict = ours.with_suffix(".verdict")
+            args = [
+                "diff", str(gold), "test", str(ours), "--gold-raw",
+                "--require-verdict", "--baseline", str(baseline),
+            ]
+
+            self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
+            self.assertFalse(baseline.exists())
+
+            verdict.write_text("exit=7 records=1\n")
+            self.assertEqual(rd.main([*args, "--update-baseline"]), 2)
+            self.assertFalse(baseline.exists())
+
+            verdict.write_text("exit=0 records=1\n")
+            self.assertEqual(rd.main([*args, "--update-baseline"]), 0)
+            self.assertTrue(baseline.exists())
+
     def test_status_and_not_supported_metrics(self) -> None:
         s1 = rd.step_of(_rm_control_rec(0x20800102, 588, 0, b"\x00" * 16), keep_payload=True)
         s2 = rd.step_of(_rm_control_rec(0x20800102, 588, 0x56, b"\x00" * 16), keep_payload=True)
@@ -127,6 +150,12 @@ class ReplayDiffTests(unittest.TestCase):
         self.assertEqual(metrics_m["payload_exact_matches"], 1)
         self.assertEqual(metrics_m["payload_step_match_rate_pct"], 50.0)
 
+        # Nor may bytes that only the candidate has pass as compared; a golden without any payload stays comparable.
+        issues_s, metrics_s = rd.analyze_workload("old stock", [g, c_missing], [g, g], diff_payload=True)
+        self.assertEqual([i.split(": ")[-1] for i in issues_s], ["missing stock payload"])
+        self.assertEqual(metrics_s["payload_step_match_rate_pct"], 50.0)
+        self.assertEqual(rd.analyze_workload("no payloads", [c_missing], [g], diff_payload=True)[0], [])
+
         # 0x2080a097 slot 4: percentage at +72..+76 is volatile, domain ID at +68..+72 is strict.
         masks = rd.load_field_masks(ROOT / "tools/ioctl_capture/field_masks.json")
         buf1 = bytearray(520)
@@ -158,7 +187,7 @@ class ReplayDiffTests(unittest.TestCase):
                     str(ROOT / "tools/ioctl_capture/nv_ioctl_capture.c"),
                     "-ldl",
                 ],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(res.returncode, 0, f"gcc failed: {res.stderr}")
