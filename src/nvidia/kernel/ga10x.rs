@@ -90,6 +90,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
     #[cfg(all(test, feature = "host"))]
+    fn fixture_hwmon_stored_limits(max_mc: *mut i32, crit_mc: *mut i32);
+    #[cfg(all(test, feature = "host"))]
     fn fixture_hwmon_sample_limits(max_mc: *mut i32, crit_mc: *mut i32) -> u32;
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
@@ -5366,7 +5368,7 @@ impl Ga10xGpu {
             let _ = ht::encode_thermal_event_temp_req(b, ev);
             match self.rm_control_with_copyback(c, s, ht::CMD_THERMAL_EVENT_TEMP, b) {
                 Ok((0, true)) if b[0] == ev => {
-                    if let Some(mc) = ht::decode_thermal_event_temp(b) {
+                    if let Some(mc) = ht::decode_boot_thermal_event_temp(b) {
                         if ev == ht::THERMAL_EVENT_SLOWDOWN {
                             self.hwmon_boot_max_mc = mc;
                         } else {
@@ -5493,6 +5495,7 @@ impl Ga10xGpu {
             (0, 0)
         };
 
+        // SAFETY: poll_telemetry_locked requires the caller to hold the RM API node lock.
         unsafe {
             crate::rmapi_node::ga10x_publish_telemetry(
                 self.gpu_id,
@@ -8604,6 +8607,9 @@ mod tests {
         let _node = crate::rmapi_node::test_rmapi_node();
         for (a, b, bits, max, crit) in [
             (&slow[..], &stop[..], ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT, 91_500, 94_500),
+            (&event(ht::THERMAL_EVENT_SLOWDOWN, 29 << 8)[..],
+             &event(ht::THERMAL_EVENT_SHUTDOWN, 0x9680)[..],
+             ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT, 29_000, 150_500),
             (&refused[..], &stop[..], ht::VALID_TEMP_CRIT, 0, 94_500),
             (&whole[..], &invalid[..], ht::VALID_TEMP_MAX, 99_000, 0),
             (&slow[..h + 8], &slow[..], 0, 0, 0), // short reply and wrong event
@@ -8626,9 +8632,18 @@ mod tests {
                     let _guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
                     g.poll_telemetry_locked(true);
                     assert_eq!(read_limits(), (ht::VALID_POWER | bits, max, crit));
-                    // A later refresh cannot overwrite newer passive limits.
+                    // SAFETY: the guard holds the RM API node lock for publication.
+                    unsafe {
+                        crate::rmapi_node::ga10x_publish_telemetry(
+                            gpu, None, None, None, None, None, None, 0, 92_250, 96_750,
+                        );
+                    }
                     g.poll_telemetry_locked(false);
                     assert_eq!(read_limits(), (ht::VALID_POWER, 0, 0));
+                    let (mut stored_max, mut stored_crit) = (0, 0);
+                    // SAFETY: both output pointers are live and distinct.
+                    unsafe { fixture_hwmon_stored_limits(&mut stored_max, &mut stored_crit) };
+                    assert_eq!((stored_max, stored_crit), (92_250, 96_750));
                 });
             });
         }

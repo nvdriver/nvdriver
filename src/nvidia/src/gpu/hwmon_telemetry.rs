@@ -514,12 +514,18 @@ pub fn encode_thermal_event_temp_req(buf: &mut [u8], event_id: u8) -> bool {
 
 /// Decodes a thermal limit (m°C) from a `0x2080_8546` reply.
 pub fn decode_thermal_event_temp(buf: &[u8]) -> Option<i32> {
-    if buf.len() < 8 {
-        return None;
-    }
+    decode_thermal_limit(buf, 30_000..=150_000)
+}
+
+/// Boot historically validated the truncated whole degrees in 1..=150.
+pub fn decode_boot_thermal_event_temp(buf: &[u8]) -> Option<i32> {
+    decode_thermal_limit(buf, 1_000..=150_999)
+}
+
+fn decode_thermal_limit(buf: &[u8], range: core::ops::RangeInclusive<i64>) -> Option<i32> {
     let raw = rd32(buf, 0x04)? as i32;
     let mc = fxp24_8_to_millic_i64(raw);
-    if (30_000..=150_000).contains(&mc) {
+    if range.contains(&mc) {
         Some(mc as i32)
     } else {
         None
