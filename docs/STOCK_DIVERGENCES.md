@@ -3113,6 +3113,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** translates each matching process into the caller's namespace before checking for duplicates.
   Invisible processes are omitted and each visible PID is listed once.
 - **Why:** the response contains the translated PIDs, so the duplicate check uses those same values.
+- **Stock's likely reason:** unknown. The R580 source does not explain why it compares PIDs across namespaces.
 - **Suspect it when:** the process list differs from stock inside a PID namespace.
 - **No longer different:** both paths visit matching clients in allocation order, including after client or
   object slot reuse. Both stop at 950 PIDs (`GET_PIDS_MAX`). For `MPS_COMPUTE` a client needs the root-child

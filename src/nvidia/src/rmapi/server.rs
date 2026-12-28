@@ -1185,6 +1185,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let client = self.clients[slot].as_mut().unwrap();
             next = client.next_client;
             if core::mem::take(&mut client.pid_match) && count < pi::GET_PIDS_MAX {
+                // stock divergence SD-253: deduplicate the PID visible to the caller.
                 count = pi::pids_add(params, count, caller_pid(client.pid));
             }
         }
