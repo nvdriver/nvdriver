@@ -4112,7 +4112,7 @@ fn startup_and_voltage_only_rollback_require_four_safe_clocks() {
 #[test]
 fn split_rail_limits_startup_and_rollback_clocks() {
     // PWM rounds to 700 mV. GPC limits are 154 there, 149 at 695 mV and 148 at the rollback floor.
-    for ndiv in [149, 154] {
+    for (ndiv, final_ndiv) in [(149, 149), (154, 148)] {
         runtime_case(695_000, |io| {
             io.registers.set_boot_clocks();
             assert_eq!(io.registers.rail_uv(), 700_000);
@@ -4131,7 +4131,7 @@ fn split_rail_limits_startup_and_rollback_clocks() {
 
             let saved = gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers).unwrap();
             teardown_gv100_p0_and_volt(io, Some(&saved), None, false, None, true);
-            assert_eq!(io.registers.gpc_ndiv(), ndiv.min(149));
+            assert_eq!(io.registers.gpc_ndiv(), final_ndiv);
             assert_eq!(io.registers.retained_gv100_p0(), (ndiv > 149).then_some(saved));
             assert_eq!(io.registers.retained_gv100_pmu_volt().is_some(), ndiv > 149);
         });
