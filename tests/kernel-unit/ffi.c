@@ -261,6 +261,13 @@ static u64 fixture_host_ns(void)
 /* For a test that measures its waits: while host time is stopped, a pause of the host does not count. */
 static u64 fixture_host_stopped_at;
 void fixture_clock_stop_host_time(bool stop) { fixture_host_stopped_at = stop ? fixture_host_ns() : 0; }
+/* Freeze host time around one control and charge the wait at queue submission. */
+static u64 fixture_doorbell_delay_ns;
+void fixture_gsp_delay_ns(u64 ns)
+{
+    fixture_clock_stop_host_time(ns != 0);
+    fixture_doorbell_delay_ns = ns;
+}
 /* A DMA revocation due at a time of this clock (TestDmaRevoked::from in ga10x_gsp.rs): it takes effect when the clock
  * is read at or past that time. A host thread that revokes after some host time cannot stand in for it, as the waits
  * above make this clock run far ahead of the host's: a 20 ms host sleep came to seconds of a polling wait. */
@@ -2002,6 +2009,10 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     }
     if (offset != 0x110c00 || value)
         abort();
+    if (fixture_doorbell_delay_ns) {
+        fixture_clock_advance(fixture_doorbell_delay_ns);
+        fixture_doorbell_delay_ns = 0;
+    }
     return 0;
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)

@@ -1138,6 +1138,8 @@ pub(crate) struct Ga10xGpu {
     hwmon_volt_rail_mask: u32,
     hwmon_volt_rail_idx: u8,
     hwmon_pwr_rails: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
+    #[cfg(test)]
+    pub(crate) test_mirror_pin_mode: u32,
     hwmon_i2c_state: u8,
     hwmon_i2c_port: u8,
     hwmon_i2c_addr_7bit: u8,
@@ -3695,6 +3697,9 @@ impl Ga10xGpu {
     pub(crate) fn hwmon_pwr_rails_for_mirror(
         &self,
     ) -> Option<&nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap> {
+        #[cfg(test)]
+        let mode = self.test_mirror_pin_mode;
+        #[cfg(not(test))]
         let mode = hwmon_12vhpwr_pins_mode();
         if mode == 0
             || self.hwmon_pwr_rails.is_empty()
