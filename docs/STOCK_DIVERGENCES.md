@@ -1098,6 +1098,11 @@ Existing entries keep their original numbers.
   below stock's: 0x2070000 of larger carve, 0x451000 held by our clients and 0xab0000 by which stock's 620 GSP-RM heap
   less its idle PMA use is larger than our 580 GSP-RM heap. The carve is now 0x6a00000 against stock's 0x30000 +
   0x5e40000. Contexts past what the pool holds take client-heap chunks (SD-102), which then count as used.
+  On the display-enabled RTX 4090 (0x2684) with 580 GSP-RM, a successful access-map query also lets
+  `record_ad102_580_total` derive the CPU-RM PMA total from the static heap. On the measured 32 GiB BAR1
+  board the 580.178.04 NVIDIA open kernel module reports 25,250,627,584 bytes through CUDA [O]. The
+  client extent is 202 MiB smaller [HW]. The difference stays unavailable for allocation and does not
+  count as a new static BAR1 mapping. The observed idle 1 MiB BAR1 usage difference remains.
   `FB_STATS_GET` (`0x2080132f`, 615+) reports stock's reservations, computed as the CPU-RM computes them, not the
   pool's larger size. The pool keeps no owner per buffer, so what it has in use is one block of the last, unknown
   owner in `cpuFbInfo.fbBlockInfo`, where stock lists its buffers by owner, and `reservedHeapFree` is stock's reserved

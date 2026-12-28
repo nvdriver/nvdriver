@@ -5147,6 +5147,8 @@ impl Ga10xGpu {
                 self.mem.cap_client_to_stock_total();
             }
         }
+        self.mem
+            .record_ad102_580_total(pci.device, self.gmc(), early_access_map);
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
             self.mem.access_map = r580_access_map;
