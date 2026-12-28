@@ -5086,8 +5086,10 @@ unsafe fn apply_live_inforom_retired_pages(
         // (stock divergence SD-104).
         scratch.pbl.clear();
         if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536]) {
+            use nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead;
             match nv_rs_core::gpu::gp100_inforom::read_pbl_checked(rd32, pbl_buf) {
-                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::FoundClean(len) => {
+                res @ (BlockFsObjectRead::FoundClean(len)
+                | BlockFsObjectRead::FoundFallback(len)) => {
                     if let Err(refused) =
                         nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
                             &scratch.obj_buf[..len],
@@ -5097,26 +5099,17 @@ unsafe fn apply_live_inforom_retired_pages(
                     {
                         scratch.pbl.status = refused;
                     }
-                }
-                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::FoundFallback(len) => {
-                    if let Err(refused) =
-                        nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                            &scratch.obj_buf[..len],
-                            false,
-                            &mut scratch.pbl,
-                        )
-                    {
-                        scratch.pbl.status = refused;
+                    if matches!(res, BlockFsObjectRead::FoundFallback(_)) {
+                        // Preserve conservative VRAM page retirement from the recovered older copy,
+                        // while keeping PMU I2C carve eligibility fail-closed.
+                        scratch.pbl.carve_unverified = true;
                     }
-                    // Preserve conservative VRAM page retirement from the recovered older copy,
-                    // while keeping PMU I2C carve eligibility fail-closed.
-                    scratch.pbl.carve_unverified = true;
                 }
-                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Absent => {
+                BlockFsObjectRead::Absent => {
                     // Both flat PROM and JFFS block-FS scans cleanly confirmed no PBL exists.
                     scratch.pbl.confirmed_absent = flat_pbl_absent;
                 }
-                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Error => {}
+                BlockFsObjectRead::Error => {}
             }
         }
     }
@@ -8825,8 +8818,8 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         pbl_v21[5..7].copy_from_slice(&336u16.to_le_bytes());
         pbl_v21[8] = 16; // 64 KiB pages
         pbl_v21[9] = 1; // 1 retired entry
-        pbl_v21[10..14].copy_from_slice(&0x0012_3400u32.to_le_bytes());
-        pbl_v21[90..94].copy_from_slice(&((1u32 << 29) | 0x0012_3400u32).to_le_bytes());
+        pbl_v21[11..15].copy_from_slice(&0x0012_3400u32.to_le_bytes());
+        pbl_v21[171..175].copy_from_slice(&((1u32 << 29) | 0x0012_3400u32).to_le_bytes());
         let write_jffs_blk = |img: &mut [u8], idx: usize, off: u16, seq: u8, data: &[u8]| -> usize {
             let at = area + idx * 0x80;
             img[at..at + 0x80].fill(0);
@@ -8849,7 +8842,16 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         fallback_jffs_rom[bad_newer + 20] ^= 0xff; // corrupt seq-2 checksum
         assert!(!run_scan(node, &fallback_jffs_rom));
         assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
-        assert_eq!(node.gpus.pbl_entries(gpu_id).map(|p| p.count), Some(1));
+        assert_eq!(
+            node.gpus.pbl_entries(gpu_id).map(|p| (p.count, p.ecc_off[0])),
+            Some((1, 0x0012_3400))
+        );
+        assert!(
+            node.classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_id, 0x0012_3400u64 << 12))
+        );
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
 
         // 6. Re-verified clean PROM on a fresh GPU succeeds, then a BAR0 read failure fails closed.

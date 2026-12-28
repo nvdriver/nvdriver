@@ -627,7 +627,6 @@ fn has_any_current_tag_chunk<F: FnMut(u64) -> Option<u32>>(
 }
 
 /// Reassembles one complete JFFS object starting from an already-selected offset-0 chunk.
-/// Reassembles one complete JFFS object starting from an already-selected offset-0 chunk.
 /// Propagates any current-block checksum/length failure encountered during chunk selection
 /// into `saw_bad_current` (and fails immediately when `fail_on_bad` is true).
 fn reassemble_object_from_first<F: FnMut(u64) -> Option<u32>>(
@@ -706,34 +705,48 @@ fn has_any_alt_dir_chunk<F: FnMut(u64) -> Option<u32>>(
     Some(false)
 }
 
-/// Returns `Some(true)` only if every current block carrying `tag` has valid payload length
-/// and passes `prom.read_block` (so a corrupt newer chunk can never silently fall back to an
-/// older block when proving absence). Returns `None` on PROM read failure.
-fn all_current_tag_blocks_intact<F: FnMut(u64) -> Option<u32>>(
+/// Outcome of verifying every current block (optionally filtered by `tag`) in a JFFS area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockIntegrity {
+    AllIntact,
+    CorruptOrUnreadablePayload,
+    HeaderReadError,
+}
+
+/// Checks that every current block matching `tag` (or every current block in the JFFS area when
+/// `tag` is `None`) has valid payload length (`1..=BLOCK - BLOCK_HEADER`) and passes
+/// `prom.read_block`.
+///
+/// Stops on the first failed PROM read so no further dwords are read after a transport failure.
+/// Header read failures return `HeaderReadError`; a bad length, checksum failure, or payload read
+/// failure returns `CorruptOrUnreadablePayload`.
+fn check_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
-    tag: &[u8; 3],
-) -> Option<bool> {
+    tag: Option<&[u8; 3]>,
+) -> BlockIntegrity {
     let mut block = base + BLOCK;
     while block < base + size {
-        let h = prom.header(block)?;
+        let Some(h) = prom.header(block) else {
+            return BlockIntegrity::HeaderReadError;
+        };
         if h.current()
-            && same_bytes(&h.tag, tag)
+            && tag.is_none_or(|wanted| same_bytes(&h.tag, wanted))
             && (h.len == 0
                 || u32::from(h.len) > BLOCK - BLOCK_HEADER
-                || !prom.read_block(block, h.words)?)
+                || prom.read_block(block, h.words) != Some(true))
         {
-            return Some(false);
+            return BlockIntegrity::CorruptOrUnreadablePayload;
         }
         block += BLOCK;
     }
-    Some(true)
+    BlockIntegrity::AllIntact
 }
 
 /// Verifies via the JFFS `"ROM"` directory object that `tag` is intentionally absent from this
 /// InfoROM (rather than listed in `"ROM"` with all of its data blocks erased or unreadable, or
-/// accompanied by an alternate `"RFR"`/`"ROX"` root directory).
+/// accompanied by an alternate `"RFR"`/`"ROX"` root directory or any corrupt current block).
 #[inline(never)]
 fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
@@ -748,7 +761,7 @@ fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     if has_any_alt_dir_chunk(prom, base, size) != Some(false) {
         return false;
     }
-    if all_current_tag_blocks_intact(prom, base, size, b"ROM") != Some(true) {
+    if check_current_blocks_intact(prom, base, size, None) != BlockIntegrity::AllIntact {
         return false;
     }
     let mut saw_bad_rom = false;
@@ -778,21 +791,26 @@ fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     }
 }
 
-/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
-/// into caller-supplied scratch `buf`, distinguishing a clean object (`FoundClean`), an older
-/// fallback recovery after skipping a corrupt current block (`FoundFallback`), a cleanly
-/// confirmed absent object (`Absent`), and an unrecoverable error (`Error`).
+/// Shared JFFS object reassembly path. When `verify_integrity` is `true`, also distinguishes
+/// clean vs fallback reads (`FoundClean` vs `FoundFallback`) and performs strict clean-absence
+/// verification (`Absent`); when `false` (`read_object_into`), skips extra scans of unused stale
+/// duplicates and absence proofs so permissive object recovery (e.g. ECC v4.1) stops immediately
+/// on any failed read without reading unused blocks.
 #[inline(never)]
-pub fn read_object_checked(
+fn read_object_inner(
     rd32: impl FnMut(u64) -> Option<u32>,
     tag: &[u8; 3],
     buf: &mut [u8],
+    verify_integrity: bool,
 ) -> BlockFsObjectRead {
     let mut prom = Prom::new(rd32);
     let Some((first_w0, area, saw_malformed_jffs)) = prom.find_area_checked() else {
         return BlockFsObjectRead::Error;
     };
     let Some((base, size)) = area else {
+        if !verify_integrity {
+            return BlockFsObjectRead::Error;
+        }
         use crate::gpu::inforom_spi::has_pci_rom_signature;
         return if !saw_malformed_jffs
             && has_pci_rom_signature(first_w0)
@@ -803,15 +821,15 @@ pub fn read_object_checked(
             BlockFsObjectRead::Error
         };
     };
-    let Some(all_intact) = all_current_tag_blocks_intact(&mut prom, base, size, tag) else {
-        return BlockFsObjectRead::Error;
-    };
-    let mut saw_bad_current = !all_intact;
+    let mut saw_bad_current = false;
     let first_chunk =
         match pick_chunk_covering(&mut prom, base, size, tag, 0, &mut saw_bad_current, false) {
             None => return BlockFsObjectRead::Error,
             Some(Some(chunk)) => chunk,
             Some(None) => {
+                if !verify_integrity {
+                    return BlockFsObjectRead::Error;
+                }
                 return match has_any_current_tag_chunk(&mut prom, base, size, tag) {
                     Some(false)
                         if !saw_malformed_jffs
@@ -828,7 +846,7 @@ pub fn read_object_checked(
     // Block-FS protects every 128-byte block with its own checksum (`prom.read_block`;
     // not with state bit 3) and does not maintain the inner InfoROM object checksum byte,
     // so callers must skip `inforom_verify_checksum`.
-    match reassemble_object_from_first(
+    let Some(obj_len) = reassemble_object_from_first(
         &mut prom,
         base,
         size,
@@ -837,11 +855,33 @@ pub fn read_object_checked(
         buf,
         &mut saw_bad_current,
         false,
-    ) {
-        Some(obj_len) if !saw_bad_current => BlockFsObjectRead::FoundClean(obj_len),
-        Some(obj_len) => BlockFsObjectRead::FoundFallback(obj_len),
-        None => BlockFsObjectRead::Error,
+    ) else {
+        return BlockFsObjectRead::Error;
+    };
+    if !verify_integrity {
+        return BlockFsObjectRead::FoundClean(obj_len);
     }
+    if saw_bad_current {
+        return BlockFsObjectRead::FoundFallback(obj_len);
+    }
+    match check_current_blocks_intact(&mut prom, base, size, Some(tag)) {
+        BlockIntegrity::AllIntact => BlockFsObjectRead::FoundClean(obj_len),
+        BlockIntegrity::CorruptOrUnreadablePayload => BlockFsObjectRead::FoundFallback(obj_len),
+        BlockIntegrity::HeaderReadError => BlockFsObjectRead::Error,
+    }
+}
+
+/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
+/// into caller-supplied scratch `buf`, distinguishing a clean object (`FoundClean`), an older
+/// fallback recovery after skipping a corrupt current block (`FoundFallback`), a cleanly
+/// confirmed absent object (`Absent`), and an unrecoverable error (`Error`).
+#[inline(never)]
+pub fn read_object_checked(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> BlockFsObjectRead {
+    read_object_inner(rd32, tag, buf, true)
 }
 
 /// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
@@ -854,7 +894,7 @@ pub fn read_object_into(
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<usize> {
-    match read_object_checked(rd32, tag, buf) {
+    match read_object_inner(rd32, tag, buf, false) {
         BlockFsObjectRead::FoundClean(len) | BlockFsObjectRead::FoundFallback(len) => Some(len),
         BlockFsObjectRead::Absent | BlockFsObjectRead::Error => None,
     }
@@ -2018,8 +2058,9 @@ mod tests {
             BlockFsObjectRead::FoundClean(336)
         );
 
-        // 15. Newer PBL block corrupts AFTER the prepass (during selection) -> still
-        //     FoundFallback(336), never FoundClean.
+        // 15. Newer PBL block corrupts AFTER selection (during payload copy) -> Error
+        //     (never FoundClean), and a stale duplicate that corrupts before the post-check ->
+        //     FoundFallback(336).
         let mut im_flaky_pbl = Image::new(0x4_0000);
         im_flaky_pbl.block(0x02, b"PBL", 0, 1, &pbl[..112]);
         im_flaky_pbl.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
@@ -2041,7 +2082,23 @@ mod tests {
                 },
                 &mut buf
             ),
+            BlockFsObjectRead::Error
+        );
+        // If an older stale duplicate corrupts (even though selection skipped its payload), the
+        // post-check still downgrades to FoundFallback(336).
+        let mut im_corrupt_stale = Image::new(0x4_0000);
+        im_corrupt_stale.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        im_corrupt_stale.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_corrupt_stale.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let corrupt_stale_at = im_corrupt_stale.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_corrupt_stale.bytes[corrupt_stale_at + 20] ^= 0xff;
+        assert_eq!(
+            read_pbl_checked(|addr| im_corrupt_stale.dword(addr), &mut buf),
             BlockFsObjectRead::FoundFallback(336)
+        );
+        assert_eq!(
+            read_pbl_into(|addr| im_corrupt_stale.dword(addr), &mut buf),
+            Some(336)
         );
 
         // 16. Newer ROM directory listing PBL corrupts AFTER the prepass -> strict directory
@@ -2083,5 +2140,92 @@ mod tests {
                 BlockFsObjectRead::Error
             );
         }
+
+        // 18. Corrupt-checksum current block with an unrelated/damaged tag (`QBL`, as from a
+        //     corrupted `PBL` tag) alongside an intact `ROM` omitting `PBL` -> Error on the
+        //     absence path, while permissive recovery of a complete `PBL` object still succeeds.
+        let mut im_damaged_tag = Image::new(0x4_0000);
+        im_damaged_tag.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
+        im_damaged_tag.block(0x02, b"IMG", 0, 1, &img);
+        let qbl_at = im_damaged_tag.block(0x02, b"QBL", 0, 1, &pbl[..112]);
+        im_damaged_tag.bytes[qbl_at + 20] ^= 0xff; // break block checksum
+        assert_eq!(
+            read_pbl_checked(|addr| im_damaged_tag.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+        im_damaged_tag.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_damaged_tag.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_damaged_tag.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        assert_eq!(
+            read_pbl_checked(|addr| im_damaged_tag.dword(addr), &mut buf),
+            BlockFsObjectRead::FoundClean(336)
+        );
+        assert_eq!(
+            read_pbl_into(|addr| im_damaged_tag.dword(addr), &mut buf),
+            Some(336)
+        );
+
+        // 19. Payload read failure on an unused older duplicate block marks `FoundFallback` for
+        //     carve safety while preserving permissive `read_object_into` / `read_pbl_into`
+        //     recovery of the readable newer copy; a header read failure still returns Error/None.
+        let mut im_stale_payload_err = Image::new(0x4_0000);
+        im_stale_payload_err.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        im_stale_payload_err.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_stale_payload_err.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let stale_dup_at = im_stale_payload_err.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        let stale_payload_word = PROM_BASE + (stale_dup_at + 20) as u64;
+        let stale_header_word = PROM_BASE + stale_dup_at as u64;
+        assert_eq!(
+            read_pbl_checked(
+                |addr| {
+                    if addr == stale_payload_word {
+                        None
+                    } else {
+                        im_stale_payload_err.dword(addr)
+                    }
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::FoundFallback(336)
+        );
+        assert_eq!(
+            read_pbl_into(
+                |addr| {
+                    if addr == stale_payload_word {
+                        None
+                    } else {
+                        im_stale_payload_err.dword(addr)
+                    }
+                },
+                &mut buf
+            ),
+            Some(336)
+        );
+        assert_eq!(
+            read_pbl_checked(
+                |addr| {
+                    if addr == stale_header_word {
+                        None
+                    } else {
+                        im_stale_payload_err.dword(addr)
+                    }
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::Error
+        );
+        assert_eq!(
+            read_pbl_into(
+                |addr| {
+                    if addr == stale_header_word {
+                        None
+                    } else {
+                        im_stale_payload_err.dword(addr)
+                    }
+                },
+                &mut buf
+            ),
+            None
+        );
     }
 }
