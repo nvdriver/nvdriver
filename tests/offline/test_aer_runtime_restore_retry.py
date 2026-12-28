@@ -38,14 +38,21 @@ typedef uint64_t u64;
 struct mutex { bool locked; };
 struct rw_semaphore { int readers; };
 
+struct pci_dev { int dummy; };
+static struct pci_dev test_pdev;
 static unsigned long jiffies = 10;
 static struct mutex nv_rs_bar1_op_locks[2];
 static struct rw_semaphore nv_rs_modeset_bar1_revoke_rwsem;
 static int test_slot = 0;
 static u64 test_seq = 5;
 static int calls;
+static int native_snapshot_calls;
+static bool native_snapshot_saw_op_lock;
 static int native_restore_calls;
 static bool native_restore_saw_op_lock;
+static unsigned long native_restore_deadline;
+static u64 native_restore_gen;
+static int pci_puts;
 static int sleeps;
 static int busy_before_ok;
 static int op_lock_timeouts;
@@ -58,12 +65,31 @@ static int deadline_checks;
 static unsigned long msecs_to_jiffies(unsigned int ms) { return ms / 10; }
 static int nv_rs_bar1_gpu_slot(u32 gpu_id) { (void)gpu_id; return test_slot; }
 static u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return test_seq; }
-static void nv_rs_rmapi_restore_native_dmabufs_seq(u32 gpu_id, u64 expected_seq)
+static struct pci_dev *nv_rs_rmapi_take_native_dmabuf_restore_target(u32 gpu_id,
+                                                                      u64 expected_seq,
+                                                                      u64 *expected_rt_gen_out)
 {
     (void)gpu_id;
     (void)expected_seq;
+    native_snapshot_calls++;
+    native_snapshot_saw_op_lock = nv_rs_bar1_op_locks[0].locked;
+    if (expected_rt_gen_out)
+        *expected_rt_gen_out = 42u;
+    return &test_pdev;
+}
+static void nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long deadline,
+                                                 u64 expected_rt_gen)
+{
+    assert(pdev == &test_pdev);
     native_restore_calls++;
     native_restore_saw_op_lock = nv_rs_bar1_op_locks[0].locked;
+    native_restore_deadline = deadline;
+    native_restore_gen = expected_rt_gen;
+}
+static void pci_dev_put(struct pci_dev *pdev)
+{
+    assert(pdev == &test_pdev);
+    pci_puts++;
 }
 
 static void check_fresh_deadline(unsigned long deadline)
@@ -179,13 +205,17 @@ int main(void)
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
 
-    /* 5. NULL modeset callback still restores native dma-bufs under op-lock on matching seq. */
+    /* 5. NULL modeset callback snapshots under op-lock, unlocks, then runs bounded native restore. */
     nv_rs_modeset_bar1_revoke_fn = NULL;
-    jiffies = 400; calls = 0; native_restore_calls = 0; native_restore_saw_op_lock = false;
+    jiffies = 400; calls = 0; native_snapshot_calls = 0; native_snapshot_saw_op_lock = false;
+    native_restore_calls = 0; native_restore_saw_op_lock = true; native_restore_deadline = 0;
+    native_restore_gen = 0; pci_puts = 0;
     sleeps = 0; deadline_checks = 0; last_deadline = 0;
     test_seq = 9;
     nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 9u);
-    assert(calls == 0 && native_restore_calls == 1 && native_restore_saw_op_lock);
+    assert(calls == 0 && native_snapshot_calls == 1 && native_snapshot_saw_op_lock);
+    assert(native_restore_calls == 1 && !native_restore_saw_op_lock);
+    assert(native_restore_deadline > jiffies && native_restore_gen == 42u && pci_puts == 1);
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
 

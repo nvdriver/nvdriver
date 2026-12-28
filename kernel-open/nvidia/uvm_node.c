@@ -154,6 +154,11 @@ static bool nv_rs_uvm_proc_reap_pending(void)
     return READ_ONCE(nv_rs_uvm_proc_dying) || READ_ONCE(nv_rs_uvm_proc_dying_root);
 }
 
+/* Every supported kernel exports it, but before Linux 6.4 linux/namei.h declares it only where a distribution
+ * backported that (Ubuntu 22.04 did; RHEL 9 and Debian 12 did not). Repeating the declaration is valid C. */
+int vfs_path_lookup(struct dentry *dentry, struct vfsmount *mnt, const char *name, unsigned int flags,
+                    struct path *path);
+
 /* Whether driver/nvidia-uvm already exists in the global procfs tree (for example from a
  * loaded nvidia-uvm.ko). Every procfs mount shows the same proc_dir_entry tree, so look it
  * up from PID 1's root rather than the caller's, which a chroot or mount namespace can hide.
@@ -616,8 +621,10 @@ static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    /* On each CPU page's first DMA map, check the current mask and the GPU's
+     * default width in the same locked lookup. */
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
+        nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
     return dev;
 }
 
@@ -1329,6 +1336,10 @@ struct nv_rs_hmm_block {
     /* a CPU invalidation callback is retiring pages of this block and drops nv_rs_hmm_lock between retries, so the
      * fault worker requeues its pages rather than mapping them meanwhile (nv_rs_uvm_hmm_invalidate) */
     unsigned int invalidating;
+    /* how many CPU invalidations retired pages of this block; not a migration's of the driver's own, which the notifier
+     * skips. A migration that sees it change does not map what it moved: the CPU mapping it moved may be gone, and the
+     * video page is then free once the migration ends (nv_rs_uvm_hmm_migrate) */
+    u64 invalidations;
     /* the tree lost its video memory before its GPU's DMA was confirmed stopped: its pages are held until
      * nv_rs_uvm_hmm_gpu_quiesced */
     bool lost;
@@ -1562,6 +1573,7 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     first = (start - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     last = (end - 1 - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     block->invalidating++;
+    block->invalidations++;
     for (;;) {
         pass_start = jiffies;
         if (nv_rs_uvm_hmm_retire_pass(block, first, last))
@@ -2643,7 +2655,7 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
 {
     struct nv_rs_hmm_block *block = d->block;
     u64 page = (d->addr >> PAGE_SHIFT) & (NV_RS_HMM_BLOCK_PAGES - 1);
-    u64 vid = d->vid, src = 0, stale = 0, old_pfn;
+    u64 vid = d->vid, src = 0, stale = 0, old_pfn, invalidations;
     void *dev = NULL;
     u32 res;
     int what, err;
@@ -2653,9 +2665,14 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
      * retiring is not mapped into meanwhile (nv_rs_uvm_hmm_map queues the page again); both under nv_rs_hmm_lock */
     nv_rs_hmm_lock();
     held = test_bit(page, block->held) || block->invalidating;
+    invalidations = block->invalidations;
     nv_rs_hmm_unlock();
     if (held)
         return;
+    /* an invalidation counted above changes the page tables before the page is isolated; a later one, counted, may
+     * drop the migration entry and with it the page's only mapping (MADV_DONTNEED of another thread takes mmap_lock
+     * for read too) */
+    nv_rs_hmm_notifier_settle(block->notifier);
     what = nv_rs_hmm_migrate_setup(d->mig, d->devmem, d->mm, d->addr, block);
     if (what < 0)
         return;
@@ -2775,10 +2792,10 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
         } else {
             res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, NULL);
         }
-    } else if (block->invalidating) {
-        /* an invalidation started since: the page moves, its fault waits for the pass after the invalidation. A
-         * UVM_MIGRATE succeeds unmapped: stock's invalidation waits for the block lock its migration holds and then
-         * unmaps the page it mapped, which leaves the same state */
+    } else if (block->invalidating || block->invalidations != invalidations) {
+        /* an invalidation started since, and may have ended: the page moves, its fault waits for the pass after the
+         * invalidation. A UVM_MIGRATE succeeds unmapped: stock's invalidation waits for the block lock its migration
+         * holds and then unmaps the page it mapped, which leaves the same state */
         res = d->api ? NV_RS_HMM_NOT_MAPPED :
                        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
         if (test_bit(page, block->mapped))

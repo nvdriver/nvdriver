@@ -146,6 +146,7 @@ struct nv_rs_dmabuf_blocked_slot {
     u64 aer_disconnect_seq;
     u64 pm_gen;
     u64 runtime_gen;
+    bool runtime_established;
 };
 static struct nv_rs_dmabuf_blocked_slot nv_rs_dmabuf_blocked_pdevs[NV_RS_DMABUF_MAX_BLOCKED_PDEVS];
 struct nv_rs_dmabuf_blocked_overflow_node {
@@ -155,6 +156,7 @@ struct nv_rs_dmabuf_blocked_overflow_node {
     u64 aer_disconnect_seq;
     u64 pm_gen;
     u64 runtime_gen;
+    bool runtime_established;
     bool persistent;
 };
 static LIST_HEAD(nv_rs_dmabuf_blocked_overflow);
@@ -420,14 +422,18 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
 
         for (i = 0; i < NV_RS_DMABUF_MAX_BLOCKED_PDEVS; i++) {
             if (nv_rs_dmabuf_blocked_pdevs[i].pdev == pdev) {
-                if (rt_was_held_out &&
-                    (nv_rs_dmabuf_blocked_pdevs[i].reasons & NV_RS_DMABUF_BLOCK_RUNTIME))
+                bool had_rt = !!(nv_rs_dmabuf_blocked_pdevs[i].reasons & NV_RS_DMABUF_BLOCK_RUNTIME);
+
+                if (rt_was_held_out && had_rt && nv_rs_dmabuf_blocked_pdevs[i].runtime_established)
                     *rt_was_held_out = true;
                 nv_rs_dmabuf_blocked_pdevs[i].reasons |= reason_mask;
                 if (assigned_gen)
                     nv_rs_dmabuf_blocked_pdevs[i].pm_gen = assigned_gen;
-                if (assigned_rt_gen)
+                if (assigned_rt_gen) {
                     nv_rs_dmabuf_blocked_pdevs[i].runtime_gen = assigned_rt_gen;
+                    if (!had_rt)
+                        nv_rs_dmabuf_blocked_pdevs[i].runtime_established = false;
+                }
                 present = true;
                 break;
             }
@@ -437,13 +443,18 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
         if (!present) {
             list_for_each_entry(ov, &nv_rs_dmabuf_blocked_overflow, list) {
                 if (ov->pdev == pdev) {
-                    if (rt_was_held_out && (ov->reasons & NV_RS_DMABUF_BLOCK_RUNTIME))
+                    bool had_rt = !!(ov->reasons & NV_RS_DMABUF_BLOCK_RUNTIME);
+
+                    if (rt_was_held_out && had_rt && ov->runtime_established)
                         *rt_was_held_out = true;
                     ov->reasons |= reason_mask;
                     if (assigned_gen)
                         ov->pm_gen = assigned_gen;
-                    if (assigned_rt_gen)
+                    if (assigned_rt_gen) {
                         ov->runtime_gen = assigned_rt_gen;
+                        if (!had_rt)
+                            ov->runtime_established = false;
+                    }
                     present = true;
                     break;
                 }
@@ -455,6 +466,7 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                 nv_rs_dmabuf_blocked_pdevs[free_slot].reasons = reason_mask;
                 nv_rs_dmabuf_blocked_pdevs[free_slot].pm_gen = assigned_gen;
                 nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_gen = assigned_rt_gen;
+                nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_established = false;
             } else {
                 need_alloc = true;
             }
@@ -470,6 +482,7 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                 prealloc->reasons = reason_mask;
                 prealloc->pm_gen = assigned_gen;
                 prealloc->runtime_gen = assigned_rt_gen;
+                prealloc->runtime_established = false;
                 list_add_tail(&prealloc->list, &nv_rs_dmabuf_blocked_overflow);
                 prealloc = NULL;
             } else {
@@ -482,14 +495,20 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                 free_slot = -1;
                 for (i = 0; i < NV_RS_DMABUF_MAX_BLOCKED_PDEVS; i++) {
                     if (nv_rs_dmabuf_blocked_pdevs[i].pdev == pdev) {
-                        if (rt_was_held_out &&
-                            (nv_rs_dmabuf_blocked_pdevs[i].reasons & NV_RS_DMABUF_BLOCK_RUNTIME))
+                        bool had_rt = !!(nv_rs_dmabuf_blocked_pdevs[i].reasons &
+                                         NV_RS_DMABUF_BLOCK_RUNTIME);
+
+                        if (rt_was_held_out && had_rt &&
+                            nv_rs_dmabuf_blocked_pdevs[i].runtime_established)
                             *rt_was_held_out = true;
                         nv_rs_dmabuf_blocked_pdevs[i].reasons |= reason_mask;
                         if (assigned_gen)
                             nv_rs_dmabuf_blocked_pdevs[i].pm_gen = assigned_gen;
-                        if (assigned_rt_gen)
+                        if (assigned_rt_gen) {
                             nv_rs_dmabuf_blocked_pdevs[i].runtime_gen = assigned_rt_gen;
+                            if (!had_rt)
+                                nv_rs_dmabuf_blocked_pdevs[i].runtime_established = false;
+                        }
                         present = true;
                         break;
                     }
@@ -499,13 +518,18 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                 if (!present) {
                     list_for_each_entry(ov, &nv_rs_dmabuf_blocked_overflow, list) {
                         if (ov->pdev == pdev) {
-                            if (rt_was_held_out && (ov->reasons & NV_RS_DMABUF_BLOCK_RUNTIME))
+                            bool had_rt = !!(ov->reasons & NV_RS_DMABUF_BLOCK_RUNTIME);
+
+                            if (rt_was_held_out && had_rt && ov->runtime_established)
                                 *rt_was_held_out = true;
                             ov->reasons |= reason_mask;
                             if (assigned_gen)
                                 ov->pm_gen = assigned_gen;
-                            if (assigned_rt_gen)
+                            if (assigned_rt_gen) {
                                 ov->runtime_gen = assigned_rt_gen;
+                                if (!had_rt)
+                                    ov->runtime_established = false;
+                            }
                             present = true;
                             break;
                         }
@@ -517,11 +541,13 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                         nv_rs_dmabuf_blocked_pdevs[free_slot].reasons = reason_mask;
                         nv_rs_dmabuf_blocked_pdevs[free_slot].pm_gen = assigned_gen;
                         nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_gen = assigned_rt_gen;
+                        nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_established = false;
                     } else if (prealloc) {
                         prealloc->pdev = pdev;
                         prealloc->reasons = reason_mask;
                         prealloc->pm_gen = assigned_gen;
                         prealloc->runtime_gen = assigned_rt_gen;
+                        prealloc->runtime_established = false;
                         list_add_tail(&prealloc->list, &nv_rs_dmabuf_blocked_overflow);
                         prealloc = NULL;
                     } else {
@@ -536,8 +562,10 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                 nv_rs_dmabuf_blocked_pdevs[i].reasons &= ~reason_mask;
                 if (reason_mask & NV_RS_DMABUF_BLOCK_PM)
                     nv_rs_dmabuf_blocked_pdevs[i].pm_gen = 0;
-                if (reason_mask & NV_RS_DMABUF_BLOCK_RUNTIME)
+                if (reason_mask & NV_RS_DMABUF_BLOCK_RUNTIME) {
                     nv_rs_dmabuf_blocked_pdevs[i].runtime_gen = 0;
+                    nv_rs_dmabuf_blocked_pdevs[i].runtime_established = false;
+                }
                 if (!nv_rs_dmabuf_blocked_pdevs[i].reasons)
                     nv_rs_dmabuf_blocked_pdevs[i].pdev = NULL;
             }
@@ -547,8 +575,10 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                 ov->reasons &= ~reason_mask;
                 if (reason_mask & NV_RS_DMABUF_BLOCK_PM)
                     ov->pm_gen = 0;
-                if (reason_mask & NV_RS_DMABUF_BLOCK_RUNTIME)
+                if (reason_mask & NV_RS_DMABUF_BLOCK_RUNTIME) {
                     ov->runtime_gen = 0;
+                    ov->runtime_established = false;
+                }
                 if (!ov->reasons && !ov->persistent) {
                     list_del(&ov->list);
                     kfree(ov);
@@ -2210,7 +2240,8 @@ static struct nv_rs_dmabuf_pm_restore_slot
 static void nv_rs_dmabuf_restore_pm_gen(struct pci_dev *pdev, u64 expected_pm_gen,
                                         bool has_deadline, unsigned long deadline);
 static void nv_rs_dmabuf_restore_runtime_gen_impl(struct pci_dev *pdev, u64 expected_rt_gen,
-                                                  bool has_deadline, unsigned long deadline);
+                                                  bool has_deadline, unsigned long deadline,
+                                                  bool is_failure_rollback);
 
 static void nv_rs_dmabuf_rt_restore_work_fn(struct work_struct *work)
 {
@@ -2231,7 +2262,7 @@ static void nv_rs_dmabuf_rt_restore_work_fn(struct work_struct *work)
     if (!pdev)
         return;
 
-    nv_rs_dmabuf_restore_runtime_gen_impl(pdev, rt_gen, false, 0);
+    nv_rs_dmabuf_restore_runtime_gen_impl(pdev, rt_gen, false, 0, true);
     pci_dev_put(pdev);
 }
 
@@ -3068,35 +3099,85 @@ void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev)
     nv_rs_dmabuf_restore_reason(pdev, NV_RS_DMABUF_BLOCK_PM);
 }
 
+void nv_rs_dmabuf_mark_runtime_committed(struct pci_dev *pdev, u64 expected_rt_gen)
+{
+    struct nv_rs_dmabuf_blocked_overflow_node *ov;
+    unsigned long flags;
+    unsigned int i;
+
+    if (!pdev || !expected_rt_gen)
+        return;
+    spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
+    for (i = 0; i < NV_RS_DMABUF_MAX_BLOCKED_PDEVS; i++) {
+        if (nv_rs_dmabuf_blocked_pdevs[i].pdev == pdev &&
+            (nv_rs_dmabuf_blocked_pdevs[i].reasons & NV_RS_DMABUF_BLOCK_RUNTIME) &&
+            nv_rs_dmabuf_blocked_pdevs[i].runtime_gen == expected_rt_gen)
+            nv_rs_dmabuf_blocked_pdevs[i].runtime_established = true;
+    }
+    list_for_each_entry(ov, &nv_rs_dmabuf_blocked_overflow, list) {
+        if (ov->pdev == pdev &&
+            (ov->reasons & NV_RS_DMABUF_BLOCK_RUNTIME) &&
+            ov->runtime_gen == expected_rt_gen)
+            ov->runtime_established = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
+}
+
 static bool nv_rs_dmabuf_runtime_gen_state_locked(const struct pci_dev *pdev,
                                                   u64 expected_rt_gen,
-                                                  bool *other_blocked)
+                                                  bool *other_blocked,
+                                                  bool *established_out)
 {
     struct nv_rs_dmabuf_blocked_overflow_node *ov;
     unsigned int i;
     u32 reasons = 0;
     u64 cur_gen = 0;
+    bool established = false;
 
     *other_blocked = nv_rs_dmabuf_blocked_all;
     for (i = 0; i < NV_RS_DMABUF_MAX_BLOCKED_PDEVS; i++) {
         if (nv_rs_dmabuf_blocked_pdevs[i].pdev == pdev) {
             reasons |= nv_rs_dmabuf_blocked_pdevs[i].reasons;
-            if (nv_rs_dmabuf_blocked_pdevs[i].runtime_gen)
+            if (nv_rs_dmabuf_blocked_pdevs[i].runtime_gen) {
                 cur_gen = nv_rs_dmabuf_blocked_pdevs[i].runtime_gen;
+                established = nv_rs_dmabuf_blocked_pdevs[i].runtime_established;
+            }
         }
     }
     list_for_each_entry(ov, &nv_rs_dmabuf_blocked_overflow, list) {
         if (ov->pdev == pdev) {
             reasons |= ov->reasons;
-            if (ov->runtime_gen)
+            if (ov->runtime_gen) {
                 cur_gen = ov->runtime_gen;
+                established = ov->runtime_established;
+            }
         }
     }
     if (reasons & ~NV_RS_DMABUF_BLOCK_RUNTIME)
         *other_blocked = true;
+    if (established_out)
+        *established_out = established;
     return expected_rt_gen != 0 &&
            (reasons & NV_RS_DMABUF_BLOCK_RUNTIME) &&
            cur_gen == expected_rt_gen;
+}
+
+static void nv_rs_dmabuf_set_runtime_established_locked(struct pci_dev *pdev,
+                                                        u64 expected_rt_gen,
+                                                        bool established)
+{
+    struct nv_rs_dmabuf_blocked_overflow_node *ov;
+    unsigned int i;
+
+    for (i = 0; i < NV_RS_DMABUF_MAX_BLOCKED_PDEVS; i++) {
+        if (nv_rs_dmabuf_blocked_pdevs[i].pdev == pdev &&
+            nv_rs_dmabuf_blocked_pdevs[i].runtime_gen == expected_rt_gen)
+            nv_rs_dmabuf_blocked_pdevs[i].runtime_established = established;
+    }
+    list_for_each_entry(ov, &nv_rs_dmabuf_blocked_overflow, list) {
+        if (ov->pdev == pdev && ov->runtime_gen == expected_rt_gen)
+            ov->runtime_established = established;
+    }
 }
 
 static void nv_rs_dmabuf_clear_runtime_if_gen(struct pci_dev *pdev, u64 expected_rt_gen)
@@ -3111,6 +3192,7 @@ static void nv_rs_dmabuf_clear_runtime_if_gen(struct pci_dev *pdev, u64 expected
             nv_rs_dmabuf_blocked_pdevs[i].runtime_gen == expected_rt_gen) {
             nv_rs_dmabuf_blocked_pdevs[i].reasons &= ~NV_RS_DMABUF_BLOCK_RUNTIME;
             nv_rs_dmabuf_blocked_pdevs[i].runtime_gen = 0;
+            nv_rs_dmabuf_blocked_pdevs[i].runtime_established = false;
             if (!nv_rs_dmabuf_blocked_pdevs[i].reasons)
                 nv_rs_dmabuf_blocked_pdevs[i].pdev = NULL;
         }
@@ -3119,6 +3201,7 @@ static void nv_rs_dmabuf_clear_runtime_if_gen(struct pci_dev *pdev, u64 expected
         if (ov->pdev == pdev && ov->runtime_gen == expected_rt_gen) {
             ov->reasons &= ~NV_RS_DMABUF_BLOCK_RUNTIME;
             ov->runtime_gen = 0;
+            ov->runtime_established = false;
             if (!ov->reasons && !ov->persistent) {
                 list_del(&ov->list);
                 kfree(ov);
@@ -3166,19 +3249,25 @@ static void nv_rs_dmabuf_queue_rt_restore(struct pci_dev *pdev, u64 rt_gen)
 }
 
 static void nv_rs_dmabuf_restore_runtime_gen_impl(struct pci_dev *pdev, u64 expected_rt_gen,
-                                                  bool has_deadline, unsigned long deadline)
+                                                  bool has_deadline, unsigned long deadline,
+                                                  bool is_failure_rollback)
 {
     struct nv_rs_dmabuf_batch_entry stack_batch[NV_RS_DMABUF_STACK_BATCH];
     struct nv_rs_dmabuf_batch_entry *batch;
     size_t cap;
     unsigned long flags;
     u64 cursor_seq = 0;
-    bool more = true, match, other_blocked = false, deferred = false;
+    bool more = true, match, other_blocked = false, established = false, deferred = false;
 
     if (!pdev || !expected_rt_gen)
         return;
     spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
-    match = nv_rs_dmabuf_runtime_gen_state_locked(pdev, expected_rt_gen, &other_blocked);
+    match = nv_rs_dmabuf_runtime_gen_state_locked(pdev, expected_rt_gen, &other_blocked,
+                                                  &established);
+    if (match && is_failure_rollback && established)
+        match = false;
+    else if (match && !is_failure_rollback)
+        nv_rs_dmabuf_set_runtime_established_locked(pdev, expected_rt_gen, false);
     spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
     if (!match)
         return;
@@ -3230,7 +3319,10 @@ static void nv_rs_dmabuf_restore_runtime_gen_impl(struct pci_dev *pdev, u64 expe
                 mutex_lock(&priv->lock);
             }
             spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
-            match = nv_rs_dmabuf_runtime_gen_state_locked(pdev, expected_rt_gen, &other_blocked);
+            match = nv_rs_dmabuf_runtime_gen_state_locked(pdev, expected_rt_gen, &other_blocked,
+                                                          &established);
+            if (is_failure_rollback && established)
+                match = false;
             if (match && !other_blocked && !priv->revoked) {
                 WRITE_ONCE(priv->peer_suspended, false);
                 WRITE_ONCE(priv->suspended, false);
@@ -3268,15 +3360,21 @@ static void nv_rs_dmabuf_restore_runtime_gen_impl(struct pci_dev *pdev, u64 expe
     }
 }
 
+void nv_rs_dmabuf_rollback_runtime_bounded(struct pci_dev *pdev, unsigned long deadline,
+                                           u64 expected_rt_gen)
+{
+    nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, true, deadline, true);
+}
+
 void nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long deadline,
                                           u64 expected_rt_gen)
 {
-    nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, true, deadline);
+    nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, true, deadline, false);
 }
 
 void nv_rs_dmabuf_restore_runtime_gen(struct pci_dev *pdev, u64 expected_rt_gen)
 {
-    nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, false, 0);
+    nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, false, 0, false);
 }
 
 void nv_rs_dmabuf_restore_unblocked_pdev(struct pci_dev *pdev)

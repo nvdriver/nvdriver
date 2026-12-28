@@ -1406,8 +1406,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if cmd == 0x2080_0123 && params.len() == 16 {
-            // NV2080_CTRL_CMD_GPU_GET_ENGINES: { u32 engineCount; u32 pad; NvP64 engineList; }
+        if matches!(cmd, 0x80_0201 | 0x2080_0123) && params.len() == 16 {
+            // GET_CLASSLIST and GET_ENGINES: { u32 count; u32 pad; NvP64 list; }.
+            // Only GET_CLASSLIST_V2 has a fixed array of 200 classes.
+            // Serialized GET_CLASSLIST has no embedded list to stage before admission.
+            if cmd == 0x80_0201
+                && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED != 0
+            {
+                return None;
+            }
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
             // The whole list, as stock: a list with a part that is not mapped is refused.
@@ -1449,15 +1456,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
-            });
-        }
-        if cmd == 0x80_0201 && params.len() == 16 {
-            let count = word(params, 0);
-            let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 200 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 4 * count as usize,
             });
         }
         if cmd == 0x80_1b01 && params.len() == 16 {
@@ -1924,6 +1922,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_PARENT;
         }
         let mut userd_block = None;
+        // The backing a user BAR1 map pins: the mapped object's own, or for a channel's USERD the client
+        // memory object that holds it (the map's window is no backing of its own); driver-owned USERD none.
+        let mut userd_backing = None;
         let object = match target.kind {
             Kind::Memory => match self.classes.memory.find(client, handle) {
                 Some(object) => object,
@@ -1962,13 +1963,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 gpu,
                                 size,
                                 backing:
-                                    Backing::Video {
+                                    backing @ Backing::Video {
                                         offset: base,
                                         scatter_id: 0,
                                         ..
                                     },
                                 ..
                             }) if channel.userd_memory != 0 && gpu == channel.gpu => {
+                                userd_backing = Some(backing);
                                 memory::userd_map_bytes(channel.userd & !0x1ff, base, size)
                             }
                             _ => 0,
@@ -2151,7 +2153,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let read_only = (flags & 3) == 1;
                 // A user BAR1 map leaves a record on the device file that outlives the unmap
                 // and the free; its pin slot is taken before the OS makes it.
-                let pin = if is_kernel || userd_block.is_some() {
+                let pin_backing = if target.kind == Kind::Channel {
+                    userd_backing
+                } else {
+                    Some(object.backing)
+                };
+                let pin = if is_kernel || userd_block.is_some() || pin_backing.is_none() {
                     None
                 } else {
                     match self.classes.memory.reserve_cpu_map_pin() {
@@ -2159,7 +2166,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         None => return status::INSUFFICIENT_RESOURCES,
                     }
                 };
-                let (address, userd_cookie, bar1_cookie, runtime_bar1) = if seg_avail < length {
+                // `map_owner`: the device file a user BAR1 map was made for (0: none), which holds the pin.
+                let (address, userd_cookie, bar1_cookie, runtime_bar1, map_owner) = if seg_avail
+                    < length
+                {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -2174,17 +2184,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     match os
                         .map_video_scatter_with_cookie(object.gpu, extents, read_only, descriptor)
                     {
-                        Ok((address, cookie, owner)) => {
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes.memory.commit_cpu_map_pin(
-                                    slot,
-                                    owner,
-                                    object.gpu,
-                                    object.backing,
-                                );
-                            }
-                            (address, 0, cookie, cookie != 0)
-                        }
+                        Ok((address, cookie, owner)) => (address, 0, cookie, cookie != 0, owner),
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -2196,36 +2196,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok((address, cookie)) => (address, cookie, 0, false),
+                        Ok((address, cookie)) => (address, cookie, 0, false, 0),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt, 0),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt, 0),
                         Err(status) => return status,
                     }
                 } else {
-                    let Some(window) = memory::cpu_map_window(phys, length) else {
+                    if memory::cpu_map_window(phys, length).is_none() {
                         return status::INVALID_LIMIT;
-                    };
+                    }
                     match os.map_video_with_cookie(object.gpu, phys, length, read_only, descriptor)
                     {
-                        Ok((address, cookie, owner)) => {
-                            if let (Some(slot), true) = (pin, owner != 0) {
-                                self.classes
-                                    .memory
-                                    .commit_cpu_map_pin(slot, owner, object.gpu, window);
-                            }
-                            (address, 0, cookie, cookie != 0)
-                        }
+                        Ok((address, cookie, owner)) => (address, 0, cookie, cookie != 0, owner),
                         Err(status) => return status,
                     }
                 };
+                // The pin holds the whole backing, on the scatter path as on the contiguous one: a
+                // pin of the mapped pages alone is not the object's backing, so the last free or
+                // unpin of the object would scrub under the map and free the rest before the
+                // record ends.
+                if let (Some(slot), Some(backing), true) = (pin, pin_backing, map_owner != 0) {
+                    self.classes
+                        .memory
+                        .commit_cpu_map_pin(slot, map_owner, object.gpu, backing);
+                }
                 crate::le::idx::put_u64(top, 32, address);
                 if target.kind == Kind::Channel {
                     set_word(top, 44, flags);
@@ -3241,6 +3243,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: false,
             mem_mapper_cleanup: true,
             dma_sparse: false,
+            made: None,
         };
         let slot = self
             .classes
@@ -3801,6 +3804,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             hw_mapped: engine.has_engine(),
             mem_mapper_cleanup: false,
             dma_sparse: plan.dma_sparse,
+            made: None,
         }
     }
 
@@ -3881,6 +3885,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     hw_mapped: engine.has_engine(),
                     mem_mapper_cleanup: false,
                     dma_sparse: plan.dma_sparse,
+                    made: crate::rmapi::gpu::DmaMapMade::new(plan.mem_off_aligned, plan.flags),
                 };
                 if engine.defers_dma_map_commit(plan.gpu) {
                     self.pending_post_dma_record = Some(record);
@@ -5810,8 +5815,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(q) => q,
                     Err(st) => return st,
                 };
-                let mut count = 0usize;
-                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5826,26 +5829,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .is_some_and(|obj| obj.class == class)
                         }
                         pi::PidQuery::MpsCompute => {
-                            entry.kind == Kind::Subdevice
-                                && self
-                                    .classes
-                                    .entries()
-                                    .any(|e| e.client == entry.client && e.kind == Kind::MpsCompute)
+                            entry.kind == Kind::Device
+                                && self.classes.client_has_mps_compute(entry.client)
                         }
                         pi::PidQuery::Nothing => false,
                     };
                     if holds {
-                        // Stock lists a process in the caller's PID namespace only, by
-                        // its PID there (`_gpuConvertPid`); 0 (not visible) is skipped.
-                        let pid =
-                            os.caller_ns_pid(self.server.client_pid(entry.client).unwrap_or(0));
-                        count = pi::pids_add(params, count, pid);
-                        if count == pi::GET_PIDS_MAX {
-                            break;
-                        }
+                        self.server.mark_pid_client(entry.client, None);
                     }
                 }
-                pi::pids_finish(params, count);
+                self.server
+                    .finish_pid_query(params, |pid| os.caller_ns_pid(pid));
                 status::OK
             }
             pi::CMD_GET_PID_INFO => {
@@ -7236,7 +7230,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         self.exports.purge_owner(owner);
         // The file's mmap record and its last VMA are gone: its BAR1 map frames are free.
-        self.classes.memory.release_cpu_map_pins(owner);
+        self.classes.memory.release_cpu_map_pins(owner, engine);
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;
@@ -7469,6 +7463,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 fuse: values[1],
             });
         }
+        facts.attach_regs_attempted = true;
         let vgx_fuse = values[ATTACH_VGX_FUSE];
         if !failed(vgx_fuse) {
             facts.vgx_fuse_read = true;

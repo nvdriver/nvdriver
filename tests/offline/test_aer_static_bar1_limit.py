@@ -126,6 +126,11 @@ static struct pci_dev *pci_dev_get(struct pci_dev *pdev) { return pdev; }
 static void pci_dev_put(struct pci_dev *pdev) { (void)pdev; }
 static void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev) { (void)pdev; revoke_dyn_calls++; }
 static void nv_rs_dmabuf_flush_unpins(void) {}
+static void nv_rs_dmabuf_mark_runtime_committed(struct pci_dev *pdev, u64 expected_rt_gen)
+{
+    (void)pdev;
+    (void)expected_rt_gen;
+}
 
 static int nv_rs_notify_modeset_bar1_op_until(u32 gpu_id, u32 op,
                                               bool has_deadline, unsigned long deadline)

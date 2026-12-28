@@ -1077,7 +1077,8 @@ static struct nv_rs_rmapi_file *nv_rs_rmapi_context(struct file *file, int gpu)
 
 /* System memory of the RM API (class 0x3e): the operating-system side the Rust provider
  * src/nvidia/kernel/rmapi_memory.rs calls. Every function below runs under
- * nv_rs_rmapi_lock, from an ioctl or a release of one of this driver's RM API nodes; none
+ * nv_rs_rmapi_lock, from an ioctl or a release of one of this driver's RM API nodes (all but the
+ * ones that MovePages::get calls, which take nv_rs_rmapi_alloc_lock themselves); none
  * touches a device. The pages are ordinary kernel pages. On x86 an uncached (cache == 1)
  * allocation gets a UC- direct map (`set_pages_array_uc`), UC vmap, and UC- user mappings; a
  * write-combined (cache == 2) allocation gets a WC direct map (`set_pages_array_wc`), WC vmap,
@@ -1407,7 +1408,7 @@ module_param(gtt_evict, bool, 0444);
 MODULE_PARM_DESC(gtt_evict, "Allow experimental eviction of unmapped video memory with gtt=1 (GV100, and GPUs with GSP firmware)");
 static bool gtt_evict_mapped;
 module_param(gtt_evict_mapped, bool, 0444);
-MODULE_PARM_DESC(gtt_evict_mapped, "With gtt=1 gtt_evict=1, also move CUDA memory that other programs have mapped (GPUs with GSP firmware). It returns when its program works again and its old place is free");
+MODULE_PARM_DESC(gtt_evict_mapped, "With gtt=1 gtt_evict=1, also move memory of idle CUDA, Vulkan and OpenGL programs that they have mapped (GPUs with GSP firmware). It returns when its program works again and enough video memory is free");
 module_param(gtt, bool, 0444);
 MODULE_PARM_DESC(gtt, "Spill eligible exhausted local allocations to DMA-mapped system pages");
 static unsigned int NVreg_GTTsize;
@@ -2073,9 +2074,9 @@ struct nv_rs_memory_report {
     u64 total;
     u64 free;
     u64 largest_free;
-    u64 movable;
     u64 move_max;
-    bool movable_known;
+    u64 stay[12]; /* what can move, then what stays: Stay in rmapi/memory.rs */
+    bool stay_known;
 };
 extern bool nv_rs_rmapi_memory_report(u32 gpu_id, u32 pid, struct nv_rs_memory_report *out);
 
@@ -2084,13 +2085,17 @@ extern bool nv_rs_rmapi_memory_report(u32 gpu_id, u32 pid, struct nv_rs_memory_r
 static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
+    static const char *const why[] = { "Movable:", "StaysRequested:", "StaysPageKind:", "StaysCpuMapped:",
+        "StaysOtherUser:", "StaysUnmapped:", "StaysMapping:", "StaysDriver:", "StaysSpaceShared:", "StaysTooLarge:",
+        "StaysLibrary:", "StaysInUse:" };
     struct nv_rs_memory_report report = { 0 };
     unsigned long flags;
+    unsigned int i;
     u32 gpu_id = 0;
     bool ok = false;
 
     (void)v;
-    BUILD_BUG_ON(sizeof(struct nv_rs_memory_report) != 48);
+    BUILD_BUG_ON(sizeof(struct nv_rs_memory_report) != 136 || ARRAY_SIZE(why) != ARRAY_SIZE(report.stay));
     nv_rs_rmapi_lock_acquire();
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (node && node->live)
@@ -2106,11 +2111,14 @@ static int nv_rs_proc_gpu_memory_show(struct seq_file *m, void *v)
     seq_printf(m, "Total:           %10llu kB\n", report.total >> 10);
     seq_printf(m, "Free:            %10llu kB\n", report.free >> 10);
     seq_printf(m, "LargestFree:     %10llu kB\n", report.largest_free >> 10);
-    if (report.movable_known)
-        seq_printf(m, "Movable:         %10llu kB\n", report.movable >> 10);
-    else
+    if (!report.stay_known)
         seq_puts(m, "Movable:            unknown\n");
+    else
+        seq_printf(m, "%-17s%10llu kB\n", why[0], report.stay[0] >> 10);
     seq_printf(m, "MoveMaxRequest:  %10llu kB\n", report.move_max >> 10);
+    /* Only with gtt_evict_mapped=1 does anybody look for the reasons. */
+    for (i = 1; report.stay_known && report.move_max && i < ARRAY_SIZE(why); i++)
+        seq_printf(m, "%-17s%10llu kB\n", why[i], report.stay[i] >> 10);
     return 0;
 }
 
@@ -4225,7 +4233,7 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
     nv_rs_rmapi_gpu_negotiate_dma_width(gpu_id, bits, false);
 }
 
-static void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
+void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
 {
     nv_rs_rmapi_gpu_negotiate_dma_width(gpu_id, 0, true);
 }
@@ -13320,7 +13328,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    /* An allocation of video memory may release nv_rs_rmapi_lock in here for a while (stock divergence SD-278). */
+    /* An allocation of video memory may release nv_rs_rmapi_lock in here for a while (stock divergences SD-243, SD-278). */
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &pp, &build_major);
@@ -14827,7 +14835,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
 
             if (native_err) {
                 if (!rt_dmabuf_was_held)
-                    nv_rs_dmabuf_restore_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
+                    nv_rs_dmabuf_rollback_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
                 pci_dev_put(pdev);
                 return native_err;
             }
@@ -14836,7 +14844,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
     if (dyn_err) {
         if (pdev) {
             if (op == NV_RS_BAR1_OP_QUIESCE_RUNTIME && !rt_dmabuf_was_held)
-                nv_rs_dmabuf_restore_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
+                nv_rs_dmabuf_rollback_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
             pci_dev_put(pdev);
         }
         return dyn_err;
@@ -14855,7 +14863,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
                                                              target_gen);
 
         if (kms_err && op == NV_RS_BAR1_OP_QUIESCE_RUNTIME && pdev && !rt_dmabuf_was_held)
-            nv_rs_dmabuf_restore_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
+            nv_rs_dmabuf_rollback_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
         if (pdev)
             pci_dev_put(pdev);
         return kms_err;
@@ -14915,6 +14923,8 @@ static int nv_rs_rmapi_commit_bar1_with_op_until(u32 gpu_id, u32 op,
     if (err)
         return err;
 
+    u64 committed_rt_gen = 0;
+
     spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
     for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
@@ -14930,6 +14940,8 @@ static int nv_rs_rmapi_commit_bar1_with_op_until(u32 gpu_id, u32 op,
                     node->dyn_bar1_static_rollback_seq = node->runtime_bar1_seq;
                 }
                 node->dyn_bar1_static_end = 0;
+                if (node->runtime_dmabuf_gen > committed_rt_gen)
+                    committed_rt_gen = node->runtime_dmabuf_gen;
             }
             if (!pdev && node->pdev)
                 pdev = pci_dev_get(node->pdev);
@@ -14944,6 +14956,8 @@ static int nv_rs_rmapi_commit_bar1_with_op_until(u32 gpu_id, u32 op,
             nv_rs_dmabuf_revoke_dyn_bar1(pdev);
             nv_rs_dmabuf_flush_unpins();
         }
+        if (op == NV_RS_BAR1_OP_COMMIT_RUNTIME && committed_rt_gen)
+            nv_rs_dmabuf_mark_runtime_committed(pdev, committed_rt_gen);
         pci_dev_put(pdev);
     }
 
@@ -15202,7 +15216,9 @@ void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id)
     }
 }
 
-static void nv_rs_rmapi_restore_native_dmabufs_seq(u32 gpu_id, u64 expected_seq)
+static struct pci_dev *nv_rs_rmapi_take_native_dmabuf_restore_target(u32 gpu_id,
+                                                                      u64 expected_seq,
+                                                                      u64 *expected_rt_gen_out)
 {
     struct pci_dev *pdev = NULL;
     u64 expected_rt_gen = 0;
@@ -15221,10 +15237,9 @@ static void nv_rs_rmapi_restore_native_dmabufs_seq(u32 gpu_id, u64 expected_seq)
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
-    if (pdev) {
-        nv_rs_dmabuf_restore_runtime_gen(pdev, expected_rt_gen);
-        pci_dev_put(pdev);
-    }
+    if (expected_rt_gen_out)
+        *expected_rt_gen_out = expected_rt_gen;
+    return pdev;
 }
 
 void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
@@ -15266,9 +15281,19 @@ void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
                                                true, deadline);
         up_read(&nv_rs_modeset_bar1_revoke_rwsem);
         if (err == 0 && nv_rs_rmapi_runtime_bar1_seq(gpu_id) == expected_seq) {
-            nv_rs_rmapi_restore_native_dmabufs_seq(gpu_id, expected_seq);
+            u64 expected_rt_gen = 0;
+            struct pci_dev *pdev =
+                nv_rs_rmapi_take_native_dmabuf_restore_target(gpu_id, expected_seq,
+                                                              &expected_rt_gen);
+
             if (slot >= 0)
                 mutex_unlock(&nv_rs_bar1_op_locks[slot]);
+            if (pdev) {
+                /* Bound native export restore to one slice and drop `op_lock` first
+                 * so a stalled export mutex defers without blocking ready startups. */
+                nv_rs_dmabuf_restore_runtime_bounded(pdev, jiffies + slice, expected_rt_gen);
+                pci_dev_put(pdev);
+            }
             return;
         }
         if (slot >= 0)
@@ -17115,7 +17140,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
     if (deferred) {
         /* Deferred RC recovery runs on system_unbound_wq; omit current->pid/comm so the
          * worker thread is never misattributed as the faulting userspace client. */
-        if (xid_code == 32u) {
+        if (xid_code == 32u || xid_code == 80u) {
             pr_err("NVRM: Xid (PCI:%s): %u, Channel %08x, TSG %u, PBDMA error pbdma_mask=0x%x intr0=0x%x intr1=0x%x (inst=0x%llx notified=%u gr_st=0x%x ctx=0x%x eng=0x%x)\n",
                    bdf, xid_code, chid, tsg_id, warp_esr,
                    (u32)(fault_info >> 32), (u32)fault_info,
@@ -17178,6 +17203,16 @@ void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
     case 5u:
         pr_err_ratelimited(
             "nvidia_rs: GV100 replayable fault service error (PCI:%04x:%02x:%02x.0): status=0x%x get=0x%x put=0x%x max_entries=%u\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 6u:
+        pr_err_ratelimited(
+            "NVRM: Xid (PCI:%04x:%02x:%02x.0): 80, PBDMA error pbdma_mask=0x%x intr0=0x%x intr1=0x%x pfifo=0x%x\n",
+            dom, bus, dev, a, b, c, d);
+        break;
+    case 7u:
+        pr_err_ratelimited(
+            "NVRM: Xid (PCI:%04x:%02x:%02x.0): 32, PBDMA HCE error pbdma_mask=0x%x intr1=0x%x hce_dbg0=0x%x hce_dbg1=0x%x\n",
             dom, bus, dev, a, b, c, d);
         break;
     default:
@@ -17263,7 +17298,7 @@ static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 run
     /* The later error counts: the channel can have started again between the two. */
     slot->restarts = max(slot->restarts, restarts);
     slot->ex_mask |= ex_mask;
-    if (slot->xid_code == 32u) {
+    if (slot->xid_code == 32u || slot->xid_code == 80u) {
         slot->detail |= detail;
         slot->warp_esr |= warp_esr;
         return true;
@@ -17653,7 +17688,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 
         if (have_diag) {
-            if (diag_req.xid_code == 32u) {
+            if (diag_req.xid_code == 32u || diag_req.xid_code == 80u) {
                 pr_err_ratelimited(
                     "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PBDMA fatal error without valid PBDMA channel context (pbdma_mask=0x%x intr0=0x%x intr1=0x%x)\n",
                     (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
