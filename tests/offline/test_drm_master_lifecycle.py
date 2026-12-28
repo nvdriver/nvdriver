@@ -12,7 +12,8 @@ Verifies:
 6. nv_rs_drm_atomic_commit() makes later commits wait for the flip of a legacy cursor update that takes a full commit.
 7. With modeset=0, a GPU that is present gets its DRM device although its KMS open fails, with any error; a GPU that is
    gone or being removed gets none, and neither does any GPU with modeset=1 (#1744).
-8. kms_query_bound_gpu() refuses a GPU whose removal has begun although the core still lists it.
+8. kms_query_bound_gpu() refuses a GPU whose removal has begun although the core still lists it, including when the
+   core removal flag is set but no modeset removal callback has arrived.
 """
 
 from pathlib import Path
@@ -242,7 +243,7 @@ static struct pci_dev g_live_pdev = { .dev = { .bus = &pci_bus_type }, .refs = 1
 static bool g_next_open_is_live = false;
 
 static int g_open_error; /* of every KMS open while set */
-static bool g_core_lists_gpu, g_gpu_removing;
+static bool g_core_lists_gpu, g_core_removing, g_gpu_removing;
 static u32 g_kms_closes;
 
 static struct mutex nv_rs_kms_lock;
@@ -251,12 +252,13 @@ static bool kms_gpu_removing_locked(u32 gpu_id) {
     assert(nv_rs_kms_lock.dummy);
     return g_gpu_removing;
 }
-static int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out) {
+static int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out) {
     struct nv_rs_kms_gpu_caps *caps = out;
 
     (void)gpu_id;
     assert(!nv_rs_kms_lock.dummy);
-    if (!g_core_lists_gpu)
+    /* the core still has the caps of a listed GPU while its removal has begun, but does not answer them as bound */
+    if (!g_core_lists_gpu || g_core_removing)
         return -ENODEV;
     caps->os_device_ptr = (u64)(uintptr_t)&g_live_pdev.dev;
     caps->display_present = true;
@@ -555,6 +557,13 @@ static void test_render_node_without_kms_device(void) {
         g_gpu_removing = true;
         assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
         g_gpu_removing = false;
+
+        /* core removal has begun and the core still lists the GPU, so caps remain, but no modeset removal callback
+         * has arrived */
+        g_core_removing = true;
+        assert(g_core_lists_gpu && !g_gpu_removing);
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == errors[i] && !find_device(GPU_ID));
+        g_core_removing = false;
 
         /* gone */
         g_core_lists_gpu = false;
