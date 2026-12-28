@@ -3776,8 +3776,7 @@ fn start_up(io: &mut PmuIo<'_, '_>) -> (RuntimeP0State, bool, Option<u32>) {
 
 fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, bool, Option<u32>) {
     let mut st = RuntimeP0State {
-        baseline: io.registers.clocks.contains_key(&gv100_p0_boost::PMC_BOOT_0)
-            .then(|| gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers)).flatten().or(Some(SavedP0State {
+        baseline: (!io.registers.clocks.contains_key(&gv100_p0_boost::PMC_BOOT_0)).then(|| SavedP0State {
             vid_pwm0: io.registers.pwm0.get(),
             vid_pwm1: io.registers.pwm1.get(),
             ldiv0: 0x8710_0404,
@@ -3788,7 +3787,8 @@ fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, boo
             cur_vid_duty: 0,
             tier: ThermalTier::Full,
             fabric_pending: false,
-        })),
+        }).or_else(|| io.registers.retained_gv100_p0()
+            .or_else(|| gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers))),
         touched: false,
         boost_dirty: false,
         pending_pmu_volt: io.registers.retained_gv100_pmu_volt(),
