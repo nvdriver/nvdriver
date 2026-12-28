@@ -5072,7 +5072,7 @@ unsafe fn apply_live_inforom_retired_pages(
         scratch.pbl.clear();
         if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536]) {
             match nv_rs_core::gpu::gp100_inforom::read_pbl_checked(rd32, pbl_buf) {
-                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Found(len) => {
+                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::FoundClean(len) => {
                     if let Err(refused) =
                         nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
                             &scratch.obj_buf[..len],
@@ -5082,6 +5082,20 @@ unsafe fn apply_live_inforom_retired_pages(
                     {
                         scratch.pbl.status = refused;
                     }
+                }
+                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::FoundFallback(len) => {
+                    if let Err(refused) =
+                        nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                            &scratch.obj_buf[..len],
+                            false,
+                            &mut scratch.pbl,
+                        )
+                    {
+                        scratch.pbl.status = refused;
+                    }
+                    // Preserve conservative VRAM page retirement from the recovered older copy,
+                    // while keeping PMU I2C carve eligibility fail-closed.
+                    scratch.pbl.carve_unverified = true;
                 }
                 nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Absent => {
                     // Both flat PROM and JFFS block-FS scans cleanly confirmed no PBL exists.
@@ -8463,10 +8477,77 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         corrupt_flat_rom[0x107] = 1; // invalid checksum (sum != 0 mod 256)
         assert!(!run_scan(node, &corrupt_flat_rom));
 
-        // 5. Re-verified clean PROM succeeds again, then a BAR0 read failure fails closed.
-        assert!(run_scan(node, &gp106_rom));
+        // 5. Fallback JFFS PBL recovery (older intact copy + newer corrupt block) installs the
+        //    recovered retired pages for VRAM exclusion & 0x20801322 while keeping carving refused.
+        let mut fallback_jffs_rom = std::vec![0xffu8; 0x4_2000];
+        fallback_jffs_rom[0] = 0x55;
+        fallback_jffs_rom[1] = 0xaa;
+        let area = 0x4_0000usize;
+        fallback_jffs_rom[area..area + 4].copy_from_slice(b"JFFS");
+        fallback_jffs_rom[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
+        fallback_jffs_rom[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        let mut pbl_v21 = [0u8; 336];
+        pbl_v21[0..3].copy_from_slice(b"PBL");
+        pbl_v21[3] = 2;
+        pbl_v21[4] = 1;
+        pbl_v21[5..7].copy_from_slice(&336u16.to_le_bytes());
+        pbl_v21[8] = 16; // 64 KiB pages
+        pbl_v21[9] = 1; // 1 retired entry
+        pbl_v21[10..14].copy_from_slice(&0x0012_3400u32.to_le_bytes());
+        pbl_v21[90..94].copy_from_slice(&((1u32 << 29) | 0x0012_3400u32).to_le_bytes());
+        let write_jffs_blk = |img: &mut [u8], idx: usize, off: u16, seq: u8, data: &[u8]| -> usize {
+            let at = area + idx * 0x80;
+            img[at..at + 0x80].fill(0);
+            img[at] = 0x02;
+            img[at + 1..at + 4].copy_from_slice(b"PBL");
+            img[at + 4..at + 6].copy_from_slice(&off.to_le_bytes());
+            img[at + 6] = data.len() as u8;
+            img[at + 7] = seq;
+            img[at + 16..at + 16 + data.len()].copy_from_slice(data);
+            let sum = img[at..at + 0x80]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            img[at + 8] = 0u8.wrapping_sub(sum);
+            at
+        };
+        write_jffs_blk(&mut fallback_jffs_rom, 1, 0, 1, &pbl_v21[..112]);
+        write_jffs_blk(&mut fallback_jffs_rom, 2, 112, 1, &pbl_v21[112..224]);
+        write_jffs_blk(&mut fallback_jffs_rom, 3, 224, 1, &pbl_v21[224..336]);
+        let bad_newer = write_jffs_blk(&mut fallback_jffs_rom, 4, 0, 2, &pbl_v21[..112]);
+        fallback_jffs_rom[bad_newer + 20] ^= 0xff; // corrupt seq-2 checksum
+        assert!(!run_scan(node, &fallback_jffs_rom));
+        assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
+        assert_eq!(node.gpus.pbl_entries(gpu_id).map(|p| p.count), Some(1));
+        assert!(!node.gpus.pbl_carve_verified(gpu_id));
+
+        // 6. Re-verified clean PROM on a fresh GPU succeeds, then a BAR0 read failure fails closed.
+        let gpu_id2 = add_test_gpu(test_node.node, 0x05, 0x1c09, 0x1360_00a1);
+        node.gpus.facts_mut(gpu_id2).unwrap().video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+            base: 0,
+            last: (6u64 << 30) - nv_rs_core::mmu::vram::STOCK_GP106_6G_RESERVED_BYTES - 1,
+        });
+        fixture_prom_set(gp106_rom.as_ptr(), gp106_rom.len());
+        populate_live_inforom(gpu_id2, pci, &mut node.gpus.facts_mut(gpu_id2).unwrap().props);
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_id2, Some(false), pci, true),
+            Ok(())
+        );
+        let mut r2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        let mut s2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        assert!(collect_legacy_pmu_i2c_carve_constraints(
+            node, gpu_id2, &mut r2.0, &mut s2.0
+        ));
         fixture_mmio_fail_read(0x30_0200);
-        assert!(!run_scan(node, &gp106_rom));
+        populate_live_inforom(gpu_id2, pci, &mut node.gpus.facts_mut(gpu_id2).unwrap().props);
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_id2, Some(false), pci, true),
+            Ok(())
+        );
+        let mut r3 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        let mut s3 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
+        assert!(!collect_legacy_pmu_i2c_carve_constraints(
+            node, gpu_id2, &mut r3.0, &mut s3.0
+        ));
 
         fixture_prom_set(ptr::null(), 0);
         fixture_mmio_disable();

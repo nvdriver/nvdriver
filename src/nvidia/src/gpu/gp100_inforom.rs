@@ -539,39 +539,51 @@ fn collect_versions<F: FnMut(u64) -> Option<u32>>(
 
 /// Picks the newest current chunk of `tag` that covers byte offset `pos` and that `read_block`
 /// accepts. Of blocks at different offsets stock takes the first in flash (stock divergence SD-104).
-/// Returns `None` on PROM read failure, `Some(None)` if no such chunk covers `pos`.
+/// Sets `*saw_bad_current = true` whenever any current `tag` block has invalid length or fails
+/// `read_block` during selection. When `fail_on_bad` is true, propagates such corruption
+/// immediately as `None` instead of falling back to an older copy.
+/// Returns `None` on PROM read failure (or strict corruption), `Some(None)` if no chunk covers `pos`.
 fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
     tag: &[u8; 3],
     pos: u16,
+    saw_bad_current: &mut bool,
+    fail_on_bad: bool,
 ) -> Option<Option<Chunk>> {
     let mut best: Option<Chunk> = None;
     let mut block = base + BLOCK;
     while block < base + size {
         let h = prom.header(block)?;
-        if h.current()
-            && h.tag[0] == tag[0]
-            && h.tag[1] == tag[1]
-            && h.tag[2] == tag[2]
-            && u32::from(h.len) <= BLOCK - BLOCK_HEADER
-            && h.len > 0
-            && h.offset <= pos
-            && pos < h.offset.saturating_add(u16::from(h.len))
-        {
-            let replace = match best {
-                Some(old) => newer(h.seq, old.seq),
-                None => true,
-            };
-            if replace && prom.read_block(block, h.words)? {
-                best = Some(Chunk {
-                    offset: h.offset,
-                    len: h.len,
-                    seq: h.seq,
-                    block,
-                    words: h.words,
-                });
+        if h.current() && same_bytes(&h.tag, tag) {
+            if h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER {
+                *saw_bad_current = true;
+                if fail_on_bad {
+                    return None;
+                }
+            } else if h.offset <= pos && pos < h.offset.saturating_add(u16::from(h.len)) {
+                let replace = match best {
+                    Some(old) => newer(h.seq, old.seq),
+                    None => true,
+                };
+                if replace || fail_on_bad {
+                    let intact = prom.read_block(block, h.words)?;
+                    if !intact {
+                        *saw_bad_current = true;
+                        if fail_on_bad {
+                            return None;
+                        }
+                    } else if replace {
+                        best = Some(Chunk {
+                            offset: h.offset,
+                            len: h.len,
+                            seq: h.seq,
+                            block,
+                            words: h.words,
+                        });
+                    }
+                }
             }
         }
         block += BLOCK;
@@ -582,13 +594,16 @@ fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
 /// Outcome of reading a single JFFS block-FS InfoROM object (`PBL`, `ECC`, ...).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockFsObjectRead {
-    /// Complete object reassembled (`usize` bytes written into the caller buffer).
-    Found(usize),
+    /// Complete object reassembled with zero corrupt current blocks (`usize` bytes written).
+    FoundClean(usize),
+    /// Complete object recovered from an older intact copy after skipping a corrupt current
+    /// block (`usize` bytes written; safe for page retirement, not clean for VRAM carving).
+    FoundFallback(usize),
     /// PROM scanned with zero read errors and confirmed to hold no current chunk for the tag
-    /// (either no JFFS area in a live `0x55 0xaa` PCI ROM, or a valid JFFS area with no current
-    /// block carrying the requested tag).
+    /// (either no JFFS area in a live `0x55 0xaa` PCI ROM, or a valid JFFS area with intact
+    /// `ROM` directory not listing `tag`, zero `RFR`/`ROX` directories, and no secondary JFFS).
     Absent,
-    /// PROM read error, unmapped/changed PROM, or corrupt/incomplete chunks for the requested tag.
+    /// PROM read error, unmapped/changed PROM, or unrecoverable/corrupt metadata.
     Error,
 }
 
@@ -612,6 +627,9 @@ fn has_any_current_tag_chunk<F: FnMut(u64) -> Option<u32>>(
 }
 
 /// Reassembles one complete JFFS object starting from an already-selected offset-0 chunk.
+/// Reassembles one complete JFFS object starting from an already-selected offset-0 chunk.
+/// Propagates any current-block checksum/length failure encountered during chunk selection
+/// into `saw_bad_current` (and fails immediately when `fail_on_bad` is true).
 fn reassemble_object_from_first<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
@@ -619,6 +637,8 @@ fn reassemble_object_from_first<F: FnMut(u64) -> Option<u32>>(
     tag: &[u8; 3],
     first_chunk: Chunk,
     buf: &mut [u8],
+    saw_bad_current: &mut bool,
+    fail_on_bad: bool,
 ) -> Option<usize> {
     let mut pos = 0usize;
     let copy_chunk =
@@ -633,15 +653,27 @@ fn reassemble_object_from_first<F: FnMut(u64) -> Option<u32>>(
             Some(())
         };
     copy_chunk(prom, buf, first_chunk, &mut pos)?;
-    let fill_up_to =
-        |prom: &mut Prom<F>, buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
-            while *pos < limit {
-                let chunk = pick_chunk_covering(prom, base, size, tag, *pos as u16)??;
-                copy_chunk(prom, buf, chunk, pos)?;
-            }
-            Some(())
-        };
-    fill_up_to(prom, buf, &mut pos, 8)?;
+    let fill_up_to = |prom: &mut Prom<F>,
+                      buf: &mut [u8],
+                      pos: &mut usize,
+                      limit: usize,
+                      saw_bad_current: &mut bool|
+     -> Option<()> {
+        while *pos < limit {
+            let chunk = pick_chunk_covering(
+                prom,
+                base,
+                size,
+                tag,
+                *pos as u16,
+                saw_bad_current,
+                fail_on_bad,
+            )??;
+            copy_chunk(prom, buf, chunk, pos)?;
+        }
+        Some(())
+    };
+    fill_up_to(prom, buf, &mut pos, 8, saw_bad_current)?;
     // A size of 0 is refused here, as in stock's version lookup (`_nv037095rm`). The upper limit is
     // that of `buf`; stock's is 32,768 (stock divergence SD-104). A wrong tag or any other wrong size
     // is for the parser, which gives it another status.
@@ -649,8 +681,29 @@ fn reassemble_object_from_first<F: FnMut(u64) -> Option<u32>>(
     if obj_len == 0 || obj_len > buf.len() {
         return None;
     }
-    fill_up_to(prom, buf, &mut pos, obj_len)?;
+    fill_up_to(prom, buf, &mut pos, obj_len, saw_bad_current)?;
     Some(obj_len)
+}
+
+/// Returns `Some(true)` if any current block in the JFFS area carries a non-`ROM` InfoROM root
+/// directory tag (`RFR` or `ROX`, via shared `vbios_devinit::is_inforom_dir_tag`).
+fn has_any_alt_dir_chunk<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+) -> Option<bool> {
+    let mut block = base + BLOCK;
+    while block < base + size {
+        let h = prom.header(block)?;
+        if h.current()
+            && !same_bytes(&h.tag, b"ROM")
+            && crate::gpu::vbios_devinit::is_inforom_dir_tag(&h.tag)
+        {
+            return Some(true);
+        }
+        block += BLOCK;
+    }
+    Some(false)
 }
 
 /// Returns `Some(true)` only if every current block carrying `tag` has valid payload length
@@ -679,7 +732,8 @@ fn all_current_tag_blocks_intact<F: FnMut(u64) -> Option<u32>>(
 }
 
 /// Verifies via the JFFS `"ROM"` directory object that `tag` is intentionally absent from this
-/// InfoROM (rather than listed in `"ROM"` with all of its data blocks erased or unreadable).
+/// InfoROM (rather than listed in `"ROM"` with all of its data blocks erased or unreadable, or
+/// accompanied by an alternate `"RFR"`/`"ROX"` root directory).
 #[inline(never)]
 fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
@@ -691,27 +745,48 @@ fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     if same_bytes(tag, b"ROM") {
         return false;
     }
+    if has_any_alt_dir_chunk(prom, base, size) != Some(false) {
+        return false;
+    }
     if all_current_tag_blocks_intact(prom, base, size, b"ROM") != Some(true) {
         return false;
     }
-    let Some(Some(first_rom)) = pick_chunk_covering(prom, base, size, b"ROM", 0) else {
-        return false;
-    };
-    let Some(rom_len) = reassemble_object_from_first(prom, base, size, b"ROM", first_rom, buf)
+    let mut saw_bad_rom = false;
+    let Some(Some(first_rom)) =
+        pick_chunk_covering(prom, base, size, b"ROM", 0, &mut saw_bad_rom, true)
     else {
         return false;
     };
+    let Some(rom_len) = reassemble_object_from_first(
+        prom,
+        base,
+        size,
+        b"ROM",
+        first_rom,
+        buf,
+        &mut saw_bad_rom,
+        true,
+    ) else {
+        return false;
+    };
+    if saw_bad_rom {
+        return false;
+    }
     match crate::gpu::vbios_devinit::inforom_directory_lists_tag(&buf[..rom_len], tag, false) {
         Ok(false) => prom.word(base) == Some(MAGIC),
         _ => false,
     }
 }
 
-fn read_object_checked_inner(
+/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
+/// into caller-supplied scratch `buf`, distinguishing a clean object (`FoundClean`), an older
+/// fallback recovery after skipping a corrupt current block (`FoundFallback`), a cleanly
+/// confirmed absent object (`Absent`), and an unrecoverable error (`Error`).
+#[inline(never)]
+pub fn read_object_checked(
     rd32: impl FnMut(u64) -> Option<u32>,
     tag: &[u8; 3],
     buf: &mut [u8],
-    strict_current_blocks: bool,
 ) -> BlockFsObjectRead {
     let mut prom = Prom::new(rd32);
     let Some((first_w0, area, saw_malformed_jffs)) = prom.find_area_checked() else {
@@ -728,48 +803,45 @@ fn read_object_checked_inner(
             BlockFsObjectRead::Error
         };
     };
-    if strict_current_blocks
-        && all_current_tag_blocks_intact(&mut prom, base, size, tag) != Some(true)
-    {
+    let Some(all_intact) = all_current_tag_blocks_intact(&mut prom, base, size, tag) else {
         return BlockFsObjectRead::Error;
-    }
-    let first_chunk = match pick_chunk_covering(&mut prom, base, size, tag, 0) {
-        None => return BlockFsObjectRead::Error,
-        Some(Some(chunk)) => chunk,
-        Some(None) => {
-            return match has_any_current_tag_chunk(&mut prom, base, size, tag) {
-                Some(false)
-                    if !saw_malformed_jffs
-                        && prom.no_other_jffs_after(base) == Some(true)
-                        && jffs_rom_confirms_tag_absent(&mut prom, base, size, tag, buf) =>
-                {
-                    BlockFsObjectRead::Absent
-                }
-                _ => BlockFsObjectRead::Error,
-            };
-        }
     };
+    let mut saw_bad_current = !all_intact;
+    let first_chunk =
+        match pick_chunk_covering(&mut prom, base, size, tag, 0, &mut saw_bad_current, false) {
+            None => return BlockFsObjectRead::Error,
+            Some(Some(chunk)) => chunk,
+            Some(None) => {
+                return match has_any_current_tag_chunk(&mut prom, base, size, tag) {
+                    Some(false)
+                        if !saw_malformed_jffs
+                            && !saw_bad_current
+                            && prom.no_other_jffs_after(base) == Some(true)
+                            && jffs_rom_confirms_tag_absent(&mut prom, base, size, tag, buf) =>
+                    {
+                        BlockFsObjectRead::Absent
+                    }
+                    _ => BlockFsObjectRead::Error,
+                };
+            }
+        };
     // Block-FS protects every 128-byte block with its own checksum (`prom.read_block`;
     // not with state bit 3) and does not maintain the inner InfoROM object checksum byte,
     // so callers must skip `inforom_verify_checksum`.
-    match reassemble_object_from_first(&mut prom, base, size, tag, first_chunk, buf) {
-        Some(obj_len) => BlockFsObjectRead::Found(obj_len),
+    match reassemble_object_from_first(
+        &mut prom,
+        base,
+        size,
+        tag,
+        first_chunk,
+        buf,
+        &mut saw_bad_current,
+        false,
+    ) {
+        Some(obj_len) if !saw_bad_current => BlockFsObjectRead::FoundClean(obj_len),
+        Some(obj_len) => BlockFsObjectRead::FoundFallback(obj_len),
         None => BlockFsObjectRead::Error,
     }
-}
-
-/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
-/// into caller-supplied scratch `buf`, distinguishing a cleanly confirmed absent object from a
-/// PROM read error or corrupt/incomplete object chunks. For `b"PBL"`, fails closed if any
-/// current `PBL` block has an invalid length or block checksum instead of falling back to an
-/// older copy.
-#[inline(never)]
-pub fn read_object_checked(
-    rd32: impl FnMut(u64) -> Option<u32>,
-    tag: &[u8; 3],
-    buf: &mut [u8],
-) -> BlockFsObjectRead {
-    read_object_checked_inner(rd32, tag, buf, same_bytes(tag, b"PBL"))
 }
 
 /// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
@@ -782,8 +854,8 @@ pub fn read_object_into(
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<usize> {
-    match read_object_checked_inner(rd32, tag, buf, false) {
-        BlockFsObjectRead::Found(len) => Some(len),
+    match read_object_checked(rd32, tag, buf) {
+        BlockFsObjectRead::FoundClean(len) | BlockFsObjectRead::FoundFallback(len) => Some(len),
         BlockFsObjectRead::Absent | BlockFsObjectRead::Error => None,
     }
 }
@@ -1918,8 +1990,9 @@ mod tests {
             BlockFsObjectRead::Error
         );
 
-        // 13. Older intact current PBL + newer corrupt current PBL -> read_pbl_checked fails
-        //     closed (Error) while read_pbl_into keeps its fallback to the older intact copy.
+        // 13. Older intact current PBL + newer corrupt current PBL -> read_pbl_checked returns
+        //     FoundFallback(336) so activation still recovers retired pages while rejecting
+        //     carving; read_pbl_into still returns Some(336).
         let mut im_corrupt_newer_pbl = Image::new(0x4_0000);
         im_corrupt_newer_pbl.block(0x02, b"PBL", 0, 1, &pbl[..112]);
         im_corrupt_newer_pbl.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
@@ -1928,11 +2001,87 @@ mod tests {
         im_corrupt_newer_pbl.bytes[newer_pbl_at + 20] ^= 0xff; // corrupt seq-2 checksum
         assert_eq!(
             read_pbl_checked(|addr| im_corrupt_newer_pbl.dword(addr), &mut buf),
-            BlockFsObjectRead::Error
+            BlockFsObjectRead::FoundFallback(336)
         );
         assert_eq!(
             read_pbl_into(|addr| im_corrupt_newer_pbl.dword(addr), &mut buf),
             Some(336)
         );
+
+        // 14. Clean PBL with no corrupt current blocks -> FoundClean(336).
+        let mut im_clean_pbl = Image::new(0x4_0000);
+        im_clean_pbl.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_clean_pbl.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_clean_pbl.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        assert_eq!(
+            read_pbl_checked(|addr| im_clean_pbl.dword(addr), &mut buf),
+            BlockFsObjectRead::FoundClean(336)
+        );
+
+        // 15. Newer PBL block corrupts AFTER the prepass (during selection) -> still
+        //     FoundFallback(336), never FoundClean.
+        let mut im_flaky_pbl = Image::new(0x4_0000);
+        im_flaky_pbl.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_flaky_pbl.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_flaky_pbl.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let flaky_pbl_at = im_flaky_pbl.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        let mut flaky_reads = 0u32;
+        let flaky_pbl_word = PROM_BASE + (flaky_pbl_at + 20) as u64;
+        assert_eq!(
+            read_pbl_checked(
+                |addr| {
+                    let mut w = im_flaky_pbl.dword(addr)?;
+                    if addr == flaky_pbl_word {
+                        flaky_reads += 1;
+                        if flaky_reads >= 2 {
+                            w ^= 0xff;
+                        }
+                    }
+                    Some(w)
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::FoundFallback(336)
+        );
+
+        // 16. Newer ROM directory listing PBL corrupts AFTER the prepass -> strict directory
+        //     selection rejects it (Error, never Absent).
+        let mut im_flaky_rom = Image::new(0x4_0000);
+        im_flaky_rom.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
+        let flaky_rom_at = im_flaky_rom.block(0x02, b"ROM", 0, 2, &rom_with_pbl);
+        im_flaky_rom.block(0x02, b"IMG", 0, 1, &img);
+        let mut rom_flaky_reads = 0u32;
+        let flaky_rom_word = PROM_BASE + (flaky_rom_at + 20) as u64;
+        assert_eq!(
+            read_pbl_checked(
+                |addr| {
+                    let mut w = im_flaky_rom.dword(addr)?;
+                    if addr == flaky_rom_word {
+                        rom_flaky_reads += 1;
+                        if rom_flaky_reads >= 2 {
+                            w ^= 0xff;
+                        }
+                    }
+                    Some(w)
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::Error
+        );
+
+        // 17. Valid JFFS area with ROM (no PBL) alongside a current RFR or ROX directory ->
+        //     Error (parity with flat scanner: ambiguous alt root directory vetoes Absent).
+        for alt_tag in [b"RFR", b"ROX"] {
+            let mut im_alt_dir = Image::new(0x4_0000);
+            im_alt_dir.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
+            let mut alt_rom = object(alt_tag, 1, 0, 0x40);
+            alt_rom[14..17].copy_from_slice(b"PBL");
+            im_alt_dir.block(0x02, alt_tag, 0, 1, &alt_rom);
+            im_alt_dir.block(0x02, b"IMG", 0, 1, &img);
+            assert_eq!(
+                read_pbl_checked(|addr| im_alt_dir.dword(addr), &mut buf),
+                BlockFsObjectRead::Error
+            );
+        }
     }
 }
