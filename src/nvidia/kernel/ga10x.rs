@@ -190,6 +190,12 @@ fn acpi_is_ac_online() -> bool {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_HWMON_PINS_MODE: core::cell::Cell<u32> =
+        const { core::cell::Cell::new(0) };
+}
+
 #[inline]
 fn hwmon_12vhpwr_pins_mode() -> u32 {
     #[cfg(not(any(test, feature = "host")))]
@@ -198,7 +204,11 @@ fn hwmon_12vhpwr_pins_mode() -> u32 {
         // takes no pointers.
         unsafe { nv_rs_hwmon_12vhpwr_pins() }
     }
-    #[cfg(any(test, feature = "host"))]
+    #[cfg(test)]
+    {
+        TEST_HWMON_PINS_MODE.get()
+    }
+    #[cfg(all(not(test), feature = "host"))]
     {
         0
     }

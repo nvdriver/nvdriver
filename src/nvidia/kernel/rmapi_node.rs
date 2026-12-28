@@ -986,6 +986,12 @@ fn handle_host_nvpcf_013b(
     st
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_HWMON_SAMPLE: core::cell::RefCell<Option<nv_rs_core::gpu::hwmon_telemetry::HwmonSample>> =
+        const { core::cell::RefCell::new(None) };
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn publish_hwmon_sample(
     gpu_id: u32,
@@ -993,6 +999,8 @@ pub(crate) fn publish_hwmon_sample(
 ) {
     // SAFETY: The adapter copies the live repr(C) sample synchronously and checks the GPU slot.
     unsafe { nv_rs_hwmon_update_sample(gpu_id, sample) };
+    #[cfg(test)]
+    TEST_HWMON_SAMPLE.with(|last| *last.borrow_mut() = Some(sample.clone()));
 }
 
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.

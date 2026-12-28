@@ -16073,10 +16073,15 @@ mod tests {
     #[cfg(feature = "host")]
     #[test]
     fn mirrored_telemetry_publishes_once() {
+        use nv_rs_core::gpu::hwmon_12vhpwr as p12;
         use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::rmapi::nvml_ctrl;
         use nv_rs_core::rmapi::r620_translate::SIZE_610_PMGR_PWR_MONITOR_GET_STATUS;
 
         let (owner, client, subdev) = (0x7796, 0xc1e0_0f07, 0x2080_0f07);
+
+        let mut info = std::vec![0; 11_680];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info).0, 0);
         let mut power = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
         let mut clocks = std::vec![0; ht::LEN_CLK_GET_INFO_V2];
         let mut util = std::vec![0; ht::LEN_PERF_GET_UTILIZATION_V2];
@@ -16093,8 +16098,8 @@ mod tests {
             (0x1e30, 0x1620_00a1, 0x81fff, 7_280),
             (0x2684, 0x1920_00a1, 0xc163b, 65_278),
         ] {
-            assert!(ht::encode_pwr_monitor_status_req(&mut power, mask));
-            wr(&mut power, 8, mw);
+            assert_eq!(nvml_ctrl::pmgr_pwr_monitor_status_with_mw(mw, &mut power).0, 0);
+            wr(&mut power, 4, mask);
             let pmgr = ht::CMD_PMGR_PWR_MONITOR_GET_STATUS;
             let mut node = Node::new();
             let gpu = crate::rmapi_node::add_test_gpu(&mut node, 7, device, boot);
@@ -16108,7 +16113,11 @@ mod tests {
                         let mut params = std::vec![0; size];
                         if cmd == pmgr {
                             wr(&mut params, 4, mask);
+                            let rails = p12::parse_pwr_monitor_rail_channels(&info);
+                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(rails);
                         }
+                        crate::rmapi_node::TEST_HWMON_SAMPLE.with(|last| last.borrow_mut().take());
+                        let mode = ga10x::TEST_HWMON_PINS_MODE.replace(1);
                         let result = control_through_pre(
                             node,
                             (client, owner),
@@ -16117,6 +16126,7 @@ mod tests {
                             &mut params,
                             &mut [],
                         );
+                        ga10x::TEST_HWMON_PINS_MODE.set(mode);
                         drop_client(gpu, client);
                         assert_eq!(result, (Some(0), 0));
                         if size == data.len() {
@@ -16125,6 +16135,16 @@ mod tests {
                             assert_eq!(rd(&params, 0x24), mw);
                         }
                         assert_eq!(hwmon_sample_calls() - before, 1, "{cmd:#x} size {size}");
+                        if cmd == pmgr {
+                            let sample = crate::rmapi_node::TEST_HWMON_SAMPLE
+                                .with(|last| last.borrow_mut().take().unwrap());
+                            assert_eq!(sample.valid_mask, ht::VALID_POWER | ht::VALID_PIN_TELEMETRY);
+                            assert_eq!(sample.power_uw, u64::from(rd(data, 8)) * 1000);
+                            assert_eq!(sample.pin_source, p12::PIN_SOURCE_PMGR_RAIL);
+                            assert_eq!(sample.pin_valid_mask, 0b11);
+                            assert_eq!(&sample.curr_pin_ma[..2], &[3_210, 49_096]);
+                            assert_eq!(&sample.in_pin_mv[..2], &[12_288, 750]);
+                        }
                     });
                 });
             };
