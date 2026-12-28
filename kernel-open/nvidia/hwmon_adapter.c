@@ -599,12 +599,17 @@ static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sa
     u32 age_ms;
 
     if (sample->pin_time_valid) {
-        /* Sample both clocks here. Backdating the earlier receipt stamp
-         * would count the wait for sample_lock twice. Round now up and
-         * subtract modulo 2^32, including across a millisecond wrap. */
+        u64 now_ns, now_ms;
+
+        /* Sample both clocks under the lock so the wait counts once.
+         * Remove the request fraction before rounding elapsed time up.
+         * Subtract milliseconds modulo 2^32 across a clock wrap. */
         received = jiffies;
-        age_ms = (u32)div_u64(ktime_get_ns() + NSEC_PER_MSEC - 1, NSEC_PER_MSEC)
-                 - sample->pin_time_ms;
+        now_ns = ktime_get_ns();
+        now_ms = div_u64(now_ns, NSEC_PER_MSEC);
+        age_ms = (u32)now_ms - sample->pin_time_ms;
+        if (now_ns - now_ms * NSEC_PER_MSEC > (sample->pin_time_valid - 1) * 4000ULL)
+            age_ms++;
     } else {
         age_ms = sample->pin_acq_age_ms;
     }

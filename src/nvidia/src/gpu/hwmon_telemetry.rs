@@ -120,7 +120,8 @@ pub struct HwmonSample {
     pub pin_valid_mask: u8,
     pub pin_source: u8,
     pub pin_guard_flags: u8,
-    /// Nonzero for an absolute pin timestamp, including a wrapped zero.
+    /// Zero for relative ages. Otherwise one plus the request's fractional
+    /// millisecond in 4 µs units, rounded down, including at a wrapped zero.
     pub pin_time_valid: u8,
     pub curr_pin_ma: [u32; super::hwmon_12vhpwr::PIN_COUNT],
     pub in_pin_mv: [u32; super::hwmon_12vhpwr::PIN_COUNT],
@@ -168,7 +169,7 @@ impl HwmonSample {
             return false;
         }
         self.pin_time_ms = monotonic_ms(request_ns);
-        self.pin_time_valid = 1;
+        self.pin_time_valid = 1 + ((request_ns % 1_000_000) / 4_000) as u8;
         true
     }
 

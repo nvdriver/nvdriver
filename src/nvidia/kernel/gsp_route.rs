@@ -25720,7 +25720,8 @@ mod tests {
                         let _delay = DoorbellDelay;
                         // SAFETY: The serial fixture owns the mock doorbell and clock.
                         unsafe { fixture_gsp_delay_ns(delay) };
-                        let started = ht::monotonic_ms(crate::ga10x_gsp::now_ns());
+                        let started_ns = crate::ga10x_gsp::now_ns();
+                        let started = ht::monotonic_ms(started_ns);
                         let result = control_through_pre(
                             &mut node,
                             (client, owner),
@@ -25740,7 +25741,8 @@ mod tests {
                         assert_eq!(sample.source_deadline_ms, started.wrapping_add(2000));
                         let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
                         assert_eq!(pins, fresh, "size {size}");
-                        assert_eq!(sample.pin_time_valid, u8::from(fresh));
+                        let tag = 1 + ((started_ns % 1_000_000) / 4_000) as u8;
+                        assert_eq!(sample.pin_time_valid, if fresh { tag } else { 0 });
                         assert_eq!(sample.pin_time_ms, if fresh { started } else { 0 });
                         assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
                     });

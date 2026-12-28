@@ -8640,7 +8640,7 @@ mod tests {
                     assert_eq!(sample.power_uw, 39_500_000);
                     let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
                     assert_eq!(pins, fresh);
-                    assert_eq!(sample.pin_time_valid, u8::from(fresh));
+                    assert_eq!(sample.pin_time_valid != 0, fresh);
                     assert_eq!(sample.pin_time_ms, if fresh { 1000 } else { 0 });
                     assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
                 });

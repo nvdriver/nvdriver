@@ -1421,6 +1421,19 @@ static void test_pin_request_order(void)
     register_delayed_shunt();
     slot = slot_of(&mock_dev);
     mock_tick_ms = 4;
+    /* Request at 1000.5 ms, publication at 2996.5 ms. */
+    mock_jiffies = 749;
+    mock_clock_offset_ns = 500000;
+    mock_sample.pin_time_valid = 126;
+    mock_sample.pin_time_ms = 1000;
+    mock_set_hwmon_poll_ms(500);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "fractional request survives publication at 499 ticks");
+    mock_set_hwmon_poll_ms(0);
+    mock_jiffies++;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == -ENODATA,
+          "fractional request expires at 500 ticks");
+    mock_clock_offset_ns = 0;
     mock_jiffies = 2500;
     mock_sample.pin_time_valid = 1;
     mock_sample.pin_time_ms = 9998;

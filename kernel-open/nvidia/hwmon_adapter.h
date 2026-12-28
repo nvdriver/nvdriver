@@ -58,6 +58,7 @@ struct nv_rs_hwmon_sample {
     u8 pin_valid_mask;
     u8 pin_source;
     u8 pin_guard_flags;
+    /* Zero for relative ages, otherwise 1 + sub-ms request time in 4 us units. */
     u8 pin_time_valid;
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
