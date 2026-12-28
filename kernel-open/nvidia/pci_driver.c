@@ -469,7 +469,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-        bool dma_stopped;
+        bool dma_stopped = false;
         int clean_err = nv_rs_gpu_remove_cleanup(gpu_id, &dma_stopped);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)

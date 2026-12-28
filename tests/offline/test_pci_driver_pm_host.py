@@ -603,6 +603,9 @@ struct mock_state {
     int forget_heap_zero_calls;
     u32 quarantine_state;
     int retry_retained_calls;
+    int retry_retained_ret;
+    int remove_cleanup_ret;
+    bool remove_dma_stopped;
 
     /* GA10x sleep_save_vram / s2idle mocks */
     bool gsp_alive;
@@ -1091,7 +1094,16 @@ int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing) {
 void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; M.teardown_skipped_calls++; }
 void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id) { (void)gpu_id; M.forget_heap_zero_calls++; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return M.quarantine_state; }
-int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; M.retry_retained_calls++; return 0; }
+int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) {
+    (void)gpu_id;
+    M.retry_retained_calls++;
+    return M.retry_retained_ret;
+}
+int nv_rs_gpu_remove_cleanup(u32 gpu_id, bool *dma_stopped) {
+    (void)gpu_id;
+    *dma_stopped = M.remove_dma_stopped;
+    return M.remove_cleanup_ret;
+}
 
 /* GA10x sleep_save_vram / s2idle exports */
 bool nv_rs_ga10x_gsp_alive(u32 gpu_id) { (void)gpu_id; return M.gsp_alive; }
@@ -1319,12 +1331,17 @@ static void test_system_suspend_resume_and_errors(void)
 
     /* Resume 3: runtime_start fails after clearing was_revoked -> re-revokes DMA! */
     M.quarantine_state = 0u;
+    M.retry_retained_ret = -EIO;
+    assert(pm->resume(&pdev.dev) == -EIO);
+    assert(M.retry_retained_calls == 2 && M.runtime_start_calls == 0);
+    assert(M.lease_obj.suspend_dma_revoked && pdev.current_state == PCI_D3hot);
+    M.retry_retained_ret = 0;
     M.runtime_start_ret = -EIO;
     assert(pm->resume(&pdev.dev) == -EIO);
     assert(M.lease_obj.suspend_dma_revoked == true);
     assert(M.pci_revoke_calls == 2);
     assert(pdev.current_state == PCI_D3hot);
-    assert(M.pm_rt_set_suspended_calls == 2);
+    assert(M.pm_rt_set_suspended_calls == 3);
 
     /* Resume 4: clean recovery clears revocation and schedules engine_events_later. */
     M.runtime_start_ret = 0;

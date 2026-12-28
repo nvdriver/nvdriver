@@ -676,6 +676,11 @@ impl FaultIrqState {
         (Self::write_get_two_step(regs, cached_get), true)
     }
 
+    /// Flush posted PRI enables before unlatching XVE, skipping the write on link loss.
+    fn rearm_single_msi(regs: &mut impl IrqRegs) -> bool {
+        regs.read32(VF_CPU_INTR_TOP_EN_SET) != u32::MAX && regs.write32(PCFG_XVE_CYA_2, 0)
+    }
+
     /// R620 IRQ model only. The live R620 replayable fault path polls in `kernel/uvm_r620.rs`.
     /// Top-half-only retrigger (`intr_tu102.c:1167-1234`, `kernel_bif_gm107.c:134-149`,
     /// `unix_intr.c:509`): `TOP_EN_CLEAR` -> `wmb()` -> `TOP_EN_SET`, plus a BAR0 PRI
@@ -686,7 +691,7 @@ impl FaultIrqState {
         regs.wmb();
         let w2 = regs.write32(VF_CPU_INTR_TOP_EN_SET, top_bit);
         let w3 = if irq_mode == IRQ_MODE_MSI {
-            w2 && regs.read32(VF_CPU_INTR_TOP_EN_SET) != u32::MAX && regs.write32(PCFG_XVE_CYA_2, 0)
+            w2 && Self::rearm_single_msi(regs)
         } else {
             true
         };
@@ -801,12 +806,8 @@ impl FaultIrqState {
         if !regs.write32(VF_CPU_INTR_TOP_EN_SET, self.leaf.top_bit()) {
             return self.rollback_arm(regs, leaf_enabled);
         }
-        if self.irq_mode == IRQ_MODE_MSI {
-            // Flush posted PRI leaf/top unmask writes before unlatching XVE single-MSI;
-            // roll back on `u32::MAX` (PCIe link loss) instead of writing `PCFG_XVE_CYA_2`.
-            if regs.read32(VF_CPU_INTR_TOP_EN_SET) == u32::MAX || !regs.write32(PCFG_XVE_CYA_2, 0) {
-                return self.rollback_arm(regs, leaf_enabled);
-            }
+        if self.irq_mode == IRQ_MODE_MSI && !Self::rearm_single_msi(regs) {
+            return self.rollback_arm(regs, leaf_enabled);
         }
         self.leaf_mask_unconfirmed = false;
         self.leaf_quiesced = false;

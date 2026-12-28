@@ -736,11 +736,23 @@ static int mock_suspend_cleanup_ret = 0;
 static int mock_mark_skip_calls = 0;
 static u32 mock_quarantine_state = 0;
 static int mock_retry_retained_calls = 0;
+static int mock_retry_retained_ret;
+static int mock_remove_cleanup_ret;
+static bool mock_remove_dma_stopped = true;
 static int mock_verify_alive_ret = 0;
 int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing) { (void)gpu_id; (void)removing; return mock_suspend_cleanup_ret; }
 void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; mock_mark_skip_calls++; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return mock_quarantine_state; }
-int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; mock_retry_retained_calls++; return 0; }
+int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) {
+    (void)gpu_id;
+    mock_retry_retained_calls++;
+    return mock_retry_retained_ret;
+}
+int nv_rs_gpu_remove_cleanup(u32 gpu_id, bool *dma_stopped) {
+    (void)gpu_id;
+    *dma_stopped = mock_remove_dma_stopped;
+    return mock_remove_cleanup_ret;
+}
 int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return mock_verify_alive_ret; }
 bool nv_rs_gpu_is_diagnostic_only(const void *storage) { (void)storage; return mock_owner.diagnostic_only; }
 
@@ -859,7 +871,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     /* Remove with unassigned VFs queues deferred disable work, drops asleep GPU, notes quiescence */
     mock_ga10x_is_asleep = true;
     mock_ga10x_restore_calls = 0;
-    mock_suspend_cleanup_ret = -EIO; /* failed teardown -> quiescent=false */
+    mock_remove_cleanup_ret = -EIO; /* IRQ cleanup failed after DMA stopped */
     mock_modeset_quiesce_calls = 0;
     mock_defer_dma_unmap = false;
     mock_unmap_pci_dma_calls = 0;
@@ -874,7 +886,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_hwmon_unreg_calls == 1 && mock_owner_unreg_open_calls == 1);
     assert(mock_rmapi_gpu_remove_calls == 1 && mock_pm_holds_retire_calls == 1);
     assert(mock_ga10x_restore_calls == 1 && !mock_ga10x_last_powered);
-    assert(mock_modeset_quiesce_calls == 1 && !mock_modeset_last_quiescent);
+    assert(mock_modeset_quiesce_calls == 1 && mock_modeset_last_quiescent);
     assert(mock_unmap_pci_dma_calls == 1 && mock_queued_dwork != NULL);
 
     /* Rebind probe while deferred SR-IOV teardown is pending must return -EBUSY! */
@@ -898,7 +910,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_gate_open_calls = 0;
     mock_registered_driver->remove(&pdev);
     assert(mock_gate_open_calls == 1);
-    mock_suspend_cleanup_ret = 0;
+    mock_remove_cleanup_ret = 0;
 }
 
 static void test_aer_recovery(void)
@@ -962,6 +974,15 @@ static void test_aer_recovery(void)
     mock_pci_command_master_sticky = false;
     pdev.pci_command = 0;
     mock_quarantine_state = 0u; /* NONE */
+
+    /* Retained IRQ cleanup can fail even without permanent DMA quarantine. */
+    mock_retry_retained_ret = -EIO;
+    mock_retry_retained_calls = 0;
+    mock_lease.suspend_dma_revoked = true;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    assert(mock_retry_retained_calls == 1 && mock_lease.suspend_dma_revoked);
+    assert(!pdev.bus_master && !pdev.enabled);
+    mock_retry_retained_ret = 0;
 
     /* 4. slot_reset: verify_alive failure disables device and disconnects */
     mock_verify_alive_ret = -EIO;

@@ -10182,8 +10182,12 @@ mod tests {
         // Negative control: freeing the slot for a different card (`same_device == false`) without
         // restoring the old card's HBM baseline must NOT clear the old card's GMC latch.
         assert!(gmc_tried_before(gpu_id, dsn));
-        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
-        SLOTS[0].finish_teardown(pci as usize, dsn, false, false, baseline);
+        fixture.install();
+        SLOTS[0].finish_teardown(pci as usize, dsn, false, true, baseline);
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), 0);
+        assert!(!SLOTS[0].irq_leaked.load(Ordering::Acquire));
+        assert!(SLOTS[0].rearm_after_irq.load(Ordering::Relaxed));
+        assert_eq!(SLOTS[0].pending_hbm_baseline.load(Ordering::Relaxed), baseline);
         assert!(SLOTS[0].try_pending_hbm((pci as usize).wrapping_add(0x100), dsn ^ 1, |_| {
             unreachable!("restore must not run for a different card")
         }));

@@ -531,6 +531,23 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* First mask reached hardware but its readback failed. Suspend rollback
+  * restores sources without enabling the Linux lines a second time. */
+ reset();
+ c.active_mask = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq) && c.effective_en == 1);
+ int initial_enables = enables;
+ c.mask_error = -EIO;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ c.effective_en = 0;
+ c.mask_error = 0;
+ assert(!nv_rs_irq_arm(irq));
+ assert(c.effective_en == 1 && enables == initial_enables && !irq->mask_required);
+ assert(nv_rs_irq_arm(irq) == -EBUSY);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
  /* Removed device clears all_bank_fail_closed without restoring INTx so hot-unplug
   * teardown completes cleanly. */
  reset();
