@@ -45,9 +45,7 @@ struct Persist {
     volt_standard_loaded: bool,
     clk_groups_loaded: bool,
     perf_loaded: bool,
-    clock_notice_p0: Option<(u8, u16)>,
-    clock_notice_state: u8,
-    clock_notice_word: u32,
+    clock_notice: (Option<(u8, u16)>, (u8, u32)),
     fan: Option<()>,
 }
 
@@ -131,9 +129,7 @@ fn only_confirmed_or_unpublished_mappings_can_be_released() {
             volt_standard_loaded: true,
             clk_groups_loaded: true,
             perf_loaded: true,
-            clock_notice_p0: Some((1, 810)),
-            clock_notice_state: 1,
-            clock_notice_word: 172 << 4,
+            clock_notice: (Some((1, 810)), (1, 172 << 4)),
             fan: Some(()),
         };
         let mut freed = Vec::new();

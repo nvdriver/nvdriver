@@ -33,6 +33,13 @@ pub struct ClockBounds {
     pub max_mhz: u16,
 }
 
+pub(crate) const PSTATE50_CLOCK_MASK: u16 = 0x3fff; // _nv000258rm, nominal/min/max
+
+/// Returns minimum, maximum and nominal MHz from a P-state 5.x clock entry.
+pub(crate) fn pstate50_clocks(nominal: u16, range: u32) -> [u16; 3] {
+    [range as u16, (range >> 14) as u16, nominal].map(|word| word & PSTATE50_CLOCK_MASK)
+}
+
 /// A P-state 5.x entry; clock bounds follow the clocks-table domain order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pstate {
@@ -78,10 +85,11 @@ impl Pstates {
                 let at = 3 + domain * 6;
                 let param0 = u16_at(record, at);
                 let param1 = u32_at(record, at + 2);
+                let [min_mhz, max_mhz, nominal_mhz] = pstate50_clocks(param0, param1);
                 *bounds = ClockBounds {
-                    nominal_mhz: param0 & 0x3fff,
-                    min_mhz: (param1 & 0x3fff) as u16,
-                    max_mhz: ((param1 >> 14) & 0x3fff) as u16,
+                    nominal_mhz,
+                    min_mhz,
+                    max_mhz,
                 };
                 if param0 >> 14 != 0
                     || param1 >> 28 != 0

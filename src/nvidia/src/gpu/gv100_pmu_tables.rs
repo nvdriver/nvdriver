@@ -23,6 +23,7 @@ use super::fan_cooler::{
     LiveFanCoolerControl, LiveFanCoolerIdentity, LiveFanCoolerInfo, LivePmuFanStatus,
     VbiosFanTableEvidence, VbiosFanTableSummary, NV_PGC6_SCI_FAN_CFG0, THERM_MAX_FAN_EVENTS,
 };
+use super::gp100_perf_tables::{pstate50_clocks, PSTATE50_CLOCK_MASK};
 use super::pmu_volt::Gv100ThermDeviceClass;
 use super::pmu_volt::{
     self, ThermChannelCalibration, VoltRailEquations, THERM_CHANNEL_ENTRY_BYTES,
@@ -1987,10 +1988,10 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
             let mut d = 0;
             while d < sn {
                 let sb = rec + bs + d * ss;
-                let nom = u32::from(vb.u16(sb)?);
+                let nom = vb.u16(sb)?;
                 let mm = vb.u32(sb + 2)?;
                 if nom != 0 || mm != 0 {
-                    let (lo, hi) = (mm & 0x3fff, (mm >> 14) & 0x3fff);
+                    let [lo, hi, nom] = pstate50_clocks(nom, mm).map(u32::from);
                     let k = if d < 8 { 1000 } else { 1 }; // [O] domain 8 is not a clock
                     o.u32(e + 0x14 + d * 12, nom * k)?;
                     o.u32(e + 0x18 + d * 12, lo * k)?;
@@ -2071,7 +2072,7 @@ fn vpstate_row(vb: &Vbios<'_>, id: u8) -> Option<(u8, Option<usize>)> {
 /// P0 VPSTATE rank and the PSTATE row's nominal DISP in MHz (domain 7).
 pub fn p0_clock_notice(vb: &Vbios<'_>) -> Option<(u8, u16)> {
     let (level, disp) = vpstate_row(vb, 0x0f)?;
-    Some((level, vb.u16(disp?)? & 0x3fff))
+    Some((level, vb.u16(disp?)? & PSTATE50_CLOCK_MASK))
 }
 
 // ------------------------------------------------------------------- PMGR
