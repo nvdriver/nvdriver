@@ -6206,6 +6206,28 @@ fn get_pid_info(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
     0
 }
 
+/// Mirror the same S24.8 limit as polling, without rounding it down to whole degrees.
+fn mirror_thermal_event(params: &[u8], sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
+    if params.len() < ht::LEN_THERMAL_EVENT_TEMP {
+        return;
+    }
+    let Some(mc) = ht::decode_thermal_event_temp(params) else {
+        return;
+    };
+    match params[0] {
+        ht::THERMAL_EVENT_SLOWDOWN => {
+            sample.temp_max_mc = mc;
+            sample.valid_mask |= ht::VALID_TEMP_MAX;
+        }
+        ht::THERMAL_EVENT_SHUTDOWN => {
+            sample.temp_crit_mc = mc;
+            sample.valid_mask |= ht::VALID_TEMP_CRIT;
+        }
+        _ => {}
+    }
+}
+
 /// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`
 /// and Linux `/sys/class/hwmon` without issuing extra RPCs. Publishes ONLY the fields decoded
 /// from the current reply via a field-masked `HwmonSample` so partial replies (such as clocks)
@@ -6222,21 +6244,7 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
                 sample.valid_mask |= ht::VALID_POWER_CAP;
             }
         }
-        0x2080_8546 => {
-            if let Some((ev, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(params) {
-                match ev {
-                    0x0d => {
-                        sample.temp_max_mc = (temp_c as i32).saturating_mul(1000);
-                        sample.valid_mask |= ht::VALID_TEMP_MAX;
-                    }
-                    0x16 => {
-                        sample.temp_crit_mc = (temp_c as i32).saturating_mul(1000);
-                        sample.valid_mask |= ht::VALID_TEMP_CRIT;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        ht::CMD_THERMAL_EVENT_TEMP => mirror_thermal_event(params, &mut sample),
         0x2080_0513 => {
             if let Some(c) = nvml_ctrl::parse_thermal_system_execute_v2_temp_c(params) {
                 if let Some(f) = node.gpus.facts_mut(gpu_id) {
@@ -16032,6 +16040,32 @@ mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    #[test]
+    fn mirrored_thermal_events_keep_millidegrees_and_validate_limits() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let mirror = |event, raw, len| {
+            let mut reply = [0u8; ht::LEN_THERMAL_EVENT_TEMP];
+            reply[0] = event;
+            nv_rs_core::le::idx::put_u32(&mut reply, 4, raw);
+            let mut sample = ht::HwmonSample::default();
+            mirror_thermal_event(&reply[..len], &mut sample);
+            (sample.valid_mask, sample.temp_max_mc, sample.temp_crit_mc)
+        };
+        let full = ht::LEN_THERMAL_EVENT_TEMP;
+        assert_eq!(mirror(0x16, 0x5e80, full), (ht::VALID_TEMP_CRIT, 0, 94_500));
+        assert_eq!(mirror(0x0d, 0x5b40, full), (ht::VALID_TEMP_MAX, 91_250, 0));
+        assert_eq!(mirror(0x0d, 91 << 8, full), (ht::VALID_TEMP_MAX, 91_000, 0));
+        assert_eq!(mirror(0x16, 94 << 8, full), (ht::VALID_TEMP_CRIT, 0, 94_000));
+        for (event, raw, len) in [
+            (0x16, 0x9680, full),
+            (0x0d, 29 << 8, full),
+            (0x15, 0x5e80, full),
+            (0x16, 0x5e80, full - 1),
+        ] {
+            assert_eq!(mirror(event, raw, len), (0, 0, 0));
+        }
+    }
 
     fn clear_mem_mappers_for_test() {
         for i in 0..MAX_MEM_MAPPERS {
