@@ -5777,8 +5777,7 @@ impl<A: RmAlloc> Table<A> {
             for member in self.members(client, handle).take(count) {
                 let _ = engine.disable(group.gpu, member.id);
             }
-            let result =
-                engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
+            let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
             let mut restore_error = status::OK;
             for member in self
                 .channels
@@ -6331,78 +6330,80 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         } else {
-        // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
-        //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
-        let mut needs_runlist_removal = false;
-        let mut had_bound = false;
-        let mut disabled = true;
-        for idx in 0..self.channels.len() {
-            if let Some(ch) = self.channels[idx].as_mut() {
-                if !ch.retire_pending
-                    && ch.client == client
-                    && ch.group == group_handle
-                    && !ch.flag_3b0
-                {
-                    let chid = ch.id;
-                    ch.enable_staged = false;
-                    ch.fault_rc_queued = None;
-                    ch.disables = ch.disables.saturating_add(1);
-                    if ch.on_runlist || ch.runlist_removal_state != 0 {
-                        needs_runlist_removal = true;
+            // 1. Disable all live channels in the faulting TSG (matching `stop_channel` order:
+            //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
+            let mut needs_runlist_removal = false;
+            let mut had_bound = false;
+            let mut disabled = true;
+            for idx in 0..self.channels.len() {
+                if let Some(ch) = self.channels[idx].as_mut() {
+                    if !ch.retire_pending
+                        && ch.client == client
+                        && ch.group == group_handle
+                        && !ch.flag_3b0
+                    {
+                        let chid = ch.id;
+                        ch.enable_staged = false;
+                        ch.fault_rc_queued = None;
+                        ch.disables = ch.disables.saturating_add(1);
+                        if ch.on_runlist || ch.runlist_removal_state != 0 {
+                            needs_runlist_removal = true;
+                        }
+                        let failed = engine.disable(gpu, chid) != status::OK;
+                        // Until the end of this recovery says otherwise. A member that is off and in
+                        // none of these states (its start was undone) is not in the hardware.
+                        ch.recovery_unconfirmed = failed
+                            || ch.on_runlist
+                            || ch.runlist_removal_state != 0
+                            || ch.bound
+                            || (ch.stop_began && ch.physical != 0);
+                        if ch.bound {
+                            had_bound = true;
+                        }
+                        disabled &= !failed;
+                        ch.set_enabled(false);
                     }
-                    let failed = engine.disable(gpu, chid) != status::OK;
-                    // Until the end of this recovery says otherwise. A member that is off and in
-                    // none of these states (its start was undone) is not in the hardware.
-                    ch.recovery_unconfirmed = failed
-                        || ch.on_runlist
-                        || ch.runlist_removal_state != 0
-                        || ch.bound
-                        || (ch.stop_began && ch.physical != 0);
-                    if ch.bound {
-                        had_bound = true;
-                    }
-                    disabled &= !failed;
-                    ch.set_enabled(false);
                 }
             }
-        }
 
-        // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
-        let mut preempt_confirmed = engine.preempt_faulted_group(gpu, group_id) == status::OK;
-        if !preempt_confirmed {
-            let recovered = engine.rc_recover_preempt_timeout_for_context(
-                gpu,
-                runlist,
-                allow_shared_gr_reset,
-                &|inst| self.group_owns_instance(gpu, client, group_handle, instance_address, inst),
-            );
-            preempt_confirmed =
-                recovered && engine.preempt_faulted_group(gpu, group_id) == status::OK;
-        }
-        engine.bus_flush(gpu);
+            // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
+            let mut preempt_confirmed = engine.preempt_faulted_group(gpu, group_id) == status::OK;
+            if !preempt_confirmed {
+                let recovered = engine.rc_recover_preempt_timeout_for_context(
+                    gpu,
+                    runlist,
+                    allow_shared_gr_reset,
+                    &|inst| {
+                        self.group_owns_instance(gpu, client, group_handle, instance_address, inst)
+                    },
+                );
+                preempt_confirmed =
+                    recovered && engine.preempt_faulted_group(gpu, group_id) == status::OK;
+            }
+            engine.bus_flush(gpu);
 
-        // 3. Confirm runlist removal before unbinding any channel so hardware never parses
-        //    a live runlist entry referencing an unbound channel. Preserve each member's
-        //    prior `on_runlist` flag if staging fails before submission, and retain
-        //    `runlist_removal_state = 1` if submission fails without confirmation so a
-        //    subsequent close/recovery must still confirm a replacement runlist image.
-        //    A member that is still enabled can be loaded again after the preempt.
-        let mut removal_confirmed = preempt_confirmed && disabled;
-        if removal_confirmed && needs_runlist_removal {
-            if engine.runlist_wait(gpu, runlist) == status::OK {
-                for idx in 0..self.channels.len() {
-                    if let Some(ch) = self.channels[idx].as_mut() {
-                        if !ch.retire_pending
-                            && ch.client == client
-                            && ch.group == group_handle
-                            && ch.on_runlist
-                        {
-                            ch.on_runlist = false;
-                            ch.runlist_removal_state = 2;
+            // 3. Confirm runlist removal before unbinding any channel so hardware never parses
+            //    a live runlist entry referencing an unbound channel. Preserve each member's
+            //    prior `on_runlist` flag if staging fails before submission, and retain
+            //    `runlist_removal_state = 1` if submission fails without confirmation so a
+            //    subsequent close/recovery must still confirm a replacement runlist image.
+            //    A member that is still enabled can be loaded again after the preempt.
+            let mut removal_confirmed = preempt_confirmed && disabled;
+            if removal_confirmed && needs_runlist_removal {
+                if engine.runlist_wait(gpu, runlist) == status::OK {
+                    for idx in 0..self.channels.len() {
+                        if let Some(ch) = self.channels[idx].as_mut() {
+                            if !ch.retire_pending
+                                && ch.client == client
+                                && ch.group == group_handle
+                                && ch.on_runlist
+                            {
+                                ch.on_runlist = false;
+                                ch.runlist_removal_state = 2;
+                            }
                         }
                     }
-                }
-                let (rm_st, _, submit_attempted) =
+                    let (rm_st, _, submit_attempted) =
                         self.submit_runlist_internal(engine, gpu, runlist);
                     if rm_st == status::OK {
                         for idx in 0..self.channels.len() {
@@ -6441,34 +6442,34 @@ impl<A: RmAlloc> Table<A> {
                 removal_confirmed = false;
             }
 
-        // 4. Unbind TSG channels only after preemption and runlist removal are confirmed,
-        //    and clear `ch.bound` only when `engine.unbind` returns `status::OK`.
-        let mut all_unbound = removal_confirmed;
-        if removal_confirmed {
-            engine.runlist_flush(gpu);
-            for idx in 0..self.channels.len() {
-                if let Some(ch) = self.channels[idx].as_mut() {
-                    if !ch.retire_pending && ch.client == client && ch.group == group_handle {
-                        let chid = ch.id;
-                        // Not `bound`: EVICT_CTX clears it.
-                        if !ch.recovery_unconfirmed || engine.unbind(gpu, chid) == status::OK {
-                            ch.bound = false;
-                            ch.recovery_unconfirmed = false;
-                        } else {
-                            ch.bound = true;
-                            all_unbound = false;
+            // 4. Unbind TSG channels only after preemption and runlist removal are confirmed,
+            //    and clear `ch.bound` only when `engine.unbind` returns `status::OK`.
+            let mut all_unbound = removal_confirmed;
+            if removal_confirmed {
+                engine.runlist_flush(gpu);
+                for idx in 0..self.channels.len() {
+                    if let Some(ch) = self.channels[idx].as_mut() {
+                        if !ch.retire_pending && ch.client == client && ch.group == group_handle {
+                            let chid = ch.id;
+                            // Not `bound`: EVICT_CTX clears it.
+                            if !ch.recovery_unconfirmed || engine.unbind(gpu, chid) == status::OK {
+                                ch.bound = false;
+                                ch.recovery_unconfirmed = false;
+                            } else {
+                                ch.bound = true;
+                                all_unbound = false;
+                            }
                         }
                     }
                 }
-            }
-            engine.bus_flush(gpu);
-            if let Some(group) = self.group_mut(client, group_handle) {
-                if all_unbound {
-                    group.in_use = false;
+                engine.bus_flush(gpu);
+                if let Some(group) = self.group_mut(client, group_handle) {
+                    if all_unbound {
+                        group.in_use = false;
+                    }
+                    group.schedule_pending = SchedulePending::None;
                 }
-                group.schedule_pending = SchedulePending::None;
             }
-        }
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -7236,7 +7237,14 @@ impl<A: RmAlloc> Table<A> {
         let (st, _, _) = self.submit_runlist_internal(engine, gpu, runlist);
         if st == status::OK {
             engine.runlist_flush(gpu);
-            self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist, restore_enables, None);
+            self.finalize_retired_on_runlist_with(
+                engine,
+                memory_os,
+                gpu,
+                runlist,
+                restore_enables,
+                None,
+            );
         }
     }
 
@@ -7405,8 +7413,11 @@ impl<A: RmAlloc> Table<A> {
                     let preempted = engine.preempt_group(gpu, group_id, true, None) == status::OK;
                     if gp107 {
                         if !preempted {
-                            let _ = engine
-                                .rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset);
+                            let _ = engine.rc_recover_preempt_timeout(
+                                gpu,
+                                runlist,
+                                allow_shared_gr_reset,
+                            );
                         }
                     } else if !preempted {
                         let _ = engine.rc_recover_preempt_timeout_for_context(
@@ -7584,14 +7595,7 @@ impl<A: RmAlloc> Table<A> {
         if removed_from_runlist && gp107 {
             // Reaping another member can restore the group's enables. Publish this
             // stop's retirement state first so an unconfirmed sibling still blocks it.
-            self.finalize_retired_on_runlist_with(
-                engine,
-                memory_os.as_deref_mut(),
-                gpu,
-                runlist,
-                true,
-                None,
-            );
+            self.finalize_retired_on_runlist_with(engine, memory_os, gpu, runlist, true, None);
         }
         // `_nv028129rm`: the release check.
         engine.channel_status(gpu, id);

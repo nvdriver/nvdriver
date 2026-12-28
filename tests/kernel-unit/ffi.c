@@ -2094,7 +2094,12 @@ UNEXPECTED_KERNEL_CALL(bool, nv_rs_runtime_clock_mmio_allowed, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_runtime_clock_tick_due, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_runtime_get_clock_request, void *, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_runtime_complete_clock_request, void *, u32)
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_runtime_is_current, void *)
+// The unit tests are never the runtime worker, so the worker-identity check is false.
+bool nv_rs_runtime_is_current(void *pci)
+{
+    (void)pci;
+    return false;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_runtime_set_clock_available, void *, bool)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_runtime_stop_from_worker, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)

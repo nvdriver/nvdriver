@@ -3399,6 +3399,7 @@ fn try_gp107_signed_runtime(
     result.map(|()| true)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 unsafe fn poll_and_publish_legacy_fbpa_ecc(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,

@@ -12,7 +12,7 @@ else:
 
 
 DRIVER = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
-MOCK = r'''
+MOCK = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
@@ -35,19 +35,22 @@ typedef uint64_t u64;
 #define NV_RS_GEM_NVKMS 0
 #define NV_RS_GEM_DMABUF 1
 #define NV_RS_GEM_USERMEMORY 2
-struct drm_format_info { unsigned int num_planes, hsub, vsub; };
+#define DRM_FORMAT_MOD_LINEAR 0
+#define drm_crtc_index(crtc) ((void)(crtc), 0U)
+struct drm_format_info { unsigned int num_planes, hsub, vsub; u32 format; u32 cpp[2]; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { u32 width, height, pitches[4]; struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { u32 width, height, pitches[4]; u32 offsets[4]; u64 modifier; struct drm_format_info *format; struct drm_gem_object *obj[4]; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { int prepared; };
+struct nv_rs_kms_memory { int prepared; u32 rm_ctxdma_handle; uint8_t block_linear; };
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
     u64 modifiers[8];
-    struct { uint8_t display_present; u32 window_channel_class; } caps;
+    bool has_physical_connectors;
+    struct { uint8_t display_present; u32 disp_class; u32 window_channel_class; } caps;
 };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
@@ -67,6 +70,8 @@ static int mock_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_m
 }
 static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
+    int (*check_gop_surface)(struct nv_rs_kms_device *dev, u32 head, u32 width, u32 height,
+                             u32 pitch, u32 format, bool is_bl);
 } nv_kms = { .prepare_scanout = mock_prepare_scanout };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
@@ -93,8 +98,8 @@ static struct drm_gem_object *drm_gem_object_lookup(struct drm_file *file, u32 i
     return obj;
 }
 static void drm_gem_object_put(struct drm_gem_object *obj) { assert(obj->refs > 0); obj->refs--; }
-'''
-CASES = r'''
+"""
+CASES = r"""
 static void check(unsigned int planes, unsigned int segments, u64 first_len, u64 size,
                   bool imported, int register_error, int scanout_error) {
     struct nv_rs_kms_device kms_dev = { 0 };
@@ -127,11 +132,14 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
 static void check_window(int kind, unsigned int segments, uint8_t display_present, u32 window_class,
                          int primary_error, int cursor_error) {
     struct drm_device dev = { .nv = { .modifiers = {0, DRM_FORMAT_MOD_INVALID},
-                                      .caps = {display_present, window_class} } };
-    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+                                      .has_physical_connectors = display_present,
+                                      .caps = {display_present, window_class, window_class} } };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1, .format = 0x20203852U, .cpp = { 4, 0 } };
     struct scatterlist sg = {.len = 8192};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
+    struct nv_rs_kms_memory kmem = { .prepared = 1, .rm_ctxdma_handle = 1 };
     struct nv_rs_gem_object buf = {.base.size = 8192, .kind = kind,
+                                   .kms_mem = kind == NV_RS_GEM_NVKMS ? &kmem : NULL,
                                    .import_sgt = kind == NV_RS_GEM_DMABUF ? &sgt : NULL};
     struct drm_file file = { .objects = {&buf} };
     struct drm_mode_fb_cmd2 cmd = {.width = 32, .height = 32, .handles = {1}, .pitches = {256}};
@@ -151,7 +159,7 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
     struct drm_device dev = {
         .nv = {
             .modifiers = { 0, 0x0300000000606014ULL, DRM_FORMAT_MOD_INVALID },
-            .caps = { 1, 0xc97eU },
+            .caps = { 1, 0xc97eU, 0xc97eU },
         },
     };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
@@ -191,7 +199,7 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
     assert(!buf.base.refs);
 }
 static int cursor_check(u32 w, u32 h, u64 size, u32 cursor_w, u32 cursor_h, bool window) {
-    struct drm_device dev = { .nv.caps = {window, 0xc67e} };
+    struct drm_device dev = { .nv = { .caps = { window, 0xc67e, 0xc67e } } };
     struct nv_rs_gem_object buf = { .base.size = size, .kind = NV_RS_GEM_NVKMS };
     struct nv_rs_drm_fb fb = { .base = {.width = w, .height = h}, .nv_gem = &buf };
     struct drm_plane plane = { .type = DRM_PLANE_TYPE_CURSOR, .dev = &dev };
@@ -266,27 +274,46 @@ int main(void) {
         assert(nvkms.base.refs == 0);
     }
 }
-'''
+"""
 
 
 def definition(source, start, end):
     first = source.index(start)
-    return source[first:source.index(end, first) + len(end)]
+    return source[first : source.index(end, first) + len(end)]
 
 
 class ImportedFramebufferTest(unittest.TestCase):
     def test_registration_and_plane_eligibility(self):
         source = DRIVER.read_text()
-        callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
-                     definition(source, "static bool nv_rs_has_window(", "\n}"),
-                     definition(source, "static bool nv_rs_import_scannable(", "\n}"),
-                     definition(source, "static bool nv_rs_pitch_aligned_64b(", "\n}"),
-                     definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
-                     definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
+        callbacks = [
+            definition(source, "struct nv_rs_drm_fb {", "\n};"),
+            definition(source, "static bool nv_rs_has_window(", "\n}"),
+            definition(source, "static bool nv_rs_import_scannable(", "\n}"),
+            definition(source, "static bool nv_rs_pitch_aligned_64b(", "\n}"),
+            definition(
+                source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"
+            ),
+            definition(source, "static int nv_rs_evo_primary_atomic_check(", "\n}"),
+            definition(source, "static int nv_rs_plane_atomic_check(", "\n}"),
+        ]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
-            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
-                           input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
+            subprocess.run(
+                [
+                    *cc_cmd(),
+                    "-std=gnu11",
+                    "-Wall",
+                    "-Werror",
+                    "-x",
+                    "c",
+                    "-",
+                    "-o",
+                    str(probe),
+                ],
+                input="\n".join([MOCK, *callbacks, CASES]),
+                text=True,
+                check=True,
+            )
             run_probe(probe, "drm_imported_framebuffer", cwd=directory)
 
 

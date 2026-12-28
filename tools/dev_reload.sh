@@ -45,7 +45,6 @@ check_binding_scope() {
     done
     return 0
 }
-check_binding_scope "$NV_RS_DEV_RELOAD_BDF" || exit 2
 selected_device="/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF"
 read_selected_binding() {
     if [ -e "$selected_device" ]; then
@@ -56,7 +55,6 @@ read_selected_binding() {
         printf 'unbound\n'
     fi
 }
-initial_binding=$(read_selected_binding) || exit 2
 selected_binding_matches() {
     current_binding=$(read_selected_binding) && [ "$current_binding" = "$initial_binding" ]
 }
@@ -203,8 +201,8 @@ other_gpus() {
 }
 
 # Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
-OTHERS=$(other_gpus)
-[ -z "$OTHERS" ] || { echo "refusing: nvidia_rs is also bound to$OTHERS; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
+check_binding_scope "$NV_RS_DEV_RELOAD_BDF" || exit 2
+initial_binding=$(read_selected_binding) || exit 2
 
 bridge_ko() {
     # install.sh copies every module flat into its install directory; a source tree builds
@@ -228,8 +226,12 @@ snapshot_loaded_ko() {
     mod=$1
     fallback=$2
     dest_dir=$3
-    want=$(cat "/sys/module/$mod/srcversion" 2>/dev/null) || return 0
-    [ -n "$want" ] || return 0
+    want=$(cat "/sys/module/$mod/srcversion" 2>/dev/null) || want=
+    if [ -z "$want" ]; then
+        [ -f "$fallback" ] || return 0
+        echo "$fallback"
+        return 0
+    fi
     for src in "$(modinfo -n "$mod" 2>/dev/null)" "$fallback"; do
         [ -f "$src" ] || continue
         [ "$(modinfo -F srcversion "$src" 2>/dev/null)" = "$want" ] || continue
@@ -545,10 +547,21 @@ restore_scope_aliases() {
 stop_if_shared() {
     OTHERS=$(other_gpus)
     [ -n "$OTHERS" ] || return 0
+    if [ "$GP107_PREPARED" -ne 0 ] || [ -L "$selected_device" ] || [ -e "$selected_device/prepare_remove" ]; then
+        echo "refusing: nvidia_rs is also bound to$OTHERS; not attempting $1." >&2
+        if [ "$GP107_PREPARED" -ne 0 ] && ! selected_binding_matches; then
+            report_reload_recovery detached
+        else
+            report_reload_recovery still-bound
+        fi
+        exit 1
+    fi
     echo "refusing: nvidia_rs is now also bound to$OTHERS; not attempting $1." >&2
     [ "$RELOAD_DRM$RELOAD_MODESET" = 00 ] || echo "the display modules were unloaded; load them again by hand" >&2
     restore_removed_bridges
-    restore_scope_aliases still-bound
+    if [ -n "$SAVED_ALIASES" ]; then
+        apply_saved_aliases --bind || :
+    fi
     restore_persistence || :
     exit 1
 }
@@ -737,13 +750,13 @@ if [ -e /sys/module/nvidia_rs ]; then
     if [ -n "$H" ]; then
         echo "these processes hold nvidia_rs nodes; close them first:"
         echo "$H"
-        if ! selected_binding_matches; then
-            echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
-            report_persistence_recovery
-            exit 1
-        fi
         # Nothing was torn down yet: put the service back through the guarded restore path.
         restore_persistence || :
+        exit 1
+    fi
+    if ! selected_binding_matches; then
+        echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
+        report_persistence_recovery
         exit 1
     fi
     trap 'report_reload_signal 129' HUP
@@ -834,16 +847,12 @@ if [ -e /sys/module/nvidia_rs ]; then
         fi
     fi
     # Bindings can change while the display modules are being removed.
-    scope_ok=1
-    check_binding_scope "$NV_RS_DEV_RELOAD_BDF" || scope_ok=0
     if ! selected_binding_matches; then
         echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
         report_reload_recovery detached
         exit 1
-    elif [ "$scope_ok" -eq 0 ]; then
-        report_reload_recovery still-bound
-        exit 1
     fi
+    stop_if_shared "unbind, rmmod or insmod"
     # Keep admission open until display removal and scope checks succeed.
     prepare="$selected_device/prepare_remove"
     if [ "$initial_binding" != unbound ] && [ -e "$prepare" ]; then
@@ -870,7 +879,7 @@ if [ -e /sys/module/nvidia_rs ]; then
     stop_if_shared "unbind, rmmod or insmod"
     if [ "$initial_binding" != unbound ]; then
         reload_pending="PCI unbind"
-        ( printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
+        printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 8>&- 9<&- &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done

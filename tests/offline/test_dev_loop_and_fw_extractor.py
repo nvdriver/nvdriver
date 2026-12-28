@@ -682,14 +682,19 @@ class TestDevLoopScripts(unittest.TestCase):
         pci_unbind_status=0,
         interrupt_prepare=False,
         interrupt_at=None,
+        tmpdir_prefix=None,
     ):
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix=tmpdir_prefix) as td:
             root = Path(td)
             tools = root / "tools"
             tools.mkdir()
+            (tools / "check_module_pair.py").symlink_to(
+                REPO / "tools/check_module_pair.py"
+            )
             bin_dir = root / "bin"
             bin_dir.mkdir()
             (root / "dev").mkdir()
+            (root / "run").mkdir()
             bdf = "0000:01:00.0"
             device = root / "sys/bus/pci/devices" / bdf
             device.mkdir(parents=True)
@@ -706,7 +711,9 @@ class TestDevLoopScripts(unittest.TestCase):
                 (params.parent / "initstate").write_text("live\n")
             if display_status is not None:
                 (root / "sys/module/nvidia_rs_modeset").mkdir(parents=True)
-                (root / "nvidia_rs_modeset.ko").touch()
+                (root / "nvidia_rs_modeset.ko").write_bytes(
+                    build_minimal_ko(note="payload=modeset-new\n")
+                )
             if display_loaded:
                 for module, param, value in (
                     ("modeset", "virtual_display", "Y"),
@@ -717,12 +724,18 @@ class TestDevLoopScripts(unittest.TestCase):
                     (params / param).write_text(value + "\n")
                     if module == "modeset":
                         (params / "virtual_heads").write_text("2\n")
-                    (root / f"nvidia_rs_{module}.ko").touch()
+                    (root / f"nvidia_rs_{module}.ko").write_bytes(
+                        build_minimal_ko(note=f"payload={module}-new\n")
+                    )
             if display_failure:
                 module, status = display_failure
                 (root / "sys/module" / module).mkdir(exist_ok=True)
-                (root / f"{module}.ko").touch()
-            (root / "driver.ko").touch()
+                (root / f"{module}.ko").write_bytes(
+                    build_minimal_ko(note=f"payload={module}-new\n")
+                )
+            (root / "driver.ko").write_bytes(
+                build_minimal_ko(note="payload=core-new\n")
+            )
             (tools / "dev_health.sh").write_text(
                 'printf "health:%s\\n" "$1" >> "$TEST_ROOT/services.log"\n'
                 'if [ "$1" = pre ] && [ -e "$TEST_ROOT/inserted" ]; then\n'
@@ -734,7 +747,7 @@ class TestDevLoopScripts(unittest.TestCase):
                 '[ "$1" != post ] || exit "$TEST_HEALTH_STATUS"\n'
             )
             source = (REPO / "tools/dev_reload.sh").read_text()
-            for name in ("sys", "proc", "dev"):
+            for name in ("sys", "proc", "dev", "run"):
                 source = source.replace(f"/{name}/", f"./{name}/")
             if display_failure:
                 # Return the injected result only for the selected display module.
@@ -1317,9 +1330,22 @@ class TestDevLoopScripts(unittest.TestCase):
         self.assertNotIn("pci-unbind:", proc.stderr)
 
     def test_gp107_reload_fixture_supports_spaces_in_tmpdir(self):
-        with tempfile.TemporaryDirectory(prefix="reload fixture ") as temp:
-            with mock.patch.object(tempfile, "tempdir", temp):
-                self.test_gp107_reload_prepares_after_alias_removal_and_before_pci_unbind()
+        proc, calls = self.exercise_reload(
+            aliases="nvidia0",
+            persisted=True,
+            prepare_status=0,
+            display_loaded=True,
+            tmpdir_prefix="reload fixture ",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("prepare_remove", proc.stderr)
+        self.assertLess(
+            proc.stderr.index("--unbind --only"), proc.stderr.index("prepare_remove")
+        )
+        self.assertLess(
+            proc.stderr.index("prepare_remove"), proc.stderr.index("/nvidia_rs/unbind")
+        )
+        self.assertIn("start nvidia-persistenced", calls)
 
     def test_dev_reload_keeps_builtin_uvm_discovery(self):
         proc, calls = self.exercise_reload()
@@ -2764,9 +2790,10 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         stale=None,
         stale_fs="0:5",
         rdev=None,
+        tmpdir_prefix=None,
     ):
         real_stat = shutil.which("stat")
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(prefix=tmpdir_prefix) as td:
             root = Path(td)
             for name in ("dev", "sys", "proc", "bin"):
                 (root / name).mkdir()
@@ -2823,7 +2850,25 @@ class TestSelectedDeviceAliases(unittest.TestCase):
                     )
                 (root / "proc/self").mkdir()
                 (root / "proc/self/mountinfo").write_text("\n".join(lines) + "\n")
-            source = sandboxed_bind_script(root)
+            else:
+                (root / "proc/self").mkdir()
+                (root / "proc/self/mountinfo").write_text(
+                    "".join(
+                        f"{mount_id} 1 0:1 /node /dev/{name} rw - tmpfs tmpfs rw\n"
+                        for mount_id, name in enumerate((*mounted, *stacked), start=2)
+                    )
+                )
+            source = (REPO / "tools/bind_dev_nodes.sh").read_text()
+            if stale is not None:
+                for name in ("dev", "sys", "proc"):
+                    source = source.replace(f"/{name}/", f"{root}/{name}/")
+            else:
+                for name in ("dev", "sys", "proc"):
+                    source = source.replace(f"/{name}/", f"./{name}/")
+                # Keep the kernel's mountinfo paths under /dev in this fixture.
+                source = source.replace(
+                    'awk -v "target=$dst"', 'awk -v "target=/dev/$alias"'
+                )
             # Regular files stand in for devices; actual inode comparisons remain unchanged.
             source = source.replace(" -c ", " -f ")
             script = root / "bind.sh"
@@ -2866,6 +2911,7 @@ class TestSelectedDeviceAliases(unittest.TestCase):
             )
             proc = subprocess.run(
                 ["bash", str(script), *args],
+                cwd=root,
                 check=False,
                 env=env,
                 capture_output=True,
@@ -2904,9 +2950,14 @@ class TestSelectedDeviceAliases(unittest.TestCase):
         self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_selected_snapshot_with_spaces_in_tmpdir(self):
-        with tempfile.TemporaryDirectory(prefix="alias fixture ") as temp:
-            with mock.patch.object(tempfile, "tempdir", temp):
-                self.test_selected_snapshot_checks_only_requested_alias()
+        proc, calls = self.exercise(
+            ["--list-bound"],
+            mounted=("nvidia12", "nvidia-modeset"),
+            tmpdir_prefix="alias fixture ",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(set(proc.stdout.split()), {"nvidia12", "nvidia-modeset"})
+        self.assertTrue(all(line.startswith("mountpoint ") for line in calls))
 
     def test_snapshot_rejects_stacked_alias_mounts(self):
         proc, calls = self.exercise(
@@ -3545,7 +3596,7 @@ class TestExtractGv100Firmware(unittest.TestCase):
 
         # A made-up object: every descriptor stores its own address, uncompressed.
         base = 0x1140000
-        data = bytearray(0x30000)
+        data = bytearray(0x100000)
         pointers = {}
 
         def descriptor(address):
@@ -3560,13 +3611,30 @@ class TestExtractGv100Firmware(unittest.TestCase):
             0x11432B8: ((0x23, 0x1157000), (0x18, 0x1157030)),
             0x1143200: ((0x23, 0x1157000), (0x18, 0x1157018)),
             0x1143290: ((0x23, 0x1157048), (0x18, 0x1157060)),
-            0x1143150: ((0x23, 0x1157078), (0x18, 0x1157090)),
+            0x1143150: tuple(
+                (tag, address)
+                for tag, address, *_ in mod.GP107_HS_ACR_RECORDS
+            ),
             0x1143740: ((0x12, 0x114F6B0), (0x23, 0x114F6C8)),
+            0x1143768: tuple(
+                (tag, address)
+                for tag, address, *_ in mod.GP107_PMU_RECORDS[:2]
+            ),
+            0x11404C8: tuple(
+                (tag, address)
+                for tag, address, *_ in mod.GP107_SEC2_RECORDS
+            ),
+            0x1146300: tuple(
+                (tag, address)
+                for tag, address, *_ in mod.GP107_DPU_RECORDS[:2]
+            ),
         }
         bundles = {
             *mod.BUNDLES,
             *mod.LATER_BUNDLES,
             *mod.MINION_BUNDLES,
+            mod.GP107_SEC2_BUNDLE,
+            mod.GP107_DPU_BUNDLE,
             *(
                 bundle
                 for family in mod.LEGACY_FAMILY_BUNDLES.values()
@@ -3589,6 +3657,40 @@ class TestExtractGv100Firmware(unittest.TestCase):
             *mod.GM107_GR_DESCRIPTORS,
         ):
             descriptor(address)
+        payload = 0x1180000
+        for tag, address, decoded_size, stored_bytes, flags in (
+            *mod.GP107_HS_ACR_RECORDS,
+            *mod.GP107_PMU_RECORDS,
+            *mod.GP107_SEC2_RECORDS,
+            *mod.GP107_DPU_RECORDS,
+            *mod.GP107_NVDEC_RECORDS,
+            (0, 0x114ACA0, 110336, 59606, 11),
+            (0, 0x114ADD8, 236, 79, 11),
+        ):
+            offset = address - base
+            struct.pack_into("<IIQI", data, offset, decoded_size, stored_bytes, 0, flags)
+            if flags & 1:
+                compressor = zlib.compressobj(9, zlib.DEFLATED, -15)
+                stored = compressor.compress(b"\0" * decoded_size) + compressor.flush()
+                stored = stored.ljust(stored_bytes, b"\0")
+            else:
+                stored = b"\0" * stored_bytes
+            data[payload - base : payload - base + stored_bytes] = stored[:stored_bytes]
+            pointers[address + 8] = payload
+            payload += stored_bytes
+
+        gp107_addresses = {
+            record[1]
+            for record in (
+                *mod.GP107_HS_ACR_RECORDS,
+                *mod.GP107_PMU_RECORDS,
+                *mod.GP107_SEC2_RECORDS,
+                *mod.GP107_DPU_RECORDS,
+                *mod.GP107_NVDEC_RECORDS,
+                (0, 0x114ACA0, 110336, 59606, 11),
+                (0, 0x114ADD8, 236, 79, 11),
+            )
+        }
 
         def table(path):
             blob = path.read_bytes()
@@ -3598,6 +3700,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 for index in range(count)
             ]
             for address, _, _, _, stored, _, offset, _ in rows:
+                if address in gp107_addresses:
+                    continue
                 self.assertEqual(
                     blob[offset : offset + stored], address.to_bytes(4, "little")
                 )

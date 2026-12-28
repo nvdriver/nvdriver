@@ -1568,7 +1568,6 @@ impl Transport {
         released
     }
 
-
     /// What a wait pass runs when the PMU interrupt was pending.
     fn pass<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
         match self.interrupt_entry {
