@@ -142,7 +142,7 @@ impl EngineRecord {
         self.0
     }
 }
-struct Notes(());
+struct Notes(u32);
 const NOTE_BUDGET: u32 = 1;
 const NOTE_READBACK: u32 = 2;
 const READBACK: () = ();
@@ -154,7 +154,9 @@ impl Notes {
             "video setup emitted a synthetic VFE-loaded note"
         );
     }
-    fn registers(&self, _: &Registers, _: &(), _: u32) {}
+    fn registers(&self, regs: &Registers, _: &(), _: u32) {
+        assert_eq!(self.0, regs.pci_token());
+    }
 }
 struct Sec2;
 impl Sec2 {
@@ -244,7 +246,7 @@ fn run(mut regs: Registers, wpr: Option<u64>) -> Registers {
         fixed: &Fixed {
             default_us: DEFAULT_US,
         },
-        notes: Notes(()),
+        notes: Notes(regs.pci_token()),
         records: if !regs.absent {
             &[
                 EngineRecord(flcn::NVDEC_ENGINE),

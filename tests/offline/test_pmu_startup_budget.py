@@ -41,8 +41,11 @@ class StartupBudgetTests(unittest.TestCase):
             "fn run_runtime_engines(io: &mut PmuIo, nvdec_wpr_addr: Option<u64>,"
             " _: (), _: (), _: (), _: &mut ()) {",
             runtime.split("let mut nvlink_ready", 1)[0],
-            "    let runtime_result = &mut Ok(());",
-            "    if !admit(io, skip_nvdec, runtime_result) { return; }",
+            "    let mut runtime_result = Ok(());",
+            "    if !admit(io, skip_nvdec, &mut runtime_result) {",
+            "        assert!(matches!(runtime_result, Err(bar1_bringup::RuntimeHoldError::Startup(-5))));",
+            "        return;",
+            "    }",
             "    steady_state(io); }",
             "fn admit(io: &mut PmuIo, skip_nvdec: bool, runtime_result: &mut Result<(), bar1_bringup::RuntimeHoldError>) -> bool {",
             between("let video_mask = runtime_video_mask", "\n}\n") + "\n}",
