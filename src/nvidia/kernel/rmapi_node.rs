@@ -6538,7 +6538,14 @@ mod recovery_tests {
             // The earlier session's stop is not confirmed, so the pool refuses the next one.
             assert!(!deactivate_runtime_gpu(GPU, engines));
             let error = engines
-                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false)
+                .activate_legacy(
+                    GPU,
+                    core::ptr::null_mut(),
+                    profile,
+                    0,
+                    nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 8 << 30),
+                    false,
+                )
                 .unwrap_err();
             assert_eq!(
                 LegacyActivationFailure::from_engines(error, engines, GPU),
@@ -8992,6 +8999,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     main_ctx_size: u64,
     vram_bytes: u64,
+    window: (u64, u64, u64),
     vram_probed: bool,
     gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
 ) -> Result<(), LegacyActivationFailure> {
@@ -9021,7 +9029,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             pci,
             profile,
             main_ctx_size,
-            total_vram,
+            window,
             vram_probed,
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
@@ -9029,8 +9037,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let pes_masks = engines
             .by_gpu_mut(gpu_id)
             .and_then(|engine| engine.gp100_pes_masks());
-        let (_legacy_cursor, legacy_floor, legacy_video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(profile.id, total_vram);
+        let (_legacy_cursor, legacy_floor, legacy_video_last) = window;
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
             nv_rs_core::mmu::vram::uvm_pma_layout(

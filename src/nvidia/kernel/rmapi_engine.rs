@@ -10473,7 +10473,7 @@ impl LiveEngine {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
-        vram_bytes: u64,
+        window: (u64, u64, u64),
         vram_probed: bool,
     ) -> Result<(), i32> {
         if profile.id.is_kepler() {
@@ -10505,7 +10505,7 @@ impl LiveEngine {
         self.raw_method_bufs.clear_and_free();
         nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram_bytes);
+        let (cursor, floor, _video_last) = window;
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
@@ -13595,7 +13595,7 @@ impl LiveEnginePool {
         pci: *mut c_void,
         profile: &'static LegacyChipProfile,
         main_ctx_size: u64,
-        vram_bytes: u64,
+        window: (u64, u64, u64),
         vram_probed: bool,
     ) -> Result<(), i32> {
         if self.by_gpu(gpu_id).is_some() {
@@ -13633,7 +13633,7 @@ impl LiveEnginePool {
             .iter_mut()
             .find(|e| e.available())
             .ok_or(-28)?;
-        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, vram_bytes, vram_probed)
+        engine.activate_legacy(gpu_id, pci, profile, main_ctx_size, window, vram_probed)
     }
 
     /// Runs one dynamic PMU thermal/fan/power/P-state control tick across all active GPUs.

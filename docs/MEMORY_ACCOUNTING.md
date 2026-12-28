@@ -127,7 +127,9 @@ the `total / 8` rule gives 1,879,048,192 B.
 
 ### Stock physical evidence and nvdriver window calculation (GP102: Tesla P40 24 GiB ECC-enabled and GTX 1080 Ti 11 GiB)
 
-Bare-metal stock `580.178.04` CUDA `cuDeviceTotalMem` measurements (`[O]`) compared against `legacy_vram_window` (`[V]` offline-verified unit tests):
+The GP102 reserves require the listed PCI device and a usable size that matches the measurement both before and after applying the VRAM limit.
+
+Bare-metal stock `580.178.04` CUDA `cuDeviceTotalMem` measurements (`[O]`) compared against `legacy_board_vram_window` (`[V]` offline-verified unit tests):
 
 | | Tesla P40 (`10de:1b38`, 23,040 MiB usable ECC) | GTX 1080 Ti (`10de:1b06`, 11,264 MiB usable) |
 |---|---|---|

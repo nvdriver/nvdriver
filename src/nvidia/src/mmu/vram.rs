@@ -615,8 +615,8 @@ pub const LEGACY_INTERNAL_WINDOW_MIN_BYTES: u64 = 48 * 1024 * 1024;
 /// Top-of-VRAM internal reserve for [`legacy_vram_window`] on boards at or above 512 MiB.
 ///
 /// Uses the stock figure where one was measured, so `total_mem` matches stock instead of losing the
-/// 512 MiB heuristic cap: a 23,040 MiB ECC-enabled GP102 ([`STOCK_GP102_23040M_RESERVED_BYTES`]),
-/// an 11 GiB GP102 ([`STOCK_GP102_11G_RESERVED_BYTES`]), a 7,680 MiB ECC-enabled GP104
+/// 512 MiB heuristic cap. [`legacy_board_vram_window`] handles board-specific GP102 measurements.
+/// The chip and size lookup covers a 7,680 MiB ECC-enabled GP104
 /// ([`STOCK_GP104_7680M_RESERVED_BYTES`]), a 6 GiB framebuffer ([`STOCK_GP106_6G_RESERVED_BYTES`]),
 /// and a GM107 with 8, 4 or 2 GiB ([`STOCK_GM107_8G_RESERVED_BYTES`],
 /// [`STOCK_GM107_4G_RESERVED_BYTES`], [`STOCK_GM107_2G_RESERVED_BYTES`]). The rest keep
@@ -626,13 +626,8 @@ pub const LEGACY_INTERNAL_WINDOW_MIN_BYTES: u64 = 48 * 1024 * 1024;
 pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64 {
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
-    let gp102 = matches!(chip, ChipId::Gp102);
     let gm107 = matches!(chip, ChipId::Gm107);
-    if gp102 && vram_bytes == 23_040 * MIB {
-        STOCK_GP102_23040M_RESERVED_BYTES
-    } else if gp102 && vram_bytes == 11 * GIB {
-        STOCK_GP102_11G_RESERVED_BYTES
-    } else if matches!(chip, ChipId::Gp104) && vram_bytes == 7680 * MIB {
+    if matches!(chip, ChipId::Gp104) && vram_bytes == 7680 * MIB {
         STOCK_GP104_7680M_RESERVED_BYTES
     } else if vram_bytes == 6 * GIB {
         STOCK_GP106_6G_RESERVED_BYTES
@@ -662,6 +657,16 @@ pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
 #[inline]
 pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64) {
+    legacy_board_vram_window(chip, 0, None, vram_bytes)
+}
+
+/// GP102 measurements require the matching PCI device and an unclamped usable size.
+pub const fn legacy_board_vram_window(
+    chip: ChipId,
+    pci_device: u16,
+    measured: Option<u64>,
+    vram_bytes: u64,
+) -> (u64, u64, u64) {
     if vram_bytes == 0 {
         let top = 16 * 1024 * 1024 * 1024u64;
         let floor = top - 512 * 1024 * 1024;
@@ -669,7 +674,17 @@ pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
-        let reserved = legacy_internal_reserve_bytes(chip, vram_bytes);
+        let reserved = match (chip, pci_device, measured) {
+            (ChipId::Gp102, TESLA_P40_PCI_DEVICE, Some(bytes))
+                if bytes == vram_bytes && bytes == 23_040 << 20 =>
+            {
+                STOCK_GP102_23040M_RESERVED_BYTES
+            }
+            (ChipId::Gp102, 0x1b06, Some(bytes)) if bytes == vram_bytes && bytes == 11 << 30 => {
+                STOCK_GP102_11G_RESERVED_BYTES
+            }
+            _ => legacy_internal_reserve_bytes(chip, vram_bytes),
+        };
         let floor = vram_bytes.saturating_sub(reserved);
         let mut guard = reserved.saturating_sub(LEGACY_INTERNAL_WINDOW_MIN_BYTES);
         if guard > LEGACY_TOP_GUARD_BYTES {
@@ -1756,7 +1771,13 @@ mod tests {
                 0x0329_0000u64,
             ),
         ] {
-            let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gp102, usable);
+            let device = if usable == p40_usable {
+                TESLA_P40_PCI_DEVICE
+            } else {
+                0x1b06
+            };
+            let (cursor, floor, video_last) =
+                legacy_board_vram_window(ChipId::Gp102, device, Some(usable), usable);
             assert_eq!(floor, expected_floor, "{board}");
             assert_eq!(video_last, expected_last, "{board}");
             assert_eq!(video_last + 1, floor, "{board}");
@@ -1772,6 +1793,19 @@ mod tests {
                 cursor - floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES,
                 "{board}"
             );
+        }
+
+        let raw = 24u64 << 30;
+        for usable in [p40_usable, ti_usable] {
+            let capped = clamp_vram_bytes(raw, (usable >> 20) as u32);
+            assert_eq!(capped, usable);
+            let (_, floor, _) =
+                legacy_board_vram_window(ChipId::Gp102, TESLA_P40_PCI_DEVICE, Some(raw), capped);
+            assert_eq!(capped - floor, 512 << 20);
+
+            let (_, floor, _) =
+                legacy_board_vram_window(ChipId::Gp102, 0x1b00, Some(usable), usable);
+            assert_eq!(usable - floor, 512 << 20);
         }
 
         // Measured on GP102 only: other chips keep the 512 MiB heuristic at both sizes.
