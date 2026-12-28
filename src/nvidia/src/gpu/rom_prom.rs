@@ -358,8 +358,11 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     }
 
     /// Directly verifies a `code_type == 3` (UEFI GOP) descriptor's live expansion-image
-    /// signature, PCI Data Structure header, optional NPDE bounds/length, and `last` indicator
-    /// (stock 580.178.04 skips the legacy 8-bit checksum on `code_type == 3` images).
+    /// signature, PCI Data Structure header, optional NPDE bounds/length, `last` indicator,
+    /// absence of an `"ISBN"` record at its extension/fallback offsets (guarding against a
+    /// `0x70` image whose `code_type` byte flipped to `3`), and—when terminal—erased/zeroed
+    /// flash immediately after `end` (guarding against a `last=1` bit-flip truncating a
+    /// following `0x70 RI` image).
     pub fn verify_uefi_code3_descriptor(
         &mut self,
         d: &Descriptor,
@@ -376,6 +379,9 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
         if !rom_validate::is_image_signature(img_sig) {
             return false;
         }
+        let Ok(fallback) = self.read(offset + 0x16, 2) else {
+            return false;
+        };
         let Ok(relative) = self.read(offset + 0x18, 2) else {
             return false;
         };
@@ -406,12 +412,48 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
         let Ok(npde) = self.npde(header, blocks, (pcir_ind >> 7) as u8) else {
             return false;
         };
-        npde.pcir_len >= 0x18
-            && npde.next_blocks > 0
-            && relative.checked_add(npde.pcir_len) == Some(d.extension_offset)
-            && npde.meta_end.is_some_and(|me| me <= end)
-            && npde.next_blocks.checked_mul(512) == Some(d.bytes)
-            && (npde.last != 0) == is_last
+        if npde.pcir_len < 0x18
+            || npde.next_blocks == 0
+            || relative.checked_add(npde.pcir_len) != Some(d.extension_offset)
+            || !npde.meta_end.is_some_and(|me| me <= end)
+            || npde.next_blocks.checked_mul(512) != Some(d.bytes)
+            || (npde.last != 0) != is_last
+        {
+            return false;
+        }
+        // Reject a `0x70` NVGI/ISBN image whose `code_type` byte flipped to `3`.
+        let Some(ext_rec) = offset.checked_add(d.extension_offset) else {
+            return false;
+        };
+        if ext_rec.checked_add(4).is_none_or(|e| e > end)
+            || !matches!(self.read(ext_rec, 4), Ok(v) if v != 0x4e42_5349)
+        {
+            return false;
+        }
+        if fallback >= 0x1a
+            && let Some(fb_rec) = offset.checked_add(fallback)
+            && fb_rec.checked_add(4).is_some_and(|e| e <= end)
+            && !matches!(self.read(fb_rec, 4), Ok(v) if v != 0x4e42_5349)
+        {
+            return false;
+        }
+        // When an unchecksummed `code_type == 3` image claims `last == 1`, verify the boundary
+        // immediately following `end` is erased (`0xffff_ffff`) or zeroed (`0x0000_0000`) flash
+        // rather than a prematurely truncated trailing PCI ROM / `0x70 RI` image.
+        if is_last {
+            let max_bytes = self.selection.max_bytes();
+            let mut probe = end;
+            let mut checked = 0u32;
+            while checked < 4 && (probe as usize).saturating_add(4) <= max_bytes {
+                match self.read(probe, 4) {
+                    Ok(0xffff_ffff) | Ok(0x0000_0000) => {}
+                    _ => return false,
+                }
+                probe = probe.wrapping_add(4);
+                checked += 1;
+            }
+        }
+        true
     }
 }
 struct NpdeInfo {

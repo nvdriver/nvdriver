@@ -747,10 +747,12 @@ pub fn read_pbl_checked_presence(
             ) {
                 Some(len) => match pbl_current_blocks_intact(&mut prom, base, size) {
                     PblBlocksAudit::Intact if !skipped_corrupt => BlockFsPblRead::FoundClean(len),
-                    PblBlocksAudit::Intact | PblBlocksAudit::Corrupt => {
+                    // Preserve the already-reconstructed PBL for VRAM page retirement even when
+                    // a different/older current block fails checksum or transport audit, while
+                    // reporting FoundFallback so PMU I2C carve eligibility remains fail-closed.
+                    PblBlocksAudit::Intact | PblBlocksAudit::Corrupt | PblBlocksAudit::IoError => {
                         BlockFsPblRead::FoundFallback(len)
                     }
-                    PblBlocksAudit::IoError => BlockFsPblRead::Failed,
                 },
                 None => BlockFsPblRead::Failed,
             }
@@ -1809,8 +1811,9 @@ mod tests {
             BlockFsPblRead::FoundFallback(336)
         );
 
-        // Transport read failure during the post-reassembly integrity audit must return Failed
-        // rather than silently downgrading to FoundFallback.
+        // Transport read failure during the post-reassembly integrity audit must preserve the
+        // already-reconstructed PBL (for retired-page exclusions) as FoundFallback rather than
+        // discarding it, while keeping PMU I2C carve verification fail-closed.
         let mut clean_reads = 0usize;
         let last_blk_addr = PROM_BASE + u64::from(obs_at as u32);
         assert_eq!(
@@ -1826,7 +1829,7 @@ mod tests {
                 },
                 &mut buf
             ),
-            BlockFsPblRead::Failed
+            BlockFsPblRead::FoundFallback(336)
         );
     }
 }

@@ -9051,6 +9051,22 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         put_pci_img(&mut uefi_code3_only, 0, 4, 0x03, true);
         assert!(!run_scan(node, &uefi_code3_only));
 
+        // Truncating a `0x00 + 0x03 + 0x70 RI` chain by flipping the UEFI image's terminal bit
+        // to 1 must fail closed rather than confirming absence.
+        let mut uefi_truncated_ri = uefi_code3_rom.clone();
+        uefi_truncated_ri[0x800 + 0x40 + 0x15] = 0x80; // flip UEFI image `last` bit to 1
+        uefi_truncated_ri[uefi_rec + 10..uefi_rec + 12].copy_from_slice(b"RI");
+        finish_img_checksum(&mut uefi_truncated_ri, 0x1000, 0x800);
+        assert!(!run_scan(node, &uefi_truncated_ri));
+
+        // A `0x70 RI` image whose `code_type` byte flipped to `3` still carries `"ISBN"` at its
+        // extension offset and must fail closed.
+        let mut uefi_flipped_isbn = uefi_code3_rom.clone();
+        let uefi_ext = 0x800 + 0x40 + 0x18;
+        uefi_flipped_isbn[uefi_ext..uefi_ext + 4].copy_from_slice(b"ISBN");
+        uefi_flipped_isbn[uefi_ext + 10..uefi_ext + 12].copy_from_slice(b"RI");
+        assert!(!run_scan(node, &uefi_flipped_isbn));
+
         let mut bad_sig2_rom = gp106_rom.clone();
         bad_sig2_rom[0x800..0x802].copy_from_slice(&[0x34, 0x12]);
         finish_img_checksum(&mut bad_sig2_rom, 0x800, 0x800);
