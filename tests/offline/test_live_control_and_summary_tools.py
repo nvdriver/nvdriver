@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 from pathlib import Path
 import tempfile
@@ -54,7 +55,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     values["ga10x_gsp"] = route
                 # A 580.178.04 GSP-RM image is installed, so the host's firmware does not matter.
                 with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                                       side_effect=lambda path, default, values=values: values.get(path.name, default)), \
                         mock.patch.object(live, "_gsp_firmware_installed", return_value=True):
                     self.assertEqual(live.expected_default_versions(), (expected,))
 
@@ -149,7 +150,7 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "Y"}
                 installed = {"580.178.04": has_178, "580.196.07": has_196}
                 with mock.patch.object(live, "_read_optional_text",
-                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                                       side_effect=lambda path, default, values=values: values.get(path.name, default)), \
                         mock.patch.object(live, "_gsp_firmware_installed", side_effect=installed.get):
                     self.assertEqual(live.expected_default_versions(), expected)
         # With the GA10x GSP route off, installed firmware is not consulted.
@@ -188,11 +189,11 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 (fake_root / "target").mkdir()
                 (fake_root / "target" / "compat32-rust-driver").write_bytes(b"fake-bin")
 
-                def fake_run(cmd, **_kwargs):
+                def fake_run(cmd, *, _rmmod_exc=rmmod_exc, **_kwargs):
                     if cmd[0] == "insmod":
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     if cmd[0] == "rmmod":
-                        raise rmmod_exc
+                        raise _rmmod_exc
                     return subprocess.CompletedProcess(cmd, 1, "", "probe failed")
 
                 buf = io.StringIO()
@@ -201,8 +202,13 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     mock.patch.object(runner.os, "geteuid", return_value=0),
                     mock.patch.object(runner, "bindings", return_value={}),
                     mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
-                    mock.patch.object(runner.Path, "exists", return_value=False),
-                    mock.patch.object(runner.Path, "read_text", return_value=""),
+                    mock.patch.object(runner, "SYS", fake_root / "sys"),
+                    mock.patch.object(runner, "CONTROL_NODE", fake_root / "target/compat32-rust-driver"),
+                    mock.patch.object(runner.Path, "read_text",
+                                      side_effect=lambda path, **_: "10:42" if path.name == "dev" else "",
+                                      autospec=True),
+                    mock.patch.object(runner.Path, "lstat", return_value=mock.Mock(
+                        st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 42))),
                     redirect_stdout(buf),
                 ):
                     rc = runner.main()
@@ -212,6 +218,73 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                 self.assertIn("rmmod failed", report["error"])
                 self.assertEqual(report["runs"][-1]["command"], "rmmod")
                 self.assertEqual(report["runs"][-1]["exit_code"], -1)
+
+    def test_run_live_control_cleans_up_only_its_temporary_node(self):
+        runner = _load("run_live_control", "tools/run_live_control.py")
+        for case in ("missing", "existing", "replaced", "wrong"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                node = root / "nvidia-rsctl"
+                existing = case in ("existing", "wrong")
+                if existing:
+                    node.touch()
+                sysfs = root / "sys"
+                dev = sysfs / "class/misc/nvidia-rsctl/dev"
+                dev.parent.mkdir(parents=True)
+                dev.write_text("10:42\n")
+                params = sysfs / "module/nvidia_rs/parameters"
+                (root / "kernel-open").mkdir()
+                (root / "kernel-open/nvidia_rs.ko").write_bytes(b"fake-ko")
+                (root / "target").mkdir()
+                (root / "target/compat32-rust-driver").touch()
+
+                def fake_run(cmd, *, _node=node, _existing=existing, _case=case, _params=params, **_kwargs):
+                    if cmd[0] == "rmmod":
+                        self.assertEqual(_node.exists(), _existing or _case == "replaced")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd[0] == "insmod":
+                        _params.mkdir(parents=True)
+                        (_params / "pci_target").write_text("\n")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    self.assertNotEqual(_case, "wrong")
+                    self.assertTrue(_node.exists())
+                    if _case == "replaced":
+                        _node.unlink()
+                        _node.write_bytes(b"udev")
+                    return subprocess.CompletedProcess(cmd, 1, "", "probe failed")
+
+                def node_stat(path, *, _case=case):
+                    info = os.lstat(path)
+                    return mock.Mock(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=stat.S_IFCHR,
+                                     st_rdev=os.makedev(10, 43 if _case == "wrong" else 42))
+
+                with (
+                    mock.patch.object(runner, "R", root),
+                    mock.patch.object(runner, "SYS", sysfs),
+                    mock.patch.object(runner, "CONTROL_NODE", node),
+                    mock.patch.object(runner.os, "geteuid", return_value=0),
+                    mock.patch.object(runner, "bindings", return_value={}),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(runner.Path, "lstat", autospec=True, side_effect=node_stat),
+                    mock.patch.object(runner.os, "mknod", side_effect=lambda path, *_: path.touch()) as mknod,
+                    redirect_stdout(io.StringIO()) as output,
+                ):
+                    self.assertEqual(runner.main(), 1)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report.get("staged_node", False), not existing, report)
+                if case == "wrong":
+                    self.assertIn("does not match", report["error"])
+                else:
+                    self.assertEqual(report["runs"][1]["stderr"], "probe failed")
+                self.assertEqual(report["runs"][-1]["command"], "rmmod")
+                self.assertEqual(node.exists(), existing or case == "replaced")
+                if case == "replaced":
+                    self.assertEqual(node.read_bytes(), b"udev")
+                if existing:
+                    mknod.assert_not_called()
+                else:
+                    mknod.assert_called_once_with(mock.ANY, stat.S_IFCHR | 0o600, os.makedev(10, 42))
+                    self.assertFalse(mknod.call_args.args[0].parent.exists())
 
     def test_summarize_dispatch_skips_malformed_kallsyms_and_creates_parent(self):
         mod = _load("summarize_original_dispatch", "tools/summarize_original_dispatch.py")

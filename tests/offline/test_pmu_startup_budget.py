@@ -41,7 +41,7 @@ class StartupBudgetTests(unittest.TestCase):
             "fn run_runtime_engines(io: &mut PmuIo, nvdec_wpr_addr: Option<u64>,"
             " _: (), _: (), _: (), _: &mut ()) {",
             runtime.split("let mut nvlink_ready", 1)[0],
-            between("let video_mask = runtime_video_mask", "let mut pmu_stack").rsplit("{", 1)[0],
+            between("let video_mask = runtime_video_mask", "\n    true\n}"),
             "    steady_state(io); }",
             "fn reset_budget(mut reset_io: &mut PmuIo, loaded: ()) -> bool {",
             between("*field!(reset_io, budget) = Some", "// Clear PFIFO TRIGGER"),

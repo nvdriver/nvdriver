@@ -6,13 +6,15 @@
 #
 # Supported releases; any other is refused:
 # - 580.x: nvidia_rs presents the 580 RM API (gsp_abi=580 driver_version=<release>); the stock modules come from
-#   Ubuntu's kernel/nvidia-580{,srv}{-open,} (unchanged). Stage 2 (own nvidia_rs_modeset.ko, 580's nvkms-api.h) too.
+#   Ubuntu's kernel/nvidia-580{,srv}{-open,} or, failing that, a 580 DKMS build in updates/dkms (unchanged).
 # - the release of a compiled-in driver profile (src/nvidia/src/profile/v<major>_<minor>_<patch>.rs, e.g. 615.71.09):
 #   nvidia_rs boots that release's GSP-RM through its profile (ga10x_gsp_rm=<release>, as
 #   `GSP_RM=615 tools/ada_single_gpu_trial.sh run`); the bridge must be built for it
 #   (`make modeset-bridge NV_RS_MODESET_RELEASE=<release>`, MODULE_VERSION = the release); the stock modules are
-#   where modinfo finds them. Stage 1 only: Stage 2's nvkms-api.h is 580's. Its form (NV_RS_FORM, the FORM= of the
-#   boot hook) is the release's major; every form other than 580 is a driver profile's.
+#   where modinfo finds them. Its form (NV_RS_FORM, the FORM= of the boot hook) is the release's major; every form
+#   other than 580 is a driver profile's.
+# Stage 2 (own nvidia_rs_modeset.ko and nvidia_rs_drm.ko, no stock module) is the same build for every form: the
+# modules take the nvkms-api.h and RM layouts of the release nvidia_rs runs.
 
 # The driver profiles compiled into this tree's nvidia_rs.ko: a profile file (src/nvidia/src/profile/
 # v<major>_<minor>_<patch>.rs, the file names the Makefile's modeset-bridge target and tools/stock_abi.py glob) that
@@ -27,9 +29,29 @@ NV_RS_PROFILE_RS="${NV_RS_PROFILE_RS:-${NV_RS_PROFILE_DIR}.rs}"
 # Used when no stock nvidia-modeset.ko is installed, as the 580 scripts always did (Stage 2 needs none).
 NV_RS_RELEASE_DEFAULT=580.178.04
 
+# A 580 stock module that DKMS built (updates/dkms: Debian, Linux Mint, Ubuntu's nvidia-dkms-580* packages and NVIDIA's
+# own installer), in whatever compression form is installed. Prints nothing and fails when it is not there or is not
+# a 580 release: this tree's name does not state the release, as Ubuntu's kernel/nvidia-580* trees do.
+nv_rs_stock_580_dkms_ko() { # nv_rs_stock_580_dkms_ko KVER MODULE [RELEASE]
+    local path version
+    for path in "/lib/modules/$1/updates/dkms/$2.ko"{,.zst,.xz,.gz}; do
+        if [ -f "$path" ]; then
+            version="$(modinfo -F version "$path" 2>/dev/null)" || continue
+            case "$version" in
+                580.*)
+                    [ -z "${3:-}" ] || [ "$version" = "$3" ] || continue
+                    printf '%s\n' "$path"
+                    return 0
+                    ;;
+            esac # another release's leftover in this form does not hide a 580 build in the next
+        fi
+    done
+    return 1
+}
+
 # A 580 stock module at its canonical path, in whatever compression form is installed (the canonical .ko path when
 # none is, so diagnostics name it). Checks Ubuntu's desktop (`nvidia-580-open`), server (`nvidia-580srv-open`),
-# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order.
+# and proprietary (`nvidia-580`, `nvidia-580srv`) 580 module trees in order, then the DKMS tree.
 nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
     local dir base path
     for dir in nvidia-580-open nvidia-580srv-open nvidia-580 nvidia-580srv; do
@@ -41,6 +63,7 @@ nv_rs_stock_580_ko() { # nv_rs_stock_580_ko KVER MODULE
             fi
         done
     done
+    nv_rs_stock_580_dkms_ko "$1" "$2" && return
     printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }
 
@@ -66,6 +89,18 @@ nv_rs_stock_580_pair_ko() { # nv_rs_stock_580_pair_ko KVER MODULE
                 fi
             done
         fi
+    done
+    # Try every modeset file: the first 580 build in DKMS may have no matching DRM module.
+    local modeset drm version
+    for modeset in "/lib/modules/$1/updates/dkms/nvidia-modeset.ko"{,.zst,.xz,.gz}; do
+        [ -f "$modeset" ] || continue
+        version="$(modinfo -F version "$modeset" 2>/dev/null)" || continue
+        [ -n "$version" ] || continue
+        drm="$(nv_rs_stock_580_dkms_ko "$1" nvidia-drm "$version")" || continue
+        case "$2" in
+            nvidia-modeset) printf '%s\n' "$modeset"; return ;;
+            nvidia-drm) printf '%s\n' "$drm"; return ;;
+        esac
     done
     printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }
@@ -182,6 +217,34 @@ nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
 # RM refuses a different one (615 nv-modeset-interface.c:162; the bridge follows it), and nvidia-drm.ko is
 # refused by an nvidia-modeset.ko of another version (615 nvkms-kapi.c:4139). Both carry
 # MODULE_VERSION(NV_VERSION_STRING) (615 nvidia-modeset-linux.c:2299, nvidia-drm-linux.c:78).
+# Whether CONSUMER (the modeset bridge) loads against PROVIDER (nvidia_rs.ko): every nv_rs_* symbol it imports is
+# exported there, with the same CRC where both record one (tools/check_module_pair.py). Run on the files a script is
+# about to install or load, before anything is changed; WHAT names the pair in the refusal.
+nv_rs_check_module_pair() { # nv_rs_check_module_pair CONSUMER PROVIDER WHAT [PROVIDER...]
+    local consumer="$1" provider="$2" what="$3"
+    shift 3
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v readelf >/dev/null 2>&1; then
+        echo "error: python3 and readelf are needed to check that ${what} load together; nothing was changed" >&2
+        return 1
+    fi
+    if ! python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "${consumer}" "${provider}" "$@"; then
+        echo "error: ${what} do not load together (above); nothing was changed" >&2
+        return 1
+    fi
+}
+
+# Whether the loaded MODULE is the build in KO: the GNU build ID the kernel shows for it (the note section as loaded,
+# /sys/module/MODULE/notes/.note.gnu.build-id) equals KO's (readelf -n). Kbuild links every module with one; a module
+# or kernel that shows none counts as not confirmed. Tests pass a fixture directory explicitly.
+nv_rs_module_runs_file() { # nv_rs_module_runs_file MODULE KO [SYS_MODULE]
+    local note="${3:-/sys/module}/$1/notes/.note.gnu.build-id" running file
+    [ -r "${note}" ] || return 1
+    # an ELF note: namesz, descsz and type (4 bytes each) and the name "GNU\0", then the ID
+    running="$(od -An -v -tx1 -j 16 -- "${note}" | tr -d ' \n')" || return 1
+    file="$(readelf -n -- "$2" 2>/dev/null | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -n 1)" || return 1
+    [ -n "${running}" ] && [ "${running}" = "${file}" ]
+}
+
 nv_rs_check_release() { # nv_rs_check_release KO RELEASE
     local v
     v="$(modinfo -F version "$1" 2>/dev/null)" || v=""
@@ -535,8 +598,86 @@ nv_rs_publish() { # nv_rs_publish FILE MODE
     staged="$(nv_rs_staged "$1")"
     chmod "$2" "${staged}" && mv -fT -- "${staged}" "$1"
 }
+nv_rs_pair_keep() { # nv_rs_pair_keep FILE: where nv_rs_publish_pair keeps the FILE that goes with the installed SECOND
+    printf '%s/.%s.old\n' "$(dirname -- "$1")" "$(basename -- "$1")"
+}
+# nv_rs_publish_pair FIRST SECOND MODE [PAIRS]: nv_rs_publish of both, as a pair. The FIRST that goes with the
+# installed SECOND is kept beside it (nv_rs_pair_keep, a hard link: no copy, no space) until SECOND is in place; when a
+# rename fails, that FIRST is put back, or FIRST removed when there was none. The kept file is removed only once FIRST
+# and SECOND are a pair again (published, or put back): a call whose putting back failed leaves it, and the next call
+# takes that file as the FIRST that goes with SECOND instead of linking the FIRST it finds, which is the failed call's
+# new one. PAIRS, a command run as PAIRS SECOND CANDIDATE that exits 0 when CANDIDATE goes with SECOND and 1 when it
+# does not, is asked which file that is: a kept file is taken only when it goes with the installed SECOND and the
+# installed FIRST does not (a kept file a later install outdated, or one that goes with neither, is removed first), and
+# a putting back that restores a FIRST PAIRS refused reports that the pair is not whole. Any other exit of PAIRS is a
+# check that could not be made, not a mismatch: nothing is changed then, the kept file included. Without PAIRS a kept
+# file counts as the one.
+# 0: both replaced; 1: neither new file is installed, and FIRST goes with SECOND (the previous pair, or the one a
+# failed call left apart, put back together); 2: FIRST does not go with SECOND, and the FIRST that does is kept at
+# nv_rs_pair_keep FIRST (when there was one); 3: nothing changed, PAIRS could not check a file.
+nv_rs_publish_pair() {
+    local keep had=0 left=0 back=1 checked=0 first_goes=1 kept_goes=0
+    keep="$(nv_rs_pair_keep "$1")"
+    if [ -n "${4:-}" ] && [ -e "$2" ]; then
+        checked=1
+        if [ -e "$1" ]; then
+            "$4" "$2" "$1" && first_goes=0 || first_goes=$?
+        fi
+        if [ -e "${keep}" ]; then
+            "$4" "$2" "${keep}" && kept_goes=0 || kept_goes=$?
+        fi
+        if [ "${first_goes}" -gt 1 ] || [ "${kept_goes}" -gt 1 ]; then
+            return 3
+        fi
+        if [ -e "${keep}" ] && [ "${first_goes}" -eq 0 ]; then
+            rm -f -- "${keep}" || return 1
+        elif [ -e "${keep}" ] && [ "${kept_goes}" -ne 0 ]; then
+            rm -f -- "${keep}" || return 2
+        fi
+    fi
+    if [ -e "${keep}" ]; then
+        had=1
+        left=1
+    elif [ -e "$1" ]; then
+        # the installed pair was apart already: putting it back does not make it whole
+        if [ "${checked}" -eq 1 ] && [ "${first_goes}" -ne 0 ]; then
+            back=2
+        fi
+        ln -- "$1" "${keep}" || return "${back}"
+        had=1
+    fi
+    if ! nv_rs_publish "$1" "$3"; then
+        if [ "${left}" -eq 0 ]; then
+            rm -f -- "${keep}"
+            return "${back}"
+        fi
+        mv -fT -- "${keep}" "$1" && return 1
+        return 2
+    fi
+    if nv_rs_publish "$2" "$3"; then
+        rm -f -- "${keep}"
+        return 0
+    fi
+    if [ "${had}" -eq 1 ]; then
+        mv -fT -- "${keep}" "$1" && return "${back}"
+    else
+        rm -f -- "$1" && return 1
+    fi
+    return 2
+}
+
+# PAIRS for nv_rs_publish_pair: whether the module CORE provides what BRIDGE imports (tools/check_module_pair.py),
+# quietly: 0 yes, 1 no, 2 (or 127 without python3) when the modules could not be read. Needs python3 and readelf
+# (nv_rs_check_module_pair refuses without them).
+nv_rs_core_goes_with() { # nv_rs_core_goes_with BRIDGE CORE [PROVIDER...]
+    python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "$@" >/dev/null 2>&1
+}
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
+# A copy of the bridge running now, for this boot only (/run): the build reload_stage1.sh restores when a teardown
+# fails and the installed bridge is not the one running (written by reload_stage1.sh and by install_desktop_boot.sh).
+# Assigned here, never inherited: reload_stage1.sh removes its .new copy on exit.
+NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
 # Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or
 # "615 615.71.09"); nothing without a hook. Read from the hook's own assignments, which install_desktop_boot.sh writes
 # with printf %q (FORM= and, for a driver profile, DRIVER_VER=); the hook is never executed. A hook without FORM= was
@@ -564,12 +705,46 @@ nv_rs_hook_target() {
     sed -n 's/^PCI_BDF=\(.*\)$/\1/p' "${NV_RS_BOOT_HOOK}" | head -n 1
 }
 
+# 0 when HAVE_FORM/HAVE_RELEASE is not what FORM/RELEASE runs: another form, or for a driver profile's form another
+# release (every 580 release runs the 580 form).
+nv_rs_form_differs() { # nv_rs_form_differs HAVE_FORM HAVE_RELEASE FORM RELEASE
+    [ "$1" != "$3" ] || { [ "$3" != 580 ] && [ "$2" != "$4" ]; }
+}
+
 # 0 when an installed boot hook loads another form than FORM, or for a driver profile's form another release than
 # RELEASE: it would refuse a bridge of FORM/RELEASE. Sets HOOK_FORM and HOOK_VER (empty without a hook).
 nv_rs_hook_differs() { # nv_rs_hook_differs FORM RELEASE
     read -r HOOK_FORM HOOK_VER <<< "$(nv_rs_hook_release)"
     [ -n "${HOOK_FORM}" ] || return 1
-    [ "${HOOK_FORM}" != "$1" ] || { [ "$1" != 580 ] && [ "${HOOK_VER}" != "$2" ]; }
+    nv_rs_form_differs "${HOOK_FORM}" "${HOOK_VER}" "$1" "$2"
+}
+
+# Sets VAR to the first word of the module parameter FILE: empty for an empty parameter or for a module that does not
+# have it. 1 when the parameter is there and cannot be read.
+nv_rs_read_module_param() { # nv_rs_read_module_param VAR FILE
+    local text=""
+    if [ -e "$2" ]; then
+        text="$(cat -- "$2" 2>/dev/null)" || return 1
+    fi
+    read -r "$1" <<< "${text}"
+}
+
+# 0 when the loaded nvidia_rs runs another form or driver profile than FORM/RELEASE. Sets RUNNING_RM to what its
+# parameters selected at load, as nv_rs_ga10x_gsp_rm() (kernel-open/nvidia/ga10x_adapter.c) and profile::request()
+# read them: ga10x_gsp_rm, where empty is 580, and 580 whatever it says with ga10x_gsp=0. A core without the parameter
+# is the 580 form. A profile selected by its major or by auto names no release, so it counts as another one, and so
+# does a parameter that is there but cannot be read.
+nv_rs_running_core_differs() { # nv_rs_running_core_differs FORM RELEASE
+    local params="${NV_RS_MODULE_PARAMS_DIR:-/sys/module/nvidia_rs/parameters}" gsp=""
+    if ! nv_rs_read_module_param RUNNING_RM "${params}/ga10x_gsp_rm" ||
+        ! nv_rs_read_module_param gsp "${params}/ga10x_gsp"; then
+        RUNNING_RM="an unknown release (its ga10x_gsp_rm or ga10x_gsp parameter cannot be read)"
+        return 0
+    fi
+    if [ -z "${RUNNING_RM}" ] || [ "${gsp}" = N ]; then
+        RUNNING_RM=580
+    fi
+    nv_rs_form_differs "${RUNNING_RM%%.*}" "${RUNNING_RM}" "$1" "$2"
 }
 
 # 0 when an installed 580 boot hook does not know how to resolve stock modules under STOCK_DIR
@@ -648,6 +823,32 @@ nv_rs_entries_withdrawn() { # nv_rs_entries_withdrawn FORM RELEASE KVER PCI_BDF
     else
         [ "${HOOK_KVER}" != "$3" ] || [ "${HOOK_TARGET}" != "$4" ]
     fi
+}
+
+# Filter the managed GRUB source. Only a compatible 580 hook can keep booting another kernel while modules
+# change. Keep an entry only if its single linux line names that other kernel explicitly.
+nv_rs_filter_entries() { # nv_rs_filter_entries all|modules FORM KVER
+    awk -v mode="$1" -v form="$2" -v kver="$3" '
+        /^menuentry \047/ {
+            entry = $0 ORS
+            images = other = 0
+            next
+        }
+        !entry { print; next }
+        {
+            entry = entry $0 ORS
+            if ($1 ~ /^linux(16|efi)?$/) {
+                images++
+                image = $2
+                other = sub(/^\/(boot\/)?vmlinuz-/, "", image) && image ~ /^[[:alnum:]_.+~-]+$/ && image != kver
+            }
+        }
+        /^}/ {
+            if (mode == "modules" && form == "580" && images == 1 && other)
+                printf "%s", entry
+            entry = ""
+        }
+    '
 }
 
 nv_rs_init_system() { # prints systemd or runit
@@ -1781,7 +1982,8 @@ nv_rs_check_udev_devnode_integration() {
     fi
     if [ ! -r "$rules" ] \
         || ! nv_rs_udev_rules_has "$rules" "IMPORT{program}=\"${helper_ref}\"" \
-        || ! nv_rs_udev_rules_has "$rules" 'ENV{NV_RS_DEVFILE_APPLY}=="1"'; then
+        || ! nv_rs_udev_rules_has "$rules" 'ENV{NV_RS_DEVFILE_APPLY}=="1"' \
+        || ! nv_rs_udev_rules_has "$rules" 'SUBSYSTEM=="nvidia-rs-compat", KERNEL=="nvidiactl|nvidia[0-9]*|nvidia-rs-uvm"'; then
         echo "error: live non-root DeviceFile policy (${NV_RS_DEVFILE_UID}:${NV_RS_DEVFILE_GID}/${NV_RS_DEVFILE_MODE_OCT}) requires updated ${rules} referencing ${helper_ref}; rerun tools/install_desktop_boot.sh first" >&2
         return 1
     fi

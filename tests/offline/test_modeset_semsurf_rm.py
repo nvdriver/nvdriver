@@ -3,10 +3,15 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
@@ -29,7 +34,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_semsurf_waiter_put(",
                 "static void kms_semsurf_rm_callback_ex(",
                 "static void kms_semsurf_destroy(",
-                "static u64 kms_semsurf_read(",
+                "static int kms_semsurf_read(",
                 "static void kms_semsurf_link_local(",
                 "static void kms_semsurf_unlink_local(",
                 "static void kms_semsurf_publish_unlock(",
@@ -54,7 +59,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
 
 typedef uint32_t u32;
 typedef uint64_t u64;
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx);
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 #define GFP_KERNEL 0
 #define NV_KMS_H_DEVICE    0x00080001U
@@ -103,6 +108,10 @@ static int live_allocs;
 static void *kzalloc(size_t sz, int gfp) { (void)gfp; live_allocs++; return calloc(1, sz); }
 static void kfree(void *p) { if (p) { live_allocs--; free(p); } }
 static void kvfree(void *p) { free(p); }
+typedef int32_t s32;
+enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_SET_VALUE };
+static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
+{ (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_rm_kernel_cb_ex {
@@ -185,7 +194,8 @@ static void kms_rm_free(u32 h_client, u32 h_parent, u32 h_obj)
 
 static int cb_fired;
 static void *cb_ctx_seen;
-static void test_cb(void *ctx) { cb_fired++; cb_ctx_seen = ctx; }
+static int cb_err_seen;
+static void test_cb(void *ctx, int err) { cb_fired++; cb_ctx_seen = ctx; cb_err_seen = err; }
 
 int main(void)
 {
@@ -209,7 +219,13 @@ int main(void)
     struct nv_rs_rm_kernel_cb_ex *kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
     assert(kcb && kcb->func == kms_semsurf_rm_callback_ex);
     kcb->func(kcb->arg, NULL, 0, 0, 0);
-    assert(cb_fired == 1 && cb_ctx_seen == (void *)0x1234);
+    assert(cb_fired == 1 && cb_ctx_seen == (void *)0x1234 && cb_err_seen == 0);
+
+    /* 1b. A status (NV_ERR_OPERATING_SYSTEM: the GPU went away) ends the wait with an error. */
+    assert(kms_semsurf_register_waiter(ss, 2, 43, test_cb, (void *)0x4321, &w) == 0);
+    kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
+    kcb->func(kcb->arg, NULL, 0, 0, 0x59U);
+    assert(cb_fired == 2 && cb_ctx_seen == (void *)0x4321 && cb_err_seen == -ENODEV);
 
     /* 2. REGISTER_WAITER -> NV_ERR_ALREADY_SIGNALLED (0x7b) returns 1 and frees waiter. */
     w = (void *)0xdead;
@@ -232,7 +248,7 @@ int main(void)
     next_ctrl_rc = 0x57U;
     assert(kms_semsurf_cancel_waiter(ss, w) == false);
     kcb->func(kcb->arg, NULL, 0, 0, 0);
-    assert(cb_fired == 2 && cb_ctx_seen == (void *)0x9999);
+    assert(cb_fired == 3 && cb_ctx_seen == (void *)0x9999 && cb_err_seen == 0);
 
     /* 5. SET_VALUE (0x00da0004) forwards to RM, kms_semsurf_read reads RM backing,
      *    and BUSY_RETRY maps to -EAGAIN. */
@@ -241,13 +257,18 @@ int main(void)
     assert(kms_semsurf_signal(ss, 2, 100) == 0);
     assert(last_ctrl_cmd == NV_SEMSURF_CMD_SET_VALUE && last_ctrl_size == 16U);
     assert(last_ctrl_words[0] == 2ULL && last_ctrl_words[1] == 100ULL);
-    assert(kms_semsurf_read(ss, 2) == 100ULL);
-    assert(kms_semsurf_read(ss, 0) == 0ULL);
+    u64 v = 1;
+    assert(kms_semsurf_read(ss, 2, &v) == 0 && v == 100ULL);
+    assert(kms_semsurf_read(ss, 0, &v) == 0 && v == 0ULL);
     /* RM-backed read consults RM even past local ss->count (ss->count == 4). */
     rm_slots[6] = 777ULL;
-    assert(kms_semsurf_read(ss, 6) == 777ULL);
+    assert(kms_semsurf_read(ss, 6, &v) == 0 && v == 777ULL);
+    /* A failed RM read reports its errno, not a zero value. */
     next_read_rc = -EAGAIN;
-    assert(kms_semsurf_read(ss, 2) == 0ULL);
+    assert(kms_semsurf_read(ss, 2, &v) == -EAGAIN);
+    /* Busy RM locks: the diagnostic read does not wait. */
+    next_read_rc = -EBUSY;
+    assert(kms_semsurf_read(ss, 2, &v) == -EBUSY);
     next_read_rc = 0;
     next_ctrl_rc = NV_ERR_BUSY_RETRY;
     assert(kms_semsurf_signal(ss, 2, 101) == -EAGAIN);
@@ -294,18 +315,18 @@ int main(void)
     local->count = 2;
     INIT_LIST_HEAD(&local->waiters);
     assert(kms_semsurf_signal(local, 1, 55) == 0);
-    assert(kms_semsurf_read(local, 1) == 55ULL);
-    assert(kms_semsurf_read(local, 2) == 0ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
+    assert(kms_semsurf_read(local, 2, &v) == -EINVAL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 56, 57) == 0);
-    assert(kms_semsurf_read(local, 1) == 55ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 55ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 55, 56) == 0);
-    assert(kms_semsurf_read(local, 1) == 57ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 57ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 58, 59) == 0);
     assert(nv_rs_kms_semsurf_cancel_advances(local));
     assert(kms_semsurf_signal(local, 1, 58) == 0);
-    assert(kms_semsurf_read(local, 1) == 58ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 58ULL);
     assert(nv_rs_kms_semsurf_advance(local, 1, 55, 57) == 0);
-    assert(kms_semsurf_read(local, 1) == 58ULL);
+    assert(kms_semsurf_read(local, 1, &v) == 0 && v == 58ULL);
     visits = 0;
     for (u64 i = 20000; i; --i)
         assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
@@ -313,14 +334,14 @@ int main(void)
     visits = 0;
     assert(nv_rs_kms_semsurf_advance(local, 0, 0, 1) == 0);
     assert(visits == 40000); /* once to publish and once to release */
-    assert(kms_semsurf_read(local, 0) == 20001);
+    assert(kms_semsurf_read(local, 0, &v) == 0 && v == 20001);
     assert(!local->last_advance);
     visits = 0;
     for (u64 i = 20002; i <= 40001; ++i)
         assert(nv_rs_kms_semsurf_advance(local, 0, i, i + 1) == 0);
     assert(visits == 0);
     assert(kms_semsurf_signal(local, 0, 20002) == 0);
-    assert(kms_semsurf_read(local, 0) == 40002 && !local->last_advance);
+    assert(kms_semsurf_read(local, 0, &v) == 0 && v == 40002 && !local->last_advance);
     assert(nv_rs_kms_semsurf_advance(local, 0, 40003, 40004) == 0);
     assert(nv_rs_kms_semsurf_advance(local, 1, 60, 61) == 0);
     assert(kms_semsurf_signal(local, 0, 40003) == 0);
@@ -341,12 +362,12 @@ int main(void)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "test_semsurf_rm"
             subprocess.run(
-                ["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "modeset_semsurf_rm", cwd=tmp)
 
 
 if __name__ == "__main__":

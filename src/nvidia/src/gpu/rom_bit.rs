@@ -1,5 +1,8 @@
 //! BIT discovery `_nv000892rm` and header checksum `_nv000890rm`.
+mod gp104_ram;
 use super::rom_validate::SafetyError;
+use core::ops::RangeInclusive;
+pub use gp104_ram::gp104_ram_type;
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BitLocation {
@@ -22,8 +25,8 @@ pub fn locate(data: &[u8], existing: u32) -> Result<BitLocation, SafetyError> {
     let mut offset = existing;
     if data.len() != 3 {
         for index in 0..data.len() - 3 {
-            if u16::from_le_bytes(read(data, index)) == 0xb8ff
-                && u32::from_le_bytes(read(data, index + 2)) == 0x00544942
+            if crate::le::get::u16(data, index).unwrap_or(0) == 0xb8ff
+                && crate::le::get::u32(data, index + 2).unwrap_or(0) == 0x00544942
             {
                 offset = index as u32;
                 let bytes = read::<1>(data, index + 8)[0] as usize;
@@ -79,9 +82,9 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
         };
         if entry[1] < 3 {
             let record_offset = if format_bytes == 6 {
-                u16::from_le_bytes([entry[4], entry[5]]) as usize
+                crate::le::idx::u16(entry, 4) as usize
             } else {
-                u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize
+                crate::le::idx::u32(entry, 4) as usize
             };
             let needed = match entry[0] {
                 b'B' => 22,
@@ -93,7 +96,7 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
                 else {
                     return NvStatus(0xffff);
                 };
-                let version = u32::from_le_bytes(record[..4].try_into().unwrap());
+                let version = crate::le::idx::u32(record, 0);
                 if entry[0] == b'B' {
                     bios = Some(version);
                 } else {
@@ -202,12 +205,12 @@ pub fn bios_unpack_data(fmt: &[u8], src: &[u8], dst: &mut [u32]) -> Result<(u32,
                 b'w' => {
                     let s = src.get(si..si + 2).ok_or(NvStatus(0xffff))?;
                     si += 2;
-                    u32::from(u16::from_le_bytes([s[0], s[1]]))
+                    u32::from(crate::le::idx::u16(s, 0))
                 }
                 b'd' => {
                     let s = src.get(si..si + 4).ok_or(NvStatus(0xffff))?;
                     si += 4;
-                    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+                    crate::le::idx::u32(s, 0)
                 }
                 _ => return Err(NvStatus(0xffff)),
             };
@@ -336,8 +339,8 @@ pub enum BitClockPtrs {
         clock_script_ptr: u32,
         /// Bytes 8-9.
         pll_info_ptr: u16,
-        /// Bytes 14-15, in a 16-byte token.
-        fifo_table_ptr: Option<u16>,
+        /// Bytes 14-15, in a 16-byte token: the noise-aware PLL table.
+        noise_aware_pll_table_ptr: Option<u16>,
     },
     /// Data version 2, 24 bytes or more, all fields 32 bits wide.
     V2 {
@@ -407,8 +410,8 @@ pub fn parse_bit_header(data: &[u8], offset: u32) -> Result<BitHeader, NvStatus>
     let hdr = data
         .get(off..off.saturating_add(12))
         .ok_or(NvStatus(0x37))?;
-    let id = u16::from_le_bytes([hdr[0], hdr[1]]);
-    let signature = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+    let id = crate::le::idx::u16(hdr, 0);
+    let signature = crate::le::idx::u32(hdr, 2);
     if id != 0xb8ff || signature != 0x0054_4942 {
         return Err(NvStatus(0x40));
     }
@@ -418,7 +421,7 @@ pub fn parse_bit_header(data: &[u8], offset: u32) -> Result<BitHeader, NvStatus>
     Ok(BitHeader {
         id,
         signature,
-        bcd_version: u16::from_le_bytes([hdr[6], hdr[7]]),
+        bcd_version: crate::le::idx::u16(hdr, 6),
         header_size: hdr[8],
         token_size: hdr[9],
         token_entries: hdr[10],
@@ -444,17 +447,33 @@ pub fn read_bit_token(
     let entry = data
         .get(pos..pos.saturating_add(need))
         .ok_or(NvStatus(0x37))?;
-    let data_ptr = if wide {
-        u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]])
-    } else {
-        u32::from(u16::from_le_bytes([entry[4], entry[5]]))
-    };
+    let data_ptr =
+        read_bit_token_pointer_with(&mut |at| entry.get(at).copied(), 0, hdr.token_size as usize)
+            .ok_or(NvStatus(0x37))?;
     Ok(BitTokenEntry {
         id: entry[0],
         data_version: entry[1],
-        data_size: u16::from_le_bytes([entry[2], entry[3]]),
+        data_size: crate::le::idx::u16(entry, 2),
         data_ptr,
     })
+}
+
+/// Reads the raw directory pointer: 16 bits for 6–7-byte entries, 32 bits for longer entries.
+pub(crate) fn read_bit_token_pointer_with(
+    read: &mut impl FnMut(usize) -> Option<u8>,
+    entry: usize,
+    token_size: usize,
+) -> Option<u32> {
+    let lo = u32::from(read_bit_word(read, entry + 4)?);
+    if token_size >= 8 {
+        Some(lo | (u32::from(read_bit_word(read, entry + 6)?) << 16))
+    } else {
+        Some(lo)
+    }
+}
+
+fn read_bit_word(read: &mut impl FnMut(usize) -> Option<u8>, at: usize) -> Option<u16> {
+    Some(u16::from(read(at)?) | (u16::from(read(at + 1)?) << 8))
 }
 
 /// Finds the first BIT token with `token_id` in the BIT directory at `bit_offset`.
@@ -531,11 +550,7 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
     let rec = data
         .get(off..off.saturating_add(sz))
         .ok_or(NvStatus(0x37))?;
-    let rd_u32 = |pos: usize| -> u32 {
-        rec.get(pos..pos + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-            .unwrap_or(0)
-    };
+    let rd_u32 = |pos: usize| -> u32 { crate::le::get::u32(rec, pos).unwrap_or(0) };
     if tok.data_version >= 2 {
         Ok(BitPerfPtrs {
             perf_table_ptr: rd_u32(0),
@@ -573,7 +588,7 @@ pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClock
             pll_register_table_ptr: word(0),
             clock_script_ptr: word(4),
             pll_info_ptr: word(8) as u16,
-            fifo_table_ptr: (tok.data_size >= 16).then_some((word(12) >> 16) as u16),
+            noise_aware_pll_table_ptr: (tok.data_size >= 16).then_some((word(12) >> 16) as u16),
         }),
         (2, 24..) => Ok(BitClockPtrs::V2 {
             pll_info_ptr: word(0),
@@ -586,6 +601,23 @@ pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClock
         }),
         _ => Err(NvStatus(0x56)),
     }
+}
+
+/// Finds the last valid BIT `'C'` (`0x43`) v2 token (`>= 0x18` bytes, matching stock
+/// `_nv037435rm` `0x261250`, `0x2629c0`, `0x262f27`) and decodes its v2 table pointers.
+pub fn parse_last_bit_clock_v2_ptrs(data: &[u8], bit_offset: u32) -> Option<BitClockPtrs> {
+    let mut read = |at| data.get(at).copied();
+    let dir = BitDirHeader::read_with(&mut read, bit_offset as usize, data.len())?
+        .validate(&mut read, data.len())?;
+    let (data_ptr, data_size) =
+        dir.find_token(&mut read, data.len(), (BitTokenId::Clock, 2), 0x18)?;
+    let tok = BitTokenEntry {
+        id: BitTokenId::Clock as u8,
+        data_version: 2,
+        data_size: u16::try_from(data_size).ok()?,
+        data_ptr: u32::try_from(data_ptr).ok()?,
+    };
+    parse_bit_clock_ptrs(data, &tok).ok()
 }
 
 /// The data bytes of `tok`, when the token has the expected id and lies inside `data`.
@@ -742,16 +774,104 @@ impl BitDirHeader {
                 return None;
             }
         }
+        Self::read_dimensions(read, offset)
+    }
+
+    pub(crate) fn read_dimensions(
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        offset: usize,
+    ) -> Option<Self> {
         Some(Self {
             offset,
-            header_size: usize::from(read(offset + 8)?),
-            token_size: usize::from(read(offset + 9)?),
-            token_count: usize::from(read(offset + 10)?),
+            header_size: usize::from(read(offset.checked_add(8)?)?),
+            token_size: usize::from(read(offset.checked_add(9)?)?),
+            token_count: usize::from(read(offset.checked_add(10)?)?),
         })
     }
 
     pub(crate) fn has_valid_sizes(self) -> bool {
         self.header_size >= 12 && self.token_size >= 6
+    }
+
+    /// Finds the last matching token whose full declared payload fits and supplies `min_size`.
+    /// Directory pointers are raw offsets (stock `_nv037435rm`). Consumers remap table pointers.
+    pub(crate) fn find_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        token: (BitTokenId, u8),
+        min_size: usize,
+    ) -> Option<(usize, usize)> {
+        self.find_token_of(read, rom_len, (token.0, token.1..=token.1), min_size)
+            .map(|(_, at, size)| (at, size))
+    }
+
+    /// `find_token` over a range of versions. Also returns the version found.
+    pub(crate) fn find_token_of(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        token: (BitTokenId, RangeInclusive<u8>),
+        min_size: usize,
+    ) -> Option<(u8, usize, usize)> {
+        self.select_token(read, rom_len, token, min_size, false)
+    }
+
+    /// Selects the last matching entry before applying payload admission.
+    pub(crate) fn find_last_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        token: (BitTokenId, u8),
+    ) -> Option<(usize, usize)> {
+        self.select_token(read, rom_len, (token.0, token.1..=token.1), 0, true)
+            .map(|(_, at, size)| (at, size))
+    }
+
+    fn select_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        (id, versions): (BitTokenId, RangeInclusive<u8>),
+        min_size: usize,
+        stop_at_match: bool,
+    ) -> Option<(u8, usize, usize)> {
+        if self.token_size < 6 {
+            return None;
+        }
+        table_extent_end(
+            rom_len,
+            self.offset,
+            self.header_size,
+            self.token_size,
+            self.token_count,
+        )?;
+        let dir = self.offset + self.header_size;
+        (0..self.token_count)
+            .rev()
+            .find_map(|i| {
+                let entry = dir + i * self.token_size;
+                let version = read(entry + 1)?;
+                if read(entry)? != id as u8 || !versions.contains(&version) {
+                    return None;
+                }
+                let payload = (|| {
+                    let size = usize::from(read_bit_word(read, entry + 2)?);
+                    if size < min_size {
+                        return None;
+                    }
+                    let ptr = read_bit_token_pointer_with(read, entry, self.token_size)? as usize;
+                    // Stock divergence SD-87 (null pointers) and SD-86 (declared extent).
+                    (ptr != 0 && ptr < rom_len && size <= rom_len - ptr)
+                        .then_some((version, ptr, size))
+                })();
+                if stop_at_match || payload.is_some() {
+                    Some(payload)
+                } else {
+                    None
+                }
+            })
+            .flatten()
     }
 
     /// Requires the full directory extent and an 8-bit wrapping header sum of zero.
@@ -1283,7 +1403,7 @@ mod tests {
                 pll_register_table_ptr: 0,
                 clock_script_ptr: 0,
                 pll_info_ptr: 0x5139,
-                fifo_table_ptr: Some(0x913d),
+                noise_aware_pll_table_ptr: Some(0x913d),
             }
         );
         assert_eq!(c.pll_info_ptr(), 0x5139);
@@ -1321,12 +1441,15 @@ mod tests {
                 pll_register_table_ptr: 0x1312_1110,
                 clock_script_ptr: 0x1716_1514,
                 pll_info_ptr: 0x1918,
-                fifo_table_ptr: None,
+                noise_aware_pll_table_ptr: None,
             })
         );
         assert_eq!(
             parse(1, 16).map(|c| match c {
-                BitClockPtrs::V1 { fifo_table_ptr, .. } => fifo_table_ptr,
+                BitClockPtrs::V1 {
+                    noise_aware_pll_table_ptr,
+                    ..
+                } => noise_aware_pll_table_ptr,
                 BitClockPtrs::V2 { .. } => None,
             }),
             Ok(Some(0x1f1e))

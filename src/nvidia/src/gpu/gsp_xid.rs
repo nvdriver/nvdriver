@@ -397,6 +397,14 @@ impl XidQueue {
         LogPush::Queued
     }
 
+    /// The fast-path record (`ROBUST_CHANNEL_FAST_PATH_ERROR`), which 580.178.04's `_kgspRpcRCTriggered` only
+    /// acknowledges (kernel_gsp.c:602-611): GSP-RM sends it once the RC records before it were processed, so an error
+    /// log whose RC has not come by then gets none, and the next RC of its (Xid, ChID) is a new error with its own
+    /// line. [`Self::push_rc_triggered`] does the same with the record when it is given one.
+    pub fn fast_path_rc(&mut self) {
+        self.texted = false;
+    }
+
     /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
     /// fast-path ack. A queued error log of the same (Xid, ChID) with empty text takes the RC's details instead (it
     /// keeps its `preemptiveRemovalPreviousXid`). `false` when nothing was queued.
@@ -612,27 +620,27 @@ pub fn format_line(out: &mut [u8], gpu_id: u32, r: &XidReport, owner: Option<Own
 }
 
 /// A byte line that stops at the end of its buffer.
-struct Line<'a> {
-    out: &'a mut [u8],
-    len: usize,
+pub(super) struct Line<'a> {
+    pub(super) out: &'a mut [u8],
+    pub(super) len: usize,
 }
 
 impl Line<'_> {
-    fn byte(&mut self, c: u8) {
+    pub(super) fn byte(&mut self, c: u8) {
         if let Some(slot) = self.out.get_mut(self.len) {
             *slot = c;
             self.len += 1;
         }
     }
 
-    fn put(&mut self, s: &[u8]) {
+    pub(super) fn put(&mut self, s: &[u8]) {
         for &c in s {
             self.byte(c);
         }
     }
 
     /// `%u`.
-    fn dec(&mut self, v: u32) {
+    pub(super) fn dec(&mut self, v: u32) {
         let mut div = 1_000_000_000u32;
         while div > 1 && v / div == 0 {
             div /= 10;
@@ -644,7 +652,7 @@ impl Line<'_> {
     }
 
     /// `%0{width}x`.
-    fn hex(&mut self, v: u64, width: u32) {
+    pub(super) fn hex(&mut self, v: u64, width: u32) {
         let mut digits = 1u32;
         while digits < 16 && v >> (4 * digits) != 0 {
             digits += 1;

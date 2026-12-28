@@ -42,6 +42,12 @@ struct Model {
     fail_init_done: Option<NvStatus>,
     /// `(unit, func, byte16)` captured on each published `LPQ_HEAD` store.
     published_lpq: Vec<(u8, u8, u8)>,
+    /// Optional inspection of an LPQ element before a reply can overwrite it.
+    inspect_lpq_post: Option<fn(&[u8])>,
+    /// One-shot `(register, result)` overrides consumed in order on matching `read32` calls.
+    read_overrides: std::collections::VecDeque<(u32, Result<u32, NvStatus>)>,
+    /// One-shot failure of the next `MSGQ_TAIL` store; no store is issued.
+    fail_tail_write: bool,
 }
 
 impl Model {
@@ -64,6 +70,9 @@ impl Model {
             fan_binding: None,
             fail_init_done: None,
             published_lpq: Vec::new(),
+            inspect_lpq_post: None,
+            read_overrides: std::collections::VecDeque::new(),
+            fail_tail_write: false,
         }
     }
 
@@ -73,7 +82,9 @@ impl Model {
     }
 }
 
-fn init_message(fields: &BTreeMap<String, u32>) -> [u8; MESSAGE_ELEMENT as usize] {
+pub(in crate::gpu) fn init_message(
+    fields: &BTreeMap<String, u32>,
+) -> [u8; MESSAGE_ELEMENT as usize] {
     let get = |name: &str, default: u32| fields.get(name).copied().unwrap_or(default);
     let mut message = [0u8; MESSAGE_ELEMENT as usize];
     message[0] = get("unit", 0xf) as u8;
@@ -89,7 +100,7 @@ fn init_message(fields: &BTreeMap<String, u32>) -> [u8; MESSAGE_ELEMENT as usize
 /// Build a 64-byte MSGQ element with arbitrary size, declared length,
 /// classification bytes, sequence, flags, message number and checksum error.
 #[allow(clippy::too_many_arguments)]
-fn message_element(
+pub(in crate::gpu) fn message_element(
     unit: u8,
     size: u8,
     length: u16,
@@ -138,6 +149,17 @@ impl Io for Model {
         {
             return Err(NvStatus(0x999));
         }
+        if self
+            .read_overrides
+            .front()
+            .is_some_and(|&(reg, _)| reg == offset)
+        {
+            let (_, result) = self.read_overrides.pop_front().unwrap();
+            if let Ok(value) = result {
+                self.trace.push(format!("r:{offset:x}:{value:x}"));
+            }
+            return result;
+        }
         let value = *self
             .registers
             .get(&offset)
@@ -149,8 +171,14 @@ impl Io for Model {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         if offset == LPQ_HEAD {
             let elem = self.element(value.wrapping_add(ELEMENTS - 1) % ELEMENTS);
+            if let Some(inspect) = self.inspect_lpq_post {
+                inspect(elem);
+            }
             self.published_lpq
                 .push((elem[0x15], elem[0x16], elem[0x24]));
+        }
+        if offset == MSGQ_TAIL && core::mem::take(&mut self.fail_tail_write) {
+            return Err(NvStatus(0x999));
         }
         self.trace.push(format!("w:{offset:x}:{value:x}"));
         self.registers.insert(offset, value);
@@ -679,8 +707,10 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         sequence: 5,
         bytes: 0x18,
         done: false,
+        settled: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
+        live_voltage_set: false,
     });
     let tail = model.registers[&MSGQ_TAIL];
     let message = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
@@ -1340,11 +1370,11 @@ fn a_refusal_after_the_reply_cancels_nothing() {
     // The trailing zeroed slot has number 0 != expected 2 before unit 0 refusal.
     assert_eq!(
         outcome,
-        outcome_of(Err(NOT_SUPPORTED), true, ReplyCopy::CallerFull, true)
+        outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true)
     );
     assert_eq!(
         classify_pmu_fan_load_reply(outcome, transport.has_failed()),
-        PmuFanLoadReply::Uncertain(0x8000_0056)
+        PmuFanLoadReply::Uncertain(0x8000_0000)
     );
     assert_eq!(transport.pending, None);
     assert_eq!(transport.cancelled_mask, 0);
@@ -1487,6 +1517,76 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     );
     assert!(!transport.last_execute_published());
     assert_eq!(command_free(&transport), before - 0x40);
+}
+
+#[test]
+fn falcon_halt_evidence_is_separate_from_generic_failed_and_preserves_debt() {
+    use self::live_voltage_request as sd36_request;
+
+    let assert_fault_flags = |transport: &Transport, failed: bool, halted: bool| {
+        assert_eq!(transport.has_failed(), failed);
+        assert_eq!(transport.is_falcon_halted(), halted);
+    };
+    let init_model = |status| {
+        let mut model = Model::new(0);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::from([("status".into(), status)])));
+        model
+    };
+
+    let mut failed = Transport::default();
+    assert_fault_flags(&failed, false, false);
+    failed.mark_failed();
+    assert_fault_flags(&failed, true, false);
+    failed.mark_falcon_halted();
+    assert_fault_flags(&failed, true, true);
+    failed.shut_down();
+    assert_fault_flags(&failed, true, true);
+
+    let mut init_failed = Transport::default();
+    assert_eq!(
+        init_failed.receive_init(&mut init_model(1)),
+        Ok(NOT_SUPPORTED)
+    );
+    assert_fault_flags(&init_failed, true, false);
+    init_failed.mark_falcon_halted();
+    assert_fault_flags(&init_failed, true, true);
+
+    let assert_sticky_after_shutdown = |transport: &Transport| {
+        assert_fault_flags(transport, true, true);
+        assert!(transport.has_lost_voltage_authority());
+    };
+    let (mut io, mut transport) = EventModel::gated();
+    let mut request = sd36_request();
+    io.inner.checks = vec![0x65];
+    assert_eq!(transport.execute(&mut io, &mut request), Ok(TIMEOUT));
+    assert!(transport.has_unretired_voltage_set());
+    assert_fault_flags(&transport, false, false);
+
+    transport.mark_falcon_halted();
+    assert_fault_flags(&transport, true, true);
+    assert!(transport.has_unretired_voltage_set());
+
+    // Plain Model catches IRQSTAT reads handled without a trace by EventModel.
+    io.inner.trace.clear();
+    assert_eq!(
+        transport.try_acquire_voltage_set(&mut io.inner),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(
+        transport.execute(&mut io.inner, &mut hshub_update()),
+        Err(INVALID_STATE)
+    );
+    assert!(io.inner.trace.is_empty());
+
+    transport.shut_down();
+    assert_sticky_after_shutdown(&transport);
+    let mut fresh_init = init_model(0);
+    assert_eq!(transport.receive_init(&mut fresh_init), Err(INVALID_STATE));
+    assert!(fresh_init.trace.is_empty());
+    assert_sticky_after_shutdown(&transport);
+    transport.mark_falcon_halted();
+    assert_sticky_after_shutdown(&transport);
 }
 
 #[test]
@@ -1663,8 +1763,10 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         sequence: 1,
         bytes: 0x18,
         done: false,
+        settled: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
+        live_voltage_set: false,
     });
 }
 
@@ -2035,6 +2137,397 @@ fn volt_rail_status_rpc() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD
     )
 }
 
+fn rail_set_request() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD] {
+    use crate::gpu::pmu_volt as volt;
+    volt::build_volt_boardobjgrp_set_rpc(volt::CLASS_VOLT_RAIL)
+}
+
+fn timeout_rail_set(io: &mut Model, transport: &mut Transport) {
+    io.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            io,
+            Queue::Low,
+            &mut rail_set_request(),
+            crate::gpu::pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+            FixedSurface::VoltRailSet,
+        ),
+        Ok(TIMEOUT)
+    );
+}
+
+#[test]
+fn rail_set_refuses_unexpected_reply_numbers_before_completion_or_release() {
+    use crate::gpu::pmu_volt::{VOLT_RAIL_ENTRY_BYTES, VOLT_RAIL_STATUS_ENTRY_BYTES};
+
+    let (mut io, mut transport) = EventModel::gated();
+    let rail = FixedSurface::VoltRailSet;
+    let status = FixedSurface::VoltRailStatus;
+    let before = command_free(&transport);
+    io.inner.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.execute_with_scratch_for_fixed_surface(
+            &mut io.inner,
+            Queue::Low,
+            &mut volt_rail_status_rpc(),
+            VOLT_RAIL_STATUS_ENTRY_BYTES,
+            status,
+        ),
+        Ok(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(status), Some(1));
+    let status_held = command_free(&transport);
+
+    transport.irregular_messages = u32::MAX;
+    let mut request = rail_set_request();
+    let mut published = request;
+    published[4] = STATUS_PRESET;
+    io.inner.replies = vec![(io.inner.passes + 1, 1, 9, 0, 0, 0, 4)];
+    assert_eq!(
+        transport.execute_with_scratch_outcome(
+            &mut io,
+            Queue::Low,
+            &mut request,
+            VOLT_RAIL_ENTRY_BYTES,
+            Some(rail),
+        ),
+        outcome_of(Err(INVALID_STATE), true, ReplyCopy::None, true)
+    );
+    assert_eq!(request, published);
+    assert_eq!(transport.fixed_surface_owner(rail), Some(2));
+    assert_eq!(transport.fixed_surface_owner(status), Some(1));
+    let held = command_free(&transport);
+    assert!(held < status_held);
+    enqueue_raw(&mut io.inner, &reply_message(2, (0, 0, 11, 0, 0, 0, 4)));
+    io.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, rail),
+        Err(INVALID_STATE)
+    );
+    assert!(io.irqsclr_writes.is_empty());
+    assert_eq!(transport.fixed_surface_owner(rail), Some(2));
+    assert_eq!(transport.cancelled_mask, (1 << 1) | (1 << 2));
+    assert_eq!(command_free(&transport), held);
+    // Even while rail SET is busy, the raw FAN_LOAD admission check runs first.
+    let trace_len = io.inner.trace.len();
+    let original = build_pmu_fan_load_rpc(true);
+    let mut fan = original;
+    assert_eq!(
+        transport.execute_with_scratch_outcome(&mut io, Queue::Low, &mut fan, 0x40, Some(rail)),
+        outcome_of(Err(NOT_SUPPORTED), false, ReplyCopy::None, false)
+    );
+    assert_eq!(fan, original);
+    assert_eq!(io.inner.trace.len(), trace_len);
+    inject_reply(&mut io.inner, 2, 12);
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, rail),
+        Ok(NvStatus::OK)
+    );
+    assert!(!transport.is_fixed_surface_held(rail));
+    assert_eq!(transport.fixed_surface_owner(status), Some(1));
+    assert_eq!(command_free(&transport), status_held);
+    inject_reply(&mut io.inner, 1, 13);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert_eq!(command_free(&transport), before);
+}
+
+#[test]
+fn detach_wait_drains_corrupt_late_rail_set_at_expiry() {
+    let (mut io, mut transport) = EventModel::gated();
+    let rail = FixedSurface::VoltRailSet;
+    timeout_rail_set(&mut io.inner, &mut transport);
+    transport.detach_pending = true;
+    // Hide DETACHED until the final pass publishes the preceding corrupt frame.
+    io.inner.registers.insert(MSGQ_HEAD, 2);
+    enqueue_raw(&mut io.inner, &reply_message(0, (0, 0, 2, 0, 0, 0, 1)));
+    io.inner.registers.insert(MSGQ_HEAD, 1);
+    io.inner.trailing = 1;
+    io.inner.reply_sequence = Some(1);
+    io.inner.replies = vec![(io.inner.passes + 2, 1, 1, 0, 0, 1, 4)];
+    io.inner.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.wait(&mut io, REPLY_CHECK_LINE, &mut [], |t| !t.detach_pending),
+        Ok(NvStatus::OK)
+    );
+    assert!(io.inner.checks.is_empty());
+    assert_eq!(io.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE]);
+    assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+    io.inner.checks = vec![NOT_SUPPORTED.0];
+    assert_eq!(
+        transport.wait(&mut io, REPLY_CHECK_LINE, &mut [], |_| false),
+        Err(NOT_SUPPORTED)
+    );
+    enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, 3, 0, 0, 1, 4)));
+    assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+    assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+
+    io.inner.fail_head_after_successful_copy = true;
+    io.inner.reply_copy_succeeded = true;
+    inject_reply(&mut io.inner, 1, 4);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+    assert_eq!(transport.cancelled_offset(1), None);
+    assert!(transport.sequence_in_use(1));
+    assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+    transport.shut_down();
+    assert!(transport.has_lost_voltage_authority());
+}
+
+fn live_voltage_request() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE] {
+    use crate::gpu::pmu_volt as volt;
+    let mut rpc = [0; volt::RPC_SIZE_VOLT_SET_VOLTAGE];
+    volt::init_volt_set_voltage_rpc(&mut rpc, volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, 800_000);
+    rpc
+}
+
+fn timeout_live_voltage(io: &mut Model, transport: &mut Transport) {
+    io.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.execute_with_scratch_outcome(
+            io,
+            Queue::Low,
+            &mut live_voltage_request(),
+            0,
+            None
+        ),
+        outcome_of(Ok(TIMEOUT), true, ReplyCopy::None, false)
+    );
+}
+
+#[test]
+fn live_voltage_refuses_checksum_only_corruption_across_message_number_wrap() {
+    let (mut io, mut transport) = ready();
+    transport.next_number = u16::MAX;
+    transport.irregular_messages = u32::MAX;
+    let before = command_free(&transport);
+    let mut request = live_voltage_request();
+    let mut published = request;
+    published[4] = STATUS_PRESET;
+    io.replies = vec![(1, 1, u16::MAX, 0, 0, 1, 4)];
+    assert_eq!(
+        transport.execute_with_scratch_outcome(&mut io, Queue::Low, &mut request, 0, None),
+        outcome_of(Err(INVALID_STATE), true, ReplyCopy::None, true)
+    );
+    assert_eq!(request, published);
+    let held = command_free(&transport);
+    assert!(held < before);
+    enqueue_raw(&mut io, &reply_message(1, (0, 0, 0, 0, 0, 1, 4)));
+    assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+    assert_eq!(transport.cancelled_mask, 1 << 1);
+    assert!(transport.has_unretired_voltage_set());
+    assert_eq!(command_free(&transport), held);
+    inject_reply(&mut io, 1, 1);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert!(!transport.has_unretired_voltage_set());
+    assert_eq!(command_free(&transport), before);
+}
+
+#[test]
+fn live_voltage_late_retirement_releases_only_the_cleanly_retired_sequence() {
+    let (mut io, mut transport) = roomy_transport();
+    let rail = FixedSurface::VoltRailSet;
+    let before = command_free(&transport);
+    transport.last_sequence = 62;
+    timeout_live_voltage(&mut io, &mut transport);
+    timeout_rail_set(&mut io, &mut transport);
+    timeout_live_voltage(&mut io, &mut transport);
+    assert_eq!(transport.cancelled_volt_set_mask, (1 << 63) | (1 << 1));
+    assert_eq!(transport.fixed_surface_owner(rail), Some(0));
+    inject_reply(&mut io, 1, 1);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert_eq!(transport.cancelled_volt_set_mask, 1 << 63);
+    assert_eq!(transport.fixed_surface_owner(rail), Some(0));
+
+    io.fail_head_after_successful_copy = true;
+    io.reply_copy_succeeded = true;
+    for (seq, number) in [(63, 2), (0, 3)] {
+        inject_reply(&mut io, seq, number);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+        assert_eq!(transport.cancelled_offset(seq), None);
+        assert!(transport.sequence_in_use(seq));
+    }
+    io.fail_head_after_successful_copy = false;
+    inject_reply(&mut io, 0, 4);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NOT_SUPPORTED));
+    assert_eq!(command_free(&transport), before);
+    transport.last_sequence = 62;
+    assert_eq!(transport.next_sequence(), Some(1));
+    assert!(transport.has_unretired_voltage_set() && transport.is_fixed_surface_held(rail));
+    transport.shut_down();
+    assert!(!transport.has_unretired_voltage_set() && !transport.is_fixed_surface_held(rail));
+    assert!(transport.has_lost_voltage_authority());
+}
+
+#[test]
+fn execute_drains_corrupt_late_live_voltage_with_irregular_evidence() {
+    let (mut io, mut transport) = EventModel::gated();
+    timeout_live_voltage(&mut io.inner, &mut transport);
+    let held = command_free(&transport);
+    enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, 9, 0, 0, 1, 4)));
+    enqueue_raw(
+        &mut io.inner,
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 2, 0),
+    );
+    enqueue_raw(&mut io.inner, &reply_message(2, (0, 0, 3, 0, 0, 0, 4)));
+    io.irqstat = pmu_irq_service::BIT_MESSAGE;
+    let outcome = transport.execute_outcome(&mut io, &mut live_voltage_request());
+    assert_eq!(
+        outcome,
+        outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true)
+    );
+    assert_eq!(
+        classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+        PmuFanLoadReply::Uncertain(0x8000_0000)
+    );
+    assert_eq!(transport.irregular_messages, 1);
+    assert_eq!(transport.cancelled_mask, 1 << 1);
+    assert!(transport.has_unretired_voltage_set());
+    assert_eq!(command_free(&transport), held);
+}
+
+#[test]
+fn combined_voltage_acquire_waits_one_pass_for_each_remaining_owner() {
+    let (mut io, mut transport) = EventModel::gated();
+    let rail = FixedSurface::VoltRailSet;
+    assert_eq!(transport.try_acquire_voltage_set(&mut io), Ok(NvStatus::OK));
+    assert_eq!(io.inner.passes, 0);
+    timeout_live_voltage(&mut io.inner, &mut transport);
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, rail),
+        Ok(NvStatus::OK)
+    );
+    io.inner.trace.clear();
+    assert_eq!(transport.try_acquire_voltage_set(&mut io), Ok(STATE_IN_USE));
+    assert_eq!(io.inner.trace, ["irq"]);
+
+    timeout_rail_set(&mut io.inner, &mut transport);
+    let passes = io.inner.passes;
+    enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, 1, 0, 0, 1, 4)));
+    io.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        transport.try_acquire_voltage_set(&mut io),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(transport.cancelled_mask, 0b110);
+    for (seq, status, owner) in [(1, STATE_IN_USE, Some(2)), (2, NvStatus::OK, None)] {
+        inject_reply(&mut io.inner, seq, u16::from(seq) + 1);
+        io.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(transport.try_acquire_voltage_set(&mut io), Ok(status));
+        assert_eq!(transport.fixed_surface_owner(rail), owner);
+        assert!(!transport.has_unretired_voltage_set());
+    }
+    assert_eq!(io.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE; 2]);
+    assert_eq!(io.inner.passes, passes);
+    assert_eq!(io.inner.published_lpq.len(), 2);
+    assert!(!transport.has_unretired_voltage_mutation_or_rail_set());
+    assert_eq!(transport.cancelled_mask, 0);
+}
+
+#[test]
+fn voltage_authority_lost_on_dirty_shutdown_stays_lost_on_same_transport() {
+    use crate::gpu::pmu_volt::{build_volt_rail_get_voltage_rpc, VOLT_RAIL_ENTRY_BYTES};
+    use FixedSurface as Fs;
+
+    // None uses real cancelled commands. Some marks the modeled active command done or pending.
+    for (live, group, pending_done) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (true, true, None),
+        (true, false, Some(false)),
+        (false, true, Some(false)),
+        (true, false, Some(true)),
+    ] {
+        let (mut model, mut transport) = roomy_transport();
+        leave_unanswered(&mut model, &mut transport, Queue::High, 1);
+        if let Some(done) = pending_done {
+            let mut io = EventModel::new(model);
+            arm_active_lpq_pending(&mut io, &mut transport, 0);
+            let pending = transport.pending.as_mut().unwrap();
+            pending.sequence = 2;
+            pending.live_voltage_set = live;
+            pending.fixed_surface = group.then_some(Fs::VoltRailSet);
+            pending.done = done;
+            model = io.inner;
+        } else {
+            if live {
+                timeout_live_voltage(&mut model, &mut transport);
+            }
+            if group {
+                timeout_rail_set(&mut model, &mut transport);
+            }
+        }
+        let lost = (live || group) && pending_done != Some(true);
+        let want = if lost {
+            Err(INVALID_STATE)
+        } else {
+            Ok(NvStatus::OK)
+        };
+        assert!(!transport.has_lost_voltage_authority());
+        for number in 1..=2 {
+            transport.shut_down();
+            assert_eq!(transport.cancelled_mask, 0);
+            assert_eq!(transport.pending, None);
+            assert_eq!(transport.fixed_surface_owners, u128::MAX);
+            assert!(!transport.has_unretired_voltage_set() && !transport.has_failed());
+            assert_eq!(transport.has_lost_voltage_authority(), lost);
+            assert_eq!(
+                transport.try_acquire_voltage_set(&mut model),
+                if lost { want } else { Ok(NOT_READY) }
+            );
+
+            (model, _) = ready();
+            model.registers.insert(MSGQ_TAIL, 0);
+            assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+            model.trace.clear();
+            assert_eq!(transport.try_acquire_voltage_set(&mut model), want);
+            assert_eq!(
+                transport.try_acquire_fixed_surface(&mut model, Fs::VoltRailSet),
+                want
+            );
+            for surface in Fs::RELEASE_BEFORE_RETIRE
+                .into_iter()
+                .chain([Fs::VoltRailStatus])
+            {
+                assert_eq!(
+                    transport.try_acquire_fixed_surface(&mut model, surface),
+                    Ok(NvStatus::OK)
+                );
+            }
+            // The power reads need no voltage authority.
+            assert_eq!(transport.try_settle_timeouts(&mut model), Ok(NvStatus::OK));
+            let rejected = outcome_of(Err(INVALID_STATE), false, ReplyCopy::None, false);
+            if lost {
+                assert_eq!(
+                    transport.execute_outcome(&mut model, &mut live_voltage_request()),
+                    rejected
+                );
+                assert_eq!(
+                    transport.execute_with_scratch_outcome(
+                        &mut model,
+                        Queue::Low,
+                        &mut rail_set_request(),
+                        VOLT_RAIL_ENTRY_BYTES,
+                        Some(Fs::VoltRailSet)
+                    ),
+                    rejected
+                );
+            }
+            let mut raw = build_pmu_fan_load_rpc(true);
+            assert_eq!(
+                transport.execute_outcome(&mut model, &mut raw),
+                outcome_of(Err(NOT_SUPPORTED), false, ReplyCopy::None, false)
+            );
+            assert_eq!(raw, build_pmu_fan_load_rpc(true));
+            assert!(model.trace.is_empty() && model.published_lpq.is_empty());
+            model.replies = vec![(1, 1, number, 0, 0, 0, 4)];
+            assert_eq!(
+                transport.execute_outcome(&mut model, &mut build_volt_rail_get_voltage_rpc(0)),
+                outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, false)
+            );
+        }
+    }
+}
+
 /// Fixed-surface ownership attaches strictly at `cancel_published`: answered
 /// firmware errors (including 4/0x13 mapped to 0x65), pre-publication failures
 /// (queue/heap full, doorbell/flush/copy errors), and post-reply errors
@@ -2170,7 +2663,7 @@ fn fixed_surface_attaches_only_on_actual_cancellation() {
                 scratch,
                 surface,
             ),
-            Err(NOT_SUPPORTED)
+            Ok(NvStatus::OK)
         );
         assert_eq!(transport.cancelled_mask, 0);
         assert!(!transport.is_fixed_surface_held(surface));
@@ -2797,6 +3290,144 @@ fn fixed_surface_all_four_variants_retire_independently_and_clear_on_shut_down()
     }
     t.shut_down();
     assert!(!t.is_ready() && all_held(&t, [false; 4]));
+    assert!(!t.has_lost_voltage_authority());
+}
+
+#[test]
+fn therm_and_fan_group_sets_hold_their_own_area_until_a_clean_late_reply() {
+    use FixedSurface as Fs;
+    let groups = [
+        (0x14, 0x22, Fs::ThermDeviceSet),
+        (0x14, 0x23, Fs::ThermChannelSet),
+        (0x12, 0x16, Fs::FanCoolerSet),
+        (0x12, 0x17, Fs::FanPolicySet),
+    ];
+    assert_eq!(Fs::of_group_set(0x0e, 0x12), Some(Fs::VoltRailSet));
+    for (unit, class) in [(0x0e, 0x11), (0x0e, 0x13), (0x12, 0x22), (0x14, 0x16)] {
+        assert_eq!(Fs::of_group_set(unit, class), None);
+    }
+    for (unit, class, surface) in groups {
+        assert_eq!(Fs::of_group_set(unit, class), Some(surface));
+        let (mut m, mut t) = roomy_transport();
+        let set = |m: &mut Model, t: &mut Transport| {
+            let mut rpc = crate::gpu::pmu_volt::build_unit_boardobjgrp_rpc(unit, class, false);
+            t.execute_with_scratch_outcome(m, Queue::Low, &mut rpc, 0x30, Some(surface))
+        };
+        m.checks = vec![TIMEOUT.0];
+        let out = set(&mut m, &mut t);
+        assert_eq!(out, outcome_of(Ok(TIMEOUT), true, ReplyCopy::None, false));
+        let areas = Fs::RELEASE_BEFORE_RETIRE.into_iter();
+        for area in areas.chain(Fs::RELEASE_AFTER_RETIRE) {
+            assert_eq!(t.is_fixed_surface_held(area), area == surface);
+        }
+        // The area is refused before a second command is posted.
+        let out = set(&mut m, &mut t);
+        let refused = outcome_of(Ok(STATE_IN_USE), false, ReplyCopy::None, false);
+        assert_eq!(out, refused);
+
+        // A late reply with a wrong number is not an answer to this SET.
+        inject_reply(&mut m, 1, 9);
+        assert_eq!(t.receive(&mut m, &mut []), Err(INVALID_STATE));
+        assert!(t.is_fixed_surface_held(surface) && t.sequence_in_use(1));
+        inject_reply(&mut m, 1, 10);
+        assert_eq!(t.receive(&mut m, &mut []), Ok(()));
+        assert!(!t.is_fixed_surface_held(surface) && !t.sequence_in_use(1));
+    }
+}
+
+#[test]
+fn damaged_late_group_set_reply_during_another_wait_keeps_the_area() {
+    use FixedSurface as Fs;
+    // (number of the late reply, its checksum error, number of the waiter's reply, freed)
+    let cases = [(7, 0, 8, false), (1, 1, 2, false), (1, 0, 2, true)];
+    for (unit, class, surface) in [
+        (0x14, 0x22, Fs::ThermDeviceSet),
+        (0x12, 0x17, Fs::FanPolicySet),
+    ] {
+        for (late, bad, own, freed) in cases {
+            let (mut m, mut t) = roomy_transport();
+            let mut rpc = crate::gpu::pmu_volt::build_unit_boardobjgrp_rpc(unit, class, false);
+            m.checks = vec![TIMEOUT.0];
+            let out =
+                t.execute_with_scratch_outcome(&mut m, Queue::Low, &mut rpc, 0x30, Some(surface));
+            assert_eq!(out.status, Ok(TIMEOUT));
+            assert!(t.is_fixed_surface_held(surface));
+
+            // The late reply arrives while the next command waits for its own.
+            (m.passes, m.reply_sequence) = (0, Some(1));
+            m.replies = vec![(1, 1, late, 0, 0, bad, 4), (2, 2, own, 0, 0, 0, 4)];
+            let mut next = hshub_update();
+            let out = t.execute_outcome(&mut m, &mut next);
+            assert_eq!(out.status, Ok(NvStatus::OK), "{surface:?} {late} {bad}");
+            assert_eq!(out.irregular, !freed, "{surface:?} {late} {bad}");
+            assert_eq!(
+                t.is_fixed_surface_held(surface),
+                !freed,
+                "{surface:?} {late} {bad}"
+            );
+            assert_eq!(t.sequence_in_use(1), !freed, "{surface:?} {late} {bad}");
+            // The end of the PMU session frees what never got a clean reply.
+            t.shut_down();
+            assert!(!t.is_fixed_surface_held(surface) && !t.sequence_in_use(1));
+        }
+    }
+}
+
+#[test]
+fn late_retirement_error_preserves_only_the_rail_status_owner() {
+    use FixedSurface as Fs;
+    let (mut io, mut transport) = roomy_transport();
+    let before = command_free(&transport);
+    let surfaces = [
+        Fs::VoltRailStatus,
+        Fs::FanCoolerStatus,
+        Fs::ThermDeviceSet,
+        Fs::ThermChannelSet,
+    ];
+    for surface in surfaces {
+        io.checks = vec![TIMEOUT.0];
+        let mut rpc = if surface == Fs::VoltRailStatus {
+            volt_rail_status_rpc()
+        } else {
+            fan_cooler_status_rpc()
+        };
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut io,
+                Queue::Low,
+                &mut rpc,
+                0x20,
+                surface
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(transport.is_fixed_surface_held(surface));
+    }
+    io.fail_head_after_successful_copy = true;
+    io.reply_copy_succeeded = true;
+    for (index, surface) in surfaces.into_iter().enumerate() {
+        let seq = index as u8 + 1;
+        let keep = surface == Fs::VoltRailStatus;
+        inject_reply(&mut io, seq, u16::from(seq));
+        assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+        assert_eq!(transport.cancelled_offset(seq), None);
+        assert_eq!(transport.is_fixed_surface_held(surface), keep);
+        assert_eq!(transport.sequence_in_use(seq), keep);
+    }
+    assert_eq!(command_free(&transport), before);
+    io.fail_head_after_successful_copy = false;
+    inject_reply(&mut io, 1, 5);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NOT_SUPPORTED));
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, Fs::VoltRailStatus),
+        Ok(STATE_IN_USE)
+    );
+    transport.last_sequence = 63;
+    assert_eq!(transport.next_sequence(), Some(0));
+    transport.last_sequence = 0;
+    assert_eq!(transport.next_sequence(), Some(2));
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(Fs::VoltRailStatus));
 }
 
 #[test]
@@ -2862,6 +3493,249 @@ fn execute_with_scratch_outcome_covers_sd28_and_error_paths() {
     let exp = outcome_of(Err(NvStatus(0x999)), true, Copy::None, false);
     chk(out, exp, Fan::Uncertain(0x8000_0999), t.has_failed());
     assert!(t.is_fixed_surface_held(td));
+}
+
+#[test]
+fn gv100_vf_status_post_uses_stock_scratch_and_checks_reply_framing() {
+    use crate::gpu::pmu_clk_vf_status::{build_clk_vf_point_get_status_rpc, HEADER_BYTES};
+
+    for checksum_error in [0, 1] {
+        let (mut model, mut transport) = ready();
+        let lpq = LPQ_OFFSET as usize;
+        model.surface[lpq..lpq + COMMAND_ELEMENT as usize].fill(0xa5);
+        let heap_before = command_free(&transport);
+        model.inspect_lpq_post = Some(|element| {
+            // Slot 0, reservation 0x138 (request 0x14 + scratch 0x110 + FBQ
+            // overhead/alignment), heap offset 0x100, sequence 1.
+            assert_eq!(
+                hex(&element[..0x14]),
+                "00000000380100010d0c01010000000014010000"
+            );
+            // Transport presets status at +4. Class 0x05, selector 0x01.
+            assert_eq!(
+                hex(&element[0x14..0x28]),
+                "000d00001b000000000000000000000005010000"
+            );
+            assert!(element[0x28..].iter().all(|&byte| byte == 0));
+        });
+        model.replies = vec![(1, 1, 1, 0, 0, checksum_error, 4)];
+        let mut request = build_clk_vf_point_get_status_rpc();
+        let outcome = transport.execute_with_scratch_outcome(
+            &mut model,
+            Queue::Low,
+            &mut request,
+            HEADER_BYTES,
+            None,
+        );
+        assert_eq!(
+            outcome,
+            outcome_of(
+                Ok(NvStatus::OK),
+                true,
+                ReplyCopy::CallerFull,
+                checksum_error != 0
+            )
+        );
+        assert_eq!(outcome.has_clean_caller_reply(), checksum_error == 0);
+        assert_eq!(
+            request[0x10], 0x77,
+            "the model's reply byte reached the caller"
+        );
+        assert_eq!(model.published_lpq, [(0x0d, 0, 5)]);
+        assert_eq!(command_free(&transport), heap_before);
+    }
+}
+
+fn refuse_post_ack_head(model: &mut Model, head: u32, reads: usize) {
+    let lost = crate::gpu::stage::GPU_IS_LOST;
+    model
+        .read_overrides
+        .extend(core::iter::repeat_n((MSGQ_HEAD, Ok(head)), reads));
+    model.read_overrides.push_back((MSGQ_HEAD, Err(lost)));
+}
+
+#[test]
+fn fan_group_status_reports_post_ack_receive_error() {
+    let (mut model, mut transport) = ready();
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    refuse_post_ack_head(&mut model, 2, 3);
+    let mut rpc = fan_cooler_status_rpc();
+    let surface = Some(FixedSurface::FanCoolerStatus);
+    let out =
+        transport.execute_with_scratch_outcome(&mut model, Queue::Low, &mut rpc, 0x70, surface);
+    let lost = crate::gpu::stage::GPU_IS_LOST;
+    let expected = outcome_of(Err(lost), true, ReplyCopy::CallerFull, false);
+    assert_eq!(out, expected);
+    let reply = classify_pmu_fan_load_reply(out, transport.has_failed());
+    assert_eq!(reply, PmuFanLoadReply::Uncertain(0x8000_0000 | lost.0));
+}
+
+#[test]
+fn i2c_post_ack_error_prevents_copy_out() {
+    use crate::gpu::{pmgr_i2c::I2cError, pmu_i2c::pmu_i2c_read_reg16_be};
+    let (mut io, mut transport) = ready();
+    io.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+    refuse_post_ack_head(&mut io, 2, 3);
+    io.surface.resize(0x1_b900, 0xa5);
+    let result = pmu_i2c_read_reg16_be(&mut io, &mut transport, 2, 0x40, 2, 100);
+    assert_eq!(result, Err(I2cError::BusError));
+}
+
+#[test]
+fn gv100_vf_output_copy_requires_clean_retirement() {
+    use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
+
+    let start = CLK_VF_POINT_STATUS_OFFSET;
+    let end = start + RM_WINDOW_BYTES;
+    let output_read = format!("l:{:x}+{RM_WINDOW_BYTES:x}", SURFACE + start as u64);
+    for (flags, status, checksum_error, fail_retire, expected) in [
+        (0, 0, 0, false, Ok(())),
+        (2, 0, 0, false, Err(INVALID_STATE)),
+        (0, 0x13, 0, false, Err(TIMEOUT)),
+        (0, 0, 1, false, Err(INVALID_STATE)),
+        (0, 0, 0, true, Err(NvStatus(0x999))),
+        (0, 0, 0, false, Err(crate::gpu::stage::GPU_IS_LOST)),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.surface.resize(end, 0xa5);
+        model.surface[start] = 0x12;
+        model.surface[end - 1] = 0x34;
+        model.replies = vec![(1, 1, 1, flags, status, checksum_error, 4)];
+        model.fail_head_after_successful_copy = fail_retire;
+        if expected == Err(crate::gpu::stage::GPU_IS_LOST) {
+            refuse_post_ack_head(&mut model, 2, 3);
+        }
+
+        let mut bytes = vec![0; RM_WINDOW_BYTES];
+        let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+        assert_eq!(transport.read_gv100_vf_status(&mut model, out), expected);
+        assert_eq!(
+            transport.is_fixed_surface_held(FixedSurface::ClkVfPointStatus),
+            fail_retire || checksum_error != 0
+        );
+        if expected.is_ok() {
+            assert_eq!(out, &model.surface[start..end]);
+            let retire = model
+                .trace
+                .iter()
+                .rposition(|entry| entry == "r:10a804:1")
+                .unwrap();
+            assert!(retire < model.trace.len() - 1);
+            assert_eq!(model.trace.last(), Some(&output_read));
+        } else {
+            assert!(out.iter().all(|&byte| byte == 0));
+            assert!(!model.trace.contains(&output_read));
+        }
+    }
+}
+
+#[test]
+fn seq_script_holds_surface_on_retire_error_and_irregular_reply() {
+    for (checksum_error, fail_retire, expected) in [
+        (0, false, Ok(NvStatus::OK)),
+        (1, false, Err(INVALID_STATE)),
+        (0, true, Err(NvStatus(0x999))),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.replies = vec![(1, 1, 1, 0, 0, checksum_error, 4)];
+        model.fail_head_after_successful_copy = fail_retire;
+        let mut rpc = [0u8; 0x20];
+        rpc[1] = 0x02;
+        let out = transport.execute_with_scratch_outcome(
+            &mut model,
+            Queue::Low,
+            &mut rpc,
+            0,
+            Some(FixedSurface::SeqScript),
+        );
+        assert_eq!(out.status, expected);
+        assert_eq!(
+            transport.is_fixed_surface_held(FixedSurface::SeqScript),
+            fail_retire || checksum_error != 0
+        );
+    }
+}
+
+#[test]
+fn gv100_vf_output_timeout_waits_for_clean_matching_late_retirement() {
+    use crate::gpu::pmu_clk_vf_status::{CLK_VF_POINT_STATUS_OFFSET, RM_WINDOW_BYTES};
+
+    let (mut model, mut transport) = ready();
+    let surface = FixedSurface::ClkVfPointStatus;
+    let mut bytes = vec![0; RM_WINDOW_BYTES];
+    let out = bytes.first_chunk_mut::<RM_WINDOW_BYTES>().unwrap();
+    let heap_before = command_free(&transport);
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(surface), Some(1));
+    assert!(transport.cancelled_offset(1).is_some());
+
+    let status_count = model.published_lpq.len();
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(STATE_IN_USE)
+    );
+    assert_eq!(model.published_lpq.len(), status_count);
+    for (sequence, skipped, checksum_error, result) in [
+        (2, 0, 0, Err(NOT_SUPPORTED)),
+        (1, 0, 1, Err(INVALID_STATE)),
+        (1, 1, 0, Err(INVALID_STATE)),
+        (1, 0, 0, Ok(())),
+    ] {
+        let number = transport.next_number + skipped;
+        enqueue_raw(
+            &mut model,
+            &reply_message(sequence, (0, 0, number, 0, 0, checksum_error, 4)),
+        );
+        assert_eq!(
+            transport.receive(&mut model, &mut []),
+            result,
+            "sequence {sequence}, {skipped} numbers skipped, checksum error {checksum_error}"
+        );
+        assert_eq!(transport.is_fixed_surface_held(surface), result.is_err());
+        assert_eq!(transport.cancelled_offset(1).is_some(), result.is_err());
+    }
+    assert_eq!(command_free(&transport), heap_before);
+
+    // A clean late reply whose retirement fails ends the cancelled sequence,
+    // but the window stays held until teardown (SD-107), also when the reply
+    // is repeated.
+    model.checks = vec![0x65];
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(TIMEOUT)
+    );
+    assert_eq!(transport.fixed_surface_owner(surface), Some(2));
+    model.fail_head_after_successful_copy = true;
+    model.reply_copy_succeeded = true;
+    for result in [Err(NvStatus(0x999)), Err(NOT_SUPPORTED)] {
+        inject_reply(&mut model, 2, transport.next_number);
+        assert_eq!(transport.receive(&mut model, &mut []), result);
+        assert_eq!(
+            transport.fixed_surface_owner(surface),
+            Some(2),
+            "VF owner after a late reply that returned {result:?}"
+        );
+        assert_eq!(transport.cancelled_offset(2), None);
+    }
+    let status_count = model.published_lpq.len();
+    assert_eq!(
+        transport.read_gv100_vf_status(&mut model, out),
+        Err(STATE_IN_USE)
+    );
+    assert_eq!(model.published_lpq.len(), status_count);
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(surface));
+    assert!(out.iter().all(|&byte| byte == 0));
+
+    let output_read = format!(
+        "l:{:x}+{RM_WINDOW_BYTES:x}",
+        SURFACE + CLK_VF_POINT_STATUS_OFFSET as u64
+    );
+    assert!(!model.trace.contains(&output_read));
 }
 
 fn outcome_of(
@@ -3141,7 +4015,7 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
     let (mut gated, mut transport) = EventModel::gated();
     enqueue_raw(
         &mut gated.inner,
-        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 1, 1),
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 9, 1),
     );
     enqueue_raw(
         &mut gated.inner,
@@ -3152,6 +4026,7 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
         run_checked(&mut transport, &mut gated, &mut hshub_update()),
         (ok_irreg, unc_ok)
     );
+    assert_eq!(transport.irregular_messages, 1);
 
     // Gated trailing MSGQ frame after clean matched reply: clean control vs
     // checksum-valid rejected forms (`size > 0x30`, `unit >= 0x22`,
@@ -3192,8 +4067,17 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
             msg_irq,
         ),
     ] {
-        let (mut gated, mut transport) =
-            gated_with_trailing(message_element(unit, size, len, 3, 0, 0, 0, 2, bad));
+        let (mut gated, mut transport) = gated_with_trailing(message_element(
+            unit,
+            size,
+            len,
+            3,
+            0,
+            0,
+            0,
+            if bad == 0 { 2 } else { 9 },
+            bad,
+        ));
         transport.rejected_messages = init_rej;
         assert_eq!(
             run_checked(&mut transport, &mut gated, &mut hshub_update()),
@@ -3209,7 +4093,21 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
             ),
             (exp_rej, exp_irreg, tail, 3, irq)
         );
-        gated.inner.registers.insert(MSGQ_TAIL, 3);
+        if bad != 0 {
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+            assert_eq!(
+                (gated.inner.registers[&MSGQ_TAIL], transport.next_number),
+                (tail, 2)
+            );
+            gated.inner.registers.insert(MSGQ_HEAD, tail);
+            enqueue_raw(
+                &mut gated.inner,
+                &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 2, 0),
+            );
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+        } else {
+            gated.inner.registers.insert(MSGQ_TAIL, 3);
+        }
         enqueue_raw(
             &mut gated.inner,
             &message_element(0x0f, 24, 20, 0x0f, 4, 2, 0, 3, 0),
@@ -3560,6 +4458,48 @@ mod fan_session_tests {
     fn ack_unload(session: &mut Gv100CoolingSession, transport: &mut Transport, model: &mut Model) {
         schedule_reply(model, transport, 0, 0, 0, 0);
         assert_eq!(session.unload_pmu_fan(transport, model), Ok(()));
+    }
+
+    #[test]
+    fn post_ack_errors_keep_fan_ownership_uncertain() {
+        use crate::gpu::stage::GPU_IS_LOST;
+        for load in [true, false] {
+            for (mode, expected) in [(0, GPU_IS_LOST), (1, NOT_SUPPORTED), (2, GPU_IS_LOST)] {
+                let (mut io, mut transport, mut session) =
+                    new_configured_session(ACTIVE_SCI_SUMMARY);
+                if !load {
+                    ack_load(&mut session, &mut transport, &mut io);
+                }
+                schedule_reply(&mut io, &transport, 0, 0, 0, 0);
+                let head = io.registers[&MSGQ_TAIL] + 1;
+                if mode == 0 {
+                    refuse_post_ack_head(&mut io, head, 3);
+                } else {
+                    io.trailing = 1;
+                    let (unit, checksum) = if mode == 1 { (0, 0) } else { (0x0f, 1) };
+                    let number = transport.next_number + 1;
+                    let next = message_element(unit, 24, 20, unit, 4, 1, 0, number, checksum);
+                    let start = (MSGQ_OFFSET + head * MESSAGE_ELEMENT) as usize;
+                    io.surface[start..start + next.len()].copy_from_slice(&next);
+                    if mode == 2 {
+                        refuse_post_ack_head(&mut io, head + 1, 5);
+                    }
+                }
+                let code = 0x8000_0000 | expected.0;
+                if load {
+                    assert_eq!(
+                        session.load_pmu_fan(&mut transport, &mut io),
+                        PmuFanLoadReply::Uncertain(code)
+                    );
+                } else {
+                    assert_eq!(session.unload_pmu_fan(&mut transport, &mut io), Err(code));
+                }
+                assert_eq!(session_tuple(&session, &transport, &io), HELD_UNCERTAIN);
+                assert_eq!(transport.irregular_messages, 0);
+                assert_eq!(transport.cancelled_mask, 0);
+                assert!(transport.pending.is_none());
+            }
+        }
     }
 
     fn rejected_load(
@@ -3958,6 +4898,43 @@ mod fan_session_tests {
         assert_eq!(session_tuple(&gs, &t_gated, &gated), FREE_UNCONFIRMED);
     }
 
+    #[test]
+    fn orphaned_fan_load_timeout_retains_ownership_after_falcon_halt() {
+        let (mut model, mut transport) = {
+            let (mut model, mut transport, mut startup) =
+                new_configured_session(ACTIVE_SCI_SUMMARY);
+            model.checks = vec![TIMEOUT.0];
+            assert_eq!(
+                startup.load_pmu_fan(&mut transport, &mut model),
+                PmuFanLoadReply::Uncertain(0x8000_0000 | TIMEOUT.0)
+            );
+            assert_eq!(model.published_lpq, [(0x12, 1, 1)]);
+            (model, transport)
+        };
+        let cancelled = transport.cancelled_offset(1).expect("published fan load");
+        let free_before = command_free(&transport);
+
+        // The startup handle is gone. A halt is not a clean fan unload or reply retirement.
+        transport.mark_falcon_halted();
+        assert!(transport.is_falcon_halted());
+        let mut rollback = Gv100CoolingSession::new(&mut transport, &model).unwrap();
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+        model.trace.clear();
+        assert_eq!(
+            rollback.unload_pmu_fan(&mut transport, &mut model),
+            Err(INVALID_STATE.0)
+        );
+        assert!(model.trace.is_empty());
+        assert_eq!(transport.cancelled_offset(1), Some(cancelled));
+        assert_eq!(command_free(&transport), free_before);
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+
+        transport.shut_down();
+        let newer = bound_model(&transport, 1, 2);
+        assert!(Gv100CoolingSession::new(&mut transport, &newer).is_none());
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+    }
+
     /// Peers, transport identity (including pointer-ignoring providers and same-storage
     /// `*transport = Transport::default()` rollover), live/failed conflict rejection,
     /// `shut_down()`/`receive_init()` (`Ok` and `Err` `init_done`) boundaries, immediate
@@ -4202,5 +5179,385 @@ mod fan_session_tests {
         assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
         ack_unload(&mut s, &mut t, &mut io);
         assert_eq!(session_tuple(&s, &t, &io), FREE_PASSIVE);
+    }
+}
+
+#[test]
+fn consumed_reply_head_read_failure_retires_command_memory() {
+    struct FailCommandHead {
+        inner: Model,
+        cmd_head_reg: u32,
+        reads: u32,
+    }
+    impl Io for FailCommandHead {
+        type Timeout = ();
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == self.cmd_head_reg {
+                self.reads += 1;
+                if self.reads == 4 {
+                    return Err(NvStatus(0xffff));
+                }
+            }
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.inner.write32(offset, value)
+        }
+        fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+            self.inner.surface_read(offset, out)
+        }
+        fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+            self.inner.surface_write(offset, bytes)
+        }
+        fn bus_flush(&mut self) -> Result<(), NvStatus> {
+            self.inner.bus_flush()
+        }
+        fn timeout_start(&mut self) -> Result<Self::Timeout, NvStatus> {
+            self.inner.timeout_start()
+        }
+        fn timeout_check(
+            &mut self,
+            timeout: &mut Self::Timeout,
+            line: u32,
+        ) -> Result<NvStatus, NvStatus> {
+            self.inner.timeout_check(timeout, line)
+        }
+        fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+            self.inner.interrupt_pass()
+        }
+        fn init_done(&mut self) -> Result<(), NvStatus> {
+            self.inner.init_done()
+        }
+        fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+            self.inner.gpu_section(begin)
+        }
+        fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+            self.inner.falcon_lookup(falcon)
+        }
+    }
+
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    let mut io = FailCommandHead {
+        inner: model,
+        cmd_head_reg: transport.command_head(Queue::Low),
+        reads: 0,
+    };
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut io, &mut rpc), Err(NvStatus(0xffff)));
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.cancelled_mask, 0);
+}
+
+#[test]
+fn completed_commands_advance_sequence_cursor() {
+    let (mut model, mut transport) = ready();
+    model.replies = vec![
+        (1, 1, 1, 0, 0, 0, 4),
+        (2, 2, 2, 0, 0, 0, 4),
+        (3, 3, 3, 0, 0, 0, 4),
+    ];
+    for expected_seq in [1u8, 2, 3] {
+        let mut rpc = hshub_update();
+        assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+        let slot = (model.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
+        assert_eq!(model.element(slot)[0xb], expected_seq);
+        assert_eq!(transport.last_sequence, expected_seq);
+    }
+}
+
+#[test]
+fn receive_rejects_invalid_queue_index_without_advancing_tail_or_replaying() {
+    let push_event = |model: &mut Model, number: u16| {
+        enqueue_raw(
+            model,
+            &message_element(0x13, 24, 20, 0x13, 1, 0, 0, number, 0),
+        );
+    };
+
+    for bad_head in [u32::MAX, ELEMENTS] {
+        let (model, mut transport) = ready();
+        let mut io = EventModel::new(model);
+        for num in 1..=17u16 {
+            push_event(&mut io.inner, num);
+            assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+        }
+        push_event(&mut io.inner, 18);
+        let head = io.inner.registers[&MSGQ_HEAD];
+        // Genuine event takes 3 MSGQ_HEAD reads (entry, post-tail, body); 4th read is empty-ring check.
+        io.inner.read_overrides.extend([
+            (MSGQ_HEAD, Ok(head)),
+            (MSGQ_HEAD, Ok(head)),
+            (MSGQ_HEAD, Ok(head)),
+            (MSGQ_HEAD, Ok(bad_head)),
+        ]);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+        assert_eq!(
+            io.inner.registers[&MSGQ_TAIL],
+            io.inner.registers[&MSGQ_HEAD]
+        );
+        assert_eq!(io.events.len(), 18);
+    }
+
+    // Out-of-range tail, discordant second MSGQ_TAIL, or invalid/empty MSGQ_HEAD refuses cleanly.
+    for overrides in [
+        vec![(MSGQ_HEAD, Ok(ELEMENTS)), (MSGQ_TAIL, Ok(ELEMENTS))],
+        vec![(MSGQ_TAIL, Ok(u32::MAX))],
+        vec![(MSGQ_TAIL, Ok(1)), (MSGQ_TAIL, Ok(5))],
+        vec![(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(ELEMENTS))],
+        vec![(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(1))],
+        vec![
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(u32::MAX)),
+        ],
+    ] {
+        let (model, mut transport) = ready();
+        let mut io = EventModel::new(model);
+        push_event(&mut io.inner, 1);
+        let tail = io.inner.registers[&MSGQ_TAIL];
+        io.inner.read_overrides.extend(overrides);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+        assert_eq!(io.inner.registers[&MSGQ_TAIL], tail);
+        assert_eq!(io.events.len(), 0);
+    }
+
+    // Advancing MSGQ_HEAD (2, 3, 4) across the three reads with a stable tail succeeds.
+    let (model, mut transport) = ready();
+    let mut io = EventModel::new(model);
+    for num in 1..=3u16 {
+        push_event(&mut io.inner, num);
+    }
+    io.inner
+        .read_overrides
+        .extend([(MSGQ_HEAD, Ok(2)), (MSGQ_HEAD, Ok(3)), (MSGQ_HEAD, Ok(4))]);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert_eq!(io.inner.registers[&MSGQ_TAIL], 4);
+    assert_eq!(io.events.len(), 3);
+}
+
+#[test]
+fn failed_third_head_read_or_tail_store_preserves_sequence_bookkeeping() {
+    for (fault, want) in [
+        (Some(Ok(u32::MAX)), INVALID_STATE),
+        (Some(Err(NvStatus(0x999))), NvStatus(0x999)),
+        (None, NvStatus(0x999)),
+    ] {
+        let (mut model, mut transport) = ready();
+        model.replies.push((1, 1, 1, 0, 0, 0, 4));
+        if let Some(third_head) = fault {
+            model.read_overrides.extend([
+                (MSGQ_HEAD, Ok(2)),
+                (MSGQ_HEAD, Ok(2)),
+                (MSGQ_HEAD, third_head),
+            ]);
+        } else {
+            model.fail_tail_write = true;
+        }
+        let mut rpc = [0u8; 0x18];
+        rpc[1] = pmu_volt::UNIT_VOLT;
+        rpc[2] = pmu_volt::FUNC_VOLT_SET_VOLTAGE;
+        assert_eq!(transport.execute(&mut model, &mut rpc), Err(want));
+        assert_eq!(model.registers[&MSGQ_TAIL], 1);
+        assert!(transport.has_unretired_voltage_set());
+        assert_eq!(
+            (transport.next_number, transport.irregular_messages),
+            (1, 0)
+        );
+
+        assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
+        assert_eq!(model.registers[&MSGQ_TAIL], 2);
+        assert!(!transport.has_unretired_voltage_set());
+        assert_eq!(
+            (transport.next_number, transport.irregular_messages),
+            (2, 0)
+        );
+    }
+
+    // An event with the wrong number: an empty queue at the third head, then a failed tail store
+    // for a rejected event, one longer than its size, and one that would be taken.
+    for (size, length, third_head, want) in [
+        (24, 20, 1, INVALID_STATE),
+        (24, 60, 2, NvStatus(0x999)),
+        (8, 20, 2, NvStatus(0x999)),
+        (24, 20, 2, NvStatus(0x999)),
+    ] {
+        let (mut model, mut transport) = ready();
+        enqueue_raw(
+            &mut model,
+            &message_element(0x13, size, length, 0x13, 1, 0, 0, 9, 0),
+        );
+        transport.irregular_messages = 5;
+        model.read_overrides.extend([
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(2)),
+            (MSGQ_HEAD, Ok(third_head)),
+        ]);
+        model.fail_tail_write = third_head == 2;
+        assert_eq!(transport.receive(&mut model, &mut []), Err(want));
+        assert_eq!(
+            (
+                transport.next_number,
+                transport.irregular_messages,
+                transport.execute_irregular,
+                transport.rejected_messages,
+                model.registers[&MSGQ_TAIL],
+            ),
+            (1, 5, false, 0, 1)
+        );
+    }
+}
+
+#[test]
+fn publish_rejects_a_discordant_occupied_or_out_of_range_command_head() {
+    for case in [0usize, 1, 2, 3] {
+        let (mut model, mut transport) = ready();
+        model.checks = vec![TIMEOUT.0, TIMEOUT.0];
+        let mut first = [0u8; 0x18];
+        first[1] = 0x18;
+        first[2] = 0x16;
+        let held = model.registers[&LPQ_HEAD];
+        assert_eq!(transport.execute(&mut model, &mut first), Ok(TIMEOUT));
+        let next = (held + 1) % ELEMENTS;
+        assert_eq!(model.registers[&LPQ_HEAD], next);
+        let original = model.element(held).to_vec();
+        match case {
+            0 => model.read_overrides.extend([
+                (LPQ_HEAD, Ok(next)),
+                (LPQ_HEAD, Ok(held)),
+                (LPQ_HEAD, Ok(next)),
+            ]), // second != index (isolated from third != index)
+            1 => model.read_overrides.extend([
+                (LPQ_HEAD, Ok(next)),
+                (LPQ_HEAD, Ok(next)),
+                (LPQ_HEAD, Ok(held)),
+            ]), // third != index
+            2 => model.read_overrides.extend([
+                (LPQ_HEAD, Ok(held)),
+                (LPQ_HEAD, Ok(held)),
+                (LPQ_HEAD, Ok(held)),
+            ]), // occupied
+            _ => model.read_overrides.extend([(LPQ_HEAD, Ok(ELEMENTS))]), // out-of-range
+        }
+        let mut second = [0u8; 0x18];
+        second[1] = 0x18;
+        second[2] = 0x17;
+        assert_eq!(
+            transport.execute(&mut model, &mut second),
+            Err(INVALID_STATE)
+        );
+        assert_eq!(model.element(held), original.as_slice());
+        assert_eq!(model.registers[&LPQ_HEAD], next);
+    }
+
+    // Three equal out-of-range HPQ_HEAD reads (ELEMENTS) isolate index >= ELEMENTS
+    // without aliasing a busy slot or panicking the model (without the bound, HPQ_OFFSET +
+    // 16 * COMMAND_ELEMENT lands on LPQ slot 0).
+    let (mut model, mut transport) = ready();
+    model.registers.insert(HPQ_HEAD, ELEMENTS);
+    model.checks = vec![TIMEOUT.0];
+    let low0 = model.element(0).to_vec();
+    let mut rpc = hshub_update();
+    assert_eq!(
+        transport.execute_on(&mut model, Queue::High, &mut rpc),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(model.element(0), low0.as_slice());
+    assert_eq!(model.registers[&HPQ_HEAD], ELEMENTS);
+}
+
+#[test]
+fn poll_keeps_completed_command_on_later_error_and_reports_falcon_halt() {
+    for (checks, pass) in [(vec![], 1), (vec![TIMEOUT.0], 2)] {
+        let (mut m, mut t) = ready();
+        (m.trailing, m.checks, m.replies) = (1, checks, vec![(pass, 1, 1, 0, 0, 0, 4)]);
+        assert_eq!(t.execute(&mut m, &mut hshub_update()), Ok(NvStatus::OK));
+        assert_eq!(t.settled_receive_error(), Some(NOT_SUPPORTED));
+        // A clean follow-up call resets the per-execution settled-receive error.
+        let tail = m.registers[&MSGQ_TAIL];
+        (m.trailing, m.passes, m.checks) = (0, 0, vec![]);
+        m.replies = vec![(1, tail, 1, 0, 0, 0, 4)];
+        assert_eq!(t.execute(&mut m, &mut hshub_update()), Ok(NvStatus::OK));
+        assert_eq!(t.settled_receive_error(), None);
+    }
+    // Gated path: a rejected trailing frame returns Ok(()), writes IRQSCLR, and re-raises via IRQSSET.
+    let (mut g, mut t) = EventModel::gated();
+    enqueue_raw(
+        &mut g.inner,
+        &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 1, 0),
+    );
+    enqueue_raw(
+        &mut g.inner,
+        &message_element(0x03, 49, 20, 0x03, 0, 0, 0, 2, 0),
+    );
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Ok(NvStatus::OK));
+    assert_eq!(g.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE]);
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!(t.settled_receive_error(), None);
+
+    // Gated path: non-halt trailing unit-0 error skips IRQSCLR and preserves the error without cancelling.
+    let (mut g, mut t) = EventModel::gated();
+    (g.inner.trailing, g.inner.replies) = (1, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(NOT_SUPPORTED));
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+
+    // Gated path: failed IRQSCLR after settlement preserves the error without cancelling.
+    let (mut g, mut t) = EventModel::gated();
+    (g.fail_irqsclr, g.inner.replies) = (true, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(INVALID_STATE));
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(g.irqstat, pmu_irq_service::BIT_MESSAGE);
+    assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+
+    // Gated path: mixed MESSAGE | HALT preserves the validated halt error over trailing unit-0.
+    let (mut g, mut t) = EventModel::gated();
+    (g.inner.trailing, g.inner.replies) = (1, vec![(1, 1, 1, 0, 0, 0, 4)]);
+    g.irqstat = pmu_irq_service::BIT_MESSAGE | pmu_irq_service::BIT_HALT;
+    g.halted_result = Err(INVALID_STATE);
+    assert_eq!(t.execute(&mut g, &mut hshub_update()), Err(INVALID_STATE));
+    assert_eq!(g.halted_calls, 1);
+    assert!(g.irqsclr_writes.is_empty());
+    assert_eq!(t.settled_receive_error(), None);
+    for checks in [vec![0, TIMEOUT.0], vec![TIMEOUT.0, TIMEOUT.0]] {
+        let (mut m, mut t) = ready();
+        let n = command_free(&t) / 0x40;
+        leave_unanswered(&mut m, &mut t, Queue::Low, n);
+        (m.passes, m.reply_sequence, m.checks) = (0, Some(1), checks);
+        m.replies = vec![(2, 1, 1, 0, 0, 0, 4), (3, 2, 2, 0, 0, 0, 4)];
+        m.read_overrides.push_back((LPQ_HEAD, Err(NvStatus(0x999))));
+        let out = t.execute_outcome(&mut m, &mut hshub_update());
+        assert_eq!((out.status, out.published), (Err(NvStatus(0x999)), false));
+    }
+    // Active reply settles first, then a late cancelled reply's retirement fails in the same pass:
+    // direct poll must propagate the retirement error without releasing retained voltage ownership.
+    for fail_late_retire in [true, false] {
+        let (mut m, mut t) = ready();
+        m.registers.insert(HPQ_HEAD, 0);
+        timeout_live_voltage(&mut m, &mut t);
+        assert!(t.has_unretired_voltage_set() && t.cancelled_mask == (1 << 1));
+        (m.passes, m.trailing, m.reply_sequence, m.checks) = (0, 1, Some(2), vec![TIMEOUT.0]);
+        m.replies = vec![(1, 1, 1, 0, 0, 0, 4)];
+        let late_slot = (MSGQ_OFFSET + 2 * MESSAGE_ELEMENT) as usize;
+        m.surface[late_slot..late_slot + MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&reply_message(1, (1, 2, 2, 0, 0, 0, 4)));
+        if fail_late_retire {
+            m.read_overrides.push_back((LPQ_HEAD, Err(NvStatus(0x999))));
+            assert_eq!(
+                t.execute_on(&mut m, Queue::High, &mut hshub_update()),
+                Err(NvStatus(0x999))
+            );
+            assert!(t.has_unretired_voltage_set());
+            assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+        } else {
+            assert_eq!(
+                t.execute_on(&mut m, Queue::High, &mut hshub_update()),
+                Ok(NvStatus::OK)
+            );
+            assert!(!t.has_unretired_voltage_set());
+            assert_eq!((t.cancelled_mask, t.settled_receive_error()), (0, None));
+        }
     }
 }

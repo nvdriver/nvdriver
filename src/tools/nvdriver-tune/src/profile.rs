@@ -294,6 +294,8 @@ impl GpuProfile {
                         Some(next) if self.is_gpc_allowed(next) => {
                             self.gpc_ndiv = next;
                             self.pending_sync_gpc = true;
+                            // A restore left by an earlier rung must not replace the recovered one.
+                            self.pending_restore_gpc = None;
                         }
                         _ => {
                             self.gpc_ndiv = 0;
@@ -649,12 +651,20 @@ impl ProfileStore {
     /// Records a durable reset cleanup target (canonicalizing BDF and hardware ID, deduplicating
     /// slots, and retaining ALL hardware IDs associated with a shared `(family, bdf)` slot).
     pub fn record_pending_reset(&mut self, family: GpuFamily, raw_bdf: &str, gpu_id: Option<&str>) {
+        Self::record_reset_target(&mut self.pending_reset_bdfs, family, raw_bdf, gpu_id);
+    }
+
+    pub(crate) fn record_reset_target(
+        targets: &mut Vec<PendingReset>,
+        family: GpuFamily,
+        raw_bdf: &str,
+        gpu_id: Option<&str>,
+    ) {
         let Some(bdf) = normalize_bdf(raw_bdf) else {
             return;
         };
         let clean_id = gpu_id.and_then(canonicalize_hardware_id);
-        if let Some(existing) = self
-            .pending_reset_bdfs
+        if let Some(existing) = targets
             .iter_mut()
             .find(|e| e.family == family && e.bdf == bdf)
         {
@@ -669,7 +679,7 @@ impl ProfileStore {
         if let Some(id) = clean_id {
             gpu_ids.push(id);
         }
-        self.pending_reset_bdfs.push(PendingReset {
+        targets.push(PendingReset {
             family,
             bdf,
             gpu_ids,
@@ -1301,9 +1311,17 @@ impl StateLock {
             .write(true)
             .truncate(false)
             .open(PathBuf::from(lock_os))?;
-        let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        loop {
+            // SAFETY: `file` is an open file descriptor owned by this function and `LOCK_EX` is a
+            // valid Linux `flock(2)` operation.
+            let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
         }
         Ok(Self { file })
     }
@@ -1311,6 +1329,8 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
+        // SAFETY: `self.file` remains an open descriptor until after `drop` returns and `LOCK_UN`
+        // is a valid Linux `flock(2)` operation.
         unsafe {
             let _ = sys::flock(self.file.as_raw_fd(), sys::LOCK_UN);
         }
@@ -1338,6 +1358,18 @@ mod tests {
             pci_device: 0x1db5,
             family: GpuFamily::Gv100,
         }
+    }
+
+    #[test]
+    fn crash_recovery_drops_the_restore_target_of_an_earlier_gpc_rung() {
+        let mut prof = GpuProfile::new_for_gpu(&sample_gpu());
+        prof.pending_restore_gpc = Some(RestoreTarget::Remove);
+        prof.testing_domain = ClockDomain::Gpc;
+        prof.testing_ndiv = 184;
+        assert!(prof.reconcile_crash_breadcrumb(false));
+        assert_eq!(prof.gpc_ndiv, 172);
+        assert!(prof.pending_sync_gpc);
+        assert_eq!(prof.pending_restore_gpc, None);
     }
 
     #[test]

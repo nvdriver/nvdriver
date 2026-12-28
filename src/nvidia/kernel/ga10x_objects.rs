@@ -13,6 +13,7 @@ use crate::dma::LinuxDma;
 use crate::ga10x::{is_ga10x_ambiguous_staged, Ga10xGpu};
 use crate::ga10x_gsp::{self, DmaBuf, EBUSY, EINVAL, ENOMEM, ENOSPC};
 use crate::kernel_vec::KernelVec;
+use nv_rs_core::gpu::channel_idle::Activity;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
 use nv_rs_core::uvm::channel_stop::{self, ChannelStop};
@@ -30,24 +31,36 @@ unsafe extern "C" {
     pub(crate) fn nv_rs_os_tgid() -> u32;
     fn nv_rs_current_comm(out: *mut u8, len: usize);
     fn nv_rs_os_cpu_clock(which: u32) -> u64;
+    fn nv_rs_channel_sample_schedule();
 }
 
 const CHIDS: usize = 2048;
 const MAX_CHAN: usize = CHIDS;
 // gpu_nice can track every channel and channel group of one GPU, so none of them is left without a policy.
-// A CUDA context takes 16 channels in 3 groups, so 256 groups are enough for 85 contexts.
+// A CUDA context takes 16 channels in 3 groups, and more while it starts: 512 groups are enough for the 128 contexts
+// that the channel IDs allow. NVIDIA's limit is GSP-RM's group IDs; past ours, the alloc fails as there
+// (`NV_ERR_NO_FREE_FIFOS`, `kfifoChidMgrAllocChannelGroupHwID_IMPL`).
 const MAX_TSG: usize = nv_rs_core::gpu_nice::MAX_TRACKED_TSGS;
 const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 // every channel of the GPU fits in UVM's fault-handler instance table (`uvm_r620`), so a registration is never refused
 // for want of an entry while its channels are live
 const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_ENTRIES);
 const MAX_SHARE: usize = 1024;
-const MAX_VAS: usize = 256;
+/// VA spaces of a GPU, the duplicates included. A Vulkan client holds three or so (its own and those its device
+/// duplicates); with 256, 96 concurrent clients on one GPU ran out and DUP_OBJECT answered `NO_MEMORY`, where stock
+/// has no such table. As many as channel-group shares.
+const MAX_VAS: usize = MAX_SHARE;
 const CHID_MIN: usize = 8;
-/// `sizeof(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS)` in R620+ (`nvos.h:2912-2923`):
-/// `internalFlags` sits at byte offset 28 (`+0x1c`), absent in 20-byte R580 / 28-byte R615 params.
-const TSG_ALLOC_PARAMS_620: usize = 32;
-const TSG_INTERNAL_FLAGS_OFFSET: usize = 28;
+/// Where `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` of `bytes` bytes has `internalFlags`: the last word of the struct of
+/// 615 (28 bytes) and of 620 and later (32 bytes, `reserved2` before it). 580's 20 bytes have none. The length is the
+/// release's own (`rmapi::abi::parameter_size`), not the client's; a longer block still has the word where 620 has it.
+const fn tsg_internal_flags(bytes: usize) -> Option<usize> {
+    match bytes {
+        0..28 => None,
+        28..32 => Some(24),
+        32.. => Some(28),
+    }
+}
 /// Counting hash buckets tracking channel-referenced memory handles (`userd_mem` / `err_mem`)
 /// so `channel_using_memory` rejects the 99.9% unattached allocations in O(1).
 const CHAN_MEM_BUCKETS: usize = 1024;
@@ -58,7 +71,6 @@ fn chan_mem_bucket(client: u32, memory: u32) -> usize {
     ((h ^ (h >> 11)) as usize) & (CHAN_MEM_BUCKETS - 1)
 }
 
-const ST_BUSY_RETRY: u32 = nv_rs_core::rmapi::status::BUSY_RETRY.0;
 const ST_INSERT_DUPLICATE_NAME: u32 = nv_rs_core::rmapi::status::INSERT_DUPLICATE_NAME.0;
 const ST_NO_MEMORY: u32 = 0x51;
 #[cfg(test)]
@@ -67,19 +79,42 @@ const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
 const ST_INVALID_CHANNEL: u32 = nv_rs_core::rmapi::status::INVALID_CHANNEL.0;
 const ST_INVALID_STATE: u32 = 0x40;
+const ST_NO_FREE_FIFOS: u32 = nv_rs_core::rmapi::status::NO_FREE_FIFOS.0;
 const ST_NOT_SUPPORTED: u32 = 0x56;
 pub(crate) const ST_OBJECT_NOT_FOUND: u32 = 0x57;
 const ST_OUT_OF_RANGE: u32 = 0x5b;
 
 /// Reserved high-VA region inside the 40-bit GR VA range (`960 GiB .. 1020 GiB`) for
 /// kernel-mapped GR context buffers (global buffers at `KERNEL_CTX_VA_START`, per-TSG buffers
-/// indexed by TSG slot at `KERNEL_CTX_TSG_VA_BASE`). Must stay within 40 bits because GR
+/// indexed by TSG slot from `KERNEL_CTX_TSG_VA_BASE`, [`tsg_ctx_va`]). Must stay within 40 bits because GR
 /// context-buffer registers truncate VAs to 40 bits, and stops below `0xff_0000_0000` so
 /// userspace (`libnvidia-eglcore.so`) can still reserve the top-of-40-bit guard page at
 /// `0x0000_00ff_ffff_0000`.
 pub(crate) const KERNEL_CTX_VA_START: u64 = 0x0000_00f0_0000_0000;
 pub(crate) const KERNEL_CTX_TSG_VA_BASE: u64 = 0x0000_00f1_0000_0000;
 pub(crate) const KERNEL_CTX_VA_END: u64 = 0x0000_00fe_ffff_ffff;
+/// The per-TSG context buffers of one TSG slot: three buffers 32 MiB apart.
+const TSG_CTX_VA_STRIDE: u64 = 0x0600_0000;
+/// TSG slots below this have their buffers between `KERNEL_CTX_TSG_VA_BASE` and the Falcon context VAs, the rest above
+/// those, from [`KERNEL_CTX_TSG_VA_HIGH`].
+const TSG_CTX_VA_LOW_SLOTS: usize = 256;
+const KERNEL_CTX_TSG_VA_HIGH: u64 = 0x0000_00f9_0000_0000;
+const _: () = assert!(KERNEL_CTX_TSG_VA_BASE + TSG_CTX_VA_LOW_SLOTS as u64 * TSG_CTX_VA_STRIDE <= FLCN_CTX_VA_BASE);
+const _: () = assert!(FLCN_CTX_VA_BASE + CHIDS as u64 * FLCN_CTX_VA_STRIDE <= KERNEL_CTX_TSG_VA_HIGH);
+const _: () = assert!(
+    KERNEL_CTX_TSG_VA_HIGH + (MAX_TSG - TSG_CTX_VA_LOW_SLOTS) as u64 * TSG_CTX_VA_STRIDE <= KERNEL_CTX_VA_END + 1
+);
+
+/// The kernel VA of per-TSG context buffer `id` (0, 1 or 2) of TSG slot `slot`. The slots of the first 256 keep the VAs
+/// they always had.
+const fn tsg_ctx_va(slot: usize, id: u16) -> u64 {
+    let base = if slot < TSG_CTX_VA_LOW_SLOTS {
+        KERNEL_CTX_TSG_VA_BASE + slot as u64 * TSG_CTX_VA_STRIDE
+    } else {
+        KERNEL_CTX_TSG_VA_HIGH + (slot - TSG_CTX_VA_LOW_SLOTS) as u64 * TSG_CTX_VA_STRIDE
+    };
+    base + id as u64 * (TSG_CTX_VA_STRIDE / 3)
+}
 
 #[derive(Clone, Copy)]
 struct Tsg {
@@ -115,6 +150,11 @@ fn promotion_may_own_backing(reply: Result<u32, (i32, bool)>) -> bool {
 }
 
 impl Tsg {
+    fn is_empty(&self) -> bool {
+        self.handle == 0 && self.ctx_map_root == 0
+    }
+
+    /// Keeps the GR context buffers on the group because the GPU may still reach them (stock divergence SD-91).
     fn retain_gr_backing(
         &mut self,
         pages: [u64; 3],
@@ -128,6 +168,24 @@ impl Tsg {
         self.ctx_map_root = root;
         self.ctx_map_va = va;
         self.ctx_map_len = len;
+    }
+
+    fn clear_gr_backing(&mut self) {
+        self.clear_gr_mapping();
+        for k in 0..3 {
+            // Avoid LLVM lowering zeroing loops in kernel-object code to a `memset` libcall.
+            self.ctx[k] = core::hint::black_box(0);
+            self.ctx_size[k] = core::hint::black_box(0);
+        }
+    }
+
+    /// Forgets where the GR context buffers are mapped; the group keeps the buffers.
+    fn clear_gr_mapping(&mut self) {
+        self.ctx_map_root = 0;
+        for k in 0..3 {
+            self.ctx_map_va[k] = core::hint::black_box(0);
+            self.ctx_map_len[k] = core::hint::black_box(0);
+        }
     }
 }
 
@@ -153,6 +211,9 @@ struct Chan {
     own_mthd_size: u32,
     /// Kernel-allocated Falcon engine context buffer for NVDEC/NVENC/NVJPG/OFA (`kflcnAllocContext`).
     flcn_ctx_pa: u64,
+    /// Root it is mapped in (0: not mapped, or the root has retired and the mapping went with it).
+    flcn_ctx_root: u64,
+    /// GPU VA it was mapped at (0: never mapped). It outlasts the root: a repeated promotion names it again.
     flcn_ctx_va: u64,
     flcn_ctx_size: u64,
     flcn_ctx_promoted: bool,
@@ -170,6 +231,8 @@ struct Chan {
     /// The client's memory objects GSP-RM has the addresses of: USERD (`hUserdMemory[0]`) and the error notifier
     /// (`hObjectError` backing memory, 0 = none). The channel goes before either of them (`channel_using_memory`).
     userd_pa: u64,
+    /// `userd_pa` is in video memory, not a system address.
+    userd_vram: bool,
     userd_mem: u32,
     err_mem: u32,
     /// Original `NV01_CONTEXT_DMA` (`0x0002`) handle and monotonic `gpu::Table` entry identity
@@ -184,6 +247,13 @@ struct Chan {
     /// The `ProcessID` the channel was allocated with (`KernelChannel::ProcessID`) and that process's name then: the
     /// process its Xid lines name.
     process: ChannelProcess,
+    /// Live UVM retains of this channel (the GSP counterpart of the RMAPI
+    /// table's `uvm_pin`): while non-zero, `chan_release` defers freeing the
+    /// instance block and ChID so the address published to UVM cannot dangle.
+    uvm_retain_count: u32,
+    /// A free arrived while `uvm_retain_count` was non-zero; the release
+    /// completes when the last retain is unpinned.
+    free_deferred: bool,
     /// True once the host mirror was dropped after an unconfirmed GSP-RM free: firmware-owned
     /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
@@ -195,6 +265,10 @@ struct Chan {
     /// (VEID) `subctx`, the share's id (`pKernelCtxShareApi->pShareData->subctxId`).
     in_subctx: bool,
     subctx: u32,
+    activity: Activity,
+    /// `NVOS04_FLAGS_GROUP_CHANNEL_RUNQUEUE` (bit 4) of the allocation flags (`KernelChannel::runqueue`,
+    /// `kernel_channel.c:227`): which of its engine's PBDMAs the channel runs on.
+    runqueue: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -249,6 +323,16 @@ impl Vas {
     }
 }
 
+/// The GR context buffers of one released TSG, or the Falcon context buffer of one channel, whose unmap or TLB
+/// invalidation failed, so the GPU may still reach them through `root` (stock divergence SD-91). `root == 0`: a free
+/// slot.
+#[derive(Clone, Copy)]
+struct UnretiredGrBacking {
+    root: u64,
+    pages: [u64; 3],
+    sizes: [u64; 3],
+}
+
 /// The kernel-side object tables of one GA10x GPU. Valid all-zero.
 pub(crate) struct Objects {
     tsg: [Tsg; MAX_TSG],
@@ -275,6 +359,9 @@ pub(crate) struct Objects {
     /// Defensive fallback set only if kernel-heap growth fails when quarantining a root;
     /// forces global TLB invalidation on retry.
     unretired_vas_oom: bool,
+    /// GR and Falcon context buffers whose unmap or TLB invalidation failed; reclaimed inside `retire_vas(root)` right
+    /// before the root they are mapped in is freed for reuse, or during `release_all` at stop (stock divergence SD-91).
+    unretired_gr_backing: KernelVec<UnretiredGrBacking>,
     chids: [u64; CHIDS / 64],
     next_chan_seq: u64,
     /// Cached `NV2080_CTRL_CMD_GPU_GET_CONSTRUCTED_FALCON_INFO` (`engDesc`, `ctxBufferSize`).
@@ -294,9 +381,35 @@ impl Objects {
     }
 
     fn shrink_tsg_end(&mut self) {
-        while self.tsg_end > 0 && self.tsg[self.tsg_end - 1].handle == 0 {
+        while self.tsg_end > 0 && self.tsg[self.tsg_end - 1].is_empty() {
             self.tsg_end -= 1;
         }
+    }
+
+    fn free_tsg_slot(&self) -> Option<usize> {
+        self.tsg.iter().position(Tsg::is_empty)
+    }
+
+    fn reserve_unretired_gr_backing_slot(&mut self) -> bool {
+        let active_unretired = self
+            .unretired_gr_backing
+            .iter()
+            .filter(|e| e.root != 0)
+            .count();
+        let live_mapped_tsgs = self
+            .active_tsgs()
+            .iter()
+            .filter(|t| t.handle != 0 && t.ctx_map_root != 0)
+            .count();
+        let mapped_falcons = self.active_channels().iter().filter(|c| c.flcn_ctx_root != 0).count();
+        let Some(needed) = active_unretired
+            .checked_add(live_mapped_tsgs)
+            .and_then(|n| n.checked_add(mapped_falcons))
+            .and_then(|n| n.checked_add(1))
+        else {
+            return false;
+        };
+        self.unretired_gr_backing.reserve_total(needed)
     }
 
     fn active_channels(&self) -> &[Chan] {
@@ -376,10 +489,13 @@ impl Objects {
         if !self.chan_mem_may_exist(client, memory) {
             return None;
         }
+        // Free-deferred slots are not users: their handles may already name a replacement channel, and
+        // freeing this memory must not free that channel.
         self.active_channels()
             .iter()
             .find(|c| {
                 c.handle != 0
+                    && !c.free_deferred
                     && c.client == client
                     && (c.userd_mem == memory || c.err_mem == memory)
             })
@@ -429,9 +545,14 @@ impl Objects {
     }
 
     fn channel_slot(&self, client: u32, handle: u32) -> Option<usize> {
+        // A free-deferred slot keeps its client/handle for its registration in
+        // UVM's instance table (`channel_gone_registration`), but it is
+        // already retired: skipping it here lets a reused handle allocate while the
+        // deferred release waits for the last unpin, and keeps the pending-release
+        // and obj_free lookups from matching the deferred slot first.
         self.active_channels()
             .iter()
-            .position(|c| c.handle != 0 && c.client == client && c.handle == handle)
+            .position(|c| c.handle != 0 && !c.free_deferred && c.client == client && c.handle == handle)
     }
 
     fn chan(&self, client: u32, handle: u32) -> Option<usize> {
@@ -546,6 +667,13 @@ impl Objects {
         self.note_chan_used(slot);
     }
 
+    /// A seeded channel's engine (`NV2080_ENGINE_TYPE`) and runqueue.
+    #[cfg(test)]
+    pub(crate) fn test_seed_chan_engine(&mut self, slot: usize, engine: u32, runqueue: u32) {
+        self.chan[slot].engine = engine;
+        self.chan[slot].runqueue = runqueue;
+    }
+
     #[cfg(test)]
     pub(crate) fn test_count_chan(&self, client: u32, handle: u32) -> usize {
         self.chan
@@ -566,11 +694,21 @@ impl Objects {
 // ---- system memory for GPU objects (method buffers, the FECS event buffer) ----
 
 const POOL_CHUNK: u64 = 0x20_0000;
-const POOL_CHUNKS: usize = 16;
+/// Up to 96 MiB. Each channel group takes two fault method buffers here (GSP-RM's CE method buffer size each): with
+/// 16 chunks (32 MiB), some of 128 concurrent Vulkan clients' groups on an RTX 3060 were refused with
+/// `NV_ERR_NO_MEMORY`, where stock allocates each buffer on its own. The chunks share the pool's DMA context, which
+/// holds [`DMA_SLOTS`] allocations, with the direct buffers (`alloc_dma_buf`: the memory manager's pool, the GR global
+/// buffers, the scrub ring), so [`DMA_SLOTS_DIRECT`] slots stay theirs.
+const POOL_CHUNKS: usize = DMA_SLOTS - DMA_SLOTS_DIRECT;
+/// `NV_RS_DMA_SLOTS` in `kernel-open/nvidia/dma_adapter.c`.
+const DMA_SLOTS: usize = 64;
+/// Slots of the pool's DMA context left to direct buffers: eight are in use (one memory-manager pool, six GR global
+/// buffers, one scrub ring).
+const DMA_SLOTS_DIRECT: usize = 16;
 const POOL_PAGES: usize = (POOL_CHUNK >> 12) as usize;
 
-/// Coherent system memory handed to GSP-RM for objects: 2 MiB chunks (one DMA context, allocated as needed), 4 KiB
-/// pages, first fit. Valid all-zero.
+/// Coherent system memory handed to GSP-RM for objects: 2 MiB chunks (one DMA context, allocated as needed and kept
+/// until the pool closes, after the firmware has stopped), 4 KiB pages, first fit. Valid all-zero.
 pub(crate) struct SysPool {
     pci: *mut c_void,
     dma: LinuxDma,
@@ -1005,6 +1143,16 @@ pub(crate) fn has_vas_root(g: &Ga10xGpu, root: u64) -> bool {
             .any(|v| v.is_live() && v.root == root)
 }
 
+/// Returns `true` while any VA-space entry, live or retained, still holds `root`. The release of the last one
+/// retires or quarantines it ([`vas_release`]).
+fn vas_root_held(g: &Ga10xGpu, root: u64) -> bool {
+    root != 0
+        && g.objs
+            .active_vas()
+            .iter()
+            .any(|v| v.handle != 0 && v.root == root)
+}
+
 /// Returns `true` if `root` is a live or still-unretired kernel-managed VA-space PD3 root
 /// belonging to `space_id` (or any live VA space when `space_id == 0`).
 pub(crate) fn has_vas_root_for_space(g: &Ga10xGpu, root: u64, space_id: u64) -> bool {
@@ -1050,6 +1198,28 @@ pub(crate) fn has_any_device_default_vas(g: &Ga10xGpu) -> bool {
         .any(|v| v.handle != 0 && v.root != 0 && v.gsp_handle != v.handle)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_TLB_INVAL_OK: core::cell::Cell<Option<bool>> = const { core::cell::Cell::new(None) };
+    static TEST_TLB_INVAL_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_test_tlb_inval_override() -> Option<bool> {
+    let ok = TEST_TLB_INVAL_OK.with(|c| c.get())?;
+    TEST_TLB_INVAL_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+    Some(ok)
+}
+
+#[inline(never)]
+fn flush_and_invalidate_tlb(g: &mut Ga10xGpu, root: u64) -> bool {
+    #[cfg(test)]
+    if let Some(ok) = take_test_tlb_inval_override() {
+        return ok;
+    }
+    g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok()
+}
+
 /// Retries FB flush + TLB invalidation for a quarantined `(root, space_id)` whose `vas_release`
 /// invalidation previously failed. Returns `None` if not quarantined, `Some(true)` once retired
 /// (and its page tables freed), or `Some(false)` if invalidation failed again.
@@ -1060,7 +1230,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if g.fb_flush().is_err() || g.mem.tlb_invalidate(inv_root).is_err() {
+    if !flush_and_invalidate_tlb(g, inv_root) {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -1180,7 +1350,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
         return Ok((0, v.gsp_handle));
     }
     // Reconcile any retained failed default-VA child associated with this `device` before
-    // reserving another slot so repeated failures cannot accumulate in the shared 256-entry
+    // reserving another slot so repeated failures cannot accumulate in the shared `MAX_VAS`-entry
     // table.
     reconcile_retained_vas_inner(g, client, device, true)?;
     let slot = g.objs.free_vas_slot().ok_or(ENOSPC)?;
@@ -1272,44 +1442,23 @@ pub(crate) fn ensure_device_vas_kernel_side(
     }
 }
 
-/// Frees the tables of the kernel-managed space with root `root` (`free_tree`).
+/// Frees the tables of the kernel-managed space with root `root` from the list [`Ga10xMem`] keeps of them, without a
+/// page-table read. Every root comes from `vas_server_pdes`, which returns none without its list.
+///
+/// [`Ga10xMem`]: crate::ga10x_mem::Ga10xMem
 fn free_space(g: &mut Ga10xGpu, root: u64) {
-    let level = if g.mem.v3 { 4 } else { 3 };
-    free_tree(g, root, level);
+    if !g.mem.free_tracked_vas_pages(root) {
+        ga10x_gsp::error(
+            g.mem.regs.0,
+            b"no table list for a kernel-managed VA space, its tables stay allocated (root)\0",
+            root,
+            0,
+            0,
+            0,
+        );
+    }
 }
 
-/// Frees a kernel-managed space's tables: every directory and page table reached from `table` that is in the
-/// kernel-side area (GSP-RM's own tables below its reserved range are not ours and stay). `level`: 4 = PD4 (the root
-/// in MMU format version 3) .. 0 = PD0.
-#[inline(never)]
-fn free_tree(g: &mut Ga10xGpu, table: u64, level: u32) {
-    if table < g.mem.int_floor || table >= g.mem.int_top {
-        return;
-    }
-    let (entries, stride) = match level {
-        4 => (2u64, 8u64),
-        3 if !g.mem.v3 => (4, 8),
-        1..=3 => (512, 8),
-        0 => (256, 16),
-        _ => (0, 0),
-    };
-    for i in 0..entries {
-        let off = i * stride;
-        // PD0: the small-page table pointer is the upper half; the lower half is a big-page table or a 2 MiB PTE
-        let halves: &[u64] = if level == 0 { &[0, 8] } else { &[0] };
-        for &h in halves {
-            let Some(child) = g.mem.pde_target(g.mem.rd64(table + off + h)) else {
-                continue; // a PTE, or nothing
-            };
-            if level > 0 {
-                free_tree(g, child, level - 1);
-            } else if child >= g.mem.int_floor && child < g.mem.int_top {
-                g.mem.free(child, 0x1000);
-            }
-        }
-    }
-    g.mem.free(table, 0x1000);
-}
 #[inline(never)]
 pub(crate) fn vas_dup(
     g: &mut Ga10xGpu,
@@ -1348,8 +1497,90 @@ pub(crate) fn vas_dup(
     Ok(())
 }
 
+/// Keeps the GR context buffers of a released TSG, or a channel's Falcon context buffer, until `root` retires. Stock
+/// frees them although the unmap or the TLB invalidation failed (stock divergence SD-91). `false`: no room, the caller
+/// leaves GR buffers on the dead TSG slot.
 #[inline(never)]
+fn record_unretired_gr_backing(
+    g: &mut Ga10xGpu,
+    root: u64,
+    pages: [u64; 3],
+    sizes: [u64; 3],
+) -> bool {
+    if root == 0 || pages.iter().zip(sizes).all(|(&p, s)| p == 0 || s == 0) {
+        return true;
+    }
+    // `retire_vas(root)` frees these buffers after a confirmed TLB invalidation and before `root` can be recycled.
+    // A root that no VA-space entry holds any more (`keep_kernel_vas`) is not retired: its buffers wait for
+    // `release_all`.
+    let entry = UnretiredGrBacking { root, pages, sizes };
+    for slot in g.objs.unretired_gr_backing.iter_mut() {
+        if slot.root == 0 {
+            *slot = entry;
+            return true;
+        }
+    }
+    g.objs.unretired_gr_backing.push(entry).is_some()
+}
+
+/// Frees the context buffers kept for `root` (0: for every root), see stock divergence SD-91.
+#[inline(never)]
+fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
+    let n = g.objs.unretired_gr_backing.len();
+    let mut remaining = false;
+    for i in 0..n {
+        let entry = g.objs.unretired_gr_backing.as_slice()[i];
+        if entry.root == 0 {
+            continue;
+        }
+        if root == 0 || entry.root == root {
+            g.objs.unretired_gr_backing.as_mut_slice()[i].root = 0;
+            release_gr_pages(g, entry.pages, entry.sizes, true);
+        } else {
+            remaining = true;
+        }
+    }
+    if !remaining {
+        g.objs.unretired_gr_backing.clear();
+    }
+    // Dead TSG slots (`handle == 0`) kept their unreclaimed GR backing when `unretired_gr_backing` could not grow:
+    // it goes now. A live TSG can outlive the VA space too: freeing the space destroys the groups in it, but their
+    // handles, and so their slots, stay until the client frees them. It keeps its buffers and loses the mapping,
+    // which goes with the root's tables; `tsg_release` must not walk them once they belong to someone else.
+    let mut drained_dead_tsg = false;
+    let tsg_end = g.objs.tsg_end;
+    for i in 0..tsg_end {
+        let t = g.objs.tsg[i];
+        if t.ctx_map_root == 0 || (root != 0 && t.ctx_map_root != root) {
+            continue;
+        }
+        if t.handle != 0 {
+            g.objs.tsg[i].clear_gr_mapping();
+        } else {
+            g.objs.tsg[i].clear_gr_backing();
+            release_gr_pages(g, t.ctx, t.ctx_size, true);
+            drained_dead_tsg = true;
+        }
+    }
+    if drained_dead_tsg {
+        g.objs.shrink_tsg_end();
+    }
+    // A live channel keeps its Falcon context buffer and loses the mapping, as a live TSG does.
+    let chan_end = g.objs.chan_end;
+    for c in &mut g.objs.chan[..chan_end] {
+        if root == 0 || c.flcn_ctx_root == root {
+            c.flcn_ctx_root = 0;
+        }
+    }
+}
+
+/// The TLB invalidate of `root` completed: nothing walks it any more.
 fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
+    // RM DMA mappings still in it go with it: their own unmaps come later and find the VA space gone.
+    if g.mem.cached_sysmem {
+        g.invalidate_l2_after_unmap();
+    }
+    drain_unretired_gr_backing_for_root(g, root);
     free_space(g, root);
     if space_id != 0 {
         let slot = g.objs.next_retired_vas;
@@ -1365,18 +1596,12 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
     let space_id = g.objs.vas[i].space_id;
     g.objs.vas[i] = Vas::EMPTY;
     g.objs.shrink_vas_end();
-    if root != 0
-        && !g
-            .objs
-            .active_vas()
-            .iter()
-            .any(|v| v.handle != 0 && v.root == root)
-    {
+    if root != 0 && !vas_root_held(g, root) {
         g.mem.invalidate_pd0_cache_root(root);
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
         // stale PTEs in a reused root page.
-        if g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok() {
+        if flush_and_invalidate_tlb(g, root) {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -1446,11 +1671,70 @@ pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 }
 
 // ---- channel groups, context shares, channels ----
+/// An instance block's aperture as `channel_alloc` placed it (system memory on a ZERO_FB GPU): a fault packet names it
+/// with its address (`uvm_parent_gpu_fault_entry_to_va_space` matches both).
+fn inst_aperture(g: &Ga10xGpu) -> nv_rs_core::uvm::r620_faults::Aperture {
+    if g.mem.zero_fb {
+        nv_rs_core::uvm::r620_faults::Aperture::Sys
+    } else {
+        nv_rs_core::uvm::r620_faults::Aperture::Vid
+    }
+}
+
+/// Unmaps the first `len` bytes of the Falcon context buffer `pages` at `va` in `root` (0: it is not mapped). Returns
+/// the pages for the caller to free: none when the unmap or the TLB invalidation failed, then they wait for `root` to
+/// retire, in the slot reserved before they were mapped (stock divergence SD-91).
+#[inline(never)]
+fn unmap_falcon(g: &mut Ga10xGpu, root: u64, va: u64, len: u64, pages: (u64, u64)) -> (u64, u64) {
+    if root == 0 || unmap_ctx_bufs(g, root, &[va], &[len], root) {
+        return pages;
+    }
+    let _ = record_unretired_gr_backing(g, root, [pages.0, 0, 0], [pages.1, 0, 0]);
+    (0, 0)
+}
+
+/// Unmaps the Falcon context of slot `i` and takes it out of the slot. Returns its pages for the caller to retire.
+/// The slot has the root it is mapped in: the VA-space handle may be gone or name another space by now.
+#[inline(never)]
+fn chan_take_falcon(g: &mut Ga10xGpu, i: usize) -> (u64, u64) {
+    let c = &mut g.objs.chan[i];
+    let (root, va) = (c.flcn_ctx_root, c.flcn_ctx_va);
+    let falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
+    c.flcn_ctx_pa = 0;
+    c.flcn_ctx_root = 0;
+    c.flcn_ctx_va = 0;
+    c.flcn_ctx_size = 0;
+    c.flcn_ctx_promoted = false;
+    unmap_falcon(g, root, va, falcon.1, falcon)
+}
+
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
+    if g.objs.chan[i].uvm_retain_count > 0 {
+        // UVM still retains this channel and holds its instance address:
+        // defer freeing the instance block and ChID until the last
+        // retained channel is released (`unpin_retained_channel`).
+        g.objs.chan[i].free_deferred = true;
+        g.objs.chan[i].host_retired = true;
+        // No lookup finds the channel from here on: the queued RCs lose it now, as at a release that is not deferred
+        let c = g.objs.chan[i];
+        queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
+        // The Falcon context goes now: the VA space it is mapped in can be freed before UVM's last release.
+        let falcon = chan_take_falcon(g, i);
+        g.mem.retire_channel_pages(&[falcon]);
+        return;
+    }
     let c = g.objs.chan[i];
-    // out of UVM's instance table before the instance block can be another channel's
-    crate::uvm_r620::channel_gone(g, (u64::from(c.client) << 32) | u64::from(c.handle));
+    // Out of UVM's instance table before the instance block can be another channel's, by this slot's
+    // own registration identity: a deferred release can complete after a newer channel reused these
+    // handles, and token-only removal would delete the newer channel's entry instead.
+    let aperture = inst_aperture(g);
+    crate::uvm_r620::channel_gone_registration(
+        g,
+        (u64::from(c.client) << 32) | u64::from(c.handle),
+        aperture,
+        c.inst,
+    );
     g.xid_channel_freed(c.chid, c.process);
     // an RC still queued for this channel keeps what its handler needs of it and names no channel any more
     queued_rcs_lose_channel(g, c.chid, c.inst, c.alloc_seq, gone_channel(&c));
@@ -1458,15 +1742,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     if c.own_mthd != 0 && c.own_mthd_size != 0 {
         g.sys.free(c.own_mthd, u64::from(c.own_mthd_size));
     }
-    let mut falcon = (c.flcn_ctx_pa, c.flcn_ctx_size);
-    if c.flcn_ctx_va != 0 {
-        let root = vas_root(g, c.client, c.vas).unwrap_or(0);
-        if !unmap_ctx_bufs(g, root, &[c.flcn_ctx_va], &[falcon.1], root) {
-            // Keep the bitmap reservation until stop if translation retirement failed.
-            falcon = (0, 0);
-        }
-    }
-    let pages = [(c.inst, 0x1000), falcon];
+    let pages = [(c.inst, 0x1000), chan_take_falcon(g, i)];
     let old_client = c.client;
     let old_userd_mem = c.userd_mem;
     let old_err_mem = c.err_mem;
@@ -1480,10 +1756,6 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.vas = 0;
     c.own_mthd = 0;
     c.own_mthd_size = 0;
-    c.flcn_ctx_pa = 0;
-    c.flcn_ctx_va = 0;
-    c.flcn_ctx_size = 0;
-    c.flcn_ctx_promoted = false;
     c.err = 0;
     c.err_off = 0;
     c.err_vram = false;
@@ -1491,9 +1763,12 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_size = 0;
     c.notif_index = 0;
     c.userd_pa = 0;
+    c.userd_vram = false;
     c.alloc_seq = 0;
     c.privileged = false;
     c.host_retired = false;
+    c.uvm_retain_count = 0;
+    c.free_deferred = false;
     c.alloc_pending = false;
     c.userd_mem = 0;
     c.err_mem = 0;
@@ -1502,6 +1777,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.err_ctxdma_id = 0;
     c.in_subctx = false;
     c.subctx = 0;
+    c.runqueue = 0;
     g.objs.chan_mem_remove(old_client, old_userd_mem);
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
@@ -1512,25 +1788,33 @@ fn unmap_ctx_bufs(
     g: &mut Ga10xGpu, root: u64, vas: &[u64], lens: &[u64], invalidate_pdb: u64,
 ) -> bool {
     let mut any = false;
+    let mut unmap_ok = true;
     for (&va, &len) in vas.iter().zip(lens) {
         if va == 0 || len == 0 {
             continue;
         }
         if root == 0 {
-            return false;
+            unmap_ok = false;
+            break;
         }
         any = true;
-        let mut off = 0u64;
-        while off < len {
-            g.mem.unmap4k(root, va + off);
-            off += 0x1000;
+        let page_off = va & 0xfff;
+        let page_va = va & !0xfff;
+        let pages_n = page_off.saturating_add(len).div_ceil(0x1000);
+        if g.mem.unmap4k_range(root, page_va, pages_n).is_err() {
+            unmap_ok = false;
         }
     }
-    !any || g.mem.tlb_invalidate(invalidate_pdb).is_ok()
+    if !any {
+        return unmap_ok;
+    }
+    let invalidated = flush_and_invalidate_tlb(g, invalidate_pdb);
+    g.settle_unmaps(invalidate_pdb, invalidated);
+    unmap_ok && invalidated
 }
 
-// Only unpublished backing can bypass eviction. Failed invalidations leave
-// the allocation reserved until pool teardown, even on a definite rejection.
+// Only unpublished backing can bypass eviction. Pages whose invalidation
+// failed do not come here, even on a definite rejection: they stay reserved.
 #[inline(never)]
 fn release_ctx_pages(
     g: &mut Ga10xGpu, pages: &[(u64, u64)], published: bool,
@@ -1544,13 +1828,23 @@ fn release_ctx_pages(
     }
 }
 
+/// [`release_ctx_pages`] for the three GR context buffers of a TSG. By value: a reference into a caller's copy of the
+/// whole slot would make that copy a `memcpy` call, which the kernel object must not have.
+#[inline(never)]
+fn release_gr_pages(g: &mut Ga10xGpu, pa: [u64; 3], sizes: [u64; 3], published: bool) {
+    release_ctx_pages(g, &[(pa[0], sizes[0]), (pa[1], sizes[1]), (pa[2], sizes[2])], published);
+}
+
 #[inline(never)]
 fn release_gr_backing(
     g: &mut Ga10xGpu, pa: &[u64; 3], sizes: &[u64; 3], root: u64,
     va: &[u64; 3], len: &[u64; 3], published: bool,
-) {
+) -> bool {
     if unmap_ctx_bufs(g, root, va, len, 0) {
-        release_ctx_pages(g, &[(pa[0], sizes[0]), (pa[1], sizes[1]), (pa[2], sizes[2])], published);
+        release_gr_pages(g, *pa, *sizes, published);
+        true
+    } else {
+        false
     }
 }
 
@@ -1565,25 +1859,26 @@ fn tsg_release(g: &mut Ga10xGpu, i: usize) {
     let ctx_map_len = g.objs.tsg[i].ctx_map_len;
     g.sys.free(m0, mthd_size);
     g.sys.free(m1, mthd_size);
-    release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true);
-    let t = &mut g.objs.tsg[i];
-    t.handle = 0;
-    t.client = 0;
-    t.implicit = false;
-    t.privileged = false;
-    t.ctx_promoted = false;
-    t.ctx_map_root = 0;
-    t.subctx = 0;
-    t.h_error = 0;
-    for k in 0..3 {
-        t.ctx[k] = core::hint::black_box(0);
-        t.ctx_size[k] = core::hint::black_box(0);
-        t.ctx_map_va[k] = core::hint::black_box(0);
-        t.ctx_map_len[k] = core::hint::black_box(0);
+    {
+        let t = &mut g.objs.tsg[i];
+        t.handle = 0;
+        t.client = 0;
+        t.implicit = false;
+        t.privileged = false;
+        t.ctx_promoted = false;
+        t.subctx = 0;
+        t.h_error = 0;
+        t.mthd_size = 0;
+        t.mthd[0] = core::hint::black_box(0);
+        t.mthd[1] = core::hint::black_box(0);
     }
-    t.mthd[0] = core::hint::black_box(0);
-    t.mthd[1] = core::hint::black_box(0);
-    g.objs.shrink_tsg_end();
+    let backing_transferred =
+        release_gr_backing(g, &ctx, &ctx_size, ctx_map_root, &ctx_map_va, &ctx_map_len, true)
+            || record_unretired_gr_backing(g, ctx_map_root, ctx, ctx_size);
+    if backing_transferred {
+        g.objs.tsg[i].clear_gr_backing();
+        g.objs.shrink_tsg_end();
+    }
 }
 #[inline(never)]
 fn share_release(g: &mut Ga10xGpu, i: usize) {
@@ -1634,12 +1929,9 @@ pub(crate) fn tsg_alloc(
     if g.objs.tsg(client, object).is_some() {
         return Ok(ST_INSERT_DUPLICATE_NAME);
     }
-    let slot = g
-        .objs
-        .tsg
-        .iter()
-        .position(|t| t.handle == 0)
-        .ok_or(ENOSPC)?;
+    let Some(slot) = g.objs.free_tsg_slot() else {
+        return Ok(ST_NO_FREE_FIFOS);
+    };
     let size = match g.ce_mthd_buf_size_status()? {
         Ok(sz) => sz,
         Err(st) => {
@@ -1663,11 +1955,11 @@ pub(crate) fn tsg_alloc(
         let _ = fw::wr32(params, 0, 0);
         let _ = fw::wr32(params, 4, 0);
     }
-    // Stock `kchangrpapiConstruct` (ogkm-620.73.04 `kernel_channel_group_api.c:124-125`) clears
-    // `internalFlags` (+28 in the 32-byte R620 struct) on every client call so userspace cannot
-    // forge `TSG_ID_VALID` or `GSP_OWNED`, letting GSP-RM assign a free `grpID` from its own pool.
-    if params.len() >= TSG_ALLOC_PARAMS_620 {
-        let _ = fw::wr32(params, TSG_INTERNAL_FLAGS_OFFSET, 0);
+    // Stock `kchangrpapiConstruct` (ogkm 615.71.09 and 620.73.04 `kernel_channel_group_api.c:124-125`) clears
+    // `internalFlags` on every client call so userspace cannot forge `TSG_ID_VALID` or `GSP_OWNED`, letting
+    // GSP-RM assign a free `grpID` from its own pool.
+    if let Some(at) = tsg_internal_flags(params.len()) {
+        let _ = fw::wr32(params, at, 0);
     }
     let st = g.rm_alloc(client, parent, object, 0xa06c, params)?;
     crate::gsp_route::trace(
@@ -1987,6 +2279,7 @@ pub(crate) fn channel_alloc(
         c.own_mthd = own_mthd;
         c.own_mthd_size = if own_mthd != 0 { mthd_size } else { 0 };
         c.flcn_ctx_pa = 0;
+        c.flcn_ctx_root = 0;
         c.flcn_ctx_va = 0;
         c.flcn_ctx_size = 0;
         c.flcn_ctx_promoted = false;
@@ -2001,6 +2294,7 @@ pub(crate) fn channel_alloc(
         c.err_size = if err_pa != 0 { err_size } else { 0 };
         c.notif_index = 1;
         c.userd_pa = userd_pa;
+        c.userd_vram = userd_vram;
         let userd_mem = fw::rd32(user, l.h_userd_memory).unwrap_or(0);
         let bound_err_mem = if err_pa != 0 { err_mem } else { 0 };
         c.userd_mem = userd_mem;
@@ -2018,6 +2312,11 @@ pub(crate) fn channel_alloc(
         c.alloc_pending = pending;
         c.in_subctx = subctx.is_some();
         c.subctx = subctx.unwrap_or(0);
+        c.activity = Activity::new(ga10x_gsp::now_ns());
+        unsafe { nv_rs_channel_sample_schedule() };
+        c.uvm_retain_count = 0;
+        c.free_deferred = false;
+        c.runqueue = rq;
         g.objs.chan_mem_add(client, userd_mem);
         g.objs.chan_mem_add(client, bound_err_mem);
         g.objs.note_chan_used(slot);
@@ -2560,6 +2859,29 @@ fn map_ctx_buf(
         .map4k_range_ctx(root, va, pa, sz, sys, priv_only, read_only)
 }
 
+/// A GR or falcon context buffer of `size` bytes, 4 KiB aligned, zeroed by the CE scrubber
+/// (`ga10x_scrub::zero_vram`, which falls back to CPU stores when the scrubber is not up), like client video
+/// memory here (stock divergence SD-102). CPU stores through the BAR0 window ran at about 29 MB/s on a
+/// Thunderbolt-attached GA102, holding the RM API lock for each 1.6 MiB buffer. Behind queued scrubs the CPU zeroes a
+/// buffer of the kernel-side area that the 1:1 BAR1 window covers. `None`: no room, or the zeroing failed; then the
+/// pages stay allocated, since a CE write may still be in flight to them.
+pub(crate) fn alloc_ctx_zeroed(g: &mut Ga10xGpu, size: u64) -> Option<u64> {
+    let pa = g.mem.alloc_ctx(size, 0x1000)?;
+    let bytes = size.next_multiple_of(0x1000);
+    // The copy engine zeroes the buffer after every scrub that is queued. After a burst of frees those can be all of
+    // the video memory, 0.4 s under the RM API lock on an RTX 4090. The CPU may write at once: no scrub is ever queued
+    // for the area. Lent chunks are rare, so they keep the copy engine. It also takes the whole buffer when the window
+    // cannot be mapped: BAR0 is slower than the wait.
+    let by_cpu = g.mem.area_in_bar1(pa, bytes)
+        && crate::ga10x_scrub::has_queued(g)
+        && g.mem.zero_through_bar1(pa, bytes).is_ok();
+    if !by_cpu && crate::ga10x_scrub::zero_vram(g, pa, bytes).is_err() {
+        ga10x_gsp::error(g.pci, b"context buffer not zeroed, kept out of use (address, bytes)\0", pa, bytes, 0, 0);
+        return None;
+    }
+    Some(pa)
+}
+
 /// A GR object (compute / 3D / 2D / I2M) under a channel: promotes the group's GR context buffers
 /// (`NV2080_CTRL_CMD_GPU_PROMOTE_CTX` 0x2080012b on the client's subdevice) before the group's first
 /// GR object. For externally owned UVM VA spaces (CUDA), buffers are promoted `bNonmapped = 1`. For
@@ -2582,12 +2904,9 @@ pub(crate) fn gr_object_alloc(
     let ch_vas = g.objs.chan[c].vas;
     let t = if tsg_handle == 0 {
         let implicit_tsg = 0x5a00_0000u32 | (g.objs.chan[c].chid & 0xfff);
-        let ts = g
-            .objs
-            .tsg
-            .iter()
-            .position(|x| x.handle == 0)
-            .ok_or(ENOSPC)?;
+        let Some(ts) = g.objs.free_tsg_slot() else {
+            return Ok(ST_NO_FREE_FIFOS);
+        };
         let lt = &mut g.objs.tsg[ts];
         lt.client = client;
         lt.handle = implicit_tsg;
@@ -2637,7 +2956,7 @@ pub(crate) fn gr_object_alloc(
         let ctx = g.ctx_sizes();
         let mut pa = [0u64; 3];
         for k in 0..3 {
-            let Some(a) = g.mem.alloc(ctx[k], 0x1000) else {
+            let Some(a) = alloc_ctx_zeroed(g, ctx[k]) else {
                 for (a, sz) in pa.into_iter().zip(ctx) {
                     if a != 0 {
                         g.mem.free(a, sz);
@@ -2667,6 +2986,15 @@ pub(crate) fn gr_object_alloc(
         let mut mapped_len = [0u64; 3];
         let zero_fb = g.is_zero_fb();
         if let Some(root) = vas_root(g, client, ch_vas) {
+            // Reserve deferred GR-backing reclamation capacity BEFORE writing any page-table
+            // entries so `tsg_release` can transfer ownership without heap allocation if unmap
+            // or TLB invalidation later fails.
+            if !g.objs.reserve_unretired_gr_backing_slot() {
+                for k in 0..3 {
+                    g.mem.free(pa[k], ctx[k]);
+                }
+                return Err(ENOMEM);
+            }
             // Kernel-managed RM VA space (Vulkan/OpenGL): map & promote all 3D/2D/compute GR buffers
             // in the reserved top-of-47-bit region (`KERNEL_CTX_VA_START..=KERNEL_CTX_VA_END`).
             // Global buffers (3..=6, 9, 10/11) share fixed VAs at `KERNEL_CTX_VA_START`; per-TSG buffers
@@ -2675,10 +3003,7 @@ pub(crate) fn gr_object_alloc(
             const STRIDE: u64 = 0x0200_0000;
             // the attribute CB of a GB205 is 50 MiB, and must be aligned to its size
             const GLOBAL_STRIDE: u64 = 0x1000_0000;
-            const TSG_STRIDE: u64 = 0x0600_0000;
-            // every channel group's buffers stay below the Falcon context VAs
-            const _: () =
-                assert!(KERNEL_CTX_TSG_VA_BASE + MAX_TSG as u64 * TSG_STRIDE <= FLCN_CTX_VA_BASE);
+            const _: () = assert!(TSG_CTX_VA_STRIDE == 3 * STRIDE);
             mapped_root = root;
             let privileged = g.objs.chan[c].privileged;
             for (slot_idx, &id) in IDS.iter().enumerate() {
@@ -2712,7 +3037,7 @@ pub(crate) fn gr_object_alloc(
                 let va = if !mapped {
                     0
                 } else if id < 3 {
-                    KERNEL_CTX_TSG_VA_BASE + (t as u64) * TSG_STRIDE + u64::from(id) * STRIDE
+                    tsg_ctx_va(t, id)
                 } else {
                     KERNEL_CTX_VA_START + (slot_idx as u64) * GLOBAL_STRIDE
                 };
@@ -2728,7 +3053,13 @@ pub(crate) fn gr_object_alloc(
                             mapped_va[id as usize] = va;
                             mapped_len[id as usize] = buf_sz;
                         }
-                        release_gr_backing(g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len, false);
+                        if !release_gr_backing(
+                            g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len, false,
+                        ) {
+                            g.objs.tsg[t].retain_gr_backing(
+                                pa, ctx, mapped_root, mapped_va, mapped_len,
+                            );
+                        }
                         return Err(err);
                     }
                     if id < 3 {
@@ -2788,13 +3119,13 @@ pub(crate) fn gr_object_alloc(
         }
         fw::wr32(p, 0x28, n as u32).map_err(e)?;
         let reply = g.rm_control_staged(client, subdevice, 0x2080_012b, p);
-        if promotion_may_own_backing(reply) {
-            g.objs.tsg[t].retain_gr_backing(pa, ctx, mapped_root, mapped_va, mapped_len);
-        } else {
-            release_gr_backing(
+        if promotion_may_own_backing(reply)
+            || !release_gr_backing(
                 g, &pa, &ctx, mapped_root, &mapped_va, &mapped_len,
                 !matches!(reply, Err((_, false))),
-            );
+            )
+        {
+            g.objs.tsg[t].retain_gr_backing(pa, ctx, mapped_root, mapped_va, mapped_len);
         }
         if reply != Ok(0) {
             ga10x_gsp::error(
@@ -2890,11 +3221,15 @@ pub(crate) fn media_object_alloc(
         }
         let vas_root = vas_root(g, client, chan_vas).unwrap_or(0);
         let retrying_retained = has_ctx_backing;
-        let (pa, va, sz) = if retrying_retained {
+        let (pa, vas_root, va, sz) = if retrying_retained {
             let ch = &g.objs.chan[c];
-            (ch.flcn_ctx_pa, ch.flcn_ctx_va, ch.flcn_ctx_size)
+            (ch.flcn_ctx_pa, ch.flcn_ctx_root, ch.flcn_ctx_va, ch.flcn_ctx_size)
         } else {
-            let Some(pa) = g.mem.alloc(sz, 0x1000) else {
+            // Room for the buffer in case its unmap fails later, as for a TSG's (`gr_object_alloc`).
+            if vas_root != 0 && !g.objs.reserve_unretired_gr_backing_slot() {
+                return Err(ENOMEM);
+            }
+            let Some(pa) = alloc_ctx_zeroed(g, sz) else {
                 return Ok(ST_NO_MEMORY);
             };
             let mut va = 0u64;
@@ -2903,20 +3238,20 @@ pub(crate) fn media_object_alloc(
                 let mut off = 0u64;
                 while off < sz {
                     if let Err(err) = g.mem.map4k(vas_root, va + off, pa + off, g.mem.zero_fb) {
-                        if unmap_ctx_bufs(g, vas_root, &[va], &[off], vas_root) {
-                            g.mem.free(pa, sz);
-                        }
+                        let (pa, sz) = unmap_falcon(g, vas_root, va, off, (pa, sz));
+                        g.mem.free(pa, sz);
                         return Err(err);
                     }
                     off += 0x1000;
                 }
                 let _ = g.mem.tlb_invalidate(vas_root);
             }
-            (pa, va, sz)
+            (pa, vas_root, va, sz)
         };
         let discard_fresh = |g: &mut Ga10xGpu, published| {
-            if !retrying_retained && unmap_ctx_bufs(g, vas_root, &[va], &[sz], vas_root) {
-                release_ctx_pages(g, &[(pa, sz)], published);
+            if !retrying_retained {
+                let pages = unmap_falcon(g, vas_root, va, sz, (pa, sz));
+                release_ctx_pages(g, &[pages], published);
             }
         };
         let mut pb = crate::ga10x_mem::params(0x230).inspect_err(|_| discard_fresh(g, false))?;
@@ -2944,6 +3279,7 @@ pub(crate) fn media_object_alloc(
         if promotion_may_own_backing(reply) {
             let ch = &mut g.objs.chan[c];
             ch.flcn_ctx_pa = pa;
+            ch.flcn_ctx_root = vas_root;
             ch.flcn_ctx_va = va;
             ch.flcn_ctx_size = sz;
             ch.flcn_ctx_promoted = reply == Ok(0);
@@ -2991,9 +3327,138 @@ fn reconcile_pending_channel(g: &mut Ga10xGpu, client: u32, object: u32) -> Resu
 }
 
 // ---- channel queries and controls the kernel side answers ----
+/// Notes what every channel of the GPU does now, for [`program_idle`]; false without any channel. With `asleep` it
+/// reads nothing: a later sample still sees what changed. The caller holds the RM API node's lock.
+/// shortcut: Turing only. Ampere and later have the busy bit in `NV_CHRAM_CHANNEL`, which is not measured yet: there
+/// every program counts as in use and its memory stays.
+pub(crate) fn sample_channels(g: &mut Ga10xGpu, asleep: bool) -> bool {
+    if asleep {
+        return g.objs.active_channels().iter().any(|c| c.handle != 0 && !c.free_deferred);
+    }
+    let readable = |v: &u32| *v != u32::MAX && *v >> 20 != 0xbad;
+    let (now, turing, regs) = (ga10x_gsp::now_ns(), g.turing(), g.mem.regs);
+    let mut any = false;
+    for c in g.objs.chan[..g.objs.chan_end].iter_mut().filter(|c| c.handle != 0 && !c.free_deferred) {
+        any = true;
+        let status = (crate::rmapi_engine::CCSR_BASE + 4) as u32 + 8 * c.chid;
+        let status = if turing { regs.try_rd(status).ok().filter(readable) } else { None };
+        // Without a GP_PUT that can be read, the program is neither idle nor in use.
+        let readable_put = status.is_some() && c.userd_vram;
+        let put = readable_put.then(|| g.mem.try_rd32(c.userd_pa + crate::ga10x_scrub::USERD_GPPUT_OFF).ok()).flatten();
+        c.activity.sample(now, put.filter(readable), status);
+    }
+    any
+}
+
+/// Whether every channel of the process `pid` and of its RM client `client` was idle in the last [`sample_channels`].
+/// False without any: libcuda may be making a context, whose buffers must stay.
+pub(crate) fn program_idle(g: &Ga10xGpu, client: u32, pid: u32) -> bool {
+    let mut own = program_channels(g, client, pid).peekable();
+    own.peek().is_some() && own.all(|c| c.activity.is_idle())
+}
+
+/// Whether a channel of [`program_idle`]'s program was seen in use. One that could not be read was not.
+pub(crate) fn program_in_use(g: &Ga10xGpu, client: u32, pid: u32) -> bool {
+    program_channels(g, client, pid).any(|c| c.activity.is_in_use())
+}
+
+fn program_channels(g: &Ga10xGpu, client: u32, pid: u32) -> impl Iterator<Item = &Chan> {
+    let of_program = move |c: &&Chan| c.handle != 0 && !c.free_deferred && (c.client == client || c.process.pid == pid);
+    g.objs.active_channels().iter().filter(of_program)
+}
+
 /// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
 pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
     g.objs.find_channel_using_memory(client, memory)
+}
+
+/// `NV2080_CTRL_CMD_FIFO_DISABLE_CHANNELS` (580.178.04 `ctrl2080fifo.h`).
+pub(crate) const FIFO_DISABLE_CHANNELS: u32 = 0x2080_110b;
+const DISABLE_CHANNELS_MAX: usize = 64;
+const DISABLE_CHANNELS_BYTES: usize = 24 + 8 * DISABLE_CHANNELS_MAX;
+/// Not on the stack, where the compiler would clear it with `memset`. Used under the RM API node's lock only.
+static mut DISABLE_CHANNELS_PARAMS: [u8; DISABLE_CHANNELS_BYTES] = [0; DISABLE_CHANNELS_BYTES];
+
+/// Stops (`run` false) or starts every channel in the RM VA space `space`, whichever client owns it. `space_of` answers
+/// the space of `(client, VA space handle, channel)`, 0 if not known: a space that UVM owns has no [`Vas`] here.
+/// After `Ok` of a stop none of them is on the hardware or gets there before the start: the control preempts them.
+/// `send` gives the parameters to [`FIFO_DISABLE_CHANNELS`] on a subdevice of the kernel's own client.
+///
+/// `Err` of a stop: some may be stopped, the caller starts them again. That includes a channel whose space or whose own
+/// state is not known, since it could go on using the memory. A start tries all channels and answers the first error.
+#[inline(never)]
+pub(crate) fn set_space_running(
+    g: &mut Ga10xGpu,
+    space: u64,
+    run: bool,
+    space_of: &dyn Fn(u32, u32, u32) -> u64,
+    mut send: impl FnMut(&mut Ga10xGpu, &mut [u8]) -> Result<u32, i32>,
+) -> Result<(), i32> {
+    // SAFETY: the RM API node's lock serializes every caller, and `send` does not come back here.
+    let params = unsafe { &mut *core::ptr::addr_of_mut!(DISABLE_CHANNELS_PARAMS) };
+    let mut result = Ok(());
+    let mut slot = 0;
+    while slot < g.objs.chan_end {
+        nv_rs_core::le::idx::zero(params);
+        let mut count = 0;
+        while slot < g.objs.chan_end && count < DISABLE_CHANNELS_MAX {
+            let ch = &g.objs.chan[slot];
+            slot += 1;
+            // Freed in GSP-RM, the slot only waits for UVM's release.
+            if ch.handle == 0 || ch.free_deferred {
+                continue;
+            }
+            let (client, handle) = (ch.client, ch.handle);
+            let unsure = ch.alloc_pending || ch.host_retired;
+            match space_of(client, ch.vas, handle) {
+                other if other != space && other != 0 => continue,
+                other if other == space && !unsure => {}
+                _ if run => continue,
+                _ => return Err(EBUSY),
+            }
+            fw::wr32(params, 24 + 4 * count, client).map_err(|_| EINVAL)?;
+            fw::wr32(params, 24 + 4 * (DISABLE_CHANNELS_MAX + count), handle).map_err(|_| EINVAL)?;
+            count += 1;
+        }
+        if count == 0 {
+            break;
+        }
+        params[0] = u8::from(!run);
+        fw::wr32(params, 4, count as u32).map_err(|_| EINVAL)?;
+        let sent = send(g, params).and_then(|st| if st == 0 { Ok(()) } else { Err(ga10x_gsp::EIO) });
+        if sent.is_err() && !run {
+            return sent;
+        }
+        result = result.and(sent);
+    }
+    result
+}
+
+/// Whether the control `cmd` of `client` on `object` starts a channel for which `stopped` holds: with its client, VA
+/// space handle and handle. A group can have several handles, and outlive its first one: a start of any group counts for
+/// every channel of the client that is in one.
+#[inline(never)]
+pub(crate) fn starts_channel(
+    g: &Ga10xGpu,
+    (client, object): (u32, u32),
+    cmd: u32,
+    params: &[u8],
+    stopped: impl Fn(u32, u32, u32) -> bool,
+) -> bool {
+    use nv_rs_core::rmapi::channel::{CMD_CHANNEL_SCHEDULE, CMD_SCHEDULE};
+    let on = params.first().is_some_and(|&flag| flag != 0);
+    let word = |at| fw::rd32(params, at).unwrap_or(0);
+    let starts = |ch: &Chan| match cmd {
+        CMD_CHANNEL_SCHEDULE => on && (ch.client, ch.handle) == (client, object),
+        CMD_SCHEDULE => on && ch.client == client && ch.tsg != 0,
+        FIFO_DISABLE_CHANNELS if !on => (0..DISABLE_CHANNELS_MAX.min(word(4) as usize))
+            .any(|i| (word(24 + 4 * i), word(24 + 4 * (DISABLE_CHANNELS_MAX + i))) == (ch.client, ch.handle)),
+        _ => false,
+    };
+    matches!(cmd, CMD_CHANNEL_SCHEDULE | CMD_SCHEDULE | FIFO_DISABLE_CHANNELS)
+        && g.objs.chan[..g.objs.chan_end]
+            .iter()
+            .any(|ch| ch.handle != 0 && starts(ch) && stopped(ch.client, ch.vas, ch.handle))
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (0xc36f010a):
@@ -3040,6 +3505,12 @@ pub(crate) fn channel_chid(g: &mut Ga10xGpu, client: u32, object: u32) -> Option
 pub(crate) fn channel_engine(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
     let c = g.objs.chan(client, object)?;
     Some(g.objs.chan[c].engine)
+}
+
+/// The channel's runqueue ([`Chan::runqueue`]).
+pub(crate) fn channel_runqueue(g: &mut Ga10xGpu, client: u32, object: u32) -> Option<u32> {
+    let c = g.objs.chan(client, object)?;
+    Some(g.objs.chan[c].runqueue)
 }
 
 /// Marks channel slot(s) whose host mirror was dropped after an unconfirmed GSP-RM free as
@@ -3109,11 +3580,14 @@ pub(crate) fn rc_reaches_tsg(objs: &Objects, rc: &crate::ga10x_gsp::RcNotify, cl
 const RC_NOTIFIER_SCOPE_TSG: u32 = 1;
 
 /// Whether any channel slot of `client` (including `host_retired` entries retained after an
-/// unconfirmed GSP-RM free) still references a client USERD or error-notifier memory handle.
+/// unconfirmed GSP-RM free) still references a client USERD or error-notifier memory handle. A
+/// free-deferred slot does not count: GSP-RM confirmed its free, and UVM retains only its instance.
 pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
     g.objs.active_channels()
         .iter()
-        .any(|c| c.handle != 0 && c.client == client && (c.userd_mem != 0 || c.err_mem != 0))
+        .any(|c| {
+            c.handle != 0 && !c.free_deferred && c.client == client && (c.userd_mem != 0 || c.err_mem != 0)
+        })
 }
 
 /// Channels with an error notifier each: in the client allocation `token`, or in video memory for 0.
@@ -3266,13 +3740,14 @@ fn set_error_notifier_with(
         return ST_OBJECT_NOT_FOUND;
     };
     let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    let mut all = TsgMembers::ALL;
     write_error_notifiers(
         g,
         c,
         each_in_tsg,
         fw::ROBUST_CHANNEL_GR_EXCEPTION,
         engine,
-        &mut TsgMembers::ALL,
+        &mut all,
         0,
         sample_time,
         write_slot,
@@ -3280,11 +3755,9 @@ fn set_error_notifier_with(
     )
 }
 
-/// Which TSG members [`write_error_notifiers`] still writes: those with `alloc_seq` above `done` (an earlier pass of
-/// the same RC already wrote and notified the others) and at most `limit` (a channel allocated later joined after
-/// the RC). It advances `done` past each member it finished, so a retry resumes at the member whose write failed.
-/// `notify_err` is the first listener failure of a member already finished: a retry does not notify that member
-/// again, and the record still ends with that status.
+/// Which TSG members [`write_error_notifiers`] writes: those with `alloc_seq` above `done` and at most `limit` (a
+/// channel allocated later joined after the RC). It advances `done` past each member it finished. `notify_err` is
+/// the first listener failure of a member finished: the walk goes on, and ends with that status.
 #[derive(Clone, Copy)]
 pub(crate) struct TsgMembers {
     pub done: u64,
@@ -3364,7 +3837,7 @@ fn write_tsg_notifiers(
     mut write_slot: impl FnMut(&Ga10xGpu, &Chan, &[u8; fw::NV_NOTIFICATION_BYTES]) -> u32,
     mut on_write: impl FnMut(&Ga10xGpu, u32, u64) -> u32,
 ) -> u32 {
-    // the freed member's place, unless an earlier pass of the record already went past it
+    // the freed member's place, unless the walk starts past it
     let gate = if gate > members.done && gate <= members.limit { gate } else { 0 };
     // Traverse live TSG members in membership insertion order (`alloc_seq`), matching stock
     // `kfifoChannelListAppend` + `krcErrorSetNotifier_IMPL` (`pChanList->pHead -> pNext`).
@@ -3390,8 +3863,7 @@ fn write_tsg_notifiers(
                 members.notify_err = notify_st;
             }
         }
-        // written and its listeners notified (or their failure kept in `notify_err`): a retry of the same record
-        // resumes after it
+        // written and its listeners notified (or their failure kept in `notify_err`)
         members.done = seq;
     }
     members.notify_err
@@ -3421,12 +3893,109 @@ pub(crate) fn set_error_notifier(
     )
 }
 
+/// The channel's work-submit token and runlist, encoded exactly as the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl computes them (engine topology projection
+/// plus `DoorbellPolicy` for this boot).
+fn chan_submit_token(g: &mut Ga10xGpu, c: usize) -> Option<(u32, u32)> {
+    let ch = g.objs.chan[c];
+    let engine_nv2080 = chan_engine_nv2080(g, c)?;
+    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
+    let token = g
+        .engine_topology()
+        .work_submit_token(policy, engine_nv2080, ch.chid)?;
+    let runlist = g.engine_topology().observed_runlist(engine_nv2080)?;
+    Some((token, u32::from(runlist)))
+}
+
+/// `(retained handle, gpu id, chan slot)` per live UVM retain of a
+/// GSP-hosted channel, keyed by the registry's retained handle so the
+/// deferred unpin path (which carries only the handle) can find the
+/// channel again. Accessed only under the RM API node's lock.
+static mut GSP_PINS: [(u64, u32, u32); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS] =
+    [(0, 0, 0); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS];
+
+/// Pins a retained GSP-hosted channel and returns its work-submit token,
+/// its identity as UVM's instance table keys it ([`uvm_instance`], with the
+/// runlist the token names) and whether it runs on GR. A channel without a
+/// group has group 0 and no subcontext. The token is the value the
+/// `GET_WORK_SUBMIT_TOKEN` ctrl returns for the channel; unlike the ctrl
+/// path this does not write the error-notifier record. Pinning defers the
+/// instance/ChID recycling in `chan_release` until the matching
+/// `unpin_gsp_retained`, so the published instance stays valid (and
+/// uniquely matchable by fault lookups) while retained.
+pub(crate) fn pin_retained_channel(
+    g: &mut Ga10xGpu,
+    retained: u64,
+    gpu_id: u32,
+    client: u32,
+    object: u32,
+) -> Option<(u32, nv_rs_core::uvm::r620_faults::InstanceEntry, bool)> {
+    let c = g.objs.live_chan(client, object)?;
+    let (token, runlist) = chan_submit_token(g, c)?;
+    if retained == 0 {
+        return None;
+    }
+    let ch = g.objs.chan[c];
+    let (mut entry, gr) = uvm_instance(g, client, object).unwrap_or((
+        nv_rs_core::uvm::r620_faults::InstanceEntry {
+            aperture: inst_aperture(g),
+            inst_ptr: ch.inst,
+            chid: ch.chid,
+            ..Default::default()
+        },
+        false,
+    ));
+    entry.runlist = runlist;
+    // SAFETY: the caller holds the RM API node's lock, which serializes every access to the pins.
+    unsafe {
+        let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
+        if pins.iter().any(|e| e.0 == retained) {
+            return Some((token, entry, gr));
+        }
+        let slot = pins.iter_mut().find(|e| e.0 == 0)?;
+        *slot = (retained, gpu_id, c as u32);
+    }
+    g.objs.chan[c].uvm_retain_count = g.objs.chan[c].uvm_retain_count.saturating_add(1);
+    Some((token, entry, gr))
+}
+
+/// Drops one retain pin on chan slot `i`; when the last pin goes and a
+/// free was deferred, the release deferred in `chan_release` completes.
+fn unpin_retained_channel(g: &mut Ga10xGpu, i: usize) {
+    let (count, deferred) = {
+        let ch = &mut g.objs.chan[i];
+        ch.uvm_retain_count = ch.uvm_retain_count.saturating_sub(1);
+        (ch.uvm_retain_count, ch.free_deferred)
+    };
+    if count == 0 && deferred {
+        chan_release(g, i);
+    }
+}
+
+/// Drops the GSP pin recorded for `retained`, if any, completing a
+/// deferred channel release when it was the last retain.
+pub(crate) fn unpin_gsp_retained(retained: u64) {
+    // SAFETY: the caller holds the RM API node's lock, which serializes every access to the pins.
+    let found = unsafe {
+        let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
+        pins.iter_mut()
+            .find(|e| e.0 == retained && retained != 0)
+            .map(|e| {
+                let v = (e.1, e.2);
+                *e = (0, 0, 0);
+                v
+            })
+    };
+    if let Some((gpu_id, idx)) = found {
+        if let Some(g) = crate::ga10x::get(gpu_id) {
+            unpin_retained_channel(g, idx as usize);
+        }
+    }
+}
+
 /// What the CPU-RM half of an `RC_TRIGGERED` leaves to the caller ([`rc_triggered`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RcOutcome {
-    /// A notifier write found the memory busy (an overlapping DMA unmap, `nv_rs_rmapi_os_kernel_write`), whatever
-    /// else failed: the caller keeps the record and applies it again later. Nobody else is notified yet.
-    Busy,
     /// The handler stopped with this status (0: nothing to do for CPU-RM); nobody else is notified.
     Stopped(u32),
     /// `gpuNotifySubDeviceEvent(NV2080_NOTIFIERS_RC_ERROR, info32 = exceptType, info16 = partitionAttributionId)` is
@@ -3452,10 +4021,10 @@ pub(crate) enum RcOutcome {
 ///   `krcErrorSendEventNotifications_KERNEL`: the error context DMAs of the scope, no fallback, and the subdevice
 ///   notification also for a VF record without a channel.
 ///
-/// [`RcOutcome::Busy`] when a notifier write found the memory busy: the caller applies the record again later. For a
-/// TSG-scope record, `rc.tsg_done` then names the members already written and notified, and the retry resumes after
-/// them, so no listener is notified twice by the writes for one RC; `rc.tsg_limit` keeps out members allocated after
-/// the record was queued, in the writes and in the client notifications.
+/// The writer never finds the notifier memory busy, also while a DMA unmap of it is in flight, and that unmap does not
+/// undo what it wrote (`nv_rs_rmapi_dma_map_copy_back_locked`), so every record is handled in one go, as in stock. For
+/// a TSG-scope record, `rc.tsg_limit` keeps out members allocated after the record was queued, in the writes and in the
+/// client notifications.
 ///
 /// A listener that cannot be woken stops nothing: stock's writer ignores `notifyEvents`' status
 /// (`krcErrorWriteNotifier_CPU`, kernel_rc_notification.c:180-186 of 615.71.09), and so do
@@ -3492,16 +4061,10 @@ pub(crate) fn rc_triggered(
     };
     let each_in_tsg = rc.scope == RC_NOTIFIER_SCOPE_TSG;
     if rc.handler_615 {
-        let mut busy = false;
         let mut members = TsgMembers {
-            done: rc.tsg_done,
+            done: 0,
             limit: rc.tsg_limit,
             notify_err: 0,
-        };
-        let write = |g: &Ga10xGpu, ch: &Chan, rec: &[u8; fw::NV_NOTIFICATION_BYTES]| {
-            let st = write_error_notifier_slot0(g, ch, rec);
-            busy |= st == ST_BUSY_RETRY;
-            st
         };
         let wake = |g: &Ga10xGpu, err_ctxdma: u32, err_ctxdma_id: u64| {
             let _ = wake_ctxdma(g, client, err_ctxdma, err_ctxdma_id);
@@ -3517,7 +4080,7 @@ pub(crate) fn rc_triggered(
                 &mut members,
                 rc.tsg_gate,
                 ptimer,
-                write,
+                write_error_notifier_slot0,
                 wake,
             ),
             // the freed member is not written; where stock would have written one without backing, the walk stops
@@ -3530,16 +4093,12 @@ pub(crate) fn rc_triggered(
                 rc.engine,
                 &mut members,
                 ptimer,
-                write,
+                write_error_notifier_slot0,
                 wake,
             ),
             None if rc.gone.backed => 0,
             None => ST_OBJECT_NOT_FOUND,
         };
-        rc.tsg_done = members.done;
-        if busy {
-            return RcOutcome::Busy;
-        }
         if st != 0 {
             return RcOutcome::Stopped(st);
         }
@@ -3571,17 +4130,12 @@ pub(crate) fn rc_triggered(
     RcOutcome::NotifySubdevices
 }
 
-/// How often, 1 ms apart, [`rc_all_channels`] waits for busy notifier memory in all.
-const RC_ALL_BUSY_MS: u32 = 100;
-
 /// The notifications of `kgspRcAndNotifyAllChannels_IMPL` (580.178.04; `krcRcAndNotifyAllChannels_IMPL` from 615.71.09):
 /// every live channel but those of clients that `skip` names gets `except_type` in its error notifier and its
-/// listeners woken, each with [`rc_triggered`] in the channel's own scope. Stock halts the channels first; here the
-/// caller frees them right after, so a busy notifier (an overlapping DMA unmap) is tried again here, for
-/// [`RC_ALL_BUSY_MS`] over all channels, and not in a later event pass. A channel whose notifier cannot be written has
-/// its listeners woken all the same, as in stock. Returns how many channels were told, how many could not be, for want
-/// of a notifier or because its memory stayed busy, and how many of both have a listener that could not be woken (stock
-/// ignores that).
+/// listeners woken, each with [`rc_triggered`] in the channel's own scope (stock halts the channels first; here the
+/// caller frees them right after). A channel whose notifier cannot be written has its listeners woken all the same,
+/// as in stock. Returns how many channels were told, how many could not be, and how many of both have a listener that
+/// could not be woken (stock ignores that).
 pub(crate) fn rc_all_channels(
     g: &mut Ga10xGpu,
     except_type: u32,
@@ -3590,7 +4144,6 @@ pub(crate) fn rc_all_channels(
     mut wake_channel: impl FnMut(&Ga10xGpu, u32, u32) -> u32,
 ) -> (u32, u32, u32) {
     let (mut told, mut failed, mut unwoken) = (0, 0, 0);
-    let mut waits = RC_ALL_BUSY_MS;
     for i in 0..g.objs.chan_end {
         let ch = &g.objs.chan[i];
         if ch.handle == 0 || ch.host_retired || skip(ch.client) {
@@ -3609,31 +4162,23 @@ pub(crate) fn rc_all_channels(
             missed.set(missed.get() || st != 0);
             st
         };
-        loop {
-            let outcome = rc_triggered(
-                g,
-                &mut rc,
-                |g, client, ctxdma, id| woken(wake_ctxdma(g, client, ctxdma, id)),
-                |g, client, channel| woken(wake_channel(g, client, channel)),
-            );
-            match outcome {
-                RcOutcome::Busy if waits != 0 => {
-                    waits -= 1;
-                    crate::ga10x_gsp::sleep_us(1000);
-                    continue;
-                }
-                RcOutcome::NotifySubdevices => told += 1,
-                RcOutcome::Busy | RcOutcome::Stopped(_) => {
-                    failed += 1;
-                    let ch = &g.objs.chan[i];
-                    if ch.err_ctxdma != 0 {
-                        woken(wake_ctxdma(g, ch.client, ch.err_ctxdma, ch.err_ctxdma_id));
-                    } else {
-                        woken(wake_channel(g, ch.client, ch.handle));
-                    }
+        let outcome = rc_triggered(
+            g,
+            &mut rc,
+            |g, client, ctxdma, id| woken(wake_ctxdma(g, client, ctxdma, id)),
+            |g, client, channel| woken(wake_channel(g, client, channel)),
+        );
+        match outcome {
+            RcOutcome::NotifySubdevices => told += 1,
+            RcOutcome::Stopped(_) => {
+                failed += 1;
+                let ch = &g.objs.chan[i];
+                if ch.err_ctxdma != 0 {
+                    woken(wake_ctxdma(g, ch.client, ch.err_ctxdma, ch.err_ctxdma_id));
+                } else {
+                    woken(wake_channel(g, ch.client, ch.handle));
                 }
             }
-            break;
         }
         unwoken += u32::from(missed.get());
     }
@@ -3660,14 +4205,7 @@ pub(crate) fn work_submit_token(
         };
     };
     let ch = g.objs.chan[c];
-    let Some(engine_nv2080) = chan_engine_nv2080(g, c) else {
-        return Ok(None);
-    };
-    let policy = nv_rs_core::gpu::gsp_engine_topology::DoorbellPolicy::for_existing_boot(g.boot_id());
-    let Some(token) = g
-        .engine_topology()
-        .work_submit_token(policy, engine_nv2080, ch.chid)
-    else {
+    let Some((token, _runlist)) = chan_submit_token(g, c) else {
         return Ok(None);
     };
     let slot = u64::from(ch.notif_index.max(1));
@@ -3848,15 +4386,8 @@ pub(crate) fn uvm_instance(
     let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
     let ch = g.objs.chan[c];
     let in_subctx = gr && ch.in_subctx;
-    // the instance block's aperture as `channel_alloc` placed it (system memory on a ZERO_FB GPU): a fault packet
-    // names it with its address (`uvm_parent_gpu_fault_entry_to_va_space` matches both)
-    let aperture = if g.mem.zero_fb {
-        nv_rs_core::uvm::r620_faults::Aperture::Sys
-    } else {
-        nv_rs_core::uvm::r620_faults::Aperture::Vid
-    };
     let entry = nv_rs_core::uvm::r620_faults::InstanceEntry {
-        aperture,
+        aperture: inst_aperture(g),
         inst_ptr: ch.inst,
         runlist,
         tsg_id: t as u32,
@@ -3901,7 +4432,7 @@ pub(crate) fn bind_channel(
 
 /// Controls whose answer NVIDIA's kernel side shapes from GSP-RM's: `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`
 /// (0x20800170: only the engines it exposes) and `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (0x20802a0a: the exposed CEs
-/// present, under 580 the first two non-GR CEs given SYSMEM_READ and SYSMEM_WRITE).
+/// and their capabilities).
 #[inline(never)]
 pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
     if g.mem.info.engine_caps[0] == 0 {
@@ -3911,9 +4442,12 @@ pub(crate) fn kernel_view(g: &mut Ga10xGpu, cmd: u32, p: &mut [u8]) {
         nv_rs_core::gpu::gsp_split_turing::filter_engine_list(g.mem.exposed_engines(), p);
     } else if cmd == 0x2080_2a0a && p.len() >= 0x88 {
         let engines = g.mem.exposed_engines();
-        // Preserve the 580 assignment policy; GMC does not synthesize
-        // SYSMEM_READ/WRITE flags. Existing firmware caps are authoritative.
-        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, !g.gmc(), p);
+        // R580 kceAssignCeCaps_GP100 needs KernelNvlink, absent on Ada
+        // (NvlinkProfile::for_family). Keep firmware's SYSMEM_READ/WRITE
+        // bits as supplied there and on GMC.
+        let assign_sysmem = !g.gmc()
+            && g.boot_id().arch_family() != Some(nv_rs_core::gpu::chip_arch::ArchFamily::Ada);
+        nv_rs_core::gpu::gsp_split_turing::filter_ce_caps(engines, assign_sysmem, p);
     }
 }
 
@@ -4074,7 +4608,17 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
 /// The GPU's GSP-RM session ends: all kernel-side object state goes.
 #[inline(never)]
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
+    // UVM's retains end with the session: a later unpin must not find a channel of the GPU's next session, and
+    // nothing completes a release that is deferred here.
+    let gpu_id = g.gpu_id;
+    // SAFETY: the RM API node's lock serializes every access to the pins.
+    for pin in unsafe { (*core::ptr::addr_of_mut!(GSP_PINS)).iter_mut() } {
+        if pin.0 != 0 && pin.1 == gpu_id {
+            *pin = (0, 0, 0);
+        }
+    }
     for i in 0..g.objs.chan_end {
+        g.objs.chan[i].uvm_retain_count = 0;
         if g.objs.chan[i].handle != 0 {
             chan_release(g, i);
         }
@@ -4105,6 +4649,8 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     }
     g.objs.unretired_vas.clear_and_free();
     g.objs.unretired_vas_oom = false;
+    drain_unretired_gr_backing_for_root(g, 0);
+    g.objs.unretired_gr_backing.clear_and_free();
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
@@ -4135,6 +4681,24 @@ pub(crate) fn seed_test_vas(
         space_id,
     };
     g.objs.note_vas_used(slot);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_test_vas_auto(
+    g: &mut Ga10xGpu,
+    client: u32,
+    parent: u32,
+    handle: u32,
+    root: u64,
+    space_id: u64,
+) {
+    let slot = g.objs.free_vas_slot().expect("free vas slot");
+    seed_test_vas(g, slot, client, parent, handle, root, space_id);
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_tlb_inval_ok(ok: Option<bool>) {
+    TEST_TLB_INVAL_OK.with(|c| c.set(ok));
 }
 
 #[cfg(test)]
@@ -4175,9 +4739,59 @@ pub(crate) fn seed_test_channel(
     g.objs.note_chan_used(0);
 }
 
+/// [`seed_test_channel`] in a GR channel group (TSG slot 3) with its instance block at `inst`.
 #[cfg(test)]
-mod tests {
+pub(crate) fn seed_test_group_channel(g: &mut Ga10xGpu, client: u32, handle: u32, inst: u64) {
+    seed_test_channel(g, client, handle, 0, 0);
+    g.objs.chan[0].tsg = 9;
+    g.objs.chan[0].inst = inst;
+    g.objs.tsg[3].client = client;
+    g.objs.tsg[3].handle = 9;
+    g.objs.tsg[3].engine = 1;
+    g.objs.note_tsg_used(3);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn r580_ada_ce_caps_keep_firmware_words_for_exposed_engines() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+
+        // AD102 stock 580.178.04 reports 03e3 03e3 03e2 03e2. Use the
+        // same synthetic topology on TU102 and GMC to isolate the policy.
+        for (boot42, gmc, ce2, ce3) in [
+            (0x1920_00a1, false, 0xe2, 0xe2), // AD102
+            (0x1620_00a1, false, 0xe6, 0xea), // TU102 retains R580 assignment
+            (0x1720_00a1, true, 0xe2, 0xe2),  // GA102 on GMC
+        ] {
+            ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                let gpu = 0x0007_2a0a;
+                gsp.boot_id = BootId::from_pmc_boot(0, boot42);
+                gsp.gmc = gmc;
+                crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = crate::ga10x::get(gpu).unwrap();
+                    g.mem.info.engine_caps[0] = 0x1f << 9;
+                    g.mem.ce_class_db = true;
+                    g.mem.ce_stubbed = 1 << 4;
+                    let mut reply = [0u8; 0x88];
+                    reply[..10].copy_from_slice(&[0xe3, 3, 0xe3, 3, 0xe2, 3, 0xe2, 3, 0xe0, 3]);
+                    reply[0x80] = 0x1f;
+                    kernel_view(g, 0x2080_2a0a, &mut reply);
+                    assert_eq!(&reply[..10], &[0xe3, 3, 0xe3, 3, ce2, 3, ce3, 3, 0, 0]);
+                    assert_eq!(&reply[0x80..], &0x0fu64.to_le_bytes());
+
+                    // Existing assignments survive even when reversed.
+                    if boot42 == 0x1920_00a1 {
+                        reply[4..8].copy_from_slice(&[0xea, 3, 0xe6, 3]);
+                        kernel_view(g, 0x2080_2a0a, &mut reply);
+                        assert_eq!(&reply[4..8], &[0xea, 3, 0xe6, 3]);
+                    }
+                });
+            });
+        }
+    }
 
     fn with_zero_fb_replies(replies: &[(u32, &[u8])], test: impl FnOnce(&mut Ga10xGpu)) {
         unsafe extern "C" {
@@ -4185,6 +4799,8 @@ mod tests {
             fn fixture_pci_close(pci: *mut c_void) -> i32;
         }
         crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            // GB20B
+            gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1bb0_00a1, 0x1bba_1000);
             crate::ga10x::with_test_control_gpu(1, gsp, || {
                 let g = crate::ga10x::get(1).unwrap();
                 // SAFETY: the fixture owns this mock PCI handle until close below.
@@ -4202,11 +4818,157 @@ mod tests {
         });
     }
 
+    /// Channels `first..first + count` of a client on its VA space 9.
+    fn seed_space_channels(g: &mut Ga10xGpu, client: u32, first: usize, count: usize) {
+        for slot in first..first + count {
+            g.objs.test_seed_chan(slot, client, 0, 0x100 + slot as u32, slot as u32);
+            g.objs.chan[slot].vas = 9;
+        }
+    }
+
+    /// Clients 1 and 3 have the same RM VA space. UVM owns it: there is no [`Vas`] for it.
+    fn test_space_of(client: u32, vas: u32, _channel: u32) -> u64 {
+        match (client, vas) {
+            (1 | 3, 9) => 0x1000,
+            (2, 9) => 0x2000,
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn a_space_is_stopped_with_all_its_channels_and_no_others() {
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 70);
+            seed_space_channels(g, 2, 70, 3);
+            // Another client with the same address space.
+            seed_space_channels(g, 3, 73, 1);
+            for run in [false, true] {
+                let mut named = std::vec::Vec::new();
+                let mut calls = std::vec::Vec::new();
+                set_space_running(g, 0x1000, run, &test_space_of, |_, params| {
+                    assert_eq!(params.len(), 536);
+                    assert_eq!(params[0], u8::from(!run));
+                    assert!(params[8..24].iter().all(|&b| b == 0));
+                    let word = |at: usize| fw::rd32(params, at).unwrap();
+                    let count = word(4) as usize;
+                    calls.push(count);
+                    named.extend((0..count).map(|i| (word(24 + 4 * i), word(280 + 4 * i))));
+                    Ok(0)
+                })
+                .unwrap();
+                assert_eq!(calls, [64, 7]);
+                let mut expected: std::vec::Vec<_> = (0..70).map(|slot| (1, 0x100 + slot)).collect();
+                expected.push((3, 0x100 + 73));
+                assert_eq!(named, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn every_control_that_starts_a_channel_of_a_stopped_space_is_found() {
+        use nv_rs_core::rmapi::channel::{CMD_CHANNEL_SCHEDULE, CMD_SCHEDULE};
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 1);
+            seed_space_channels(g, 2, 1, 1);
+            g.objs.chan[0].tsg = 0x50;
+            g.objs.chan[1].tsg = 0x50;
+            let starts = |by, cmd, params: &[u8]| {
+                starts_channel(g, by, cmd, params, |client, vas, handle| test_space_of(client, vas, handle) == 0x1000)
+            };
+            for (client, stopped) in [(1, true), (2, false)] {
+                let channel = 0x100 + client - 1;
+                assert_eq!(starts((client, channel), CMD_CHANNEL_SCHEDULE, &[1, 0, 0]), stopped);
+                assert_eq!(starts((client, 0x50), CMD_SCHEDULE, &[1, 0, 0]), stopped);
+                assert!(!starts((client, channel), CMD_CHANNEL_SCHEDULE, &[0, 0, 0]));
+                assert_eq!(starts((client, 0x51), CMD_SCHEDULE, &[1, 0, 0]), stopped, "another handle of the group");
+                assert!(!starts((client, 0x50), CMD_SCHEDULE, &[0, 0, 0]));
+                assert!(!starts((client, channel), 0, &[1, 0, 0, 0]));
+                // Any client may name the channel here, in any place of the list.
+                let mut list = [0u8; DISABLE_CHANNELS_BYTES];
+                fw::wr32(&mut list, 28, client).unwrap();
+                fw::wr32(&mut list, 284, channel).unwrap();
+                for (disable, count, found) in [(0, 2, stopped), (0, u32::MAX, stopped), (0, 1, false), (1, 2, false)] {
+                    list[0] = disable;
+                    fw::wr32(&mut list, 4, count).unwrap();
+                    assert_eq!(starts((7, 8), FIFO_DISABLE_CHANNELS, &list), found);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_failed_call_ends_a_stop_but_not_a_start() {
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 70);
+            for (run, expected) in [(false, 1), (true, 2)] {
+                let mut calls = 0;
+                let result = set_space_running(g, 0x1000, run, &test_space_of, |_, _| {
+                    calls += 1;
+                    Ok(u32::from(calls == 1))
+                });
+                assert_eq!((result, calls), (Err(ga10x_gsp::EIO), expected));
+            }
+        });
+    }
+
+    #[test]
+    fn a_space_with_an_unsure_channel_is_not_stopped_but_can_be_started() {
+        for case in ["pending", "retired", "space unknown", "refused"] {
+            with_zero_fb_replies(&[], |g| {
+                seed_space_channels(g, 1, 0, 2);
+                match case {
+                    "pending" => g.objs.chan[1].alloc_pending = true,
+                    "retired" => g.objs.chan[1].host_retired = true,
+                    "space unknown" => g.objs.chan[1].vas = 8,
+                    _ => {}
+                }
+                let status = if case == "refused" { 0x40 } else { 0 };
+                assert!(set_space_running(g, 0x1000, false, &test_space_of, |_, _| Ok(status)).is_err(), "{case}");
+                assert_eq!(set_space_running(g, 0x1000, true, &test_space_of, |_, _| Ok(0)), Ok(()), "{case}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_freed_channel_that_uvm_retains_is_neither_stopped_nor_in_the_way() {
+        with_zero_fb_replies(&[], |g| {
+            seed_space_channels(g, 1, 0, 2);
+            let freed = &mut g.objs.chan[1];
+            (freed.host_retired, freed.free_deferred, freed.vas) = (true, true, 8);
+            for run in [false, true] {
+                let mut count = 0;
+                let result = set_space_running(g, 0x1000, run, &test_space_of, |_, params| {
+                    count += fw::rd32(params, 4).unwrap();
+                    Ok(0)
+                });
+                assert_eq!((result, count), (Ok(()), 1));
+            }
+        });
+    }
+
     fn allocate_test_channel(g: &mut Ga10xGpu) -> Result<u32, i32> {
         let mut user = [0; 0x170];
         fw::wr32(&mut user, channel_layout(g).h_userd_memory, 4).unwrap();
         channel_alloc(g, 1, 3, 2, 0xc56f, &mut user, 0x10_0000, false,
                       0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
+    }
+
+    /// The scrubber knows GB20B's copy class, but GB20B has no FB: the CPU zeroes its context buffers.
+    #[test]
+    fn zero_fb_context_buffers_are_zeroed_without_the_scrubber() {
+        with_zero_fb_replies(&[], |g| {
+            g.mem.zero_fb = false;
+            assert_eq!(g.scrub_ce_classes(), Some((0xca6f, 0xcab5)));
+            g.mem.zero_fb = true;
+            assert_eq!(g.scrub_ce_classes(), None);
+            let used = g.mem.alloc(0x2000, 0x1000).unwrap();
+            g.mem.fill(used, 0xdead_beef, 0x2000).unwrap();
+            g.mem.free(used, 0x2000);
+            let pa = alloc_ctx_zeroed(g, 0x1800).unwrap();
+            assert_eq!(pa, used);
+            assert!((0..0x2000).step_by(4).all(|off| g.mem.rd32(pa + off) == 0));
+            g.mem.free(pa, 0x1800);
+        });
     }
 
     #[test]
@@ -4727,6 +5489,69 @@ mod tests {
         assert_eq!(owners, [Some(proc_a), Some(proc_b)]);
     }
 
+    #[test]
+    fn a_program_is_idle_once_all_its_channels_are() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+        }
+        let set = |offset: u64, value: u32| assert_eq!(unsafe { nv_rs_pci_write32_irq(core::ptr::null_mut(), offset, value) }, 0);
+        let status = |chid: u64| 0x80_0004 + 8 * chid;
+        let put = |chid: u64| 0x70_0000 + 0x200 * chid + 0x8c;
+        let (client, child, other) = (0xc1e0_0010u32, 0xc1e0_0011u32, 0xc1e0_0020u32);
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.fw_family = nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily::Tu10x;
+            crate::ga10x::with_test_control_gpu(0x0007_0010, gsp, || {
+                let g = crate::ga10x::get(0x0007_0010).unwrap();
+                unsafe { fixture_gsp_regs(true) };
+                assert!(!sample_channels(g, false));
+                for (slot, client, chid, pid) in [(0, client, 8, 100), (1, child, 9, 100), (2, other, 10, 200)] {
+                    g.objs.test_seed_chan(slot, client, client, 0xc56f_0000 + chid, chid);
+                    let c = &mut g.objs.chan[slot];
+                    (c.process, c.userd_pa) = (test_process(pid, b"p"), 0x12_0000 + 0x200 * u64::from(chid));
+                    c.userd_vram = true;
+                }
+                let idle = |g: &Ga10xGpu| (program_idle(g, client, 100), program_idle(g, other, 200));
+                // A GPU that sleeps is not read, but its channels are there.
+                assert!(sample_channels(g, true));
+                assert_eq!(idle(g), (false, false));
+                // The channels were made at 0, longer ago than the quiet time.
+                assert!(sample_channels(g, false));
+                assert_eq!(idle(g), (true, true));
+                assert!(!program_idle(g, 0xc1e0_0030, 300), "no channel");
+                assert!(!program_in_use(g, 0xc1e0_0030, 300), "no channel");
+                assert!(!program_in_use(g, client, 100));
+                // A freed channel that UVM retains is no channel of the program.
+                g.objs.chan[2].free_deferred = true;
+                assert_eq!(idle(g), (true, false));
+                g.objs.chan[2].free_deferred = false;
+                // Another client of the same process sends work.
+                set(put(9), 1);
+                sample_channels(g, false);
+                assert_eq!(idle(g), (false, true));
+                assert!(program_in_use(g, client, 100) && !program_in_use(g, other, 200));
+                // A kernel that runs or waits; a status that cannot be read.
+                for word in [0x1700_0003, 0x1a00_0003, u32::MAX, 0xbadf_5040] {
+                    set(status(10), word);
+                    sample_channels(g, false);
+                    assert_eq!(idle(g), (false, false), "{word:#x}");
+                    assert_eq!(program_in_use(g, other, 200), word >> 20 == 0x170 || word >> 20 == 0x1a0, "{word:#x}");
+                    set(status(10), 1);
+                    g.objs.chan[2].activity = Activity::new(0);
+                    sample_channels(g, false);
+                    assert_eq!(idle(g), (false, true));
+                }
+                // A USERD in system memory is not read: its address is not one in video memory.
+                g.objs.chan[2].userd_vram = false;
+                g.objs.chan[2].activity = Activity::new(0);
+                set(put(10), 5);
+                sample_channels(g, false);
+                assert_eq!((program_idle(g, other, 200), program_in_use(g, other, 200)), (false, false));
+                unsafe { fixture_gsp_regs(false) };
+            })
+        });
+    }
+
     /// A channel process as `channel_alloc` captures it (the kernel crate cannot reach `gsp_xid`'s test `process`).
     fn test_process(pid: u32, name: &[u8]) -> ChannelProcess {
         let mut p = ChannelProcess::NONE;
@@ -4931,22 +5756,10 @@ mod tests {
         });
     }
 
-    /// A TSG-scope RC retried after a busy write resumes at the member that failed: the members already written are
-    /// neither written nor notified again, and a channel allocated after the record was queued is not reached.
-    /// Members A/B/C (`alloc_seq` 1/2/3) of one TSG with error context DMAs 0x2001/0x2002/0x2003; C joined after the
-    /// RC (limit 2). B's first write is busy, and A's listeners fail with `a_listener`. Two passes of the record: each
-    /// one's status and progress, then the members written and the context DMAs notified.
-    #[allow(clippy::type_complexity)]
-    fn retry_tsg_record(
-        a_listener: u32,
-    ) -> (
-        u32,
-        TsgMembers,
-        u32,
-        TsgMembers,
-        std::vec::Vec<u32>,
-        std::vec::Vec<u32>,
-    ) {
+    /// A TSG-scope RC: members A/B/C (`alloc_seq` 1/2/3) of one TSG with error context DMAs 0x2001/0x2002/0x2003; C
+    /// joined after the RC (limit 2), and A's listeners fail with `a_listener`. The walk's status and progress, then
+    /// the members written and the context DMAs notified.
+    fn tsg_record(a_listener: u32) -> (u32, TsgMembers, std::vec::Vec<u32>, std::vec::Vec<u32>) {
         let mut out = None;
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             crate::ga10x::with_test_control_gpu(1, gsp, || {
@@ -4980,45 +5793,36 @@ mod tests {
                 };
                 let mut written = std::vec::Vec::new();
                 let mut notified = std::vec::Vec::new();
-                let mut busy_b = true;
-                let mut pass = |g: &mut Ga10xGpu, members: &mut TsgMembers| {
-                    write_error_notifiers(
-                        g,
-                        0,
-                        true,
-                        fw::ROBUST_CHANNEL_GR_EXCEPTION,
-                        1,
-                        members,
-                        0,
-                        |_| 1,
-                        |_, ch, _| {
-                            if ch.handle == 0xc36f_0002 && busy_b {
-                                busy_b = false;
-                                return ST_BUSY_RETRY;
-                            }
-                            written.push(ch.handle);
-                            0
-                        },
-                        |_, ctxdma, _| {
-                            notified.push(ctxdma);
-                            if ctxdma == 0x2001 { a_listener } else { 0 }
-                        },
-                    )
-                };
-                let first = pass(g, &mut members);
-                let after_first = members;
-                let second = pass(g, &mut members);
-                out = Some((first, after_first, second, members, written, notified));
+                let st = write_error_notifiers(
+                    g,
+                    0,
+                    true,
+                    fw::ROBUST_CHANNEL_GR_EXCEPTION,
+                    1,
+                    &mut members,
+                    0,
+                    |_| 1,
+                    |_, ch, _| {
+                        written.push(ch.handle);
+                        0
+                    },
+                    |_, ctxdma, _| {
+                        notified.push(ctxdma);
+                        if ctxdma == 0x2001 { a_listener } else { 0 }
+                    },
+                );
+                out = Some((st, members, written, notified));
             });
         });
         out.unwrap()
     }
 
+    /// The members up to the limit are written and notified once each; a channel allocated after the record was
+    /// queued is not reached.
     #[test]
-    fn a_retried_tsg_record_resumes_after_its_finished_members() {
-        let (first, after_first, second, after_second, written, notified) = retry_tsg_record(0);
-        assert_eq!((first, after_first.done), (ST_BUSY_RETRY, 1));
-        assert_eq!((second, after_second.done), (0, 2));
+    fn a_tsg_record_reaches_the_members_up_to_its_limit() {
+        let (st, members, written, notified) = tsg_record(0);
+        assert_eq!((st, members.done), (0, 2));
         assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002]);
         assert_eq!(notified, std::vec![0x2001, 0x2002]);
     }
@@ -5096,8 +5900,8 @@ mod tests {
 
     /// Members A/B/C (`alloc_seq` 1/2/3) of one TSG, B without notifier backing; queued 615.71.09 records, each by
     /// `chid`. A record of the TSG stops at the first freed member without backing whichever member it names, also
-    /// when the member it names is freed first; a freed member with backing, a member the record already passed or
-    /// that joined after it, a channel-scope record, a VF record and a record of another TSG are not gated.
+    /// when the member it names is freed first; a freed member with backing, a member that joined after the record, a
+    /// channel-scope record, a VF record and a record of another TSG are not gated.
     #[test]
     fn a_freed_member_without_backing_gates_every_queued_record_of_its_tsg() {
         use crate::ga10x_gsp::RcNotify;
@@ -5116,9 +5920,8 @@ mod tests {
             gsp.test_push_rc_notify(RcNotify { scope: 0, ..tsg_rc(12) }); // 2: channel scope
             gsp.test_push_rc_notify(RcNotify { gfid: 1, ..tsg_rc(12) }); // 3: a VF's
             gsp.test_push_rc_notify(tsg_rc(20)); // 4: another TSG's channel
-            gsp.test_push_rc_notify(RcNotify { tsg_done: 2, ..tsg_rc(12) }); // 5: past B already
-            gsp.test_push_rc_notify(RcNotify { tsg_limit: 1, ..tsg_rc(10) }); // 6: B joined after it
-            gsp.test_push_rc_notify(tsg_rc(11)); // 7: names B, retired on the host: no lookup finds it
+            gsp.test_push_rc_notify(RcNotify { tsg_limit: 1, ..tsg_rc(10) }); // 5: B joined after it
+            gsp.test_push_rc_notify(tsg_rc(11)); // 6: names B, retired on the host: no lookup finds it
             crate::ga10x::with_test_control_gpu(1, gsp, || {
                 let g = crate::ga10x::get(1).unwrap();
                 let client = 0xc1d0_0001u32;
@@ -5142,11 +5945,10 @@ mod tests {
                     }
                     g.objs.note_chan_used(slot);
                 }
-                // B was retired on the host before record 7 arrived; its free comes now
+                // B was retired on the host before record 6 arrived; its free comes now
                 g.objs.chan[1].host_retired = true;
                 // A (backed) is freed first, then B (no backing): the record naming A is matched through what A's
-                // release kept. C, freed last without backing, moves no gate already set; the record already past B
-                // stops at C.
+                // release kept. C, freed last without backing, moves no gate already set.
                 for slot in 0..3 {
                     let mut c = g.objs.chan[slot];
                     if slot == 2 {
@@ -5164,12 +5966,12 @@ mod tests {
                 }
                 assert_eq!(
                     got,
-                    std::vec![(true, 2), (true, 2), (true, 0), (false, 0), (false, 0), (true, 3), (true, 0), (true, 2)]
+                    std::vec![(true, 2), (true, 2), (true, 0), (false, 0), (false, 0), (true, 0), (true, 2)]
                 );
                 // the record naming A stops at B: C would not have been written or woken
                 g.objs.chan[2].handle = 0xc36f_000c;
                 let rc = first.unwrap();
-                let mut members = TsgMembers { done: rc.tsg_done, limit: rc.tsg_limit, notify_err: 0 };
+                let mut members = TsgMembers { done: 0, limit: rc.tsg_limit, notify_err: 0 };
                 let mut written = std::vec::Vec::new();
                 let st = write_tsg_notifiers(
                     g,
@@ -5192,8 +5994,8 @@ mod tests {
     }
 
     /// Every live channel of a program gets the error and its listeners are woken; a client left out and a channel
-    /// retired on the host get nothing. A channel without a notifier, or whose notifier stays busy, is counted as not
-    /// told, and its listeners are woken all the same.
+    /// retired on the host get nothing. A channel without a notifier, or whose notifier cannot be written, is counted
+    /// as not told, and its listeners are woken all the same.
     #[test]
     fn rc_all_channels_tells_each_live_user_channel() {
         unsafe extern "C" {
@@ -5203,7 +6005,7 @@ mod tests {
         // SAFETY: fixture switches; the kernel-unit tests run on one thread
         unsafe {
             fixture_gsp_regs(true);
-            nv_rs_test_kernel_write_status(ST_BUSY_RETRY);
+            nv_rs_test_kernel_write_status(ST_NO_MEMORY);
         }
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             crate::ga10x::with_test_control_gpu(1, gsp, || {
@@ -5232,7 +6034,7 @@ mod tests {
                     }
                     g.objs.note_chan_used(slot);
                 }
-                // notifiers in system memory that stay busy
+                // notifiers in system memory that cannot be written
                 for (slot, err_ctxdma) in [(5usize, 0x2005u32), (6, 0)] {
                     let ch = &mut g.objs.chan[slot];
                     (ch.client, ch.handle, ch.chid) = (user, 0xc36f_0000 + slot as u32, 10 + slot as u32);
@@ -5272,20 +6074,12 @@ mod tests {
         }
     }
 
-    /// A listener failure of a member finished before a busy write survives the retry: the member is not notified
-    /// again, and the record still ends with the failure.
+    /// A listener failure of a member does not stop the walk: the later members are still written and notified, and
+    /// the record ends with the failure.
     #[test]
-    fn a_listener_failure_survives_a_busy_retry() {
-        let (first, after_first, second, after_second, written, notified) =
-            retry_tsg_record(ST_NO_MEMORY);
-        assert_eq!(
-            (first, after_first.done, after_first.notify_err),
-            (ST_NO_MEMORY, 1, ST_NO_MEMORY)
-        );
-        assert_eq!(
-            (second, after_second.done, after_second.notify_err),
-            (ST_NO_MEMORY, 2, ST_NO_MEMORY)
-        );
+    fn a_listener_failure_does_not_stop_the_walk() {
+        let (st, members, written, notified) = tsg_record(ST_NO_MEMORY);
+        assert_eq!((st, members.done, members.notify_err), (ST_NO_MEMORY, 2, ST_NO_MEMORY));
         assert_eq!(written, std::vec![0xc36f_0001, 0xc36f_0002]);
         assert_eq!(notified, std::vec![0x2001, 0x2002]);
     }
@@ -5467,7 +6261,19 @@ mod tests {
     }
 
     #[test]
-    fn tsg_alloc_clears_client_internal_flags_and_notifier_handles_on_620_params() {
+    fn tsg_alloc_clears_client_internal_flags_and_notifier_handles() {
+        // the sizes of the compiled-in releases: the word is the last of the struct
+        for release in nv_rs_core::profile::PROFILES {
+            let bytes = release.layout.rm.channel_group_alloc_bytes as usize;
+            assert_eq!(tsg_internal_flags(bytes), Some(bytes - 4), "{bytes} bytes");
+        }
+        assert_eq!(tsg_internal_flags(20), None); // 580
+        tsg_alloc_clears_client_fields::<28>(24); // 615
+        tsg_alloc_clears_client_fields::<32>(28); // 620 and later
+        tsg_alloc_clears_client_fields::<36>(28); // longer than any release's struct
+    }
+
+    fn tsg_alloc_clears_client_fields<const BYTES: usize>(internal_flags: usize) {
         use nv_rs_core::gpu::gsp_rpc::{
             RM_ALLOC_HEADER_BYTES as H, RM_CONTROL_HEADER_BYTES as CH,
         };
@@ -5498,7 +6304,7 @@ mod tests {
             |gsp| {
                 let st = crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
                     let g = crate::ga10x::get(gpu_id).unwrap();
-                    let mut params = [0u8; TSG_ALLOC_PARAMS_620];
+                    let mut params = [0u8; BYTES];
                     fw::wr32(&mut params, 0, 0xdead_0001).unwrap(); // hObjectError
                     fw::wr32(&mut params, 4, 0xdead_0002).unwrap(); // hObjectEccError
                     fw::wr32(&mut params, 8, 0x5c00_0001).unwrap(); // hVASpace
@@ -5506,13 +6312,13 @@ mod tests {
                     // Client-supplied forged internalFlags: TSG_ID=1 | TSG_ID_VALID | GSP_OWNED
                     fw::wr32(
                         &mut params,
-                        TSG_INTERNAL_FLAGS_OFFSET,
+                        internal_flags,
                         1 | TSG_INTERNAL_FLAGS_TSG_ID_VALID | (1 << 17),
                     )
                     .unwrap();
                     tsg_alloc(g, client, device, tsg, &mut params)
                 });
-                (st, gsp.test_cmdq_payload(1, H + TSG_ALLOC_PARAMS_620))
+                (st, gsp.test_cmdq_payload(1, H + BYTES))
             },
         );
         assert_eq!(st, Ok(ST_INSUFFICIENT_RESOURCES));
@@ -5521,13 +6327,13 @@ mod tests {
         assert_eq!(fw::rd32(&sent, 8).unwrap(), tsg);
         assert_eq!(fw::rd32(&sent, 12).unwrap(), 0xa06c);
 
-        let wire = &sent[H..H + TSG_ALLOC_PARAMS_620];
+        let wire = &sent[H..H + BYTES];
         assert_eq!(fw::rd32(wire, 0).unwrap(), 0);
         assert_eq!(fw::rd32(wire, 4).unwrap(), 0);
         assert_eq!(fw::rd32(wire, 8).unwrap(), 0x5c00_0001);
         assert_eq!(fw::rd32(wire, 12).unwrap(), 0x0b);
         assert_eq!(
-            fw::rd32(wire, TSG_INTERNAL_FLAGS_OFFSET).unwrap(),
+            fw::rd32(wire, internal_flags).unwrap(),
             0,
             "client internalFlags must be cleared per kernel_channel_group_api.c:125"
         );
@@ -5624,5 +6430,2004 @@ mod tests {
         assert_eq!(res, Ok(()));
         assert!(!held_after);
         assert!(!chid_used_after);
+    }
+
+    /// Verifies Vulkan `SIGKILL` (`vk_trace.err`): `fd=3` holds `C1` (creator of kernel-managed
+    /// `0x90f1` VAS `0xfade0003`) + `C2`, while `fd=13` holds `C3` (duped VAS `0xbeef0300` and
+    /// large VRAM mappings creating 2,048 page tables). Closing `fd=3` first preserves `C3`'s
+    /// shared root, and closing `fd=13` retires ALL 2,048 tracked tables with ZERO BAR1/PT reads
+    /// — matching stock `mmuWalkDestroy`.
+    #[test]
+    fn vulkan_sigkill_duped_large_tracked_vas_retires_synchronously_with_zero_pt_reads() {
+        let gpu_id = 0x0007_0063u32;
+        let client_fd3_a = 0xc1d0_1b61u32;
+        let client_fd3_b = 0xc1d0_1b63u32;
+        let client_fd13 = 0xc1d0_1b64u32;
+        let vas_src = 0xfade_0003u32;
+        let vas_dup_h = 0xbeef_0300u32;
+        let space_id = 9001u64;
+        const TOTAL_PAGES: usize = 2048;
+
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                let g = crate::ga10x::get(gpu_id).unwrap();
+                let mut bitmap = vec![u64::MAX; TOTAL_PAGES / 64];
+                let base = 0x100_0000u64;
+                g.mem.test_set_pool(base, TOTAL_PAGES, bitmap.as_mut_ptr());
+                g.mem.int_used = (TOTAL_PAGES as u64) * 0x1000;
+                g.mem.v3 = false;
+
+                let pages: Vec<u64> = (0..TOTAL_PAGES as u64)
+                    .map(|k| base + k * 0x1000)
+                    .collect();
+                let root = pages[0];
+                g.mem.test_register_vas_pages(root, &pages).unwrap();
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                assert_eq!(g.mem.test_vas_page_count(root), Some(TOTAL_PAGES));
+
+                seed_test_vas_auto(g, client_fd3_a, 0xfade_0001, vas_src, root, space_id);
+                assert_eq!(
+                    vas_dup(
+                        g,
+                        client_fd3_a,
+                        vas_src,
+                        client_fd13,
+                        0xbeef_0003,
+                        vas_dup_h
+                    ),
+                    Ok(())
+                );
+
+                crate::ga10x_mem::test_reset_pt_counters();
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+
+                // 1. Ascending FD close order (`fd=3` before `fd=13`): freeing `C1` and `C2`
+                //    keeps `root` and all 2,048 tracked tables live for `C3`.
+                client_free(g, client_fd3_a);
+                client_free(g, client_fd3_b);
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 0);
+                assert_eq!(g.mem.int_used, (TOTAL_PAGES as u64) * 0x1000);
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                assert!(has_vas_root_for_space(g, root, space_id));
+
+                // 2. `fd=13` closes `C3` (last holder of `root`): all 2,048 tables MUST retire
+                //    with ZERO hardware page-table reads.
+                client_free(g, client_fd13);
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+                assert_eq!(
+                    crate::ga10x_mem::test_rd64_calls(),
+                    0,
+                    "CPU-tracked VAS teardown must perform zero PCIe/PT reads"
+                );
+                assert!(!is_vas_space_unretired(g, root, space_id));
+                assert!(has_retired_vas(g, root, space_id));
+                assert_eq!(g.mem.int_used, 0);
+                assert_eq!(g.mem.test_tracked_vas_count(), 0);
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+
+                // 3. Reverse FD close order (`fd=13` before `fd=3`).
+                bitmap.fill(u64::MAX);
+                g.mem.test_set_pool(base, TOTAL_PAGES, bitmap.as_mut_ptr());
+                g.mem.int_used = (TOTAL_PAGES as u64) * 0x1000;
+                g.mem.test_register_vas_pages(root, &pages).unwrap();
+                seed_test_vas_auto(g, client_fd3_a, 0xfade_0001, vas_src, root, space_id + 1);
+                assert_eq!(
+                    vas_dup(
+                        g,
+                        client_fd3_a,
+                        vas_src,
+                        client_fd13,
+                        0xbeef_0003,
+                        vas_dup_h
+                    ),
+                    Ok(())
+                );
+                client_free(g, client_fd13);
+                assert_eq!(g.mem.int_used, (TOTAL_PAGES as u64) * 0x1000);
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                client_free(g, client_fd3_a);
+                assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+                assert_eq!(g.mem.int_used, 0);
+                assert_eq!(g.mem.test_tracked_vas_count(), 0);
+                assert!(has_retired_vas(g, root, space_id + 1));
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+            });
+        });
+    }
+
+    /// Shared RAM-backed test GPU fixture owning the allocation bitmap and backing RAM for
+    /// the duration of `body` and unconditionally resetting TLB overrides and pool pointers
+    /// before releasing backing storage. `g.mem` writes both through raw pointers, so `body` gets no reference to
+    /// them (`test_pool_bitmap`). A `body` that calls code which looks the GPU up itself uses
+    /// [`with_ram_backed_test_pool`].
+    pub(crate) fn with_ram_backed_test_gpu(
+        gpu_id: u32,
+        base: u64,
+        pool_pages: usize,
+        v3: bool,
+        body: impl FnOnce(&mut Ga10xGpu),
+    ) {
+        with_ram_backed_test_pool(gpu_id, base, pool_pages, v3, || {
+            body(crate::ga10x::get(gpu_id).unwrap())
+        });
+    }
+
+    /// [`with_ram_backed_test_gpu`] without a reference to the GPU: `ga10x::get` makes a new `&mut` at each call, so
+    /// `body` takes one for each step.
+    pub(crate) fn with_ram_backed_test_pool(
+        gpu_id: u32,
+        base: u64,
+        pool_pages: usize,
+        v3: bool,
+        body: impl FnOnce(),
+    ) {
+        assert_eq!(pool_pages % 64, 0, "pool_pages must be a multiple of 64");
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                struct ResetOnDrop(u32);
+                impl Drop for ResetOnDrop {
+                    fn drop(&mut self) {
+                        TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                        crate::ga10x::get(self.0).unwrap().mem.test_set_ram_backing(
+                            0,
+                            0,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                            false,
+                        );
+                    }
+                }
+                let mut bitmap = vec![0u64; pool_pages / 64];
+                let mut ram = vec![0u8; pool_pages * 0x1000];
+                crate::ga10x::get(gpu_id).unwrap().mem.test_set_ram_backing(
+                    base,
+                    pool_pages,
+                    bitmap.as_mut_ptr(),
+                    ram.as_mut_ptr(),
+                    v3,
+                );
+                let _reset = ResetOnDrop(gpu_id);
+                body();
+            });
+        });
+    }
+
+    /// A root without a table list frees nothing: once its tables are freed, the pages may belong to someone else.
+    #[test]
+    fn freeing_a_root_without_a_table_list_leaves_the_pool_alone() {
+        for v3 in [false, true] {
+            with_ram_backed_test_gpu(0x0007_0074, 0x400_0000, 64, v3, |g| {
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                free_space(g, root);
+                assert_eq!(g.mem.int_used, 0);
+
+                assert_eq!(g.mem.alloc(0x1000, 0x1000), Some(root), "the root page is reused");
+                free_space(g, root);
+                assert_eq!(g.mem.int_used, 0x1000, "v3={v3}");
+            });
+        }
+    }
+
+    /// A new table below a root without a table list could never be freed: the mapping fails, the table goes back to the
+    /// pool and no directory entry points to it.
+    #[test]
+    fn a_new_table_under_a_root_without_a_table_list_is_refused() {
+        const VA: u64 = 0x1_0000_0000;
+        for v3 in [false, true] {
+            with_ram_backed_test_gpu(0x0007_0079, 0x900_0000, 64, v3, |g| {
+                assert_eq!(g.mem.test_register_vas_pages(0, &[]), Err(EINVAL), "0 marks a free slot");
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                g.mem.map4k_range_vram(root, VA, 0x2000_0000, 512, 0).expect("map 2 MiB");
+                // A second root with the same directories below it, which nobody registered.
+                let unlisted = g.mem.alloc(0x1000, 0x1000).expect("unlisted root");
+                for off in [0, 8] {
+                    g.mem.wr64(unlisted + off, g.mem.rd64(root + off));
+                }
+                // every page in use: the pool hands them out from its start
+                let pages = |g: &Ga10xGpu| -> Vec<u64> {
+                    (0..g.mem.int_used / 8).map(|i| g.mem.rd64(0x900_0000 + i * 8)).collect()
+                };
+                let before = (pages(g), g.mem.int_used, g.mem.test_vas_page_count(root));
+
+                // no page table yet at this address
+                assert_eq!(g.mem.map4k(unlisted, VA + 0x20_0000, 0x2100_0000, false), Err(ENOMEM));
+                assert_eq!(g.mem.sparsify_range(unlisted, VA + 0x20_0000, 0x1_0000), Err(ENOMEM));
+                if !v3 {
+                    // `demote_2m_to_64k` records its table itself
+                    assert_eq!(g.mem.map4k_range_vram(unlisted, VA + 0x2_0000, 0x2200_0000, 16, 0), Err(EINVAL));
+                }
+                assert!(
+                    (pages(g), g.mem.int_used, g.mem.test_vas_page_count(root)) == before,
+                    "v3={v3}: nothing linked, nothing kept"
+                );
+
+                g.mem.map4k(root, VA + 0x20_0000, 0x2100_0000, false).expect("the listed root still maps");
+                g.mem.free(unlisted, 0x1000);
+
+                // Root 0 does not match the slot of a retired space either.
+                let other = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("other root");
+                assert!(g.mem.free_tracked_vas_pages(root));
+                let used = g.mem.int_used;
+                assert_eq!(g.mem.map4k(0, VA, 0x2100_0000, false), Err(ENOMEM));
+                assert_eq!(g.mem.int_used, used);
+                assert!(g.mem.free_tracked_vas_pages(other));
+                assert_eq!(g.mem.int_used, 0);
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// Allocator-driven tests for BOTH MMU v2 (`v3 = false`) and MMU v3 (`v3 = true`): every page
+    /// table and directory is allocated through the real production `Ga10xMem` paths
+    /// (`vas_server_pdes`, `map4k_range_vram`, 2 MiB -> 64 KiB and 2 MiB -> 4 KiB demotion,
+    /// 64 KiB -> 4 KiB demotion, `map4k_range_sysmem`, `map4k_flags`, `sparsify_range`, and
+    /// `unsparsify_range`) without any `test_register_vas_pages()` injection, verifying 100% page
+    /// reclamation, zero double-frees, and zero PT reads during teardown.
+    #[test]
+    fn allocator_driven_mmu_v2_and_v3_tracked_vas_teardown_reclaims_all_tables_with_zero_pt_reads() {
+        for v3 in [false, true] {
+            let gpu_id = if v3 { 0x0007_0065u32 } else { 0x0007_0064u32 };
+            let client_a = 0xc1d0_2001u32;
+            let client_b = 0xc1d0_2002u32;
+            let vas_src = 0xfade_2001u32;
+            let vas_dup_h = 0xbeef_2002u32;
+            let space_id = if v3 { 9102u64 } else { 9101u64 };
+
+            with_ram_backed_test_gpu(gpu_id, 0x400_0000, 256, v3, |g| {
+                let mut params = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+                let init_pages = if v3 { 5usize } else { 4usize };
+                assert_eq!(g.mem.test_vas_page_count(root), Some(init_pages));
+
+                // Exercise real production allocators: mappings, demotions, and sparse splits.
+                // 1. 2 MiB VRAM leaf -> demote to 64 KiB Big-PT (v2) / 4 KiB PTs (v3).
+                let va_2m_a = 0x1_0000_0000u64;
+                g.mem
+                    .map4k_range_vram(root, va_2m_a, 0x2000_0000, 512, 0)
+                    .expect("map 2 MiB VRAM leaf A");
+                g.mem
+                    .map4k_range_vram(root, va_2m_a + 0x2_0000, 0x2100_0000, 16, 0)
+                    .expect("overwrite 64 KiB (demote_2m_to_64k on v2)");
+
+                // 2. 2 MiB VRAM leaf -> partial unmap demoting 2 MiB -> 4 KiB Small-PT.
+                let va_2m_b = 0x1_0020_0000u64;
+                g.mem
+                    .map4k_range_vram(root, va_2m_b, 0x2200_0000, 512, 0)
+                    .expect("map 2 MiB VRAM leaf B");
+                g.mem
+                    .unmap4k_range(root, va_2m_b + 0x1000, 3)
+                    .expect("partial unmap demote_2m_to_4k");
+
+                // 3. 64 KiB Big-PT entry -> partial unmap demoting 64 KiB -> 4 KiB Small-PT.
+                let va_64k = 0x1_0040_0000u64;
+                g.mem
+                    .map4k_range_vram(root, va_64k, 0x2300_0000, 16, 0)
+                    .expect("map 64 KiB Big-PT range");
+                g.mem
+                    .unmap4k_range(root, va_64k + 0x2000, 2)
+                    .expect("partial unmap demote_64k_to_4k");
+
+                // 4. Sysmem 4 KiB range + single 4 KiB map in another 512 MiB PD1 branch.
+                let sys_dmas = [0x3_0000_0000u64, 0x3_0000_1000, 0x3_0000_2000, 0x3_0000_3000];
+                g.mem
+                    .map4k_range_sysmem(root, 0x1_2000_0000, &sys_dmas, 0)
+                    .expect("map4k_range_sysmem");
+                g.mem
+                    .map4k_flags(root, 0x2_0000_0000, 0x3_1000_0000, true, 0, false, true)
+                    .expect("map4k_flags in distinct PD2/PD1 branch");
+
+                // 5. Sparse tables: 512 MiB sparse PD1 split via partial unsparsify, plus
+                //    unaligned sub-2 MiB sparse tables (Big-PT + Small-PT on v2, PT on v3).
+                let va_sparse_512m = 0x4_0000_0000u64;
+                g.mem
+                    .sparsify_range(root, va_sparse_512m, 0x2000_0000)
+                    .expect("sparsify 512 MiB PD1 slot");
+                g.mem
+                    .unsparsify_range(root, va_sparse_512m + 0x1000, 0x3000)
+                    .expect("partial unsparsify splits sparse PD1 -> PD0 -> PT");
+                g.mem
+                    .sparsify_range(root, 0x4_2000_0000, 0x1_3000)
+                    .expect("sparsify unaligned sub-2MiB range allocates sparse tables");
+
+                let allocated_pages = (g.mem.int_used / 0x1000) as usize;
+                assert!(
+                    allocated_pages > init_pages + 6,
+                    "v3={v3} expected real child tables beyond initial {init_pages}, got {allocated_pages}"
+                );
+                assert_eq!(
+                    g.mem.test_vas_page_count(root),
+                    Some(allocated_pages),
+                    "v3={v3} every allocated table must be tracked in VasPageList"
+                );
+
+                seed_test_vas_auto(g, client_a, 0xfade_0001, vas_src, root, space_id);
+                assert_eq!(
+                    vas_dup(g, client_a, vas_src, client_b, 0xbeef_0001, vas_dup_h),
+                    Ok(())
+                );
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+                crate::ga10x_mem::test_reset_pt_counters();
+
+                // Freeing creator keeps all tracked tables alive for dup holder.
+                client_free(g, client_a);
+                assert_eq!(g.mem.int_used, (allocated_pages as u64) * 0x1000);
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                assert_eq!(crate::ga10x_mem::test_free_calls(), 0);
+
+                // Freeing last holder retires all tables with ZERO PT reads and ZERO leaks.
+                crate::ga10x_mem::test_reset_pt_counters();
+                client_free(g, client_b);
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+                assert_eq!(
+                    crate::ga10x_mem::test_rd64_calls(),
+                    0,
+                    "v3={v3} tracked teardown must perform zero Ga10xMem::rd64 calls"
+                );
+                assert_eq!(g.mem.int_used, 0);
+                assert_eq!(g.mem.test_tracked_vas_count(), 0);
+                assert_eq!(crate::ga10x_mem::test_free_calls(), allocated_pages as u64);
+                assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// Verifies stock `580.178.04` OOM unwinding & quarantine semantics:
+    /// 1. Host-heap OOM during VAS registration (`vas_server_pdes`) — both on inner page-list
+    ///    reservation AND on `self.vas_pages.reserve_one()` after populating the inner list —
+    ///    fails with `ENOMEM`, frees the inner host list, and unwinds every PD page.
+    /// 2. Host-heap OOM during `KernelVec` growth in `record_vas_page()` AFTER recording real
+    ///    child tables fails the mapping with `ENOMEM`, unwinds the newly allocated child table
+    ///    before linking it into any parent PDE, keeps existing tracking intact, and later VAS
+    ///    teardown reclaims every committed page with zero PT reads and zero double-frees.
+    /// 3. Failed TLB invalidation quarantines the VAS while keeping ALL tracked pages allocated
+    ///    until a later `retry_unretired_vas()` succeeds and retires them with zero PT reads.
+    #[test]
+    fn vas_tracking_oom_unwinds_newly_allocated_tables_and_quarantine_retains_tracked_pages() {
+        with_ram_backed_test_gpu(0x0007_0066, 0x500_0000, 256, false, |g| {
+            // Part 1a: Inner page-list registration OOM in `vas_server_pdes()` returns `ENOMEM`
+            // and unwinds all 4 newly allocated PD pages cleanly.
+            let mut params = [0u8; 0xb8];
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(g.mem.vas_server_pdes(&mut params), Err(ENOMEM));
+            }
+            assert_eq!(g.mem.int_used, 0, "registration OOM must unwind all PD pages");
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+
+            // Part 1b: Second-allocation OOM (`self.vas_pages.reserve_one()` fails AFTER inner
+            // `pages` list succeeds and is populated) frees the inner host list AND reclaims all
+            // 4 GPU PD directory pages.
+            crate::ga10x_mem::test_reset_pt_counters();
+            let (allocs_before, frees_before) = crate::kernel_vec::test_oom::alloc_free_counts();
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(1);
+                assert_eq!(g.mem.vas_server_pdes(&mut params), Err(ENOMEM));
+            }
+            let (allocs_after, frees_after) = crate::kernel_vec::test_oom::alloc_free_counts();
+            assert_eq!(
+                allocs_after - allocs_before,
+                1,
+                "expected inner pages allocation to succeed before vas_pages.reserve_one() failed"
+            );
+            assert_eq!(
+                frees_after - frees_before,
+                1,
+                "inner pages host list must be freed when vas_pages.reserve_one() fails"
+            );
+            assert_eq!(g.mem.int_used, 0, "outer vas_pages OOM must unwind all PD pages");
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 4);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+
+            // Part 2: Growth OOM in `record_vas_page()` after recording real child tables.
+            let root1 = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+            assert_eq!(g.mem.test_tracked_vas_count(), 1);
+            assert_eq!(g.mem.test_vas_page_count(root1), Some(4));
+
+            // Record several real child tables cleanly first (forcing at least one real growth).
+            for k in 0..5u64 {
+                g.mem
+                    .map4k_flags(
+                        root1,
+                        0x1_0000_0000 + k * 0x20_0000,
+                        0x4000_0000 + k * 0x1000,
+                        false,
+                        0,
+                        false,
+                        false,
+                    )
+                    .expect("initial tracked child tables");
+            }
+            let tracked_before_oom = g
+                .mem
+                .test_vas_page_count(root1)
+                .expect("root1 still tracked before growth OOM");
+            assert!(
+                tracked_before_oom > 8,
+                "expected > 8 tracked pages before OOM, got {tracked_before_oom}"
+            );
+
+            // Force the next `KernelVec` realloc inside `record_vas_page()` to fail with OOM:
+            // the failing mapping MUST return `Err(ENOMEM)`, unwind its newly allocated table
+            // (leaving `int_used` equal to the pre-failure tracked count), and preserve the
+            // existing tracked page list intact.
+            let mut failed_va = 0u64;
+            let mut used_before_fail = 0u64;
+            let mut tracked_before_fail = 0usize;
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                for k in 5..64u64 {
+                    let va = 0x1_0000_0000 + k * 0x20_0000;
+                    let snap_used = g.mem.int_used;
+                    let snap_tracked = g.mem.test_vas_page_count(root1).unwrap();
+                    match g.mem.map4k_flags(
+                        root1,
+                        va,
+                        0x4100_0000 + k * 0x1000,
+                        false,
+                        0,
+                        false,
+                        false,
+                    ) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            assert_eq!(e, ENOMEM);
+                            failed_va = va;
+                            used_before_fail = snap_used;
+                            tracked_before_fail = snap_tracked;
+                            break;
+                        }
+                    }
+                }
+            }
+            assert_ne!(failed_va, 0, "growth OOM must fail the mapping with ENOMEM");
+            assert_eq!(
+                g.mem.int_used, used_before_fail,
+                "growth OOM must unwind the newly allocated table without leaking"
+            );
+            assert_eq!(
+                g.mem.test_vas_page_count(root1),
+                Some(tracked_before_fail),
+                "existing tracked VAS list must stay intact after growth OOM"
+            );
+            assert_eq!(
+                g.mem.probe4k(root1, failed_va).1 & 1,
+                0,
+                "failed mapping must not publish a valid PTE"
+            );
+
+            // After OOM clears, the same mapping succeeds and tracked teardown retires 100%
+            // of committed pages with ZERO hardware PT reads and ZERO double-frees.
+            g.mem
+                .map4k_flags(root1, failed_va, 0x4200_0000, false, 0, false, false)
+                .expect("mapping succeeds once host heap recovers");
+            let total_pages_1 = (g.mem.int_used / 0x1000) as usize;
+            assert_eq!(g.mem.test_vas_page_count(root1), Some(total_pages_1));
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            crate::ga10x_mem::test_reset_pt_counters();
+            seed_test_vas_auto(g, 0xc1d0_3001, 0xfade_0001, 0xfade_3001, root1, 9201);
+            client_free(g, 0xc1d0_3001);
+
+            assert_eq!(
+                crate::ga10x_mem::test_rd64_calls(),
+                0,
+                "preserved tracking must retire with zero PT reads after OOM unwind"
+            );
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), total_pages_1 as u64);
+            assert_eq!(
+                crate::ga10x_mem::test_double_free_calls(),
+                0,
+                "tracked teardown must reclaim every page exactly once"
+            );
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+
+            // Part 3: Failed TLB invalidation quarantines VAS and keeps tracked pages live
+            // until `retry_unretired_vas()` succeeds.
+            let root2 = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes 2");
+            g.mem
+                .map4k_range_vram(root2, 0x3_0000_0000, 0x4400_0000, 512, 0)
+                .expect("map 2 MiB for quarantine test");
+            g.mem
+                .unmap4k_range(root2, 0x3_0000_1000, 2)
+                .expect("demote 2 MiB for quarantine test");
+            let total_pages_2 = (g.mem.int_used / 0x1000) as usize;
+            assert!(total_pages_2 > 4);
+            assert_eq!(g.mem.test_vas_page_count(root2), Some(total_pages_2));
+
+            seed_test_vas_auto(g, 0xc1d0_3002, 0xfade_0002, 0xfade_3002, root2, 9202);
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            crate::ga10x_mem::test_reset_pt_counters();
+            client_free(g, 0xc1d0_3002);
+
+            assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+            assert!(is_vas_space_unretired(g, root2, 9202));
+            assert!(!has_retired_vas(g, root2, 9202));
+            assert_eq!(
+                g.mem.int_used,
+                (total_pages_2 as u64) * 0x1000,
+                "tracked pages must stay allocated while TLB invalidation is unconfirmed"
+            );
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 0);
+            assert_eq!(g.mem.test_vas_page_count(root2), Some(total_pages_2));
+
+            // Retry succeeds -> tracked pages are freed with zero PT reads and zero leaks.
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            crate::ga10x_mem::test_reset_pt_counters();
+            assert_eq!(retry_unretired_vas(g, root2, 9202), Some(true));
+            assert!(!is_vas_space_unretired(g, root2, 9202));
+            assert!(has_retired_vas(g, root2, 9202));
+            assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), total_pages_2 as u64);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// Targeted MMU v3 (`V3RootTables::alloc_table()`) OOM coverage:
+    /// 1. Outer `self.vas_pages.reserve_one()` failure on v3 frees the inner list and all 5 PD pages.
+    /// 2. Tracking-vector growth OOM during a single-page map (`map4k_flags`), a v3 sparse split
+    ///    (`unsparsify_range`) and a range map (`v3_set_4k`) returns `ENOMEM`, unwinds newly allocated
+    ///    tables, leaves existing mappings intact, and subsequent teardown reclaims every committed v3
+    ///    table exactly once.
+    #[test]
+    fn mmu_v3_tracking_growth_and_registration_oom_unwind_cleanly() {
+        with_ram_backed_test_gpu(0x0007_006au32, 0x560_0000, 256, true, |g| {
+            let mut params = [0u8; 0xb8];
+
+            // 1. Outer `vas_pages.reserve_one()` OOM on MMU v3 cleans up inner host list + 5 PD pages.
+            crate::ga10x_mem::test_reset_pt_counters();
+            let (allocs_before, frees_before) = crate::kernel_vec::test_oom::alloc_free_counts();
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(1);
+                assert_eq!(g.mem.vas_server_pdes(&mut params), Err(ENOMEM));
+            }
+            let (allocs_after, frees_after) = crate::kernel_vec::test_oom::alloc_free_counts();
+            assert_eq!(allocs_after - allocs_before, 1);
+            assert_eq!(frees_after - frees_before, 1);
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 5);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+
+            // 2. Establish an existing v3 mapping + a 512 MiB sparse PD1 range.
+            let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes v3");
+            let va_keep = 0x1_0000_0000u64;
+            let pa_keep = 0x4000_0000u64;
+            g.mem
+                .map4k_flags(root, va_keep, pa_keep, false, 0, false, false)
+                .expect("map existing v3 page");
+            let pte_keep_before = g.mem.probe4k(root, va_keep).1;
+            assert_ne!(pte_keep_before & 1, 0);
+            let va_sparse = 0x4_0000_0000u64;
+            g.mem
+                .sparsify_range(root, va_sparse, 0x2000_0000)
+                .expect("sparsify v3 512 MiB range");
+
+            // Fill v3 tracking vector to exact capacity so the next `V3RootTables::alloc_table()`
+            // call forces a host `KernelVec` reallocation.
+            let mut next_slot = 1u64;
+            while g.mem.test_vas_page_count(root) != g.mem.test_vas_page_cap(root) {
+                g.mem
+                    .map4k_flags(
+                        root,
+                        va_keep + next_slot * 0x20_0000,
+                        pa_keep + next_slot * 0x1000,
+                        false,
+                        0,
+                        false,
+                        false,
+                    )
+                    .expect("fill v3 tracking capacity");
+                next_slot += 1;
+                assert!(next_slot < 64);
+            }
+            let tracked_at_cap = g.mem.test_vas_page_count(root).unwrap();
+            let used_at_cap = g.mem.int_used;
+
+            // 2a. `map4k_flags` (`pde_child_v3`) tracking-growth OOM returns `ENOMEM`, unwinds temp table, and
+            //     keeps existing mappings and tracking intact.
+            let va_fail_4k = va_keep + next_slot * 0x20_0000;
+            crate::ga10x_mem::test_reset_pt_counters();
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(
+                    g.mem.map4k_flags(root, va_fail_4k, 0x4500_0000, false, 0, false, false),
+                    Err(ENOMEM)
+                );
+            }
+            assert_eq!(g.mem.int_used, used_at_cap);
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_at_cap));
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.probe4k(root, va_keep).1, pte_keep_before);
+            assert_eq!(g.mem.probe4k(root, va_fail_4k).1 & 1, 0);
+
+            // 2b. Sparse split (`unsparsify_range` on v3) at exact capacity hits `ENOMEM` inside
+            //     `V3RootTables::alloc_table()`, unwinds the table, and leaves existing state intact.
+            crate::ga10x_mem::test_reset_pt_counters();
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(
+                    g.mem.unsparsify_range(root, va_sparse + 0x1000, 0x2000),
+                    Err(ENOMEM)
+                );
+            }
+            assert_eq!(g.mem.int_used, used_at_cap);
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_at_cap));
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.probe4k(root, va_keep).1, pte_keep_before);
+
+            // 2c. The range mapper (`v3_set_4k`) crosses from the last mapped 2 MiB window into one without a
+            //     table: the two pages before the boundary are mapped and reported, the two after it are not.
+            let va_range = va_fail_4k - 0x2000;
+            let pa_range = 0x4600_0000u64;
+            crate::ga10x_mem::test_reset_pt_counters();
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(
+                    g.mem.map4k_range_vram_flags_tracked(root, va_range, pa_range, 4, 0, false, false),
+                    Err((ENOMEM, 2))
+                );
+            }
+            assert_eq!(g.mem.int_used, used_at_cap);
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_at_cap));
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.probe4k(root, va_keep).1, pte_keep_before);
+            for page in 0..4u64 {
+                let pte = g.mem.probe4k(root, va_range + page * 0x1000).1;
+                let want = fw::v3_range_pte(pa_range + page * 0x1000, false, 0, false, false);
+                assert_eq!(pte, if page < 2 { want } else { 0 }, "page {page}");
+            }
+
+            // 3. After OOM clears, all three operations succeed and tracked teardown reclaims every
+            //    committed v3 table exactly once with zero PT reads.
+            g.mem
+                .map4k_range_vram_flags_tracked(root, va_range, pa_range, 4, 0, false, false)
+                .expect("v3 range map succeeds after OOM");
+            g.mem
+                .map4k_flags(root, va_fail_4k, 0x4500_0000, false, 0, false, false)
+                .expect("v3 map succeeds after OOM");
+            g.mem
+                .unsparsify_range(root, va_sparse + 0x1000, 0x2000)
+                .expect("v3 sparse split succeeds after OOM");
+            let total_committed = (g.mem.int_used / 0x1000) as usize;
+            assert_eq!(g.mem.test_vas_page_count(root), Some(total_committed));
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            crate::ga10x_mem::test_reset_pt_counters();
+            seed_test_vas_auto(g, 0xc1d0_3015, 0xfade_0015, 0xfade_3015, root, 9215);
+            client_free(g, 0xc1d0_3015);
+            assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), total_committed as u64);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    #[test]
+    fn duplicate_active_vas_registration_is_rejected_and_preserves_existing_ownership() {
+        with_ram_backed_test_gpu(0x0007_0068, 0x520_0000, 64, false, |g| {
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+            g.mem
+                .map4k_flags(root, 0x1_0000_0000, 0x4000_0000, false, 0, false, false)
+                .expect("record child tables");
+            let tracked = g.mem.test_vas_page_count(root).unwrap();
+            assert!(tracked > 4);
+            let used = g.mem.int_used;
+
+            // Duplicate registration for an already-tracked root must fail with `EINVAL`
+            // both normally and under OOM without disturbing the recorded ownership list.
+            assert_eq!(g.mem.test_register_vas_pages(root, &[root]), Err(EINVAL));
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(g.mem.test_register_vas_pages(root, &[root]), Err(EINVAL));
+            }
+            assert_eq!(g.mem.test_tracked_vas_count(), 1);
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked));
+            assert_eq!(g.mem.int_used, used);
+
+            // Teardown still reclaims every tracked page with zero PT reads.
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            crate::ga10x_mem::test_reset_pt_counters();
+            seed_test_vas_auto(g, 0xc1d0_3011, 0xfade_0011, 0xfade_3011, root, 9211);
+            client_free(g, 0xc1d0_3011);
+            assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), tracked as u64);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// An unmap whose end is not a 64-bit address is refused before it changes anything.
+    #[test]
+    fn unmap_of_a_range_that_ends_past_the_address_space_is_refused() {
+        use crate::ga10x_gsp::EINVAL;
+        const VA: u64 = 0x1_0000_0000;
+        for v3 in [false, true] {
+            with_ram_backed_test_gpu(0x0007_007b, 0x980_0000, 64, v3, |g| {
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                g.mem.map4k(root, VA, 0x2000_0000, false).expect("map 4 KiB");
+                let (mapped, used) = (g.mem.probe4k(root, VA), g.mem.int_used);
+                assert_ne!(mapped.1 & 1, 0);
+                // the end overflows, then already the length in bytes
+                for pages in [u64::MAX >> 12, 1 << 52] {
+                    assert_eq!(g.mem.unmap4k_range(root, VA, pages), Err(EINVAL), "v3={v3} pages={pages:#x}");
+                }
+                assert_eq!((g.mem.probe4k(root, VA), g.mem.int_used), (mapped, used));
+            });
+        }
+    }
+
+    /// An unmap whose end cuts through a large page needs a table for the rest of that page. With no room for it, in
+    /// the table list (host heap) or in the page-table pool, nothing is unmapped, and the repeated unmap works.
+    #[test]
+    fn unmap_without_room_for_the_split_at_its_end_leaves_the_range_mapped() {
+        const VA: u64 = 0x1_0000_0000;
+        // (page size, whole pages before the cut one)
+        for (page, whole) in [(0x20_0000u64, 1u64), (0x1_0000, 3)] {
+            for heap in [true, false] {
+                with_ram_backed_test_gpu(0x0007_0078, 0x8c0_0000, 128, false, |g| {
+                    let mut params = [0u8; 0xb8];
+                    let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+                    let mapped = page * (whole + 1);
+                    let end = VA + mapped - 0x3000;
+                    g.mem.map4k_range_vram(root, VA, 0x2000_0000, mapped >> 12, 0).expect("map large pages");
+                    // the entries of the large pages: in the PD0, or in the big page table it points to
+                    let pd0 = g.mem.test_find_pd0(root, VA).expect("PD0");
+                    let (table, step) = match page {
+                        0x20_0000 => (pd0, 16),
+                        _ => (g.mem.pde_target(g.mem.rd64(pd0)).expect("big page table"), 8),
+                    };
+                    let entries = |g: &Ga10xGpu| [0, 1, 2, 3].map(|i| g.mem.rd64(table + i * step));
+                    let before = entries(g);
+                    assert!(before[..=whole as usize].iter().all(|e| e & 1 != 0), "mapped with large pages");
+
+                    // Other 2 MiB slots use up the list's capacity, or the pool itself.
+                    let mut other = VA + 0x1000_0000;
+                    let mut full = Vec::new();
+                    if heap {
+                        while g.mem.test_vas_page_count(root) != g.mem.test_vas_page_cap(root) {
+                            g.mem.map4k(root, other, 0x2800_0000, false).expect("fill the list");
+                            other += 0x20_0000;
+                        }
+                    } else {
+                        full.extend(core::iter::from_fn(|| g.mem.alloc(0x1000, 0x1000)));
+                    }
+                    let used = g.mem.int_used;
+                    let pages = (end - VA) >> 12;
+                    {
+                        let _oom = heap.then(|| crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0));
+                        // No page to unmap inside a large page: nothing to split either.
+                        for restore_sparse in [false, true] {
+                            assert_eq!(g.mem.unmap4k_range_opt(root, end, 0, restore_sparse), Ok(()));
+                        }
+                        assert_eq!(g.mem.unmap4k_range(root, VA, pages), Err(ENOMEM));
+                    }
+                    assert_eq!((entries(g), g.mem.int_used), (before, used), "page {page:#x}, heap {heap}");
+
+                    for p in full {
+                        g.mem.free(p, 0x1000);
+                    }
+                    g.mem.unmap4k_range(root, VA, pages).expect("the repeated unmap");
+                    assert_eq!(entries(g), [0; 4]);
+                    let pte = |va| g.mem.probe4k(root, va).1;
+                    assert_eq!((pte(VA) & 1, pte(end - 0x1000) & 1), (0, 0));
+                    for left in 0..3 {
+                        let pa = 0x2000_0000 + mapped - 0x3000 + left * 0x1000;
+                        assert_eq!((pte(end + left * 0x1000) >> 8) << 12, pa, "the rest of the cut page");
+                    }
+                    assert!(g.mem.free_tracked_vas_pages(root));
+                    assert_eq!(g.mem.int_used, 0);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn demote_2m_to_64k_tracking_oom_preserves_2m_leaf_and_releases_big_pt() {
+        with_ram_backed_test_gpu(0x0007_0069, 0x540_0000, 128, false, |g| {
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+            let va_2m = 0x1_0000_0000u64;
+            g.mem
+                .map4k_range_vram(root, va_2m, 0x2000_0000, 512, 0)
+                .expect("map 2 MiB VRAM leaf");
+
+            // Fill the VAS tracking vector to exact capacity using separate 2 MiB slots so
+            // the very next `record_vas_page()` inside `demote_2m_to_64k()` must reallocate.
+            for k in 1..64u64 {
+                if g.mem.test_vas_page_count(root) == g.mem.test_vas_page_cap(root) {
+                    break;
+                }
+                g.mem
+                    .map4k_flags(
+                        root,
+                        va_2m + k * 0x20_0000,
+                        0x2100_0000 + k * 0x1000,
+                        false,
+                        0,
+                        false,
+                        false,
+                    )
+                    .expect("fill tracking capacity");
+            }
+            let tracked_before = g.mem.test_vas_page_count(root).unwrap();
+            assert_eq!(
+                Some(tracked_before),
+                g.mem.test_vas_page_cap(root),
+                "tracking list must be at exact capacity before OOM injection"
+            );
+
+            let pd0 = g.mem.test_find_pd0(root, va_2m).expect("pd0 for 2 MiB leaf");
+            let slot_off = ((va_2m >> 21) & 0xff) * 16;
+            let leaf_before = g.mem.rd64(pd0 + slot_off);
+            assert_ne!(leaf_before & 1, 0, "expected valid 2 MiB leaf PTE before demotion");
+            let used_before = g.mem.int_used;
+            crate::ga10x_mem::test_reset_pt_counters();
+
+            // Inject host-heap OOM: `demote_2m_to_64k()` allocates & initializes the Big-PT,
+            // hits `ENOMEM` when recording it, releases the temp Big-PT, and leaves the
+            // original 2 MiB leaf PTE and ownership list completely intact.
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(
+                    g.mem.map4k_range_vram(root, va_2m + 0x2_0000, 0x2500_0000, 16, 0),
+                    Err(ENOMEM)
+                );
+            }
+            assert_eq!(
+                g.mem.rd64(pd0 + slot_off),
+                leaf_before,
+                "tracking OOM in demote_2m_to_64k must preserve the original 2 MiB leaf PTE"
+            );
+            assert_eq!(
+                g.mem.int_used, used_before,
+                "temporary Big-PT must be freed on tracking OOM"
+            );
+            assert_eq!(crate::ga10x_mem::test_free_calls(), 1);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_before));
+
+            // Retrying without OOM succeeds, links the Big-PT, and tears down cleanly.
+            g.mem
+                .map4k_range_vram(root, va_2m + 0x2_0000, 0x2500_0000, 16, 0)
+                .expect("retry demote_2m_to_64k after OOM");
+            let pde_after = g.mem.rd64(pd0 + slot_off);
+            assert_ne!(pde_after, leaf_before);
+            assert_eq!(pde_after & 1, 0, "demoted PD0 slot must now hold a Big-PT PDE");
+            assert_ne!((pde_after >> 1) & 3, 0, "demoted PD0 slot must have valid PDE aperture");
+            assert_eq!(g.mem.test_vas_page_count(root), Some(tracked_before + 1));
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            crate::ga10x_mem::test_reset_pt_counters();
+            seed_test_vas_auto(g, 0xc1d0_3012, 0xfade_0012, 0xfade_3012, root, 9212);
+            client_free(g, 0xc1d0_3012);
+            assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+            assert_eq!(crate::ga10x_mem::test_free_calls(), (tracked_before + 1) as u64);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert_eq!(g.mem.test_tracked_vas_count(), 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// Regression test for batched `unmap_ctx_bufs()`:
+    /// - Non-page-multiple lengths and unaligned VA starts unmap all covering 4 KiB pages.
+    /// - Large-leaf (2 MiB) partial-unmap demotion failure (`ENOMEM`) propagates `false` instead
+    ///   of reporting success, while still issuing TLB invalidation.
+    /// - Partial-range failure across multiple buffers returns `false`, still invalidates TLB for
+    ///   the sibling buffers whose PTEs were cleared, and leaves backing unreclaimed when callers
+    ///   gate reclamation on `unmap_ctx_bufs()`.
+    #[test]
+    fn unmap_ctx_bufs_handles_unaligned_lengths_and_propagates_demotion_and_partial_failures() {
+        with_ram_backed_test_gpu(0x0007_0067, 0x600_0000, 64, false, |g| {
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+
+            // 1. Unaligned VA start + non-page-multiple lengths clear exact covering pages.
+            let va_base = 0x1_0000_0000u64;
+            for i in 0..5u64 {
+                g.mem
+                    .map4k_flags(
+                        root,
+                        va_base + i * 0x1000,
+                        0x5000_0000 + i * 0x1000,
+                        false,
+                        0,
+                        false,
+                        false,
+                    )
+                    .expect("map 4 KiB page");
+            }
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            assert!(unmap_ctx_bufs(
+                g,
+                root,
+                &[va_base + 0x800, va_base + 0x3000],
+                &[0x1000, 0x1500],
+                root,
+            ));
+            assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+            // Pages 0..2 covered by (va+0x800, 0x1000); page 2 untouched; pages 3..5 covered
+            // by (va+0x3000, 0x1500).
+            assert_eq!(g.mem.probe4k(root, va_base).1 & 1, 0);
+            assert_eq!(g.mem.probe4k(root, va_base + 0x1000).1 & 1, 0);
+            assert_ne!(g.mem.probe4k(root, va_base + 0x2000).1 & 1, 0);
+            assert_eq!(g.mem.probe4k(root, va_base + 0x3000).1 & 1, 0);
+            assert_eq!(g.mem.probe4k(root, va_base + 0x4000).1 & 1, 0);
+
+            // 2. Map a 2 MiB huge page + two flanking 4 KiB pages, then exhaust pool so
+            //    `demote_2m_to_4k` fails with `ENOMEM`.
+            let va_2m = 0x1_0020_0000u64;
+            let va_pre = va_base + 0x6000;
+            let va_post = va_base + 0x7000;
+            g.mem
+                .map4k_range_vram(root, va_2m, 0x5200_0000, 512, 0)
+                .expect("map 2 MiB leaf");
+            g.mem
+                .map4k_flags(root, va_pre, 0x5100_0000, false, 0, false, false)
+                .expect("map pre 4 KiB page");
+            g.mem
+                .map4k_flags(root, va_post, 0x5100_1000, false, 0, false, false)
+                .expect("map post 4 KiB page");
+            let mut filler = Vec::new();
+            while let Some(p) = g.mem.alloc(0x1000, 0x1000) {
+                filler.push(p);
+            }
+            assert!(g.mem.alloc(0x1000, 0x1000).is_none());
+
+            // 2a. Standalone 2 MiB partial unmap failure must return false AND still flush TLB.
+            let read_2m_leaf = |mem: &crate::ga10x_mem::Ga10xMem, root: u64, va: u64| -> u64 {
+                let pd2 = mem.pde_target(mem.rd64(root + ((va >> 47) & 3) * 8)).unwrap();
+                let pd1 = mem.pde_target(mem.rd64(pd2 + ((va >> 38) & 0x1ff) * 8)).unwrap();
+                let pd0 = mem.pde_target(mem.rd64(pd1 + ((va >> 29) & 0x1ff) * 8)).unwrap();
+                mem.rd64(pd0 + ((va >> 21) & 0xff) * 16)
+            };
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            assert!(
+                !unmap_ctx_bufs(g, root, &[va_2m], &[0x1000], root),
+                "2 MiB demotion ENOMEM must not be reported as successful unmap"
+            );
+            assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+            assert_ne!(
+                read_2m_leaf(&g.mem, root, va_2m) & 1,
+                0,
+                "failed 2 MiB demotion leaves 2 MiB PTE intact"
+            );
+
+            // 2b. Partial-range failure: buffer 0 and buffer 2 succeed while buffer 1 fails
+            //     demotion -> must return false AND invalidate TLB for buffers 0 & 2.
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            assert!(
+                !unmap_ctx_bufs(
+                    g,
+                    root,
+                    &[va_pre, va_2m, va_post],
+                    &[0x1000, 0x1000, 0x1000],
+                    root,
+                ),
+                "partial-range failure must return false"
+            );
+            assert_eq!(
+                TEST_TLB_INVAL_CALLS.with(|c| c.get()),
+                1,
+                "TLB must still be invalidated for buffers already unmapped"
+            );
+            assert_eq!(g.mem.probe4k(root, va_pre).1 & 1, 0);
+            assert_ne!(read_2m_leaf(&g.mem, root, va_2m) & 1, 0);
+            assert_eq!(g.mem.probe4k(root, va_post).1 & 1, 0);
+
+            // Release filler + verify failed TLB invalidation after successful PTE clearing
+            // causes `unmap_ctx_bufs` to return `false` and caller (`tsg_release`) to retain
+            // context backing instead of freeing it.
+            for p in filler {
+                g.mem.free(p, 0x1000);
+            }
+            let ctx_backing = g.mem.alloc(0x1000, 0x1000).expect("ctx backing");
+            let va_tlb_fail = va_base + 0x8000;
+            g.mem
+                .map4k_flags(root, va_tlb_fail, ctx_backing, false, 0, false, false)
+                .expect("map ctx backing");
+            g.objs.tsg[0].client = 0xc1d0_4001;
+            g.objs.tsg[0].handle = 0xdead_4001;
+            g.objs.tsg[0].ctx_promoted = true;
+            g.objs.tsg[0].ctx[0] = ctx_backing;
+            g.objs.tsg[0].ctx_size[0] = 0x1000;
+            g.objs.tsg[0].ctx_map_root = root;
+            g.objs.tsg[0].ctx_map_va[0] = va_tlb_fail;
+            g.objs.tsg[0].ctx_map_len[0] = 0x1000;
+            g.objs.note_tsg_used(0);
+            let used_before_tsg_rel = g.mem.int_used;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            tsg_release(g, 0);
+            assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+            assert_eq!(
+                g.mem.probe4k(root, va_tlb_fail).1 & 1,
+                0,
+                "PTE must be cleared before failed TLB invalidation"
+            );
+            assert_eq!(
+                g.mem.int_used, used_before_tsg_rel,
+                "failed TLB invalidation must prevent caller from freeing context backing"
+            );
+            // No VA-space entry holds this test's root, so the backing is recorded until the stop drains it.
+            assert!(g.objs.unretired_gr_backing.iter().any(|e| e.pages[0] == ctx_backing));
+            {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                drain_unretired_gr_backing_for_root(g, 0);
+            }
+
+            assert!(g.mem.free_tracked_vas_pages(root));
+            assert_eq!(g.mem.int_used, 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+
+        // 3. MMU v3 (`V3RootTables`) `unmap_ctx_bufs()` coverage: unaligned VA +
+        //    non-page-multiple lengths succeed on valid TLB flush and report failure on
+        //    failed TLB invalidation, with tracked v3 teardown reclaiming all tables.
+        with_ram_backed_test_gpu(0x0007_006b, 0x600_0000, 64, true, |g| {
+            let mut params = [0u8; 0xb8];
+            let root_v3 = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes v3");
+            let v3_va = 0x1_0000_0000u64;
+            for i in 0..4u64 {
+                g.mem
+                    .map4k_flags(
+                        root_v3,
+                        v3_va + i * 0x1000,
+                        0x5500_0000 + i * 0x1000,
+                        false,
+                        0,
+                        false,
+                        false,
+                    )
+                    .expect("map v3 4 KiB page");
+            }
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            assert!(unmap_ctx_bufs(
+                g,
+                root_v3,
+                &[v3_va + 0x400],
+                &[0x1000],
+                root_v3,
+            ));
+            assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+            assert_eq!(g.mem.probe4k(root_v3, v3_va).1 & 1, 0);
+            assert_eq!(g.mem.probe4k(root_v3, v3_va + 0x1000).1 & 1, 0);
+            assert_ne!(g.mem.probe4k(root_v3, v3_va + 0x2000).1 & 1, 0);
+
+            // Failed TLB invalidation on v3 after PTE clearing returns false.
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+            assert!(!unmap_ctx_bufs(
+                g,
+                root_v3,
+                &[v3_va + 0x2000],
+                &[0x1500],
+                root_v3,
+            ));
+            assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+            assert_eq!(g.mem.probe4k(root_v3, v3_va + 0x2000).1 & 1, 0);
+            assert_eq!(g.mem.probe4k(root_v3, v3_va + 0x3000).1 & 1, 0);
+
+            crate::ga10x_mem::test_reset_pt_counters();
+            assert!(g.mem.free_tracked_vas_pages(root_v3));
+            assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+            assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+    }
+
+    /// The pool grows past 16 chunks, keeps its chunks until it closes, and leaves the direct buffers their DMA slots.
+    #[test]
+    fn the_object_pool_grows_past_sixteen_chunks_and_leaves_direct_buffers_their_slots() {
+        // SAFETY: the fixture returns a freshly allocated host test PCI handle (or null, checked below).
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: an all-zero SysPool is valid (closed, no chunks).
+        let mut sys = unsafe { core::mem::zeroed::<SysPool>() };
+        sys.open(pci, 0x1000).expect("open test syspool");
+        let first = sys.alloc(0x1000).unwrap();
+        let whole: std::vec::Vec<u64> = (1..POOL_CHUNKS).map(|_| sys.alloc(POOL_CHUNK).unwrap()).collect();
+        assert!(POOL_CHUNKS > 16);
+        assert!(sys.chunks.iter().all(|c| c.live));
+        assert_eq!(sys.alloc(POOL_CHUNK), Err(ENOMEM));
+        // SAFETY: an all-zero DmaBuf is valid (not live).
+        let mut direct: [DmaBuf; DMA_SLOTS_DIRECT] = unsafe { core::mem::zeroed() };
+        for b in direct.iter_mut() {
+            sys.alloc_dma_buf(b, 0x1000).expect("a direct buffer beside a full pool");
+        }
+        for b in direct.iter_mut() {
+            sys.free_dma_buf(b);
+        }
+        sys.free(whole[20], POOL_CHUNK);
+        assert!(sys.chunks[21].live, "an empty chunk stays until the pool closes");
+        assert_eq!(sys.alloc(POOL_CHUNK), Ok(whole[20]));
+        sys.free(first, 0x1000);
+        for &a in &whole {
+            sys.free(a, POOL_CHUNK);
+        }
+        assert!(sys.chunks.iter().all(|c| c.live));
+        assert!(sys.close());
+        assert!(sys.chunks.iter().all(|c| !c.live));
+        // SAFETY: `pci` came from `fixture_pci_create` above and the pool no longer uses it.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    pub(crate) const FB_FLUSH: u32 = 0x7_0000;
+    pub(crate) const TLB_INVALIDATE: u32 = 0xb8_30b0;
+    /// `kmemsysCacheOp_GM200` with `FB_CACHE_EVICT`: sysmembar, L2 dirty flush, L2 system-memory invalidate.
+    pub(crate) const L2_EVICT: [u32; 3] = [FB_FLUSH, 0x7_0010, 0xb8_0f00];
+    pub(crate) const PAGES_FREED: u32 = 1;
+
+    /// The operations above since the last call, in order, while a [`TestGspRegsGuard`] lives. Restarts the fixture,
+    /// whose log is short.
+    pub(crate) fn take_cache_ops() -> Vec<u32> {
+        let ops = crate::ga10x_mem::fixture_log::accesses()
+            .into_iter()
+            .filter_map(|(kind, offset, _)| match (kind, offset as u32) {
+                (b'w', reg) if reg == TLB_INVALIDATE || L2_EVICT.contains(&reg) => Some(reg),
+                (b'f', _) => Some(PAGES_FREED),
+                _ => None,
+            })
+            .collect();
+        // SAFETY: a fixture switch without other arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        ops
+    }
+
+    pub(crate) struct TestGspRegsGuard;
+
+    impl TestGspRegsGuard {
+        pub(crate) fn enable() -> Self {
+            // SAFETY: enables test-only zero-filled GSP register fixture for XAL UFLUSH reads.
+            unsafe { fixture_gsp_regs(true) };
+            Self
+        }
+    }
+
+    impl Drop for TestGspRegsGuard {
+        fn drop(&mut self) {
+            // SAFETY: toggles test-only register fixture state back off on unwind or exit.
+            unsafe { fixture_gsp_regs(false) };
+        }
+    }
+
+    #[test]
+    fn unreclaimed_gr_rollback_retains_backing_blocks_retry_and_reclaims_on_tsg_release() {
+        with_ram_backed_test_gpu(0x0007_0067, 0x800_0000, 128, false, |g| {
+            g.golden_done = true;
+            g.golden_held.held = false;
+            g.gr_global_init = true;
+            g.gr_size[0] = 0x1000;
+            g.gr_size[9] = 0x1000;
+            g.gr_size[0x10] = 0x1000;
+            let ctx = g.ctx_sizes();
+            let ctx_pages = (ctx[0] + ctx[1] + ctx[2]).div_ceil(0x1000) as usize;
+            let mut vas_params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut vas_params).expect("vas_server_pdes");
+            let client = 0xc1d0_5001u32;
+            let vas_h = 0x5001_0001u32;
+            let tsg_h = 0x5001_0002u32;
+            let ch_h = 0x5001_0003u32;
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            g.objs.tsg[0].client = client;
+            g.objs.tsg[0].handle = tsg_h;
+            g.objs.tsg[0].vas = vas_h;
+            g.objs.note_tsg_used(0);
+            g.objs.chan[0].client = client;
+            g.objs.chan[0].handle = ch_h;
+            g.objs.chan[0].tsg = tsg_h;
+            g.objs.chan[0].vas = vas_h;
+            g.objs.note_chan_used(0);
+
+            // Leave exact pages for the 3 context buffers + 4 page-table levels (PD2/PD1/PD0/PT)
+            // for buffer 0 so buffer 0 maps and buffer 1's `map_ctx_buf` fails with ENOMEM.
+            let mut filler = Vec::new();
+            while let Some(p) = g.mem.alloc(0x1000, 0x1000) {
+                filler.push(p);
+            }
+            let budget = ctx_pages + 4;
+            assert!(filler.len() >= budget, "test pool must fit ctx + 4 PT pages");
+            for _ in 0..budget {
+                let p = filler.pop().unwrap();
+                g.mem.free(p, 0x1000);
+            }
+
+            // 0) Pre-reservation OOM BEFORE any page-table mutation fails cleanly with ENOMEM
+            //    and releases all 3 context buffers immediately.
+            let mut gr_params = [0u8; 0x20];
+            let used_before_pre_oom = g.mem.int_used;
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                let err_oom = gr_object_alloc(
+                    g,
+                    client,
+                    0x5001_0004,
+                    ch_h,
+                    0x5001_0005,
+                    0xc797,
+                    &mut gr_params,
+                );
+                assert_eq!(err_oom, Err(ENOMEM));
+            }
+            assert_eq!(g.mem.int_used, used_before_pre_oom);
+            assert_eq!(g.objs.tsg[0].ctx_map_root, 0);
+
+            // Fail rollback TLB invalidation so `release_gr_backing` cannot release the 3 buffers.
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            let err1 = gr_object_alloc(g, client, 0x5001_0004, ch_h, 0x5001_0005, 0xc797, &mut gr_params);
+            assert_eq!(err1, Err(ENOMEM));
+            assert_ne!(g.objs.tsg[0].ctx[0], 0, "unreclaimed rollback backing must be recorded on TSG");
+            assert_ne!(g.objs.tsg[0].ctx[1], 0);
+            assert_ne!(g.objs.tsg[0].ctx[2], 0);
+            assert_eq!(g.objs.tsg[0].ctx_map_root, root);
+            assert_ne!(g.objs.tsg[0].ctx_map_va[0], 0);
+
+            // Restore pool capacity and verify a second attempt returns EBUSY instead of
+            // allocating a fresh set of buffers.
+            for p in filler {
+                g.mem.free(p, 0x1000);
+            }
+            let used_after_fail = g.mem.int_used;
+            let err2 = gr_object_alloc(g, client, 0x5001_0004, ch_h, 0x5001_0006, 0xc797, &mut gr_params);
+            assert_eq!(err2, Err(EBUSY));
+            assert_eq!(g.mem.int_used, used_after_fail, "EBUSY retry must not allocate fresh backing");
+
+            // Keep TLB invalidation failing across `tsg_release` and `vas_release`:
+            // 1) Because `gr_object_alloc` pre-reserved `unretired_gr_backing`, `tsg_release`
+            //    succeeds even under forced heap OOM (`FailAfterGuard::fail_after(0)`), clears
+            //    the TSG slot (single-shot method-buffer cleanup), and transfers ownership.
+            // 2) `vas_release` quarantines `root` and keeps both VAS tables and GR backing intact.
+            // 3) Once TLB invalidation recovers, `retry_unretired_vas` retires `root`, reclaims
+            //    all 3 GR backing buffers before `root` can be reused, and frees all VAS tables.
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                tsg_release(g, 0);
+            }
+            assert_eq!(g.objs.tsg[0].handle, 0);
+            assert_eq!(g.objs.free_tsg_slot(), Some(0));
+            assert_eq!(
+                g.mem.int_used, used_after_fail,
+                "failed tsg_release must keep GR backing reserved until VAS retirement"
+            );
+            assert!(
+                g.objs.unretired_gr_backing.iter().any(|e| e.root == root),
+                "unreclaimed GR backing must transfer to unretired_gr_backing tied to root"
+            );
+            assert!(!vas_release(g, 0), "vas_release must quarantine root while TLB fails");
+            assert_eq!(
+                g.mem.int_used, used_after_fail,
+                "quarantined VAS must keep both page tables and GR backing reserved"
+            );
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
+            assert!(g.objs.unretired_gr_backing.is_empty());
+            assert_eq!(g.mem.int_used, 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// The unmap of a context buffer settles what earlier unmaps left too: an L2 eviction, when one is owed.
+    #[test]
+    fn a_context_buffer_unmap_pays_an_owed_l2_eviction() {
+        const VA: u64 = 0x2_0000_0000;
+        with_ram_backed_test_gpu(0x0007_007d, 0x940_0000, 64, false, |g| {
+            g.test_set_ga102();
+            let _regs = TestGspRegsGuard::enable();
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            for owed in [false, true] {
+                g.mem.map4k_range_vram(root, VA, 0x2000_0000, 2, 0).unwrap();
+                if owed {
+                    g.mem.set_l2_stale(root);
+                }
+                assert!(unmap_ctx_bufs(g, root, &[VA], &[0x2000], root));
+                let evict = if owed { &L2_EVICT[..] } else { &[] };
+                assert_eq!(take_cache_ops(), [&[FB_FLUSH, TLB_INVALIDATE], evict].concat());
+                assert!(!g.mem.test_l2_stale(root));
+            }
+        });
+    }
+
+    /// The RM DMA mappings still in a VA space go with it: one L2 eviction, once its TLB invalidate completed.
+    #[test]
+    fn vas_retirement_evicts_the_l2_when_rm_mapped_cached_sysmem() {
+        with_ram_backed_test_gpu(0x0007_007c, 0x940_0000, 64, false, |g| {
+            g.test_set_ga102();
+            let _regs = TestGspRegsGuard::enable();
+            for (cached, tlb_ok) in [(false, true), (true, true), (true, false)] {
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                seed_test_vas(g, 0, 0xc1d0_6003, 0, 0x6003_0001, root, 9303);
+                g.mem.cached_sysmem = cached;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(tlb_ok)));
+                assert_eq!(vas_release(g, 0), tlb_ok);
+                assert_eq!(take_cache_ops(), if cached && tlb_ok { &L2_EVICT[..] } else { &[] });
+                if !tlb_ok {
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                    assert_eq!(retry_unretired_vas(g, root, 9303), Some(true));
+                    assert_eq!(take_cache_ops(), L2_EVICT);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn unreclaimed_gr_backing_waits_for_a_live_or_retained_vas_root() {
+        for (gpu, retained, oom) in [
+            (0x0007_0068, false, true),
+            (0x0007_006c, false, false),
+            (0x0007_006d, true, true),
+            (0x0007_006e, true, false),
+        ] {
+            unreclaimed_gr_backing_waits_for_vas_root(gpu, retained, oom);
+        }
+    }
+
+    /// The GR backing of a root that `keep_kernel_vas` took out of the tables: retiring another root leaves it
+    /// alone, and the stop frees it, also when it could only stay on the dead TSG slot.
+    #[test]
+    fn unreclaimed_gr_backing_of_a_kept_root_is_freed_at_stop() {
+        for (gpu, oom) in [(0x0007_006f, false), (0x0007_0070, true)] {
+            with_ram_backed_test_gpu(gpu, 0x840_0000, 128, false, |g| {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                let client = 0xc1d0_5003u32;
+                let (kept_vas, other_vas) = (0x5003_0001u32, 0x5003_0003u32);
+                let mut params = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut params).expect("kept root");
+                let other = g.mem.vas_server_pdes(&mut params).expect("other root");
+                seed_test_vas(g, 0, client, 0, kept_vas, root, 0);
+                seed_test_vas(g, 1, client, 0, other_vas, other, 0);
+                let backing = seed_tsg_with_gr_backing(g, client, 0x5003_0002, kept_vas, root);
+
+                keep_kernel_vas(g, client, kept_vas);
+                assert!(!vas_root_held(g, root) && !is_vas_space_unretired(g, root, 0));
+                let used = g.mem.int_used;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                {
+                    let _oom = oom.then(|| crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0));
+                    tsg_release(g, 0);
+                }
+                assert_eq!(g.objs.unretired_gr_backing.iter().any(|e| e.pages[0] == backing), !oom);
+                assert_eq!(g.objs.tsg[0].ctx[0], if oom { backing } else { 0 });
+                assert_eq!(g.mem.int_used, used);
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                assert!(release_kernel_vas(g, client, other_vas));
+                let kept_tables = g.mem.test_vas_page_count(root).unwrap() as u64 * 0x1000;
+                assert_eq!(g.mem.int_used, kept_tables + 0x1000, "the kept root's tables and its backing");
+
+                release_all(g);
+                assert!(g.objs.unretired_gr_backing.is_empty());
+                assert_eq!((g.objs.tsg[0].ctx[0], g.objs.tsg_end), (0, 0));
+                assert_eq!(g.mem.int_used, kept_tables, "only the kept root's tables go with `mem.fini`");
+                assert!(g.mem.free_tracked_vas_pages(root));
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// UVM gets a retained channel's own group, subcontext and instance aperture: stock keys channel resources by
+    /// runlist and TSG id (`find_va_range`, uvm_user_channel.c:243-263), subcontexts by the same pair (uvm_gpu.c:3547)
+    /// and faults by instance address and aperture.
+    #[test]
+    fn a_retained_channel_carries_its_group_and_instance_aperture() {
+        use nv_rs_core::uvm::r620_faults::Aperture;
+        const RETAINED: u64 = 0x7711_0002;
+        with_ram_backed_test_gpu(0x0007_0092, 0x890_0000, 64, false, |g| {
+            let gpu_id = g.gpu_id;
+            g.test_report_engine(1);
+            g.gr_max_subctx = 64;
+            seed_test_group_channel(g, 1, 2, 0x12_3000);
+            g.objs.chan[0].chid = 7;
+            g.objs.chan[0].in_subctx = true;
+            g.objs.chan[0].subctx = 5;
+            for (zero_fb, aperture) in [(false, Aperture::Vid), (true, Aperture::Sys)] {
+                g.mem.zero_fb = zero_fb;
+                let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
+                assert!(gr);
+                assert_eq!((e.aperture, e.inst_ptr, e.chid), (aperture, 0x12_3000, 7));
+                assert_eq!((e.tsg_id, e.in_subctx, e.subctx_id, e.tsg_max_subctx), (3, true, 5, 64));
+                unpin_gsp_retained(RETAINED);
+            }
+            // a channel without a group keeps its instance
+            g.objs.chan[0].tsg = 0;
+            g.objs.chan[0].engine = 1;
+            let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
+            assert_eq!((e.aperture, e.inst_ptr, e.tsg_id, e.in_subctx, gr), (Aperture::Sys, 0x12_3000, 0, false, false));
+            unpin_gsp_retained(RETAINED);
+            g.mem.zero_fb = false;
+        });
+    }
+
+    /// A channel freed while UVM retains it keeps its instance block and ChID. The Falcon context goes while the VA
+    /// space it is mapped in still exists, and the channel no longer holds its closed client's memory.
+    #[test]
+    fn a_retained_channel_keeps_only_its_instance_after_the_free() {
+        const RETAINED: u64 = 0x7711_0003;
+        with_ram_backed_test_gpu(0x0007_0093, 0x8a0_0000, 128, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let gpu_id = g.gpu_id;
+            let (client, vas_h) = (0xc1d0_7003u32, 0x7003_0001u32);
+            let mut params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut params).expect("root");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            let inst = g.mem.alloc(0x1000, 0x1000).expect("instance");
+            let falcon = g.mem.alloc(0x1000, 0x1000).expect("falcon");
+            let va = KERNEL_CTX_TSG_VA_BASE;
+            g.mem.map4k_flags(root, va, falcon, false, 0, true, false).expect("map falcon");
+            seed_test_channel(g, client, 2, 5, 0);
+            let ch = &mut g.objs.chan[0];
+            (ch.vas, ch.inst, ch.chid, ch.userd_mem) = (vas_h, inst, CHID_MIN as u32, 4);
+            (ch.flcn_ctx_pa, ch.flcn_ctx_root, ch.flcn_ctx_va, ch.flcn_ctx_size) = (falcon, root, va, 0x1000);
+            ch.uvm_retain_count = 1;
+            g.objs.chan_mem_add(client, 4);
+            g.objs.chan_mem_add(client, 5);
+            g.objs.chid_set(CHID_MIN, true);
+            // SAFETY: test-only pin under a gpu id no other test uses.
+            *unsafe { &mut *core::ptr::addr_of_mut!(GSP_PINS) }.iter_mut().find(|p| p.0 == 0).unwrap() =
+                (RETAINED, gpu_id, 0);
+            assert!(has_retained_channel_memory(g, client));
+
+            client_free(g, client);
+            assert!(!has_retained_channel_memory(g, client));
+            assert_eq!(g.objs.vas_end, 0);
+            assert_eq!((g.objs.chan[0].inst, g.mem.int_used), (inst, 0x1000), "only the instance block is left");
+            assert_ne!(g.objs.free_chid(CHID_MIN), Some(CHID_MIN));
+
+            unpin_gsp_retained(RETAINED);
+            assert_eq!((g.objs.chan_end, g.objs.chan_mem_count, g.mem.int_used), (0, 0, 0));
+            assert_eq!(g.objs.free_chid(CHID_MIN), Some(CHID_MIN));
+        });
+    }
+
+    /// The GPU's session ends while UVM still retains a freed channel: the slot and the pin go with it, and UVM's
+    /// late release leaves a retained channel of the next session alone.
+    #[test]
+    fn session_end_drops_the_uvm_pins_of_its_channels() {
+        const RETAINED: u64 = 0x7711_0001;
+        with_ram_backed_test_gpu(0x0007_0091, 0x880_0000, 64, false, |g| {
+            let gpu_id = g.gpu_id;
+            // SAFETY: test-only pins under a gpu id no other test uses.
+            let pins = || unsafe { &mut *core::ptr::addr_of_mut!(GSP_PINS) };
+            seed_test_channel(g, 1, 2, 0, 0);
+            g.objs.chan[0].uvm_retain_count = 1;
+            *pins().iter_mut().find(|p| p.0 == 0).unwrap() = (RETAINED, gpu_id, 0);
+            chan_release(g, 0);
+            assert!(g.objs.chan[0].free_deferred && g.objs.chan[0].handle != 0);
+
+            release_all(g);
+            assert_eq!((g.objs.chan[0].handle, g.objs.chan[0].uvm_retain_count), (0, 0));
+            assert!(!g.objs.chan[0].free_deferred);
+            assert!(pins().iter().all(|p| p.0 != RETAINED));
+
+            seed_test_channel(g, 1, 3, 0, 0);
+            g.objs.chan[0].uvm_retain_count = 1;
+            unpin_gsp_retained(RETAINED);
+            assert_eq!(g.objs.chan[0].uvm_retain_count, 1);
+        });
+    }
+
+    /// A VA space goes before a channel group whose GR buffers are mapped in it (GSP-RM confirmed the free, at once
+    /// or after a quarantine): the group's later release leaves the retired page tables alone. Their pages have
+    /// new owners by then.
+    #[test]
+    fn tsg_outliving_its_vas_does_not_touch_the_retired_page_tables() {
+        for (gpu, quarantined) in [(0x0007_0076, false), (0x0007_0077, true)] {
+            // The base makes the eighth page, the one of the GR buffer's page table, the first 32 KiB-aligned one.
+            with_ram_backed_test_gpu(gpu, 0x880_1000, 64, false, |g| {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                let client = 0xc1d0_5004u32;
+                let (vas_h, tsg_h) = (0x5004_0001u32, 0x5004_0002u32);
+                let mut params = [0u8; 0xb8];
+                let root = g.mem.vas_server_pdes(&mut params).expect("vas_server_pdes");
+                seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+                let backing = seed_tsg_with_gr_backing(g, client, tsg_h, vas_h, root);
+                let pd0 = g.mem.test_find_pd0(root, KERNEL_CTX_TSG_VA_BASE).expect("PD0");
+                let pt = g.mem.pde_target(g.mem.rd64(pd0 + 8)).expect("small page table");
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(!quarantined)));
+                obj_free(g, client, vas_h);
+                if quarantined {
+                    // The tables are still the space's own: the group stays mapped until the root retires.
+                    assert_eq!(g.objs.tsg[0].ctx_map_root, root);
+                    TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                    assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
+                }
+                assert_eq!(g.objs.tsg[0].handle, tsg_h);
+                assert_eq!((g.objs.tsg[0].ctx[0], g.mem.int_used), (backing, 0x1000), "the group keeps its buffer");
+
+                let reused = g.mem.alloc(0x1000, 0x8000).expect("reuse the page table's page");
+                assert_eq!(reused, pt);
+                g.mem.wr64(reused, 0x5a5a_5a5a_5a5a_5a5a);
+                obj_free(g, client, tsg_h);
+                assert_eq!(g.mem.rd64(reused), 0x5a5a_5a5a_5a5a_5a5a, "the page has a new owner");
+                assert_eq!((g.objs.tsg_end, g.mem.int_used), (0, 0x1000), "the group's buffer is freed");
+                g.mem.free(reused, 0x1000);
+                assert!(g.objs.unretired_gr_backing.is_empty());
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// Allocates a video object on the new channel `i` of `client` in the VA space `vas`, so `media_object_alloc` maps
+    /// a Falcon context buffer. `replies`: GSP-RM's to the promotion and to the object.
+    fn alloc_video_object(
+        g: &mut Ga10xGpu, i: u32, client: u32, vas: u32, replies: &[(u32, &[u8])],
+    ) -> Result<u32, i32> {
+        alloc_video_object_sent(g, i, client, vas, replies).0
+    }
+
+    /// [`alloc_video_object`], and the promotion it sent.
+    fn alloc_video_object_sent(
+        g: &mut Ga10xGpu, i: u32, client: u32, vas: u32, replies: &[(u32, &[u8])],
+    ) -> (Result<u32, i32>, Vec<u8>) {
+        seed_falcon(g);
+        g.objs.test_seed_chan(i as usize, client, 9, 0x100 + i, i);
+        g.objs.test_seed_chan_engine(i as usize, 0x1b, 0);
+        g.objs.chan[i as usize].vas = vas;
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            let idle = g.test_swap_gsp(gsp);
+            let result = media_object_alloc(g, client, 7, 0x100 + i, 6, 0xc5b7, &mut []);
+            g.test_swap_gsp(idle);
+            (result, gsp.test_cmdq_payload(0, nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES + 0x230))
+        })
+    }
+
+    const VIDEO_OBJECT_OK: [(u32, &[u8]); 2] = [
+        (fw::function::GSP_RM_CONTROL, &[0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES]),
+        (fw::function::GSP_RM_ALLOC, &[0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES]),
+    ];
+
+    /// Video channels outlive the handle of the VA space their Falcon context buffers are mapped in, while another
+    /// client's duplicate holds its root; the handle may name another space by then. Their release takes the mappings
+    /// out of that root, also when a promotion is repeated in between. Buffers the TLB may still hold wait for the
+    /// root, also when the kernel heap is exhausted.
+    #[test]
+    fn falcon_contexts_are_unmapped_in_the_root_they_are_mapped_in() {
+        // one more than the first allocation of the list holds
+        const CHANNELS: u32 = 9;
+        let mut timeout = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        let status = nv_rs_core::rmapi::status::TIMEOUT.0;
+        fw::wr32(&mut timeout, 12, status).unwrap();
+        for (gpu, handle_reused) in [(0x0007_007c, false), (0x0007_007d, true)] {
+            with_ram_backed_test_gpu(gpu, 0x8c0_0000, 64, false, |g| {
+                let _regs = TestGspRegsGuard::enable();
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                let (client, other, vas_h) = (0xc1d0_5007u32, 0xc1d0_5008u32, 0x5007_0001u32);
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+                seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+                seed_test_vas(g, 1, other, 0, vas_h, root, 0);
+                let unconfirmed = alloc_video_object(g, 0, client, vas_h, &[(fw::function::GSP_RM_CONTROL, &timeout)]);
+                assert_eq!(unconfirmed, Ok(status));
+                for i in 1..CHANNELS {
+                    assert_eq!(alloc_video_object(g, i, client, vas_h, &VIDEO_OBJECT_OK), Ok(0));
+                }
+                let mapped: Vec<u64> = g.objs.active_channels().iter().map(|c| c.flcn_ctx_va).collect();
+                assert!(mapped.iter().all(|&va| g.mem.probe4k(root, va).1 & 1 != 0));
+
+                assert!(vas_release(g, 0));
+                if handle_reused {
+                    let new = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("new root");
+                    seed_test_vas(g, 0, client, 0, vas_h, new, 0);
+                }
+                assert_eq!(alloc_video_object(g, 0, client, vas_h, &VIDEO_OBJECT_OK), Ok(0));
+                let used = g.mem.int_used;
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+                {
+                    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                    for i in 0..CHANNELS {
+                        chan_release(g, i as usize);
+                    }
+                }
+                assert!(mapped.iter().all(|&va| g.mem.probe4k(root, va).1 == 0), "still mapped in the shared space");
+                assert_eq!((g.objs.chan_end, g.mem.int_used), (0, used), "the TLB may still hold the buffers");
+
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                client_free(g, client);
+                client_free(g, other);
+                assert_eq!(g.mem.int_used, 0, "the buffers went with their root");
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
+    }
+
+    /// The root a video channel's Falcon context buffer is mapped in retires before the channel is freed. The channel
+    /// keeps the buffer until then. Its release leaves the VA space alone that got the root's page meanwhile. A channel
+    /// in another VA space keeps its mapping.
+    #[test]
+    fn a_video_channel_outliving_its_vas_does_not_touch_the_next_space_at_its_root() {
+        with_ram_backed_test_gpu(0x0007_007e, 0x8d0_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let (client, vas_h) = (0xc1d0_5009u32, 0x5009_0001u32);
+            let other_root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 1, client, 0, vas_h + 1, other_root, 0);
+            assert_eq!(alloc_video_object(g, 1, client, vas_h + 1, &VIDEO_OBJECT_OK), Ok(0));
+            let (other, other_va) = (g.mem.int_used, g.objs.chan[1].flcn_ctx_va);
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &VIDEO_OBJECT_OK), Ok(0));
+            let (buffer, va) = (g.objs.chan[0].flcn_ctx_pa, g.objs.chan[0].flcn_ctx_va);
+
+            obj_free(g, client, vas_h);
+            let left = g.mem.int_used - other;
+            assert_eq!((g.objs.chan[0].flcn_ctx_pa, left), (buffer, 0x1000), "the channel keeps its buffer");
+            assert_eq!(g.objs.chan[1].flcn_ctx_root, other_root, "the other VA space is still there");
+            assert_eq!(g.mem.vas_server_pdes(&mut [0u8; 0xb8]), Ok(root), "the next space reuses the root's page");
+            g.mem.map4k(root, va, 0x5000_0000, false).expect("map in the next space");
+            let (pte, used) = (g.mem.probe4k(root, va).1, g.mem.int_used);
+            assert_ne!(pte & 1, 0);
+            chan_release(g, 0);
+            assert_eq!(g.mem.probe4k(root, va).1, pte, "the tables have a new owner");
+            assert_eq!(g.mem.int_used, used - 0x1000, "the buffer is freed");
+            assert_ne!(g.mem.probe4k(other_root, other_va).1 & 1, 0);
+            chan_release(g, 1);
+            assert_eq!(g.mem.probe4k(other_root, other_va).1 & 1, 0, "unmapped in its own space");
+        });
+    }
+
+    /// A promotion without an answer is repeated as it was sent, with the buffer's GPU VA, also when the root has
+    /// retired since. The physical form is for externally owned VA spaces only (`_kflcnPromoteContext`, 580.178.04
+    /// `kernel_falcon.c:218`).
+    #[test]
+    fn a_falcon_promotion_is_repeated_unchanged_after_its_root_retired() {
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let mut timeout = [0; H];
+        let status = nv_rs_core::rmapi::status::TIMEOUT.0;
+        fw::wr32(&mut timeout, 12, status).unwrap();
+        with_ram_backed_test_gpu(0x0007_0081, 0x900_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let (client, vas_h) = (0xc1d0_500bu32, 0x500b_0001u32);
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            let (first, sent) =
+                alloc_video_object_sent(g, 0, client, vas_h, &[(fw::function::GSP_RM_CONTROL, &timeout)]);
+            assert_eq!(first, Ok(status));
+            assert_ne!(g.objs.chan[0].flcn_ctx_va, 0);
+            assert_eq!(fw::rd64(&sent, H + 0x18).unwrap(), g.objs.chan[0].flcn_ctx_va);
+            assert_eq!(fw::rd32(&sent, H + 0x28).unwrap(), 0, "no physical entry");
+
+            obj_free(g, client, vas_h);
+            assert_eq!(g.objs.chan[0].flcn_ctx_root, 0, "the root has retired");
+            let (again, repeated) = alloc_video_object_sent(g, 0, client, vas_h, &VIDEO_OBJECT_OK);
+            assert_eq!(again, Ok(0));
+            assert!(repeated == sent, "the same request");
+            chan_release(g, 0);
+            assert_eq!(g.mem.int_used, 0, "the buffer is freed, with nothing left to unmap");
+        });
+    }
+
+    /// A Falcon context buffer whose page tables do not fit is given back, and so is one whose promotion GSP-RM
+    /// refuses. When the TLB may still hold it, it waits for its root; without room to record it, nothing is mapped.
+    #[test]
+    fn a_falcon_context_whose_rollback_fails_waits_for_its_root() {
+        let mut rejected = [0; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut rejected, 12, ST_INVALID_STATE).unwrap();
+        let rejected: [(u32, &[u8]); 1] = [(fw::function::GSP_RM_CONTROL, &rejected)];
+        with_ram_backed_test_gpu(0x0007_007f, 0x8e0_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            let (client, vas_h) = (0xc1d0_500au32, 0x500a_0001u32);
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+            let used = g.mem.int_used;
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert_eq!(alloc_video_object(g, 0, client, vas_h, &[]), Err(ENOMEM));
+            }
+            assert_eq!(g.mem.int_used, used);
+
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            let filler = g.mem.int_free() - 0x2000;
+            let taken = g.mem.alloc(filler, 0x1000).expect("all but two pages");
+            let full = g.mem.int_used;
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &[]), Err(ENOMEM));
+            assert!(g.mem.int_used <= full + 0x1000, "at most a table stays, not the buffer");
+            g.mem.free(taken, filler);
+
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &rejected), Ok(ST_INVALID_STATE));
+            let tables = g.mem.int_used;
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            assert_eq!(alloc_video_object(g, 0, client, vas_h, &rejected), Ok(ST_INVALID_STATE));
+            assert_eq!((g.objs.chan[0].flcn_ctx_pa, g.mem.int_used), (0, tables + 0x1000));
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            client_free(g, client);
+            assert_eq!(g.mem.int_used, 0);
+        });
+    }
+
+    /// A context buffer that fills a 2 MiB slot leaves its page table empty. The unmap frees the table once FB is
+    /// flushed and the TLB has dropped it, else the next successful one does. An invalidation of every VA space
+    /// (root 0) frees the emptied tables of all of them, that of one space only its own.
+    #[test]
+    fn a_context_buffer_unmap_frees_the_tables_it_empties_once_invalidated() {
+        const VA: u64 = 0x1_0020_0000;
+        const LEN: u64 = 2 << 20;
+        with_ram_backed_test_gpu(0x0007_0080, 0x8f0_0000, 64, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            let roots = [(); 2].map(|()| g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes"));
+            for root in roots {
+                for off in (0..2 * LEN).step_by(0x1000) {
+                    g.mem.map4k(root, VA + off, 0x5000_0000 + off, false).expect("map 4 KiB page");
+                }
+            }
+            let used = g.mem.int_used;
+            let detached = |g: &Ga10xGpu| roots.map(|root| g.mem.test_detached_count(root).unwrap());
+
+            // The FB flush fails: this transport takes no GSP-RM control.
+            g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+            assert!(!unmap_ctx_bufs(g, roots[0], &[VA], &[LEN], roots[0]));
+            assert_eq!((detached(g), g.mem.int_used), ([1, 0], used));
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            assert!(unmap_ctx_bufs(g, roots[1], &[VA], &[LEN], roots[1]));
+            assert_eq!((detached(g), g.mem.int_used), ([1, 0], used - 0x1000));
+            assert!(unmap_ctx_bufs(g, roots[1], &[VA + LEN], &[LEN], 0));
+            assert_eq!((detached(g), g.mem.int_used), ([0, 0], used - 3 * 0x1000));
+        });
+    }
+
+    /// Puts a channel group with one mapped page of GR backing into TSG slot 0 and returns the page.
+    #[test]
+    fn tsg_context_vas_keep_the_first_256_slots_and_put_the_rest_above_the_falcon_contexts() {
+        // the first 256 slots: where they always were, below the Falcon context VAs
+        assert_eq!(tsg_ctx_va(0, 0), KERNEL_CTX_TSG_VA_BASE);
+        assert_eq!(tsg_ctx_va(1, 2), KERNEL_CTX_TSG_VA_BASE + 0x0600_0000 + 2 * 0x0200_0000);
+        assert!(tsg_ctx_va(255, 2) + 0x0200_0000 <= FLCN_CTX_VA_BASE);
+        // the rest above the last channel's Falcon context, and below the end of the kernel's VA region
+        assert_eq!(tsg_ctx_va(256, 0), KERNEL_CTX_TSG_VA_HIGH);
+        assert!(FLCN_CTX_VA_BASE + (CHIDS as u64) * FLCN_CTX_VA_STRIDE <= tsg_ctx_va(256, 0));
+        assert_eq!(tsg_ctx_va(MAX_TSG - 1, 2) + 0x0200_0000 - 1, KERNEL_CTX_VA_END);
+        // no two buffers of any two slots overlap
+        let mut last_end = 0;
+        for slot in 0..MAX_TSG {
+            for id in 0..3 {
+                let va = tsg_ctx_va(slot, id);
+                assert!(va >= last_end, "slot {slot} buffer {id}");
+                last_end = va + 0x0200_0000;
+            }
+        }
+    }
+
+    #[test]
+    fn a_tsg_past_the_last_slot_is_refused_as_stock_refuses_one_past_the_last_group_id() {
+        with_ram_backed_test_gpu(0x5a3, 0x800_0000, 128, false, |g| {
+            for slot in 0..MAX_TSG {
+                let t = &mut g.objs.tsg[slot];
+                t.client = 0xc1d0_5003;
+                t.handle = 0x5003_0000 + slot as u32;
+                g.objs.note_tsg_used(slot);
+            }
+            assert_eq!(g.objs.free_tsg_slot(), None);
+            let mut params = [0u8; 32];
+            // `kfifoChidMgrAllocChannelGroupHwID_IMPL`: NV_ERR_NO_FREE_FIFOS, not a broken state
+            assert_eq!(
+                tsg_alloc(g, 0xc1d0_5003, 0x5003_1000, 0x5003_2000, &mut params),
+                Ok(ST_NO_FREE_FIFOS)
+            );
+            assert_eq!(g.objs.tsg(0xc1d0_5003, 0x5003_2000), None);
+        });
+    }
+
+    fn seed_tsg_with_gr_backing(g: &mut Ga10xGpu, client: u32, tsg: u32, vas: u32, root: u64) -> u64 {
+        let pa = g.mem.alloc(0x1000, 0x1000).expect("alloc gr buf");
+        let va = KERNEL_CTX_TSG_VA_BASE;
+        g.mem.map4k_flags(root, va, pa, false, 0, true, false).expect("map gr buf");
+        let t = &mut g.objs.tsg[0];
+        t.client = client;
+        t.handle = tsg;
+        t.vas = vas;
+        t.ctx_promoted = true;
+        t.retain_gr_backing([pa, 0, 0], [0x1000, 0, 0], root, [va, 0, 0], [0x1000, 0, 0]);
+        g.objs.note_tsg_used(0);
+        pa
+    }
+
+    fn unreclaimed_gr_backing_waits_for_vas_root(gpu: u32, retained: bool, oom: bool) {
+        with_ram_backed_test_gpu(gpu, 0x800_0000, 128, false, |g| {
+            let _regs = TestGspRegsGuard::enable();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+
+            let mut vas_params = [0u8; 0xb8];
+            let root = g.mem.vas_server_pdes(&mut vas_params).expect("vas_server_pdes");
+            let client = 0xc1d0_5002u32;
+            let vas_h = 0x5002_0001u32;
+            seed_test_vas(g, 0, client, 0, vas_h, root, 0);
+
+            seed_tsg_with_gr_backing(g, client, 0x5002_0002, vas_h, root);
+            let used_with_backing = g.mem.int_used;
+
+            if retained {
+                // GSP-RM did not confirm the free of the VA space: the entry holds the root until it does.
+                mark_vas_retained(g, client, vas_h);
+                assert_eq!(vas_root(g, client, vas_h), None);
+            }
+
+            // `tsg_release` clears handle/mthd single-shot and records the GR backing for `root`. Without
+            // pre-reserved `unretired_gr_backing` capacity AND under forced heap OOM it stays on dead TSG
+            // slot 0 (blocking reuse) instead. `retire_vas(root)` drains and frees it either way.
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(false)));
+            {
+                let _oom = oom.then(|| crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0));
+                tsg_release(g, 0);
+            }
+            assert_eq!(g.objs.tsg[0].handle, 0);
+            assert_eq!(g.objs.tsg[0].mthd, [0, 0]);
+            assert_eq!(g.objs.tsg[0].ctx_map_root, if oom { root } else { 0 });
+            assert_eq!(g.objs.free_tsg_slot(), Some(usize::from(oom)));
+            assert_eq!(g.objs.unretired_gr_backing.iter().any(|e| e.root == root), !oom);
+            assert_eq!(g.mem.int_used, used_with_backing);
+
+            assert!(!vas_release(g, 0), "vas_release must quarantine root while TLB fails");
+            TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+            assert_eq!(retry_unretired_vas(g, root, 0), Some(true));
+            assert_eq!(g.objs.free_tsg_slot(), Some(0));
+            assert_eq!(g.objs.tsg_end, 0);
+            assert_eq!(g.mem.int_used, 0);
+            assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+        });
+    }
+
+    /// Exercises two independently tracked VAS roots alive simultaneously across both MMU v2
+    /// and MMU v3:
+    /// 1. Interleaves real page-table allocations across both roots at identical VAs.
+    /// 2. Retires root A and verifies root B's PTEs, tracked count, and allocation bitmap
+    ///    remain completely intact.
+    /// 3. Allocates a fresh root C that reuses retired root A's exact physical address and
+    ///    inactive `vas_pages` slot, maps the same VA, and verifies `pd0_cache` invalidation
+    ///    prevents stale PD0 reuse while root B stays untouched.
+    #[test]
+    fn two_independent_tracked_vas_roots_isolate_pages_reuse_slots_and_invalidate_pd0_cache() {
+        for v3 in [false, true] {
+            let gpu_id = if v3 { 0x0007_0071u32 } else { 0x0007_0070u32 };
+            let client_a = 0xc1d0_7001u32;
+            let client_b = 0xc1d0_7002u32;
+            let client_c = 0xc1d0_7003u32;
+
+            with_ram_backed_test_gpu(gpu_id, 0x500_0000, 128, v3, |g| {
+                let mut params = [0u8; 0xb8];
+                let root_a = g.mem.vas_server_pdes(&mut params).expect("vas A");
+                let root_b = g.mem.vas_server_pdes(&mut params).expect("vas B");
+                assert_ne!(root_a, root_b);
+                assert_eq!(g.mem.test_tracked_vas_count(), 2);
+                assert_eq!(g.mem.test_vas_pages_len(), 2);
+
+                // Interleave allocations on both roots at identical VAs (populating PD0 cache).
+                let va1 = 0x1_0000_0000u64;
+                let va2 = 0x1_2000_0000u64;
+                let pa_a1 = 0x2000_0000u64;
+                let pa_b1 = 0x3000_0000u64;
+                let pa_a2 = 0x2100_0000u64;
+                let pa_b2 = 0x3100_0000u64;
+                g.mem.map4k_range_vram(root_a, va1, pa_a1, 4, 0).unwrap();
+                g.mem.map4k_range_vram(root_b, va1, pa_b1, 4, 0).unwrap();
+                g.mem.map4k_range_vram(root_a, va2, pa_a2, 4, 0).unwrap();
+                g.mem.map4k_range_vram(root_b, va2, pa_b2, 4, 0).unwrap();
+
+                let pages_a = g.mem.test_vas_page_count(root_a).unwrap();
+                let pages_b = g.mem.test_vas_page_count(root_b).unwrap();
+                assert_eq!(g.mem.int_used, ((pages_a + pages_b) as u64) * 0x1000);
+                let pte_pa = |pte: u64| {
+                    if v3 {
+                        pte & nv_rs_core::uvm::mmu_v3::PDE_ADDRESS
+                    } else {
+                        ((pte >> 8) & ((1u64 << 46) - 1)) << 12
+                    }
+                };
+                assert_eq!(pte_pa(g.mem.probe4k(root_a, va1).1), pa_a1);
+                assert_eq!(pte_pa(g.mem.probe4k(root_b, va1).1), pa_b1);
+                assert_eq!(pte_pa(g.mem.probe4k(root_a, va2).1), pa_a2);
+                assert_eq!(pte_pa(g.mem.probe4k(root_b, va2).1), pa_b2);
+
+                seed_test_vas_auto(g, client_a, 0xfa01, 0xfa11, root_a, 9701);
+                seed_test_vas_auto(g, client_b, 0xfb01, 0xfb11, root_b, 9702);
+
+                let bitmap_before = g.mem.test_pool_bitmap();
+                TEST_TLB_INVAL_OK.with(|c| c.set(Some(true)));
+                TEST_TLB_INVAL_CALLS.with(|c| c.set(0));
+                crate::ga10x_mem::test_reset_pt_counters();
+
+                // Retire root A: root B's mappings and allocation bits must stay intact.
+                client_free(g, client_a);
+                assert_eq!(TEST_TLB_INVAL_CALLS.with(|c| c.get()), 1);
+                assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+                assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+                assert_eq!(g.mem.test_tracked_vas_count(), 1);
+                assert_eq!(g.mem.test_vas_page_count(root_a), None);
+                assert_eq!(g.mem.test_vas_page_count(root_b), Some(pages_b));
+                assert_eq!(g.mem.int_used, (pages_b as u64) * 0x1000);
+                let bitmap_after = g.mem.test_pool_bitmap();
+                let remaining_bits: u32 = bitmap_after.iter().map(|w| w.count_ones()).sum();
+                assert_eq!(remaining_bits as usize, pages_b);
+                for (after, before) in bitmap_after.iter().zip(bitmap_before.iter()) {
+                    assert_eq!(after & !before, 0, "retiring A must not set new bitmap bits");
+                }
+                assert_ne!(g.mem.probe4k(root_b, va1).1 & 1, 0);
+                assert_eq!(pte_pa(g.mem.probe4k(root_b, va1).1), pa_b1);
+                assert_ne!(g.mem.probe4k(root_b, va2).1 & 1, 0);
+                assert_eq!(pte_pa(g.mem.probe4k(root_b, va2).1), pa_b2);
+
+                // Reuse retired root A's exact PA and inactive `vas_pages` slot for root C.
+                let root_c = g.mem.vas_server_pdes(&mut params).expect("vas C");
+                assert_eq!(
+                    root_c, root_a,
+                    "v3={v3} first-fit pool should reuse retired root A's physical address"
+                );
+                assert_eq!(g.mem.test_tracked_vas_count(), 2);
+                assert_eq!(
+                    g.mem.test_vas_pages_len(),
+                    2,
+                    "v3={v3} vas_pages must reuse the deactivated slot instead of growing"
+                );
+
+                // Map the exact same `va1` on root C to a new PA; `probe4k` walks directly
+                // from `root_c` without `pd0_cache`, so any stale PD0 cache hit would fail
+                // to populate `root_c`'s fresh directory chain.
+                let pa_c1 = 0x4000_0000u64;
+                g.mem.map4k_range_vram(root_c, va1, pa_c1, 4, 0).unwrap();
+                let pte_c1 = g.mem.probe4k(root_c, va1).1;
+                assert_ne!(pte_c1 & 1, 0, "v3={v3} root C mapping must be linked from fresh root");
+                assert_eq!(pte_pa(pte_c1), pa_c1);
+                assert_eq!(
+                    g.mem.probe4k(root_c, va2).1 & 1,
+                    0,
+                    "v3={v3} unmapped va2 on reused root C must not inherit stale root A tables"
+                );
+                // Root B remains untouched after root C's reuse and mappings.
+                assert_eq!(pte_pa(g.mem.probe4k(root_b, va1).1), pa_b1);
+                assert_eq!(pte_pa(g.mem.probe4k(root_b, va2).1), pa_b2);
+
+                // Retire both root B and root C cleanly with zero PT reads and zero leaks.
+                seed_test_vas_auto(g, client_c, 0xfc01, 0xfc11, root_c, 9703);
+                crate::ga10x_mem::test_reset_pt_counters();
+                client_free(g, client_b);
+                client_free(g, client_c);
+                assert_eq!(crate::ga10x_mem::test_rd64_calls(), 0);
+                assert_eq!(crate::ga10x_mem::test_double_free_calls(), 0);
+                assert_eq!(g.mem.int_used, 0);
+                assert_eq!(g.mem.test_tracked_vas_count(), 0);
+                assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
+            });
+        }
     }
 }

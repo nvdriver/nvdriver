@@ -136,9 +136,7 @@ pub fn write_ring_pages(
         let chunk = rem.len().min(MSG_PAGE_BYTES);
         idx::copy(&mut ring[base..base + chunk], &rem[..chunk]);
         if chunk < MSG_PAGE_BYTES {
-            for b in &mut ring[base + chunk..base + MSG_PAGE_BYTES] {
-                *b = core::hint::black_box(0);
-            }
+            idx::zero(&mut ring[base + chunk..base + MSG_PAGE_BYTES]);
         }
         rem = &rem[chunk..];
         page = (page + 1) % ring_pages;
@@ -908,6 +906,8 @@ pub struct GspBootConfig {
     pub ring_pages: u32,
     pub max_poll_iters: u32,
     pub confidential_compute: bool,
+    /// `gsp_boot::boots_with_boost_clocks`; an FMC boot (Hopper and later) does not use it.
+    pub boost_clocks: bool,
 }
 
 /// Signature sysmem alignment: `_kgspCreateSignatureMemdesc` aligns the buffer to 256 bytes
@@ -1043,7 +1043,7 @@ pub fn write_boot_payloads(
 
     sink.write(GspPayloadBuffer::Radix3Data, 0, fwimage)?;
     let tail = sizes.radix3_total_bytes - layout.data_offset() - sizes.fwimage_bytes;
-    zero_words(&mut scratch[..0x1000]);
+    idx::zero(&mut scratch[..0x1000]);
     if tail != 0 {
         sink.write(
             GspPayloadBuffer::Radix3Data,
@@ -1073,17 +1073,6 @@ pub fn write_boot_payloads(
     }
 
     Ok(sizes)
-}
-
-/// Zeroes a page with 64-bit stores; `fill` would lower to a `memset` call that the
-/// kernel-module codegen gate rejects.
-fn zero_words(buf: &mut [u8]) {
-    // `black_box` stops the compiler folding this loop into a `memset` call, which the
-    // kernel-module codegen gate rejects.
-    let (words, _) = buf.as_chunks_mut::<8>();
-    for word in words {
-        *word = core::hint::black_box(0u64).to_le_bytes();
-    }
 }
 
 const fn align_up(value: u64, align: u64) -> u64 {
@@ -1173,7 +1162,7 @@ pub fn prepare_gsp_boot(
                 sysmem_addr_of_crash_report: cfg.crash_report_dma,
                 size_of_crash_report: cfg.crash_report_size,
                 vf_partition_count: 0,
-                boost_clocks: false,
+                boost_clocks: cfg.boost_clocks,
             };
             init_wpr_meta_tu102(&inp).ok_or(NvStatus(0x25))?
         }
@@ -1324,13 +1313,13 @@ pub fn execute_gsp_boot_with_abi<H: SequencerHost>(
     // 2. Enqueue initial boot RPCs before GSP-RM completes early init:
     //    populate real `GspSystemInfo` (gpuPhysAddr, fbSize, chipId, bus/dev) instead of zeros.
     let mut sys_info = [0u8; 64];
-    sys_info[0..8].copy_from_slice(&cfg.fb_size.to_le_bytes());
-    sys_info[8..12].copy_from_slice(&cfg.boot_id.chip_id.to_le_bytes());
-    sys_info[12..16].copy_from_slice(&cfg.boot_id.architecture.to_le_bytes());
-    sys_info[16..20].copy_from_slice(&cfg.boot_id.implementation.to_le_bytes());
-    sys_info[20..24].copy_from_slice(&u32::from(cfg.confidential_compute).to_le_bytes());
-    sys_info[24..32].copy_from_slice(&cfg.wpr_meta_dma.to_le_bytes());
-    sys_info[32..40].copy_from_slice(&cfg.radix3_elf_dma.to_le_bytes());
+    crate::le::idx::put_u64(&mut sys_info, 0, cfg.fb_size);
+    crate::le::idx::put_u32(&mut sys_info, 8, cfg.boot_id.chip_id);
+    crate::le::idx::put_u32(&mut sys_info, 12, cfg.boot_id.architecture);
+    crate::le::idx::put_u32(&mut sys_info, 16, cfg.boot_id.implementation);
+    crate::le::idx::put_u32(&mut sys_info, 20, u32::from(cfg.confidential_compute));
+    crate::le::idx::put_u64(&mut sys_info, 24, cfg.wpr_meta_dma);
+    crate::le::idx::put_u64(&mut sys_info, 32, cfg.radix3_elf_dma);
     send_boot_rpc(
         host,
         &mut indices,
@@ -1442,7 +1431,7 @@ impl GspContinuationAssembler {
         if self.written + take > out.len() {
             return Err(NvStatus(0x02)); // NV_ERR_BUFFER_TOO_SMALL
         }
-        out[self.written..self.written + take].copy_from_slice(&chunk[..take]);
+        crate::le::idx::copy(&mut out[self.written..self.written + take], &chunk[..take]);
         self.written += take;
         self.chunks += 1;
         Ok(self.written >= self.expected_len)
@@ -1711,9 +1700,21 @@ mod tests {
             ring_pages: RING_PAGES,
             max_poll_iters: 16,
             confidential_compute: false,
+            boost_clocks: true,
         };
         let plan = prepare_gsp_boot(&elf, &cfg, &mut wpr_meta, GspAbiVersion::R580)
             .expect("split-queue plan");
+        assert_eq!(
+            wpr_meta.flags,
+            crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS
+        );
+        let mut without = GspFwWprMeta::zeroed();
+        let off = GspBootConfig {
+            boost_clocks: false,
+            ..cfg
+        };
+        prepare_gsp_boot(&elf, &off, &mut without, GspAbiVersion::R580).expect("plan");
+        assert_eq!(without.flags, 0);
         let outcome = match execute_gsp_boot(
             &mut host,
             plan,
@@ -2265,6 +2266,7 @@ mod tests {
             ring_pages: RING_PAGES,
             max_poll_iters: 16,
             confidential_compute: false,
+            boost_clocks: true,
         };
 
         let mut outcome = boot_gsp_rm(
@@ -2428,6 +2430,7 @@ mod tests {
             ring_pages: 4,
             max_poll_iters: 4,
             confidential_compute: false,
+            boost_clocks: true,
         };
         assert_eq!(
             boot_gsp_rm(
@@ -2607,6 +2610,7 @@ mod tests {
             ring_pages: RING_PAGES,
             max_poll_iters: 8,
             confidential_compute: false,
+            boost_clocks: true,
         };
 
         let outcome = boot_gsp_rm(

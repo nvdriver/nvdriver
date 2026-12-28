@@ -100,8 +100,15 @@ def step_of(rec, *, keep_payload=False):
         step["rm_status"] = rec["rm_status"]
     if dur_ns is not None:
         step["dur_ns"] = int(dur_ns)
-    if keep_payload and "pout" in rec and step["kind"] in ("control", "alloc"):
-        step["pout"] = rec["pout"]
+    if step["kind"] in ("control", "alloc"):
+        truncated = bool(rec.get("param_truncated"))
+        if truncated:
+            step["param_truncated"] = True
+        if keep_payload:
+            if "pout" in rec:
+                step["pout"] = rec["pout"]
+            elif truncated:
+                step["pout"] = ""
     return step
 
 
@@ -198,6 +205,21 @@ def _apply_ignore_ranges(buf: bytearray, ranges):
     return masked
 
 
+def _incomplete_payload(gs, cs):
+    """Describe a payload step that a truncated record leaves incomplete."""
+    return {
+        "incomplete": True,
+        "stock_truncated": bool(gs.get("param_truncated")),
+        "ours_truncated": bool(cs.get("param_truncated")),
+        "stock_len": len(gs.get("pout") or "") // 2,
+        "ours_len": len(cs.get("pout") or "") // 2,
+    }
+
+
+def _both_ok(gs, cs):
+    return gs.get("status") == 0 and cs.get("status") == 0
+
+
 def compare_step_payload(gs, cs, masks):
     """Compare masked `pout` buffers between golden and candidate steps.
 
@@ -205,7 +227,11 @@ def compare_step_payload(gs, cs, masks):
     """
     gp_hex = gs.get("pout")
     cp_hex = cs.get("pout")
-    if not gp_hex or not cp_hex or gs.get("status") != 0 or cs.get("status") != 0:
+    if not _both_ok(gs, cs):
+        return 0, 0, [], []
+    if gs.get("param_truncated") or cs.get("param_truncated"):
+        return 0, 0, [_incomplete_payload(gs, cs)], []
+    if not gp_hex or not cp_hex:
         return 0, 0, [], []
     gb = bytearray.fromhex(gp_hex)
     cb = bytearray.fromhex(cp_hex)
@@ -284,6 +310,7 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
     matched_steps = 0
     status_matches = 0
     not_supported_fallbacks = 0
+    gold_has_payload = any("pout" in s for s in gold)
     payload_checked_steps = 0
     payload_exact_matches = 0
     payload_bytes_compared = 0
@@ -306,18 +333,37 @@ def analyze_workload(name, gold, cand, *, masks=None, diff_payload=False):
                     issues.append(f"{name}: {label}: stock status={gs['status']} size={gs.get('size')} "
                                   f"ours status={cs['status']} size={cs.get('size')}")
                 elif diff_payload:
-                    if gs.get("status") == 0 and cs.get("status") == 0 and gs.get("pout") and not cs.get("pout"):
+                    cmp_b, mat_b, s_diffs, v_diffs = compare_step_payload(gs, cs, masks)
+                    if s_diffs and s_diffs[0].get("incomplete"):
+                        first = s_diffs[0]
                         payload_checked_steps += 1
-                        issue = f"{name}: {label}: missing candidate payload"
+                        sides = []
+                        if first["stock_truncated"]:
+                            sides.append("stock")
+                        if first["ours_truncated"]:
+                            sides.append("candidate")
+                        issue = f"{name}: {label}: incomplete payload ({' and '.join(sides)} truncated)"
                         payload_issues.append(issue)
                         payload_mismatches.append({
                             "issue": issue,
-                            "first_diff": {"offset": 0, "stock_len": len(gs["pout"]) // 2, "ours_len": 0},
-                            "differing_bytes": len(gs["pout"]) // 2,
+                            "first_diff": first,
+                            "differing_bytes": 0,
                             "compared_bytes": 0,
                         })
                         continue
-                    cmp_b, mat_b, s_diffs, v_diffs = compare_step_payload(gs, cs, masks)
+                    # a stock recording of an older shim has no output for size-0 allocations: say so, not "all equal"
+                    lens = [len(s.get("pout") or "") // 2 for s in (gs, cs)]
+                    if _both_ok(gs, cs) and bool(lens[0]) != bool(lens[1]) and (lens[0] or gold_has_payload):
+                        payload_checked_steps += 1
+                        issue = f"{name}: {label}: missing {'candidate' if lens[0] else 'stock'} payload"
+                        payload_issues.append(issue)
+                        payload_mismatches.append({
+                            "issue": issue,
+                            "first_diff": {"offset": 0, "stock_len": lens[0], "ours_len": lens[1]},
+                            "differing_bytes": max(lens),
+                            "compared_bytes": 0,
+                        })
+                        continue
                     if cmp_b > 0 or s_diffs:
                         payload_checked_steps += 1
                         payload_bytes_compared += cmp_b

@@ -17,8 +17,16 @@ mod codegen_audit;
 mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp104_pmu_i2c;
 #[allow(dead_code)]
 mod dma;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_devinit;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_events;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_pmu_reset;
 #[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]
@@ -60,12 +68,17 @@ mod ga10x_mem;
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_signed_gr;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]
 mod gpu_registry;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp102_events;
 mod gr_bringup;
 mod gsp_bringup;
+mod gsp_quarantine;
 #[cfg(not(nv_rs_edu_guest))]
 mod gsp_route;
 #[allow(dead_code)]
@@ -372,8 +385,18 @@ pub extern "C" fn nv_rs_pci_admitted(
     device: u16,
     subvendor: u16,
     subdevice: u16,
+    named: bool,
 ) -> bool {
-    nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice)
+    if !nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice) {
+        return false;
+    }
+    unsafe extern "C" {
+        fn nv_rs_hardware_inventory() -> bool;
+    }
+    // SAFETY: gpu_owner.c defines this with the same signature; it takes no arguments and
+    // only returns a module parameter that is fixed at load.
+    let inventory = unsafe { nv_rs_hardware_inventory() };
+    nv_rs_core::hardware::claim_allowed(device, inventory, named)
 }
 
 /// CPU manager startup precedes PCI registration; shutdown follows all owner
@@ -425,15 +448,26 @@ pub unsafe extern "C" fn nv_rs_gpu_software_prepare(storage: *mut gpu::KernelGpu
     }
 }
 
-/// Polls live GSP-RM telemetry for `/sys/class/hwmon` on an active GA10x+ GPU.
-/// Caller must hold `nv_rs_rmapi_node_lock`.
+/// Polls live telemetry for `/sys/class/hwmon` on an active GA10x+ (GSP-RM) or GP102 GPU.
+///
+/// # Safety
+/// - If `out` is non-null, it must be valid, properly aligned, initialized, and exclusively
+///   writable as `HwmonSample` for the duration of this call.
+/// - Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_hwmon_poll(
+pub unsafe extern "C" fn nv_rs_ga10x_hwmon_poll(
     gpu_id: u32,
     out: *mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
 ) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
     {
+        if !out.is_null() && !ga10x::is_ga10x(gpu_id) {
+            // SAFETY: Caller guarantees `out` is valid, aligned, initialized, and exclusively
+            // writable when non-null, and that `nv_rs_rmapi_node_lock` is held.
+            if let Some(rc) = unsafe { rmapi_node::poll_legacy_hwmon_locked(gpu_id, &mut *out) } {
+                return rc;
+            }
+        }
         ga10x::hwmon_poll(gpu_id, out)
     }
     #[cfg(nv_rs_edu_guest)]

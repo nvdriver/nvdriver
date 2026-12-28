@@ -9,8 +9,8 @@ tools/check_drm_ioctl_abi.py, and the 620 ioctls we do not implement from the 62
 installed. Field offsets and sizes are compiled, never typed: a gcc probe prints them and the
 result is cached in target/ioctl_capture/, keyed by the hashes of the headers it read.
 
-Captures carry no timestamp, only seq (per process) and dur_ns, so each file is printed in seq
-order and several files are not interleaved. Non-DRM records (RM, UVM, NVKMS) are listed under a
+Each file is printed in seq (per process) order, and several files are not interleaved. Newer
+captures also carry t_ns, the call's CLOCK_MONOTONIC start, which this decoder does not use. Non-DRM records (RM, UVM, NVKMS) are listed under a
 generic name with --all. Pointers inside a struct (arrays of handles, points) are shown as
 addresses: the capture does not follow them.
 """
@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_drm_ioctl_abi as abi  # noqa: E402
 
 DRM_INCLUDE = Path("/usr/include/drm")
-NV620_HEADER = Path("/usr/src/nvidia-620.73.04/nvidia-drm/nv_drm_common_ioctl.h")
+NV620_HEADER = abi.STOCK_620_DRM_IOCTL_H
 CACHE = abi.ROOT / "target" / "ioctl_capture" / "nv_drm_layout.json"
 DRM_COMMAND_BASE, DRM_COMMAND_END = 0x40, 0xA0
 
@@ -88,7 +88,7 @@ def _probe_core(structs: list[tuple[str, list[str]]]) -> dict:
     elems = ", ".join(f"sizeof(((struct {s} *)0)->{f}[0])" for s, f in arrays)
     fmt = ",".join(["%zu"] * len(arrays))
     src = f'{head}int main(void) {{\n    printf("[{fmt}]\\n"{", " if arrays else ""}{elems});\n    return 0;\n}}\n'
-    for (s, f), elem in zip(arrays, abi.compile_and_run_c(src, [], "core_drm_elems")):
+    for (s, f), elem in zip(arrays, abi.compile_and_run_c(src, [], "core_drm_elems"), strict=True):
         probe[s]["fields"][f]["elem"] = elem
     return probe
 
@@ -201,7 +201,7 @@ def decode(rec: dict, layout: dict) -> dict:
 
 
 def read_capture(path: Path) -> list[dict]:
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         return sorted((json.loads(line) for line in f if line.strip()), key=lambda r: r["seq"])
 
 
