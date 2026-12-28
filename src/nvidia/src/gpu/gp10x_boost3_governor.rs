@@ -24,6 +24,7 @@
 //!   avg 189/194 W vs stock 189 W, core >= 1468 MHz, 70.5/69.3 tok/s, 8/8 matching answers).
 
 use super::chip_arch::BootId;
+use super::hbm_clock::{find_byte, parse_dec_u32 as parse_dec_u32_strict, rfind_byte};
 use crate::le;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
@@ -243,42 +244,6 @@ fn parse_hex_u16_strict(s: &[u8]) -> Option<u16> {
     Some(val)
 }
 
-fn parse_dec_u32_strict(s: &[u8]) -> Option<u32> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut val = 0u32;
-    for &b in s {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
-    }
-    Some(val)
-}
-
-fn find_byte(s: &[u8], needle: u8) -> Option<usize> {
-    let mut i = 0usize;
-    while i < s.len() {
-        if s[i] == needle {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn rfind_byte(s: &[u8], needle: u8) -> Option<usize> {
-    let mut i = s.len();
-    while i > 0 {
-        i -= 1;
-        if s[i] == needle {
-            return Some(i);
-        }
-    }
-    None
-}
-
 fn parse_bdf_prefix_strict(bdf: &[u8]) -> Option<(Option<u16>, u8, u8, u8)> {
     let dot_pos = rfind_byte(bdf, b'.')?;
     let func = parse_hex_u16_strict(&bdf[dot_pos + 1..]).and_then(|v| u8::try_from(v).ok())?;
@@ -348,16 +313,18 @@ pub fn resolve_bdf_u32_param<'a>(
             }
             continue;
         };
+        let value = parse_dec_u32_strict(rhs);
+        if value.is_none() && bad_entry.is_none() {
+            bad_entry = Some(seg);
+        }
         if dom_opt.is_none_or(|dom| dom == domain) && b == bus && d == dev && f == func {
-            matched = Some(match parse_dec_u32_strict(rhs) {
+            matched = Some(match value {
                 Some(value) => BdfU32Resolution::Value {
                     value,
                     from_map: true,
                 },
                 None => BdfU32Resolution::InvalidMapValue(rhs),
             });
-        } else if parse_dec_u32_strict(rhs).is_none() && bad_entry.is_none() {
-            bad_entry = Some(seg);
         }
     }
     (
@@ -1042,7 +1009,7 @@ fn build_pmgr_rpc(func: u8) -> [u8; PMGR_RPC_BYTES] {
 
 /// Build `PMGR_LOAD` (`unit 0x18 fn 0x02`, mmiotrace L871022).
 pub fn build_pmgr_load_rpc() -> [u8; PMGR_RPC_BYTES] {
-    build_pmgr_rpc(FUNC_PMGR_LOAD)
+    super::pmu_pmgr::build_pmgr_load_rpc(0)
 }
 
 /// Build `PMGR_UNLOAD` (`unit 0x18 fn 0x03`, mmiotrace L1108993).
@@ -1418,25 +1385,17 @@ impl Boost3Governor {
         let mut recovered = false;
         if self.in_recovery {
             self.good_since_failure = self.good_since_failure.saturating_add(1);
-            if self.good_since_failure < BOOST3_RECOVERY_GOOD_SAMPLES {
-                self.current_idx = safe_idx;
-                self.floor_over_limit_ticks = 0;
-                self.power_limit_unmet = false;
-                return Boost3StepOutcome {
-                    target_idx: safe_idx,
-                    fail_closed: false,
-                    latched: false,
-                    newly_latched: false,
-                    recovered: false,
-                    power_limit_unmet: false,
-                    power_limit_unmet_entered: false,
-                };
+            if self.good_since_failure >= BOOST3_RECOVERY_GOOD_SAMPLES {
+                self.in_recovery = false;
+                recovered = true;
             }
-            self.in_recovery = false;
-            recovered = true;
         }
 
-        let cur = self.current_idx.min(max_idx);
+        let cur = if self.in_recovery {
+            safe_idx
+        } else {
+            self.current_idx.min(max_idx)
+        };
         // Never step clocks upward during an active power or thermal violation if `floor`
         // rose above `cur` (e.g., when a restrictive user override is removed while over cap).
         let backoff_floor = floor.min(cur);
@@ -1479,7 +1438,7 @@ impl Boost3Governor {
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_DEADBAND_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
             cur
-        } else if temp_c <= thermal_target_c.saturating_sub(2) && cur < cap {
+        } else if !self.in_recovery && temp_c <= thermal_target_c.saturating_sub(2) && cur < cap {
             if self.cap_holdoff_ticks > 0 {
                 self.cap_holdoff_ticks -= 1;
                 cur
@@ -2592,7 +2551,10 @@ mod tests {
         let bad_rhs = b"01:00.0=hot,02:00.0=76";
         assert_eq!(
             resolve_bdf_u32_param(78, bad_rhs, 0, 1, 0, 0),
-            (BdfU32Resolution::InvalidMapValue(b"hot"), None)
+            (
+                BdfU32Resolution::InvalidMapValue(b"hot"),
+                Some(&b"01:00.0=hot"[..])
+            )
         );
         assert_eq!(
             resolve_bdf_u32_param(78, bad_rhs, 0, 2, 0, 0),
@@ -2612,6 +2574,16 @@ mod tests {
         assert_eq!(res.warning(bad), Some((&b"01:00.0=hot"[..], false)));
         let (res, bad) = resolve_bdf_u32_param(78, b"02:00.0=76", 0, 2, 0, 0);
         assert_eq!(res.warning(bad), None);
+
+        let (res, bad) = resolve_bdf_u32_param(78, b"01:00.0=hot,01:00.0=75", 0, 1, 0, 0);
+        assert_eq!(
+            res,
+            BdfU32Resolution::Value {
+                value: 75,
+                from_map: true
+            }
+        );
+        assert_eq!(res.warning(bad), Some((&b"01:00.0=hot"[..], false)));
 
         // Malformed entry is reported while valid entries still resolve.
         let bad_bdf = b"garbage,02:00.0=74";
@@ -3388,9 +3360,10 @@ mod tests {
             let held = gov.step(Some(55), Some(200_000), 19, 18, 250_000, 84, false);
             assert_eq!(held, 13);
         }
-        // Sustained heavy prefill (ema_headroom < 65 W): damped +1 bin every 8 ticks (200 ms).
+        // The first light sample after holdoff still has less than 65 W of EMA headroom.
+        assert_eq!(gov.cap_holdoff_ticks, 0);
         assert_eq!(
-            gov.step(Some(55), Some(200_000), 19, 18, 250_000, 84, false),
+            gov.step(Some(55), Some(100_000), 19, 18, 250_000, 84, false),
             14
         );
         for _ in 0..7 {
@@ -3414,7 +3387,7 @@ mod tests {
         assert_eq!(both, 12);
         assert_eq!(gov.ema_power_mw(), 247_000);
 
-        // Transient telemetry fault resets stale EMA/holdoff state cleanly before recovery.
+        // Transient telemetry fault clears EMA and preserves the active holdoff.
         let f = gov.step_checked(
             None,
             None,
@@ -3793,6 +3766,29 @@ mod tests {
             false,
         );
         assert_eq!(climb.target_idx, 12);
+    }
+
+    #[test]
+    fn first_recovery_sample_enforces_limits_before_boost_resumes() {
+        for (temp, power, target, holdoff) in [
+            (70, 258_000, 17, BOOST3_CAP_HOLDOFF_TICKS),
+            (84, 120_000, 23, BOOST3_SOFT_HOLDOFF_TICKS),
+        ] {
+            let mut gov = Boost3Governor::new();
+            gov.reset_at(25);
+            let step = |gov: &mut Boost3Governor, temp, power, fault| {
+                gov.step_with_floor(Some(temp), power, fault, 47, 25, 0, 46, 200_000, 84, false)
+            };
+            let fault = step(&mut gov, 70, None, Boost3FaultKind::PowerRpcError);
+            assert!(fault.fail_closed);
+            let first = step(&mut gov, temp, Some(power), Boost3FaultKind::None);
+            assert!(!first.recovered);
+            assert_eq!(first.target_idx, target);
+            assert_eq!(gov.cap_holdoff_ticks, holdoff);
+            let second = step(&mut gov, 70, Some(120_000), Boost3FaultKind::None);
+            assert!(second.recovered);
+            assert_eq!(second.target_idx, target);
+        }
     }
 
     #[test]
