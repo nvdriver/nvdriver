@@ -3860,6 +3860,9 @@ pub(crate) fn map_managed_for_take(gpu_id: u32, retry: bool) -> TakeBackfill {
             }
         }
         let quarantined = tree.is_quarantined();
+        // The UVM lock keeps the range table, tree identity and removal bits
+        // stable throughout this pass. If no active range overlaps a pending
+        // unmap, none of its 4 KiB pages needs another scan of the table.
         tree.take_left_out = quarantined
             || table.iter().any(|range| {
                 maps(tree, range)
@@ -3895,7 +3898,7 @@ pub(crate) fn map_managed_for_take(gpu_id: u32, retry: bool) -> TakeBackfill {
                 }
                 let page = i;
                 i += 1;
-                if has_pending_unmap_overlap_in_tree(tree_idx, tree, va, PAGE_4K) {
+                if tree.take_left_out && has_pending_unmap_overlap_in_tree(tree_idx, tree, va, PAGE_4K) {
                     continue;
                 }
                 // SAFETY: `page < range.pages`, the length of the range's page array, which lives as long as the
@@ -4042,6 +4045,8 @@ fn has_pending_unmap_overlap_in_tree(
     base: u64,
     length: u64,
 ) -> bool {
+    #[cfg(test)]
+    tests::TAKE_OVERLAP_CHECKS.with(|n| n.set(n.get() + 1));
     let end = base.saturating_add(length);
     // SAFETY: caller holds `nv_rs_uvm_lock`, serializing all `MANAGED_RANGES` access.
     let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice();
@@ -10730,6 +10735,7 @@ mod tests {
 
     std::thread_local! {
         pub(super) static PDE0_WALKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+        pub(super) static TAKE_OVERLAP_CHECKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static PAGES_VEC_GROW_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
@@ -18532,6 +18538,8 @@ mod tests {
         const GPU: u32 = 0x405;
         const OWED: u64 = 0x0000_7fd5_d000_0000;
         const FREE_2M: u64 = OWED + PAGE_2M;
+        const FALLBACK: u64 = FREE_2M + PAGE_2M;
+        const MID: u64 = 256;
         const OWED_PAGE: u64 = OWED + PAGE_4K;
 
         // Backing pages as in `managed_fault_mapper_respects_per_tree_holds_and_pending_unmaps`, declared before
@@ -18541,6 +18549,8 @@ mod tests {
         };
         let mut small = backing(0x0000_0004_6000_0000, 3);
         let mut large = backing(0x0000_0004_8000_0000, 512);
+        // Misaligned DMA base forces the 4 KiB path even after the unmap drains.
+        let mut fallback = backing(0x0000_0004_a000_1000, 512);
         let _cleanup = PendingUnmapTestCleanup::with_owner(OWNER, ptr::null_mut());
         let _fb = EagerFaultBufferGuard::set(GPU, true);
         TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -18565,7 +18575,9 @@ mod tests {
             for entry in [
                 range(OWED, 3, small.as_mut_ptr(), true),
                 range(FREE_2M, 512, large.as_mut_ptr(), true),
+                range(FALLBACK, 512, fallback.as_mut_ptr(), true),
                 range(OWED_PAGE, 1, ptr::null_mut(), false),
+                range(FALLBACK + MID * PAGE_4K, 1, ptr::null_mut(), false),
             ] {
                 assert!(ranges.push(entry).is_some());
             }
@@ -18580,6 +18592,12 @@ mod tests {
         let small_mapped =
             || [0, 1, 2].map(|i| read_pte_4k_in_tree(0, OWED + i * PAGE_4K) & mmu_v2::PTE_VALID_TRUE != 0);
 
+        let check_fallback = |drained: bool| {
+            for i in 0..512 {
+                let pte = read_pte_4k_in_tree(0, FALLBACK + i * PAGE_4K);
+                assert_eq!(pte & mmu_v2::PTE_VALID_TRUE != 0, drained || i != MID, "page {i}");
+            }
+        };
         tree().quarantine_unset_pending = true;
         assert_eq!(map_managed_for_take(GPU, false), TakeBackfill::Partial);
         assert_eq!((small_mapped(), mapped_2m()), ([false; 3], false), "a quarantined tree is left out");
@@ -18587,6 +18605,7 @@ mod tests {
         tree().quarantine_unset_pending = false;
         assert_eq!(map_managed_for_take(GPU, true), TakeBackfill::Partial);
         assert_eq!((small_mapped(), mapped_2m()), ([true, false, true], true), "all but the owed page");
+        check_fallback(false);
         assert!(tree().take_left_out);
 
         let flushes = || TLB_FLUSHES.with(|flushes| flushes.borrow().len());
@@ -18596,9 +18615,18 @@ mod tests {
 
         // the unmap ends: its drain removes the PTEs, and the invalidate it needs ends the pause
         // SAFETY: serialized under `PageTreesTestGuard`.
-        unsafe { (*ptr::addr_of_mut!(MANAGED_RANGES)).as_mut_slice()[2] = ManagedRange::empty() };
+        unsafe {
+            let ranges = (*ptr::addr_of_mut!(MANAGED_RANGES)).as_mut_slice();
+            ranges[3] = ManagedRange::empty();
+            ranges[4] = ManagedRange::empty();
+        }
         assert!(managed_tlb_flushed(tree(), true));
+        TAKE_OVERLAP_CHECKS.with(|n| n.set(0));
         assert_eq!(map_managed_for_take(GPU, true), TakeBackfill::Complete);
+        // Three range probes and two coalescing checks. No scan per
+        // small page, including all 512 pages of the fallback window.
+        assert_eq!(TAKE_OVERLAP_CHECKS.with(|n| n.get()), 5);
+        check_fallback(true);
         assert_eq!((small_mapped(), mapped_2m()), ([true; 3], true));
         assert!(!tree().take_left_out);
     }
