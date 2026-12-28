@@ -161,6 +161,7 @@ struct Reg {
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
+    pending_pwm_reads: usize,
     pwm_writes: usize,
     fail_read: Option<u32>,
     gpc_read_fault: Option<(u16, u8)>,
@@ -235,6 +236,7 @@ impl Default for Reg {
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
+            pending_pwm_reads: 0,
             pwm_writes: 0,
             fail_read: None,
             gpc_read_fault: None,
@@ -334,6 +336,10 @@ impl Reg {
             },
             fan_cooler::NV_PGC6_SCI_FAN_CFG0 => self.fan_source,
             VID0_PWM_0 => self.pwm0.get(),
+            VID0_PWM_1 if self.pending_pwm_reads != 0 => {
+                self.pending_pwm_reads -= 1;
+                self.pwm1.get() | gv100_p0_boost::VID_PWM_TRIGGER
+            }
             VID0_PWM_1 => self.pwm1.get(),
             0x0008_8000 => (0x1dba << 16) | 0x10de,
             other if self.clocks.contains_key(&other) => self.clocks[&other],
@@ -3521,6 +3527,25 @@ fn vid_pair_reads_both_words_in_order_on_error() {
 }
 
 #[test]
+fn pending_boot_and_volt_reads_retry_three_times_at_100_us() {
+    for pending in [0, 1, 3, 4] {
+        with_rail_set_mode(1, Mode::AutoReply, |io| {
+            let start = clock::NS.get();
+            io.registers.pending_pwm_reads = pending;
+            let (pwm0, pwm1) = read_vid0_pwm_with_retry(&mut io.registers);
+            let expected_cap = if pending <= 3 { 172 } else { 74 };
+            assert_eq!(gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1), expected_cap);
+            assert_eq!(clock::NS.get() - start, pending.min(3) as u64 * 100_000);
+            assert_eq!(io.registers.pwm_reads, [VID0_PWM_0, VID0_PWM_1].repeat(1 + pending.min(3)));
+
+            io.registers.pending_pwm_reads = pending;
+            let sample = pmu_read_vid_pwm(io, false);
+            assert_eq!(sample, (pending <= 3).then_some((160, 718_750)));
+        });
+    }
+}
+
+#[test]
 fn voltage_load_validates_pwm_before_service_and_after_retirement() {
     let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
     for live in [false, true] {
@@ -3571,7 +3596,12 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                 io.registers.pwm_reads.clear();
                 io.pwm_on_message = Some((320, duty));
                 if duty == 0 {
+                    let previous = (!live).then_some(true);
+                    *io.state.volt_groups_loaded.borrow_mut() = previous;
+                    *io.state.volt_standard_loaded.borrow_mut() = !live;
                     assert_without_bar2_or_posts(io, load, (0x80, 0x80), 1);
+                    assert_eq!((*io.state.volt_groups_loaded.borrow(), *io.state.volt_standard_loaded.borrow()),
+                               (previous, !live));
                 } else {
                     let before = (io.posts.len(), io.interrupt_passes);
                     assert_eq!(load(io), (0, 0));
@@ -3598,7 +3628,11 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                     .borrow()
                     .has_unretired_voltage_mutation_or_rail_set());
 
-                if duty != 0 {
+                if duty == 0 && live {
+                    io.registers.pwm1.set(0x43);
+                    runtime_pmu_volt_load_for_power(io);
+                    assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(true));
+                } else if duty != 0 {
                     io.registers.pwm_reads.clear();
                     let passes = io.interrupt_passes;
                     assert_eq!(load(io), (0, 0));
@@ -4000,7 +4034,7 @@ fn started_with(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32
 fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32, u8)>) -> Runtime {
     io.registers.set_boot_clocks();
     io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
-    let (pwm0, pwm1) = read_vid0_pwm_pair(&mut io.registers);
+    let (pwm0, pwm1) = read_vid0_pwm_with_retry(&mut io.registers);
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
     let (mut p0_state, volt_raised, live_volt_uv) = start_up_to(io, target_uv);
     let ndiv = 172;
@@ -5122,16 +5156,19 @@ fn a_cpu_sensor_and_pmu_read_that_both_fail_keep_the_ceiling() {
 }
 
 #[test]
-fn active_retune_refuses_writes_after_pwm_fault_without_permission_or_clock_preflight() {
-    for pmu_failed in [false, true] {
+fn active_retune_latches_the_failed_pmu_cap_and_requires_clock_preflight() {
+    for (pmu_failed, clocks_readable, expected_gpc) in [(false, true, 172), (true, false, 172), (true, true, 74)] {
         runtime_case(718_750, |io| {
             let mut run = started(io, 750_000);
             ask(|asked| asked.power_limit_mw = 0);
             assert_eq!((run.volt_raised, io.registers.gpc_ndiv()), (true, 172));
             if pmu_failed {
                 io.state.transport.borrow_mut().mark_falcon_halted();
+            }
+            if !clocks_readable {
                 io.registers.clocks.insert(NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
             }
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, u32::MAX);
             io.registers.fail_read = Some(VID0_PWM_0);
             io.registers.pwm_reads.clear();
             io.registers.p0_register_writes.clear();
@@ -5141,10 +5178,44 @@ fn active_retune_refuses_writes_after_pwm_fault_without_permission_or_clock_pref
             tick_once(io, &mut run);
             assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
             assert!(io.registers.pwm_reads.contains(&VID0_PWM_0));
-            assert!(io.registers.p0_register_writes.is_empty());
-            assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (172, posts));
+            assert_eq!(io.registers.p0_register_writes.is_empty(), expected_gpc == 172);
+            assert!(io.registers.p0_register_writes.iter().all(|addr|
+                [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC].iter().any(|base| *addr == base + NAFLL_OFF_SW_FREQ_REQ)));
+            assert_eq!((io.registers.gpc_ndiv(), io.set_rpcs.len()), (expected_gpc, posts));
+            assert_eq!(run.tick_aux.wake_fallback_cap, if pmu_failed { 74 } else { u16::MAX });
+            if pmu_failed && clocks_readable {
+                io.registers.fail_read = None;
+                ask(|asked| asked.lock = (GpcClockLock::UNLOCKED, 2));
+                seconds(io, &mut run, 2);
+                assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
+            }
         });
     }
+}
+
+#[test]
+fn idle_wake_retries_unreadable_pwm_and_obeys_the_saved_cap() {
+    runtime_case(718_750, |io| {
+        let mut run = started(io, 750_000);
+        ask(|asked| (asked.gpu_pct, asked.power_limit_mw) = (0, 0));
+        seconds(io, &mut run, 4);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        io.state.transport.borrow_mut().mark_falcon_halted();
+        run.tick_aux.wake_fallback_cap = 74;
+        io.registers.fail_read = Some(VID0_PWM_0);
+        ask(|asked| asked.gpu_pct = 100);
+        seconds(io, &mut run, 2);
+        assert!(run.tick_aux.wake_pending);
+
+        io.registers.fail_read = None;
+        io.set_synced_uv(750_000);
+        io.registers.gpc_writes.clear();
+        seconds(io, &mut run, 2);
+        assert!(!run.tick_aux.wake_pending);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
+        assert_eq!((run.tick_aux.wake_fallback_cap, io.registers.gpc_ndiv()), (74, 74));
+        no_write_above(io, 74);
+    });
 }
 
 /// A sensor that never comes back: neither time, idle, the next load, the default limit nor a clock lock and its
