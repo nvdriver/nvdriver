@@ -3352,13 +3352,13 @@ Existing entries keep their original numbers.
   - A failed THERM group fails the open too: without it the fan cannot be controlled.
   - THERM's other commands are not sent. Two cards followed their ROM curve without them in a reference run.
   - An unknown board (SD-144) goes on without fan control. So does any board with `v100_fan_control=0`. If the ROM
-    tables confirm a usable active fan, a clear `0x118f10` bit 27 fails the open with `0x40`. So does a zero `0x204b0`
-    mask if the fan has a hold time; without one the driver does not read that register. (Stock returns `0x40` when PWM
-    source resolution fails at `_nv027035rm` `0x46587f`, or when the `MAXFAN` mask is zero with a non-zero hold time at
-    `_nv027031rm` `0x46554c`, failing the open at `0x5dc4d8`.) A failed read or bus-error word
-    (`0xbad0_0000..=0xbadf_ffff`, `0xffff_ffff`) on a register that it does read also fails the open with `0x40`; this
-    is stricter than stock, which tests only bit 27 (`_nv051586rm` `0x96dbbe`) and a non-zero mask (`_nv027031rm`
-    `0x465393`) (SD-119).
+    tables confirm a usable active fan, a clear `0x118f10` bit 27 fails the open (`-5`, logged status `0x40`). So does
+    a zero `0x204b0` mask if the fan has a hold time; without one the driver does not read that register. (Stock
+    returns `0x40` when PWM source resolution fails at `_nv027035rm` `0x46587f`, or when the `MAXFAN` mask is zero with
+    a non-zero hold time at `_nv027031rm` `0x46554c`, failing the open at `0x5dc4d8`.) A failed read or bus-error word
+    (`0xbad0_0000..=0xbadf_ffff`, `0xffff_ffff`) on a register that it does read also fails the open (`-5`, logged
+    status `0x40`); this is stricter than stock, which tests only bit 27 (`_nv051586rm` `0x96dbbe`) and a non-zero
+    mask (`_nv027031rm` `0x465393`) (SD-119).
   - Without a ROM image the open fails if bit 27 of `0x118f10` is set, or cannot be read. If it is clear, the open
     goes on. The image is missing if the PROM read failed, or if the PMU still ran at that point: the ROM's image was
     asked to stop and did not halt within 10 ms (bring-up note `4143002c`).
@@ -3386,8 +3386,7 @@ Existing entries keep their original numbers.
   before the named step, which was not sent. The voltage line above it has the cause.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_fan_startup_pmu_alive`, `runtime_pmu_fan_start`,
   `pmu_fan_start_commands`) and `src/nvidia/kernel/bar1_bringup.rs` (`run_runtime_hold`), comment `stock
-  divergence SD-185`. **Status:** open. This starts a fan session, so SD-135's "Nothing starts a fan session yet" is out
-  of date.
+  divergence SD-185`. **Status:** open.
 
 ### SD-187: the PMU is asked for the state of a GV100's fan once a second
 
@@ -3669,8 +3668,9 @@ Existing entries keep their original numbers.
 - **nvdriver:** does not send LOAD. If it reads the power through the PMU, it uploads the tables of these policies,
   because the readings need them. The clock governor keeps the limits (SD-186). Nothing balances the inputs, and the
   PWM pin stays low.
-- **Why not LOAD alone:** its first evaluation looks for the GPC clock domain in the clock groups, which nvdriver does
-  not send, and ends in the PMU's error exit (`0x137b2` to `0x224ea`). LOAD itself may be answered OK before that. The
+- **Why not LOAD alone:** its first evaluation looks for the GPC clock domain in the clock groups, which nvdriver
+  sends only with `v100_power_balance=1` (SD-219), and without them ends in the PMU's error exit (`0x137b2` to
+  `0x224ea`). LOAD itself may be answered OK before that. The
   policies cannot be started one by one: the balance row needs the rows of the input limits and of the core. The
   message queue must also be read all the time, or the PMU's power task blocks once the queue is full.
 - **Why not from the CPU:** the chip refuses the write. On a Quadro GV100 `0xe118` kept its value, and the error
@@ -4238,7 +4238,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
-### SD-237: an unread ECC mode on first activation excludes both retired-page addresses of each PBL entry
+### SD-237: on GV100, Pascal, and Maxwell, an unread ECC mode on first activation excludes both retired-page addresses of each PBL entry
 
 - **Stock:** 580.178.04 `_nv043894rm` (`0x4e9e87..0x4e9f8c`) queries `0x20801322` (`0x4e9f18`, `_nv057676rm`
   `0x474628..0x47463f` returning the two 28-bit PFNs) and tests the single boolean ECC state byte (`0x4e9f7a`; on
@@ -4248,8 +4248,10 @@ Existing entries keep their original numbers.
   There is no unknown-mode branch and no fallback to `0x9a050c` bit 0 (SD-113).
   A page that stock itself retires on a board with HBM gets the same address in both places (`_nv045624rm`
   `0x492ac4..0x492b21`, stored by `_nv037297rm` `0x774c32..0x774c54`), so such an entry adds no extra page here.
-- **nvdriver:** `refresh_ecc_enabled` reads `0x9a050c` (`NV_PFB_FBPA_ECC_CONTROL`), retrying once if the first read
-  fails or returns a PRI-fault word. If no valid reading has been seen yet (`GpuFacts::known_ecc_enabled() == None`),
+- **nvdriver:** on GV100 and Pascal (flat PROM `ROM` directory or `JFFS` flash file system, `has_flash_page_list`,
+  SD-128) and on Maxwell (flat PROM `ROM` directory only, SD-104), `refresh_ecc_enabled` reads `0x9a050c`
+  (`NV_PFB_FBPA_ECC_CONTROL`), retrying once if the first read fails or returns a PRI-fault word. If no valid
+  reading has been seen yet (`GpuFacts::known_ecc_enabled() == None`),
   activation still succeeds and `apply_live_inforom_retired_pages` excludes the deduplicated union of both the ECC-on
   and ECC-off PFNs of every PBL entry (up to 128 distinct 4 KiB pages for a 64-entry PBL in `rmapi::memory::Table` and
   in the GV100 downward runtime allocator `mmu::vram::RetiredPages`; the top 48 MiB, UVM, and legacy/Pascal runtime
@@ -4754,7 +4756,7 @@ Existing entries keep their original numbers.
   keeps its last speed after an unload, and the stage 12 line of the PMU power log has a value other than 0.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `pmu_fan_group_set`, `teardown_gv100_pmu_fan`,
   `cleanup`), comments `stock divergence SD-135`.
-- **Status:** open. Nothing starts a fan session yet.
+- **Status:** open.
 
 ### SD-161: a GA10x GPU's BAR1 availability leaves out the static BAR1 prefix, and RUSD's memory sections follow the escape
 
