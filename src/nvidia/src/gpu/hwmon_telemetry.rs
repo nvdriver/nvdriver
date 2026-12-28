@@ -89,8 +89,9 @@ pub const VALID_PIN_TELEMETRY: u32 = 1 << 13;
 /// Not a channel: the provider measures the limits (`TEMP_MAX`, `TEMP_CRIT`, `POWER_CAP`) at every poll, so a limit
 /// bit it leaves out means there is no current value (the adapter then stops serving it) rather than "unchanged".
 pub const VALID_LIMITS_LIVE: u32 = 1 << 14;
-/// Not a channel: the oldest of the sample's values was measured at [`HwmonSample::source_time_ms`] and the source
-/// serves none of them after [`HwmonSample::source_deadline_ms`], both on `CLOCK_MONOTONIC` (`ktime_get_ns`, the clock
+/// Not a channel: live values were measured no earlier than [`HwmonSample::source_time_ms`] and expire at
+/// [`HwmonSample::source_deadline_ms`]. Static limits and pins keep their own lifetimes.
+/// Both timestamps use `CLOCK_MONOTONIC` (`ktime_get_ns`, the clock
 /// of `nv_rs_clock_monotonic_ns`) in milliseconds, truncated to 32 bits; the adapter dates them from their measurement,
 /// not from its copy, and stops serving them at the earlier of its own age bound and the source's deadline. Absolute
 /// times, so a delay between the poll and the adapter's copy does not extend their life.
@@ -125,10 +126,10 @@ pub struct HwmonSample {
     /// Elapsed milliseconds between pin/rail acquisition and sample publication (`0` = now).
     /// Allows `hwmon_adapter.c` to enforce the 2-second TTL from acquisition rather than publication.
     pub pin_acq_age_ms: u32,
-    /// With [`VALID_SOURCE_AGE`]: when the oldest of the sample's values was measured (`CLOCK_MONOTONIC`, ms, the low
+    /// With [`VALID_SOURCE_AGE`]: earliest possible live measurement (`CLOCK_MONOTONIC`, ms, the low
     /// 32 bits: [`monotonic_ms`]).
     pub source_time_ms: u32,
-    /// With [`VALID_SOURCE_AGE`]: the time after which the source serves none of the sample's values
+    /// With [`VALID_SOURCE_AGE`]: the expiry time of the dated fields
     /// (`CLOCK_MONOTONIC`, ms, the low 32 bits). The adapter compares both with its clock modulo 2^32.
     pub source_deadline_ms: u32,
 }
@@ -140,6 +141,14 @@ pub const fn monotonic_ms(ns: u64) -> u32 {
 }
 
 impl HwmonSample {
+    /// Date live fields from the oldest measurement, including time spent
+    /// waiting for later fields and handing the sample to the adapter.
+    pub fn set_source_age(&mut self, measured_ns: u64, max_age_ns: u64) {
+        self.valid_mask |= VALID_SOURCE_AGE;
+        self.source_time_ms = monotonic_ms(measured_ns);
+        self.source_deadline_ms = monotonic_ms(measured_ns.saturating_add(max_age_ns));
+    }
+
     /// Builds a field-masked snapshot containing ONLY measurements that actually
     /// arrived from a live poll. Unavailable (`None`) fields keep their `valid_mask`
     /// bit cleared so `/sys/class/hwmon` returns `-ENODATA` instead of publishing
@@ -906,9 +915,7 @@ pub fn sample_from_rusd(
         clock.served(at);
     }
     if let Some(measured) = clock.earliest_ns {
-        s.valid_mask |= VALID_SOURCE_AGE;
-        s.source_time_ms = monotonic_ms(measured);
-        s.source_deadline_ms = monotonic_ms(measured.saturating_add(max_age_ns));
+        s.set_source_age(measured, max_age_ns);
     }
     s
 }

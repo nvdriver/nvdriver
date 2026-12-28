@@ -4016,8 +4016,8 @@ impl Ga10xGpu {
     }
 
     /// Queries live temperature, power, power cap, clocks, utilization, and P-state from GSP-RM.
-    /// Stops the batch immediately if any RPC hits a GSP transport timeout so already-decoded
-    /// fields are still published without serializing further 10-second timeouts under the RM lock.
+    /// Stops on a transport error to avoid further 10-second waits under the RM lock.
+    /// Already-decoded live fields keep their original age bound across that wait.
     #[inline(never)]
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
@@ -4036,6 +4036,25 @@ impl Ga10xGpu {
         if !transport_ok {
             return s;
         }
+        // R580 returns one channel group per RPC. A later timeout can
+        // outlast the adapter's entire served-age window. Date the batch
+        // conservatively from the first live request, after static discovery.
+        let started_ns = ga10x_gsp::now_ns();
+        self.poll_hwmon_live(&mut s);
+        // Static limits persist and pins carry their own acquisition age.
+        let independent = ht::VALID_TEMP_MAX
+            | ht::VALID_TEMP_CRIT
+            | ht::VALID_POWER_CAP
+            | ht::VALID_PIN_TELEMETRY;
+        if s.valid_mask & !independent != 0 {
+            // Match NV_RS_HWMON_ACTIVE_MAX_AGE_MS in hwmon_adapter.c.
+            s.set_source_age(started_ns, 2_000_000_000);
+        }
+        s
+    }
+
+    fn poll_hwmon_live(&mut self, s: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
         let therm_map = self.hwmon_therm_map();
         let therm_mask = therm_map.poll_mask();
         if therm_mask != 0 {
@@ -4047,9 +4066,9 @@ impl Ga10xGpu {
                 },
             ) {
                 Ok(rsp) => {
-                    let _ = ht::decode_thermal_channels_status(rsp, therm_map, &mut s);
+                    let _ = ht::decode_thermal_channels_status(rsp, therm_map, s);
                 }
-                Err(SubdevCtrlErr::Transport) => return s,
+                Err(SubdevCtrlErr::Transport) => return,
                 Err(_) => {}
             }
         }
@@ -4082,7 +4101,7 @@ impl Ga10xGpu {
                         }
                     }
                 }
-                Err(SubdevCtrlErr::Transport) => return s,
+                Err(SubdevCtrlErr::Transport) => return,
                 Err(_) => {}
             }
         }
@@ -4222,7 +4241,6 @@ impl Ga10xGpu {
                 s.pin_acq_age_ms = age_ms as u32;
             }
         }
-        s
     }
 
     // ---- facts from GSP-RM at boot ----
@@ -8470,6 +8488,44 @@ mod tests {
                 assert_eq!(again.temp_crit_mc, 99_000);
             });
             assert_eq!(gsp.test_cmdq_writes(), 4);
+        });
+    }
+
+    #[test]
+    fn hwmon_poll_dates_temperature_before_a_later_timeout() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut thermal = std::vec![0u8; h + ht::LEN_THERMAL_CHANNEL_GET_STATUS];
+        fw::wr32(&mut thermal, h + 4, 1).unwrap();
+        fw::wr32(&mut thermal, h + 0x2c, 42 << 8).unwrap();
+        // Leave the next RPC (clocks) unanswered. Fixture sleeps advance
+        // the monotonic clock and the timeout dump reads mock registers.
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        ga10x_gsp::with_test_rm_replies(&[(function::GSP_RM_CONTROL, &thermal)], |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = pending_thermal_limits();
+                g.hwmon_disc.temp_max_state = ht::PROBE_READY;
+                g.hwmon_temp_max_mc = 89_000;
+                g.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
+                g.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
+                g.record_hwmon_therm_map(ht::ThermalChannelMap {
+                    gpu_edge: Some(0),
+                    ..Default::default()
+                });
+                let s = g.poll_hwmon();
+                assert_eq!((s.temp_mc, s.temp_max_mc), (42_000, 89_000));
+                assert_eq!(
+                    s.valid_mask,
+                    ht::VALID_TEMP | ht::VALID_TEMP_MAX | ht::VALID_SOURCE_AGE
+                );
+                assert_eq!(s.source_deadline_ms.wrapping_sub(s.source_time_ms), 2000);
+                let now = ht::monotonic_ms(ga10x_gsp::now_ns());
+                assert!(now.wrapping_sub(s.source_deadline_ms) as i32 >= 0);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            assert_eq!(gsp.rpc_timeouts(), 1);
         });
     }
 
