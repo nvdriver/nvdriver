@@ -10,9 +10,9 @@
 //! - Open source:
 //!   - Linux v6.8 / v7.3 Nouveau (MIT): `nvkm/subdev/bios/{extdev,i2c,iccsense}.c`
 //!     (DCB 4.1 I2C port mapping, EXTDEV v4.0 INA3221 `0x4e`, ICCSENSE v2.0)
-//! - Original-driver mmiotrace observation (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`,
-//!   NVIDIA 580.178.04 on GP102 `10de:1b06`, VBIOS `86.02.39.00.90`; no NVIDIA binary was
-//!   disassembled or decompiled):
+//! - Stock 580.178.04 GP102 (`10de:1b06`, VBIOS `86.02.39.00.90`) PMU RPC wire formats verified
+//!   against the `reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt` capture; host-side 40 Hz
+//!   EMA regulation and `samplingPeriodms = 20` are explicit stock divergences (`SD-3973`):
 //!   - `CLK_LOAD` (`unit 0x0d fn 0x0a`) `sub=4, a1=0x4` (FLL LUT load, L800878)
 //!   - `PERF` `VFE_EQU_MONITOR_SET` (`unit 0x13 fn 0x0d`, 0x214B, L808915-L809173)
 //!   - `PERF` `VFE_EQU_MONITOR_GET` (`unit 0x13 fn 0x0e`, 0x54B, L809356-L809692;
@@ -91,7 +91,7 @@ pub const MIN_THERMAL_TARGET_C: u32 = 65;
 /// Lowest allowed user-specified thermal target override (`gp10x_thermal_target_c`).
 pub const MIN_USER_THERMAL_TARGET_C: u32 = 60;
 
-/// Governor tick cadence while Boost 3.0 is active (25 ms / 40 Hz for tight power-cap regulation).
+/// Governor tick cadence while Boost 3.0 is active (25 ms / 40 Hz; stock divergence SD-3973).
 pub const BOOST3_TICK_INTERVAL_NS: u64 = 25_000_000;
 /// Holdoff ticks (1.2 s at 25 ms/tick) after an over-cap trim before stepping clocks back up.
 const BOOST3_CAP_HOLDOFF_TICKS: u8 = 48;
@@ -226,24 +226,6 @@ impl<'a> BdfU32Resolution<'a> {
     }
 }
 
-fn trim_ascii(mut s: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = s.split_first() {
-        if first.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = s.split_last() {
-        if last.is_ascii_whitespace() {
-            s = rest;
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 fn parse_hex_u16_strict(s: &[u8]) -> Option<u16> {
     if s.is_empty() || s.len() > 4 {
         return None;
@@ -348,7 +330,7 @@ pub fn resolve_bdf_u32_param<'a>(
             None => (rest, &[][..]),
         };
         rest = next;
-        let seg = trim_ascii(seg_raw);
+        let seg = seg_raw.trim_ascii();
         if seg.is_empty() {
             continue;
         }
@@ -358,8 +340,8 @@ pub fn resolve_bdf_u32_param<'a>(
             }
             continue;
         };
-        let bdf = trim_ascii(&seg[..eq_pos]);
-        let rhs = trim_ascii(&seg[eq_pos + 1..]);
+        let bdf = &seg[..eq_pos].trim_ascii();
+        let rhs = &seg[eq_pos + 1..].trim_ascii();
         let Some((dom_opt, b, d, f)) = parse_bdf_prefix_strict(bdf) else {
             if bad_entry.is_none() {
                 bad_entry = Some(seg);
@@ -463,12 +445,16 @@ pub struct Gp10xTelemetrySnapshot {
 
 struct Gp10xTelemetrySlot {
     gpu_id: AtomicU32,
+    /// Even while slot ownership is stable, odd while `clear` is resetting fields.
+    slot_gen: AtomicU32,
     /// Even while the power word is stable, odd while `commit_power` is between its stores.
     power_seq: AtomicU32,
     power_mw: AtomicU32,
     power_ns: AtomicU64,
     volt_uv: AtomicU32,
     boost3_active: AtomicBool,
+    /// Even while VID calibration is stable, odd while `publish_vid_calibration` updates fields.
+    vid_seq: AtomicU32,
     vid_period: AtomicU32,
     vid_base_uv: AtomicU32,
     vid_scale_uv: AtomicU32,
@@ -478,11 +464,13 @@ impl Gp10xTelemetrySlot {
     const fn empty() -> Self {
         Self {
             gpu_id: AtomicU32::new(u32::MAX),
+            slot_gen: AtomicU32::new(0),
             power_seq: AtomicU32::new(0),
             power_mw: AtomicU32::new(0),
             power_ns: AtomicU64::new(0),
             volt_uv: AtomicU32::new(0),
             boost3_active: AtomicBool::new(false),
+            vid_seq: AtomicU32::new(0),
             vid_period: AtomicU32::new(0),
             vid_base_uv: AtomicU32::new(0),
             vid_scale_uv: AtomicU32::new(0),
@@ -531,7 +519,10 @@ impl Gp10xTelemetryTable {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(slot),
+                Ok(_) => {
+                    slot.slot_gen.fetch_add(2, Ordering::AcqRel);
+                    return Some(slot);
+                }
                 Err(existing) if existing == gpu_id => return Some(slot),
                 Err(_) => {}
             }
@@ -546,15 +537,49 @@ impl Gp10xTelemetryTable {
         base_uv: u32,
         scale_uv: u32,
     ) -> bool {
+        self.publish_vid_calibration_between(gpu_id, period, base_uv, scale_uv, |_| {})
+    }
+
+    fn publish_vid_calibration_between(
+        &self,
+        gpu_id: u32,
+        period: u32,
+        base_uv: u32,
+        scale_uv: u32,
+        between: impl FnOnce(&Gp10xTelemetrySlot),
+    ) -> bool {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
         };
-        // Clear period first so concurrent readers never observe mismatched base/scale.
-        slot.vid_period.store(0, Ordering::Release);
+        // Odd `vid_seq` brackets the calibration update so concurrent readers reject
+        // torn base/scale pairs even when `period` is unchanged across publications.
+        let seq = slot.vid_seq.load(Ordering::Relaxed);
+        slot.vid_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot.vid_period.store(period, Ordering::Relaxed);
         slot.vid_base_uv.store(base_uv, Ordering::Relaxed);
+        between(slot);
         slot.vid_scale_uv.store(scale_uv, Ordering::Relaxed);
-        slot.vid_period.store(period, Ordering::Release);
+        slot.vid_seq.store(seq.wrapping_add(2), Ordering::Release);
         true
+    }
+
+    fn read_vid(slot: &Gp10xTelemetrySlot) -> (u32, u32, u32) {
+        let seq = slot.vid_seq.load(Ordering::Acquire);
+        if (seq & 1) != 0 {
+            return (0, 0, 0);
+        }
+        let period = slot.vid_period.load(Ordering::Relaxed);
+        if period == 0 {
+            return (0, 0, 0);
+        }
+        let base = slot.vid_base_uv.load(Ordering::Relaxed);
+        let scale = slot.vid_scale_uv.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if slot.vid_seq.load(Ordering::Relaxed) != seq {
+            return (0, 0, 0);
+        }
+        (period, base, scale)
     }
 
     pub fn publish_power_volt(
@@ -604,6 +629,9 @@ impl Gp10xTelemetryTable {
         true
     }
 
+    /// Updates rail voltage and records whether Boost 3.0 has been activated for this session.
+    /// `boost3_active` is a session latch (cleared only on `clear()`) because transient 0-cap
+    /// telemetry calls (e.g. post-transition voltage updates) do not deactivate Boost 3.0.
     fn store_rail(slot: &Gp10xTelemetrySlot, volt_uv: u32, power_cap_mw: u32) {
         slot.volt_uv.store(volt_uv, Ordering::Relaxed);
         if power_cap_mw != 0 {
@@ -653,39 +681,55 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find(gpu_id) else {
             return;
         };
+        let prev_gen = slot.slot_gen.fetch_add(1, Ordering::AcqRel);
+        core::sync::atomic::fence(Ordering::SeqCst);
         slot.vid_period.store(0, Ordering::Release);
+        slot.vid_base_uv.store(0, Ordering::Relaxed);
+        slot.vid_scale_uv.store(0, Ordering::Relaxed);
         slot.power_mw.store(0, Ordering::Relaxed);
+        slot.power_ns.store(0, Ordering::Relaxed);
         slot.volt_uv.store(0, Ordering::Relaxed);
         slot.boost3_active.store(false, Ordering::Release);
-        // Last: give the slot back, so GPUs that come and go at new PCI locations do not
-        // use up the table. The runtime that publishes for this GPU is the one clearing.
         slot.gpu_id.store(u32::MAX, Ordering::Release);
+        slot.slot_gen
+            .store(prev_gen.wrapping_add(2), Ordering::Release);
     }
 
     /// `now_ns` ages the power sample: one older than `POWER_SAMPLE_MAX_AGE_NS` reads as 0
-    /// (no sample), as does a sample whose publication is still in progress.
+    /// (no sample), as does a sample whose publication is still in progress or whose slot
+    /// was cleared/reclaimed concurrently.
     pub fn snapshot(&self, gpu_id: u32, now_ns: u64) -> Gp10xTelemetrySnapshot {
+        self.snapshot_between(gpu_id, now_ns, || {})
+    }
+
+    fn snapshot_between(
+        &self,
+        gpu_id: u32,
+        now_ns: u64,
+        between: impl FnOnce(),
+    ) -> Gp10xTelemetrySnapshot {
         let Some(slot) = self.find(gpu_id) else {
             return Gp10xTelemetrySnapshot::default();
         };
-        let period_before = slot.vid_period.load(Ordering::Acquire);
-        let (vid_period, vid_base_uv, vid_scale_uv) = if period_before != 0 {
-            let base = slot.vid_base_uv.load(Ordering::Relaxed);
-            let scale = slot.vid_scale_uv.load(Ordering::Relaxed);
-            let period_after = slot.vid_period.load(Ordering::Acquire);
-            if period_after == period_before {
-                (period_before, base, scale)
-            } else {
-                (0, 0, 0)
-            }
-        } else {
-            (0, 0, 0)
-        };
+        let gen_before = slot.slot_gen.load(Ordering::Acquire);
+        if (gen_before & 1) != 0 || slot.gpu_id.load(Ordering::Acquire) != gpu_id {
+            return Gp10xTelemetrySnapshot::default();
+        }
+        between();
+        let (vid_period, vid_base_uv, vid_scale_uv) = Self::read_vid(slot);
         let power_mw = Self::read_power(slot, now_ns);
+        let volt_uv = slot.volt_uv.load(Ordering::Relaxed);
+        let boost3_active = slot.boost3_active.load(Ordering::Acquire);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if slot.slot_gen.load(Ordering::Acquire) != gen_before
+            || slot.gpu_id.load(Ordering::Acquire) != gpu_id
+        {
+            return Gp10xTelemetrySnapshot::default();
+        }
         Gp10xTelemetrySnapshot {
             power_mw,
-            volt_uv: slot.volt_uv.load(Ordering::Relaxed),
-            boost3_active: slot.boost3_active.load(Ordering::Acquire),
+            volt_uv,
+            boost3_active,
             vid_period,
             vid_base_uv,
             vid_scale_uv,
@@ -760,6 +804,30 @@ pub struct Ina3221Config {
     pub port: u32,
     pub addr_7bit: u8,
     pub shunt_mohm: [u32; 3],
+}
+
+impl Ina3221Config {
+    /// Validate shunt resistors (`1..=255` mOhm for enabled channels, `0` for disabled) and
+    /// return `(channel_mask, slot_count)`. Rejects unrepresentable `> 255` mOhm values (the
+    /// PMGR UFXP8.8 high byte is `u8`) and empty masks so all serializers and status parsers
+    /// agree on the active channel set.
+    pub fn validated_channels(self) -> Result<(u32, u32), NvStatus> {
+        let mut mask = 0u32;
+        let mut slots = 0u32;
+        for (ch, &mohm) in self.shunt_mohm.iter().enumerate() {
+            if mohm > u32::from(u8::MAX) {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
+            if mohm > 0 {
+                mask |= 1 << ch;
+                slots = (ch as u32) + 1;
+            }
+        }
+        if mask == 0 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        Ok((mask, slots))
+    }
 }
 
 /// Scope check for GP102 GTX 1080 Ti (`10de:1b06`) and Tesla P40 (`10de:1b38`), `arch == 0x130 && impl == 0x2`.
@@ -837,6 +905,7 @@ pub fn serialize_pmgr_pwr_device_group(cfg: Ina3221Config, out: &mut [u8]) -> Re
     if out.len() != PMGR_PWR_DEVICE_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+    let _ = cfg.validated_channels()?;
     le::idx::zero(out);
     // BOARDOBJGRP_E32 header: type=1, class=0x27, objSlots=1, mask=0x1.
     le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_DEVICE, 0x00]);
@@ -869,20 +938,11 @@ pub fn serialize_pmgr_pwr_channel_group(
     if out.len() != PMGR_PWR_CHANNEL_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+    let (mask, slots) = cfg.validated_channels()?;
     le::idx::zero(out);
-    let mut mask = 0u32;
-    let mut slots = 0u32;
-    for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
-        if mohm > 0 {
-            mask |= 1 << ch;
-            slots = (ch as u32) + 1;
-        }
-    }
-    if mask == 0 {
-        return Err(NvStatus::INVALID_ARGUMENT);
-    }
     // Header (+0x00..+0x30): type=1, class=0x28, PMGR_PWR_MONITOR_TYPE_2X (0x02),
-    // samplingPeriodms=20 (INA3221 0x7407 16-avg x 140us x 6 = 13.44 ms/cycle), sampleCount=1.
+    // samplingPeriodms=20 (INA3221 0x7407 16-avg x 140us x 6 = 13.44 ms/cycle; stock divergence
+    // SD-3973), sampleCount=1.
     le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
     le::idx::put_u32(out, 0x04, slots);
     le::idx::put_u32(out, 0x08, mask);
@@ -1033,15 +1093,8 @@ pub fn init_pmgr_channel_status_request(
     if out.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+    let (mask, slots) = cfg.validated_channels()?;
     le::idx::zero(out);
-    let mut mask = 0u32;
-    let mut slots = 0u32;
-    for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
-        if mohm > 0 {
-            mask |= 1 << ch;
-            slots = (ch as u32) + 1;
-        }
-    }
     le::idx::copy(&mut out[..4], &[0x01, 0xff, PMGR_CLASS_PWR_CHANNEL, 0x00]);
     le::idx::put_u32(out, 0x04, slots);
     le::idx::put_u32(out, 0x08, mask);
@@ -1050,14 +1103,13 @@ pub fn init_pmgr_channel_status_request(
 }
 
 /// Parse total board power in milliwatts from a completed `PMGR` class `0x28` `GET_STATUS` buffer.
-/// Verifies at least one INA3221 channel reports a sane 12 V bus voltage (`9..=15 V`) so an
-/// uninitialized or dead I2C sensor cannot pass as 0 W.
+/// Requires every enabled INA3221 channel (`shunt_mohm[ch] > 0`) to report a sane 12 V bus voltage
+/// (`9..=15 V`) so an uninitialized, dead, or partial I2C read cannot under-report board power.
 pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option<u32> {
-    if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES {
+    if status.len() != PMGR_PWR_CHANNEL_STATUS_BYTES || cfg.validated_channels().is_err() {
         return None;
     }
     let mut total_mw = 0u32;
-    let mut valid_bus = false;
     for (ch, &mohm) in cfg.shunt_mohm.iter().enumerate() {
         if mohm == 0 {
             continue;
@@ -1065,19 +1117,19 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
         let base = 0x10 + ch * 0x60;
         let pwrmw = le::idx::u32(status, base + 0x0c);
         let volt_uv = le::idx::u32(status, base + 0x14);
-        if (9_000_000..=15_000_000).contains(&volt_uv) {
-            valid_bus = true;
+        if !(9_000_000..=15_000_000).contains(&volt_uv) {
+            return None;
         }
         total_mw = total_mw.saturating_add(pwrmw);
     }
-    if valid_bus && (5_000..=500_000).contains(&total_mw) {
+    if (5_000..=500_000).contains(&total_mw) {
         Some(total_mw)
     } else {
         None
     }
 }
 
-/// Closed-loop Boost 3.0 index governor respecting VBIOS voltage, power, and thermal caps.
+/// Closed-loop Boost 3.0 index governor respecting VBIOS voltage, power, and thermal caps (stock divergence SD-3973).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boost3Governor {
     current_idx: usize,
@@ -1957,9 +2009,86 @@ mod tests {
         status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&3_000_000u32.to_le_bytes());
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
 
-        // Valid bus voltage + plausible power -> Some(150_000).
+        // Only 1 of 3 enabled channels reporting 12 V (other two zeroed) -> None (incomplete telemetry).
         status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
+
+        // All 3 enabled channels reporting valid 12 V bus voltage + plausible total power -> Some(150_000).
+        for ch in 1..3 {
+            let base = 0x10 + ch * 0x60;
+            status[base + 0x14..base + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        }
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(150_000));
+    }
+
+    #[test]
+    fn ina3221_rejects_unrepresentable_shunts_consistently() {
+        let bad_hi = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm: [5, 256, 5],
+        };
+        let bad_empty = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x40,
+            shunt_mohm: [0, 0, 0],
+        };
+        let mut pdev = std::vec![0u8; PMGR_PWR_DEVICE_BYTES];
+        let mut pch = std::vec![0u8; PMGR_PWR_CHANNEL_BYTES];
+        let mut st = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
+        for cfg in [bad_hi, bad_empty] {
+            assert_eq!(cfg.validated_channels(), Err(NvStatus::INVALID_ARGUMENT));
+            assert_eq!(
+                serialize_pmgr_pwr_device_group(cfg, &mut pdev),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(
+                serialize_pmgr_pwr_channel_group(cfg, &mut pch),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(
+                init_pmgr_channel_status_request(cfg, &mut st),
+                Err(NvStatus::INVALID_ARGUMENT)
+            );
+            assert_eq!(parse_pmgr_channel_status_mw(cfg, &st), None);
+        }
+    }
+
+    #[test]
+    fn interleaved_clear_and_reclaim_never_leaks_other_gpu_telemetry() {
+        let table = Gp10xTelemetryTable::new();
+        assert!(table.publish_power_volt(0x01, 950_000, 120_000, 250_000, 100));
+        assert!(table.publish_vid_calibration(0x01, 113, 600_000, 450_000));
+
+        let snap = table.snapshot_between(0x01, 200, || {
+            table.clear(0x01);
+            assert!(table.publish_power_volt(0x02, 1_050_000, 240_000, 250_000, 200));
+            assert!(table.publish_vid_calibration(0x02, 113, 650_000, 500_000));
+        });
+        assert_eq!(snap, Gp10xTelemetrySnapshot::default());
+        let b = table.snapshot(0x02, 200);
+        assert_eq!(b.power_mw, 240_000);
+        assert_eq!(b.vid_base_uv, 650_000);
+    }
+
+    #[test]
+    fn interleaved_vid_republish_with_same_period_rejects_torn_calibration() {
+        let table = Gp10xTelemetryTable::new();
+        assert!(table.publish_vid_calibration(0x01, 113, 600_000, 450_000));
+
+        let mut mid = (0u32, 0u32, 0u32);
+        assert!(
+            table.publish_vid_calibration_between(0x01, 113, 700_000, 520_000, |slot| {
+                mid = Gp10xTelemetryTable::read_vid(slot);
+            })
+        );
+        assert_eq!(mid, (0, 0, 0));
+
+        let after = table.snapshot(0x01, 0);
+        assert_eq!(
+            (after.vid_period, after.vid_base_uv, after.vid_scale_uv),
+            (113, 700_000, 520_000)
+        );
     }
 
     #[test]
