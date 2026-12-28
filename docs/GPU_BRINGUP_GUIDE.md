@@ -175,6 +175,18 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 > runtime mode the last stage must also be 1 (`--bringup 0`) or 2 (`--bringup 1`), and a higher
 > level is reported as failed; with it no stage is required.
 
+### Laptop resets during the first GSP open
+
+On a Dell Precision 7760 with an RTX A5000 Laptop GPU (`10de:24b6`), the
+[#2354 reporter](https://github.com/nvdriver/nvdriver/issues/2354) saw a hard reset just after `booter-load`
+in Discrete Graphics mode, with the NVIDIA GPU driving the boot console (`ACPI sysinfo: primary=1`).
+With BIOS **Hybrid Graphics** enabled, the Intel iGPU drove the display, the NVIDIA GPU reported
+`primary=0`, and the same driver build (`980e5454`) brought up CUDA successfully.
+
+If you see that reset on the same setup, stop testing in Discrete Graphics mode. For compute-only
+bring-up, use the reporter's Hybrid Graphics configuration if available. The cause of the reset was
+not confirmed; the report does not establish that the firmware framebuffer caused it.
+
 ### Stage 3a — Staged Bring-Up (`bringup=0..9`, one stage at a time)
 
 If the GPU was previously bound to `vfio-pci` (for example after running Step 2), release `vfio-pci` and clear its `driver_override` first so `nvidia_rs` can claim the device:
