@@ -270,6 +270,17 @@ class FieldReportCollectorTests(unittest.TestCase):
             {"status": "permission_denied", "lines": []},
         )
 
+    def test_dmesg_timeout_discards_partial_bytes_from_json(self) -> None:
+        timeout = subprocess.TimeoutExpired(
+            ["dmesg"], 5.0, output=b"nvidia_rs: partial line \xff", stderr=b"partial error"
+        )
+        runner = mock.Mock(side_effect=timeout)
+
+        excerpt = collector.collect_dmesg_excerpt(run_cmd=runner)
+
+        self.assertEqual(json.loads(json.dumps(excerpt)), {"status": "timeout", "lines": []})
+        runner.assert_called_once()
+
     def test_never_opens_dev_nvidia(self) -> None:
         real_open = builtins.open
         real_path_open = Path.open
