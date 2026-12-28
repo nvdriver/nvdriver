@@ -30,8 +30,10 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 reports Xid 62 for a halted power management unit (`_nv052650rm`, `0xa1875a`). It has no such
   hold.
 - **nvdriver:** a per-GPU flag refuses channel enables and keeps the paused runlists disabled through engine close and
-  memory clock restore, and a helper queues one recovery per running channel group. No runtime path sets the flag or
-  calls the helper yet.
+  memory clock restore, and a helper queues one recovery per running channel group. The runtime neither sets the flag nor
+  calls the helper until a fault timestamp is supplied. The fault tick pauses and preempts runlists,
+  downclocks with the P0 baseline reserved, and queues Xid 62. Close drains those notifications.
+  Reopen verifies the runlist release once the PMU is ready and the old runtime has retired.
 - **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.

@@ -19,7 +19,9 @@ fn valid(node: *mut Node) -> bool {
 
 #[test]
 fn a_zero_pci_key_owns_a_slot_and_reclaims_it_on_removal() {
-    assert!(reserve_hbm_instability_slot(0));
+    assert!(reserve_fault_sched_slot(0).is_some());
+    assert!(!has_hbm_instability_slot(0));
+    assert!(reserve_hbm_instability_slot(0) && has_hbm_instability_slot(0));
     signal_hbm_instability(0, HbmBackoffReason::EccDbe);
     assert_eq!(hbm_instability_epoch(0), 1);
     assert_eq!(hbm_instability_epoch(1), 0);
@@ -50,7 +52,8 @@ fn a_zero_pci_key_owns_a_slot_and_reclaims_it_on_removal() {
     // SAFETY: the fixture owns the node and all test operations use one thread.
     unsafe { nv_rs_rmapi_hbm_slot_reclaim(&mut node, 0) };
     assert_eq!(hbm_instability_epoch(0), 0);
-    assert!(reserve_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
+    assert!(reserve_fault_sched_slot(HBM_INSTABILITY_SLOTS as u32).is_some());
+    assert!(!has_hbm_instability_slot(HBM_INSTABILITY_SLOTS as u32));
     assert!(!reserve_hbm_instability_slot(0));
     for id in 1..=HBM_INSTABILITY_SLOTS as u32 {
         reset_hbm_instability_slot(id);

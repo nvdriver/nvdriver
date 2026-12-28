@@ -174,6 +174,8 @@ struct Reg {
     fan_events: u32,
     fan_reads: usize,
     recovery_reserves: usize,
+    fault_reservation: Option<bool>,
+    p0_journal: Option<SavedP0State>,
     /// The clock and temperature registers, for the tests that set clocks.
     clocks: BTreeMap<u32, u32>,
     p0_register_writes: Vec<u32>,
@@ -218,6 +220,9 @@ impl RegisterIo for Reg {
             if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
             return Ok(());
         }
+        if self.fault_reservation == Some(true) && naflls.iter().any(|base| offset == base + NAFLL_OFF_SW_FREQ_REQ) {
+            assert!(self.p0_journal.is_some());
+        }
         if offset == GPC_REQUEST {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
         }
@@ -251,6 +256,8 @@ impl Default for Reg {
             fan_events: 0x60,
             fan_reads: 0,
             recovery_reserves: 0,
+            fault_reservation: None,
+            p0_journal: None,
             clocks: BTreeMap::new(),
             p0_register_writes: Vec::new(),
             gpc_writes: Vec::new(),
@@ -288,9 +295,11 @@ impl Reg {
         gv100_p0_boost::vid_pwm_to_rail_uv(self.pwm0.get(), self.pwm1.get()).unwrap()
     }
 
-    fn retain_gv100_p0(&mut self, _: SavedP0State) {}
+    fn retain_gv100_p0(&mut self, saved: SavedP0State) {
+        if self.fault_reservation.is_some() { self.p0_journal = Some(saved); }
+    }
 
-    fn clear_retained_gv100_p0(&mut self) {}
+    fn clear_retained_gv100_p0(&mut self) { self.p0_journal = None; }
 
     fn retain_gv100_idle_pcie_gen(&mut self, _: nv_rs_core::gpu::pcie_bif::PcieSpeed) {}
 
@@ -309,12 +318,12 @@ impl Reg {
     }
 
     fn retained_gv100_p0(&self) -> Option<SavedP0State> {
-        None
+        self.p0_journal
     }
 
     fn reserve_gv100_recovery_slot(&mut self) -> bool {
         self.recovery_reserves += 1;
-        true
+        self.fault_reservation.unwrap_or(true)
     }
 
     fn release_clean_gv100_recovery_slot(&mut self) {
@@ -624,6 +633,10 @@ mod pmu_pmgr {
 
 mod rmapi_node {
     use super::*;
+    thread_local! { static FAULT_HELD: Cell<bool> = const { Cell::new(false) }; }
+    pub fn hold_sched_for_fault(_: u32) -> bool { !FAULT_HELD.replace(true) }
+    pub fn sched_fault_held(_: u32) -> bool { FAULT_HELD.get() }
+    pub fn recover_running_groups(_: u32, xid: u32) { assert_eq!(xid, 62); }
     pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
         use nv_rs_core::rmapi::nvml_ctrl::{VbiosThermalPolicy, read_prom_vbios_thermal_policy_into};
         let mut policy = VbiosThermalPolicy::EMPTY;
@@ -4078,6 +4091,8 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
     let step = runtime_startup_p0_boost(regs, start_ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
     SHORT_WAIT.set(false);
     let mut tick_aux = TickAux {
+        fault_time_ns: None,
+        fault_preempt_pending: None,
         tick_pace: Default::default(),
         busy_watch: Default::default(),
         wake_pending: false,
@@ -6365,6 +6380,32 @@ fn startup_and_reload_use_the_board_limit_without_clock_tables() {
             assert_eq!((runtime_startup_pmu_volt_and_pmgr(io, target, true, &mut st, &mut Ok(())).0, io.set_rpcs.is_empty()), (ok, !ok), "{saved}/{live}/{lo}/{debt:?}");
             if let Some(d) = pending.filter(|_| !ok) { assert_eq!((io.registers.retained_gv100_pmu_volt(), pmu_exec_volt_set_strict(io, 0, d.target_uv), io.set_rpcs.is_empty()), (Some(d), (Err(pmu_fbq::INVALID_STATE), false, false), true)); }
             else { teardown_gv100_p0_and_volt(io, None, st.baseline.as_ref(), st.touched, st.pending_pmu_volt.as_ref(), st.pmu_volt_loaded); assert_eq!((io.registers.rail_uv(), io.registers.retained_gv100_pmu_volt()), (debt.map_or(live, |d| d.1), None)); }
+        });
+    }
+}
+
+#[test]
+fn runtime_fault_journals_p0_before_downclock_and_skips_the_governor() {
+    for reserved in [false, true] {
+        runtime_case(800_000, |io| {
+            let mut run = started(io, 0);
+            let saved = run.p0_state.baseline.unwrap();
+            let voltage_requests = io.set_rpcs.len();
+            let pwm_writes = io.registers.pwm_writes;
+            let xbar = NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ;
+            io.registers.clocks.insert(xbar, 160 << 4);
+            io.registers.clocks.insert(GPC_REQUEST, 172 << 4);
+            io.registers.fail_read = Some(0x2_2700);
+            io.registers.fault_reservation = Some(reserved);
+            run.tick_aux.fault_time_ns = Some(1);
+            tick(io, &mut run);
+            assert_eq!(io.registers.gpc_ndiv(), if reserved { 74 } else { 172 });
+            assert_eq!((io.registers.clocks[&xbar] >> 4) & 0x1ff, if reserved { 74 } else { 160 });
+            io.registers.clocks.insert(GPC_REQUEST, 172 << 4);
+            tick(io, &mut run);
+            assert_eq!(io.registers.gpc_ndiv(), if reserved { 74 } else { 172 });
+            assert_eq!(io.registers.p0_journal.map(|p| p.orig_ndiv), reserved.then_some(saved.orig_ndiv));
+            assert_eq!((io.set_rpcs.len(), io.registers.pwm_writes), (voltage_requests, pwm_writes));
         });
     }
 }

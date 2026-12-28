@@ -6701,6 +6701,15 @@ mod recovery_tests {
         assert_eq!(check_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
     }
 
+    #[test]
+    fn fault_reopen_requires_irq_retirement() {
+        let mut engines = LiveEnginePool::new();
+        let engine = engines.test_engine();
+        engine.gpu_id = 7;
+        engine.irq_handle = core::ptr::dangling_mut();
+        assert!(engines.has_runtime_or_recovery(7));
+    }
+
     #[cfg(feature = "host")]
     fn empty_bit_p_rom() -> ([u8; 0x300], [u32; 0xc0]) {
         let mut rom = [0u32; 0xc0];
@@ -11481,6 +11490,9 @@ pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result
         return Err(-19);
     }
     let generation = crate::gpu_registry::generation_for_pci(pci).ok_or(-19)?;
+    if reserve_fault_sched_slot(gpu_id).is_none() {
+        return Err(ENOSPC);
+    }
     unsafe { with_runtime_bar1_engines(|engines| engines.reserve_runtime_bar1(gpu_id, generation)) }
 }
 
@@ -11594,6 +11606,13 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             let had_gsp_session = crate::gsp_bringup::has_live_session(gpu_id);
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                if sched_fault_held(gpu_id)
+                    && let Some(engine) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
+                {
+                    let _ = node.classes.channels.notify_retiring_fault_groups(
+                        engine, &mut KernelOs, gpu_id, nv_rs_core::gpu::fault_stop::XID_PMU_FAULT,
+                    );
+                }
                 if node
                     .classes
                     .retire_eviction(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id)
@@ -13284,8 +13303,9 @@ struct HbmInstabilitySlot {
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
     /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
-    /// SD-3224); nothing sets or clears the hold at runtime yet.
+    /// SD-3224).
     sched_fault_mask: AtomicU32,
+    hbm_owned: core::sync::atomic::AtomicBool,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -13298,12 +13318,13 @@ impl HbmInstabilitySlot {
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
             sched_fault_mask: AtomicU32::new(0),
+            hbm_owned: core::sync::atomic::AtomicBool::new(false),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
 
-const HBM_INSTABILITY_SLOTS: usize = 16;
+const HBM_INSTABILITY_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
 static HBM_INSTABILITY_EPOCHS: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
     [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
 static HBM_SLOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -13333,18 +13354,32 @@ fn hbm_instability_key(gpu_id: u32) -> Option<u32> {
 }
 
 fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
+    instability_slot(gpu_id, allocate.then_some(true))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn reserve_fault_sched_slot(gpu_id: u32) -> Option<&'static HbmInstabilitySlot> {
+    instability_slot(gpu_id, Some(false))
+}
+
+// None looks up an existing key. A reservation may carry an HBM obligation or only a scheduler hold.
+fn instability_slot(gpu_id: u32, hbm: Option<bool>) -> Option<&'static HbmInstabilitySlot> {
     let key = hbm_instability_key(gpu_id)?;
     let _guard = lock_hbm_slots();
     for slot in &HBM_INSTABILITY_EPOCHS {
         if slot.key.load(Ordering::Acquire) == key {
+            if hbm == Some(true) {
+                slot.hbm_owned.store(true, Ordering::Release);
+            }
             return Some(slot);
         }
     }
-    if !allocate {
+    if hbm.is_none() {
         return None;
     }
     for slot in &HBM_INSTABILITY_EPOCHS {
         if slot.key.load(Ordering::Acquire) == 0 {
+            slot.hbm_owned.store(hbm == Some(true), Ordering::Relaxed);
             slot.key.store(key, Ordering::Release);
             return Some(slot);
         }
@@ -13393,7 +13428,7 @@ pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
 #[inline]
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn has_hbm_instability_slot(gpu_id: u32) -> bool {
-    hbm_instability_slot(gpu_id, false).is_some()
+    hbm_instability_slot(gpu_id, false).is_some_and(|slot| slot.hbm_owned.load(Ordering::Acquire))
 }
 
 #[inline]
@@ -13480,7 +13515,7 @@ pub(crate) fn hbm_sched_non_fault_held_mask(gpu_id: u32) -> u32 {
 }
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn hold_sched_for_fault(gpu_id: u32) -> bool {
-    hbm_instability_slot(gpu_id, true)
+    reserve_fault_sched_slot(gpu_id)
         .is_some_and(|s| s.sched_fault_mask.swap(u32::MAX, Ordering::AcqRel) == 0)
 }
 #[cfg(not(nv_rs_edu_guest))]
@@ -13493,6 +13528,24 @@ pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, false)
         .is_some_and(|s| s.sched_fault_mask.load(Ordering::Acquire) != 0)
 }
+/// Releases the fault hold only while no old runtime can still use the runlists.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn release_runtime_fault_hold(
+    gpu_id: u32,
+    regs: &mut impl nv_rs_core::gpu::registers::RegisterIo,
+) -> bool {
+    // SAFETY: Like the tick, startup holds the register lock and only tries the node lock.
+    let Some(_guard) = (unsafe { RmapiNodeLockGuard::try_acquire() }) else {
+        return false;
+    };
+    // SAFETY: The node guard serializes access to the engine pool.
+    let engines = unsafe { &*ptr::addr_of!(LIVE_ENGINES) };
+    !engines.has_runtime_or_recovery(gpu_id)
+        && nv_rs_core::gpu::fault_stop::release_runlists(regs, hbm_sched_non_fault_held_mask(gpu_id))
+        && clear_sched_fault_hold(gpu_id)
+}
+
 /// Hands every running channel group on `gpu_id` to the PGRAPH RC worker as `xid`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)> {
@@ -14013,6 +14066,19 @@ unsafe fn rc_recover_fault_inner(
                 return u32::from(second);
             }
         }
+        let same_runtime = |eng: &crate::rmapi_engine::LiveEngine| {
+            expected_runtime_gen != 0 && eng.runtime_gen == expected_runtime_gen
+        };
+        if deferred && xid_code == nv_rs_core::gpu::fault_stop::XID_PMU_FAULT
+            && (!sched_fault_held(gpu_id)
+                || !(&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some_and(same_runtime)
+                || !(*ptr).classes.channels.fault_rc_pending(gpu_id, inst_ptr, xid_code))
+        {
+            if !stale_out.is_null() {
+                ptr::write(stale_out, true);
+            }
+            return 0;
+        }
         // The interrupt could only guess the group of a context-switch timeout. Under this one hold
         // of the RMAPI lock neither the instance nor the hardware group id changes its owner
         // between the check and the teardown. SAFETY: the lock serializes the node and the engine
@@ -14060,7 +14126,7 @@ unsafe fn rc_recover_fault_inner(
                 return 0;
             };
             let pre_reset_in_flight = crate::rmapi_engine::is_gr_reset_in_flight(eng.pci);
-            if deferred && (expected_runtime_gen == 0 || eng.runtime_gen != expected_runtime_gen) {
+            if deferred && !same_runtime(eng) {
                 (
                     true,
                     eng.runtime_gen,

@@ -1,7 +1,6 @@
 //! Stops GPU work on a GV100 after a power-balancing or PMU fault.
 //!
-//! Nothing here talks to the PMU or takes a lock; the caller lowers the clock and sets the
-//! runlist fault hold before calling [`stop_runlists`].
+//! The caller sets the fault hold before [`stop_runlists`] and manages the clock separately.
 
 use super::{
     bar0_poll::is_pri_fault_word,
@@ -10,6 +9,8 @@ use super::{
     registers::RegisterIo,
 };
 use crate::fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT};
+
+pub const XID_PMU_FAULT: u32 = 62;
 
 /// Result of [`stop_runlists`].
 pub struct Stopped {
@@ -55,6 +56,7 @@ pub fn release_runlists(io: &mut impl RegisterIo, keep: u32) -> bool {
     let Some(original) = pause.readback.filter(|_| pause.paused) else {
         return false;
     };
+    let keep = keep | (original & !pause.runlists.unwrap_or(0));
     if original == keep {
         return true;
     }

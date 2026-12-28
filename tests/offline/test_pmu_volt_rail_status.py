@@ -37,6 +37,7 @@ FUNCTIONS = [
     "pmu_handle_if_halted",
     "take_messages",
     "runtime_take_messages",
+    "stop_runtime_on_fault",
     "pmu_stage_volt_group",
     "pmu_encode_rpc_status",
     "pmu_finish_rpc_status",
@@ -133,6 +134,7 @@ def on_host_io(body: str) -> str:
     body = re.sub(rf"((?:{owners})\(\s*)regs,", r"\1&mut *io,", body)
     failed = r"unsafe \{\s*\(\*\(\*parts_ptr\)\.persist\.as_ptr\(\)\)\s*\.transport\s*\.has_failed\(\)\s*\}"
     body = re.sub(failed, "transport_has_failed(parts_ptr)", body)
+    body = body.replace("stop_runtime_on_fault(pio.registers,", "stop_runtime_on_fault(&mut pio.registers,")
     return re.sub(r"\bregs\b", "&mut io.registers", re.sub(r"\bregs\.", "io.registers.", body))
 
 
