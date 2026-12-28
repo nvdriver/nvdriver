@@ -9,10 +9,13 @@ case where all four mappings and all four capability words agree.
 ## Measurement
 
 [O] NVIDIA 580.178.04 open ran on Debian 6.12.122 cloud with temporary
-persistence. The live NVDRIVER integration build at `7dc44250` ran its
-580.178.04 interface on Debian 6.12.122 standard with hwmon. Each driver
-started on a fresh guest boot with one GPU passed through. These are
-observations on two individual boards under VFIO.
+persistence.
+
+NVDRIVER hardware execution used integration build `7dc44250` with its
+580.178.04 interface on Debian 6.12.122 standard with hwmon.
+
+Each run started on a fresh guest boot with one GPU passed through via VFIO.
+The measurements cover one board of each model.
 
 All four captures used the same read-only `tools/probe_engine_caps.py` from
 #3966 at `c5a37280`, with `--capture` under an external timeout.
@@ -26,8 +29,16 @@ separately. Preserve both the numeric engine ID and the CE index.
 2. Read `CE_GET_ALL_CAPS` (`0x20802a0a`, 136 bytes). The 64-bit present
    mask starts at byte 128. CE index *i* uses two bytes at offset *2i*.
 3. For each advertised CE, query `CE_GET_CAPS_V2` (`0x20802a03`) with
-   selectors `9 + i` and `0x40 + i`. Compare bytes 4 and 5 with the
-   aggregate. Check that the last two bytes retain the input `a5 5a`.
+   selectors `9 + i` and `0x40 + i`. Record each status and compare
+   bytes 4–5 of successful replies with the aggregate. Check bytes 6–7
+   against the input `a5 5a`.
+
+   On stock and measured build `7dc44250`, expect both selectors to
+   succeed and retain `a5 5a`. On this checkout, the GSP handler
+   `ce_get_caps_v2_gsp` in `src/nvidia/kernel/gsp_route.rs` returns
+   `ST_NOT_SUPPORTED` for `0x40 + i` and clears bytes 4–7. For a
+   successful `9 + i` query it returns the aggregate pair in bytes 4–5
+   and clears bytes 6–7 to `00 00`.
 4. Query `CE_GET_CE_PCE_MASK` (`0x20802a02`) with selector `9 + i`.
    The second 32-bit word is the physical copy-engine mask. Two engines
    overlap if the bitwise AND of their masks is nonzero.
