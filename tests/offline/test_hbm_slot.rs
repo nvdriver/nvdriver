@@ -93,6 +93,14 @@ fn separate_reservations_keep_both_kinds_of_debt() {
     set_hbm_clock_unknown(1, true);
     set_hbm_sched_pause_mask(2, 1 << 4);
     assert!(!reserve_hbm_instability_slot(hbm_capacity));
+    let spare = sched_capacity - 1;
+    reset_hbm_instability_slot(spare);
+    for gpu in [hbm_capacity, sched_capacity] {
+        assert!(!hold_sched_for_fault(gpu) && !sched_fault_held(gpu));
+    }
+    assert!(reserve_fault_sched_slot(spare));
+    assert!(!reserve_fault_sched_slot(sched_capacity));
+
     assert!(hold_sched_for_fault(0));
     reset_hbm_instability_slot(0);
     assert_eq!(hbm_sched_held_mask(0), u32::MAX);
@@ -111,11 +119,18 @@ fn separate_reservations_keep_both_kinds_of_debt() {
     assert!(hold_sched_for_fault(0));
     set_hbm_sched_guard_mask(0, 0);
     reset_hbm_instability_slot(0);
-    assert!(!has_hbm_instability_slot(0));
-    assert!(sched_fault_held(0));
+    assert!(has_hbm_instability_slot(0) && sched_fault_held(0));
+    assert!(!reserve_hbm_instability_slot(hbm_capacity));
+    assert!(or_hbm_sched_pause_mask(0, 1 << 5));
     assert!(clear_sched_fault_hold(0));
     reset_hbm_instability_slot(0);
+    assert_eq!(hbm_sched_held_mask(0), 1 << 5);
     assert!(reserve_fault_sched_slot(sched_capacity + 1));
+
+    set_hbm_sched_pause_mask(0, 0);
+    reset_hbm_instability_slot(0);
+    assert!(hold_sched_for_fault(hbm_capacity) && has_hbm_instability_slot(hbm_capacity));
+    assert!(clear_sched_fault_hold(hbm_capacity));
 
     for id in 0..hbm_capacity {
         set_hbm_clock_unknown(id, false);

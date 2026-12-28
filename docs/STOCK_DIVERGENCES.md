@@ -32,7 +32,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** a per-GPU flag refuses channel enables and keeps the paused runlists disabled through engine close and
   memory clock restore, and a helper queues one recovery per running channel group. No runtime path sets the flag or
   calls the helper yet.
-  The fault hold uses a separate reservation from HBM recovery.
+  Scheduler-only reservations use separate storage. An active fault hold also reserves and retains an HBM slot
+  for the engine's scheduler-restoration handoff.
 - **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.

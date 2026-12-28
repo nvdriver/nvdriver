@@ -54,6 +54,7 @@ class HbmFailedFanStartTests(unittest.TestCase):
             "pub(crate) fn set_hbm_clock_unknown(",
             "pub(crate) fn set_hbm_sched_guard_mask(",
             "pub(crate) fn set_hbm_sched_pause_mask(",
+            "pub(crate) fn or_hbm_sched_pause_mask(",
             "pub(crate) fn hbm_sched_non_fault_held_mask(",
             "fn hbm_sched_mask_inner(",
             "pub(crate) fn hbm_sched_held_mask(",
