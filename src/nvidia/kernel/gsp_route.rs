@@ -9484,7 +9484,7 @@ fn free_memory_users(
     None
 }
 
-/// Report the actual result even when a missing child prevented the group RPC.
+/// Return the group result or the first child failure that prevented the group RPC.
 #[inline(never)]
 fn explicit_native_group_free(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
@@ -9508,16 +9508,16 @@ fn explicit_native_group_free(
 // Implicit teardown never replays an ambiguous FREE. An absent channel
 // still needs its parent's acknowledgement before retiring its backing.
 #[inline(never)]
-fn implicit_channel_free(
-    nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, ch: Mirror,
+fn native_channel_free(
+    nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, ch: Mirror, explicit_group: bool,
 ) -> Option<Result<u32, i32>> {
-    if ch.free_reply_lost {
+    if ch.free_reply_lost && !explicit_group {
         return Some(Ok(ST_BUSY_RETRY));
     }
     if ch.firmware_absent {
         return Some(Ok(objs::ST_OBJECT_NOT_FOUND));
     }
-    let reply = rm_free_one(nice, ch.client, ch.parent, ch.object, false, false);
+    let reply = rm_free_one(nice, ch.client, ch.parent, ch.object, false, explicit_group);
     if reply == Some(Ok(objs::ST_OBJECT_NOT_FOUND)) {
         channel_uncertain(ch.gpu);
         if let Some(i) = find_slot_matching(ch.client, ch.object, |m| {
@@ -9563,14 +9563,11 @@ fn rm_free_object(
                 channel_uncertain(group.gpu);
                 return None;
             }
-            let reply = if explicit_group {
-                rm_free_one(gpu_nice, root, object, ch.object, false, true)
-            } else {
-                match implicit_channel_free(gpu_nice, ch) {
-                    Some(Ok(objs::ST_OBJECT_NOT_FOUND)) => continue,
-                    reply => reply,
-                }
-            };
+            let reply = native_channel_free(gpu_nice, ch, explicit_group);
+            if reply == Some(Ok(objs::ST_OBJECT_NOT_FOUND)) {
+                // Keep the child pinned until the group FREE succeeds.
+                continue;
+            }
             if reply != Some(Ok(0)) {
                 // A refusal or pre-publication failure leaves the live mirror
                 // available for retry. A lost reply is tracked on that exact
@@ -9789,7 +9786,7 @@ fn free_channel_groups_first(
             continue;
         }
         let reply = if m.class == 0xc46f && node.gpus.native_teardown(m.gpu) {
-            implicit_channel_free(&mut node.gpu_nice, m)
+            native_channel_free(&mut node.gpu_nice, m, false)
         } else {
             rm_free_object(&mut node.gpu_nice, &node.gpus, client, m.parent, handle, false, false)
         };
@@ -20308,7 +20305,7 @@ mod tests {
         });
     }
 
-    fn reopen_with_pinned_channel(node: &mut Node, gpu: u32, client: u32, owner: u64, grouped: bool) -> nv_rs_core::rmapi::server::Caller {
+    fn seed_peer_channel(node: &mut Node, gpu: u32, client: u32, owner: u64, grouped: bool) -> nv_rs_core::rmapi::server::Caller {
         assert_eq!(open_peer_device(node, client, owner, 0, true), 0);
         let caller = nv_rs_core::rmapi::server::Caller { owner, pid: 0, admin: true, gpu_access: 3, pinned: false };
         let objects: &[_] = if grouped { &[(5, 8, 0xa06c), (8, 42, 0xc46f)] } else { &[(5, 42, 0xc46f)] };
@@ -20317,6 +20314,11 @@ mod tests {
             assert!(add(Mirror { gpu, client, owner, parent, object, class, ..EMPTY }));
         }
         objs::test_seed_memory_user(ga10x::get(gpu).unwrap(), client, 0, 77, 0, false);
+        caller
+    }
+
+    fn reopen_with_pinned_channel(node: &mut Node, gpu: u32, client: u32, owner: u64, grouped: bool) -> nv_rs_core::rmapi::server::Caller {
+        let caller = seed_peer_channel(node, gpu, client, owner, grouped);
         node.gpus.remove(0x2900).unwrap();
         // SAFETY: this test owns the initialized node and holds the test engine lock.
         assert_eq!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_release(node, 0) }, 0);
@@ -20531,10 +20533,59 @@ mod tests {
         });
     }
 
+    fn explicit_peer_free(node: &mut Node, caller: nv_rs_core::rmapi::server::Caller,
+        client: u32, parent: u32, object: u32) -> u32 {
+        use nv_rs_core::rmapi::{channel::NoEngine, client::UserWrites, memory::NoOs, node::Call};
+        let owner = caller.owner;
+        let mut top = [0; 16];
+        for (off, value) in [(0, client), (4, parent), (8, object)] {
+            wr(&mut top, off, value);
+        }
+        let call = Call { caller, escape: 0x29, control_node: true };
+        assert_eq!(pre_for_file(node, &mut NoEngine, &caller, owner, true,
+            0x29, &mut top, &mut [], &mut []), None);
+        assert_eq!(node.execute(&call, &mut top, &mut [], &mut UserWrites::default()), 0);
+        assert_eq!(rd(&top, 12), 0);
+        post(node, &mut NoOs, &mut NoEngine, 0x29, &mut top, &mut [], owner, 0);
+        assert!(node.server.object(client, object).is_none());
+        rd(&top, 12)
+    }
+
+    #[test]
+    fn explicit_native_group_absent_child_waits_for_parent() {
+        use fw::function::FREE;
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let mut absent = [0; 16];
+        let mut busy = [0; 16];
+        wr(&mut absent, 12, objs::ST_OBJECT_NOT_FOUND);
+        wr(&mut busy, 12, ST_BUSY_RETRY);
+        crate::ga10x_gsp::with_test_rm_replies(&[
+            (FREE, &absent), (FREE, &busy), (FREE, &[0; 16]),
+        ], |gsp| {
+            with_peer_close_gpu(gsp, false, |node, gpu, client, owner| {
+                let caller = seed_peer_channel(node, gpu, client, owner, true);
+                assert_eq!(explicit_peer_free(node, caller, client, 5, 8), ST_BUSY_RETRY);
+                assert!(find(client, 42).unwrap().firmware_absent);
+                assert!(find(client, 8).is_some());
+                assert!(objs::has_retained_channel_memory(ga10x::get(gpu).unwrap(), client));
+                assert!(!channel_evidence_intact(gpu));
+
+                assert_eq!(explicit_peer_free(node, caller, client, 5, 8), 0);
+                assert!(find(client, 42).is_none() && find(client, 8).is_none());
+                assert!(!objs::has_retained_channel_memory(ga10x::get(gpu).unwrap(), client));
+                assert!(!channel_evidence_intact(gpu));
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 3);
+            for (page, handle) in [42, 8, 8].into_iter().enumerate() {
+                assert_eq!(rd(&gsp.test_cmdq_payload(page as u32, 12), 8), handle);
+            }
+        });
+    }
+
     #[test]
     fn pinned_native_explicit_free_consumes_earlier_device_confirmation() {
         use fw::function::FREE;
-        use nv_rs_core::rmapi::{channel::NoEngine, client::UserWrites, gpu::Kind, memory::NoOs, node::Call, server::Caller};
+        use nv_rs_core::rmapi::{channel::NoEngine, gpu::Kind, server::Caller};
         let _pool = crate::rmapi_node::lock_test_engine_pool();
         let mut absent = [0; 16];
         let mut busy = [0; 16];
@@ -20570,18 +20621,7 @@ mod tests {
                 assert!(find(client, 5).unwrap().firmware_absent);
                 assert!(find(client, 6).unwrap().pinned_close);
                 for (parent, object) in [(5, 8), (client, 5)] {
-                    let mut top = [0; 16];
-                    for (off, value) in [(0, client), (4, parent), (8, object)] {
-                        wr(&mut top, off, value);
-                    }
-                    let call = Call { caller, escape: 0x29, control_node: true };
-                    assert_eq!(pre_for_file(node, &mut NoEngine, &caller, owner, true,
-                        0x29, &mut top, &mut [], &mut []), None);
-                    assert_eq!(node.execute(&call, &mut top, &mut [], &mut UserWrites::default()), 0);
-                    assert_eq!(rd(&top, 12), 0);
-                    post(node, &mut NoOs, &mut NoEngine, 0x29, &mut top, &mut [], owner, 0);
-                    assert_eq!(rd(&top, 12), 0);
-                    assert!(node.server.object(client, object).is_none());
+                    assert_eq!(explicit_peer_free(node, caller, client, parent, object), 0);
                 }
                 assert!(find(client, 9).is_none());
                 assert!(find(client, 5).is_none());

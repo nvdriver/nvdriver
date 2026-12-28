@@ -232,27 +232,36 @@ mod gsp_route {
     CALLS.lock().unwrap().clear();
     *CHILD_REPLY.lock().unwrap()=(target,reply);
     assert_eq!(free(11),want);
+    if want==0 {
+        assert_eq!(*CALLS.lock().unwrap(),vec![42,8]);
+        assert!(!table()[0].used&&!table()[1].used);
+        CALLS.lock().unwrap().clear();
+        return;
+    }
     assert!(table()[0].used);
     assert_eq!(table()[1].used,target==42);
     assert_eq!(table()[usize::from(target==42)].free_reply_lost,matches!(reply,Err((_,true))|Ok(0x65)));
     assert_eq!(free(12),ST_INVALID_OBJECT_HANDLE);
     *CHILD_REPLY.lock().unwrap()=(target,last);
-    if reply==Err((-110,false)) {
+    let unsent=reply==Err((-110,false));
+    if unsent && target==8 {
         assert_eq!(free(11),objs::ST_OBJECT_NOT_FOUND);
-        assert!(table()[0].used);
-        assert_eq!(table()[1].used,target==42);
-        assert!(!table()[usize::from(target==42)].free_reply_lost);
+        assert!(table()[0].used && !table()[0].free_reply_lost);
+        assert!(!table()[1].used);
         *table()=[EMPTY;6];
         CALLS.lock().unwrap().clear();
         return;
     }
     assert_eq!(free(11),0);
-    let calls=if target==42 {vec![42,42,0,8]} else {vec![42,0,8,8]};
+    let calls=if target==8 {vec![42,0,8,8]} else if unsent {
+        // The first sent child FREE reports absence. Only the group can confirm.
+        vec![42,42,8]
+    } else {vec![42,42,0,8]};
     assert_eq!(*CALLS.lock().unwrap(),calls);
     assert!(!table()[0].used&&!table()[1].used);
     CALLS.lock().unwrap().clear();
  }
-""" + function(route,'fn mark_free_reply_lost(') + function(route,'fn group_retry_result(') + function(route,'fn explicit_native_group_free(') + function(route,'fn status(') + function(route,'fn implicit_channel_free(') + function(route,'fn rm_free_object(') + r"""
+""" + function(route,'fn mark_free_reply_lost(') + function(route,'fn group_retry_result(') + function(route,'fn explicit_native_group_free(') + function(route,'fn status(') + function(route,'fn native_channel_free(') + function(route,'fn rm_free_object(') + r"""
  // Record upstream CUDA limit cleanup on both sides of the device FREE.
  fn disable_cuda_limit_for_teardown(g:&mut Ga10xGpu,gpu:u32,client:u32,dev:Option<u32>){
     assert_eq!((gpu,client,dev),(g.gpu_id,1,Some(5)));record_rpc(101)
@@ -330,7 +339,8 @@ fn check(g:u32,good:bool){
     for published in [false,true] {
         gsp_route::check_retry(target,Err((-110,published)),0x40,Ok(objs::ST_OBJECT_NOT_FOUND));
     }
-    gsp_route::check_retry(target,Ok(objs::ST_OBJECT_NOT_FOUND),0x57,Ok(0));
+    let status=if target==42 {0} else {objs::ST_OBJECT_NOT_FOUND};
+    gsp_route::check_retry(target,Ok(objs::ST_OBJECT_NOT_FOUND),status,Ok(0));
  }
  check(0x2800,false);
 }
