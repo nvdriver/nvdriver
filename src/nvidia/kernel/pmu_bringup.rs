@@ -8494,15 +8494,19 @@ fn pmu_fan_group_set(
 /// Shows the state of the fan in hwmon, as `fan1_input` and `pwm1`. `None` clears both.
 #[cfg(not(nv_rs_edu_guest))]
 fn show_fan_in_hwmon(gpu_id: u32, cooler: Option<gv100_pmu_tables::Gv100FanCoolerStatus>) {
-    // NV_RS_HWMON_FAN_VALID_PWM and _RPM of hwmon_adapter.h.
-    const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;
     // The current duty. Stock's fan level is another number on a board whose policy sets a speed:
     // rpm / maximum rpm (`_nv013269rm` `0x466238`).
-    let (mask, pwm, rpm) = cooler.map_or((0, 0, 0), |cooler| {
-        (PWM_AND_RPM, fan_cooler::fxp16_to_hwmon_pwm(cooler.pwm_current), cooler.rpm)
-    });
+    let pwm = cooler.as_ref().map(|c| fan_cooler::fxp16_to_hwmon_pwm(c.pwm_current));
+    publish_hwmon_fan(gpu_id, pwm, cooler.map(|c| c.rpm));
+}
+
+/// Replace the fan sample. The GSP-RM tachometer path supplies RPM alone.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_hwmon_fan(gpu_id: u32, pwm: Option<u32>, rpm: Option<u32>) {
+    // NV_RS_HWMON_FAN_VALID_PWM and _RPM of hwmon_adapter.h.
+    let mask = u32::from(pwm.is_some()) | (u32::from(rpm.is_some()) << 1);
     // SAFETY: the C side takes scalars, finds the sensor by the ID and holds only its own spinlocks.
-    unsafe { nv_rs_hwmon_update_fan(gpu_id, mask, pwm, rpm) };
+    unsafe { nv_rs_hwmon_update_fan(gpu_id, mask, pwm.unwrap_or(0), rpm.unwrap_or(0)) };
 }
 
 /// Publish the cooler and a pending status before the opener can see them (stock divergence SD-187).

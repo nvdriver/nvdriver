@@ -1130,6 +1130,8 @@ pub(crate) struct Ga10xGpu {
     hwmon_therm_mem_ch: u8,
     /// Bit 0 = `hwmon_therm_ch`, bit 1 = `hwmon_therm_hotspot_ch`, bit 2 = `hwmon_therm_mem_ch`.
     hwmon_therm_valid_bits: u8,
+    /// Native R580 GET_INFO confirmed a tachometer on hardware cooler slot zero.
+    pub(crate) hwmon_fan1_tach: bool,
     hwmon_pwr_mask: u32,
     hwmon_pwr_policy_hint: u8,
     hwmon_pwr_policy_idx: u8,

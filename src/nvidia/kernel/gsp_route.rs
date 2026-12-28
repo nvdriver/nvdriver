@@ -38,6 +38,8 @@ unsafe extern "C" {
         d: u64,
     );
     fn nv_rs_ga10x_route_trace() -> bool;
+    #[cfg(test)]
+    fn fixture_hwmon_fan_rpm(gpu_id: u32) -> u32;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_current_uid() -> u32;
@@ -5116,6 +5118,7 @@ pub(crate) fn pre_for_file(
     } else {
         cmd
     };
+    let fan_query = FanQuery::from_request(m.class, cmd, params);
     // Preserve the requested thermal event id before the GSP-RM call can touch `params`.
     let thermal_event = if cmd == 0x2080_8546 && params.len() >= 24 {
         params[0]
@@ -5364,6 +5367,9 @@ pub(crate) fn pre_for_file(
     // (only when GSP-RM actually copied reply bytes back into `params`).
     if mirror_hwmon {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
+        if let Some(query) = fan_query {
+            query.mirror_fan_reply(g, params);
+        }
         if cmd == ht::CMD_THERMAL_CHANNEL_GET_INFO {
             let map = ht::parse_thermal_channels(params);
             if !map.is_empty() {
@@ -6190,6 +6196,69 @@ fn get_pid_info(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
         |pid, bytes, share| pi::pid_info_add(params, count, pid, bytes, share),
     );
     0
+}
+
+/// Only native R580 slot zero. An unrequested cooler can retain arbitrary client
+/// bytes even on success. Check the request before copyback overwrites its mask.
+enum FanQuery {
+    Info,
+    Status,
+}
+
+impl FanQuery {
+    const TACH_CORR: u8 = 2;
+
+    // Host and firmware both report type 2 (PWM tach correction) on TU102 and AD102.
+    // The two bytes after them are padding, often nonzero.
+    fn is_tach_status(params: &[u8]) -> bool {
+        params[0] == 0xff && params[8] == Self::TACH_CORR && params[9] == Self::TACH_CORR
+    }
+
+    fn from_request(class: u32, cmd: u32, params: &[u8]) -> Option<Self> {
+        use nv_rs_core::rmapi::r620_translate as r620;
+        match (class, cmd, params.len()) {
+            (0x2080, r620::CMD_FAN_COOLER_GET_INFO, r620::SIZE_580_FAN_COOLER_INFO)
+                if rd(params, 4) == 0 && rd(params, 8) == 0 && params[16] == 0 && params[25] == 0 =>
+            {
+                Some(Self::Info)
+            }
+            (0x2080, r620::CMD_FAN_COOLER_GET_STATUS, r620::SIZE_580_FAN_COOLER_STATUS)
+                // A caller can supply dirty type bytes. A prefilled valid slot
+                // with zero RPM would be indistinguishable from a stopped fan.
+                if rd(params, 4) & 1 != 0 && rd(params, 12) == 0 && !Self::is_tach_status(params) =>
+            {
+                Some(Self::Status)
+            }
+            _ => None,
+        }
+    }
+
+    /// Called only on successful, complete copyback into the original slice.
+    fn mirror_fan_reply(self, g: &mut Ga10xGpu, params: &[u8]) {
+        let slot_zero = rd(params, 4) & 1 != 0;
+        match self {
+            Self::Info => {
+                let supported = slot_zero
+                    && params[0] == 0xff
+                    && rd(params, 8) & 1 != 0
+                    && params[16] == Self::TACH_CORR
+                    && params[25] == 1; // bTachSupported
+                if g.hwmon_fan1_tach && !supported {
+                    crate::pmu_bringup::publish_hwmon_fan(g.gpu_id, None, None);
+                }
+                g.hwmon_fan1_tach = supported;
+            }
+            Self::Status if g.hwmon_fan1_tach && slot_zero => {
+                // rpmCurr is already an integer RPM. Never substitute rpmTarget,
+                // rpmLast, a normalized level or the speed of another slot.
+                let rpm = rd(params, 12);
+                if Self::is_tach_status(params) && rpm <= i32::MAX as u32 {
+                    crate::pmu_bringup::publish_hwmon_fan(g.gpu_id, None, Some(rpm));
+                }
+            }
+            Self::Status => {}
+        }
+    }
 }
 
 /// Mirror the same S24.8 limit as polling, without rounding it down to whole degrees.
@@ -25167,6 +25236,110 @@ mod tests {
                 for (client, _) in [user, kernel] {
                     drop_client(gpu, client);
                 }
+            });
+        });
+    }
+
+    #[test]
+    fn fan_mirror_requires_native_clean_r580_requests() {
+        use nv_rs_core::rmapi::r620_translate as r620;
+        for (cmd, size, mask, off) in [
+            (r620::CMD_FAN_COOLER_GET_INFO, r620::SIZE_580_FAN_COOLER_INFO, 0, 25),
+            (r620::CMD_FAN_COOLER_GET_STATUS, r620::SIZE_580_FAN_COOLER_STATUS, 1, 12),
+        ] {
+            let mut request = std::vec![0u8; size + 1];
+            wr(&mut request, 4, mask);
+            assert!(FanQuery::from_request(0x2080, cmd, &request[..size]).is_some());
+            assert!(FanQuery::from_request(0x0080, cmd, &request[..size]).is_none());
+            assert!(FanQuery::from_request(0x2080, cmd, &request[..size - 1]).is_none());
+            assert!(FanQuery::from_request(0x2080, cmd, &request).is_none());
+            request[off] = 1;
+            assert!(FanQuery::from_request(0x2080, cmd, &request[..size]).is_none());
+        }
+    }
+
+    #[test]
+    fn fan_mirror_uses_only_discovered_requested_slot_zero_rpm() {
+        use nv_rs_core::rmapi::r620_translate::{
+            CMD_FAN_COOLER_GET_INFO as INFO, CMD_FAN_COOLER_GET_STATUS as STATUS,
+            SIZE_580_FAN_COOLER_INFO, SIZE_580_FAN_COOLER_STATUS,
+        };
+        let info = |objects, coolers, tach| {
+            let mut b = std::vec![0u8; SIZE_580_FAN_COOLER_INFO];
+            b[0] = 0xff;
+            wr(&mut b, 4, objects);
+            wr(&mut b, 8, coolers);
+            b[16] = 2;
+            b[25] = tach;
+            b
+        };
+        let status = |mask, ty, rpm| {
+            // Unrelated bytes, including padding and the level/target fields, can be dirty.
+            let mut b = std::vec![0xabu8; SIZE_580_FAN_COOLER_STATUS];
+            b[0] = 0xff;
+            wr(&mut b, 4, mask);
+            b[8] = 2;
+            b[9] = ty;
+            wr(&mut b, 12, rpm);
+            wr(&mut b, 12 + 48, 2400);
+            b
+        };
+        assert!(FanQuery::from_request(0x2080, STATUS, &status(1, 2, 0)).is_none());
+        const NONE: u32 = u32::MAX; // fixture has no RPM-only sample for this GPU
+        // cmd, request mask, RM status, reply, last observed fan1_input
+        let cases = [
+            (STATUS, 1, 0, status(1, 2, 800), NONE),
+            (INFO, 0, 0, info(3, 3, 1), NONE),
+            (STATUS, 2, 0, status(3, 2, 810), NONE),
+            (STATUS, 3, 0, status(2, 2, 820), NONE),
+            (STATUS, 3, 0, status(3, 1, 830), NONE),
+            (STATUS, 3, ST_INVALID_ARGUMENT, status(3, 2, 840), NONE),
+            (STATUS, 3, 0, status(3, 2, 850), 850),
+            (STATUS, 3, 0, status(3, 2, u32::MAX), 850),
+            (INFO, 0, 0, info(3, 3, 0), NONE),
+            (STATUS, 1, 0, status(1, 2, 860), NONE),
+            (INFO, 0, 0, info(1, 2, 1), NONE),
+            (STATUS, 1, 0, status(1, 2, 870), NONE),
+            (INFO, 0, 0, info(2, 1, 1), NONE),
+            (STATUS, 1, 0, status(1, 2, 880), NONE),
+            (INFO, 0, 0, info(1, 1, 1), NONE),
+            (STATUS, 1, 0, status(1, 2, 900), 900),
+            (STATUS, 1, 0, status(1, 2, 0), 0),
+        ];
+        let payloads = cases.each_ref().map(|(cmd, _, st, b, _)| control_reply(*cmd, *st, b));
+        let replies = payloads.each_ref().map(|r| (fw::function::GSP_RM_CONTROL, &r[..]));
+        let (gpu, client, subdev) = (0x580c_a0f1, 0xc1e5_80f1, 0x2080_80f1);
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let mut node = Node::new();
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner: KERNEL_MODESET_OWNER,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                for (i, (cmd, mask, st, reply, expected)) in cases.into_iter().enumerate() {
+                    let mut params = std::vec![0u8; reply.len()];
+                    if cmd == STATUS {
+                        wr(&mut params, 4, mask);
+                        wr(&mut params, 8, 0xabab_abab);
+                    }
+                    let who = (client, KERNEL_MODESET_OWNER);
+                    let r = control_through_pre(&mut node, who, subdev, cmd, &mut params, &mut []);
+                    assert_eq!(r, (Some(0), st), "case {i}");
+                    if st == 0 {
+                        assert_eq!(params, reply, "case {i}");
+                    }
+                    // SAFETY: the fixture reads its thread-local sample for this GPU.
+                    let rpm = unsafe { fixture_hwmon_fan_rpm(gpu) };
+                    assert_eq!(rpm, expected, "case {i}");
+                }
+                drop_client(gpu, client);
             });
         });
     }

@@ -672,6 +672,18 @@ void nv_rs_test_rom_acpi_stats(u32 *calls, u32 *last_offset, u32 *last_bytes, vo
         *last_pci = test_rom_acpi.last_pci;
 }
 
+static _Thread_local u32 fan_gpu_id;
+static _Thread_local u32 fan_rpm;
+void nv_rs_hwmon_update_fan(u32 gpu_id, u32 mask, u32 pwm, u32 rpm)
+{
+    fan_gpu_id = gpu_id;
+    fan_rpm = mask == 2 && !pwm ? rpm : UINT32_MAX;
+}
+u32 fixture_hwmon_fan_rpm(u32 gpu_id)
+{
+    return fan_gpu_id == gpu_id ? fan_rpm : UINT32_MAX;
+}
+
 int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32 *nv_status)
 {
     test_rom_acpi.calls++;
