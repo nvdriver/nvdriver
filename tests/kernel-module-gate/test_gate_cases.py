@@ -428,6 +428,7 @@ class KernelModuleGate(unittest.TestCase):
                 kernel = work / directory
                 kernel.mkdir()
                 (kernel / ".config").write_bytes(config)
+                (kernel / "include/generated").mkdir(parents=True)
                 # Model Kbuild's saved compile command when all relative header
                 # dependencies in both trees predate the shared module objects.
                 (kernel / "Makefile").write_text(
@@ -440,6 +441,7 @@ class KernelModuleGate(unittest.TestCase):
                     '\t@echo "$(KCFLAGS)" > "$(M)/current.cmd"\n'
                     '\t@if ! cmp -s "$(M)/current.cmd" "$(M)/saved.cmd"; then \\\n'
                     '\t  cp .config "$(M)/built-with.config" && \\\n'
+                    '\t  cat include/generated/autoconf.h include/generated/utsrelease.h > "$(M)/built-with.headers" && \\\n'
                     '\t  mv "$(M)/current.cmd" "$(M)/saved.cmd" && echo build >> "$(M)/log"; fi\n',
                     encoding="utf-8",
                 )
@@ -447,14 +449,30 @@ class KernelModuleGate(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "HOME": tmp}
             (work / "alias").symlink_to(work / "kernel-output", target_is_directory=True)
             output = repo / "kernel-open"
+            source = ("KERNEL_OUTPUT=kernel-source",)
+            alias = ("KERNEL_OUTPUT=alias", "ORDER_SUFFIX=ko")
             cases = (
-                (("KERNEL_SOURCES=kernel-source",), source_config, 1),
-                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config, 2),
-                (("KERNEL_OUTPUT=alias", "ORDER_SUFFIX=ko"), output_config, 2),
-                (("KERNEL_OUTPUT=kernel-source",), source_config, 3),
+                (("KERNEL_SOURCES=kernel-source",), source_config, "INPUT", "a", 1),
+                (("KDIR=kernel-source", "SYSOUT=kernel-output"), output_config, "INPUT", "a", 2),
+                (alias, output_config, "INPUT", "a", 2),
+                (alias, output_config, "HWMON", "a", 3),
+                (alias, output_config, "HWMON", "b", 4),
+                (alias, output_config, "HWMON", "b", 4),
+                (source, source_config, "HWMON", "b", 5),
             )
-            for options, config, builds in cases:
-                with self.subTest(options=options):
+            for options, config, feature, release, builds in cases:
+                with self.subTest(options=options, feature=feature, release=release, builds=builds):
+                    # A restored header tree can have the same path, file sizes
+                    # and mtimes. Change each compiled input independently.
+                    kernel = work / ("kernel-source" if config == source_config else "kernel-output")
+                    headers = {
+                        "autoconf.h": f"#define CONFIG_{feature} 1\n",
+                        "utsrelease.h": f'#define UTS_RELEASE "6.12-{release}"\n',
+                    }
+                    for name, content in headers.items():
+                        path = kernel / "include/generated" / name
+                        path.write_text(content, encoding="utf-8")
+                        os.utime(path, (1, 1))
                     result = _run(
                         ["make", "-f", str(repo / "Makefile"), "modules", "KCFLAGS=-Wall -Wextra", *options],
                         cwd=work,
@@ -464,6 +482,7 @@ class KernelModuleGate(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual((output / "built-with.config").read_bytes(), config)
+                    self.assertEqual((output / "built-with.headers").read_text(), "".join(headers.values()))
                     self.assertEqual((output / "audited.config").read_bytes(), config)
                     self.assertIn("-Wall -Wextra", (output / "saved.cmd").read_text())
                     self.assertEqual((output / "log").read_text().splitlines(), ["build"] * builds)

@@ -10,9 +10,21 @@ TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STO
 NV_RS_KERNEL_DIR := $(or $(realpath $(KERNEL_OUTPUT)),$(abspath $(KERNEL_OUTPUT)))
 # Kbuild records relative generated-header dependencies in the shared M= tree.
 # Switching between older header trees can otherwise reuse both the adapters
-# and .module-common.o (vermagic). Include the directory in the saved compiler
-# command via an unused -U flag. KCFLAGS reaches the final module pass too.
-NV_RS_KERNEL_KEY = $(shell printf '%s\n' $(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) | $(nv_rs_digest_stdin) | cut -c1-16)
+# and .module-common.o (vermagic). Header packages can also replace a tree in
+# place with older timestamps. Key the saved compiler command on the directory
+# and the available configuration, release and symbol version inputs together.
+NV_RS_KERNEL_INPUTS := .config include/config/auto.conf include/config/kernel.release \
+	include/generated/autoconf.h include/generated/utsrelease.h \
+	include/generated/uapi/linux/version.h Module.symvers
+NV_RS_KERNEL_KEY = $(shell cd $(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) && \
+	inputs=$$(for file in $(NV_RS_KERNEL_INPUTS); do \
+		if test -f "$$file"; then \
+			digest=$$($(nv_rs_digest_stdin) < "$$file") || exit 1; \
+			printf '%s=%s\n' "$$file" "$${digest%% *}"; \
+		fi; \
+	done) && key=$$(printf '%s\n%s\n' "$$PWD" "$$inputs" | $(nv_rs_digest_stdin)) && \
+	printf '%.16s' "$$key")
+# An unused -U flag in KCFLAGS reaches the final module pass too.
 NV_RS_KERNEL_TAG = -UNV_RS_KERNEL_DIR_$(or $(NV_RS_KERNEL_KEY),$(error Cannot compute kernel output key))
 NV_RS_KBUILD_ARGS = -C $(call nv_rs_shell_quote,$(NV_RS_KERNEL_DIR)) $(if $(LLVM),LLVM=$(LLVM)) \
 	KCFLAGS=$(call nv_rs_shell_quote,$(KCFLAGS) $(NV_RS_KERNEL_TAG))
