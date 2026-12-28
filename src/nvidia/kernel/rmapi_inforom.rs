@@ -506,13 +506,17 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
         Ok(Some(location)) => PascalRiLocate::Found(location),
         Ok(None) => {
             // Confirm absence only when every descriptor has nonzero 512-byte-aligned size,
-            // non-overlapping in-bounds extent, in-extent PCI/NPDE metadata, and verified full
-            // 8-bit checksum validation (refusing checksum-skipped images such as code_type 3
-            // or NPDE bit 2), and a second full `locate` pass plus direct `"ISBN"` +
-            // partition-tag reads agree (guarding against transient all-ones PROM reads).
+            // non-overlapping in-bounds extent, and in-extent PCI/NPDE metadata; at least one
+            // image passes full 8-bit checksum validation; every non-UEFI (`code_type != 3`)
+            // image passes full 8-bit checksum validation (still refusing NPDE bit-2 skipped
+            // `0x00`/`0x70` images); any UEFI GOP (`code_type == 3`) image passes direct
+            // signature/PCI/NPDE bounds verification; and a second full `locate` pass plus
+            // direct `"ISBN"` / UEFI metadata re-reads agree against transient PROM glitches.
             let mut valid_chain = true;
+            let mut any_checksummed = false;
             let mut prev_end = 0u32;
             let mut kinds = [0u16; 8];
+            let last_idx = descriptors.entries().len().saturating_sub(1);
             for (i, d) in descriptors.entries().iter().enumerate() {
                 let Some(end) = d.relative_offset.checked_add(d.bytes) else {
                     valid_chain = false;
@@ -525,10 +529,20 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
                     || (end as usize) > selection.max_bytes()
                     || d.extension_offset >= d.bytes
                     || !audit.metadata_in_extent(i)
-                    || !audit.entry_checksummed(i)
                 {
                     valid_chain = false;
                     break;
+                }
+                if d.code_type == 3 {
+                    if !reader.verify_uefi_code3_descriptor(d, i == last_idx, end) {
+                        valid_chain = false;
+                        break;
+                    }
+                } else if !audit.entry_checksummed(i) {
+                    valid_chain = false;
+                    break;
+                } else {
+                    any_checksummed = true;
                 }
                 prev_end = end;
                 if d.code_type == 0x70 {
@@ -566,6 +580,7 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
                 }
             }
             if valid_chain
+                && any_checksummed
                 && matches!(
                     nv_rs_core::gpu::inforom_locate::locate(
                         descriptors.entries(),
@@ -574,6 +589,10 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
                     Ok(None)
                 )
                 && descriptors.entries().iter().enumerate().all(|(i, d)| {
+                    if d.code_type == 3 {
+                        let end = d.relative_offset.wrapping_add(d.bytes);
+                        return reader.verify_uefi_code3_descriptor(d, i == last_idx, end);
+                    }
                     if d.code_type != 0x70 {
                         return true;
                     }

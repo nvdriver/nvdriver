@@ -686,30 +686,39 @@ pub fn read_object_into(
     read_object_in_area(&mut prom, base, size, tag, buf, None)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PblBlocksAudit {
+    Intact,
+    Corrupt,
+    IoError,
+}
+
 /// Verifies that every current `PBL` block in `(base, size)` has valid payload length and passes
-/// `prom.read_block` (skipping obsolete `!h.current()` blocks). Stops immediately on any failed
-/// read or corrupt current block.
+/// `prom.read_block` (skipping obsolete `!h.current()` blocks), distinguishing a PROM transport
+/// read failure (`IoError`) from a corrupt current block (`Corrupt`).
 fn pbl_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
-) -> bool {
+) -> PblBlocksAudit {
     let mut block = base + BLOCK;
     while block < base + size {
         let Some(h) = prom.header(block) else {
-            return false;
+            return PblBlocksAudit::IoError;
         };
-        if h.current()
-            && same_bytes(&h.tag, b"PBL")
-            && (h.len == 0
-                || u32::from(h.len) > BLOCK - BLOCK_HEADER
-                || prom.read_block(block, h.words) != Some(true))
-        {
-            return false;
+        if h.current() && same_bytes(&h.tag, b"PBL") {
+            if h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER {
+                return PblBlocksAudit::Corrupt;
+            }
+            match prom.read_block(block, h.words) {
+                Some(true) => {}
+                Some(false) => return PblBlocksAudit::Corrupt,
+                None => return PblBlocksAudit::IoError,
+            }
         }
         block += BLOCK;
     }
-    true
+    PblBlocksAudit::Intact
 }
 
 /// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
@@ -736,12 +745,13 @@ pub fn read_pbl_checked_presence(
                 buf,
                 Some(&mut skipped_corrupt),
             ) {
-                Some(len)
-                    if !skipped_corrupt && pbl_current_blocks_intact(&mut prom, base, size) =>
-                {
-                    BlockFsPblRead::FoundClean(len)
-                }
-                Some(len) => BlockFsPblRead::FoundFallback(len),
+                Some(len) => match pbl_current_blocks_intact(&mut prom, base, size) {
+                    PblBlocksAudit::Intact if !skipped_corrupt => BlockFsPblRead::FoundClean(len),
+                    PblBlocksAudit::Intact | PblBlocksAudit::Corrupt => {
+                        BlockFsPblRead::FoundFallback(len)
+                    }
+                    PblBlocksAudit::IoError => BlockFsPblRead::Failed,
+                },
                 None => BlockFsPblRead::Failed,
             }
         }
@@ -1797,6 +1807,26 @@ mod tests {
                 &mut buf
             ),
             BlockFsPblRead::FoundFallback(336)
+        );
+
+        // Transport read failure during the post-reassembly integrity audit must return Failed
+        // rather than silently downgrading to FoundFallback.
+        let mut clean_reads = 0usize;
+        let last_blk_addr = PROM_BASE + u64::from(obs_at as u32);
+        assert_eq!(
+            read_pbl_checked_presence(
+                |addr| {
+                    if addr == last_blk_addr {
+                        clean_reads += 1;
+                        if clean_reads > 3 {
+                            return None;
+                        }
+                    }
+                    im_clean.dword(addr)
+                },
+                &mut buf
+            ),
+            BlockFsPblRead::Failed
         );
     }
 }

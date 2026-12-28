@@ -5077,6 +5077,8 @@ unsafe fn apply_live_inforom_retired_pages(
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     let vbios_inforom_absent = scratch.vbios_inforom_absent;
     scratch.vbios_inforom_absent = false;
+    let flat_prom_no_rom_dir = scratch.flat_prom_no_rom_dir;
+    scratch.flat_prom_no_rom_dir = false;
     let mut block_fs_clean_absent = !try_gp100_block_fs;
     if scratch.pbl.count == 0 && try_gp100_block_fs {
         let mut regs = PciPromRegs { pci };
@@ -5120,7 +5122,7 @@ unsafe fn apply_live_inforom_retired_pages(
     // 3) the block-FS reader (when applicable) completed on a live ROM with zero JFFS magic
     // (#3753).
     if vbios_inforom_absent
-        && scratch.flat_prom_no_rom_dir
+        && flat_prom_no_rom_dir
         && block_fs_clean_absent
         && scratch.pbl.status == nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ
         && scratch.pbl.count == 0
@@ -9002,7 +9004,9 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         assert!(!run_scan(node, &npde_skip_csum));
 
         // 9b2. PCI header placed outside the image extent (e.g. PCIR at 0x1800 for a 0x800-byte
-        //      image) and checksum-skipped `code_type == 3` images both fail closed.
+        //      image) fails closed; standard consumer Pascal VBIOS chain `0x00` (legacy BIOS) +
+        //      `0x03` (UEFI GOP, checksum skipped per spec) + `0x70` (non-RI ISBN) confirms absent,
+        //      while a malformed `0x03` signature or standalone `0x03`-only ROM fails closed.
         let mut out_of_extent_pcir = std::vec![0xffu8; 0x2000];
         out_of_extent_pcir[0..0x800].fill(0);
         out_of_extent_pcir[0..2].copy_from_slice(&[0x55, 0xaa]);
@@ -9026,8 +9030,26 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         put_pci_img(&mut uefi_code3_rom, 0, 4, 0x00, false);
         finish_img_checksum(&mut uefi_code3_rom, 0, 0x800);
         uefi_code3_rom[0x800..0x1000].fill(0);
-        put_pci_img(&mut uefi_code3_rom, 0x800, 4, 0x03, true); // EFI image: checksum skipped
-        assert!(!run_scan(node, &uefi_code3_rom));
+        put_pci_img(&mut uefi_code3_rom, 0x800, 4, 0x03, false); // UEFI GOP: checksum skipped
+        uefi_code3_rom[0x900] = 0x5a; // nonzero 8-bit sum verifies code_type == 3 skips checksum
+        uefi_code3_rom[0x1000..0x1800].fill(0);
+        put_pci_img(&mut uefi_code3_rom, 0x1000, 4, 0x70, true);
+        let uefi_rec = 0x1000 + 0x40 + 0x18;
+        uefi_code3_rom[uefi_rec..uefi_rec + 4].copy_from_slice(b"ISBN");
+        uefi_code3_rom[uefi_rec + 4..uefi_rec + 8].copy_from_slice(&0xeu32.to_le_bytes());
+        uefi_code3_rom[uefi_rec + 8..uefi_rec + 10].copy_from_slice(&[2, 1]);
+        uefi_code3_rom[uefi_rec + 10..uefi_rec + 12].copy_from_slice(b"BV");
+        finish_img_checksum(&mut uefi_code3_rom, 0x1000, 0x800);
+        assert!(run_scan(node, &uefi_code3_rom));
+
+        let mut uefi_code3_bad_sig = uefi_code3_rom.clone();
+        uefi_code3_bad_sig[0x800..0x802].copy_from_slice(&[0x34, 0x12]);
+        assert!(!run_scan(node, &uefi_code3_bad_sig));
+
+        let mut uefi_code3_only = std::vec![0xffu8; 0x2000];
+        uefi_code3_only[0..0x800].fill(0);
+        put_pci_img(&mut uefi_code3_only, 0, 4, 0x03, true);
+        assert!(!run_scan(node, &uefi_code3_only));
 
         let mut bad_sig2_rom = gp106_rom.clone();
         bad_sig2_rom[0x800..0x802].copy_from_slice(&[0x34, 0x12]);

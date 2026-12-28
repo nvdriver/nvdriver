@@ -356,6 +356,63 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             }
         }
     }
+
+    /// Directly verifies a `code_type == 3` (UEFI GOP) descriptor's live expansion-image
+    /// signature, PCI Data Structure header, optional NPDE bounds/length, and `last` indicator
+    /// (stock 580.178.04 skips the legacy 8-bit checksum on `code_type == 3` images).
+    pub fn verify_uefi_code3_descriptor(
+        &mut self,
+        d: &Descriptor,
+        is_last: bool,
+        end: u32,
+    ) -> bool {
+        let offset = d.relative_offset;
+        if d.code_type != 3 || (offset & 3) != 0 {
+            return false;
+        }
+        let Ok(img_sig) = self.read(offset, 2) else {
+            return false;
+        };
+        if !rom_validate::is_image_signature(img_sig) {
+            return false;
+        }
+        let Ok(relative) = self.read(offset + 0x18, 2) else {
+            return false;
+        };
+        let Some(header) = offset.checked_add(relative) else {
+            return false;
+        };
+        if relative < 0x1a {
+            return false;
+        }
+        let Ok(header_sig) = self.read(header, 4) else {
+            return false;
+        };
+        if !rom_validate::is_header_signature(header_sig) {
+            return false;
+        }
+        let Ok(blocks) = self.read(header + 0x10, 2) else {
+            return false;
+        };
+        let Ok(code_type) = self.read(header + 0x14, 1) else {
+            return false;
+        };
+        let Ok(pcir_ind) = self.read(header + 0x15, 1) else {
+            return false;
+        };
+        if blocks == 0 || code_type != 3 {
+            return false;
+        }
+        let Ok(npde) = self.npde(header, blocks, (pcir_ind >> 7) as u8) else {
+            return false;
+        };
+        npde.pcir_len >= 0x18
+            && npde.next_blocks > 0
+            && relative.checked_add(npde.pcir_len) == Some(d.extension_offset)
+            && npde.meta_end.is_some_and(|me| me <= end)
+            && npde.next_blocks.checked_mul(512) == Some(d.bytes)
+            && (npde.last != 0) == is_last
+    }
 }
 struct NpdeInfo {
     next_blocks: u32,
