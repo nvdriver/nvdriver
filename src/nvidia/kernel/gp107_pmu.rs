@@ -320,7 +320,7 @@ impl BoardGroups {
                     device: *mut u16,
                     acpi: *mut bool,
                 ) -> i32;
-                fn nv_rs_board_pci_rom(
+                fn nv_rs_gsp_read_vbios(
                     pci: *mut c_void,
                     dst: *mut u8,
                     capacity: usize,
@@ -350,7 +350,7 @@ impl BoardGroups {
                 let mut image = ImageBuffer::allocate(capacity)?;
                 let mut copied = 0;
                 let rc =
-                    nv_rs_board_pci_rom(pci, image.bytes_mut().as_mut_ptr(), capacity, &mut copied);
+                    nv_rs_gsp_read_vbios(pci, image.bytes_mut().as_mut_ptr(), capacity, &mut copied);
                 if rc != 0 {
                     return Err(rc);
                 }
@@ -359,11 +359,11 @@ impl BoardGroups {
                 if size > copied {
                     return Err(-22);
                 }
-                // The kernel's pci_get_rom_size walks the whole image chain and
-                // returns the ROM extent (for the GP107 VBIOS 129024 B across two
-                // images). The Perf token's VFE CVB and thermal tables live above
-                // the first image (0x1e545 / 0x1feb5), so hand the parsers every
-                // byte the kernel returned once the first image validates.
+                // The PROM aperture walk copies to the end of the last image
+                // (0x3E800 B here: x86, UEFI, two 0xE0 and two 0x70 images).
+                // pci_map_rom stops at the UEFI last-image bit (129024 B), which
+                // hides the CVB and thermal tables that the stock +124c
+                // expansion points at.
                 image.size = copied;
                 Ok(image)
             }
