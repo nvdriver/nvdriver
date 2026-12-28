@@ -1635,8 +1635,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 /// Lowers any GV100 NAFLL domain currently above `saved.orig_ndiv` down to `saved.orig_ndiv`
 /// and confirms via readback that all four domains sit at `<= saved.orig_ndiv`.
 ///
-/// Used both as Phase 1 of [`restore_gv100_p0`] and before PMU Level-3 voltage rollback so
-/// `VID0_PWM` is never lowered while any NAFLL domain is still boosted above boot clocks.
+/// Used as Phase 1 of [`restore_gv100_p0`] before restoring `VID0_PWM`.
 #[inline(never)]
 pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
@@ -1720,6 +1719,40 @@ pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
     (cur, failed)
 }
 
+fn pmu_rollback_clock_limits(uv: u32) -> [u16; 4] {
+    let targets = BoardClockCal::P0_FABRIC.clock_targets(MAX_SAFE_GPC_NDIV, Some(uv));
+    targets.map_or([0; 4], |limits| {
+        limits.map(|limit| limit.max(MIN_SAFE_GPC_NDIV))
+    })
+}
+
+fn ndivs_at_most(live: [u16; 4], max: [u16; 4]) -> bool {
+    live.into_iter().zip(max).all(|(live, max)| live <= max)
+}
+
+/// Verify every NAFLL before a LOGIC rollback. With a saved baseline, lower clocks only.
+#[inline(never)]
+pub fn prepare_gv100_pmu_rollback(
+    regs: &mut impl RegisterIo,
+    original: Option<[u16; 4]>,
+    target_uv: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> bool {
+    if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
+        return false;
+    }
+    let Ok(live) = locked_ndivs(regs) else {
+        return false;
+    };
+    let limits = pmu_rollback_clock_limits(target_uv);
+    let saved = original.unwrap_or([u16::MAX; 4]);
+    let to = core::array::from_fn(|i| live[i].min(limits[i]).min(saved[i]));
+    live == to
+        || (original.is_some()
+            && ramp_naflls(regs, live, to, delay_us)
+            && locked_ndivs(regs).is_ok_and(|live| ndivs_at_most(live, to)))
+}
+
 /// Restores GV100 NAFLL clocks, derived LDIVs, and boot core voltage in voltage-safe order:
 ///
 /// 1. Ramp DOWN any NAFLL domain above `saved.orig_ndiv` before changing voltage or LDIVs.
@@ -1738,9 +1771,25 @@ pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
 pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     saved: SavedP0State,
+    delay_us: D,
+) -> P0RestoreOutcome {
+    restore_gv100_p0_with_rail(regs, saved, None, delay_us)
+}
+
+/// When PMU rollback owns the rail, verify its measured pair and restore clocks only.
+#[inline(never)]
+pub fn restore_gv100_p0_with_rail<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    saved: SavedP0State,
+    rail: Option<pmu_volt::VerifiedRail>,
     mut delay_us: D,
 ) -> P0RestoreOutcome {
-    if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
+    if rd(regs, PMC_BOOT_0) != BOOT0_GV100
+        || rail.is_some_and(|rail| {
+            !ndivs_at_most(saved.orig_ndiv, pmu_rollback_clock_limits(rail.lower_uv()))
+                || locked_ndivs(regs).is_err()
+        })
+    {
         return P0RestoreOutcome::Incomplete;
     }
     let (mut cur, mut failed) = lower_gv100_p0_clocks_to_baseline(regs, saved, &mut delay_us);
@@ -1759,20 +1808,20 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     } else {
         false
     };
-    let vid_restored = if !failed[0]
-        && !failed[1]
-        && !failed[2]
-        && !failed[3]
-        && write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
-            == VidWriteResult::Applied
-    {
-        delay_us(VR_SETTLE_US);
-        true
-    } else {
-        false
-    };
+    let (period, duty) = rail.map_or((saved.vid_pwm0, saved.vid_pwm1), |rail| {
+        (rail.period(), rail.duty())
+    });
+    let vid_restored = !failed.contains(&true)
+        && if rail.is_some() {
+            vid_pwm_settled_at(regs, period, duty)
+        } else if write_vid_pwm(regs, period, duty, &mut delay_us) == VidWriteResult::Applied {
+            delay_us(VR_SETTLE_US);
+            true
+        } else {
+            false
+        };
 
-    // Phase 3: Only after both LDIVs and `saved.vid_pwm` are confirmed restored and settled,
+    // Phase 3: Only after both LDIVs and the settled PWM pair are confirmed,
     // ramp UP any domain sitting below `saved.orig_ndiv` so clocks never exceed the live rail.
     if vid_restored && ldiv_restored {
         loop {
@@ -1802,7 +1851,9 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     // Read back all four NAFLL domains before reporting `Restored` so a silently ignored
     // store in Phase 1 or Phase 3 cannot discard the baseline prematurely.
     let mut naflls_confirmed = !failed[0] && !failed[1] && !failed[2] && !failed[3];
-    if naflls_confirmed {
+    if naflls_confirmed && rail.is_some() {
+        naflls_confirmed = locked_ndivs(regs).is_ok_and(|live| live == saved.orig_ndiv);
+    } else if naflls_confirmed {
         let mut idx = 0usize;
         while idx < 4 {
             let req = rd(regs, NAFLLS[idx] + NAFLL_OFF_SW_FREQ_REQ);
@@ -1821,7 +1872,7 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         && ldiv_restored
         && naflls_confirmed
         && ldivs_match_saved(regs, saved)
-        && vid_pwm_settled_at(regs, saved.vid_pwm0, saved.vid_pwm1)
+        && vid_pwm_settled_at(regs, period, duty)
     {
         P0RestoreOutcome::Restored
     } else {

@@ -207,7 +207,8 @@ def extract_production(bringup_path: Path) -> str:
             end_io = body.index("\n        };", start_io) + len("\n        };")
             body = body[:start_io] + "let pio = io;" + body[end_io:]
             body = body.replace("runtime_pmu_volt_step_dir(&mut pio,", "runtime_pmu_volt_step_dir(pio,")
-        chunks.append(body)
+        # Transport-only tests compare the status. Combined teardown consumes the measured rail.
+        chunks.append(body.replace("runtime_pmu_volt_restore_to(", "restore_to_measured_rail("))
     start = source.index("fn pmu_unload_step(")
     start = source.index("    let mut io = PmuIo { registers, parts };\n", start)
     entry = source[source.index("\n", start):source.index("    let state =", start)]

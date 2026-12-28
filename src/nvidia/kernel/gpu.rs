@@ -3678,11 +3678,14 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
 /// before `nv_rs_pci_mark_removed` tears down register access.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGpu) -> i32 {
+    // SAFETY: the caller holds the operation lock for the live GPU and its BAR0 mapping.
     unsafe {
         if !valid(storage) {
             return -22;
         }
-        if let Some(saved_p0) = (*storage).retained_gv100_p0.get() {
+        if (*storage).retained_gv100_pmu_volt.get().is_none()
+            && let Some(saved_p0) = (*storage).retained_gv100_p0.get()
+        {
             let mut io = DirectPciRegIo((*storage).pci.as_ptr());
             if nv_rs_core::gpu::gv100_p0_boost::restore_gv100_p0(
                 &mut io,
