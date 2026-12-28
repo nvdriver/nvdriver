@@ -2982,12 +2982,15 @@ Existing entries keep their original numbers.
   the same memory handle and VA. Overlap within one owner gives INSERT_DUPLICATE_NAME
   (`src/nvidia/src/libraries/containers/btree/btree.c:403-421`).
 - **nvdriver:** `0x503c0104` checks the device, backing, 64 KiB alignment, nonzero size, both sums and allocation
-  bounds before checking duplicates. Each memory handle links its registrations. A separate index orders them
-  by client, ThirdPartyP2P handle and inclusive last address. Unregister and owner destruction affect only that
-  owner. Memory destruction removes all its registrations before the slot can be reused.
+  bounds before checking duplicates. Each client stores its registrations in a separate slab. The memory
+  handle links its registrations, and each ThirdPartyP2P object has a separate index sorted by inclusive last
+  address. Unregister and owner destruction affect only that owner. Memory destruction removes all its
+  registrations before the slot can be reused. The last removal drops the owner's index and, when the client
+  has no other registrations, its range storage even if other clients are still active.
 - **Why:** the old implementation discarded the range because `nv_rs_p2p_get_pages` takes a BAR1 offset. That
-  interface is unchanged. A sorted vector permits binary search without adding a tree allocator. Insertion and
-  removal in the middle still move the following slot numbers.
+  interface is unchanged. A sorted vector permits binary search without adding a tree allocator. Under the
+  RM API lock an update can still scan this client's owners or move later slot numbers in this owner's index.
+  The shared client directory retains capacity for reuse. There is no fixed per-client registration quota.
 - **Stock's likely reason (guess):** a lookup by virtual address needs to identify a unique registration.
 - **Suspect it when:** two aliases can register overlapping ranges, adjacent ranges conflict, or a sibling
   registration hides a malformed request or prevents a valid registration.
