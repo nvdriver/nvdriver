@@ -1122,6 +1122,19 @@ Existing entries keep their original numbers.
   `stock divergence SD-177`.
 - **Status:** open.
 
+### SD-3860: a GA10x PF opted in through `sriov_bdfs` gets a 256 MiB BAR1
+
+- **Stock:** 580.178.04 `nv_resize_pcie_bars()` never aims below the firmware's BAR1 size: it only grows BAR1 in the
+  open module (`kernel-open/nvidia/nv-pci.c`) and does nothing in the proprietary one (`kernel/nvidia/nv-pci.c`).
+- **nvdriver:** a verified GA10x PF named in `sriov_bdfs` has its BAR1 shrunk to 256 MiB when a VF BAR is unassigned
+  and no VF is enabled. Every other SR-IOV PF keeps the firmware size.
+- **Why:** the shrink frees bridge window space for the VF BARs of a capability that the reveal hooks expose.
+- **Stock's likely reason:** not applicable (stock does not reveal SR-IOV on these boards).
+- **Suspect it when:** BAR1 is 256 MiB on a GA10x board with `sriov_bdfs` set, or, on another SR-IOV PF, enabling VFs
+  fails because the VF BARs are unassigned.
+- **Code:** `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_open`), comment `stock divergence SD-3860`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -2858,6 +2871,19 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
+### SD-3841: with `modeset=0` nvidia-drm still opens the KMS device, and goes on without it when that fails
+- **Stock:** with `modeset=0`, `nv_drm_dev_load` returns before it allocates the NVKMS device (580.178.04
+  `nvidia-drm-drv.c:684`), so the render node depends on no NVKMS state.
+- **nvdriver:** opens the KMS device in both modes. If that fails with `modeset=0`, the DRM device is registered without
+  one, provided that the GPU is bound and its removal has not begun.
+- **Why:** the open came first and other code of the module uses the device. The failure path gives stock's result.
+- **Stock's likely reason:** guess: without modesetting nothing in nvidia-drm needs NVKMS.
+- **Suspect it when:** with `modeset=0` nvidia-drm loading starts the GPU or its display channels, or a dumb buffer fails
+  with `-ENODEV`. dmesg after a failed open: `no KMS device for gpu_id=0x..`.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_bound_gpu`).
+- **Status:** open.
+
 ## RM API objects
 
 ### SD-244: VGPU_GET_VGPU_VERSION knows two releases, and its user range is always the host's
@@ -3979,6 +4005,17 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/rmapi/node.rs` (`copy_channel_group`), `src/nvidia/src/rmapi/channel.rs` (`channel_alloc`).
 - **Status**: Open. Compared with an offline run of stock's code; not run on a card.
 
+### SD-3868: a GV100 refuses the TPC partition mode (`0x00801108`)
+
+- **Stock**: `_nv022242rm` passes the mode to the graphics context of the channel group. It stays pending until the
+  context is loaded (`_nv031756rm`). Then stock patches `0x405b2c` and `0x405b30` for each subcontext.
+- **nvdriver**: answers `NOT_SUPPORTED` and keeps no mode. `tpc_partition.rs` has stock's algorithm, but nothing calls it.
+- **Why**: no patch buffer of a live context can take these writes yet, and an OK would report work that was not done.
+- **Stock's likely reason**: Guess: the clients of an MPS server share the TPCs of one channel group.
+- **Suspect it when**: `nvidia-cuda-mps-server` logs `Failed to start : operation not supported` on a V100 (#2570).
+- **Code**: `src/nvidia/src/rmapi/ctrl_ext5.rs` (`CMD_DEV_FIFO_1108`), `src/nvidia/src/gpu/tpc_partition.rs`.
+- **Status**: Open. Compared with an offline run of stock's code; not run on a card.
+
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept
 
 - **Stock:** the interrupt writes each SM that a TPC names into the one record of the channel group (`_nv033790rm`,
@@ -4640,16 +4677,17 @@ Existing entries keep their original numbers.
 
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
-  lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
+  lists of `0x00800201`, `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
 - **nvdriver:** `INVALID_ARGUMENT` for a kernel caller too. On Turing and later `0x20800123` also still refuses a
   count without a list and a list without a count from a kernel caller, because the GSP-RM route answers it before
   the server and does not know the caller.
 - **Why:** the plan of the list copy does not know the caller. A plan for a longer list would give a user with a bad
   pointer a copy fault in place of `INVALID_ARGUMENT`.
 - **Stock's likely reason:** not applicable: it trusts kernel callers.
-- **Suspect it when:** a kernel client gets status `0x1f` from one of these two controls.
+- **Suspect it when:** a kernel client gets status `0x1f` from one of these controls.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
-  (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
+  (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`pre`, `gpu_get_engines_v1_gsp`),
+  `src/nvidia/src/rmapi/abi.rs` (`control_list_refused`).
 - **Status:** open.
 
 ### SD-245: a kernel caller gets an answer to the display INTERNAL controls `0x20800a01`, `0x20800a4b`, `0x20800af0`

@@ -1981,15 +1981,33 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 {
     (void)pci;
 }
-int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
+int nv_rs_pci_check_bar0_write32(void *pci, u64 offset)
 {
-    if (irq_regs)
+    (void)pci;
+    if (offset & 3)
+        return -EINVAL;
+    if (offset > 0x0fffffffu)
+        return -ERANGE;
+    return 0;
+}
+int nv_rs_pci_write32_irq_after(void *pci, u64 offset, u32 value,
+                                void (*before_write)(void *), void *ctx)
+{
+    if (irq_regs) {
+        /* fixture_irq_regs models register writes without a separate authorization step;
+         * callers with a before_write callback must use gsp_regs_on so callback ordering
+         * (after authorization, before write) matches production. */
+        if (before_write)
+            abort();
         return irq_regs(pci, offset, &value, true);
+    }
     if (gsp_regs_refuse(pci))
         abort();
     if (gsp_regs_removed(pci))
         return -ENODEV;
     if (gsp_regs_on) {
+        if (before_write)
+            before_write(ctx);
         log_access('w', offset, value);
         /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
         if (offset == 0x00070000u || offset == 0x00070010u || offset == 0x00b80f00u)
@@ -2009,11 +2027,17 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
     }
     if (offset != 0x110c00 || value)
         abort();
+    if (before_write)
+        before_write(ctx);
     if (fixture_doorbell_delay_ns) {
         fixture_clock_advance(fixture_doorbell_delay_ns);
         fixture_doorbell_delay_ns = 0;
     }
     return 0;
+}
+int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
+{
+    return nv_rs_pci_write32_irq_after(pci, offset, value, NULL, NULL);
 }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
