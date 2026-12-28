@@ -96,13 +96,10 @@ def main() -> int:
             break
         except OSError:
             pass
-    try:
-        return run_subdevice_probe(index, out, fb_queries)
-    finally:
-        print(json.dumps(out, indent=1))
+    return run_subdevice_probe(index, out, fb_queries, publish=True)
 
 
-def run_subdevice_probe(index, out, query, *, required_version=None, required_bdf=None):
+def run_subdevice_probe(index, out, query, *, required_version=None, required_bdf=None, publish=False):
     """Run query(ctl, client, sub, out) with a live client. None as index requires a single GPU.
 
     A version-pinned probe must see that exact version before registration,
@@ -201,6 +198,8 @@ def run_subdevice_probe(index, out, query, *, required_version=None, required_bd
                 cleanup.callback(os.close, dev)
             if client:
                 release_client(ctl, client)
+        if publish:
+            print(json.dumps(out, indent=1))
 
 
 def fb_queries(ctl, client, sub, out):

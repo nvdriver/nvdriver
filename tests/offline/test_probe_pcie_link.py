@@ -75,6 +75,8 @@ class LinkTests(unittest.TestCase):
         caps, status = (int(s, 16) for s in self.raw.splitlines())
         for pos, index in enumerate(indices):
             value = caps if index in (3, 5, 22) else status if index in (7, 9, 23) else int(index == 15)
+            if index == 45 and self.fault != "generation":
+                value = (((status >> 16) & 15) - 1) << 16
             if self.fault == "alias" and index == 22:
                 value ^= 0x7000
             struct.pack_into("<I", reply, 8 + pos * 8, value)
@@ -98,6 +100,8 @@ class LinkTests(unittest.TestCase):
         for key, gen, latency in [("immediate", 3, 4), ("settled", 1, 3)]:
             mixed, host = result[key]
             self.assertTrue(mixed["location_matches"])
+            self.assertEqual(mixed["rm_gen"], gen)
+            self.assertTrue(mixed["generation_matches"])
             self.assertTrue({"0xf", "0x10", "0x2c"}.isdisjoint(mixed["values"]))
             for row in (mixed, host):
                 self.assertEqual(row["comparison"], "match")
@@ -111,6 +115,24 @@ class LinkTests(unittest.TestCase):
         mixed, host = self.cli(("--capture", "ad102"))["immediate"]
         self.assertEqual(mixed["comparison"], "unstable")
         self.assertEqual(host["comparison"], "mismatch")
+
+    def test_generation_only_mismatch(self):
+        self.fault = "generation"
+        mixed, host = self.cli()["immediate"]
+        self.assertEqual(mixed["rm_gen"], 1)
+        self.assertFalse(mixed["generation_matches"])
+        self.assertEqual(mixed["comparison"], "mismatch")
+        self.assertEqual(host["comparison"], "match")
+
+    def test_fb_open_and_close_failures_leave_stdout_empty(self):
+        with mock.patch.object(sys, "argv", ["probe_fb_stats.py"]), mock.patch("builtins.open", side_effect=OSError):
+            for failure in ("open", "close"):
+                with self.subTest(failure=failure), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.opens.side_effect = OSError if failure == "open" else [10, 11]
+                    self.close.side_effect = OSError
+                    with self.assertRaises(OSError):
+                        rm.main()
+                    self.assertEqual(output.getvalue(), "")
 
     def test_requires_opt_in(self):
         with self.assertRaises(SystemExit):
