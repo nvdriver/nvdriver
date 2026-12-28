@@ -37784,6 +37784,38 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
 }
 
 #[test]
+fn serialized_device_class_list_skips_the_embedded_copy() {
+    use super::{ctrl_ext7::CMD_DEV_0201, server::CONTROL_FLAG_SERIALIZED};
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38_10de);
+    let mut req = [0u8; 32];
+    req[..4].copy_from_slice(&client.to_le_bytes());
+    req[4..8].copy_from_slice(&device.to_le_bytes());
+    req[8..12].copy_from_slice(&CMD_DEV_0201.to_le_bytes());
+    req[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    req[24..28].copy_from_slice(&16u32.to_le_bytes());
+    for count in [1u32, 200, 201, 0x4_0000] {
+        let mut params = std::vec![0u8; 16];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[12..16].fill(0);
+        let plan = Node::nested_plan(&req, &params).unwrap();
+        assert_eq!(
+            (plan.input, plan.output, plan.len),
+            (0x2000, 0x2000, 4 * count as usize)
+        );
+        req[12..16].copy_from_slice(&CONTROL_FLAG_SERIALIZED.to_le_bytes());
+        assert!(
+            Node::nested_plan(&req, &params).is_none(),
+            "capacity {count}"
+        );
+        let original = params.clone();
+        let (rc, top) = escape_call(&mut node, &call, &req, &mut params);
+        assert_eq!((rc, word(&top, 28)), (0, status::LIB_RM_VERSION_MISMATCH.0));
+        assert_eq!(params, original);
+    }
+}
+
+#[test]
 fn device_class_list_v1_uses_the_embedded_copy_limit() {
     use super::ctrl_ext7::CMD_DEV_0201;
     let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1320_00a1, 0x1b38_10de);
