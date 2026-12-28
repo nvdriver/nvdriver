@@ -5401,11 +5401,7 @@ pub(crate) fn pre_for_file(
             g.hwmon_pwr_rails_for_mirror(),
             &mut sample,
         ) {
-            #[cfg(not(test))]
-            unsafe {
-                nv_rs_hwmon_update_sample(m.gpu, &sample);
-            }
-            let _ = (m.gpu, sample);
+            publish_hwmon_sample(m.gpu, &sample);
         }
     }
     if copied_back {
@@ -5648,15 +5644,7 @@ fn forward_r620_resized_gsp(
                     mirror_pwr_rails.as_ref(),
                     &mut sample,
                 ) {
-                    #[cfg(not(test))]
-                    // SAFETY: `gpu_id` is `m.gpu` of the caller's checked control slot
-                    // (`ga10x::get(m.gpu)` succeeded and the client belongs to the caller);
-                    // `sample` is a live stack `HwmonSample` matching the FFI `*const`
-                    // parameter for the duration of the call, and the C shim only reads it.
-                    unsafe {
-                        nv_rs_hwmon_update_sample(gpu_id, &sample);
-                    }
-                    let _ = (gpu_id, sample);
+                    publish_hwmon_sample(gpu_id, &sample);
                 }
             }
             st
@@ -6308,6 +6296,25 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
         let _ = (gpu_id, sample);
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PUBLISHED_TEMPS: std::cell::RefCell<std::vec::Vec<(u32, i32)>> =
+        const { std::cell::RefCell::new(std::vec::Vec::new()) };
+}
+
+fn publish_hwmon_sample(gpu_id: u32, sample: &nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
+    #[cfg(not(test))]
+    // SAFETY: Both routes checked the caller's GPU slot and the C shim only reads
+    // the borrowed sample during this call.
+    unsafe {
+        nv_rs_hwmon_update_sample(gpu_id, sample);
+    }
+    #[cfg(test)]
+    if sample.valid_mask & nv_rs_core::gpu::hwmon_telemetry::VALID_TEMP != 0 {
+        PUBLISHED_TEMPS.with(|temps| temps.borrow_mut().push((gpu_id, sample.temp_mc)));
     }
 }
 
@@ -16218,7 +16225,6 @@ mod tests {
                 wr(&mut p, 4, 1);
                 p[0x24] = 0;
             }
-            // The primaries fit, but the descriptor table is missing.
             assert_eq!(thermal_channel_reply(&p[..0x29]), None);
             control_reply(info, 0, &p)
         };
@@ -16229,7 +16235,9 @@ mod tests {
         let mut reading = request;
         wr(&mut reading, 0x2c, 42 << 8);
         let temp = control_reply(status, 0, &reading);
-        let replies = [&edge, &temp, &empty, &temp, &edge, &temp]
+        // The primaries fit, but the descriptor table is missing.
+        let short = control_reply(info, 0, &[0xff; 0x29]);
+        let replies = [&edge, &short, &temp, &empty, &temp, &edge, &temp]
             .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
         let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
         for size in [
@@ -16246,21 +16254,36 @@ mod tests {
                     let mut ask = |cmd, p: &mut [u8]| {
                         control_through_pre(&mut node, (client, owner), subdev, cmd, p, &mut [])
                     };
-                    for (primary, valid) in [(0, ht::VALID_TEMP), (0xff, 0), (0, ht::VALID_TEMP)] {
+                    PUBLISHED_TEMPS.with(|temps| temps.borrow_mut().clear());
+                    for (step, primary) in [0, 0xff, 0].into_iter().enumerate() {
                         let mut p = std::vec![0xff; size];
                         assert_eq!(ask(info, &mut p), (Some(0), 0));
                         assert_eq!(p[0x24], primary);
-                        let mut req = request;
+                        if step == 0 {
+                            // A successful header without a full body cannot be copied back.
+                            let mut caller = std::vec![0xa5; size];
+                            assert_eq!(ask(info, &mut caller), (Some(0), ST_NOT_SUPPORTED));
+                            assert_eq!(caller, std::vec![0xa5; size]);
+                            assert_eq!(ga10x::get(gpu).unwrap().hwmon_therm_map().gpu_edge, Some(0));
+                        }
+                        let status_size = if size == r620::SIZE_620_THERMAL_CHANNEL_INFO {
+                            r620::SIZE_620_THERMAL_CHANNEL_STATUS
+                        } else {
+                            request.len()
+                        };
+                        let mut req = std::vec![0; status_size];
+                        assert!(ht::encode_thermal_channel_status_req(&mut req, 0));
                         assert_eq!(ask(status, &mut req), (Some(0), 0));
-                        assert_eq!(req, reading);
-                        // The host fixture omits the C adapter. Check the same
-                        // mirror inputs the route would publish after copyback.
-                        let map = ga10x::get(gpu).unwrap().hwmon_therm_map();
-                        let mut sample = ht::HwmonSample::default();
-                        let hit = ht::mirror_control_reply_with_channels(
-                            status, &req, map, None, &mut sample,
-                        );
-                        assert_eq!((hit, sample.valid_mask), (valid != 0, valid), "size {size}");
+                        assert_eq!(&req[..reading.len()], &reading);
+                        PUBLISHED_TEMPS.with(|temps| {
+                            let mut temps = temps.borrow_mut();
+                            if primary == 0 {
+                                assert_eq!(temps.as_slice(), &[(gpu, 42_000)]);
+                            } else {
+                                assert!(temps.is_empty());
+                            }
+                            temps.clear();
+                        });
                     }
                     // No reply to the final GET_INFO. A timeout supplies no new map.
                     let mut p = std::vec![0xff; size];
