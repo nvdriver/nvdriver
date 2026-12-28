@@ -3568,6 +3568,47 @@ mod tests {
     }
 
     #[test]
+    fn uvm_cpu_dma_ledger_compact_matches_drain_order() {
+        extern crate alloc;
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        // A second ledger gives the traversal order independently through pop_batch.
+        // Include collisions, holes, odd live counts and a destination with spare room.
+        for live in [0, 1, 3, 8, 31, 64] {
+            let mut ledger = UvmCpuDmaLedger::new();
+            let mut reference = UvmCpuDmaLedger::new();
+            let mut slots = Vec::new();
+            let mut original = Vec::new();
+            for i in 0..64usize {
+                let rec = UvmCpuDmaRecord {
+                    cpu_ptr: (1 + i / 2) << 12,
+                    page: 1 + i / 2,
+                    gpu_id: (i % 2) as u32,
+                    dev: 1 + i % 2,
+                    dma: (1 + i as u64) << 12,
+                };
+                test_push_uvm_dma_rec(&mut ledger, &mut slots, rec);
+                test_push_uvm_dma_rec(&mut reference, &mut original, rec);
+            }
+            for _ in live..64 {
+                assert_eq!(ledger.pop_any(&mut slots), reference.pop_any(&mut original));
+            }
+            let mut expected = vec![UvmCpuDmaRecord::default(); live];
+            assert_eq!(reference.pop_batch(&mut original, &mut expected), live);
+            let mut compacted = vec![UvmCpuDmaSlot::default(); live + 3];
+            assert_eq!(ledger.compact_into(&slots, &mut compacted), Some(live));
+            let (prefix, tail) = compacted.split_at(live);
+            for (slot, record) in prefix.iter().zip(expected.iter().rev()) {
+                assert_eq!(&slot.rec, record);
+                let found = ledger.find(prefix, record.cpu_ptr, record.gpu_id);
+                assert_eq!(found, Some(record.dma));
+            }
+            assert_eq!(tail, &[UvmCpuDmaSlot::default(); 3]);
+        }
+    }
+
+    #[test]
     fn uvm_cpu_dma_ledger_compact_is_transactional_and_preserves_chain_order() {
         extern crate alloc;
         use alloc::vec;
@@ -5928,9 +5969,9 @@ impl UvmCpuDmaLedger {
         {
             return None;
         }
-        // Pass 1 (read-only on `self`): validate every bucket chain and copy live entries
-        // into `new_slots` in original bucket/chain order.
-        let mut out_idx = 0usize;
+        // `rehash` prepends each slot to its chain. Copy backwards within the live
+        // prefix so that rehashing preserves chain order without a separate reversal.
+        let mut remaining = self.live_count;
         for bucket in 0..self.bucket_count {
             let mut steps = 0usize;
             let mut cur = Self::head(old_slots, bucket);
@@ -5942,40 +5983,29 @@ impl UvmCpuDmaLedger {
                 let idx = (cur - 1) as usize;
                 let slot = old_slots.get(idx).copied()?;
                 if slot.occupied {
-                    if out_idx >= self.live_count
-                        || Self::bucket_index(slot.rec.cpu_ptr, self.bucket_count) != bucket
-                    {
+                    remaining = remaining.checked_sub(1)?;
+                    if Self::bucket_index(slot.rec.cpu_ptr, self.bucket_count) != bucket {
                         return None;
                     }
-                    let dst = &mut new_slots[out_idx];
+                    let dst = &mut new_slots[remaining];
                     dst.rec.cpu_ptr = slot.rec.cpu_ptr;
                     dst.rec.page = slot.rec.page;
                     dst.rec.gpu_id = slot.rec.gpu_id;
                     dst.rec.dev = slot.rec.dev;
                     dst.rec.dma = slot.rec.dma;
                     dst.occupied = true;
-                    out_idx += 1;
                 }
                 cur = slot.next;
             }
         }
-        if out_idx != self.live_count {
+        if remaining != 0 {
             return None;
         }
-        // Pass 2 (infallible commit): `rehash` links each record in front of the ones before it,
-        // so reversing them first keeps every chain in its original order.
-        let live = &mut new_slots[..out_idx];
-        let (mut lo, mut hi) = (0, out_idx);
-        while lo + 1 < hi {
-            hi -= 1;
-            live.swap(lo, hi);
-            lo += 1;
-        }
-        self.rehash(live);
+        // Commit only after every old chain and the exact live count passed validation.
+        self.rehash(&mut new_slots[..self.live_count]);
         self.free_head = 0;
-        self.live_count = out_idx;
         self.clear_shrink_backoff();
-        Some(out_idx)
+        Some(self.live_count)
     }
 
     /// Resets the hash index and free list when the backing slot slab is freed.
