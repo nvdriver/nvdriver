@@ -143,7 +143,8 @@ class VideoCapsTests(unittest.TestCase):
               contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO())):
             os.open.side_effect = [10, 11]
             rc = probe.main(["--capture", "tu102"])
-            self.assertEqual(os.close.call_count, os.open.call_count)
+            expected = [mock.call(fd) for fd in (10, 11)[:os.open.call_count]]
+            self.assertCountEqual(os.close.call_args_list, expected)
         return rc, stdout.getvalue()
 
     def test_allocated_device_and_sanitized_output(self):
