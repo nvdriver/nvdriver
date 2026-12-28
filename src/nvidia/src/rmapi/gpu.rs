@@ -13880,6 +13880,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(entry) = self.classes.memory.find_mut(client, handle) else {
             return status::INVALID_OBJECT;
         };
+        // Only a registration owned by this object can be a duplicate (SD-273).
+        if entry.p2p != 0 && entry.p2p != object.handle {
+            return status::OBJECT_NOT_FOUND;
+        }
         // A spilled class 0x40 object is video memory to the client.
         if !matches!(
             entry.backing,
@@ -13897,7 +13901,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        if entry.p2p != 0 {
+        if entry.p2p == object.handle {
             return status::INSERT_DUPLICATE_NAME;
         }
         entry.p2p = object.handle;

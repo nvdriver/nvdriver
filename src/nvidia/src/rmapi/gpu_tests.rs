@@ -26813,15 +26813,22 @@ mod pr10_tests {
             block[0] = 1;
             let (rc, other) = alloc(&mut node, &who, cl, CLASS_DEVICE, &block);
             assert_eq!(rc, 0);
-            let mut make_p2p = |parent| {
-                let (rc, sub) = alloc(&mut node, &who, parent, CLASS_SUBDEVICE, &[0; 4]);
+            let mut make_p2p = |parent, instance: u32| {
+                let (rc, sub) = alloc(
+                    &mut node,
+                    &who,
+                    parent,
+                    CLASS_SUBDEVICE,
+                    &instance.to_le_bytes(),
+                );
                 assert_eq!(rc, 0);
                 let (rc, p2p) = alloc(&mut node, &who, sub, 0x503c, &1u32.to_le_bytes());
                 assert_eq!(rc, 0);
                 (sub, p2p)
             };
-            let (sub, p2p) = make_p2p(dev);
-            let (_, foreign) = make_p2p(other);
+            let (sub, p2p) = make_p2p(dev, 0);
+            let (_, sibling) = make_p2p(dev, 1);
+            let (_, foreign) = make_p2p(other, 0);
             let call = Call {
                 caller: who,
                 escape: escape::RM_CONTROL,
@@ -26876,6 +26883,13 @@ mod pr10_tests {
                 assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p, 0);
             }
             assert_eq!(register(&mut node, p2p, h, 0, PAGE, mem.size - PAGE), 0);
+            // A sibling subdevice shares the device handle, but not this registration.
+            for size in [0, PAGE] {
+                assert_eq!(
+                    register(&mut node, sibling, h, PAGE, size, 0),
+                    status::OBJECT_NOT_FOUND.0
+                );
+            }
             assert_eq!(
                 register(&mut node, p2p, h, PAGE, 0, 0),
                 status::INVALID_ARGUMENT.0
@@ -27149,7 +27163,11 @@ mod pr10_tests {
             status::NOT_SUPPORTED.0
         );
         assert_eq!(
-            p2p_control(&mut node, memory::CMD_P2P_UNREGISTER_VIDMEM, &mut unregister),
+            p2p_control(
+                &mut node,
+                memory::CMD_P2P_UNREGISTER_VIDMEM,
+                &mut unregister
+            ),
             status::OBJECT_NOT_FOUND.0
         );
         node.classes
