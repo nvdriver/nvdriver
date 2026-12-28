@@ -2581,18 +2581,6 @@ def _vmlinuz_release_from_header(hdr: bytes) -> Optional[str]:
     return text.split()[0] if text else None
 
 
-def _host_guest_kernel(kver: str, *, boot_dir: Path, usr_modules: Path, lib_modules: Path) -> Optional[Path]:
-    """The distribution's kernel image for `kver` under `/boot` or a modules tree, or None."""
-    for candidate in (
-        boot_dir / f"vmlinuz-{kver}",
-        usr_modules / kver / "vmlinuz",
-        lib_modules / kver / "vmlinuz",
-    ):
-        if candidate.is_file():
-            return candidate
-    return None
-
-
 def _open_staged_kernel(path: Path, kver: str) -> Optional[Tuple[BinaryIO, bytes]]:
     """Open `path` if it is a regular bzImage of release `kver`: (file, the bytes already read), else None."""
     try:
@@ -2631,7 +2619,12 @@ def stage_guest_kernel(
     `target/vm/vmlinuz` is used only when none of those exists and its bzImage release is `kver`; it is
     checked and copied through one open file, so replacing it in between changes nothing.
     """
-    host = _host_guest_kernel(kver, boot_dir=boot_dir, usr_modules=usr_modules, lib_modules=lib_modules)
+    candidates = (
+        boot_dir / f"vmlinuz-{kver}",
+        usr_modules / kver / "vmlinuz",
+        lib_modules / kver / "vmlinuz",
+    )
+    host = next((candidate for candidate in candidates if candidate.is_file()), None)
     if host is None:
         staged_path = staged if staged is not None else ROOT / "target/vm/vmlinuz"
         found = _open_staged_kernel(staged_path, kver)
@@ -2643,8 +2636,7 @@ def stage_guest_kernel(
                 shutil.copyfileobj(src, out)
             return staged_path
         raise FileNotFoundError(
-            f"no kernel image for kernel release {kver}: looked for {boot_dir / f'vmlinuz-{kver}'}, "
-            f"{usr_modules / kver / 'vmlinuz'}, {lib_modules / kver / 'vmlinuz'} "
+            f"no kernel image for kernel release {kver}: looked for {', '.join(map(str, candidates))} "
             f"and an image of that release at {staged_path}"
         )
     shutil.copyfile(host, dst)
