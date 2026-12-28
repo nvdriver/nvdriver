@@ -7381,6 +7381,10 @@ unsafe fn read_vbios_facts_with_pwr_devices(
                 *slot = decode_vbios_thermal_policy_for(facts.is_gv100(), true, try_rd);
             }
             facts.vbios_volt_pwm = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+            if facts.is_gm107() {
+                facts.vbios_gm107_gpc_volt =
+                    nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(true, try_rd);
+            }
             facts.vbios_volt3x_built =
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             facts.vbios_fan_cooler_built =
@@ -7479,6 +7483,18 @@ unsafe fn read_vbios_facts_with_pwr_devices(
                     facts.vbios_volt_pwm = acpi_volt.or_else(|| {
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd)
                     });
+                    if facts.is_gm107() {
+                        acpi_cache.clear_failed_page();
+                        let acpi_gpc_volt =
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(
+                                false,
+                                |addr| acpi_cache.read32_checked(addr, acpi_fetch),
+                            );
+                        acpi_cache.clear_failed_page();
+                        facts.vbios_gm107_gpc_volt = acpi_gpc_volt.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(true, try_rd)
+                        });
+                    }
                     let acpi_pwr =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_policy(|addr| {
                             acpi_cache.read32(addr, acpi_fetch)
@@ -7641,6 +7657,10 @@ unsafe fn read_vbios_facts_with_pwr_devices(
                 }
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+                if facts.is_gm107() {
+                    facts.vbios_gm107_gpc_volt =
+                        nv_rs_core::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag(true, try_rd);
+                }
                 facts.vbios_volt3x_built =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                 facts.vbios_fan_cooler_built =
@@ -8023,10 +8043,14 @@ pub(crate) unsafe fn update_live_telemetry(
             };
         }
         let cur_gpc_khz = if matches!(f.arch()[0], 0x110 | 0x120) {
-            let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
-                let mut v = 0;
-                (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
-            });
+            let gm107_volt = f.gpc_voltage_part();
+            let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(
+                |off| {
+                    let mut v = 0;
+                    (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
+                },
+                gm107_volt,
+            );
             if let Some(khz) = clocks.gpc_khz {
                 f.live_gpc_khz = khz;
             }
