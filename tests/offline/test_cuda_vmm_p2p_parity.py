@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Offline CPU-stub tests for tools/cuda_vmm_p2p_parity.c."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ SOURCE = ROOT / "tools" / "cuda_vmm_p2p_parity.c"
 STUB_C = r"""
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +42,16 @@ typedef struct {
     struct { unsigned char compressionType; unsigned char gpuDirectRDMACapable; unsigned short usage; unsigned char reserved[4]; } allocFlags;
 } CUmemAllocationProp_local;
 typedef struct { CUmemLocation_local location; unsigned long long flags; } CUmemAccessDesc_local;
+
+extern int __real_close(int fd);
+int __wrap_close(int fd) {
+    int rc = __real_close(fd);
+    if (getenv("FAIL_CLOSE")) {
+        errno = EIO;
+        return -1;
+    }
+    return rc;
+}
 
 extern void *__real_dlopen(const char *filename, int flags);
 void *__wrap_dlopen(const char *filename, int flags) {
@@ -304,8 +316,7 @@ CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream s) {
 }
 CUresult cuStreamCreate(CUstream *s, unsigned int flags) {
     (void)flags;
-    static int sid = 0;
-    *s = (CUstream)(uintptr_t)(0x400 + (++sid));
+    *s = g_cur_ctx;
     return 0;
 }
 CUresult cuStreamDestroy_v2(CUstream s) {
@@ -316,12 +327,17 @@ CUresult cuStreamDestroy_v2(CUstream s) {
     return 0;
 }
 CUresult cuStreamSynchronize(CUstream s) {
-    if (g_last_ctx_failed) g_bad_op_after_ctx_fail++;
-    if (s == (CUstream)(uintptr_t)0x402) {
+    if (g_last_ctx_failed || s != g_cur_ctx) {
+        g_bad_op_after_ctx_fail++;
+        return 201;
+    }
+    if (s == (CUstream)(uintptr_t)0x101) {
         static int s1_calls = 0;
         s1_calls++;
         int fail = env_int("FAIL_STREAM1_SYNC_ONCE");
         if (fail && s1_calls == 1) return fail;
+        if (s1_calls <= env_int("FAIL_STREAM1_SYNC_N")) return 700;
+        if (g_stream_destroys) g_bad_op_after_ctx_fail++;
         g_stream1_synced = 1;
     }
     return 0;
@@ -421,6 +437,7 @@ def _build_probe(tmpdir: Path) -> Path:
             "-Werror",
             "-rdynamic",
             "-Wl,--wrap=dlopen",
+            "-Wl,--wrap=close",
             "-I",
             str(ROOT / "tools"),
             str(SOURCE),
@@ -517,6 +534,29 @@ class CudaVmmP2pParityTests(unittest.TestCase):
                 self.assertTrue(check_fn(report), report)
                 c = self._counters(res.stderr)
                 self.assertEqual(c["ctx_destroys"], 2)
+
+    def test_close_failure_still_releases_export(self):
+        res, report = self._run_probe({"FAIL_CLOSE": "1"})
+        self.assertEqual(res.returncode, 1)
+        self.assertFalse(report["vmm_ipc_fd_ok"])
+        self.assertEqual(report["vmm_ipc_fd_rcs"]["teardown"], -errno.EIO)
+        self.assertEqual(self._counters(res.stderr)["releases"], 4)
+
+    def test_pool_retries_drain_before_destroying_streams(self):
+        res, report = self._run_probe({
+            "FAIL_EV1_RECORD": "700",
+            "FAIL_STREAM1_SYNC_ONCE": "719",
+            "FAIL_STREAM1_SYNC_N": "3",
+        })
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(report["pool_rcs"]["sync1"], 719)
+        self.assertEqual(report["pool_rcs"]["sync0"], 0)
+        self.assertEqual(report["pool_rcs"]["teardown"], 0)
+        c = self._counters(res.stderr)
+        self.assertEqual(c["bad_after_ctx"], 0)
+        self.assertEqual(c["sync1_before_free"], 1)
+        self.assertEqual(c["pool_frees"], 1)
+        self.assertEqual(c["streams"], 2)
 
     def test_pool_ev1_record_failure_drains_stream1_before_freeing_d_pool(self):
         res, report = self._run_probe({"FAIL_EV1_RECORD": "700"})

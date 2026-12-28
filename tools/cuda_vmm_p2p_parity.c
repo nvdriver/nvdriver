@@ -8,6 +8,7 @@
  * Run:   target/hardware-hello/cuda-vmm-p2p-parity
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -154,6 +155,14 @@ static void record_first_rc(CUresult *dst, CUresult rc) {
     if (rc != 0 && *dst == 0) {
         *dst = rc;
     }
+}
+
+static int drain_stream(CUcontext ctx, CUstream stream, CUresult (*select_ctx)(CUcontext),
+                        CUresult (*sync)(CUstream), CUresult *first_rc) {
+    CUresult rc = select_ctx(ctx);
+    if (rc == 0) rc = sync(stream);
+    record_first_rc(first_rc, rc);
+    return rc == 0;
 }
 
 #define LOAD_SYM(handle, name, ret, args) \
@@ -541,7 +550,9 @@ int main(int argc, char **argv) {
             if (r2 == 0) record_first_rc(&rc_fd_teardown, p_cuMemAddressFree(va_imp, chunk_size));
             record_first_rc(&rc_fd_teardown, p_cuMemRelease(h_imp));
         }
-        if (share_fd >= 0) close(share_fd);
+        if (share_fd >= 0 && close(share_fd) != 0) {
+            record_first_rc(&rc_fd_teardown, -errno);
+        }
         if (rc_fd_create == 0) record_first_rc(&rc_fd_teardown, p_cuMemRelease(h_exp));
         if (rc_fd_teardown != 0) vmm_ipc_fd_ok = 0;
     }
@@ -630,16 +641,10 @@ int main(int argc, char **argv) {
                     gpu1_launched = (rc_pool_launch1 == 0);
                     CUresult rc_ev1 = gpu1_launched ? p_cuEventRecord(ev1, stream1) : -1;
 
-                    int sync1_attempted = 0;
-                    CUresult rc_pool_sync1_first_err = 0;
-
-                    /* If GPU1 launched work but ev1 recording failed, drain stream1 on ctx1
-                     * before queuing cuMemFreeAsync(d_pool, stream0). */
+                    rc_pool_sync1 = 0;
                     if (gpu1_launched && rc_ev1 != 0) {
-                        sync1_attempted = 1;
-                        CUresult s1_rc = p_cuStreamSynchronize(stream1);
-                        if (s1_rc == 0) stream1_synced = 1;
-                        else record_first_rc(&rc_pool_sync1_first_err, s1_rc);
+                        stream1_synced = drain_stream(ctx1, stream1, p_cuCtxSetCurrent,
+                                                      p_cuStreamSynchronize, &rc_pool_sync1);
                     }
 
                     uint32_t *h_out = (uint32_t *)malloc(pool_bytes);
@@ -650,16 +655,9 @@ int main(int argc, char **argv) {
                         rc_wait1 = p_cuStreamWaitEvent(stream0, ev1, 0);
                     }
                     if (gpu1_launched && !stream1_synced && (rc_ev1 != 0 || rc_wait1 != 0)) {
-                        sync1_attempted = 1;
-                        CUresult s1_rc = p_cuCtxSetCurrent(ctx1);
-                        if (s1_rc == 0) {
-                            s1_rc = p_cuStreamSynchronize(stream1);
-                        }
-                        if (s1_rc == 0) stream1_synced = 1;
-                        else record_first_rc(&rc_pool_sync1_first_err, s1_rc);
-                        if (stream1_synced) {
-                            rc_ctx0 = p_cuCtxSetCurrent(ctx0);
-                        }
+                        stream1_synced = drain_stream(ctx1, stream1, p_cuCtxSetCurrent,
+                                                      p_cuStreamSynchronize, &rc_pool_sync1);
+                        rc_ctx0 = p_cuCtxSetCurrent(ctx0);
                     }
                     if (rc_ctx0 == 0) {
                         if (h_out && h_exp && rc_wait1 == 0 && rc_ev1 == 0) {
@@ -673,16 +671,8 @@ int main(int argc, char **argv) {
                         rc_pool_sync0 = p_cuStreamSynchronize(stream0);
                     }
                     if (!stream1_synced) {
-                        sync1_attempted = 1;
-                        CUresult s1_rc = p_cuCtxSetCurrent(ctx1);
-                        if (s1_rc == 0) {
-                            s1_rc = p_cuStreamSynchronize(stream1);
-                        }
-                        if (s1_rc == 0) stream1_synced = 1;
-                        else record_first_rc(&rc_pool_sync1_first_err, s1_rc);
-                    }
-                    if (sync1_attempted) {
-                        rc_pool_sync1 = rc_pool_sync1_first_err;
+                        stream1_synced = drain_stream(ctx1, stream1, p_cuCtxSetCurrent,
+                                                      p_cuStreamSynchronize, &rc_pool_sync1);
                     }
 
                     if (h_out && h_exp &&
@@ -707,6 +697,10 @@ int main(int argc, char **argv) {
                 }
             }
 
+            if (gpu1_launched && !stream1_synced) {
+                stream1_synced = drain_stream(ctx1, stream1, p_cuCtxSetCurrent,
+                                              p_cuStreamSynchronize, &rc_pool_teardown);
+            }
             if (ev0 || stream0 || (d_pool && !d_pool_free_attempted)) {
                 CUresult tr = p_cuCtxSetCurrent(ctx0);
                 record_first_rc(&rc_pool_teardown, tr);
