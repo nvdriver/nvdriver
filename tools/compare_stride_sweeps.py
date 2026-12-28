@@ -46,8 +46,11 @@ def load(path):
     repetitions = None
     seen = {}
     with open(path, newline="") as stream:
-        lines = stream.read().splitlines()
+        lines = [line.rstrip("\r\n") for line in stream]
     for line in lines:
+        if line.startswith("# label="):
+            header.setdefault("label", line[8:])
+            continue
         if line.startswith("# gpu="):      # the GPU name has spaces
             header.setdefault("gpu", line[6:].split(" compute_capability=")[0])
         if line.startswith("# "):
