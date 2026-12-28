@@ -399,15 +399,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_inforom_remove(gpu_id: u32, function: u
 pub(super) enum PascalRiLocate {
     /// A `0x70` `"ISBN"`/`"RI"` InfoROM partition was located.
     Found(nv_rs_core::gpu::inforom_locate::Location),
-    /// The GPU passed `admits_mount` before and after the walk, the zero-based PCI Expansion ROM
-    /// / `NPDE` descriptor chain had nonzero 512-byte-aligned non-overlapping in-bounds extents
-    /// up to its last image, every `0x70` image passed full 8-bit checksum validation (no NPDE
-    /// bit-2 checksum skip), and two full `locate` passes plus direct `"ISBN"` + partition-tag
-    /// reads confirmed no `'R' 'I'` InfoROM partition exists.
+    /// The GPU passed `admits_mount` before and after the walk, every descriptor in the
+    /// zero-based PCI Expansion ROM / `NPDE` chain had nonzero 512-byte-aligned non-overlapping
+    /// in-bounds extents, in-extent PCI/NPDE metadata, and verified full 8-bit checksums, and
+    /// two full `locate` passes plus direct `"ISBN"` + partition-tag reads confirmed no `'R' 'I'`
+    /// InfoROM partition exists.
     ConfirmedAbsent,
-    /// Non-Pascal, lost/faulted GPU identity, unreadable/unmapped PROM, bad ROM checksum,
-    /// skipped `0x70` checksum, zero-length/malformed descriptor chain, non-zero-based `NVGI`
-    /// view, failed DCB gate (when requested), or unstable `0x70` partition record.
+    /// Non-Pascal, lost/faulted GPU identity, unreadable/unmapped PROM, bad or skipped image
+    /// checksum, out-of-extent PCI/NPDE metadata, zero-length/malformed descriptor chain,
+    /// non-zero-based `NVGI` view, failed DCB gate (when requested), or unstable `0x70` record.
     Refused,
 }
 
@@ -416,8 +416,9 @@ pub(super) enum PascalRiLocate {
 /// When `require_dcb_gate` is `true` (`mount_ri_block_fs`), enforces the stock DCB >= `0x40`
 /// SPI-setup threshold before locating and preserves stock's descriptor walk directly. When
 /// `false` (proving InfoROM absence for PMU I2C VRAM carving, #3753), additionally requires
-/// nonzero valid extents, verified 8-bit checksums on every `0x70` image, and stable non-`RI`
-/// / non-all-ones `0x70` partition tags across two full locate passes.
+/// nonzero valid extents, in-extent PCI/NPDE metadata, verified 8-bit checksums on every
+/// discovered image (refusing checksum-skipped images such as `code_type == 3` or NPDE bit 2),
+/// and stable non-`RI` / non-all-ones `0x70` partition tags across two full locate passes.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock` (serializing `RI_INFOROM_DESCRIPTORS`) and passes a live PCI
@@ -470,9 +471,9 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
     // SAFETY: runs only from activation under the RM API lock, which serialises every
     // use of this scratch descriptor table.
     let descriptors = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS) };
-    let mut checksummed_mask = 0u64;
+    let mut audit = nv_rs_core::gpu::rom_prom::DescriptorAudit::default();
     if reader
-        .descriptors_into_with_checksum_mask(descriptors, Some(&mut checksummed_mask))
+        .descriptors_into_with_audit(descriptors, Some(&mut audit))
         .is_err()
     {
         return PascalRiLocate::Refused;
@@ -503,11 +504,11 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
     let outcome = match location {
         Ok(Some(location)) => PascalRiLocate::Found(location),
         Ok(None) => {
-            // Confirm absence only when every descriptor has nonzero 512-byte-aligned size and
-            // non-overlapping in-bounds extent, every `0x70` image passed full checksum
-            // validation (rejecting NPDE bit-2 skipped checksums), and a second full `locate`
-            // pass plus direct `"ISBN"` + partition-tag reads agree (guarding against transient
-            // all-ones PROM reads hiding an `RI` record).
+            // Confirm absence only when every descriptor has nonzero 512-byte-aligned size,
+            // non-overlapping in-bounds extent, in-extent PCI/NPDE metadata, and verified full
+            // 8-bit checksum validation (refusing checksum-skipped images such as code_type 3
+            // or NPDE bit 2), and a second full `locate` pass plus direct `"ISBN"` +
+            // partition-tag reads agree (guarding against transient all-ones PROM reads).
             let mut valid_chain = true;
             let mut prev_end = 0u32;
             let mut kinds = [0u16; 8];
@@ -522,6 +523,8 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
                     || d.relative_offset < prev_end
                     || (end as usize) > selection.max_bytes()
                     || d.extension_offset >= d.bytes
+                    || !audit.metadata_in_extent(i)
+                    || !audit.entry_checksummed(i)
                 {
                     valid_chain = false;
                     break;
@@ -532,11 +535,7 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
                         valid_chain = false;
                         break;
                     };
-                    let entry_checksummed =
-                        i < 64 && (checksummed_mask & (1u64 << i)) != 0;
-                    if !entry_checksummed
-                        || rec.checked_add(12).is_none_or(|r_end| r_end > end)
-                    {
+                    if rec.checked_add(12).is_none_or(|r_end| r_end > end) {
                         valid_chain = false;
                         break;
                     }

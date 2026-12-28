@@ -507,6 +507,7 @@ impl GpuTable {
         let dst = &mut self.pbl_entries[slot];
         dst.status = entries.status;
         dst.confirmed_absent = entries.confirmed_absent;
+        dst.carve_unverified = entries.carve_unverified;
         dst.count = entries.count;
         let mut i = 0usize;
         while i < INFOROM_PBL_MAX_ENTRIES {

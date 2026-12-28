@@ -25,6 +25,27 @@ impl From<SafetyError> for Error {
         }
     }
 }
+/// Per-entry integrity audit collected alongside [`Reader::descriptors_into_with_audit`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DescriptorAudit {
+    /// Bit `i` is set iff entry `i` passed full 8-bit image checksum validation (`code_type != 3`,
+    /// NPDE bit 2 clear, non-overlapped, `blocks > 0 && blocks == next_blocks`).
+    pub checksummed_mask: u64,
+    /// Bit `i` is set iff entry `i`'s PCI header (`PCIR`/`NPDS`/`RGIS`, length >= 0x18) and any
+    /// active `NPDE` extension lie completely within `[offset, offset + next_blocks * 512)`.
+    pub metadata_in_extent_mask: u64,
+}
+
+impl DescriptorAudit {
+    pub const fn entry_checksummed(self, index: usize) -> bool {
+        index < 64 && (self.checksummed_mask & (1u64 << index)) != 0
+    }
+
+    pub const fn metadata_in_extent(self, index: usize) -> bool {
+        index < 64 && (self.metadata_in_extent_mask & (1u64 << index)) != 0
+    }
+}
+
 /// The actual selected GPIO+198 must exist; on every admitted chip it is
 /// callback057325, which is true.
 /// No reader is constructible without an admitted physical PROM selection.
@@ -77,13 +98,19 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     pub fn copy_base(&mut self) -> Result<Option<u32>, Error> {
         Ok(rom_descriptors::signed_base(true, &mut self.accessor())?.ok())
     }
-    fn npde(&mut self, header: u32, blocks: u32, mut last: u8) -> Result<(u32, u8, u8), Error> {
-        let relative = self.read(add(header, 0xa)?, 2)?;
-        let extension = add(add(header, relative)?, 0xf)? & !0xf;
+    fn npde(
+        &mut self,
+        header: u32,
+        blocks: u32,
+        mut last: u8,
+    ) -> Result<(u32, u8, u8, u32, Option<u32>), Error> {
+        let pcir_len = self.read(add(header, 0xa)?, 2)?;
+        let extension = add(add(header, pcir_len)?, 0xf)? & !0xf;
+        let pcir_end = header.checked_add(pcir_len);
         if self.read(extension, 4)? != 0x4544504e
             || ![0x100, 0x101].contains(&self.read(add(extension, 4)?, 2)?)
         {
-            return Ok((blocks, last, 0));
+            return Ok((blocks, last, 0, pcir_len, pcir_end));
         }
         let length = self.read(add(extension, 6)?, 2)?;
         let next = self.read(add(extension, 8)?, 2)?;
@@ -98,7 +125,14 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 flags = self.read(add(extension, 0xb)?, 1)? as u8
             }
         }
-        Ok((next, last, flags))
+        let meta_end = if length < 0xa {
+            None
+        } else {
+            pcir_end
+                .zip(extension.checked_add(length))
+                .map(|(pe, ne)| pe.max(ne))
+        };
+        Ok((next, last, flags, pcir_len, meta_end))
     }
     /// Fresh list only. Caller must implement existing-list/GPU921 bypass
     /// before calling. Selected VBIOS168=060195 is false on this binding.
@@ -114,20 +148,19 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
         &mut self,
         result: &mut Descriptors<N>,
     ) -> Result<(), Error> {
-        self.descriptors_into_with_checksum_mask(result, None)
+        self.descriptors_into_with_audit(result, None)
     }
 
-    /// Like [`Self::descriptors_into`], optionally recording a bitmask of entries (`1 << i`)
-    /// that passed full 8-bit image checksum validation (excluding `code_type == 3`, NPDE
-    /// bit-2 skip-checksum, zero-length, and overlapped images).
-    pub fn descriptors_into_with_checksum_mask<const N: usize>(
+    /// Like [`Self::descriptors_into`], optionally recording per-entry checksum and
+    /// PCI/NPDE metadata-extent audit masks without altering [`Descriptors`] or stock reads.
+    pub fn descriptors_into_with_audit<const N: usize>(
         &mut self,
         result: &mut Descriptors<N>,
-        mut checksummed_mask: Option<&mut u64>,
+        mut audit: Option<&mut DescriptorAudit>,
     ) -> Result<(), Error> {
         result.count = 0;
-        if let Some(mask) = checksummed_mask.as_deref_mut() {
-            *mask = 0;
+        if let Some(a) = audit.as_deref_mut() {
+            *a = DescriptorAudit::default();
         }
         let signed = rom_descriptors::signed_base(true, &mut self.accessor())?;
         let base = match signed {
@@ -154,7 +187,8 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
         loop {
             let blocks = self.read(add(header, 0x10)?, 2)?;
             let last = (self.read(add(header, 0x15)?, 1)? >> 7) as u8;
-            let (next_blocks, last, npde_flags) = self.npde(header, blocks, last)?;
+            let (next_blocks, last, npde_flags, pcir_len, meta_end) =
+                self.npde(header, blocks, last)?;
             let code_type = self.read(add(header, 0x14)?, 1)? as u8;
             let mut entry_checksummed = false;
             if code_type != 3 && npde_flags & 4 == 0 && checksummed_end <= offset {
@@ -195,11 +229,25 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 extension_offset: extension,
                 code_type,
             };
-            if entry_checksummed
-                && result.count < 64
-                && let Some(mask) = checksummed_mask.as_deref_mut()
+            if result.count < 64
+                && let Some(a) = audit.as_deref_mut()
             {
-                *mask |= 1u64 << result.count;
+                let bit = 1u64 << result.count;
+                if entry_checksummed {
+                    a.checksummed_mask |= bit;
+                }
+                let img_end = next_blocks
+                    .checked_mul(512)
+                    .and_then(|bytes| offset.checked_add(bytes));
+                let meta_ok = relative >= 0x1a
+                    && pcir_len >= 0x18
+                    && blocks > 0
+                    && next_blocks > 0
+                    && header >= offset
+                    && meta_end.zip(img_end).is_some_and(|(m, e)| m <= e);
+                if meta_ok {
+                    a.metadata_in_extent_mask |= bit;
+                }
             }
             result.count += 1;
             if last != 0 {

@@ -360,6 +360,11 @@ impl Default for InfoRomScanScratch {
     }
 }
 
+/// Returns whether `w0` starts with the PCI Expansion ROM signature (`0x55 0xaa`).
+pub(crate) const fn has_pci_rom_signature(w0: u32) -> bool {
+    (w0 & 0xffff) == 0xaa55
+}
+
 enum FlatDirLookup {
     Found(usize, usize),
     NotPresent,
@@ -371,25 +376,35 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
     regs: &mut R,
     hdr_buf: &mut [u8; 256],
 ) -> FlatDirLookup {
+    let Ok(first_w0) = regs.read32(NV_PROM_DATA_BASE as u32) else {
+        return FlatDirLookup::Failed;
+    };
+    let saw_pci_rom = has_pci_rom_signature(first_w0);
     let mut saw_dir_sig = false;
     let mut off = 0usize;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
-        let Ok(w0) = regs.read32((NV_PROM_DATA_BASE + off) as u32) else {
-            return FlatDirLookup::Failed;
+        let w0 = if off == 0 {
+            first_w0
+        } else {
+            let Ok(v) = regs.read32((NV_PROM_DATA_BASE + off) as u32) else {
+                return FlatDirLookup::Failed;
+            };
+            v
         };
         let sig = w0 & 0x00ff_ffff;
         if sig == 0x004d_4f52 {
             saw_dir_sig = true;
-            if let Ok(w1) = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32) {
-                let sz = ((w1 >> 8) & 0xffff) as usize;
-                if sz >= 16
-                    && sz <= hdr_buf.len()
-                    && off + sz <= NV_PROM_WINDOW_BYTES
-                    && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
-                    && inforom_verify_checksum(&hdr_buf[..sz])
-                {
-                    return FlatDirLookup::Found(off, sz);
-                }
+            let Ok(w1) = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32) else {
+                return FlatDirLookup::Failed;
+            };
+            let sz = ((w1 >> 8) & 0xffff) as usize;
+            if sz >= 16
+                && sz <= hdr_buf.len()
+                && off + sz <= NV_PROM_WINDOW_BYTES
+                && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
+                && inforom_verify_checksum(&hdr_buf[..sz])
+            {
+                return FlatDirLookup::Found(off, sz);
             }
         } else if sig == 0x0052_4652 || sig == 0x0058_4f52 {
             // Alternate InfoROM root directory tags (`RFR`, `ROX`): keep scanning for `ROM`,
@@ -398,10 +413,12 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
         }
         off += 256;
     }
-    if saw_dir_sig {
-        FlatDirLookup::Failed
-    } else {
-        FlatDirLookup::NotPresent
+    if saw_dir_sig || !saw_pci_rom {
+        return FlatDirLookup::Failed;
+    }
+    match regs.read32(NV_PROM_DATA_BASE as u32) {
+        Ok(end_w0) if has_pci_rom_signature(end_w0) => FlatDirLookup::NotPresent,
+        _ => FlatDirLookup::Failed,
     }
 }
 

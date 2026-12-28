@@ -1459,6 +1459,10 @@ pub struct PblEntries {
     /// Always `false` before scanning, on GPU-loss/PROM/checksum failures, or when an
     /// InfoROM partition or `PBL` object is present.
     pub confirmed_absent: bool,
+    /// `true` when this list was recovered via fallback from an older JFFS `PBL` copy after
+    /// skipping a corrupt current `PBL` block: still applied for VRAM page retirement, but not
+    /// trusted to authorize PMU I2C top-VRAM carving.
+    pub carve_unverified: bool,
     /// Number of valid entries in each array (stock's `validEntries`).
     pub count: usize,
     /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
@@ -1479,6 +1483,7 @@ impl PblEntries {
     pub const EMPTY: Self = Self {
         status: Self::NOT_READ,
         confirmed_absent: false,
+        carve_unverified: false,
         count: 0,
         ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
         ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
@@ -1494,14 +1499,15 @@ impl PblEntries {
     pub fn clear(&mut self) {
         self.status = Self::NOT_READ;
         self.confirmed_absent = false;
+        self.carve_unverified = false;
         self.count = 0;
     }
-    /// True when retired-page state is verified safe for VRAM carving: either a valid `PBL`
-    /// object was parsed (`status == OK`), or stock's VBIOS PCI Expansion ROM / `ISBN` `RI`
-    /// locate contract positively confirmed no InfoROM partition exists (`confirmed_absent`
-    /// with `count == 0`).
+    /// True when retired-page state is verified safe for VRAM carving: either a clean
+    /// (non-fallback) `PBL` object was parsed (`status == OK && !carve_unverified`), or stock's
+    /// VBIOS PCI Expansion ROM / `ISBN` `RI` locate contract plus both raw readers positively
+    /// confirmed no InfoROM partition exists (`confirmed_absent` with `count == 0`).
     pub const fn is_carve_verified(&self) -> bool {
-        self.status.0 == NvStatus::OK.0
+        (!self.carve_unverified && self.status.0 == NvStatus::OK.0)
             || (self.status.0 == Self::NOT_READ.0 && self.count == 0 && self.confirmed_absent)
     }
 }
@@ -1598,6 +1604,7 @@ pub fn parse_inforom_pbl_entries_with_checksum(
     out.count = valid;
     out.status = NvStatus::OK;
     out.confirmed_absent = false;
+    out.carve_unverified = false;
     Ok((header, valid))
 }
 
