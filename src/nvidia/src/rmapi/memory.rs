@@ -3266,12 +3266,6 @@ pub trait OsMemory {
     }
     /// Hardware: the end of a BAR0 register-window mapping.
     fn unmap_register(&mut self, _gpu: u32, _address: u64) {}
-    /// Returns `true` when [`Self::kernel_write`] already performs bounded timed retries on
-    /// `BUSY_RETRY` (as in production `KernelOs`), so callers make a single attempt instead of
-    /// multiplying retry loops while holding the RMAPI node mutex.
-    fn kernel_write_retries_busy(&self) -> bool {
-        false
-    }
     /// Stores `bytes` at byte `offset` of a page allocation through its kernel mapping
     /// (`memdescGetKernelMapping`, else `memmgrMemBeginTransfer`/`EndTransfer`): how the
     /// channel code writes a notification record into a client's notifier (0xc36f0108,
@@ -5121,6 +5115,16 @@ impl<A: RmAlloc> Table<A> {
         }
         self.video_use[slot] = 1;
         self.touch_video(slot);
+    }
+
+    /// The memory of `backing` stays where it is from now on: page table entries point to it that have no record.
+    /// `pin_export` has already ended its return to video memory.
+    pub(super) fn keep_in_place(&mut self, gpu: u32, backing: Backing) {
+        for (object, stamp) in self.objects.iter().zip(self.video_use.iter_mut()) {
+            if object.is_some_and(|o| backing_shares_resource(o.gpu, o.backing, gpu, backing)) {
+                *stamp = 0;
+            }
+        }
     }
 
     fn forget_promotion(&mut self, matches: impl Fn(usize, OsToken) -> bool) {

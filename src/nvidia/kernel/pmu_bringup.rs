@@ -1871,9 +1871,90 @@ impl Between for Level<'_> {
             .and_then(|fixed| fixed.software.skip_reset.ok())
             .map(|value| value.is_some_and(|value| value != 0));
     }
+
+    fn defer_fifo_unload(&self) -> bool {
+        self.runtime_retirement
+            .is_some_and(RuntimeRetirement::retains_hardware)
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    fn record_deferred_fifo_unload(&mut self, unload: crate::fifo_bringup::DeferredFifoUnload) {
+        if let Some(retirement) = self.runtime_retirement {
+            // SAFETY: `retirement.slot` owns the deferred `RuntimeHoldState` in `LIVE_ENGINES`.
+            unsafe {
+                crate::rmapi_node::set_runtime_deferred_fifo_unload(retirement.slot, unload);
+            }
+        }
+    }
+}
+
+/// Executes Graphics PostUnload `_nv033666rm` (`gr_fecs_start::post_unload`) over
+/// any `RegisterIo` implementation, shared by normal teardown (`Level::post_unload`)
+/// and deferred runtime recovery (`bar1_bringup::retire_engine_and_bar2`).
+pub(crate) fn run_post_unload_on_io<R: RegisterIo>(
+    io: &mut R,
+    pci: *mut core::ffi::c_void,
+    skip_reset: bool,
+) -> Result<(), i32> {
+    struct Post<'a, R>(&'a mut R);
+    impl<R: RegisterIo> RegisterIo for Post<'_, R> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            RegisterIo::read32(self.0, offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            RegisterIo::write32(self.0, offset, value)
+        }
+    }
+    impl<R: RegisterIo> fecs::PostUnloadIo for Post<'_, R> {
+        fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
+            // SAFETY: scalar microsecond delay helper with no aliasing invariants.
+            unsafe { nv_rs_os_busy_us(microseconds) };
+            Ok(())
+        }
+    }
+    let notes = Notes(pci);
+    let status = fecs::post_unload(&mut Post(io), skip_reset);
+    notes.note(NOTE_POST_UNLOAD, status_code(status));
+    if status == Ok(NvStatus::OK) {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+/// Runs Graphics PostUnload `_nv033666rm` over a live `pci` handle during deferred
+/// runtime recovery once engine retirement (including IRQ quiescence) succeeds.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn run_post_unload_on_pci(
+    pci: *mut core::ffi::c_void,
+    skip_reset: bool,
+) -> Result<(), i32> {
+    if pci.is_null() {
+        return Err(-19);
+    }
+    if crate::rmapi_engine::pci_is_removed(pci) {
+        return Ok(());
+    }
+    let mut io = crate::rmapi_engine::PciCheckedIo(pci);
+    match run_post_unload_on_io(&mut io, pci, skip_reset) {
+        Ok(()) => Ok(()),
+        Err(_) if crate::rmapi_engine::pci_is_removed(pci) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 impl Level<'_> {
+    /// Returns `Some(skip_reset)` when Graphics PostUnload must run once deferred
+    /// engine retirement succeeds.
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn deferred_post_unload_skip_reset(&self) -> Option<bool> {
+        if self.falcons_started {
+            self.skip_reset
+        } else {
+            None
+        }
+    }
+
     /// Graphics PostUnload `_nv033666rm` (core `gr_fecs_start::post_unload`),
     /// after the host unload: Graphics is disabled in PMC, which stops FECS
     /// and GPCCS whatever the level's PMC restore finds to restore. Only
@@ -1882,24 +1963,8 @@ impl Level<'_> {
         let (true, Some(skip)) = (self.falcons_started, self.skip_reset) else {
             return;
         };
-        struct Post<'a>(&'a mut LockedGpuRegisters);
-        impl RegisterIo for Post<'_> {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                RegisterIo::read32(self.0, offset)
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                RegisterIo::write32(self.0, offset, value)
-            }
-        }
-        impl fecs::PostUnloadIo for Post<'_> {
-            fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
-                unsafe { nv_rs_os_busy_us(microseconds) };
-                Ok(())
-            }
-        }
-        let notes = Notes(guard.pci_token());
-        let status = fecs::post_unload(&mut Post(guard), skip);
-        notes.note(NOTE_POST_UNLOAD, status_code(status));
+        let pci = guard.pci_token();
+        let _ = run_post_unload_on_io(guard, pci, skip);
     }
 }
 
@@ -2257,13 +2322,28 @@ mod retirement_tests {
         assert!(matches!(level_status(STEPS_ALL, Ok(())), (Ok(()), None)));
         let error = -16;
         for (startup, expected) in [(Ok(()), Err(-16)), (Err(-19), Err(-19))] {
-            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error, slot: 0 }));
+            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup,
+                error,
+                slot: 0,
+                engine_retired: false,
+            }));
             let (result, runtime_retirement) = level_status(STEPS_ALL, runtime_hold);
 
             assert_eq!(result, expected);
-            assert_eq!(runtime_retirement.unwrap().error, error);
-            assert_eq!(bar1_diagnostic_status(Ok(()), Err(runtime_retirement.unwrap().error)), Err(error));
+            let retirement = runtime_retirement.unwrap();
+            assert_eq!(retirement.error, error);
+            assert!(retirement.retains_hardware());
+            assert_eq!(bar1_diagnostic_status(Ok(()), Err(retirement.error)), Err(error));
         }
+
+        let retired = RuntimeRetirement {
+            startup: Ok(()),
+            error,
+            slot: 0,
+            engine_retired: true,
+        };
+        assert!(!retired.retains_hardware());
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -3201,7 +3281,7 @@ fn run_runtime_engines(
                                 let hbm_ecc =
                                     // SAFETY: startup has seeded the separate history for this hold.
                                     unsafe { (*io.parts.persist.as_ptr()).hbm_ecc.assume_init_mut() };
-                                let mut on_tick = |regs: &mut LockedGpuRegisters| {
+                                let mut on_tick = |regs: &mut LockedGpuRegisters, tick_aux: &mut TickAux| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -3462,6 +3542,7 @@ fn run_runtime_engines(
                                                     nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                         tick_aux.wake_fallback_cap,
                                                     ),
+                                                    false,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
@@ -4750,16 +4831,22 @@ fn run_runtime_engines(
                                         } else {
                                             u16::MAX
                                         };
+                                        let now_ns = crate::clock::LinuxClock.monotonic_ns();
                                         crate::rmapi_node::add_live_power_cap_time(
                                             this_gpu_id,
                                             tick_aux.power_cap_gov.count_capped_ns(
-                                                crate::clock::LinuxClock.monotonic_ns(),
+                                                now_ns,
                                                 live_gpc,
                                                 power_cap,
                                                 reasons,
                                                 hw_power_mw.is_some(),
                                                 vbios_vf.map_or(0, |vf| vf.rated_gpc_mhz),
                                             ),
+                                        );
+                                        // Integrate board energy from worker power readings (stock divergence SD-3278).
+                                        crate::rmapi_node::add_live_energy_mj(
+                                            this_gpu_id,
+                                            tick_aux.energy.record(now_ns, hw_power_mw),
                                         );
                                         crate::rmapi_node::set_live_clock_state(
                                             this_gpu_id,
@@ -4922,6 +5009,7 @@ fn run_runtime_engines(
                                                     nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
                                                         tick_aux.wake_fallback_cap,
                                                     ),
+                                                    false,
                                                     |us| unsafe { nv_rs_os_busy_us(us) },
                                                 ) {
                                                     nv_rs_core::gpu::gv100_p0_boost::P0BoostStatus::Boosted {
@@ -5099,6 +5187,11 @@ fn run_runtime_engines(
                                     runtime_result,
                                 );
                                 if ce_ready {
+                                    let now = crate::clock::LinuxClock.monotonic_ns();
+                                    crate::rmapi_node::add_live_energy_mj(
+                                        gpu_id,
+                                        tick_aux.energy.record_startup_interval(now),
+                                    );
                                     let on_active = |registers: &mut LockedGpuRegisters| {
                                         // SAFETY: only this worker uses `Parts`, which outlives the
                                         // runtime, and no other borrow is live where this is called.
@@ -5116,7 +5209,7 @@ fn run_runtime_engines(
                                         &loaded.golden,
                                         &mut on_gr_reset,
                                         &on_active,
-                                        &mut on_tick,
+                                        &mut |regs| on_tick(regs, tick_aux),
                                         &mut on_hshub_update,
                                     );
                                 }
@@ -5188,6 +5281,7 @@ struct TickAux {
     saved_idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
     idle_gov: pmu_pmgr::IdlePstateGovernor,
     power_cap_gov: nv_rs_core::gpu::thermal_power::PowerCapGovernor,
+    energy: nv_rs_core::gpu::thermal_power::EnergyAccumulator,
     hbm_session: nv_rs_core::gpu::hbm_clock::HbmSession,
     hbm_write_tracker: nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
     live_volt_uv: Option<u32>,
@@ -5239,12 +5333,13 @@ fn runtime_init_tick_aux(
     let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));
     // A fault during the first clock raise must be visible to the first tick.
     let history = init_hbm_ecc(field!(io, hbm_ecc));
-    poll_and_publish_ecc(io.registers, history);
+    poll_and_publish_ecc(io.registers, history, true);
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
+    let init_power_ns = crate::clock::LinuxClock.monotonic_ns();
     // SAFETY: Startup holds the RM API lock before parking, and io retains the live PCI handle.
     unsafe {
         crate::rmapi_node::update_live_telemetry(
@@ -5265,6 +5360,8 @@ fn runtime_init_tick_aux(
     let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
     // Stock's sum is 0 after GPU init (stock divergence SD-136); ours starts with the governor.
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
+    // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
+    crate::rmapi_node::reset_live_energy_mj(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
         tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
         busy_watch: pmu_pmgr::BusyWatch::default(),
@@ -5288,6 +5385,9 @@ fn runtime_init_tick_aux(
             74,
             applied_gpc_ndiv,
         ),
+        energy: nv_rs_core::gpu::thermal_power::EnergyAccumulator::new(
+            init_power_ns, init_power_mw,
+        ),
         hbm_session,
         hbm_write_tracker,
         live_volt_uv,
@@ -5296,6 +5396,8 @@ fn runtime_init_tick_aux(
     });
     // Seed the floor after startup's first power read if no sensor watches input limits (SD-186).
     seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);
+    // Fill missing baselines without absorbing errors seen during the clock raise.
+    poll_and_publish_ecc(io.registers, history, true);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6103,7 +6205,7 @@ fn report_hbm_ecc_backoff(
 ) {
     use nv_rs_core::gpu::hbm_clock::HbmBackoffReason;
 
-    let ecc = poll_and_publish_ecc(regs, history);
+    let ecc = poll_and_publish_ecc(regs, history, false);
     if ecc.delta_dbe != 0 {
         // SAFETY: it takes plain numbers and only writes a log line.
         unsafe {
@@ -6119,7 +6221,7 @@ fn report_hbm_ecc_backoff(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHistory) -> HbmEccPoll {
+fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHistory, seed_only: bool) -> HbmEccPoll {
     let pci = regs.pci_token();
     // SAFETY: `pci` is the live token held by `regs` (`LockedGpuRegisters`) for an open runtime GPU.
     if unsafe { crate::rmapi_node::live_ecc_needs_expected_mask(pci) } {
@@ -6143,8 +6245,12 @@ fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHisto
     unsafe {
         crate::rmapi_node::update_live_ecc(pci, &ecc);
     }
-    let (risen_subps, delta_dbe) = ecc.take_dbe_increases(&mut history.dbe);
-    let new_sbe = ecc.take_sbe_increase(&mut history.sbe);
+    let ((risen_subps, delta_dbe), new_sbe) = if seed_only {
+        ecc.seed_missing_baselines(&mut history.dbe, &mut history.sbe);
+        ((0, 0), false)
+    } else {
+        (ecc.take_dbe_increases(&mut history.dbe), ecc.take_sbe_increase(&mut history.sbe))
+    };
     HbmEccPoll { sbe: ecc.total_sbe, dbe: ecc.total_dbe, risen_subps, delta_dbe, new_sbe }
 }
 

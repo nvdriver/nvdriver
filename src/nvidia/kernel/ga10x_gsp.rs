@@ -876,9 +876,6 @@ pub(crate) struct RcNotify {
     pub info_type: u32,
     pub instblk: u64,
     pub instblk_aperture: u32,
-    /// TSG scope: the members up to this `alloc_seq` are written and notified (an earlier pass that a busy write
-    /// stopped); the next pass resumes after them.
-    pub tsg_done: u64,
     /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
     /// (`u64::MAX` until a channel is allocated after it).
     pub tsg_limit: u64,
@@ -904,8 +901,8 @@ pub(crate) struct RcNotify {
 }
 
 /// One order for the CPU-RM notification actions being armed and the RC records arriving: a record handled later
-/// than stock would (a busy notifier, a channel freed meanwhile) still notifies only the actions that existed when it
-/// arrived.
+/// than stock would (one an RPC wait read, a channel freed meanwhile) still notifies only the actions that existed when
+/// it arrived.
 static EVENT_ORDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The next number of [`EVENT_ORDER`], above every one handed out before.
@@ -928,35 +925,6 @@ pub(crate) struct GoneChannel {
     /// record, and a DMA that outlives the channel still gets the wake (the id tells a reused handle apart).
     pub err_ctxdma: u32,
     pub err_ctxdma_id: u64,
-}
-
-/// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
-/// that found the queue's head busy, `0` while no write is busy. Kept for the GPU rather than per record, so busy
-/// records that follow one another do not restart the wait. Plain fields: lives in zero-initialised memory.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct RcXidHold {
-    since_ns: u64,
-}
-
-impl RcXidHold {
-    /// A pass found the queue's head busy at `now_ns`: whether the GPU's Xid lines still wait for it. Stock writes the
-    /// notifier in `_kgspRpcRCTriggered`, before the Xid is reported, so the line follows the notifier; a busy
-    /// notifier (an overlapping DMA unmap) holds the lines from the first busy pass of the episode for at most
-    /// [`gsp_xid::EMPTY_LOG_HOLD_NS`], the bound the Xid queue already gives a report that waits for its RC, whichever
-    /// records are busy in turn. After that the lines print before the notifier is written, and the notifier follows
-    /// when the memory is free.
-    pub(crate) fn busy(&mut self, now_ns: u64) -> bool {
-        if self.since_ns == 0 {
-            self.since_ns = now_ns.max(1);
-            return true;
-        }
-        now_ns.saturating_sub(self.since_ns) < gsp_xid::EMPTY_LOG_HOLD_NS
-    }
-
-    /// A pass wrote every queued record without a busy write: the next busy one starts a new wait.
-    pub(crate) fn clear(&mut self) {
-        self.since_ns = 0;
-    }
 }
 
 impl RcNotify {
@@ -1109,6 +1077,8 @@ pub(crate) struct Ga10xGsp {
     ucodes_len: u64,
     /// Where GSP-RM saves itself for a sleep.
     save: sleep::SaveArea,
+    /// 615: GSP-RM sent `GMCAPI_CMD_GSP_RESUME_DONE` since [`Ga10xGsp::sleep_resume`] started it.
+    resume_done: bool,
     /// `fwWprLayoutOffset` of the static info: where the boot firmware put the non-WPR heap and FRTS.
     pub(crate) wpr_offsets: [u64; 2],
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
@@ -1148,8 +1118,6 @@ pub(crate) struct Ga10xGsp {
     /// front before it grows.
     rc_notify: AutoKernelVec<RcNotify>,
     rc_notify_head: usize,
-    /// How long the Xid lines have waited for a busy head of `rc_notify`.
-    rc_xid_hold: RcXidHold,
 }
 
 /// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
@@ -3077,7 +3045,6 @@ impl Ga10xGsp {
                     instblk_aperture: rc.instblk_aperture.unwrap_or(0),
                     partition: rc.partition_attribution_id,
                     handler_615: rc.channel_info_type.is_some(),
-                    tsg_done: 0,
                     tsg_limit: u64::MAX,
                     tsg_gate: 0,
                     channel_gone: false,
@@ -3281,7 +3248,7 @@ impl Ga10xGsp {
         let head = self.rc_notify_head;
         if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
             for rc in waiting.iter_mut() {
-                if seq > rc.tsg_done && seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
+                if seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
                     rc.tsg_gate = seq;
                 }
             }
@@ -3303,24 +3270,6 @@ impl Ga10xGsp {
     #[cfg(test)]
     pub(crate) fn test_ecc_ack_failed(&mut self) {
         self.ecc_ack_failed = true;
-    }
-
-    /// A pass found the head of the RC queue busy at `now_ns`: whether the Xid lines still wait ([`RcXidHold::busy`]).
-    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
-        self.rc_xid_hold.busy(now_ns)
-    }
-
-    /// A pass wrote every queued RC without a busy write ([`RcXidHold::clear`]).
-    pub(crate) fn rc_not_busy(&mut self) {
-        self.rc_xid_hold.clear();
-    }
-
-    /// Stores the progress of a record [`Self::peek_rc_notify`] returned and leaves it queued ([`RcNotify::tsg_done`]).
-    pub(crate) fn keep_rc_notify(&mut self, rc: RcNotify) {
-        let head = self.rc_notify_head;
-        if let Some(slot) = self.rc_notify.0.as_mut_slice().get_mut(head) {
-            *slot = rc;
-        }
     }
 
     /// A channel was allocated with `alloc_seq` `last + 1`: no RC queued before it reaches it as a TSG member.
@@ -5722,7 +5671,7 @@ impl Ga10xGsp {
             }
         }
         if self.running && self.gmc {
-            self.suspend_gmc();
+            self.suspend_gmc(0); // the teardown goes on either way
             self.running = false;
         }
         if self.running {
@@ -6505,6 +6454,10 @@ impl Ga10xGsp {
                     }
                 }
             }
+            // `gmcapiGspResumeDone`; its flag tells D3hot from D3cold, for a report nvdriver does not make
+            Ok(gsp_gmc::GmcEvent::Kernel(e)) if e.id == nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_RESUME_DONE => {
+                self.resume_done = true;
+            }
             Ok(gsp_gmc::GmcEvent::Kernel(e)) => self.note(
                 b"gmc: GMCAPI event not handled in boot-only mode (command, size)\0",
                 u64::from(e.id),
@@ -6978,14 +6931,17 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kgspUnloadRm_IMPL`, normal unload: GMCAPI `GSP_SUSPEND` (flags 0, fire-and-forget), then
+    /// `kgspUnloadRm_IMPL`: GMCAPI `GSP_SUSPEND` with `flags` (`nvkv::suspend_flags`, 0 for a normal unload;
+    /// fire-and-forget), then
     /// `kgspWaitForProcessorSuspend(TRUE)`: GSP-RM's events are handled until `MAILBOX0 & 0x80000000`. With GSP-RM
     /// marked fatal or the GPU gone the request is not sent ([`Self::lost`]) and the wait ends after one drain
     /// (`kgspRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`; 615.71.09 kernel_gsp.c:3366-3402).
+    /// Returns whether GSP-RM got the request and suspended.
     #[inline(never)]
-    fn suspend_gmc(&mut self) {
+    fn suspend_gmc(&mut self, flags: u64) -> bool {
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        fw::zero(&mut elem[ELEM_GMC_DATA..ELEM_GMC_DATA + 8]); // GmcApiGspSuspendParams.flags
+        nv_rs_core::le::idx::put_u64(elem, ELEM_GMC_DATA, flags); // GmcApiGspSuspendParams.flags
+        let mut sent = false;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         match gsp_gmc::stage_gmc_request(
@@ -6998,11 +6954,11 @@ impl Ga10xGsp {
             Ok(n) => {
                 if self.rpc_refused() {
                     self.note(b"gmc: GSP-RM fatal or GPU gone: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
-                } else if self
-                    .send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI, n)
-                    .is_err()
-                {
-                    self.error(b"gmc: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                } else {
+                    sent = self.send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI, n).is_ok();
+                    if !sent {
+                        self.error(b"gmc: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                    }
                 }
             }
             Err(s) => self.error(
@@ -7033,20 +6989,12 @@ impl Ga10xGsp {
                         0,
                         0,
                     );
-                    break;
+                    return false;
                 }
             };
-            if suspended && out.records == 0 && out.empty {
-                self.note(
-                    b"gmc: GSP-RM suspended (mailbox0)\0",
-                    u64::from(self.frd(GSP, 0x040)),
-                    0,
-                    0,
-                    0,
-                );
-                break;
-            }
-            // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone: no reply-dependent wait
+            // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
+            // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
+            // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
             if self.rpc_refused() {
                 self.note(
                     b"gmc: GSP-RM fatal or GPU gone: suspend not waited for (mailbox0)\0",
@@ -7055,7 +7003,17 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                break;
+                return false;
+            }
+            if suspended && out.records == 0 && out.empty {
+                self.note(
+                    b"gmc: GSP-RM suspended (mailbox0)\0",
+                    u64::from(self.frd(GSP, 0x040)),
+                    0,
+                    0,
+                    0,
+                );
+                return sent;
             }
             if now_ns() > end {
                 self.error(
@@ -7065,7 +7023,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                break;
+                return false;
             }
             sleep_us(100);
         }
@@ -7701,7 +7659,7 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
         });
         ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
         ends(gsp, "GSP_SUSPEND", &|gsp| {
-            gsp.suspend_gmc();
+            assert!(!gsp.suspend_gmc(0));
             Err(ENODEV)
         });
     });
@@ -7841,24 +7799,6 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
         assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
         assert_eq!(gsp.posted_spill.0.len(), 0);
     });
-}
-
-#[cfg(test)]
-/// A busy notifier holds the Xid lines from the first busy pass for at most `EMPTY_LOG_HOLD_NS`, also when another
-/// record becomes the busy head in between; a pass without a busy write ends the wait.
-#[test]
-fn a_busy_rc_notifier_holds_the_xid_lines_for_a_bounded_time() {
-    let mut hold = RcXidHold::default();
-    assert!(hold.busy(1_000));
-    // record A is written, record B is the next busy head: the wait goes on from the first pass
-    assert!(hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS - 1));
-    assert!(!hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS));
-    hold.clear();
-    assert!(hold.busy(5 * gsp_xid::EMPTY_LOG_HOLD_NS));
-    // a clock at 0 still starts the wait
-    let mut hold = RcXidHold::default();
-    assert!(hold.busy(0));
-    assert!(!hold.busy(gsp_xid::EMPTY_LOG_HOLD_NS + 1));
 }
 
 /// A freed channel's queued RCs stay queued for their subdevice notification and name no channel any more, so a
@@ -8199,7 +8139,11 @@ pub(crate) fn boot(
             retained: None,
         });
     }
-    if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
+    // On AD10x the cold-boot scrubber can launch before fwsec_frts checks WPR2.
+    // Refuse an inherited region before either the scrubber or DMA setup.
+    if (fw::uses_tu_falcons(family) || family == GspFirmwareChipFamily::Ad10x)
+        && (g.rd(0x1f_a828) >> 4) != 0
+    {
         error(
             pci,
             b"WPR2 already up at attach: refusing before DMA setup (lo, hi)\0",
