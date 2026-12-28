@@ -478,8 +478,22 @@ impl Gp10xTelemetrySlot {
     }
 }
 
+struct TelemetryWriteGuard<'a>(&'a AtomicBool);
+
+impl Drop for TelemetryWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Per-GPU live Boost 3.0 and VID calibration telemetry cache (isolated by `gpu_id`).
+///
+/// Writers (`publish_*` and `clear`) serialize slot lookup, allocation, and mutation under
+/// `write_lock`, guaranteeing unique per-GPU slots and eliminating writer/clear/reclaim ABA
+/// races by construction, while `snapshot()` stays lock-free via `slot_gen`, `vid_seq`, and
+/// `power_seq`.
 pub struct Gp10xTelemetryTable {
+    write_lock: AtomicBool,
     slots: [Gp10xTelemetrySlot; MAX_GP10X_TELEMETRY_GPUS],
 }
 
@@ -492,8 +506,20 @@ impl Default for Gp10xTelemetryTable {
 impl Gp10xTelemetryTable {
     pub const fn new() -> Self {
         Self {
+            write_lock: AtomicBool::new(false),
             slots: [const { Gp10xTelemetrySlot::empty() }; MAX_GP10X_TELEMETRY_GPUS],
         }
+    }
+
+    fn lock_writers(&self) -> TelemetryWriteGuard<'_> {
+        while self
+            .write_lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        TelemetryWriteGuard(&self.write_lock)
     }
 
     fn find(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
@@ -505,66 +531,35 @@ impl Gp10xTelemetryTable {
             .find(|slot| slot.gpu_id.load(Ordering::Acquire) == gpu_id)
     }
 
-    fn find_or_claim(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
-        if let Some(slot) = self.find(gpu_id) {
-            return Some(slot);
-        }
+    /// Caller must hold `lock_writers()`.
+    fn find_or_claim_locked(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
         if gpu_id == u32::MAX {
             return None;
         }
+        if let Some(slot) = self.find(gpu_id) {
+            return Some(slot);
+        }
         for slot in &self.slots {
-            match slot.gpu_id.compare_exchange(
-                u32::MAX,
-                gpu_id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    slot.slot_gen.fetch_add(2, Ordering::AcqRel);
-                    return Some(slot);
-                }
-                Err(existing) if existing == gpu_id => return Some(slot),
-                Err(_) => {}
+            if slot.gpu_id.load(Ordering::Relaxed) == u32::MAX {
+                let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
+                slot.slot_gen
+                    .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                slot.gpu_id.store(gpu_id, Ordering::Release);
+                slot.slot_gen
+                    .store(prev_gen.wrapping_add(2), Ordering::Release);
+                return Some(slot);
             }
         }
         None
     }
 
-    /// Acquire exclusive writer ownership of `slot` only while it still belongs to `gpu_id`.
-    /// Serializes all publishers against `clear()` and slot reclaim via the odd bit of `slot_gen`:
-    /// a stale writer paused across `clear(A)` + reclaim by B observes `slot.gpu_id != gpu_id`
-    /// after acquiring the write bit and aborts without touching B's fields.
-    fn with_locked_slot(
-        slot: &Gp10xTelemetrySlot,
-        gpu_id: u32,
-        write: impl FnOnce(&Gp10xTelemetrySlot),
-    ) -> bool {
-        let locked_gen = loop {
-            let g = slot.slot_gen.load(Ordering::Acquire);
-            if (g & 1) != 0 {
-                core::hint::spin_loop();
-                continue;
-            }
-            if slot.gpu_id.load(Ordering::Acquire) != gpu_id {
-                return false;
-            }
-            if slot
-                .slot_gen
-                .compare_exchange_weak(g, g.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break g.wrapping_add(1);
-            }
-        };
-        if slot.gpu_id.load(Ordering::Acquire) != gpu_id {
-            slot.slot_gen
-                .store(locked_gen.wrapping_add(1), Ordering::Release);
+    fn with_claimed_slot(&self, gpu_id: u32, write: impl FnOnce(&Gp10xTelemetrySlot)) -> bool {
+        let _guard = self.lock_writers();
+        let Some(slot) = self.find_or_claim_locked(gpu_id) else {
             return false;
-        }
-        core::sync::atomic::fence(Ordering::SeqCst);
+        };
         write(slot);
-        slot.slot_gen
-            .store(locked_gen.wrapping_add(1), Ordering::Release);
         true
     }
 
@@ -586,10 +581,7 @@ impl Gp10xTelemetryTable {
         scale_uv: u32,
         between: impl FnOnce(&Gp10xTelemetrySlot),
     ) -> bool {
-        let Some(slot) = self.find_or_claim(gpu_id) else {
-            return false;
-        };
-        Self::with_locked_slot(slot, gpu_id, |slot| {
+        self.with_claimed_slot(gpu_id, |slot| {
             // Odd `vid_seq` brackets the calibration update so concurrent readers reject
             // torn base/scale pairs even when `period` is unchanged across publications.
             let seq = slot.vid_seq.load(Ordering::Relaxed);
@@ -629,10 +621,7 @@ impl Gp10xTelemetryTable {
         power_cap_mw: u32,
         now_ns: u64,
     ) -> bool {
-        let Some(slot) = self.find_or_claim(gpu_id) else {
-            return false;
-        };
-        Self::with_locked_slot(slot, gpu_id, |slot| {
+        self.with_claimed_slot(gpu_id, |slot| {
             Self::commit_power(slot, power_mw, now_ns, |_| {});
             Self::store_rail(slot, volt_uv, power_cap_mw);
         })
@@ -641,10 +630,7 @@ impl Gp10xTelemetryTable {
     /// Clock/voltage publication after a transition. The board-power sample was
     /// acquired before the transition, so this does not touch it or its timestamp.
     pub fn publish_transition_volt(&self, gpu_id: u32, volt_uv: u32, power_cap_mw: u32) -> bool {
-        let Some(slot) = self.find_or_claim(gpu_id) else {
-            return false;
-        };
-        Self::with_locked_slot(slot, gpu_id, |slot| {
+        self.with_claimed_slot(gpu_id, |slot| {
             Self::store_rail(slot, volt_uv, power_cap_mw);
         })
     }
@@ -660,34 +646,10 @@ impl Gp10xTelemetryTable {
         now_ns: u64,
         between: impl FnOnce(u32),
     ) -> bool {
-        let Some(slot) = self.find_or_claim(gpu_id) else {
-            return false;
-        };
-        Self::with_locked_slot(slot, gpu_id, |slot| {
+        self.with_claimed_slot(gpu_id, |slot| {
             Self::commit_power(slot, power_mw, now_ns, |gap| {
                 between(Self::read_power(gap, now_ns));
             });
-            Self::store_rail(slot, volt_uv, power_cap_mw);
-        })
-    }
-
-    /// Host model of a writer paused between slot lookup and lock acquisition.
-    #[cfg(test)]
-    fn publish_power_volt_after_lookup(
-        &self,
-        gpu_id: u32,
-        volt_uv: u32,
-        power_mw: u32,
-        power_cap_mw: u32,
-        now_ns: u64,
-        after_lookup: impl FnOnce(),
-    ) -> bool {
-        let Some(slot) = self.find_or_claim(gpu_id) else {
-            return false;
-        };
-        after_lookup();
-        Self::with_locked_slot(slot, gpu_id, |slot| {
-            Self::commit_power(slot, power_mw, now_ns, |_| {});
             Self::store_rail(slot, volt_uv, power_cap_mw);
         })
     }
@@ -741,19 +703,24 @@ impl Gp10xTelemetryTable {
 
     /// Runtime stop for `gpu_id`: drops its samples and calibration and frees its slot.
     pub fn clear(&self, gpu_id: u32) {
+        let _guard = self.lock_writers();
         let Some(slot) = self.find(gpu_id) else {
             return;
         };
-        let _ = Self::with_locked_slot(slot, gpu_id, |slot| {
-            slot.vid_period.store(0, Ordering::Release);
-            slot.vid_base_uv.store(0, Ordering::Relaxed);
-            slot.vid_scale_uv.store(0, Ordering::Relaxed);
-            slot.power_mw.store(0, Ordering::Relaxed);
-            slot.power_ns.store(0, Ordering::Relaxed);
-            slot.volt_uv.store(0, Ordering::Relaxed);
-            slot.boost3_active.store(false, Ordering::Release);
-            slot.gpu_id.store(u32::MAX, Ordering::Release);
-        });
+        let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
+        slot.slot_gen
+            .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot.vid_period.store(0, Ordering::Release);
+        slot.vid_base_uv.store(0, Ordering::Relaxed);
+        slot.vid_scale_uv.store(0, Ordering::Relaxed);
+        slot.power_mw.store(0, Ordering::Relaxed);
+        slot.power_ns.store(0, Ordering::Relaxed);
+        slot.volt_uv.store(0, Ordering::Relaxed);
+        slot.boost3_active.store(false, Ordering::Release);
+        slot.gpu_id.store(u32::MAX, Ordering::Release);
+        slot.slot_gen
+            .store(prev_gen.wrapping_add(2), Ordering::Release);
     }
 
     /// `now_ns` ages the power sample: one older than `POWER_SAMPLE_MAX_AGE_NS` reads as 0
@@ -944,7 +911,7 @@ pub fn parse_vfe_monitor_get_uv(reply: &[u8; VFE_MONITOR_GET_BYTES]) -> Option<u
 
 /// Serialize `PMGR` class `0x2a` (`I2C_DEVICE`) with a single INA3221 at slot 0.
 pub fn serialize_pmgr_i2c_device_group(cfg: Ina3221Config, out: &mut [u8]) -> Result<(), NvStatus> {
-    if out.len() != PMGR_I2C_DEVICE_BYTES {
+    if out.len() != PMGR_I2C_DEVICE_BYTES || cfg.addr_7bit > 0x7f {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
     le::idx::zero(out);
@@ -1032,20 +999,21 @@ pub fn serialize_pmgr_pwr_channel_group(
     Ok(())
 }
 
-/// Build `PMGR_LOAD` (`unit 0x18 fn 0x02`, mmiotrace L871022).
-pub fn build_pmgr_load_rpc() -> [u8; PMGR_RPC_BYTES] {
+fn build_pmgr_rpc(func: u8) -> [u8; PMGR_RPC_BYTES] {
     let mut rpc = [0u8; PMGR_RPC_BYTES];
     rpc[1] = UNIT_PMGR;
-    rpc[2] = FUNC_PMGR_LOAD;
+    rpc[2] = func;
     rpc
+}
+
+/// Build `PMGR_LOAD` (`unit 0x18 fn 0x02`, mmiotrace L871022).
+pub fn build_pmgr_load_rpc() -> [u8; PMGR_RPC_BYTES] {
+    build_pmgr_rpc(FUNC_PMGR_LOAD)
 }
 
 /// Build `PMGR_UNLOAD` (`unit 0x18 fn 0x03`, mmiotrace L1108993).
 pub fn build_pmgr_unload_rpc() -> [u8; PMGR_RPC_BYTES] {
-    let mut rpc = [0u8; PMGR_RPC_BYTES];
-    rpc[1] = UNIT_PMGR;
-    rpc[2] = FUNC_PMGR_UNLOAD;
-    rpc
+    build_pmgr_rpc(FUNC_PMGR_UNLOAD)
 }
 
 /// Tracks whether the PMU currently owns an active `PMGR` instance (and its INA3221 polling).
@@ -1400,7 +1368,7 @@ impl Boost3Governor {
                 self.update_power_limit_unmet(over_on_single_point);
             return Boost3StepOutcome {
                 target_idx: safe_idx,
-                fail_closed: thermal_denied,
+                fail_closed: thermal_denied || ladder_len == 0,
                 latched: self.latched_rated,
                 newly_latched: false,
                 recovered: false,
@@ -3421,19 +3389,64 @@ mod tests {
     }
 
     #[test]
-    fn stale_writer_after_clear_and_reclaim_cannot_overwrite_new_gpu() {
+    fn same_id_clear_and_reclaim_rejects_suspended_snapshot_and_keeps_single_slot() {
         let table = Gp10xTelemetryTable::new();
         assert!(table.publish_power_volt(0x01, 950_000, 120_000, 250_000, 100));
 
-        let wrote =
-            table.publish_power_volt_after_lookup(0x01, 800_000, 99_000, 250_000, 300, || {
-                table.clear(0x01);
-                assert!(table.publish_power_volt(0x02, 1_050_000, 240_000, 250_000, 250));
-            });
-        assert!(!wrote);
-        let b = table.snapshot(0x02, 300);
-        assert_eq!(b.power_mw, 240_000);
-        assert_eq!(b.volt_uv, 1_050_000);
+        // Suspended reader for session 1 of GPU 0x01 must reject telemetry from session 2 of GPU 0x01.
+        let snap = table.snapshot_between(0x01, 200, || {
+            table.clear(0x01);
+            assert!(table.publish_power_volt(0x01, 1_050_000, 240_000, 250_000, 200));
+        });
+        assert_eq!(snap, Gp10xTelemetrySnapshot::default());
+
+        // Session 2 reads cleanly, and repeated publications occupy strictly one slot.
+        let fresh = table.snapshot(0x01, 200);
+        assert_eq!(fresh.power_mw, 240_000);
+        let matches = table
+            .slots
+            .iter()
+            .filter(|slot| slot.gpu_id.load(Ordering::Acquire) == 0x01)
+            .count();
+        assert_eq!(matches, 1);
+    }
+
+    #[test]
+    fn i2c_device_group_enforces_7bit_address_boundary_and_empty_ladder_fails_closed() {
+        let mut i2c = std::vec![0u8; PMGR_I2C_DEVICE_BYTES];
+        let max_valid = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x7f,
+            shunt_mohm: [5, 5, 5],
+        };
+        assert_eq!(serialize_pmgr_i2c_device_group(max_valid, &mut i2c), Ok(()));
+        assert_eq!(le::get::u16(&i2c, 0x16), Some(0xfe));
+
+        let invalid_hi = Ina3221Config {
+            port: 2,
+            addr_7bit: 0x80,
+            shunt_mohm: [5, 5, 5],
+        };
+        assert_eq!(
+            serialize_pmgr_i2c_device_group(invalid_hi, &mut i2c),
+            Err(NvStatus::INVALID_ARGUMENT)
+        );
+
+        let mut gov = Boost3Governor::new();
+        let empty = gov.step_with_floor(
+            Some(60),
+            Some(150_000),
+            Boost3FaultKind::None,
+            0,
+            0,
+            0,
+            0,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(empty.target_idx, 0);
+        assert!(empty.fail_closed);
     }
 
     #[test]
