@@ -1317,10 +1317,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
     }
 
+    /// Use the issuing file or its registered target. With no file record the
+    /// legacy R580 ABI applies even when the host advertises another release.
     fn r580_caps_v1_user(&self, file_owner: u64, owner: u64) -> bool {
         owner != server::KERNEL_MODESET_OWNER
             && self
-                .negotiated_major_for(file_owner, owner)
+                .caller_negotiated_major(file_owner, owner, 0, None)
                 .is_none_or(|major| major == 580)
     }
 
@@ -8361,6 +8363,50 @@ mod version_negotiation_tests {
         // and with no negotiation anywhere it is not R620, while the advertised version is
         assert_eq!(node.negotiated_major(quiet_fd), Some(620));
         assert!(!node.userspace_from_r620_for(quiet_fd, quiet_fd));
+    }
+
+    #[test]
+    fn r580_caps_v1_uses_file_release_even_on_a_host_advertising_r620() {
+        use crate::rmapi::abi::{self, Abi};
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let (quiet, r570, r580, r595, r620) = (1, 2, 3, 4, 5);
+        for (fd, version) in [
+            (r570, &b"570.124.06"[..]),
+            (r580, b"580.178.04"),
+            (r595, b"595.44.02"),
+            (r620, b"620.85.02"),
+        ] {
+            assert_eq!(run_version_ioctl(&mut node, fd, true, 0, version).0, 0);
+        }
+        assert_eq!(node.negotiated_major(quiet), Some(620));
+        let cases = [
+            (quiet, quiet, true),
+            (quiet, r580, true),
+            (quiet, r620, false),
+            (r580, r620, true),
+            (r620, r580, false),
+            (r570, r580, false),
+            (r595, r580, false),
+            (r580, server::KERNEL_MODESET_OWNER, false),
+        ];
+        abi::set_thread_override(Some(Abi::R580));
+        let results = cases.map(|(file, owner, _)| {
+            let mut top = [0u8; 32];
+            set_word(&mut top, 24, 16);
+            set_word(&mut top, 8, crate::rmapi::ctrl_ext6::CMD_CE_2A01);
+            let stage_ce = node.r580_ce_caps_v1_for_file(file, owner, &top);
+            set_word(&mut top, 8, crate::rmapi::ctrl_ext3::CMD_DEV_HOST_1401);
+            let mut params = [0u8; 16];
+            set_quad(&mut params, 8, 0x1234_0000);
+            node.clear_empty_device_caps_v1(file, owner, &top, &mut params);
+            (stage_ce, quad(&params, 8))
+        });
+        abi::set_thread_override(None);
+        for ((file, owner, enabled), result) in cases.into_iter().zip(results) {
+            let pointer = if enabled { 0 } else { 0x1234_0000 };
+            assert_eq!(result, (enabled, pointer), "file {file}, owner {owner}");
+        }
     }
 
     #[test]
