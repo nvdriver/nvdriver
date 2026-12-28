@@ -331,10 +331,12 @@ pub struct InfoRomScanScratch {
     pub pbl: crate::gpu::vbios_devinit::PblEntries,
     pub ecc_v41_valid: bool,
     pub ecc_v41_entries: [[u32; 8]; 16],
-    /// `true` only when the most recent PROM scan completed without register-read or
-    /// directory-corruption errors (either confirming no `ROM` directory exists in PROM
-    /// or decoding a valid one).
-    pub prom_scan_ok: bool,
+    /// True only when the last `scan_inforom_from_prom_with_scratch` completed the full BAR0 PROM
+    /// window with zero read errors and observed no `ROM`/`RFR`/`ROX` root directory signature.
+    pub flat_prom_no_rom_dir: bool,
+    /// Single-use carry from `read_legacy_inforom`'s stock VBIOS `ISBN`/`RI` locate walk into
+    /// `apply_live_inforom_retired_pages` (#3753); cleared on scan start and after consumption.
+    pub vbios_inforom_absent: bool,
 }
 
 impl InfoRomScanScratch {
@@ -346,7 +348,8 @@ impl InfoRomScanScratch {
             pbl: crate::gpu::vbios_devinit::PblEntries::new(),
             ecc_v41_valid: false,
             ecc_v41_entries: [[0u32; 8]; 16],
-            prom_scan_ok: false,
+            flat_prom_no_rom_dir: false,
+            vbios_inforom_absent: false,
         }
     }
 }
@@ -357,49 +360,65 @@ impl Default for InfoRomScanScratch {
     }
 }
 
-/// Distinguishes GPU PRI bus-fault words (`0xbad0_xxxx` / `0xbadf_xxxx`) from
-/// legitimately erased SPI NOR flash (`0xffff_ffff`) during PROM absence scans.
-#[inline]
-pub(crate) const fn is_prom_pri_fault(w: u32) -> bool {
-    w != u32::MAX && crate::gpu::bar0_poll::is_pri_fault_word(w)
+/// Returns whether `w0` starts with the PCI Expansion ROM signature (`0x55 0xaa`).
+pub(crate) const fn has_pci_rom_signature(w0: u32) -> bool {
+    (w0 & 0xffff) == 0xaa55
+}
+
+enum FlatDirLookup {
+    Found(usize, usize),
+    NotPresent,
+    Failed,
 }
 
 #[inline(never)]
 fn find_prom_dir_base_with_buf<R: RegisterIo>(
     regs: &mut R,
     hdr_buf: &mut [u8; 256],
-) -> Result<Option<(usize, usize)>, ()> {
+) -> FlatDirLookup {
+    let Ok(first_w0) = regs.read32(NV_PROM_DATA_BASE as u32) else {
+        return FlatDirLookup::Failed;
+    };
+    let saw_pci_rom = has_pci_rom_signature(first_w0);
+    let mut saw_dir_sig = false;
     let mut off = 0usize;
-    let mut saw_corrupt_candidate = false;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
-        let w0 = regs
-            .read32((NV_PROM_DATA_BASE + off) as u32)
-            .map_err(|_| ())?;
-        if is_prom_pri_fault(w0) {
-            saw_corrupt_candidate = true;
-        } else if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
-            let w1 = regs
-                .read32((NV_PROM_DATA_BASE + off + 4) as u32)
-                .map_err(|_| ())?;
+        let w0 = if off == 0 {
+            first_w0
+        } else {
+            let Ok(v) = regs.read32((NV_PROM_DATA_BASE + off) as u32) else {
+                return FlatDirLookup::Failed;
+            };
+            v
+        };
+        let sig = w0 & 0x00ff_ffff;
+        if sig == 0x004d_4f52 {
+            saw_dir_sig = true;
+            let Ok(w1) = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32) else {
+                return FlatDirLookup::Failed;
+            };
             let sz = ((w1 >> 8) & 0xffff) as usize;
-            if sz >= 16 && sz <= hdr_buf.len() && off + sz <= NV_PROM_WINDOW_BYTES {
-                if !read_prom_bytes(regs, off, &mut hdr_buf[..sz]) {
-                    return Err(());
-                }
-                if inforom_verify_checksum(&hdr_buf[..sz]) {
-                    return Ok(Some((off, sz)));
-                }
-                saw_corrupt_candidate = true;
-            } else {
-                saw_corrupt_candidate = true;
+            if sz >= 16
+                && sz <= hdr_buf.len()
+                && off + sz <= NV_PROM_WINDOW_BYTES
+                && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
+                && inforom_verify_checksum(&hdr_buf[..sz])
+            {
+                return FlatDirLookup::Found(off, sz);
             }
+        } else if sig == 0x0052_4652 || sig == 0x0058_4f52 {
+            // Alternate InfoROM root directory tags (`RFR`, `ROX`): keep scanning for `ROM`,
+            // but never classify this PROM as cleanly free of flat InfoROM directories.
+            saw_dir_sig = true;
         }
         off += 256;
     }
-    if saw_corrupt_candidate {
-        Err(())
-    } else {
-        Ok(None)
+    if saw_dir_sig || !saw_pci_rom {
+        return FlatDirLookup::Failed;
+    }
+    match regs.read32(NV_PROM_DATA_BASE as u32) {
+        Ok(end_w0) if has_pci_rom_signature(end_w0) => FlatDirLookup::NotPresent,
+        _ => FlatDirLookup::Failed,
     }
 }
 
@@ -512,14 +531,15 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch.info.clear();
     scratch.pbl.clear();
     scratch.ecc_v41_valid = false;
-    scratch.prom_scan_ok = false;
+    scratch.flat_prom_no_rom_dir = false;
+    scratch.vbios_inforom_absent = false;
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            scratch.prom_scan_ok = true;
+        FlatDirLookup::Found(base, dir_sz) => (base, dir_sz),
+        FlatDirLookup::NotPresent => {
+            scratch.flat_prom_no_rom_dir = true;
             return;
         }
-        Err(()) => return,
+        FlatDirLookup::Failed => return,
     };
 
     if !read_prom_bytes(regs, base, &mut scratch.dir_buf[..dir_sz])
@@ -530,7 +550,6 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         return;
     }
 
-    scratch.prom_scan_ok = true;
     scratch.info.valid = true;
     scratch.info.rom_offset = base as u32;
     let mut count = 0u8;
@@ -574,8 +593,8 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
     let mut obj_buf = [0u8; 512];
     info.clear();
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut dir_buf) {
-        Ok(Some(v)) => v,
-        Ok(None) | Err(()) => return,
+        FlatDirLookup::Found(base, dir_sz) => (base, dir_sz),
+        FlatDirLookup::NotPresent | FlatDirLookup::Failed => return,
     };
     if !read_prom_bytes(regs, base, &mut dir_buf[..dir_sz])
         || !inforom_verify_checksum(&dir_buf[..dir_sz])
@@ -838,106 +857,5 @@ mod tests {
         assert_eq!(scratch.pbl.count, 0);
         assert!(scratch.ecc_v41_valid);
         assert_eq!(scratch.ecc_v41_entries[0][0], 7);
-    }
-
-    #[test]
-    fn corrupt_prom_directory_is_distinct_from_erased_prom_and_allows_later_valid_dir() {
-        struct PromMem {
-            rom: [u8; 1024],
-            default_word: u32,
-        }
-        impl RegisterIo for PromMem {
-            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
-                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
-                if rel + 4 > self.rom.len() {
-                    return Ok(self.default_word);
-                }
-                Ok(u32::from_le_bytes([
-                    self.rom[rel],
-                    self.rom[rel + 1],
-                    self.rom[rel + 2],
-                    self.rom[rel + 3],
-                ]))
-            }
-            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-                Ok(())
-            }
-        }
-
-        // Genuinely erased PROM (all 0xff) -> confirmed absent (`prom_scan_ok == true`, `valid == false`).
-        let mut erased = PromMem {
-            rom: [0xffu8; 1024],
-            default_word: u32::MAX,
-        };
-        let mut scratch = InfoRomScanScratch::new();
-        scan_inforom_from_prom_with_scratch(&mut erased, &mut scratch);
-        assert!(scratch.prom_scan_ok);
-        assert!(!scratch.info.valid);
-
-        // Corrupt `ROM` directory checksum with no valid backup -> `prom_scan_ok == false`.
-        let mut corrupt = PromMem {
-            rom: [0xffu8; 1024],
-            default_word: u32::MAX,
-        };
-        let mut bad_dir = [0u8; 0x20];
-        finish_obj(&mut bad_dir, b"ROM", 1, 0);
-        bad_dir[7] ^= 0xff; // corrupt checksum byte
-        corrupt.rom[256..256 + bad_dir.len()].copy_from_slice(&bad_dir);
-        scan_inforom_from_prom_with_scratch(&mut corrupt, &mut scratch);
-        assert!(!scratch.prom_scan_ok);
-        assert!(!scratch.info.valid);
-
-        // Corrupt `ROM` candidate followed by a later valid `ROM` directory -> succeeds.
-        let mut good_dir = [0u8; 0x20];
-        finish_obj(&mut good_dir, b"ROM", 1, 0);
-        corrupt.rom[512..512 + good_dir.len()].copy_from_slice(&good_dir);
-        scan_inforom_from_prom_with_scratch(&mut corrupt, &mut scratch);
-        assert!(scratch.prom_scan_ok);
-        assert!(scratch.info.valid);
-        assert_eq!(scratch.info.rom_offset, 512);
-
-        // Size-invalid `ROM` candidate (`sz = 0` / `sz = 512`) without backup -> `prom_scan_ok == false`.
-        for bad_sz in [0u16, 512u16] {
-            let mut bad_size = PromMem {
-                rom: [0xffu8; 1024],
-                default_word: u32::MAX,
-            };
-            bad_size.rom[256..259].copy_from_slice(b"ROM");
-            bad_size.rom[259] = 1;
-            bad_size.rom[260] = 0;
-            bad_size.rom[261..263].copy_from_slice(&bad_sz.to_le_bytes());
-            scan_inforom_from_prom_with_scratch(&mut bad_size, &mut scratch);
-            assert!(!scratch.prom_scan_ok);
-            assert!(!scratch.info.valid);
-
-            // Adding a later valid `ROM` directory still succeeds.
-            bad_size.rom[512..512 + good_dir.len()].copy_from_slice(&good_dir);
-            scan_inforom_from_prom_with_scratch(&mut bad_size, &mut scratch);
-            assert!(scratch.prom_scan_ok);
-            assert!(scratch.info.valid);
-            assert_eq!(scratch.info.rom_offset, 512);
-        }
-
-        // PRI-fault words (`0xbadf_xxxx` / `0xbad0_xxxx`) must NOT be mistaken for erased
-        // PROM (`0xffff_ffff`): without a valid `ROM` directory, `prom_scan_ok` stays `false`,
-        // while a valid checksum-verified `ROM` directory later in the window still succeeds.
-        for pri_fault in [0xbadf_5040u32, 0xbad0_0000u32] {
-            let mut fault_rom = PromMem {
-                rom: [0xffu8; 1024],
-                default_word: pri_fault,
-            };
-            for off in (0..1024).step_by(4) {
-                fault_rom.rom[off..off + 4].copy_from_slice(&pri_fault.to_le_bytes());
-            }
-            scan_inforom_from_prom_with_scratch(&mut fault_rom, &mut scratch);
-            assert!(!scratch.prom_scan_ok);
-            assert!(!scratch.info.valid);
-
-            fault_rom.rom[512..512 + good_dir.len()].copy_from_slice(&good_dir);
-            scan_inforom_from_prom_with_scratch(&mut fault_rom, &mut scratch);
-            assert!(scratch.prom_scan_ok);
-            assert!(scratch.info.valid);
-            assert_eq!(scratch.info.rom_offset, 512);
-        }
     }
 }

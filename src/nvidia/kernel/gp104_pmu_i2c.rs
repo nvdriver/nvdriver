@@ -4895,8 +4895,18 @@ mod tests {
                 info.device,
                 info.boot0,
             );
-            // SAFETY: serialized by `_pool`; binds mock `nv_rs_pci_gpu_id` to `test_gpu_id`.
-            unsafe { nv_rs_test_pci_gpu_id_set(test_gpu_id) };
+            // SAFETY: serialized by `_pool`; `_rmapi_node` exclusively owns the test `Node`.
+            // Mark the synthetic GP106M test GPU as confirmed InfoROM-absent (no PROM ROM image
+            // is mocked by `fixture_gp104_enable`; the full PROM/RI absence scan is covered in
+            // `rmapi_node::legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end`).
+            unsafe {
+                let mut absent_pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+                absent_pbl.confirmed_absent = true;
+                (*_rmapi_node.node)
+                    .gpus
+                    .set_pbl_entries(test_gpu_id, &absent_pbl);
+                nv_rs_test_pci_gpu_id_set(test_gpu_id);
+            }
 
             let files: &[(&[u8], &[u8])] = &[
                 (b"nvidia/gp106/gr/fecs_bl.bin\0", &fecs_bl),

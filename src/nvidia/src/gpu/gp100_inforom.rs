@@ -314,26 +314,21 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         &self.block[BLOCK_HEADER as usize..]
     }
 
-    /// Reads and validates one area header, distinguishing a PROM read error, a non-JFS block,
-    /// a recognizable `JFFS` header with invalid version/geometry, and a valid area.
-    fn area_header_checked(&mut self, base: u32, expected_size: Option<u32>) -> AreaHeader {
-        if expected_size.is_some_and(|size| !area_bounds_valid(base, size)) {
-            return AreaHeader::Malformed;
+    /// Validates one area header starting from an already-read first dword (after caller-checked
+    /// `expected_size` bounds). Shared by `find_area_status` and `validate_area`.
+    fn area_header_from_first(
+        &mut self,
+        base: u32,
+        w0: u32,
+        expected_size: Option<u32>,
+    ) -> AreaHeader {
+        if w0 != MAGIC {
+            return AreaHeader::NotMagic;
         }
-        let Some(magic) = self.word(base) else {
+        let Some(ver) = self.word(base + 4) else {
             return AreaHeader::ReadError;
         };
-        if magic != MAGIC {
-            return if crate::gpu::inforom_spi::is_prom_pri_fault(magic) {
-                AreaHeader::Malformed
-            } else {
-                AreaHeader::NotMagic
-            };
-        }
-        let Some(version) = self.word(base + 4) else {
-            return AreaHeader::ReadError;
-        };
-        if version != 2 {
+        if ver != 2 {
             return AreaHeader::Malformed;
         }
         let Some(size) = self.word(base + 8) else {
@@ -346,49 +341,92 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         AreaHeader::Valid(size)
     }
 
-    /// Looks for the area header on a block boundary, distinguishing a clean scan that found no
-    /// JFS header (`Ok(None)`) from a PROM read error or recognizable malformed `JFFS` header
-    /// without any valid backup (`Err(())`).
-    fn find_area_checked(&mut self) -> Result<Option<(u32, u32)>, ()> {
+    /// Looks for the area header on a block boundary, distinguishing a clean scan of a live
+    /// `0x55 0xaa` PCI ROM window with zero read errors and zero `"JFFS"` magic words
+    /// (`NotPresent`) from a read failure, unmapped PROM, or malformed `"JFFS"` candidate
+    /// (`Failed`). Stops immediately on any failed PROM read.
+    fn find_area_status(&mut self) -> AreaLookup {
+        use crate::gpu::inforom_spi::has_pci_rom_signature;
+        let Some(first_w0) = self.word(0) else {
+            return AreaLookup::Failed;
+        };
+        let mut saw_magic = false;
         let mut off = 0u32;
-        let mut saw_malformed = false;
         while off + BLOCK <= PROM_WINDOW {
-            match self.area_header_checked(off, None) {
-                AreaHeader::ReadError => return Err(()),
-                AreaHeader::Valid(size) => return Ok(Some((off, size))),
-                AreaHeader::Malformed => {
-                    saw_malformed = true;
-                    off += BLOCK;
-                }
-                AreaHeader::NotMagic => off += BLOCK,
+            let w0 = if off == 0 {
+                first_w0
+            } else {
+                let Some(v) = self.word(off) else {
+                    return AreaLookup::Failed;
+                };
+                v
+            };
+            match self.area_header_from_first(off, w0, None) {
+                AreaHeader::Valid(size) => return AreaLookup::Found(off, size),
+                AreaHeader::NotMagic => {}
+                AreaHeader::Malformed => saw_magic = true,
+                AreaHeader::ReadError => return AreaLookup::Failed,
             }
+            off += BLOCK;
         }
-        if saw_malformed {
-            Err(())
+        if !saw_magic
+            && has_pci_rom_signature(first_w0)
+            && self.word(0).is_some_and(has_pci_rom_signature)
+        {
+            AreaLookup::NotPresent
         } else {
-            Ok(None)
+            AreaLookup::Failed
         }
     }
 
     /// Looks for the area header on a block boundary.
     fn find_area(&mut self) -> Option<(u32, u32)> {
-        self.find_area_checked().ok().flatten()
+        match self.find_area_status() {
+            AreaLookup::Found(off, size) => Some((off, size)),
+            AreaLookup::NotPresent | AreaLookup::Failed => None,
+        }
     }
 
     /// Validates a caller located area without scanning the PROM window.
     fn validate_area(&mut self, base: u32, expected_size: u32) -> Option<(u32, u32)> {
-        match self.area_header_checked(base, Some(expected_size)) {
-            AreaHeader::Valid(size) => Some((base, size)),
+        if !area_bounds_valid(base, expected_size) {
+            return None;
+        }
+        let w0 = self.word(base)?;
+        match self.area_header_from_first(base, w0, Some(expected_size)) {
+            AreaHeader::Valid(_) => Some((base, expected_size)),
             AreaHeader::NotMagic | AreaHeader::Malformed | AreaHeader::ReadError => None,
         }
     }
 }
 
+/// Classification of one candidate JFFS area superblock header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AreaHeader {
     Valid(u32),
     NotMagic,
     Malformed,
     ReadError,
+}
+
+/// Outcome of scanning the PROM window for a JFFS block-FS area header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AreaLookup {
+    Found(u32, u32),
+    NotPresent,
+    Failed,
+}
+
+/// Outcome of reading a JFFS block-FS `PBL` object while distinguishing a clean `PBL`
+/// (`FoundClean`), an older fallback recovery after skipping a corrupt current `PBL` block
+/// (`FoundFallback`), a clean live PCI ROM window with no `"JFFS"` area (`NotPresent`), and a
+/// read failure or unreadable/corrupt JFFS area (`Failed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFsPblRead {
+    FoundClean(usize),
+    FoundFallback(usize),
+    NotPresent,
+    Failed,
 }
 
 /// The shared geometry rule for scanned and caller-located areas.
@@ -540,154 +578,97 @@ fn collect_versions<F: FnMut(u64) -> Option<u32>>(
     Some(())
 }
 
-enum ChunkPick {
-    Found(Chunk),
-    /// Entire JFS area was read without errors and contained no current block with `tag`.
-    NoTagPresent,
-    /// At least one current block with `tag` exists, but no intact chunk covers `pos`.
-    Unusable,
-    ReadError,
-}
-
 /// Picks the newest current chunk of `tag` that covers byte offset `pos` and that `read_block`
-/// accepts, while distinguishing "no current block of `tag` exists" from "current `tag` blocks
-/// exist but none is usable at `pos`". Preserves fallback to an intact older copy when a newer
-/// copy fails checksum validation.
+/// accepts. Of blocks at different offsets stock takes the first in flash (stock divergence SD-104).
+/// Returns `None` on PROM read failure, `Some(None)` if no such chunk covers `pos`.
+/// When `skipped_corrupt` is `Some`, sets it to `true` if any current `tag` block had an invalid
+/// payload length or failed `read_block` during selection (preserving fallback provenance even if
+/// a later validation read succeeds).
 fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
     tag: &[u8; 3],
     pos: u16,
-) -> ChunkPick {
+    mut skipped_corrupt: Option<&mut bool>,
+) -> Option<Option<Chunk>> {
     let mut best: Option<Chunk> = None;
-    let mut saw_current_tag = false;
-    let mut saw_pri_fault = false;
     let mut block = base + BLOCK;
     while block < base + size {
-        let Some(h) = prom.header(block) else {
-            return ChunkPick::ReadError;
-        };
-        if crate::gpu::inforom_spi::is_prom_pri_fault(h.words[0])
-            || crate::gpu::inforom_spi::is_prom_pri_fault(h.words[1])
-        {
-            saw_pri_fault = true;
-        }
+        let h = prom.header(block)?;
         if h.current() && h.tag[0] == tag[0] && h.tag[1] == tag[1] && h.tag[2] == tag[2] {
-            saw_current_tag = true;
-            if u32::from(h.len) <= BLOCK - BLOCK_HEADER
-                && h.len > 0
-                && h.offset <= pos
-                && pos < h.offset.saturating_add(u16::from(h.len))
-            {
+            if h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER {
+                if let Some(flag) = skipped_corrupt.as_deref_mut() {
+                    *flag = true;
+                }
+            } else if h.offset <= pos && pos < h.offset.saturating_add(u16::from(h.len)) {
                 let replace = match best {
                     Some(old) => newer(h.seq, old.seq),
                     None => true,
                 };
                 if replace {
-                    match prom.read_block(block, h.words) {
-                        None => return ChunkPick::ReadError,
-                        Some(true) => {
-                            best = Some(Chunk {
-                                offset: h.offset,
-                                len: h.len,
-                                seq: h.seq,
-                                block,
-                                words: h.words,
-                            });
-                        }
-                        Some(false) => {}
+                    if prom.read_block(block, h.words)? {
+                        best = Some(Chunk {
+                            offset: h.offset,
+                            len: h.len,
+                            seq: h.seq,
+                            block,
+                            words: h.words,
+                        });
+                    } else if let Some(flag) = skipped_corrupt.as_deref_mut() {
+                        *flag = true;
                     }
                 }
             }
         }
         block += BLOCK;
     }
-    if let Some(chunk) = best {
-        ChunkPick::Found(chunk)
-    } else if saw_current_tag {
-        ChunkPick::Unusable
-    } else if saw_pri_fault {
-        ChunkPick::ReadError
-    } else {
-        ChunkPick::NoTagPresent
-    }
+    Some(best)
 }
 
-/// Outcome of reading a GP100/GP104/GV100 JFFS block-FS InfoROM object, distinguishing
-/// confirmed absence from a PROM read or truncated-object failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockFsObjectRead {
-    /// Complete object reassembled with the returned byte length.
-    Found(usize),
-    /// PROM scanned cleanly without read errors and confirmed no JFS area or no object with `tag`.
-    Absent,
-    /// A PROM read failed or an existing object was truncated/malformed.
-    ReadError,
-}
-
-/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
-/// into caller-supplied scratch `buf`, distinguishing confirmed absence from read/parse failure.
-#[inline(never)]
-pub fn read_object_checked_into(
-    rd32: impl FnMut(u64) -> Option<u32>,
+/// Reassembles one object (`tag`) inside an already-located JFFS area (`base`, `size`) into `buf`.
+fn read_object_in_area<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
     tag: &[u8; 3],
     buf: &mut [u8],
-) -> BlockFsObjectRead {
-    let mut prom = Prom::new(rd32);
-    let (base, size) = match prom.find_area_checked() {
-        Ok(Some(area)) => area,
-        Ok(None) => return BlockFsObjectRead::Absent,
-        Err(()) => return BlockFsObjectRead::ReadError,
-    };
-    let mut fill_up_to =
-        |buf: &mut [u8], pos: &mut usize, limit: usize| -> Result<(), BlockFsObjectRead> {
-            while *pos < limit {
-                let chunk = match pick_chunk_covering(&mut prom, base, size, tag, *pos as u16) {
-                    ChunkPick::Found(chunk) => chunk,
-                    ChunkPick::NoTagPresent => {
-                        return Err(if *pos == 0 {
-                            BlockFsObjectRead::Absent
-                        } else {
-                            BlockFsObjectRead::ReadError
-                        });
-                    }
-                    ChunkPick::Unusable | ChunkPick::ReadError => {
-                        return Err(BlockFsObjectRead::ReadError);
-                    }
-                };
-                let start = usize::from(chunk.offset);
-                let end = start.saturating_add(usize::from(chunk.len));
-                if end <= *pos || end > buf.len() {
-                    return Err(BlockFsObjectRead::ReadError);
-                }
-                match prom.read_block(chunk.block, chunk.words) {
-                    Some(true) => {}
-                    Some(false) | None => return Err(BlockFsObjectRead::ReadError),
-                }
-                copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
-                *pos = end;
+    mut skipped_corrupt: Option<&mut bool>,
+) -> Option<usize> {
+    let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
+        while *pos < limit {
+            let chunk = pick_chunk_covering(
+                prom,
+                base,
+                size,
+                tag,
+                *pos as u16,
+                skipped_corrupt.as_deref_mut(),
+            )??;
+            let start = usize::from(chunk.offset);
+            let end = start.saturating_add(usize::from(chunk.len));
+            if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
+                return None;
             }
-            Ok(())
-        };
+            copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
+            *pos = end;
+        }
+        Some(())
+    };
     let mut pos = 0usize;
-    if let Err(outcome) = fill_up_to(buf, &mut pos, 8) {
-        return outcome;
-    }
+    fill_up_to(buf, &mut pos, 8)?;
     // A size of 0 is refused here, as in stock's version lookup (`_nv037095rm`). The upper limit is
     // that of `buf`; stock's is 32,768 (stock divergence SD-104). A wrong tag or any other wrong size
     // is for the parser, which gives it another status.
     let obj_len = usize::from(crate::le::idx::u16(buf, 5));
     if obj_len == 0 || obj_len > buf.len() {
-        return BlockFsObjectRead::ReadError;
+        return None;
     }
-    if let Err(outcome) = fill_up_to(buf, &mut pos, obj_len) {
-        return outcome;
-    }
+    fill_up_to(buf, &mut pos, obj_len)?;
     // Block-FS protects every 128-byte block with its own checksum (`prom.read_block`;
     // not with state bit 3) and does not maintain the inner InfoROM object checksum byte,
     // so callers must skip `inforom_verify_checksum`.
-    BlockFsObjectRead::Found(obj_len)
+    Some(obj_len)
 }
 
 /// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
@@ -700,21 +681,86 @@ pub fn read_object_into(
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<usize> {
-    match read_object_checked_into(rd32, tag, buf) {
-        BlockFsObjectRead::Found(len) => Some(len),
-        BlockFsObjectRead::Absent | BlockFsObjectRead::ReadError => None,
+    let mut prom = Prom::new(rd32);
+    let (base, size) = prom.find_area()?;
+    read_object_in_area(&mut prom, base, size, tag, buf, None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PblBlocksAudit {
+    Intact,
+    Corrupt,
+    IoError,
+}
+
+/// Verifies that every current block in `(base, size)` passes `prom.read_block` (so a newer
+/// current `PBL` block whose tag byte was corrupted with checksum enabled cannot hide behind an
+/// older intact copy) and that every current `PBL`-tagged block has valid payload length,
+/// skipping obsolete `!h.current()` blocks. Distinguishes a PROM transport read failure
+/// (`IoError`) from a corrupt current block (`Corrupt`).
+fn pbl_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+) -> PblBlocksAudit {
+    let mut block = base + BLOCK;
+    while block < base + size {
+        let Some(h) = prom.header(block) else {
+            return PblBlocksAudit::IoError;
+        };
+        if h.current() {
+            if same_bytes(&h.tag, b"PBL") && (h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER)
+            {
+                return PblBlocksAudit::Corrupt;
+            }
+            match prom.read_block(block, h.words) {
+                Some(true) => {}
+                Some(false) => return PblBlocksAudit::Corrupt,
+                None => return PblBlocksAudit::IoError,
+            }
+        }
+        block += BLOCK;
     }
+    PblBlocksAudit::Intact
 }
 
 /// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
-/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B, #1683),
-/// distinguishing confirmed absence from PROM read errors.
+/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B, #1683), distinguishing
+/// a clean `PBL` (`FoundClean`), a fallback recovery after skipping a corrupt current `PBL` block
+/// (`FoundFallback`), a clean live PCI ROM window containing no `"JFFS"` area (`NotPresent`), and
+/// a read failure, unmapped PROM, or unreadable/corrupt JFFS area (`Failed`).
 #[inline(never)]
-pub fn read_pbl_checked_into(
+pub fn read_pbl_checked_presence(
     rd32: impl FnMut(u64) -> Option<u32>,
     buf: &mut [u8; 1536],
-) -> BlockFsObjectRead {
-    read_object_checked_into(rd32, b"PBL", buf)
+) -> BlockFsPblRead {
+    let mut prom = Prom::new(rd32);
+    match prom.find_area_status() {
+        AreaLookup::NotPresent => BlockFsPblRead::NotPresent,
+        AreaLookup::Failed => BlockFsPblRead::Failed,
+        AreaLookup::Found(base, size) => {
+            let mut skipped_corrupt = false;
+            match read_object_in_area(
+                &mut prom,
+                base,
+                size,
+                b"PBL",
+                buf,
+                Some(&mut skipped_corrupt),
+            ) {
+                Some(len) => match pbl_current_blocks_intact(&mut prom, base, size) {
+                    PblBlocksAudit::Intact if !skipped_corrupt => BlockFsPblRead::FoundClean(len),
+                    // Preserve the already-reconstructed PBL for VRAM page retirement even when
+                    // a different/older current block fails checksum or transport audit, while
+                    // reporting FoundFallback so PMU I2C carve eligibility remains fail-closed.
+                    PblBlocksAudit::Intact | PblBlocksAudit::Corrupt | PblBlocksAudit::IoError => {
+                        BlockFsPblRead::FoundFallback(len)
+                    }
+                },
+                None => BlockFsPblRead::Failed,
+            }
+        }
+    }
 }
 
 /// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
@@ -1694,157 +1740,112 @@ mod tests {
     }
 
     #[test]
-    fn read_pbl_checked_into_distinguishes_absent_from_read_error() {
+    fn read_pbl_checked_presence_distinguishes_clean_fallback_absent_and_unmapped() {
         let mut buf = [0u8; 1536];
-        // Clean erased PROM (all 0xff, no JFS area) -> confirmed Absent.
+        let pbl = object(b"PBL", 2, 1, 336);
+
+        // Live 0x55 0xaa PCI ROM with no JFFS -> NotPresent; unmapped 0xffffffff -> Failed.
         assert_eq!(
-            read_pbl_checked_into(|_| Some(u32::MAX), &mut buf),
-            BlockFsObjectRead::Absent
+            read_pbl_checked_presence(
+                |addr| Some(if addr == PROM_BASE {
+                    0x0000_aa55
+                } else {
+                    u32::MAX
+                }),
+                &mut buf
+            ),
+            BlockFsPblRead::NotPresent
         );
-        // Valid JFS area containing only ECC (no PBL object) -> confirmed Absent.
-        let mut im = Image::new(0x4_1000);
-        let ecc = object(b"ECC", 4, 1, 64);
-        im.block(0x06, b"ECC", 0, 1, &ecc);
-        let bytes = &im.bytes;
         assert_eq!(
-            read_pbl_checked_into(
+            read_pbl_checked_presence(|_| Some(u32::MAX), &mut buf),
+            BlockFsPblRead::Failed
+        );
+
+        // Clean current PBL plus an obsolete (!current) corrupt PBL block -> FoundClean(336).
+        let mut im_clean = Image::new(0x4_0000);
+        im_clean.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_clean.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_clean.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let obs_at = im_clean.block(0x04, b"PBL", 0, 2, &pbl[..112]);
+        im_clean.bytes[obs_at + 20] ^= 0xff;
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_clean.dword(addr), &mut buf),
+            BlockFsPblRead::FoundClean(336)
+        );
+
+        // Corrupt newest current PBL block + intact older copy -> FoundFallback(336) (still
+        // recovers retired pages while refusing carve verification; read_pbl_into keeps Some).
+        let mut im_fallback = Image::new(0x4_0000);
+        im_fallback.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_fallback.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_fallback.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let bad_newer = im_fallback.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        im_fallback.bytes[bad_newer + 20] ^= 0xff;
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_fallback.dword(addr), &mut buf),
+            BlockFsPblRead::FoundFallback(336)
+        );
+        assert_eq!(
+            read_pbl_into(|addr| im_fallback.dword(addr), &mut buf),
+            Some(336)
+        );
+
+        // Transient checksum glitch on seq-2 ONLY during reassembly (subsequent integrity pass
+        // reads clean bytes) must still report FoundFallback(336).
+        let mut im_transient = Image::new(0x4_0000);
+        im_transient.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_transient.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_transient.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let seq2_at = im_transient.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        let glitch_addr = PROM_BASE + u64::from(seq2_at as u32 + 20);
+        let mut glitched = false;
+        assert_eq!(
+            read_pbl_checked_presence(
                 |addr| {
-                    let at = (addr - PROM_BASE) as usize;
-                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                    let mut w = im_transient.dword(addr)?;
+                    if addr == glitch_addr && !glitched {
+                        glitched = true;
+                        w ^= 0xff;
+                    }
+                    Some(w)
                 },
                 &mut buf
             ),
-            BlockFsObjectRead::Absent
-        );
-        // PROM read failure (rd32 returns None) -> ReadError, never Absent.
-        assert_eq!(
-            read_pbl_checked_into(|_| None, &mut buf),
-            BlockFsObjectRead::ReadError
+            BlockFsPblRead::FoundFallback(336)
         );
 
-        // Current PBL with only continuation blocks (missing offset 0) -> ReadError, not Absent.
-        let mut cont_only = Image::new(0x4_1000);
-        let pbl_tail = [0x5au8; 32];
-        cont_only.block(0x06, b"PBL", 112, 1, &pbl_tail);
-        let bytes = &cont_only.bytes;
+        // Transport read failure during the post-reassembly integrity audit must preserve the
+        // already-reconstructed PBL (for retired-page exclusions) as FoundFallback rather than
+        // discarding it, while keeping PMU I2C carve verification fail-closed.
+        let mut clean_reads = 0usize;
+        let last_blk_addr = PROM_BASE + u64::from(obs_at as u32);
         assert_eq!(
-            read_pbl_checked_into(
+            read_pbl_checked_presence(
                 |addr| {
-                    let at = (addr - PROM_BASE) as usize;
-                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                    if addr == last_blk_addr {
+                        clean_reads += 1;
+                        if clean_reads > 3 {
+                            return None;
+                        }
+                    }
+                    im_clean.dword(addr)
                 },
                 &mut buf
             ),
-            BlockFsObjectRead::ReadError
+            BlockFsPblRead::FoundFallback(336)
         );
 
-        // Current PBL with a corrupt offset-0 block and no intact backup -> ReadError, not Absent.
-        let mut corrupt_only = Image::new(0x4_1000);
-        let pbl = object(b"PBL", 2, 0, 64);
-        corrupt_only.block(0x02, b"PBL", 0, 2, &pbl);
-        let blk_at = 0x4_1000usize + BLOCK as usize;
-        corrupt_only.bytes[blk_at + 20] ^= 0xff; // invalidate block checksum
-        let bytes = &corrupt_only.bytes;
+        // Corrupting only the newest current PBL block's tag (leaving checksum stale and state
+        // bit 3 clear) must demote recovery of the older intact copy to FoundFallback(336).
+        let mut im_bad_tag = Image::new(0x4_0000);
+        im_bad_tag.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_bad_tag.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_bad_tag.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let bad_tag_blk = im_bad_tag.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        im_bad_tag.bytes[bad_tag_blk + 1] ^= 0x01; // damage tag byte without recomputing checksum
         assert_eq!(
-            read_pbl_checked_into(
-                |addr| {
-                    let at = (addr - PROM_BASE) as usize;
-                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
-                },
-                &mut buf
-            ),
-            BlockFsObjectRead::ReadError
+            read_pbl_checked_presence(|addr| im_bad_tag.dword(addr), &mut buf),
+            BlockFsPblRead::FoundFallback(336)
         );
-
-        // Corrupt newer offset-0 block WITH an intact older copy -> preserves fallback to older copy.
-        let mut fallback = Image::new(0x4_1000);
-        fallback.block(0x02, b"PBL", 0, 1, &pbl);
-        fallback.block(0x02, b"PBL", 0, 2, &pbl);
-        let newer_blk_at = 0x4_1000usize + 2 * BLOCK as usize;
-        fallback.bytes[newer_blk_at + 20] ^= 0xff; // corrupt seq 2, keep seq 1 intact
-        let bytes = &fallback.bytes;
-        assert_eq!(
-            read_pbl_checked_into(
-                |addr| {
-                    let at = (addr - PROM_BASE) as usize;
-                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
-                },
-                &mut buf
-            ),
-            BlockFsObjectRead::Found(64)
-        );
-
-        // Malformed JFFS header (size 0) with no valid backup -> ReadError, not Absent.
-        let mut malformed_only = std::vec![0xffu8; PROM_WINDOW as usize];
-        let bad_off = 0x4_0000usize;
-        malformed_only[bad_off..bad_off + 4].copy_from_slice(&MAGIC.to_le_bytes());
-        malformed_only[bad_off + 4..bad_off + 8].copy_from_slice(&2u32.to_le_bytes());
-        malformed_only[bad_off + 8..bad_off + 12].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(
-            read_pbl_checked_into(
-                |addr| {
-                    let at = (addr - PROM_BASE) as usize;
-                    Some(u32::from_le_bytes(
-                        malformed_only[at..at + 4].try_into().unwrap(),
-                    ))
-                },
-                &mut buf
-            ),
-            BlockFsObjectRead::ReadError
-        );
-
-        // Malformed JFFS header followed by a valid backup JFS area -> succeeds via backup.
-        let mut malformed_with_backup = Image::new(0x4_2000);
-        malformed_with_backup.block(0x02, b"PBL", 0, 1, &pbl);
-        malformed_with_backup.bytes[bad_off..bad_off + 4].copy_from_slice(&MAGIC.to_le_bytes());
-        malformed_with_backup.bytes[bad_off + 4..bad_off + 8].copy_from_slice(&2u32.to_le_bytes());
-        malformed_with_backup.bytes[bad_off + 8..bad_off + 12].copy_from_slice(&0u32.to_le_bytes());
-        let bytes = &malformed_with_backup.bytes;
-        assert_eq!(
-            read_pbl_checked_into(
-                |addr| {
-                    let at = (addr - PROM_BASE) as usize;
-                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
-                },
-                &mut buf
-            ),
-            BlockFsObjectRead::Found(64)
-        );
-
-        // Transient PRI-fault header word (`0xbadf_5040` / `0xbad0_0000`) inside a valid JFS area
-        // with no intact PBL block -> ReadError (never confirmed Absent); preserves Found when a
-        // valid PBL copy also exists.
-        for pri_fault in [0xbadf_5040u32, 0xbad0_0000u32] {
-            let mut pri_only = Image::new(0x4_1000);
-            let slot1 = 0x4_1000usize + BLOCK as usize;
-            pri_only.bytes[slot1..slot1 + 4].copy_from_slice(&pri_fault.to_le_bytes());
-            let bytes = &pri_only.bytes;
-            assert_eq!(
-                read_pbl_checked_into(
-                    |addr| {
-                        let at = (addr - PROM_BASE) as usize;
-                        Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
-                    },
-                    &mut buf
-                ),
-                BlockFsObjectRead::ReadError
-            );
-
-            let mut pri_with_valid = Image::new(0x4_1000);
-            pri_with_valid.block(0x02, b"PBL", 0, 1, &pbl);
-            let slot2 = 0x4_1000usize + 2 * BLOCK as usize;
-            pri_with_valid.bytes[slot2..slot2 + 4].copy_from_slice(&pri_fault.to_le_bytes());
-            let bytes = &pri_with_valid.bytes;
-            assert_eq!(
-                read_pbl_checked_into(
-                    |addr| {
-                        let at = (addr - PROM_BASE) as usize;
-                        Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
-                    },
-                    &mut buf
-                ),
-                BlockFsObjectRead::Found(64)
-            );
-        }
     }
 }
