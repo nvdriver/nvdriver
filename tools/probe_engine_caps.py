@@ -130,17 +130,18 @@ def read_engine_caps(control):
               if engine < COPY0 + PROBE_COPIES and mask & (1 << (engine - COPY0))]
     advertised_mask = sum(1 << (engine - COPY0) for engine in advertised)
     complete = len(copies) == len(advertised) and mask == advertised_mask
+    aggregate_words = [aggregate[2 * i:2 * i + 2].hex() for i in range(COPY_COUNT)]
     queries = []
     for engine in copies:
         index = engine - COPY0
-        word = aggregate[2 * index:2 * index + 2].hex()
+        word = aggregate_words[index]
         for kind in (engine, 0x40 + index):
             request = struct.pack("<IH2s", kind, 0, b"\xa5\x5a")
             status, raw = ce_reply(control, CE_GET_CAPS_V2, request, f"CE {kind}")
             queries.append({"index": index, "engine": kind, "alias": kind != engine,
                             "aggregate": word, "status": status, "response": raw[4:].hex()})
-    return {"engines": engines, "classes": classes, "present": hex(mask), "ce": queries,
-            "pce": pce_routes(control, copies, aggregate, complete)}
+    return {"engines": engines, "classes": classes, "present": hex(mask),
+            "aggregate_words": aggregate_words, "ce": queries, "pce": pce_routes(control, copies, aggregate, complete)}
 
 
 def engine_queries(ctl, client, sub, out):

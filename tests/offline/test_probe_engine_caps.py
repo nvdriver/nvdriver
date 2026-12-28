@@ -117,8 +117,11 @@ class EngineProbeTests(unittest.TestCase):
     def test_copy_queries_require_both_inventories(self):
         self.engines = [1, 9, 10, 12, 19]
         self.mask = 0b1101
+        self.caps = bytes.fromhex("e303 e303 abcd ea03 f203")
         result = probe.read_engine_caps(self.control)
         self.assertEqual([q["engine"] for q in result["ce"]], [9, 64, 12, 67])
+        self.assertEqual(result["aggregate_words"],
+                         ["e303", "e303", "abcd", "ea03", "f203"] + ["0000"] * 5)
         self.assertFalse(result["pce"]["complete"])
         self.assertEqual([row["engine"] for row in result["pce"]["routes"]], [9, 12])
         self.assertTrue(all(row["shared_mismatch"] is None for row in result["pce"]["routes"]))
@@ -167,13 +170,18 @@ class EngineProbeTests(unittest.TestCase):
 
     def test_ce_malformed_replies_stop_immediately(self):
         for bad_reply in ((0, bytes(8)), (0, b"short"), (0x1F, bytes(8))):
+            calls = []
+
             def control(cmd, size, data=b""):
+                calls.append((cmd, size, data))
                 if cmd == 0x20802A03:
                     return bad_reply
                 return self.control(cmd, size, data)
 
             with self.subTest(reply=bad_reply), self.assertRaisesRegex(RuntimeError, "CE 9"):
                 probe.read_engine_caps(control)
+            self.assertEqual(calls[-2:], [(0x20802A0A, 136, b""),
+                                          (0x20802A03, 8, struct.pack("<IH2s", 9, 0, b"\xa5\x5a"))])
 
     def test_class_fill_rejects_header_changes_or_incomplete_writes(self):
         for fault in ("engine", "count", "pointer", "tail", "missing"):
@@ -245,10 +253,29 @@ class EngineProbeTests(unittest.TestCase):
                 os.open.assert_called_with("/dev/nvidia7", os.O_RDWR)
         return rc, stdout.getvalue(), events
 
+    def test_capture_required_before_device_open(self):
+        with mock.patch.object(rm, "os") as os, contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                probe.main([])
+            self.assertEqual(error.exception.code, 2)
+            os.open.assert_not_called()
+
+    def test_fb_control_open_failure_keeps_stdout_empty(self):
+        stdout = io.StringIO()
+        with (mock.patch.object(sys, "argv", ["probe_fb_stats.py"]),
+              mock.patch.object(rm, "open", side_effect=OSError, create=True),
+              mock.patch.object(rm, "os") as os,
+              contextlib.redirect_stdout(stdout)):
+            os.open.side_effect = OSError
+            with self.assertRaises(OSError):
+                rm.main()
+        os.open.assert_called_once_with("/dev/nvidiactl", os.O_RDWR)
+        self.assertEqual(stdout.getvalue(), "")
+
     def test_lifecycle_and_fail_closed_output(self):
         rc, output, events = self.run_cli()
         self.assertEqual((rc, events), (0, ["free", 11, 10]))
-        self.assertEqual(set(json.loads(output)), {"rm_api_version", "engines", "classes", "present", "ce", "pce"})
+        self.assertEqual(set(json.loads(output)), {"rm_api_version", "engines", "classes", "present", "aggregate_words", "ce", "pce"})
         for options, cleanup in [
             ({"version": b"620.85.02"}, [10]), ({"reply": 0}, [10]),
             ({"ids": ()}, ["free", 10]), ({"ids": (11, 77)}, ["free", 10]),
