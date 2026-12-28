@@ -545,6 +545,16 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_arm(irq));
  assert(c.effective_en == 1 && enables == initial_enables && !irq->mask_required);
  assert(nv_rs_irq_arm(irq) == -EBUSY);
+
+ /* A failed restore followed by a failed remask must retain the mask obligation. */
+ c.mask_error = -EIO;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ c.effective_en = 0;
+ c.unmask_error = -EIO;
+ assert(nv_rs_irq_arm(irq) == -EIO);
+ assert(irq->mask_required && !irq->armed && enables == initial_enables);
+ c.unmask_error = 0;
+ c.mask_error = 0;
  assert(!nv_rs_irq_close(irq));
  tests++;
 
@@ -666,5 +676,5 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 47 ? 0 : 1;
+ return tests == 48 ? 0 : 1;
 }

@@ -198,20 +198,28 @@ const KERNEL_CB_RING: usize = 512;
 const SEMSURF_CB_RING: usize = 1024;
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
-    let mut v = u32::MAX;
-    unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
-    v
+    rd_raw(pci, a).1
 }
 
-fn rd_checked(pci: *mut c_void, a: u32) -> Result<u32, i32> {
+fn rd_raw(pci: *mut c_void, a: u32) -> (i32, u32) {
     let mut v = u32::MAX;
     // SAFETY: `pci` is the live `nv_rs_pci` handle owned by this GPU/Events instance
     // (`nv_rs_pci_read32_irq` validates BAR0 bounds) and `&mut v` is a valid stack slot.
     let err = unsafe { nv_rs_pci_read32_irq(pci, u64::from(a), &mut v) };
+    (err, v)
+}
+
+fn rd_checked(pci: *mut c_void, a: u32) -> Result<u32, i32> {
+    checked_pri_read(rd_raw(pci, a))
+}
+
+fn checked_pri_read((err, v): (i32, u32)) -> Result<u32, i32> {
     if err != 0 {
         Err(err)
     } else if v == u32::MAX {
         Err(ENODEV)
+    } else if is_pri_fault_word(v) {
+        Err(-5) // EIO
     } else {
         Ok(v)
     }
@@ -1730,29 +1738,59 @@ unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
     )
 }
 
-unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
-    unsafe {
-        let e = &*ctx.cast::<Events>();
-        let _disp_guard = DispIrqGuard::acquire(e.pci);
-        for &leaf in e.leaf[..e.nleaf].iter() {
-            let en = e.leaf_bits(leaf);
-            wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
-            wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
-        }
-        if e.vec[SLOT_DISP] != u32::MAX {
-            e.unhandled_disp.store(0, Ordering::Relaxed);
-            e.disp_storm_masked.store(false, Ordering::Release);
-            e.disp_storm_rearm_used.store(false, Ordering::Release);
-        }
-        wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
-        if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
-            wr(e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
-        }
-        if e.msi_policy.should_rearm_msi_on_unmask() {
-            wr(e.pci, MSI_REARM, 0);
-        }
-        0
+fn restore_enable(
+    reg: u32,
+    bits: u32,
+    write: impl FnOnce(u32, u32) -> i32,
+    read: impl FnOnce(u32) -> Result<u32, i32>,
+) -> i32 {
+    let err = write(reg, bits);
+    if err != 0 {
+        return err;
     }
+    match read(reg) {
+        Err(err) => err,
+        Ok(enabled) if enabled & bits == bits => 0,
+        Ok(_) => -5, // EIO
+    }
+}
+
+unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: The IRQ owner keeps the registered Events allocation live throughout this callback.
+    let e = unsafe { &*ctx.cast::<Events>() };
+    let _disp_guard = DispIrqGuard::acquire(e.pci);
+    let write = |reg, val| wr_rc(e.pci, reg, val);
+    let read = |reg| rd_checked(e.pci, reg);
+    for &leaf in &e.leaf[..e.nleaf] {
+        let en = e.leaf_bits(leaf);
+        let err = write(INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
+        if err != 0 {
+            return err;
+        }
+        let err = restore_enable(INTR + 0x1200 + 4 * leaf, en, write, read); // LEAF_EN_SET
+        if err != 0 {
+            return err;
+        }
+    }
+    if e.vec[SLOT_DISP] != u32::MAX {
+        e.unhandled_disp.store(0, Ordering::Relaxed);
+        e.disp_storm_masked.store(false, Ordering::Release);
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
+    }
+    let err = restore_enable(INTR + 0x1608, e.top, write, read); // TOP_EN_SET
+    if err != 0 {
+        return err;
+    }
+    if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
+        let err = write(PDISP_FE_INTR_RETRIGGER_LOW, 1);
+        if err != 0 {
+            return err;
+        }
+    }
+    if e.msi_policy.should_rearm_msi_on_unmask() {
+        return write(MSI_REARM, 0);
+    }
+    0
 }
 
 static GA10X_OPS: IrqCallbacks = IrqCallbacks {
@@ -2016,7 +2054,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
                 // by this `stop()` call) and `g` (owning `g.events()`) remains alive until teardown.
                 unsafe { nv_rs_irq_close(irq) }
             },
-            || rd_checked(g.pci, 0).is_err(),
+            || rd_checked(g.pci, 0) == Err(ENODEV),
             || {
                 // SAFETY: `irq` is still exclusively owned (either `hardware_live == false` or
                 // `nv_rs_irq_close` returned `ENODEV` without freeing it) and BAR0 link loss was
@@ -4449,6 +4487,20 @@ mod tests {
                 ('R', PMC_INTR_EN_CLEAR_NONSTALL, 0),
             ]
         );
+    }
+
+    #[test]
+    fn ga10x_restore_requires_valid_enabled_bits() {
+        let reg = INTR + 0x1608;
+        let write = |_, _| 0;
+        assert_eq!(restore_enable(reg, 3, write, |_| Ok(7)), 0);
+        assert_eq!(restore_enable(reg, 3, write, |_| Ok(1)), -5);
+        assert_eq!(restore_enable(reg, 3, |_, _| -16, |_| Ok(3)), -16);
+        assert_eq!(restore_enable(reg, 3, write, |_| checked_pri_read((0, u32::MAX))), ENODEV);
+        for word in [0xbad0_0000, 0xbadf_ffff] {
+            assert_eq!(checked_pri_read((0, word)), Err(-5));
+            assert_eq!(mask_ga10x_mmio(3, &[0], |_| 1, write, |_| checked_pri_read((0, word))), -5);
+        }
     }
 
     #[test]
