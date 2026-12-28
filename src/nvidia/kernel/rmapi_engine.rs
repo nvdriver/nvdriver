@@ -687,6 +687,7 @@ struct LiveIrqContext {
     total_serviced: AtomicU32,
     pfifo_left: AtomicU32,
     pgraph_fifo_restore_pending: AtomicBool,
+    pgraph_clear_owed: AtomicBool,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
 }
@@ -707,6 +708,7 @@ impl LiveIrqContext {
             total_serviced: AtomicU32::new(0),
             pfifo_left: AtomicU32::new(0),
             pgraph_fifo_restore_pending: AtomicBool::new(false),
+            pgraph_clear_owed: AtomicBool::new(false),
             sm_errors: SmErrors::new(),
         }
     }
@@ -910,6 +912,7 @@ impl LiveIrqContext {
                 }
             }
         }
+        self.pgraph_clear_owed.fetch_or(outcome.pgraph_clear_owed, Ordering::Release);
         if outcome.should_note_irq_serviced(succeeded) {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
             unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_SERVICED, outcome.pgraph_serviced) };
@@ -965,7 +968,7 @@ impl LiveIrqContext {
                     let _ = self.mask_stall_under_top_lock(pci, base_servicer.active_mask);
                 }
             }
-            #[cfg(not(nv_rs_edu_guest))] if final_servicer.stuck_mask & PMC_BIT_PGRAPH != 0 && outcome.pgraph_pri_fault { defer_irq_refresh_retry(gpu_id, pci); } // stock divergence SD-80
+            #[cfg(not(nv_rs_edu_guest))] finish_irq_arm_retries(gpu_id, pci, &outcome, false);
             return (gpu_id, runtime_gen);
         }
         let failed_mask = base_servicer.active_mask;
@@ -980,6 +983,7 @@ impl LiveIrqContext {
         }
         let pmc0 = pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX);
         outcome.stuck_mask |= failed_mask;
+        #[cfg(not(nv_rs_edu_guest))] finish_irq_arm_retries(gpu_id, pci, &outcome, false);
         log_gv100_service_outcome(
             gpu_id,
             &outcome,
@@ -1194,6 +1198,10 @@ pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))] fn finish_irq_arm_retries(gpu_id: u32, pci: *mut c_void, out: &ServiceOutcome, reset: bool) {
+    let quarantined_pri = out.stuck_mask & PMC_BIT_PGRAPH != 0 && out.pgraph_pri_fault; // stock divergence SD-80
+    if out.pgraph_clear_owed || quarantined_pri { defer_irq_refresh_retry(gpu_id, pci); } else if reset { reset_irq_refresh_retries(gpu_id); }
+}
 fn clear_gr_reset_deferred(gpu_id: u32) {
     if gpu_id == 0 {
         return;
@@ -2959,7 +2967,7 @@ impl LiveEngine {
             .leaving_pfifo(self.channel_intr_bit());
         servicer.pgraph_fifo_restore_pending = self.pgraph_fifo_restore_pending;
         let mut outcome = ServiceOutcome::default();
-        outcome.pgraph_clear_owed = self.pgraph_clear_owed;
+        outcome.pgraph_clear_owed = self.pgraph_clear_owed | self.live_irq_ctx().is_some_and(|ctx| ctx.pgraph_clear_owed.swap(false, Ordering::AcqRel));
         let run = |eng: &mut LiveEngine,
                    srv: &mut StormGuardedServicer,
                    out: &mut ServiceOutcome,
@@ -2983,14 +2991,8 @@ impl LiveEngine {
             pgraph_only.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
             let mut pgraph_out = ServiceOutcome::default();
             pgraph_out.pgraph_clear_owed = outcome.pgraph_clear_owed;
-            if run(self, &mut pgraph_only, &mut pgraph_out, &mut batch) {
-                servicer = pgraph_only;
-                outcome = pgraph_out;
-                drained = true;
-            } else {
-                servicer.pgraph_fifo_restore_pending = pgraph_only.pgraph_fifo_restore_pending;
-                outcome.pgraph_clear_owed = pgraph_out.pgraph_clear_owed;
-            }
+            drained = run(self, &mut pgraph_only, &mut pgraph_out, &mut batch);
+            (servicer, outcome) = (pgraph_only, pgraph_out);
         }
         self.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
         self.pgraph_clear_owed = outcome.pgraph_clear_owed;
@@ -3046,7 +3048,7 @@ impl LiveEngine {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
                 return false;
             }
-            #[cfg(not(nv_rs_edu_guest))] self.finish_irq_arm_retries(&probe_out, true);
+            #[cfg(not(nv_rs_edu_guest))] finish_irq_arm_retries(self.gpu_id, self.pci, &probe_out, true);
             return true;
         }
         let Some(irq_ctx) = self.live_irq_ctx() else {
@@ -3056,7 +3058,7 @@ impl LiveEngine {
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
                 return false;
             }
-            #[cfg(not(nv_rs_edu_guest))] self.finish_irq_arm_retries(&probe_out, true);
+            #[cfg(not(nv_rs_edu_guest))] finish_irq_arm_retries(self.gpu_id, self.pci, &probe_out, true);
             return true;
         };
         let mut arm_failed = false;
@@ -3168,14 +3170,8 @@ impl LiveEngine {
         if arm_failed {
             return false;
         }
-        #[cfg(not(nv_rs_edu_guest))] self.finish_irq_arm_retries(&probe_out, true);
+        #[cfg(not(nv_rs_edu_guest))] finish_irq_arm_retries(self.gpu_id, self.pci, &probe_out, true);
         true
-    }
-    #[cfg(not(nv_rs_edu_guest))] fn finish_irq_arm_retries(&self, out: &ServiceOutcome, reset: bool) {
-        if out.pgraph_clear_owed || (self.irq_servicer.stuck_mask & PMC_BIT_PGRAPH != 0 && out.pgraph_pri_fault) { // stock divergence SD-80
-            return defer_irq_refresh_retry(self.gpu_id, self.pci);
-        }
-        if reset { reset_irq_refresh_retries(self.gpu_id); }
     }
 
     /// Masks all PMC interrupt sources when rearming a quiesced IRQ owner fails
@@ -3381,23 +3377,20 @@ impl LiveEngine {
             return false;
         }
         let (both, (mut servicer, mut outcome, mut drained)) = (PMC_BIT_PFIFO | PMC_BIT_PGRAPH, self.probe_pgraph_only_servicer(Some(batch)));
-        if !drained && outcome.pgraph_exception_failed {
-            for _ in 0..5 {
-                servicer = StormGuardedServicer { active_mask: both, stuck_mask: 0, ..servicer };
-                crate::ga10x_gsp::busy_us(IRQ_DRAIN_RETRY_US);
-                drained = servicer.thread_service_masked_into_with_sink(self, &mut outcome, batch).is_ok();
-                if drained || !outcome.pgraph_exception_failed { break; }
-            }
-            if !drained && outcome.pgraph_exception_failed {
-                servicer = StormGuardedServicer { active_mask: PMC_BIT_PFIFO, stuck_mask: PMC_BIT_PGRAPH, ..servicer };
-                drained = servicer.thread_service_masked_into_with_sink(self, &mut outcome, batch).is_ok();
-            }
-            drained &= !outcome.pgraph_clear_owed || servicer.active_mask != 0;
-            self.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
-            self.pgraph_clear_owed = outcome.pgraph_clear_owed;
-            if !drained && !self.pgraph_clear_owed && outcome.error_source_mask == PMC_BIT_PFIFO { (servicer, outcome, drained) = self.probe_pgraph_only_servicer(Some(batch)); }
+        for _ in 0..5 {
+            if drained || !outcome.pgraph_exception_failed { break; }
+            crate::ga10x_gsp::busy_us(IRQ_DRAIN_RETRY_US);
+            drained = servicer.thread_service_masked_into_with_sink(self, &mut outcome, batch).is_ok();
         }
-        if !drained { servicer = StormGuardedServicer { active_mask: 0, stuck_mask: both, ..servicer }; } outcome.stuck_mask = servicer.stuck_mask;
+        if !drained && outcome.pgraph_exception_failed && servicer.active_mask & PMC_BIT_PFIFO != 0 {
+            (servicer.active_mask, servicer.stuck_mask) = (PMC_BIT_PFIFO, PMC_BIT_PGRAPH);
+            drained = servicer.thread_service_masked_into_with_sink(self, &mut outcome, batch).is_ok();
+        }
+        (self.pgraph_fifo_restore_pending, self.pgraph_clear_owed) = (servicer.pgraph_fifo_restore_pending, outcome.pgraph_clear_owed);
+        if !drained && !self.pgraph_clear_owed && outcome.error_source_mask == PMC_BIT_PFIFO { (servicer, outcome, drained) = self.probe_pgraph_only_servicer(Some(batch)); }
+        drained &= !outcome.pgraph_clear_owed || servicer.active_mask != 0;
+        if !drained { (servicer.active_mask, servicer.stuck_mask) = (0, both); }
+        outcome.stuck_mask = servicer.stuck_mask;
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
             irq_ctx.sync_from_engine(
@@ -3427,7 +3420,7 @@ impl LiveEngine {
         // While a live IRQ handle is bound, the caller resets the retry counter only
         // after `rearm_irq_handle` succeeds (or re-masks all PMC sources and retries if
         // rearm fails). When no live IRQ handle is bound, refresh is the final step.
-        #[cfg(not(nv_rs_edu_guest))] self.finish_irq_arm_retries(&outcome, self.irq_handle.is_null());
+        #[cfg(not(nv_rs_edu_guest))] finish_irq_arm_retries(self.gpu_id, self.pci, &outcome, self.irq_handle.is_null());
         true
     }
 
@@ -7983,6 +7976,7 @@ impl LiveEngine {
         if let Some(irq) = self.live_irq_ctx() {
             irq.pgraph_fifo_restore_pending
                 .store(false, Ordering::Release);
+            irq.pgraph_clear_owed.store(false, Ordering::Release);
             irq.sm_errors.clear();
         }
     }
@@ -17792,27 +17786,31 @@ mod tests {
         let (ctx, mut batch, both, set_reg, eoi) = (eng.live_irq_ctx().unwrap(), FatalFaultBatch::new(eng.gpu_id), PMC_BIT_PFIFO | PMC_BIT_PGRAPH, u64::from(PMC_INTR_EN_SET_0), u64::from(XVE_EOI)); for (pmc, fail, gr, ok) in [(PMC_BIT_PFIFO, None, 0, true), (0, Some(0x184), 0, false), (PMC_BIT_PGRAPH, None, 0xbadf_130a, true), (0, None, u32::MAX, true)] {
             clear_gr_reset_deferred(eng.gpu_id); mock.with(|m| { m.reg_writes.clear(); m.fail_reg_writes = fail.into_iter().collect(); m.plain_regs.extend([(0x100, pmc), (0x2100, PFIFO_INTR_0_CHANNEL_INTR | u32::from(pmc == PMC_BIT_PFIFO)), (0x40_0100, 0)]); m.read_seq.insert(0x40_0100, vec![gr; if gr == 0 { 0 } else { 132 }].into()); }); assert!((eng.refresh_pgraph_irq_servicer(false, &mut batch), take_irq_rearm_after_gr_reset(eng.gpu_id), ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire), ctx.pfifo_left.load(Ordering::Acquire)) == (if ok { (true, pmc == PMC_BIT_PGRAPH, both & !pmc, pmc, PFIFO_INTR_0_CHANNEL_INTR) } else { (false, false, PMC_BIT_PGRAPH, PMC_BIT_PFIFO, PFIFO_INTR_0_CHANNEL_INTR) }) && mock_writes_to(0x184).len() == 1 && mock_writes_to(set_reg).is_empty() && mock_writes_to(0x2100).iter().all(|v| v & PFIFO_INTR_0_CHANNEL_INTR == 0) && mock_writes_to(0x40_0100).is_empty() && mock_writes_to(0x40_0500).is_empty()); }
         let (intr, exception, fe_esr) = (0x40_0100, 0x20_0000, 0x40_4000);
-        for inst in 1..8 {
-            batch.record(PgraphExceptionSummary { current_ctx: 0x8000_0000 | inst, ..Default::default() }, XID_PBDMA_ERROR);
+        for threaded in [false, true] {
+            batch = FatalFaultBatch::new(eng.gpu_id);
+            for inst in 1..8 { batch.record(PgraphExceptionSummary { current_ctx: 0x8000_0000 | inst, ..Default::default() }, XID_PBDMA_ERROR); }
+            assert_eq!(batch.len(), 7);
+            mock.with(|m| { m.reg_writes.clear(); m.plain_regs.extend([(0x100, if threaded { PMC_BIT_PGRAPH } else { 0 }), (0x2100, 0), (intr, exception), (0x40_0108, 1), (0x40_0118, 0)]); m.fail_reg_write_once = Some((fe_esr, 1 << 30)); });
+            if threaded {
+                DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+                ctx.armed.store(true, Ordering::SeqCst); ctx.thread_service(&mut batch); ctx.armed.store(false, Ordering::SeqCst);
+                assert_eq!((mock_writes_to(set_reg), ctx.pgraph_clear_owed.load(Ordering::Acquire), irq_refresh_owed(eng.gpu_id), DELAYED_POLL_CALLS.with(|v| v.borrow().clone())), (vec![PMC_BIT_PFIFO], true, true, vec![(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]));
+            }
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch) && batch.is_full() && eng.pgraph_clear_owed && take_irq_rearm_after_gr_reset(eng.gpu_id) && mock_writes_to(intr).is_empty());
+            assert_eq!((batch.get(7).unwrap().xid_code, mock_writes_to(fe_esr), ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire)), (13, vec![1 << 30], PMC_BIT_PFIFO, PMC_BIT_PGRAPH));
+            assert!(eng.arm_pgraph_irq_capturing(Some(&mut batch)) && eng.pgraph_clear_owed && take_irq_rearm_after_gr_reset(eng.gpu_id) && eng.irq_servicer.active_mask == PMC_BIT_PFIFO);
+            mock.with(|m| { m.reg_writes.clear(); m.plain_regs.extend([(0x100, 0), (intr, 0)]); m.read_seq.insert(intr, [exception, 0].into()); });
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(eng.gpu_id)) && !eng.pgraph_clear_owed && !take_irq_rearm_after_gr_reset(eng.gpu_id));
+            assert_eq!((ctx.active_mask.load(Ordering::Acquire), mock_writes_to(intr)), (both, vec![exception]));
         }
-        assert_eq!(batch.len(), 7);
-        mock.with(|m| {
-            m.plain_regs.extend([(0x2100, 0), (intr, exception), (0x40_0108, 1), (0x40_0118, 0)]);
-            m.fail_reg_write_once = Some((fe_esr, 1 << 30));
-        });
-        assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch) && batch.is_full());
-        assert_eq!((batch.get(7).unwrap().xid_code, mock_writes_to(fe_esr)), (13, vec![1 << 30]));
-        assert_eq!(ctx.active_mask.load(Ordering::Acquire), PMC_BIT_PFIFO);
-        assert!(eng.pgraph_clear_owed && take_irq_rearm_after_gr_reset(eng.gpu_id) && mock_writes_to(intr).is_empty());
-        assert!(eng.arm_pgraph_irq_capturing(Some(&mut batch)) && eng.pgraph_clear_owed && take_irq_rearm_after_gr_reset(eng.gpu_id) && eng.irq_servicer.active_mask == PMC_BIT_PFIFO);
-        mock.with(|m| { m.plain_regs.insert(intr, 0); m.read_seq.insert(intr, [exception, 0].into()); });
-        assert!(eng.refresh_pgraph_irq_servicer(false, &mut FatalFaultBatch::new(eng.gpu_id)) && !eng.pgraph_clear_owed && !take_irq_rearm_after_gr_reset(eng.gpu_id));
-        assert_eq!((ctx.active_mask.load(Ordering::Acquire), mock_writes_to(intr)), (both, vec![exception]));
         batch = FatalFaultBatch::new(eng.gpu_id);
-        for (bad_reads, active, mode) in [(1, both, 0u8), (4, both, 0), (5, both, 0), (6, PMC_BIT_PFIFO, 0), (6, PMC_BIT_PFIFO, 1), (6, 0, 3), (1, 0, 2)] {
+        for (bad_reads, active, mode) in [(1, both, 0u8), (4, both, 0), (5, both, 0), (6, PMC_BIT_PFIFO, 0), (6, PMC_BIT_PFIFO, 1), (6, 0, 3), (1, 0, 2), (2, PMC_BIT_PGRAPH, 4), (6, 0, 4)] {
             mock.with(|m| { m.reg_writes.clear(); m.fail_reg_writes.clear(); m.plain_regs.extend([(0x100, if mode == 3 { PMC_BIT_PFIFO } else { 0 }), (0x2100, PFIFO_INTR_0_CHANNEL_INTR | if mode == 3 { PFIFO_INTR_0_RUNLIST_EVENT } else { 0 }), (0x40_0100, 0), (0x40_0108, 0x0100_0000)]); m.read_seq.extend([(0x40_0100, std::iter::repeat_n(0x20_0000, bad_reads + usize::from(mode != 2)).collect()), (0x40_0118, std::iter::repeat_n(u32::MAX, bad_reads).collect())]); m.fail_reg_write_once = if mode == 2 { Some((0x40_0500, 1)) } else { (mode == 1).then_some((0x180, PMC_BIT_PGRAPH)) }; if mode == 2 { m.read_seq.extend([(0x40_0500, [0, 0].into()), (0x40_0100, [0x20_0000, 0x20].into())]); } });
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch) == (active != 0) && mock.with(|m| m.read_seq[&0x40_0118].is_empty()) && (ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire), ctx.pgraph_fifo_restore_pending.load(Ordering::Acquire), eng.pgraph_fifo_restore_pending) == (active, both ^ active, mode == 2, mode == 2) && mock_writes_to(0x40_0100) == if mode == 2 { vec![0x20] } else if bad_reads < 6 { vec![0x20_0000] } else { Vec::new() });
-            if active != 0 { mock.with(|m| { m.reg_writes.clear(); m.latching_regs = vec![0x140]; m.read_seq.extend([(0x2100, [1, 0].into()), (0x40_0100, [0x20, 0].into())]); }); (ctx.armed.store(true, Ordering::SeqCst), ctx.thread_service(&mut batch), ctx.armed.store(false, Ordering::SeqCst)); assert_eq!((&mock_writes_to(0x2100)[..], &mock_writes_to(set_reg)[..], &mock_writes_to(0x40_0100)[..]), (&[1][..], &[active][..], if active == both { &[0x20][..] } else { &[] })); } }
+            let _clock = crate::ga10x_gsp::TestClockGuard::set(1);
+            if mode == 4 { mock.with(|m| { m.read_seq.get_mut(&intr).unwrap().push_front(0); m.read_seq.insert(0x2100, [1, 1, 0].into()); m.fail_reg_write_once = Some((0x2100, 1)); }); }
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch) == (active != 0) && mock.with(|m| m.read_seq[&0x40_0118].is_empty()) && (ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire), ctx.pgraph_fifo_restore_pending.load(Ordering::Acquire), eng.pgraph_fifo_restore_pending) == (active, both ^ active, mode == 2, mode == 2) && mock_writes_to(0x40_0100) == if mode == 2 { vec![0x20] } else if bad_reads < 6 { vec![0x20_0000] } else { Vec::new() }, "mode {mode}, {bad_reads} failed reads");
+            if mode == 4 { assert_eq!((crate::ga10x_gsp::now_ns(), mock.with(|m| m.read_seq[&0x2100].clone()), eng.pgraph_clear_owed), (1 + 50_000 * bad_reads.min(5) as u64, [1, 0].into(), active == 0)); }
+            if active != 0 { mock.with(|m| { m.reg_writes.clear(); m.latching_regs = vec![0x140]; m.read_seq.extend([(0x2100, [1, 0].into()), (0x40_0100, [0x20, 0].into())]); }); (ctx.armed.store(true, Ordering::SeqCst), ctx.thread_service(&mut batch), ctx.armed.store(false, Ordering::SeqCst)); assert_eq!((&mock_writes_to(0x2100)[..], &mock_writes_to(set_reg)[..], &mock_writes_to(0x40_0100)[..]), (if active & PMC_BIT_PFIFO != 0 { &[1][..] } else { &[] }, &[active][..], if active & PMC_BIT_PGRAPH != 0 { &[0x20][..] } else { &[] })); } }
         eng.pgraph_fifo_restore_pending = false; mock.with(|m| { ctx.pgraph_fifo_restore_pending.store(true, Ordering::Release); m.latching_regs.clear(); m.reg_writes.clear(); m.plain_regs.extend([(0, 0x1400_00a1), (0x100, 0), (0x140, 0), (0x2100, PFIFO_INTR_0_PBDMA_INTR), (0x25a0, 1), (0x40108, 0x80_0000), (0x400c0, u32::MAX), (0x40_0500, 0)]); m.read_seq.extend([(0x40_0100, [0x20_0000, 0x20_0000, 0, 0].into()), (0x40_0118, [u32::MAX].into())]); }); assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch) && (ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire), ctx.pgraph_fifo_restore_pending.load(Ordering::Acquire), eng.pgraph_fifo_restore_pending) == (PMC_BIT_PGRAPH, PMC_BIT_PFIFO, false, false) && mock_writes_to(0x40_0500).contains(&1));
         mock.with(|m| { m.plain_regs.extend([(0x2100, 0), (0x40_0108, 0)]); m.read_seq.clear(); m.read_seq.insert(0x100, [PMC_BIT_PGRAPH, 0].into()); m.fail_reg_write_once = Some((0x180, PMC_BIT_PGRAPH)); }); assert!(!eng.refresh_pgraph_irq_servicer(false, &mut batch) && (ctx.active_mask.load(Ordering::Acquire), ctx.stuck_mask.load(Ordering::Acquire)) == (0, both)); (clear_gr_reset_deferred(eng.gpu_id), LIVE_PCI_IRQ.store(false, Ordering::Relaxed), assert!(eng.disarm_pgraph_irq()), drop(mock));
         let (irq, ctx) = (Gv100Irq::with_stall(0, Some(&LIVE_IRQ_CONTEXTS[slot])), &LIVE_IRQ_CONTEXTS[slot]); ctx.irq_owner.store(Gv100Irq::OWNER, Ordering::Release); for (fail, prior, active, stall, rc, on) in [(set_reg, 0, PMC_BIT_PGRAPH, -5, STALL_ARM_REFUSED, both), (eoi, 0, PMC_BIT_PGRAPH, -5, -19, 0), (set_reg, both, both, -5, STALL_ARM_REFUSED, both), (set_reg + 1, 0, both, -5, STALL_ARM_REFUSED, both), (set_reg + 2, 0, both, STALL_CLEAR_UNVERIFIED, STALL_CLEAR_UNVERIFIED, 0), (set_reg + 3, 0, both, STALL_CLEAR_UNVERIFIED, -5, 0), (0, 0, PMC_BIT_PGRAPH, 0, 0, both)] {
@@ -17829,12 +17827,13 @@ mod tests {
             assert!((arm_eng.arm_pgraph_irq(), arm_eng.irq_armed, take_irq_rearm_after_gr_reset(7), irq.0.with(|m| m.pfifo.as_ref().map_or([0; 2], |p| p.enabled))) == (want[0] != 0, want[0] != 0, want[0] == 0 || refused == 1, want) && (!mask_fail && !drain_fail || mock_writes_to(set_reg).is_empty())); }
         let (_pool, _node, _clk) = (crate::rmapi_node::lock_test_engine_pool(), crate::rmapi_node::test_rmapi_node(), crate::ga10x_gsp::TestClockGuard::set(5)); (irq.0.with(|m| { m.fail_reg_writes.clear(); m.pfifo = Some(PfifoIntr::default()); m.plain_regs.extend([(0x40_0100, 0x20_0000), (0x40_0108, 0x0100_0000), (0x40_0118, u32::MAX)]); }), clear_gr_reset_deferred(7), DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear()), mark_irq_rearm_after_gr_reset(7, irq.0.pci()));
         // SAFETY: serialized by `_pool` and `_node` with live `Gv100Irq::OWNER`.
-        unsafe { *(*crate::rmapi_node::test_engine_pool()).test_engine() = core::mem::replace(&mut arm_eng, LiveEngine::new()); for step in 0..16u32 {
+        unsafe { *(*crate::rmapi_node::test_engine_pool()).test_engine() = core::mem::replace(&mut arm_eng, LiveEngine::new()); for step in 0..17u32 {
                 let refused = matches!(step, 1 | 4..=6 | 10); FAILED_WRITE.store(if step == 5 { set_reg + 2 } else if refused { set_reg } else { 0 }, Ordering::Relaxed);
                 if matches!(step, 9 | 14) { irq.0.with(|m| m.plain_regs.extend([(0x40_0100, 0), (0x40_0108, 0), (0x40_0118, 0)])); } if matches!(step, 10 | 12) { irq.0.with(|m| { m.read_seq.insert(0x40_0100, [0xbadf_1100].into()); }); } if step == 12 { (ctx.active_mask.store(0, Ordering::Release), ctx.stuck_mask.store(both, Ordering::Release)); } if step == 13 { (mark_irq_rearm_after_gr_reset(7, irq.0.pci()), irq.0.with(|m| { m.read_seq.insert(0x100, [PMC_BIT_PGRAPH; 2].into()); m.plain_regs.insert(0x40_0100, 0); m.read_seq.insert(0x40_0100, [0xbadf_1100; 128].into_iter().chain([0, 1]).collect()); })); } if step == 15 { irq.0.with(|m| { m.read_seq.insert(0x100, [PMC_BIT_PGRAPH; 8].into()); m.read_seq.insert(0x40_0100, [0xbadf_1100; 132].into()); }); assert_eq!((fixture_irq_top(), fixture_irq_thread(), irq.pfifo(|p| p.enabled)), (WAKE_THREAD, (), [PMC_BIT_PFIFO, both])); irq.0.with(|m| m.read_seq.clear()); }
-                (crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(7), assert_eq!(irq.pfifo(|p| p.enabled), [match step { _ if refused => 0, 0..9 | 13 => PMC_BIT_PFIFO, 12 => 0, _ => both }, if step == 5 { 0 } else { both }], "{step}")); }
+                if step == 16 { mark_irq_rearm_after_gr_reset(7, irq.0.pci()); irq.0.with(|m| { m.read_seq.extend([(0x2100, [PFIFO_INTR_0_RUNLIST_EVENT].into()), (0x2a00, [1].into()), (intr, [0, exception, exception, exception, exception, exception, exception].into()), (0x40_0118, [u32::MAX; 6].into())]); m.plain_regs.insert(0x40_0108, 0x0100_0000); m.fail_reg_write_once = Some((0x2a00, 1)); }); }
+                (crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(7), assert_eq!(irq.pfifo(|p| p.enabled), [match step { _ if refused => 0, 0..9 | 13 => PMC_BIT_PFIFO, 12 | 16 => 0, _ => both }, if matches!(step, 5 | 16) { 0 } else { both }], "{step}")); }
             arm_eng = core::mem::replace((*crate::rmapi_node::test_engine_pool()).test_engine(), LiveEngine::new()); }
-        assert_eq!(DELAYED_POLL_CALLS.with(|v| v.borrow().clone()), [(7, IRQ_REFRESH_RETRY_DELAY_MS); 8].into_iter().chain([(7, IRQ_REFRESH_SLOW_RETRY_DELAY_MS), (7, IRQ_REFRESH_RETRY_DELAY_MS), (7, 5), (7, IRQ_REFRESH_RETRY_DELAY_MS), (7, IRQ_REFRESH_RETRY_DELAY_MS)]).collect::<Vec<_>>());
+        assert_eq!(DELAYED_POLL_CALLS.with(|v| v.borrow().clone()), [(7, IRQ_REFRESH_RETRY_DELAY_MS); 8].into_iter().chain([(7, IRQ_REFRESH_SLOW_RETRY_DELAY_MS), (7, IRQ_REFRESH_RETRY_DELAY_MS), (7, 5), (7, IRQ_REFRESH_RETRY_DELAY_MS), (7, IRQ_REFRESH_RETRY_DELAY_MS), (7, IRQ_REFRESH_RETRY_DELAY_MS)]).collect::<Vec<_>>()); assert!(arm_eng.pgraph_clear_owed && irq_refresh_owed(7));
         (drop((_clk, _node, _pool)), clear_gr_reset_deferred(7), LIVE_PCI_IRQ.store(false, Ordering::Relaxed), assert!(arm_eng.disarm_pgraph_irq()), set_cold_irq_handle(arm_eng.pci, core::ptr::null_mut()), crate::ga10x_events::gv100_owner_closed(Gv100Irq::OWNER), ctx.irq_owner.store(Gv100Irq::OWNER, Ordering::Release), ctx.sync_from_engine(irq.0.pci(), 7, 1, StormGuardedServicer { active_mask: PMC_BIT_PGRAPH, stuck_mask: PMC_BIT_PFIFO, ..StormGuardedServicer::new(both) }));
         // SAFETY: binds and rearms the plain stall callbacks (`ga10x_events=0` path) on the live fixture owner.
         assert_eq!(unsafe { (nv_rs_irq_bind(Gv100Irq::OWNER, &LIVE_IRQ_OPS, core::ptr::from_ref(ctx).cast_mut().cast()), rearm_irq_handle(Gv100Irq::OWNER), irq.pfifo(|p| p.enabled[0])) }, (0, 0, PMC_BIT_PGRAPH)); ctx.irq_owner.store(core::ptr::null_mut(), Ordering::Release);

@@ -1897,13 +1897,14 @@ impl StormGuardedServicer {
         let mut last_gr_intr = 0u32;
         let mut last_serviced_real_exception = false;
         while *budget != 0 {
-            let Some(gr_intr) = read_non_pri_fault(io, PGRAPH_INTR)? else {
+            let gr_intr = read_non_pri_fault(io, PGRAPH_INTR)?.unwrap_or(u32::MAX);
+            if gr_intr == 0 {
+                return Ok(outcome.complete_pgraph_drain(incomplete));
+            }
+            if is_pri_fault_word(gr_intr) {
                 *budget -= 1; // stock divergence SD-80
                 (outcome.pgraph_pri_fault, last_serviced_real_exception) = (true, false);
                 continue;
-            };
-            if gr_intr == 0 {
-                return Ok(outcome.complete_pgraph_drain(incomplete));
             }
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
                 return Ok((false, true, false));
@@ -2254,8 +2255,7 @@ impl StormGuardedServicer {
         sink: &mut impl FatalFaultSink,
         reenable: bool,
     ) -> Result<(), NvStatus> {
-        outcome.pgraph_exception_failed = false;
-        outcome.pgraph_pri_fault = false;
+        (outcome.pgraph_exception_failed, outcome.pgraph_pri_fault) = (false, false);
         outcome.error_source_mask = 0;
         if reenable && self.active_mask != 0 {
             let en = Self::tag_err(io.read32(PMC_INTR_EN_0), outcome, self.active_mask)?;
@@ -2353,10 +2353,13 @@ impl StormGuardedServicer {
                 if pgraph_deferred_for_batch {
                     remaining &= !PMC_BIT_PGRAPH;
                 } else {
-                    let gr = read_non_pri_fault(io, PGRAPH_INTR); // stock divergence SD-80
-                    let raw = Self::tag_err(gr, outcome, PMC_BIT_PGRAPH)?;
+                    let fresh_gr = Self::tag_err(
+                        read_non_pri_fault(io, PGRAPH_INTR),
+                        outcome,
+                        PMC_BIT_PGRAPH,
+                    )?;
+                    let (raw, fresh_gr) = (fresh_gr, fresh_gr.unwrap_or(0));
                     outcome.pgraph_pri_fault |= raw.is_none();
-                    let fresh_gr = raw.unwrap_or(0);
                     let pure_ex = Self::is_pure_pgraph_exception_or_sw(fresh_gr);
                     if fresh_gr == PGRAPH_INTR_SW_METHOD
                         || ((fresh_gr & PGRAPH_INTR_EXCEPTION) != 0
@@ -2389,7 +2392,7 @@ impl StormGuardedServicer {
         if let Some(e) = recheck_pfifo_err {
             return Err(e);
         }
-        if !reenable && outcome.pgraph_clear_owed {
+        if outcome.pgraph_clear_owed {
             remaining |= self.active_mask & PMC_BIT_PGRAPH;
         }
         if remaining != 0 {
@@ -2468,11 +2471,10 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.gr_acks
+                .extend((offset == PGRAPH_INTR).then_some(value));
             match offset {
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR | MMU_FAULT_STATUS => {
-                    if offset == PGRAPH_INTR {
-                        self.gr_acks.push(value);
-                    }
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
                     if offset == PGRAPH_INTR
@@ -2500,48 +2502,44 @@ mod tests {
     }
 
     #[test]
+    #[rustfmt::skip]
     fn checked_pgraph_drain_refuses_pri_words_at_each_read() {
         let (both, err) = (PMC_BIT_PFIFO | PMC_BIT_PGRAPH, NvStatus(0x40));
-        let a: [(&[u32], u32, &[u32]); 3] = [(&[], 0, &[]), (&[], 1, &[]), (&[0], 1, &[])];
-        let b: [(&[u32], u32, &[u32]); 2] = [(&[0, 32], 1, &[]), (&[0, 32, 32, 0], 1, &[32])];
+        let run = |gr_reads, stuck_pmc, regs, reenable| {
+            let mut io = FakeGpu { gr_reads, stuck_pmc, regs, ..FakeGpu::new() };
+            let (mut svc, mut out) = (StormGuardedServicer::new(both), ServiceOutcome::default());
+            let res = svc.thread_service_inner(&mut io, &mut out, &mut (), reenable);
+            (io, svc, out, res)
+        };
+        let cases: [(&[u32], u32, &[u32]); 5] = [
+            (&[], 0, &[]), (&[], PMC_BIT_PGRAPH, &[]), (&[0], PMC_BIT_PGRAPH, &[]),
+            (&[0, 32], PMC_BIT_PGRAPH, &[]), (&[0, 32, 32, 0], PMC_BIT_PGRAPH, &[32])];
         for fault in [u32::MAX, 0xbadf_1310] {
-            for (p, on, ack) in a.into_iter().chain(b) {
-                for en in [false, true] {
-                    let (mut io, mut svc) = (FakeGpu::new(), StormGuardedServicer::new(both));
-                    io.gr_reads = p.iter().copied().chain([fault; 132]).map(Ok).collect();
-                    io.stuck_pmc = on * PMC_BIT_PGRAPH;
-                    io.set(PGRAPH_FIFO, 1);
-                    let (mut out, act) = (ServiceOutcome::default(), both ^ (on * PMC_BIT_PGRAPH));
-                    let res = svc.thread_service_inner(&mut io, &mut out, &mut (), en);
-                    assert!(res.is_ok() && io.gr_reads.len() <= 132 && io.gr_acks == ack);
-                    assert!(out.pgraph_incomplete && out.pgraph_pri_fault && io.get(0x400500) == 1);
-                    assert_eq!((svc.active_mask, svc.stuck_mask), (act, both ^ act));
-                    assert_eq!([out.rearmed_mask, io.get(0x140)], [act * u32::from(en); 2]);
-                }
+            for ((prefix, stuck, ack), en) in cases.into_iter().flat_map(|row| [(row, false), (row, true)]) {
+                let reads = prefix.iter().copied().chain([fault; 132]).map(Ok).collect();
+                let (io, svc, out, res) = run(reads, stuck, [(PGRAPH_FIFO, 1)].into(), en);
+                assert!(res.is_ok() && io.gr_reads.len() <= 132 && io.gr_acks == ack
+                    && out.pgraph_incomplete && out.pgraph_pri_fault && io.get(PGRAPH_FIFO) == 1);
+                assert_eq!((svc.active_mask, svc.stuck_mask), (both ^ stuck, stuck));
+                assert_eq!([out.rearmed_mask, io.get(PMC_INTR_EN_0)], [(both ^ stuck) * u32::from(en); 2]);
             }
-            for p in [&[][..], &[Ok(0)][..]] {
-                let (mut io, mut svc) = (FakeGpu::new(), StormGuardedServicer::new(both));
-                io.gr_reads = p.iter().copied().chain([Ok(fault); 2]).collect();
-                io.regs.extend([(PGRAPH_INTR, 32), (PGRAPH_FIFO, 1)]);
-                let out = svc.thread_service(&mut io).unwrap();
+            for prefix in [&[][..], &[Ok(0)][..]] {
+                let reads = prefix.iter().copied().chain([Ok(fault); 2]).collect();
+                let (io, svc, out, res) = run(reads, 0, [(PGRAPH_INTR, 32), (PGRAPH_FIFO, 1)].into(), true);
+                assert!(res.is_ok() && svc.stuck_mask == 0 && out.rearmed_mask == both && out.pgraph_pri_fault);
                 assert_eq!((&io.gr_acks[..], io.get(PGRAPH_INTR)), (&[32][..], 0));
-                assert!(svc.stuck_mask == 0 && out.rearmed_mask == both && out.pgraph_pri_fault);
             }
-            let s1 = [&[fault; 128][..], &[0], &[1; 103]].concat();
-            let s2 = [&[fault, fault, 0][..], &[1; 167]].concat();
-            let s3 = [&[1; 64][..], &[fault; 2], &[1; 101]].concat();
-            for seq in [s1, s2, s3, [0, fault, fault].repeat(99)] {
-                let (mut io, mut svc) = (FakeGpu::new(), StormGuardedServicer::new(both));
-                (io.stuck_pmc, io.gr_reads) = (PMC_BIT_PGRAPH, seq.into_iter().map(Ok).collect());
-                let o = svc.thread_service(&mut io).unwrap();
-                assert!(io.gr_reads.len() > 99 && o.pgraph_pri_fault && svc.stuck_mask == 4096);
+            for seq in [
+                [&[fault; 128][..], &[0], &[1; 103]].concat(), [&[fault, fault, 0][..], &[1; 167]].concat(),
+                [&[1; 64][..], &[fault; 2], &[1; 101]].concat(), [0, fault, fault].repeat(99),
+            ] {
+                let (io, svc, out, res) = run(seq.into_iter().map(Ok).collect(), PMC_BIT_PGRAPH, BTreeMap::new(), true);
+                assert!(res.is_ok() && io.gr_reads.len() > 99 && out.pgraph_pri_fault && svc.stuck_mask == 4096);
             }
         }
         for first in [Err(err), Ok(0xbadf_1310)] {
-            let mut io = FakeGpu::new();
-            io.gr_reads = [first, Err(err)].into();
-            let r = StormGuardedServicer::new(both).thread_service(&mut io);
-            assert!(r == Err(err) && io.gr_acks.is_empty() && io.get(PMC_INTR_EN_0) == 0);
+            let (io, _, _, res) = run([first, Err(err)].into(), 0, BTreeMap::new(), true);
+            assert!(res == Err(err) && io.gr_acks.is_empty() && io.get(PMC_INTR_EN_0) == 0);
         }
     }
 

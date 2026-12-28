@@ -3914,7 +3914,7 @@ Existing entries keep their original numbers.
   writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
   accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
   A checked initial drain and a later poll rearm use the remaining active mask, so quarantining PFIFO preserves PGRAPH.
-  A failed PGRAPH clear keeps PGRAPH masked at capacity. Unreadable `PGRAPH_INTR` is skipped (`_nv032696rm:0x65c86a–0x65c89c` reads `0x400100` and ACKs bit 6).
+  A failed PGRAPH clear keeps PGRAPH masked at capacity, including in the IRQ thread. Unreadable `PGRAPH_INTR` is skipped (`_nv032696rm:0x65c86a–0x65c89c` reads `0x400100` and ACKs bit 6).
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
   would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
