@@ -1929,8 +1929,9 @@ impl Ga10xMem {
 /// the tables go back (and dynamic BAR1 falls back cleanly to static 1:1 if its probe fails).
 #[inline(never)]
 pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
-    let kind = fw::Bar1Invalidate::from_boot(g.boot_id());
-    g.mem.bar1_invalidate = kind;
+    let chip = g.boot_id();
+    let kind = fw::Bar1Invalidate::from_boot(chip);
+    g.mem.bar1_invalidate = kind.for_dynamic_mapping(chip);
     // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
     let doorbell_bytes = if g.mem.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
     let Some((len, n_pd0, vram)) =

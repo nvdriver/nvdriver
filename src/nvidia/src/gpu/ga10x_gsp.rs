@@ -1362,7 +1362,7 @@ pub enum Bar1Invalidate {
 type Bar1Result = core::result::Result<(), i32>;
 
 impl Bar1Invalidate {
-    /// One arch dispatch for the root write and any later BAR1 invalidate.
+    /// Selects the BAR1 root update and restore path.
     pub const fn from_boot(chip: crate::gpu::chip_arch::BootId) -> Self {
         use crate::gpu::chip_arch::ArchFamily;
         match chip.arch_family() {
@@ -1372,6 +1372,14 @@ impl Bar1Invalidate {
             // stock divergence SD-3357: rebind + per-PDB invalidate on bare-metal Ada too
             Some(ArchFamily::Ada) => Self::Ampere,
             _ => Self::AllPdbs,
+        }
+    }
+
+    /// Dynamic BAR1 map and unmap retain the all-PDB invalidate on Ada.
+    pub const fn for_dynamic_mapping(self, chip: crate::gpu::chip_arch::BootId) -> Self {
+        match chip.arch_family() {
+            Some(crate::gpu::chip_arch::ArchFamily::Ada) => Self::AllPdbs,
+            _ => self,
         }
     }
 
