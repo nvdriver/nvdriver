@@ -1098,6 +1098,11 @@ Existing entries keep their original numbers.
   below stock's: 0x2070000 of larger carve, 0x451000 held by our clients and 0xab0000 by which stock's 620 GSP-RM heap
   less its idle PMA use is larger than our 580 GSP-RM heap. The carve is now 0x6a00000 against stock's 0x30000 +
   0x5e40000. Contexts past what the pool holds take client-heap chunks (SD-102), which then count as used.
+  On the display-enabled RTX 4090 (0x2684) with 580 GSP-RM, a successful access-map query also lets
+  `record_ad102_580_total` derive the CPU-RM PMA total from the static heap. On the measured 32 GiB BAR1
+  board the 580.178.04 NVIDIA open kernel module reports 25,250,627,584 bytes through CUDA [O]. The
+  client extent is 202 MiB smaller [HW]. The difference stays unavailable for allocation and does not
+  count as a new static BAR1 mapping. The observed idle 1 MiB BAR1 usage difference remains.
   `FB_STATS_GET` (`0x2080132f`, 615+) reports stock's reservations, computed as the CPU-RM computes them, not the
   pool's larger size. The pool keeps no owner per buffer, so what it has in use is one block of the last, unknown
   owner in `cpuFbInfo.fbBlockInfo`, where stock lists its buffers by owner, and `reservedHeapFree` is stock's reserved
@@ -2682,6 +2687,20 @@ Existing entries keep their original numbers.
 - **Status:** **Closed** by commit 884f1b0417ce (#3536): every release queues events, and
   `nv_rs_modeset_get_next_event` returns them in the layout of the client's release.
 
+### SD-3438 — bounded NVKMS hotplug notifications
+
+- **Stock:** Each DPY_CHANGED event names one display. The driver queues events on a per-open list
+  (580.178.04 modeset object, `.text+0x1af0` and `.text+0x1050`, and 620.85.02 `SendDpyEventEvo`).
+- **nvdriver:** A file holds 15 pending hotplug masks. Readers take one display ID at a time, lowest bit first.
+  A full queue drops the next mask. An unplug with no known display ID produces one event with ID zero.
+- **Why:** The worker receives a combined plug mask that can be empty on unplug. The fixed ring avoids
+  allocating under the open-file spinlock.
+- **Stock's likely reason:** Identifying each display lets the client refresh only the outputs that changed.
+- **Suspect it when:** a burst of hotplugs loses changes or an unplug requires a full rescan.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`nv_rs_modeset_queue_dpy_changed` and
+  `nv_rs_modeset_get_next_event`).
+- **Status:** Open. The queue is bounded and the callback cannot identify every unplug.
+
 ### SD-3536: a mode is valid only with RGB output at 8 or 10 bits
 
 - **Stock:** since 615, `VALIDATE_MODE` and `VALIDATE_MODE_INDEX` take a `dpyOutputColor` (color format and bits per
@@ -3151,22 +3170,22 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/gpu.rs` (`lists_displayless_class`).
 - **Status:** open, until the allocator has the stock classes.
 
-### SD-253: `GPU_GET_PIDS` lists the processes in the order of nvdriver's object tables, not of the clients
+### SD-253: `GPU_GET_PIDS` suppresses duplicate PIDs in the caller's namespace
 
-- **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) walks the clients in the
-  order they were allocated: `rmclientConstruct_IMPL` appends to the list behind `serverutilGetFirstClientUnderLock`.
-  For `MPS_COMPUTE` it looks for a client with the root-child MPS object and a device on the queried GPU.
-- **nvdriver:** walks the object mirrors on GPUs with GSP-RM and the class entries on others. A new object can take a
-  slot that was freed in front of older ones, so a process that starts after another one ended can come before older
-  processes. Both stop at 950 PIDs (`GET_PIDS_MAX`). nvdriver lists each PID once. Stock looks for duplicates with the
-  global `ProcID`, so a caller in another PID namespace can get a process twice or miss one.
-- **Why:** these tables know the GPU of an object, and one pass over them answers the query.
-- **Stock's likely reason:** not applicable (its objects hang below the clients).
-- **Suspect it when:** `nvidia-smi` or a monitor shows the processes in another order than stock, or other ones in a
-  container or with more than 950 processes.
-- **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`) and `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`), comments
-  `stock divergence SD-253`.
-- **Status:** open.
+- **Stock:** `gpuGetProcWithObject_IMPL` (580.178.04 `gpu_rmapi.c:699`, the same in 620.73.04) checks the
+  client's global `ProcID` against the PIDs already returned in the caller's namespace. A caller in another
+  namespace can get a process twice or miss one.
+- **nvdriver:** translates each matching process into the caller's namespace before checking for duplicates.
+  Invisible processes are omitted and each visible PID is listed once.
+- **Why:** the response contains the translated PIDs, so the duplicate check uses those same values.
+- **Stock's likely reason:** unknown. The R580 source does not explain why it compares PIDs across namespaces.
+- **Suspect it when:** the process list differs from stock inside a PID namespace.
+- **No longer different:** both paths visit matching clients in allocation order, including after client or
+  object slot reuse. Both stop at 950 PIDs (`GET_PIDS_MAX`). For `MPS_COMPUTE` a client needs the root-child
+  MPS object and a device on the GPU. A subdevice is unnecessary for that client.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`get_pids`), `src/nvidia/src/rmapi/node.rs` (`CMD_GET_PIDS`)
+  and `src/nvidia/src/rmapi/server.rs` (`finish_pid_query`).
+- **Status:** open for namespace duplicate handling.
 
 ## Failed teardown
 
@@ -4621,16 +4640,17 @@ Existing entries keep their original numbers.
 
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
-  lists of `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
+  lists of `0x00800201`, `0x20800123` and `0x20800124` have no size limit there. A user caller gets `INVALID_ARGUMENT`.
 - **nvdriver:** `INVALID_ARGUMENT` for a kernel caller too. On Turing and later `0x20800123` also still refuses a
   count without a list and a list without a count from a kernel caller, because the GSP-RM route answers it before
   the server and does not know the caller.
 - **Why:** the plan of the list copy does not know the caller. A plan for a longer list would give a user with a bad
   pointer a copy fault in place of `INVALID_ARGUMENT`.
 - **Stock's likely reason:** not applicable: it trusts kernel callers.
-- **Suspect it when:** a kernel client gets status `0x1f` from one of these two controls.
+- **Suspect it when:** a kernel client gets status `0x1f` from one of these controls.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
-  (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
+  (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`pre`, `gpu_get_engines_v1_gsp`),
+  `src/nvidia/src/rmapi/abi.rs` (`control_list_refused`).
 - **Status:** open.
 
 ### SD-245: a kernel caller gets an answer to the display INTERNAL controls `0x20800a01`, `0x20800a4b`, `0x20800af0`
