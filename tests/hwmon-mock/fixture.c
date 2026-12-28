@@ -2184,6 +2184,31 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
           "pin sample already >= 2000ms old is rejected on publication");
 
+    /* 8. A passive request starts before a poll but completes afterwards.
+     * Retain both values and the deadline of the newer polled pair. */
+    mock_sample.pin_acq_age_ms = 0;
+    mock_jiffies += 2500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "active poll publishes rail1 during the passive request");
+    mock_set_hwmon_poll_ms(0);
+    mock_jiffies += 100;
+    m.pin_acq_age_ms = 600;
+    nv_rs_hwmon_update_sample(32, &m);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "older passive rail1 does not replace the newer polled current");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 1, &v) == 0 && v == 12100,
+          "older passive rail1 does not replace the newer polled voltage");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 2, &v) == 0 && v == 750,
+          "the same passive response still supplies rail2");
+    mock_jiffies += 1400;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == 0 && v == 4321,
+          "rail1 retains the polled deadline");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 2, &v) == -ENODATA,
+          "rail2 expires at the earlier passive deadline");
+    mock_jiffies += 500;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 0, &v) == -ENODATA,
+          "rail1 expires at the original polled deadline");
+
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);
     mock_set_hwmon_12vhpwr_pins(0);

@@ -1953,6 +1953,20 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     /* Stage voltage during startup, but discard diagnostic and retiring ticks' voltage. */
     if (slot->worker_gv100 && !nv_rs_hwmon_worker_admitted(slot))
         eff.valid_mask &= ~NV_RS_HWMON_VALID_VOLT;
+    /* An active poll may have published after the mirror request began.
+     * Filter under sample_lock, before advancing publication sequences.
+     * Other rails and board power from this reply remain independent. */
+    if (eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) {
+        unsigned int p;
+
+        for (p = 0; p < NV_RS_HWMON_PIN_COUNT; p++)
+            if ((eff.pin_valid_mask & slot->pin_valid_mask & (1u << p)) &&
+                nv_rs_hwmon_pin_age_fresh(slot->pin_stamps[p]) &&
+                time_after(slot->pin_stamps[p], pin_stamp))
+                eff.pin_valid_mask &= (u8)~(1u << p);
+        if (!(eff.pin_valid_mask & 0x3fu))
+            eff.valid_mask &= ~NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    }
     if (!eff.valid_mask) {
         spin_unlock_irqrestore(&slot->sample_lock, flags);
         return;
