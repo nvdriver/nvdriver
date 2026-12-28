@@ -18771,7 +18771,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let r580_gsp_user = gpu.uses_gsp_rm()
                     && !caller.is_kernel()
                     && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
-                    && self.classes.control_userspace_major.is_none_or(|v| v == 580);
+                    && self
+                        .classes
+                        .control_userspace_major
+                        .is_none_or(|v| v == 580);
                 let out = match nvdec_caps_v1_table(params, self.nested, r580_gsp_user) {
                     Ok(out) => out,
                     Err(st) => return st,
