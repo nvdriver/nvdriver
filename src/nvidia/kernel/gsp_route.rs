@@ -5922,7 +5922,8 @@ fn class_list_v1_gsp(
     project_classes: bool,
 ) -> Option<i32> {
     let v2 = scratch(804);
-    let r = class_list_v2(g, rd(top, 0), rd(top, 4), v2);
+    let object = rd(top, 4);
+    let r = class_list_v2(g, rd(top, 0), object, v2);
     if r != Ok(0) {
         return None;
     }
