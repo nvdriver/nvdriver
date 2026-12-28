@@ -34,7 +34,6 @@ _BRACE_OR_LITERAL_RE = re.compile(
 )
 _C_TOKEN_RE = re.compile(r"[A-Za-z_]\w*|[{}()\[\];,*=]")
 _C_DIRECTIVE_RE = re.compile(r"^[ \t]*#[ \t]*([A-Za-z_]\w*)(.*)$")
-_C_DEFINE_BODY_RE = re.compile(r"^[ \t]+[A-Za-z_]\w*(?:\([^)]*\))?(.*)$")
 _C_CDEV_INIT_RE = re.compile(r"\bcdev_init\s*\(")
 
 _C_TYPE_QUALIFIERS = frozenset(
@@ -113,39 +112,104 @@ def _skip_qualifiers_and_attrs(tokens: list[str], idx: int) -> int:
     return idx
 
 
+def _expand_macro(tokens, index, macros):
+    name = tokens[index]
+    alternatives = macros[name]
+    end = index + 1
+    args = []
+    if tokens[end:end + 1] == ["("] and any(params is not None for params, _ in alternatives):
+        depth = 0
+        args = [[]]
+        for end in range(end + 1, len(tokens)):
+            tok = tokens[end]
+            if tok == ")" and not depth:
+                end += 1
+                break
+            if tok == "," and not depth:
+                args.append([])
+                continue
+            depth += (tok == "(") - (tok == ")")
+            args[-1].append(tok)
+        else:
+            return [name], index + 1
+
+    expanded = []
+    for branch, (params, body) in enumerate(alternatives):
+        if branch:
+            expanded.append(_TOK_ELSE if branch == len(alternatives) - 1 else _TOK_ELIF_ELSE)
+        if params is None:
+            expanded.extend(body)
+            expanded.extend(tokens[index + 1:end])
+        elif args:
+            values = dict(zip(params, args))
+            for tok in body:
+                expanded.extend(values.get(tok, [tok]))
+        else:
+            expanded.append(name)
+    if len(alternatives) > 1:
+        expanded = [_TOK_IF, *expanded, _TOK_ENDIF]
+    return expanded, end
+
+
 def _tokenize_c_with_directives(source: str) -> list[str]:
-    """Keep macro bodies separate from declarations spanning directives."""
+    """Keep macro bodies separate and retain possible definitions across branches."""
     tokens = []
     bodies = []
-    aliases = {}
-    for line in _strip_c_comments_and_literals(source).splitlines():
+    macros = {}
+    branches = []
+    pending = []
+
+    for line in [*_strip_c_comments_and_literals(source).splitlines(), "#"]:
         m = _C_DIRECTIVE_RE.match(line)
+        if not m and line != "#":
+            pending.extend(_C_TOKEN_RE.findall(line))
+            continue
+
+        i = 0
+        while i < len(pending):
+            if pending[i] in macros:
+                expansion, i = _expand_macro(pending, i, macros)
+                tokens.extend(expansion)
+            else:
+                tokens.append(pending[i])
+                i += 1
+        pending.clear()
         if not m:
-            for tok in _C_TOKEN_RE.findall(line):
-                tokens.extend(aliases.get(tok, [tok]))
             continue
 
         directive, rest = m.groups()
         if directive == "define":
-            dm = _C_DEFINE_BODY_RE.match(rest)
+            dm = re.match(r"\s+([A-Za-z_]\w*)(\([^)]*\))?(.*)", rest)
             if dm:
-                body = _C_TOKEN_RE.findall(dm.group(1))
+                name, params, replacement = dm.groups()
+                body = _C_TOKEN_RE.findall(replacement)
                 bodies.extend([*body, _TOK_MACRO_BOUNDARY])
-                name = rest.strip().split()[0]
-                if name.isidentifier():
-                    aliases.pop(name, None)
-                    if body[:2] == ["struct", "cdev"] and "*" in body:
-                        aliases[name] = body
+                macros.pop(name, None)
+                if any(body[i:i + 2] == ["struct", "cdev"] for i in range(len(body))):
+                    if params is not None:
+                        params = tuple(_C_TOKEN_RE.findall(params)[1:-1:2])
+                    macros[name] = {(params, tuple(body))}
         elif directive == "undef":
-            aliases.pop(rest.strip(), None)
+            macros.pop(rest.strip(), None)
         elif directive in ("if", "ifdef", "ifndef"):
             tokens.append(_TOK_IF)
-        elif directive == "elif":
-            tokens.append(_TOK_ELIF_ELSE)
-        elif directive == "else":
-            tokens.append(_TOK_ELSE)
-        elif directive == "endif":
-            tokens.append(_TOK_ENDIF)
+            branches.append((macros.copy(), {}, False))
+        elif directive in ("elif", "else", "endif") and branches:
+            saved, merged, saw_else = branches.pop()
+            alternatives = [macros]
+            if directive == "endif" and not saw_else:
+                alternatives.append(saved)
+            for branch in alternatives:
+                for name in merged.keys() | branch.keys():
+                    undefined = {(None, (name,))}
+                    merged[name] = merged.get(name, undefined) | branch.get(name, undefined)
+            if directive == "endif":
+                macros = merged
+                tokens.append(_TOK_ENDIF)
+            else:
+                macros = saved.copy()
+                branches.append((saved, merged, directive == "else"))
+                tokens.append(_TOK_ELSE if directive == "else" else _TOK_ELIF_ELSE)
     return tokens + [_TOK_MACRO_BOUNDARY] + bodies
 
 
@@ -208,17 +272,24 @@ def _find_non_pointer_struct_cdev(source: str) -> list[str]:
     # A statement expression starts a fresh declaration scope inside parentheses.
     levels = [0]
     branches = []
+    # A directive can separate the tag from its struct keyword.
+    after_struct = False
     for i, tok in enumerate(tokens):
         if tok == _TOK_MACRO_BOUNDARY:
             in_macro = True
             levels = [0]
             branches.clear()
+            after_struct = False
         elif tok == _TOK_IF:
-            branches.append(levels.copy())
+            branches.append((levels.copy(), after_struct, False, False))
         elif tok in (_TOK_ELIF_ELSE, _TOK_ELSE) and branches:
-            levels = branches[-1].copy()
+            saved, previous, pending, _ = branches.pop()
+            branches.append((saved, previous, pending or after_struct, tok == _TOK_ELSE))
+            levels = saved.copy()
+            after_struct = previous
         elif tok == _TOK_ENDIF and branches:
-            branches.pop()
+            _, previous, pending, saw_else = branches.pop()
+            after_struct |= pending or (previous and not saw_else)
         elif tok == "{":
             levels.append(0)
         elif tok == "}" and len(levels) > 1:
@@ -227,9 +298,12 @@ def _find_non_pointer_struct_cdev(source: str) -> list[str]:
             levels[-1] += 1
         elif tok == ")":
             levels[-1] = max(0, levels[-1] - 1)
-        elif tok == "struct" and tokens[i + 1:i + 2] == ["cdev"]:
-            if _has_non_pointer_declarator(tokens, i + 2, bool(levels[-1]), in_macro):
-                hits.append(" ".join(tokens[i:i + 12]))
+        if tok in (_TOK_IF, _TOK_ELIF_ELSE, _TOK_ELSE, _TOK_ENDIF):
+            continue
+        if tok == "cdev" and after_struct:
+            if _has_non_pointer_declarator(tokens, i + 1, bool(levels[-1]), in_macro):
+                hits.append("struct " + " ".join(tokens[i:i + 11]))
+        after_struct = tok == "struct"
     return hits
 
 
@@ -282,6 +356,10 @@ class RmapiCdevDynamicTests(unittest.TestCase):
 
     def test_struct_cdev_detector_enforces_pointer_only_invariant(self):
         forbidden_cases = [
+            "#if A\n#define CD struct cdev *\n#else\n#define CD int\n#endif\nstatic CD p, object;",
+            "#define CD struct cdev *\n#if A\n#undef CD\n#endif\nstatic CD p, object;",
+            "#define DECL_PTR(name) static struct cdev *name\nDECL_PTR(p), object;",
+            "static struct\n#if A\ncdev\n#else\nother\n#endif\nobject;",
             "#define CD struct cdev *\nstatic CD p, object;",
             "static struct cdev *p\n#define X 1\n, object;",
             "({ static struct cdev *p, object; 0; })",
@@ -327,6 +405,10 @@ class RmapiCdevDynamicTests(unittest.TestCase):
                 )
 
         allowed_cases = [
+            "#if A\n#define CD struct cdev *\n#else\n#define CD int\n#endif\nstatic CD p, *object;",
+            "#define CD struct cdev *\n#if A\n#undef CD\n#endif\nstatic CD p, *object;",
+            "#define DECL_PTR(name) static struct cdev *name\nDECL_PTR(p), *object;",
+            "static struct\n#if A\ncdev\n#else\nother\n#endif\n*object;",
             "#define CD struct cdev *\nstatic CD p, *q;",
             "static struct cdev (*p);",
             "static struct cdev *p, (*q);",
