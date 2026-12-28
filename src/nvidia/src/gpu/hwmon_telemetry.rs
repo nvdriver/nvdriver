@@ -389,19 +389,20 @@ pub fn encode_thermal_channel_status_req(buf: &mut [u8], ch: u8) -> bool {
     encode_thermal_channel_status_mask_req(buf, 1u32 << ch)
 }
 
+// Discovery identifies the sensor, but only slots selected by this status
+// reply can refresh a reading. Without a preferred slot use the first set bit.
+fn selected_status_slot(buf: &[u8], preferred: Option<u8>) -> Option<usize> {
+    let mask = rd32(buf, 0x04)?;
+    let idx = preferred.unwrap_or_else(|| mask.trailing_zeros() as u8);
+    super::gv100_pmu_tables::e32_contains(mask, idx).then_some(usize::from(idx))
+}
+
 /// Decodes GPU temperature in millidegrees Celsius from a `0x2080_853b` reply.
 pub fn decode_thermal_channel_status(buf: &[u8], ch: Option<u8>) -> Option<i32> {
     if buf.len() < 0x28 + 0x38 {
         return None;
     }
-    let mask = rd32(buf, 0x04)?;
-    // Discovery identifies the sensor, but only the status mask identifies
-    // fresh readings. An empty mask selects no slots, even for a known channel.
-    let idx = ch.unwrap_or_else(|| mask.trailing_zeros() as u8);
-    if !super::gv100_pmu_tables::e32_contains(mask, idx) {
-        return None;
-    }
-    let base = 0x28 + usize::from(idx) * 0x38;
+    let base = 0x28 + selected_status_slot(buf, ch)? * 0x38;
     temp_millic(rd32(buf, base + 4)? as i32)
 }
 
@@ -943,18 +944,7 @@ pub fn decode_volt_rails_status_mv(buf: &[u8], rail_idx: Option<u8>) -> Option<u
     if buf.len() < LEN_VOLT_RAILS_GET_STATUS {
         return None;
     }
-    let mask = rd32(buf, 0x04).unwrap_or(0);
-    let idx = match rail_idx {
-        Some(c) => {
-            if c < 32 && (mask == 0 || (mask & (1u32 << c)) != 0) {
-                c as usize
-            } else {
-                return None;
-            }
-        }
-        None if mask != 0 => mask.trailing_zeros() as usize,
-        None => return None,
-    };
+    let idx = selected_status_slot(buf, rail_idx)?;
     let uv = rd32(buf, 0x24 + idx * 0x64)?;
     if (100_000..=2_500_000).contains(&uv) {
         Some(uv / 1000)
@@ -1828,6 +1818,33 @@ mod tests {
         assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
         wr32(&mut st, 0x24 + 0x64, 5_000_000);
         assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), None);
+    }
+
+    #[test]
+    fn volt_status_requires_selected_rail() {
+        // A plausible value can remain in a slot omitted from this reply.
+        let mut status = [0u8; LEN_VOLT_RAILS_GET_STATUS];
+        assert!(encode_volt_rails_status_req(&mut status, 1 << 31));
+        wr32(&mut status, 0x24, 700_000);
+        wr32(&mut status, 0x24 + 31 * 0x64, 825_000);
+        assert_eq!(decode_volt_rails_status_mv(&status, Some(31)), Some(825));
+        assert_eq!(decode_volt_rails_status_mv(&status, None), Some(825));
+        assert_eq!(decode_volt_rails_status_mv(&status, Some(32)), None);
+
+        let before = HwmonSample::default().with_pstate(8);
+        for (mask, fallback) in [(1, Some(700)), (0, None)] {
+            wr32(&mut status, 4, mask);
+            assert_eq!(decode_volt_rails_status_mv(&status, None), fallback);
+            let mut sample = before;
+            assert!(!mirror_control_reply_with_volt(
+                CMD_VOLT_RAILS_GET_STATUS,
+                &status,
+                None,
+                Some(31),
+                &mut sample,
+            ));
+            assert_eq!(sample, before);
+        }
     }
 
     #[test]
