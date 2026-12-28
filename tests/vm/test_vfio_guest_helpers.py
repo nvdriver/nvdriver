@@ -46,6 +46,7 @@ def render_init(testcase: unittest.TestCase, driver: str, guest_cmd: str = "true
     out = Path(td)
     stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_loaded": True, "version": "580.1"}
     with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+            mock.patch.object(vfio, "stage_guest_kernel"), \
             mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
             mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
             mock.patch.object(vfio, "stage_stock_modules", lambda *a, **k: stock), \
@@ -2747,6 +2748,7 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td)
             with mock.patch.object(vfio, "sh") as sh_, mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio, "stage_guest_kernel"), \
                     mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
                     mock.patch.object(vfio.shutil, "which", lambda n: None if n == "cpio" else "/usr/bin/" + n), \
                     mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
@@ -2760,7 +2762,8 @@ class CodeRabbitShortWriteQuoteTests(unittest.TestCase):
             out = Path(td)
             with mock.patch.object(vfio, "sh", lambda c, *a, **k: cmds.append(c)), mock.patch.object(
                 vfio, "stage_busybox"
-            ), mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+            ), mock.patch.object(vfio, "stage_guest_kernel"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
                     mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/cpio"), mock.patch.object(
                 vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)
             ):
@@ -5452,6 +5455,7 @@ class LastRoundHelperTests(unittest.TestCase):
     def _archive_cmd(self, out: Path) -> str:
         cmds = []
         with mock.patch.object(vfio, "sh", lambda c, *a, **k: cmds.append(c)), mock.patch.object(vfio, "stage_busybox"), \
+                mock.patch.object(vfio, "stage_guest_kernel"), \
                 mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
                 mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
                 mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
@@ -5483,6 +5487,7 @@ class LastRoundHelperTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 out = Path(td)
                 with mock.patch.object(vfio, "sh") as sh_, mock.patch.object(vfio, "stage_busybox"), \
+                        mock.patch.object(vfio, "stage_guest_kernel"), \
                         mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
                         mock.patch.object(vfio.shutil, "which", lambda n, m=missing: None if n == m else "/usr/bin/" + n), \
                         mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
