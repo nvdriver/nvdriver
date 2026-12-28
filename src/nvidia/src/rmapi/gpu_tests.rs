@@ -38047,7 +38047,10 @@ fn nvdec_caps_v1_native_size_order_and_copy_extent_follow_the_issuing_file() {
         let reg580 = ctl580 + 1;
         let file620 = ctl580 + 2;
         let hinted620 = ctl580 + 3;
-        assert_eq!(node.hint_caller_build_version(hinted620, 1, b"620.85.02"), 0);
+        assert_eq!(
+            node.hint_caller_build_version(hinted620, 1, b"620.85.02"),
+            0
+        );
         for (file, version) in [(ctl580, &b"580.178.04"[..]), (file620, b"620.85.02")] {
             let mut request = [0u8; 72];
             request[8..8 + version.len()].copy_from_slice(version);
