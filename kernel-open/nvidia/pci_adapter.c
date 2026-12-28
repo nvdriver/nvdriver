@@ -1113,6 +1113,9 @@ void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *p)
 
 #define NV_RS_PCI_AUDIO_PM_MAX_REFS 64u
 
+/* Keep this lookup local because the standalone PCI host fixture cannot include
+ * kms_hda_sibling_get from the modeset module. Its mock uses domain/bus numbers
+ * instead of a pci_bus. The lease also requires fn0 and a connected sibling. */
 static struct pci_dev *nv_rs_pci_hda_sibling_get(struct pci_dev *pdev)
 {
     struct pci_dev *hda;

@@ -470,6 +470,11 @@ int main(void){
      CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
      CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
      CHECK(lookup_gets == lookup_puts);
+     /* Each successful skip counts as a wake, even without a hardware hold. */
+     CHECK(lease->audio_pm_refs == 4 && lease->audio_pm_dev == NULL);
+     for (unsigned int i = 0; i < 4; i++)
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+     CHECK(lease->audio_pm_refs == 0);
 
      /* Re-enumerated fn1 sibling while a hold is active drops the stale binding, preserves
       * outstanding logical wake counts, and wakes the replacement. */
@@ -607,9 +612,9 @@ int main(void){
              CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
              CHECK(hda2.dev.power.runtime_usage == 1 && lease->audio_pm_dev == &hda2);
          }
+         CHECK(lease->audio_pm_refs == 1);
          CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
          CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
-         CHECK(lease->audio_pm_refs == 1);
          CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
          CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
 

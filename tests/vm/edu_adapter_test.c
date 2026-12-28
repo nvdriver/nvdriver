@@ -22,6 +22,7 @@
 #include "rmapi_node.h"
 #include "entry_gate.h"
 #include "pci_adapter.h"
+#include "modeset_iface_exports.h"
 #include "dma_adapter.h"
 #include "irq_adapter.h"
 #include "thread_adapter.h"
@@ -38,6 +39,18 @@
 #else
 #include <asm/unaligned.h>
 #endif
+/* The standalone EDU guest has no modeset module or HDA codecs. */
+unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+                                                  struct device **devs,
+                                                  unsigned int max_devs)
+{
+    return 0;
+}
+
+void nv_rs_modeset_audio_dynamic_power_put(struct device **devs, unsigned int count)
+{
+}
+
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
