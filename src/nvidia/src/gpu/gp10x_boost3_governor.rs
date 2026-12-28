@@ -511,15 +511,24 @@ impl Gp10xTelemetryTable {
         }
     }
 
-    fn lock_writers(&self) -> TelemetryWriteGuard<'_> {
-        while self
-            .write_lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        TelemetryWriteGuard(&self.write_lock)
+    /// Non-blocking writer exclusion guard (zero spin-wait; safe under preemptible kernels).
+    /// Kernel callers serialize writers under their sleepable mutex; if unserialized contention
+    /// ever occurs, this returns `None` immediately rather than spinning or corrupting slots.
+    fn try_lock_writers(&self) -> Option<TelemetryWriteGuard<'_>> {
+        self.write_lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| TelemetryWriteGuard(&self.write_lock))
+    }
+
+    fn with_slot_gen(slot: &Gp10xTelemetrySlot, write: impl FnOnce()) {
+        let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
+        slot.slot_gen
+            .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        write();
+        slot.slot_gen
+            .store(prev_gen.wrapping_add(2), Ordering::Release);
     }
 
     fn find(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
@@ -531,7 +540,7 @@ impl Gp10xTelemetryTable {
             .find(|slot| slot.gpu_id.load(Ordering::Acquire) == gpu_id)
     }
 
-    /// Caller must hold `lock_writers()`.
+    /// Caller must hold `try_lock_writers()`.
     fn find_or_claim_locked(&self, gpu_id: u32) -> Option<&Gp10xTelemetrySlot> {
         if gpu_id == u32::MAX {
             return None;
@@ -541,34 +550,25 @@ impl Gp10xTelemetryTable {
         }
         for slot in &self.slots {
             if slot.gpu_id.load(Ordering::Relaxed) == u32::MAX {
-                let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
-                slot.slot_gen
-                    .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
-                core::sync::atomic::fence(Ordering::SeqCst);
-                slot.gpu_id.store(gpu_id, Ordering::Release);
-                slot.slot_gen
-                    .store(prev_gen.wrapping_add(2), Ordering::Release);
+                Self::with_slot_gen(slot, || {
+                    slot.gpu_id.store(gpu_id, Ordering::Release);
+                });
                 return Some(slot);
             }
         }
         None
     }
 
-    /// Process-context-only writer entry point (never call from IRQ/non-preemptible context).
     /// Brackets the slot mutation with `slot_gen` odd/even seqlock so lock-free `snapshot()`
     /// observes `(power_mw, volt_uv, boost3_active, vid_*)` as one atomic publication.
     fn with_claimed_slot(&self, gpu_id: u32, write: impl FnOnce(&Gp10xTelemetrySlot)) -> bool {
-        let _guard = self.lock_writers();
+        let Some(_guard) = self.try_lock_writers() else {
+            return false;
+        };
         let Some(slot) = self.find_or_claim_locked(gpu_id) else {
             return false;
         };
-        let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
-        slot.slot_gen
-            .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        write(slot);
-        slot.slot_gen
-            .store(prev_gen.wrapping_add(2), Ordering::Release);
+        Self::with_slot_gen(slot, || write(slot));
         true
     }
 
@@ -728,25 +728,25 @@ impl Gp10xTelemetryTable {
     }
 
     /// Runtime stop for `gpu_id`: drops its samples and calibration and frees its slot.
-    pub fn clear(&self, gpu_id: u32) {
-        let _guard = self.lock_writers();
-        let Some(slot) = self.find(gpu_id) else {
-            return;
+    /// Returns `true` when `gpu_id` was cleared or absent, or `false` if contended.
+    pub fn clear(&self, gpu_id: u32) -> bool {
+        let Some(_guard) = self.try_lock_writers() else {
+            return false;
         };
-        let prev_gen = slot.slot_gen.load(Ordering::Relaxed);
-        slot.slot_gen
-            .store(prev_gen.wrapping_add(1), Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        slot.vid_period.store(0, Ordering::Release);
-        slot.vid_base_uv.store(0, Ordering::Relaxed);
-        slot.vid_scale_uv.store(0, Ordering::Relaxed);
-        slot.power_mw.store(0, Ordering::Relaxed);
-        slot.power_ns.store(0, Ordering::Relaxed);
-        slot.volt_uv.store(0, Ordering::Relaxed);
-        slot.boost3_active.store(false, Ordering::Release);
-        slot.gpu_id.store(u32::MAX, Ordering::Release);
-        slot.slot_gen
-            .store(prev_gen.wrapping_add(2), Ordering::Release);
+        let Some(slot) = self.find(gpu_id) else {
+            return true;
+        };
+        Self::with_slot_gen(slot, || {
+            slot.vid_period.store(0, Ordering::Release);
+            slot.vid_base_uv.store(0, Ordering::Relaxed);
+            slot.vid_scale_uv.store(0, Ordering::Relaxed);
+            slot.power_mw.store(0, Ordering::Relaxed);
+            slot.power_ns.store(0, Ordering::Relaxed);
+            slot.volt_uv.store(0, Ordering::Relaxed);
+            slot.boost3_active.store(false, Ordering::Release);
+            slot.gpu_id.store(u32::MAX, Ordering::Release);
+        });
+        true
     }
 
     /// `now_ns` ages the power sample: one older than `POWER_SAMPLE_MAX_AGE_NS` reads as 0
@@ -1097,7 +1097,7 @@ impl PmgrOwnership {
                 Err(status)
             }
             Err(err) => {
-                if published || transport_unhealthy {
+                if published {
                     *self = Self::Owned;
                 }
                 Err(err)
@@ -1349,9 +1349,10 @@ impl Boost3Governor {
         thermal_denied: bool,
     ) -> Boost3StepOutcome {
         let max_idx = ladder_len.saturating_sub(1);
+        let cap = cap_idx.min(max_idx);
         let rated = rated_idx.min(max_idx);
-        let floor = floor_idx.min(rated);
-        let safe_idx = self.current_idx.min(rated);
+        let floor = floor_idx.min(rated).min(cap);
+        let safe_idx = self.current_idx.min(rated).min(cap);
         if self.latched_rated {
             self.current_idx = safe_idx;
             self.floor_over_limit_ticks = 0;
@@ -1429,7 +1430,6 @@ impl Boost3Governor {
             recovered = true;
         }
 
-        let cap = cap_idx.clamp(floor, max_idx);
         let cur = self.current_idx.min(max_idx);
         // Never step clocks upward during an active power or thermal violation if `floor`
         // rose above `cur` (e.g., when a restrictive user override is removed while over cap).
@@ -1467,7 +1467,7 @@ impl Boost3Governor {
             cur.saturating_sub(1).max(backoff_floor).min(cap)
         } else if cur > cap {
             cap
-        } else if cur < floor {
+        } else if cur < floor && self.cap_holdoff_ticks == 0 {
             floor
         } else if power_mw > power_limit_mw.saturating_sub(18_000) {
             // Hysteresis deadband (within 18 W of cap): hold steady without stepping up.
@@ -3635,5 +3635,104 @@ mod tests {
         assert_eq!(after.power_mw, 240_000);
         assert_eq!(after.volt_uv, 1_050_000);
         assert!(after.boost3_active);
+    }
+
+    #[test]
+    fn cap_below_floor_is_honored_on_normal_and_fail_closed_paths() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        // cap_idx=10 < floor_idx=25 <= rated_idx=25: light load must hold at 10, never lift to 25.
+        let o = gov.step_with_floor(
+            Some(50),
+            Some(100_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            10,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(o.target_idx, 10);
+
+        // Starting at 20 with cap=10: telemetry fault and thermal denial both fail closed to <= 10.
+        gov.reset_at(20);
+        let fault = gov.step_with_floor(
+            None,
+            None,
+            Boost3FaultKind::PowerRpcError,
+            47,
+            25,
+            0,
+            10,
+            250_000,
+            84,
+            false,
+        );
+        assert!(fault.fail_closed);
+        assert_eq!(fault.target_idx, 10);
+
+        gov.reset_at(20);
+        let denied = gov.step_with_floor(
+            Some(90),
+            Some(150_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            0,
+            10,
+            250_000,
+            84,
+            true,
+        );
+        assert!(denied.fail_closed);
+        assert_eq!(denied.target_idx, 10);
+    }
+
+    #[test]
+    fn over_cap_holdoff_prevents_floor_jump_on_following_deadband_tick() {
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        // Over-cap with floor=25 > cur=10 holds at 10 and arms cap_holdoff_ticks.
+        let over = gov.step_with_floor(
+            Some(60),
+            Some(270_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(over.target_idx, 10);
+
+        // Immediate following deadband tick (240 W <= 250 W) must stay at 10, not slam 10 -> 25.
+        let deadband = gov.step_with_floor(
+            Some(60),
+            Some(240_000),
+            Boost3FaultKind::None,
+            47,
+            25,
+            25,
+            46,
+            250_000,
+            84,
+            false,
+        );
+        assert_eq!(deadband.target_idx, 10);
+    }
+
+    #[test]
+    fn pmgr_record_load_unpublished_err_never_marks_owned() {
+        let mut pmgr = PmgrOwnership::Unloaded;
+        let err = NvStatus::INVALID_ARGUMENT;
+        assert_eq!(pmgr.record_load(Err(err), false, true), Err(err));
+        assert!(!pmgr.is_owned());
+        assert!(!pmgr.requires_falcon_reset());
+        // Unhealthy transport still blocks legacy fallback without falsely claiming PMGR ownership.
+        assert_eq!(pmgr.resolve_setup_fallback(true, err), Err(err));
     }
 }
