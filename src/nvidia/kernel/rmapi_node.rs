@@ -3345,6 +3345,8 @@ pub(crate) unsafe fn on_gsp_direct_interleave_unknown(
     attempted_level: u32,
 ) {
     let attempted = nv_rs_core::gpu_nice::InterleaveLevel::from_u32(attempted_level);
+    // SAFETY: The caller holds nv_rs_rmapi_lock and guarantees exclusive Node access
+    // through RMAPI_NODE_PTR with no outstanding Node borrow.
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
@@ -18922,13 +18924,46 @@ fn refresh_gpu_nice_control(escape: u32, top: &[u8]) -> bool {
         && top.len() >= 12
         && matches!(
             nv_rs_core::le::idx::u32(top, 8),
-            0xa06c_0101 | 0xa06f_0103 | 0xa06c_0107 | 0xa06f_0109
+            0xa06c_0101
+                | nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE
+                | 0xa06f_0103
+                | 0xa06c_0107
+                | 0xa06f_0109
         );
     if refresh {
         // The caller's nice can revert to the cached value before the next tick.
         invalidate_gpu_nice_snapshot();
     }
     refresh
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn refresh_caller_gpu_nice(
+    table: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    escape: u32,
+    top: &[u8],
+) -> bool {
+    // SAFETY: The current task getters read caller metadata and comm has 16 writable bytes.
+    unsafe {
+        if escape == 0x2b || refresh_gpu_nice_control(escape, top) {
+            let pid = nv_rs_current_tgid();
+            let start_time = nv_rs_current_start_time();
+            let uid = nv_rs_current_uid();
+            let nice = nv_rs_current_nice();
+            let has_desktop_cap = nv_rs_current_has_desktop_cap();
+            let mut comm = [0u8; 16];
+            nv_rs_current_comm(comm.as_mut_ptr(), comm.len());
+            return table.update_linux_nice_with_sample(
+                pid,
+                start_time,
+                Some(uid),
+                nice,
+                Some(&comm),
+                Some(has_desktop_cap),
+            ) > 0;
+        }
+    }
+    false
 }
 
 /// [`nv_rs_rmapi_execute`] once.
@@ -19003,26 +19038,8 @@ unsafe fn execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // Apply renice before allocation, channel scheduling or interleave changes.
-            if escape == 0x2b || refresh_gpu_nice_control(escape, top) {
-                let pid = nv_rs_current_tgid();
-                let start_time = nv_rs_current_start_time();
-                let uid = nv_rs_current_uid();
-                let nice = nv_rs_current_nice();
-                let has_desktop_cap = nv_rs_current_has_desktop_cap();
-                let mut comm = [0u8; 16];
-                nv_rs_current_comm(comm.as_mut_ptr(), comm.len());
-                if (&mut *node).gpu_nice.update_linux_nice_with_sample(
-                    pid,
-                    start_time,
-                    Some(uid),
-                    nice,
-                    Some(&comm),
-                    Some(has_desktop_cap),
-                ) > 0
-                {
-                    drain_gpu_nice_sync(node);
-                }
+            if refresh_caller_gpu_nice(&mut (*node).gpu_nice, escape, top) {
+                drain_gpu_nice_sync(node);
             }
         }
         if escape == nv_rs_core::rmapi::escape::RM_CONTROL && control_node && top.len() == 0x20 {
@@ -24583,6 +24600,25 @@ fn on_gsp_gpu_teardown_invalidates_gpu_nice_snapshot() {
         invalidate_interleave_snapshot(tbl, 0xc1d0_0001, 0x100, None);
         assert!(tbl.has_pending_work());
         assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 5);
+        // Simulate a renice immediately before a successful direct timeslice write.
+        tbl.confirm_tsg_applied(0xc1d0_0001, 0x100, pol);
+        nv_rs_core::le::idx::put_u32(
+            &mut top,
+            8,
+            nv_rs_core::gpu_nice::CMD_TSG_SET_TIMESLICE,
+        );
+        nv_rs_test_set_current_task(true, 4242, 9001, 1000, 10, false);
+        let changed = refresh_caller_gpu_nice(tbl, control, &top);
+        nv_rs_test_set_current_task(false, 0, 0, 0, 0, false);
+        assert!(changed);
+        assert_eq!(tbl.query_pid_access(4242, 9001).unwrap().2, 10);
+        let target = tbl.pop_next_sync().unwrap().policy;
+        assert_ne!(target.timeslice_us, pol.timeslice_us);
+        tbl.confirm_tsg_applied(0xc1d0_0001, 0x100, target);
+        on_gsp_direct_timeslice_write(0xc1d0_0001, 0x100, pol.timeslice_us);
+        let restored = (*node.node).gpu_nice.pop_next_sync().unwrap();
+        assert_eq!(restored.policy.timeslice_us, target.timeslice_us);
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 6);
         nv_rs_test_gpu_nice_snapshot_invalidations_reset();
 
         on_gsp_gpu_teardown(gpu_id, true);
