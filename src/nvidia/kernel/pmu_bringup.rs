@@ -4672,6 +4672,9 @@ fn run_runtime_engines(
                                                 tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                             );
                                             st.max_gpc_ndiv = eff_max;
+                                            st.fabric_cap = nv_rs_core::gpu::gv100_p0_boost::fallback_fabric_cap(
+                                                tick_aux.wake_fallback_cap,
+                                            );
                                             // The rail goes up before the clock: the power cap or the next
                                             // retune raises both.
                                             p0_state.boost_dirty |=

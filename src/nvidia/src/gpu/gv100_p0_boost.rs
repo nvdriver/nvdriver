@@ -717,6 +717,8 @@ pub struct SavedP0State {
     pub cur_gpc_ndiv: u16,
     pub cur_vid_duty: u32,
     pub tier: ThermalTier,
+    /// Explicit follower limit from the caller, independent of the sampled rail.
+    pub fabric_cap: u16,
     /// A thermal step left one of the four clocks behind, so XBAR, NVD and SYS may not match the GPC clock.
     pub fabric_pending: bool,
 }
@@ -725,7 +727,7 @@ impl SavedP0State {
     /// Returns a copy of `self` preserving the untouched pre-first-write teardown baseline
     /// (`vid_pwm0`, `vid_pwm1`, `ldiv0`, `ldiv1`, `orig_ndiv`) captured in `baseline`, while
     /// keeping `self`'s newly boosted live tracking fields (`max_gpc_ndiv`, `cur_gpc_ndiv`,
-    /// `cur_vid_duty`, `tier`).
+    /// `cur_vid_duty`, `tier`, `fabric_cap`, `fabric_pending`).
     #[inline]
     pub const fn with_baseline(self, baseline: Self) -> Self {
         Self {
@@ -806,6 +808,7 @@ pub fn snapshot_gv100_p0_baseline<R: RegisterIo>(regs: &mut R) -> Option<SavedP0
         cur_gpc_ndiv,
         cur_vid_duty: VID_DUTY_UNKNOWN,
         tier: ThermalTier::Full,
+        fabric_cap: u16::MAX,
         fabric_pending: false,
     })
 }
@@ -1012,18 +1015,19 @@ impl BoardClockCal {
 }
 
 /// XBAR, NVD and SYS for a GPC clock. All four share one rail and one V/F curve, so a rail chosen for the GPC
-/// clock alone is too low for a faster fabric. Not below [`MIN_SAFE_GPC_NDIV`], the boot clock of all four.
-fn fabric_ndiv_for_gpc(gpc_ndiv: u16) -> [u16; 3] {
+/// clock alone is too low for a faster fabric. The open-loop target uses a boot floor before the
+/// explicit limit (stock divergence SD-200).
+fn fabric_ndiv_for_gpc(gpc_ndiv: u16, fabric_cap: u16) -> [u16; 3] {
     let master_mhz = ndiv_to_1x_mhz(gpc_ndiv);
     let [xbar, nvd, sys, _] =
         BoardClockCal::P0_FABRIC.scale_fabric_from_master_mhz(gpc_ndiv, master_mhz, u16::MAX);
-    [xbar, nvd, sys].map(|ndiv| ndiv.max(MIN_SAFE_GPC_NDIV))
+    [xbar, nvd, sys].map(|ndiv| ndiv.max(MIN_SAFE_GPC_NDIV).min(fabric_cap))
 }
 
 /// P0 targets in [`NAFLLS`] order on a rail that allows `rail_cap`.
 fn p0_targets(target_gpc: u16, rail_cap: u16) -> [u16; 4] {
     let gpc = target_gpc.min(rail_cap);
-    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(gpc);
+    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(gpc, u16::MAX);
     [xbar, nvd, sys, gpc]
 }
 
@@ -1181,12 +1185,17 @@ fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
     Ok(ndivs)
 }
 
-/// Lowers XBAR, NVD and SYS to what a GPC at `gpc_ndiv` needs. What is lower already stays.
-fn lower_fabric(regs: &mut impl RegisterIo, gpc_ndiv: u16, delay_us: &mut impl FnMut(u32)) -> bool {
+/// Lowers XBAR, NVD and SYS without raising any domain.
+fn lower_fabric(
+    regs: &mut impl RegisterIo,
+    gpc_ndiv: u16,
+    fabric_cap: u16,
+    delay_us: &mut impl FnMut(u32),
+) -> bool {
     let Ok(live) = locked_ndivs(regs) else {
         return false;
     };
-    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(gpc_ndiv);
+    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(gpc_ndiv, fabric_cap);
     let to = [
         live[0].min(xbar),
         live[1].min(nvd),
@@ -1334,9 +1343,8 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
             return P0BoostStatus::NafllNotReady(VID0_PWM_1);
         }
     };
-    let [eff_xbar, eff_nvd, eff_sys, eff_gpc] = p0_targets(target_gpc_ndiv, live_cap);
-    let [eff_xbar, eff_nvd, eff_sys] =
-        [eff_xbar, eff_nvd, eff_sys].map(|ndiv| ndiv.min(fabric_cap));
+    let eff_gpc = target_gpc_ndiv.min(live_cap);
+    let [eff_xbar, eff_nvd, eff_sys] = fabric_ndiv_for_gpc(eff_gpc, fabric_cap);
 
     let saved = SavedP0State {
         vid_pwm0,
@@ -1348,6 +1356,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         cur_gpc_ndiv: eff_gpc,
         cur_vid_duty: vid_duty_for_ndiv(eff_gpc),
         tier: ThermalTier::Full,
+        fabric_cap,
         fabric_pending: false,
     };
 
@@ -1585,7 +1594,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 
     if next_ndiv < state.cur_gpc_ndiv || live > next_ndiv {
         // A bad or unlocked follower does not stop the GPC descent.
-        let followed = lower_fabric(regs, next_ndiv, &mut delay_us);
+        let followed = lower_fabric(regs, next_ndiv, state.fabric_cap, &mut delay_us);
         state.fabric_pending = true;
         if live < next_ndiv || !ramp_single_gpc(regs, live, next_ndiv, &mut delay_us) {
             refresh_thermal_gpc(regs, state, next_ndiv, live);
@@ -1597,11 +1606,11 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
         }
     } else if !skip_pwm && live == next_ndiv && state.cur_gpc_ndiv == next_ndiv {
-        lower_fabric(regs, live, &mut delay_us);
+        lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
         lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
     } else {
         if !skip_pwm {
-            lower_fabric(regs, live, &mut delay_us);
+            lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
             if !thermal_rail_may_change(regs, state.cur_vid_duty, next_ndiv) {
                 return None;
             }
@@ -1628,7 +1637,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             return None;
         }
         state.cur_gpc_ndiv = next_ndiv;
-        let [xbar, nvd, sys] = fabric_ndiv_for_gpc(next_ndiv);
+        let [xbar, nvd, sys] = fabric_ndiv_for_gpc(next_ndiv, state.fabric_cap);
         if !ramp_naflls(
             regs,
             [x, n, s, next_ndiv],
@@ -1843,6 +1852,7 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::registers::PCFG_BASE;
 
     fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         regs: &mut R,
@@ -2056,6 +2066,47 @@ mod tests {
             let (pwm0, pwm1) = pwm_for(rail_uv);
             self.0.regs.insert(VID0_PWM_0, pwm0);
             self.0.regs.insert(VID0_PWM_1, pwm1);
+        }
+    }
+
+    #[test]
+    fn thermal_targets_preserve_the_explicit_fabric_limit() {
+        for (cap, hot, cool) in [
+            (150, [150, 144, 148, 160], [150, 150, 150, 190]),
+            (u16::MAX, [152, 144, 148, 160], [180, 171, 176, 190]),
+        ] {
+            let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+            gpu.0.regs.insert(PCFG_BASE, 0x1dba_10de);
+            gpu.set_rail(900_000);
+            let status = boost_gv100_p0_capped(&mut gpu, 190, cap, false, |_| {});
+            let P0BoostStatus::Boosted { mut saved, .. } = status else {
+                panic!("{status:?}");
+            };
+            assert_eq!(requested(&mut gpu.0), cool);
+
+            let xbar = NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ;
+            // A higher live follower must be brought under the cap on the hot tick.
+            gpu.0.regs.insert(xbar, (160 << 4) | NAFLL_SW_OVERRIDE_NDIV);
+            gpu.0.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+            thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert!(!saved.fabric_pending);
+            assert_eq!(requested(&mut gpu.0), hot);
+
+            // An undershoot does not schedule a follower retry, even when PWM settles.
+            gpu.0.regs.insert(xbar, (140 << 4) | NAFLL_SW_OVERRIDE_NDIV);
+            let (_, duty) = pwm_for(900_000);
+            for pwm1 in [duty | VID_PWM_TRIGGER, duty] {
+                gpu.0.regs.insert(VID0_PWM_1, pwm1);
+                let before = gpu.0.regs.clone();
+                assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
+                assert_eq!(gpu.0.regs, before);
+                assert!(!saved.fabric_pending);
+            }
+
+            gpu.0.regs.insert(THERM_TEMP_C, 50);
+            thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(requested(&mut gpu.0), cool);
+            assert!(!saved.fabric_pending);
         }
     }
 
@@ -4114,11 +4165,11 @@ mod tests {
     #[test]
     fn fabric_follows_the_gpc_clock() {
         // The 1x MHz arithmetic of stock: 1290 -> 1225, 1161, 1199 MHz -> 163, 154, 159.
-        assert_eq!(fabric_ndiv_for_gpc(172), [163, 154, 159]);
-        assert_eq!(fabric_ndiv_for_gpc(179), [169, 161, 166]); // 95 % of the divider would be 170.
+        assert_eq!(fabric_ndiv_for_gpc(172, u16::MAX), [163, 154, 159]);
+        assert_eq!(fabric_ndiv_for_gpc(179, u16::MAX), [169, 161, 166]); // 95 % of the divider would be 170.
         for gpc in MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV {
             let max = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV].map(|max| max.min(gpc));
-            for (ndiv, max) in fabric_ndiv_for_gpc(gpc).into_iter().zip(max) {
+            for (ndiv, max) in fabric_ndiv_for_gpc(gpc, u16::MAX).into_iter().zip(max) {
                 assert!((MIN_SAFE_GPC_NDIV..=max).contains(&ndiv), "GPC {gpc}");
             }
         }
@@ -4359,7 +4410,7 @@ mod tests {
         for (base, ndiv) in NAFLLS.into_iter().zip([xbar - 1, nvd + 40, sys, gpc + 1]) {
             gpu.regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, ndiv << 4);
         }
-        lower_fabric(&mut gpu, HOT_GPC_NDIV, &mut |_| {});
+        lower_fabric(&mut gpu, HOT_GPC_NDIV, u16::MAX, &mut |_| {});
         assert_eq!(requested(&mut gpu), [xbar - 1, nvd, sys, gpc + 1]);
     }
 
