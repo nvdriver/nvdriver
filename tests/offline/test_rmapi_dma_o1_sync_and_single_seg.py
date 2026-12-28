@@ -25,70 +25,13 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .c_function import extract_c_function
+else:
+    from c_function import extract_c_function
+
 ROOT = Path(__file__).resolve().parents[2]
 RMAPI_NODE_C = ROOT / "kernel-open/nvidia/rmapi_node.c"
-
-
-def extract_c_function(source: str, name: str, *, static_only: bool = True) -> str:
-    prefix = r"static[^\n;]*" if static_only else r"(?:static\s+)?[^\n;]*"
-    pattern = re.compile(
-        rf"(?m)^{prefix}\b{re.escape(name)}\s*\([^;]*?\)\s*\n\{{",
-        re.DOTALL,
-    )
-    match = pattern.search(source)
-    if match is None:
-        raise AssertionError(f"function {name} not found in {RMAPI_NODE_C}")
-    idx = match.end() - 1
-    depth = 0
-    in_str = False
-    in_chr = False
-    in_line_comment = False
-    in_block_comment = False
-    escape = False
-    n = len(source)
-    while idx < n:
-        ch = source[idx]
-        nxt = source[idx + 1] if idx + 1 < n else ""
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-        elif in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                idx += 1
-        elif in_str:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_str = False
-        elif in_chr:
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == "'":
-                in_chr = False
-        else:
-            if ch == "/" and nxt == "/":
-                in_line_comment = True
-                idx += 1
-            elif ch == "/" and nxt == "*":
-                in_block_comment = True
-                idx += 1
-            elif ch == '"':
-                in_str = True
-            elif ch == "'":
-                in_chr = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return source[match.start() : idx + 1]
-        idx += 1
-    raise AssertionError(f"unterminated function {name}")
 
 
 def extract_c_struct(source: str, name: str) -> str:
