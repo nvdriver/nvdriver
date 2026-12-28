@@ -6962,15 +6962,9 @@ impl PmgrShuntMirror {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         // Expired shunts must not suppress the independent board total.
         let rails = self.0.as_ref().and_then(|(map, start)| {
-            // Match the active poll and NV_RS_HWMON_PIN_MAX_AGE_MS.
-            let age = crate::ga10x_gsp::now_ns()
-                .saturating_sub(*start)
-                .div_ceil(1_000_000);
-            if age >= 2_000 {
-                return None;
-            }
-            sample.pin_acq_age_ms = age as u32;
-            Some(map)
+            sample
+                .date_pmgr_shunts(*start, crate::ga10x_gsp::now_ns())
+                .then_some(map)
         });
         let hit = ht::mirror_control_reply_with_rails(cmd, reply, therm, volt, rails, sample);
         #[cfg(test)]
@@ -29656,11 +29650,11 @@ mod tests {
         let reply = control_reply(cmd, 0, &power);
         let replies = [&discovery, &reply].map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
         for size in [power.len(), r620::SIZE_610_PMGR_PWR_MONITOR_GET_STATUS] {
-            for (delay, age) in [
-                (1_500_000_001, Some(1501)),
-                (1_999_000_000, Some(1999)),
-                (1_999_000_001, None),
-                (2_000_000_000, None),
+            for (delay, fresh) in [
+                (1_500_000_001, true),
+                (1_999_000_000, true),
+                (1_999_000_001, false),
+                (2_000_000_000, false),
             ] {
                 crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -29692,6 +29686,7 @@ mod tests {
                         let _delay = DoorbellDelay;
                         // SAFETY: The serial fixture owns the mock doorbell and clock.
                         unsafe { fixture_gsp_delay_ns(delay) };
+                        let started = ht::monotonic_ms(crate::ga10x_gsp::now_ns());
                         let result = control_through_pre(
                             &mut node,
                             (client, owner),
@@ -29707,7 +29702,9 @@ mod tests {
                         assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
                         assert_eq!(sample.power_uw, 39_500_000);
                         let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
-                        assert_eq!(pins.then_some(sample.pin_acq_age_ms), age, "size {size}");
+                        assert_eq!(pins, fresh, "size {size}");
+                        assert_eq!(sample.pin_time_valid, u8::from(fresh));
+                        assert_eq!(sample.pin_time_ms, if fresh { started } else { 0 });
                         assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
                     });
                 });
