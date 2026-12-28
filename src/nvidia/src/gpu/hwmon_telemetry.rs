@@ -154,10 +154,7 @@ impl HwmonSample {
     ) -> Self {
         let mut s = Self::default();
         if let Some(c) = temp_c {
-            if c > 0 && c <= 150 {
-                s.temp_mc = (c * 1000) as i32;
-                s.valid_mask |= VALID_TEMP;
-            }
+            s.set_temp_c(c);
         }
         if let Some(mw) = power_mw {
             if mw > 0 {
@@ -166,11 +163,7 @@ impl HwmonSample {
             }
         }
         if let Some(khz) = gpc_khz {
-            let mhz = khz / 1000;
-            if mhz > 0 {
-                s.gpc_mhz = mhz.min(i32::MAX as u32);
-                s.valid_mask |= VALID_GPC_CLK;
-            }
+            s.set_gpc_khz(khz);
         }
         if let Some(khz) = mclk_khz {
             let mhz = khz / 1000;
@@ -188,6 +181,23 @@ impl HwmonSample {
             s.valid_mask |= VALID_MEM_UTIL;
         }
         s
+    }
+
+    /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
+    pub fn set_temp_c(&mut self, c: u32) {
+        if c > 0 && c <= 150 {
+            self.temp_mc = (c * 1000) as i32;
+            self.valid_mask |= VALID_TEMP;
+        }
+    }
+
+    /// Populates `gpc_mhz` and `VALID_GPC_CLK` in-place when `khz >= 1000`.
+    pub fn set_gpc_khz(&mut self, khz: u32) {
+        let mhz = khz / 1000;
+        if mhz > 0 {
+            self.gpc_mhz = mhz.min(i32::MAX as u32);
+            self.valid_mask |= VALID_GPC_CLK;
+        }
     }
 
     /// Adds rail voltage in millivolts from a microvolt reading when `>= 1 mV`.

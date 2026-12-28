@@ -57,6 +57,8 @@ FUNCTIONS = [
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
     "show_fan_in_hwmon",
+    "runtime_pmu_fan_on_active",
+    "publish_fan_to_rm",
     "runtime_pmu_fan_status",
     "pmu_fan_cooler_status",
     "pmu_surface_at",
@@ -88,9 +90,11 @@ FUNCTIONS = [
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
     "runtime_pmu_volt_load_for_power",
-    "pmu_encode_clk_group",
+    "pmu_stage_clk_group",
     "pmu_send_clk_group",
     "runtime_pmu_clk_load_groups",
+    "pmu_read_vf_status",
+    "runtime_pmu_perf_load",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -99,6 +103,7 @@ FUNCTIONS = [
     "active_safety_ndiv_cap",
     "volt_ceiling_uv",
     "volt_bounds_allow",
+    "volt_rollback_profile_allowed",
     "cap_ndiv_for_pmu_volt_ceiling",
     "runtime_vbios_volt_bounds",
     "compute_startup_gpc_and_volt",
@@ -219,6 +224,7 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
     assert "(&raw mut (*place).volt_groups_loaded).write(None);" in source
     assert "(&raw mut (*place).clk_groups_loaded).write(false);" in source
+    assert "(&raw mut (*place).perf_loaded).write(false);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_ok() && (!hbm_verified || !fan_alive) {\n"
                   "        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));\n    }\n"
@@ -245,8 +251,9 @@ def extract_production(bringup_path: Path) -> str:
     )
     on_active_src = source[source.index("                                    let on_active = |"):]
     on_active_src = on_active_src[:on_active_src.index("                                    *runtime_result =")]
-    assert "pmu_fan_startup_pmu_alive(&pio)" in on_active_src
+    assert "runtime_pmu_fan_on_active(&mut pio)" in on_active_src
     assert "&on_active," in source
+    assert "runtime_pmu_fan_status(" not in on_active_src
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
     state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")
@@ -264,6 +271,7 @@ def extract_production(bringup_path: Path) -> str:
     # The fan start in the start-up, through the shared failure assignment after power polling.
     start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
     tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    tail = tail.replace("unsafe { nv_rs_v100_power_balance() }", "nv_rs_v100_power_balance()")
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
         "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"

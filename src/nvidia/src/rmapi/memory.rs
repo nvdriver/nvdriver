@@ -287,6 +287,15 @@ pub enum Space {
     Virtual,
 }
 
+/// `NVOS32_ATTR_PAGE_SIZE` for `page`.
+fn page_attr(page: u64) -> u32 {
+    match page {
+        PAGE_4K => 1 << 23,
+        PAGE_2M => 3 << 23,
+        _ => 2 << 23,
+    }
+}
+
 /// `memmgrDeterminePageSize` for an RM API client using the chip's [`PageGeometry`], with
 /// its write-back into the attributes. 0 means no usable page size.
 pub fn page_size_for(
@@ -317,12 +326,7 @@ pub fn page_size_for(
             _ => big,
         },
     };
-    let field = match page {
-        PAGE_4K => 1,
-        PAGE_2M => 3,
-        _ => 2,
-    };
-    *attr = *attr & !(3 << 23) | field << 23;
+    *attr = *attr & !(3 << 23) | page_attr(page);
     if page == PAGE_2M {
         *attr2 = *attr2 & !(3 << 20) | 1 << 20;
     }
@@ -1991,6 +1995,83 @@ pub fn gtt_request(
     Ok(grant)
 }
 
+/// A request for as much video memory as `old` has, with its page size, in one piece or several.
+pub(super) fn request_like(old: Backing) -> Option<[u8; PARAMS]> {
+    let Backing::Video { bytes, page, .. } = old else {
+        return None;
+    };
+    let mut block = [0; PARAMS];
+    // The driver asks for a client that has the memory already; 0 would be no owner at all.
+    put(&mut block, 0, 1);
+    put(&mut block, 24, page_attr(page) | 3 << 27);
+    put_quad(&mut block, 64, bytes);
+    Some(block)
+}
+
+/// `video` as the note of a return keeps it. Its pieces do not outlive the move, and their numbers are given out again:
+/// the old place of such memory is one range from its first piece on, taken only when all of that is free.
+fn noted(mut video: Backing) -> Backing {
+    if let Backing::Video { scatter_id, .. } = &mut video {
+        *scatter_id = 0;
+    }
+    video
+}
+
+/// The grant for [`request_like`] as a backing with the page kind of `old`.
+pub(super) fn placed_like(old: Backing, grant: Video) -> Option<Backing> {
+    let Backing::Video {
+        bytes,
+        page,
+        pte_kind,
+        ..
+    } = old
+    else {
+        return None;
+    };
+    Some(Backing::Video {
+        offset: grant.offset,
+        bytes,
+        page,
+        pte_kind,
+        scatter_id: grant.scatter_id,
+    })
+}
+
+/// The mappings of a memory object: the pins of UVM's, and how many the RM API made.
+pub type MapUsers<'a> = (&'a [u32], u32);
+
+/// Why a program's video memory stays where it is. The number is its place in [`StayBytes`]; 0 there is what can move.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stay {
+    /// The request named a place, a protection, a display use, or contiguous memory; or it was made without `gtt_evict`.
+    /// Or a memory mapper has mapped it.
+    Requested = 1,
+    /// Compressed.
+    PageKind,
+    CpuMapped,
+    /// A second handle, an export, a peer device, or memory that overlaps it.
+    OtherUser,
+    /// No GPU mapping: `gtt_evict` moves it, not `gtt_evict_mapped`.
+    Unmapped,
+    /// Mapped by both UVM and the RM API, in two address spaces, or in a way that cannot be written again.
+    Mapping,
+    /// The driver or the hardware uses it: a channel, a notifier, the display.
+    Driver,
+    /// Another program holds the address space, or its channels wait for a start.
+    SpaceShared,
+    TooLarge,
+    /// Of libcuda, or of the graphics libraries.
+    Library,
+    /// Of the reader, or of a program that works or cannot be judged.
+    InUse,
+}
+impl Stay {
+    pub const COUNT: usize = Self::InUse as usize;
+}
+/// Bytes that can move, then those that stay by [`Stay`].
+pub type StayBytes = [u64; Stay::COUNT + 1];
+
 impl Params {
     fn gtt_eligible(&self, turing_plus: bool) -> bool {
         let excluded = FLAG_FIXED
@@ -2003,8 +2084,9 @@ impl Params {
             | FLAG_KERNEL_PRIVILEGED;
         self.flags & excluded == 0
             && self.physicality() != 2
-            // Only ordinary images, textures, fonts and shader programs.
-            && matches!(self.kind, 0 | 2 | 4 | 11)
+            // Only ordinary images, textures, fonts and shader programs; depth buffers (1) from Turing on, where
+            // system memory can have their page kinds too.
+            && (matches!(self.kind, 0 | 2 | 4 | 11) || (turing_plus && self.kind == 1))
             // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
             && (turing_plus || self.attr & 0x2_0000 == 0)
             && self.attr2 & 0x5_0000 == 0 // ISO or NISO_DISPLAY
@@ -2421,30 +2503,61 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
-impl System {
-    /// Resolve every page before the first CE push; the token owns the DMA mappings.
+/// System pages for a move out of video memory, with their addresses for the GPU. Getting them takes most of the time of
+/// a move and needs none of the RM API's state.
+pub struct MovePages<A: RmAlloc> {
+    pub gpu: u32,
+    pub size: u64,
+    pages: OsToken,
+    dma: DynVec<u64, A>,
+}
+
+impl<A: RmAlloc> MovePages<A> {
+    /// Resolves every page before the first copy; the token owns the DMA mappings.
     #[inline(never)]
-    pub(super) fn prepare_eviction<A: RmAlloc>(
-        os: &mut dyn OsMemory,
-        gpu: u32,
-        size: u64,
-        pte_kind: u8,
-    ) -> Result<(Backing, DynVec<u64, A>), NvStatus> {
-        let request = Self::gtt(size);
+    pub fn get(os: &mut dyn OsMemory, gpu: u32, size: u64) -> Result<Self, NvStatus> {
+        let request = System::gtt(size);
         if size == 0 || !size.is_multiple_of(request.page) {
             return Err(status::INVALID_ARGUMENT);
         }
-        let count = size / request.page;
-        let pages = os.alloc_gtt_pages(gpu, count)?;
-        match Self::migration_dma(os, gpu, pages, size) {
-            Ok(dma) => Ok((request.backing(pages, pte_kind, true), dma)),
+        let mut got = Self {
+            gpu,
+            size,
+            pages: os.alloc_gtt_pages(gpu, size / request.page)?,
+            dma: DynVec::new(),
+        };
+        match System::migration_dma(os, gpu, got.pages, size) {
+            Ok(dma) => {
+                got.dma = dma;
+                Ok(got)
+            }
             Err(st) => {
-                os.free_pages(gpu, pages, count, request.contiguous, request.cache);
+                got.free(os);
                 Err(st)
             }
         }
     }
 
+    /// For a move that does not happen.
+    pub fn free(self, os: &mut dyn OsMemory) {
+        let request = System::gtt(self.size);
+        let count = self.size / request.page;
+        os.free_pages(
+            self.gpu,
+            self.pages,
+            count,
+            request.contiguous,
+            request.cache,
+        );
+    }
+
+    pub(super) fn into_target(self, pte_kind: u8) -> (Backing, DynVec<u64, A>) {
+        let target = System::gtt(self.size).backing(self.pages, pte_kind, true);
+        (target, self.dma)
+    }
+}
+
+impl System {
     #[inline(never)]
     pub(super) fn migration_dma<A: RmAlloc>(
         os: &mut dyn OsMemory,
@@ -4098,9 +4211,9 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Backings currently pinned by in-flight FD export slots (prevents premature release
     /// when the exporting handle is freed before the peer imports the FD).
     export_pins: Slab<(u32, Backing), 0, A>,
-    /// `(file owner, gpu, backing)` of user BAR1 video maps. The OS keeps the mmap record
-    /// of such a map on the device file until that file is released, so the frames stay
-    /// out of the allocator until then.
+    /// `(file owner, gpu, backing)` of user BAR1 video maps: the whole backing of the mapped
+    /// object. The OS keeps the mmap record of such a map on the device file until that
+    /// file is released, so the frames stay out of the allocator until then.
     cpu_map_pins: Slab<(u64, u32, Backing), 0, A>,
     /// O(1) chained hash index over `export_pins` keyed by `backing_index_key(gpu, backing)`.
     export_pin_index: HandleIndex<A>,
@@ -4561,8 +4674,10 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// The device file `owner` was released, with its mmap record and its last VMA: its
-    /// CPU map pins end. A scatter chain no object or pin holds any more is released.
-    pub fn release_cpu_map_pins(&mut self, owner: u64) {
+    /// CPU map pins end. Video memory no object or pin holds any more is released as the
+    /// free of its last handle would have: that free staged no scrub while a pin held the
+    /// memory, so the frames are scrubbed here before the allocator may grant them again.
+    pub fn release_cpu_map_pins(&mut self, owner: u64, engine: &mut dyn Engine) {
         for i in 0..self.cpu_map_pins.len() {
             if !self.cpu_map_pins[i].is_some_and(|(o, _, _)| o == owner) {
                 continue;
@@ -4571,10 +4686,8 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             self.video_cache_on_remove(gpu, backing);
-            if matches!(backing, Backing::Video { scatter_id, .. } if scatter_id != 0)
-                && !self.has_backing_ref(gpu, backing)
-            {
-                self.release_video_scatter(backing);
+            if !self.has_backing_ref(gpu, backing) {
+                super::channel::release_video_final(self, engine, gpu, backing);
             }
         }
     }
@@ -4622,14 +4735,16 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
-    /// object or pin holds it any more (as the free of its last handle would have).
+    /// object or pin holds it any more (as the free of its last handle would have). The
+    /// free of a pinned handle staged no scrub, so video frames are scrubbed here before
+    /// the allocator may grant them again.
     pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if pin & 0xf000_0000 != PIN_HANDLES {
             return;
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
-                self.release_video_scatter(object.backing);
+                super::channel::release_video_final(self, engine, object.gpu, object.backing);
                 release(&object, os, engine);
             }
         }
@@ -5164,7 +5279,9 @@ impl<A: RmAlloc> Table<A> {
         }
         if let (Backing::System { pages, .. }, Backing::Video { .. }) = (target, source.backing) {
             // Without room for the note the memory stays in system RAM.
-            let _ = self.promotions.try_push((user, pages, source.backing));
+            let _ = self
+                .promotions
+                .try_push((user, pages, noted(source.backing)));
         }
         self.video_epoch = self.video_epoch.wrapping_add(1);
         self.video_cache_valid = false;
@@ -5185,7 +5302,9 @@ impl<A: RmAlloc> Table<A> {
         self.retarget_slot(slot, target)?;
         if let Backing::System { pages, .. } = target {
             // Metadata OOM leaves this grant in system RAM; the copy already succeeded.
-            let _ = self.promotions.try_push((slot, pages, source.backing));
+            let _ = self
+                .promotions
+                .try_push((slot, pages, noted(source.backing)));
             self.video_use[slot] = 0;
         } else {
             self.video_use[slot] = 1;
@@ -5213,12 +5332,14 @@ impl<A: RmAlloc> Table<A> {
             || !matches!(source.backing, Backing::System { pages, .. } if pages == token)
             || source.duped
             || source.p2p != 0
-            // Memory that UVM has mapped only returns with its page table entries (`select_return`).
+            // Mapped memory only returns with its page table entries (`select_return`).
+            || self.dma_refs_disabled
+            || self.dma_refs[slot] != 0
             || self.objects.iter().flatten().filter(shares).count() != 1
         {
             return None;
         }
-        self.free_place(engine, source.gpu, slot, target, heap)
+        self.free_place(engine, source.gpu, target, heap)
     }
 
     /// Whether any memory could return to video memory, now or later.
@@ -5226,20 +5347,23 @@ impl<A: RmAlloc> Table<A> {
         !self.promotions.is_empty()
     }
 
-    /// A mapped object that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before it was mapped, took from
-    /// video memory and whose place there is free again: the object, that place, and in `pins` its mappings' pins. Any
-    /// other user it got since then has ended its note. `exclude` sees the object as it would be there and refuses pins
-    /// that are not of mappings.
+    /// The first mapped object from note `next` on that [`Table::retarget_mapped`], or [`Table::commit_eviction`] before
+    /// it was mapped, took from video memory: the object, its old place, and in `pins` its mappings' pins. Any other user
+    /// it got since then has ended its note. `exclude` sees the object as it was there and refuses pins that are not of
+    /// mappings. `next` is then the note after it. None while the number of mappings is not known: one more would keep
+    /// pointing to the system pages.
     pub(super) fn select_return(
-        &mut self,
-        engine: &dyn super::channel::Engine,
+        &self,
+        next: &mut usize,
         gpu: u32,
-        heap: VideoRegion,
         pins: &mut DynVec<u32, A>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<(Object, Backing)>, NvStatus> {
-        for i in 0..self.promotions.len() {
-            let (slot, token, target) = self.promotions[i];
+        if self.dma_refs_disabled || self.video_held(gpu) {
+            return Ok(None);
+        }
+        while let Some(&(slot, token, target)) = self.promotions.as_slice().get(*next) {
+            *next += 1;
             let noted = |o: &Object| {
                 o.gpu == gpu && matches!(o.backing, Backing::System { pages, .. } if pages == token)
             };
@@ -5252,9 +5376,9 @@ impl<A: RmAlloc> Table<A> {
                 backing: target,
                 ..source
             };
-            if !pins.is_empty()
-                && !exclude(&returned, pins.as_slice())
-                && let Some(target) = self.free_place(engine, gpu, slot, target, heap)
+            let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
+            if self.mapped_one_way(slot, gpu, source.backing, pins.as_slice())
+                && exclude(&returned, (pins.as_slice(), rm_maps)).is_none()
             {
                 return Ok(Some((source, target)));
             }
@@ -5262,12 +5386,11 @@ impl<A: RmAlloc> Table<A> {
         Ok(None)
     }
 
-    /// `target`, the video memory that the object in `slot` had, when nothing uses any of it.
-    fn free_place(
+    /// `target`, the video memory that an object had, when nothing uses any of it.
+    pub(super) fn free_place(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
-        slot: usize,
         target: Backing,
         heap: VideoRegion,
     ) -> Option<Backing> {
@@ -5276,7 +5399,6 @@ impl<A: RmAlloc> Table<A> {
         };
         let last = offset.checked_add(bytes.checked_sub(1)?)?;
         if self.dma_refs_disabled
-            || self.dma_refs[slot] != 0
             || offset < heap.base
             || last > heap.last
             || self.video_held(gpu)
@@ -5293,6 +5415,12 @@ impl<A: RmAlloc> Table<A> {
             .iter()
             .any(|s| s.base <= last && offset <= s.last))
         .then_some(target)
+    }
+
+    /// As after a record of a mapping that found no kernel memory.
+    #[cfg(test)]
+    pub(super) fn lose_dma_refs(&mut self) {
+        self.dma_refs_disabled = true;
     }
 
     pub fn enable_eviction_tracking(&mut self) {
@@ -5369,22 +5497,33 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         exclude: impl Fn(&Object) -> bool,
     ) -> Result<Option<Object>, NvStatus> {
-        self.oldest_video(engine, gpu, None, |source, _| exclude(source))
+        self.oldest_video(engine, gpu, None, |source, _| {
+            exclude(source).then_some(Stay::Driver)
+        })
     }
 
-    /// The bytes of every object that [`Self::select_mapped_victim`] could answer.
-    pub(super) fn mapped_victim_bytes(
+    /// The bytes of every object that [`Self::select_mapped_victim`] could answer, and of the others by their reason.
+    pub(super) fn video_by_stay(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
-    ) -> Result<u64, NvStatus> {
-        let (mut pins, mut sum) = (DynVec::new(), 0u64);
-        self.each_victim(engine, gpu, Some(&mut pins), exclude, |obj, _| {
-            sum = sum.saturating_add(obj.size);
-            u64::MAX
-        })?;
-        Ok(sum)
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
+        out: &mut StayBytes,
+    ) -> Result<(), NvStatus> {
+        *out = [0; Stay::COUNT + 1];
+        let mut pins = DynVec::new();
+        self.each_victim(
+            engine,
+            gpu,
+            Some(&mut pins),
+            true,
+            exclude,
+            |obj, _, why| {
+                let sum = &mut out[why.map_or(0, |why| why as usize)];
+                *sum = sum.saturating_add(obj.size);
+                u64::MAX
+            },
+        )
     }
 
     /// The oldest memory object that only its own handle and UVM's mappings use, and in `pins` those mappings'
@@ -5396,7 +5535,7 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
         pins: &mut DynVec<u32, A>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<Object>, NvStatus> {
         let victim = self.oldest_video(engine, gpu, Some(&mut *pins), exclude)?;
         pins.clear();
@@ -5406,30 +5545,60 @@ impl<A: RmAlloc> Table<A> {
         Ok(victim)
     }
 
-    /// The kernel's own objects on the memory of `source`.
-    fn collect_pins(&self, source: &Object, pins: &mut DynVec<u32, A>) -> Result<(), NvStatus> {
-        let Some((k0, k1)) = backing_index_key(source.gpu, source.backing) else {
-            return Ok(());
-        };
-        let mut full = false;
-        let mut collect = |slot: usize| {
-            if let Some(object) = self.objects[slot] {
-                full |= object.client == 0
-                    && backing_shares_resource(
-                        object.gpu,
-                        object.backing,
-                        source.gpu,
-                        source.backing,
-                    )
-                    && !pins.try_push(object.handle);
+    /// Whether the memory `backing` of the object in `slot` has mappings, and either all made by UVM (`pins`) or all by
+    /// the RM API. Each of the latter holds one export pin: any other holder of one shows in the count.
+    fn mapped_one_way(&self, slot: usize, gpu: u32, backing: Backing, pins: &[u32]) -> bool {
+        let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
+        if rm_maps == 0 || !pins.is_empty() {
+            return rm_maps == 0 && !pins.is_empty();
+        }
+        let holds = |&(g, b): &(u32, Backing)| backing_shares_resource(g, b, gpu, backing);
+        let count = match backing_index_key(gpu, backing) {
+            Some((k0, k1)) if self.export_pin_index.is_active() => {
+                let mut count = 0;
+                self.export_pin_index.find(k0, k1, |slot| {
+                    count += usize::from(self.export_pins[slot].as_ref().is_some_and(holds));
+                    false
+                });
+                count
             }
-            full
+            _ => self
+                .export_pins
+                .iter()
+                .flatten()
+                .filter(|pin| holds(pin))
+                .count(),
+        };
+        count == rm_maps as usize
+    }
+
+    /// Whether `test` holds for any object, with its slot, that has the memory of `source`.
+    fn any_on_memory_of(
+        &self,
+        source: &Object,
+        mut test: impl FnMut(usize, &Object) -> bool,
+    ) -> bool {
+        let Some((k0, k1)) = backing_index_key(source.gpu, source.backing) else {
+            return false;
+        };
+        let mut found = |slot: usize| {
+            self.objects[slot].as_ref().is_some_and(|object| {
+                backing_shares_resource(object.gpu, object.backing, source.gpu, source.backing)
+                    && test(slot, object)
+            })
         };
         if self.backing_index.is_active() {
-            self.backing_index.find(k0, k1, &mut collect);
+            self.backing_index.find(k0, k1, found).is_some()
         } else {
-            (0..self.objects.len()).any(&mut collect);
+            (0..self.objects.len()).any(&mut found)
         }
+    }
+
+    /// The kernel's own objects on the memory of `source`.
+    fn collect_pins(&self, source: &Object, pins: &mut DynVec<u32, A>) -> Result<(), NvStatus> {
+        let full = self.any_on_memory_of(source, |_, object| {
+            object.client == 0 && !pins.try_push(object.handle)
+        });
         if full {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
@@ -5450,10 +5619,10 @@ impl<A: RmAlloc> Table<A> {
         engine: &dyn super::channel::Engine,
         gpu: u32,
         pins: Option<&mut DynVec<u32, A>>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
     ) -> Result<Option<Object>, NvStatus> {
         let mut oldest = None;
-        self.each_victim(engine, gpu, pins, exclude, |obj, stamp| {
+        self.each_victim(engine, gpu, pins, false, exclude, |obj, stamp, _| {
             oldest = Some(*obj);
             stamp
         })?;
@@ -5461,17 +5630,27 @@ impl<A: RmAlloc> Table<A> {
     }
 
     /// Calls `take` with each object that can move and its time of last use. Objects not older than what `take` last
-    /// answered are left out. With `pins`: memory that UVM has mapped, else memory without any other user.
+    /// answered are left out. With `pins`: memory that UVM or the RM API has mapped (then `pins` is empty), else memory
+    /// without any other user. With `all` also the video memory that stays, each with its reason.
     #[inline(never)]
     fn each_victim(
         &mut self,
         engine: &dyn super::channel::Engine,
         gpu: u32,
         mut pins: Option<&mut DynVec<u32, A>>,
-        exclude: impl Fn(&Object, &[u32]) -> bool,
-        mut take: impl FnMut(&Object, u64) -> u64,
+        all: bool,
+        exclude: impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
+        mut take: impl FnMut(&Object, u64, Option<Stay>) -> u64,
     ) -> Result<(), NvStatus> {
-        if self.video_use.is_empty() || self.video_held(gpu) || self.dma_refs_disabled {
+        if self.video_held(gpu) || self.dma_refs_disabled {
+            // Nothing moves, and nobody can say why each object stays.
+            return if all {
+                Err(status::INVALID_STATE)
+            } else {
+                Ok(())
+            };
+        }
+        if self.video_use.is_empty() && !all {
             return Ok(());
         }
         self.collect_video_extents(gpu)?;
@@ -5479,7 +5658,7 @@ impl<A: RmAlloc> Table<A> {
         // Add CPU aliases once rather than scanning all mappings per candidate.
         for mapping in self.mappings.iter().flatten() {
             if let Some(obj) = self.find(mapping.client, mapping.memory) {
-                if obj.gpu == gpu && matches!(obj.backing, Backing::Video { scatter_id: 0, .. }) {
+                if obj.gpu == gpu {
                     collect_backing_extent_or_scatter(
                         obj.backing,
                         &mut self.scratch,
@@ -5488,7 +5667,9 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        // Every user of the memory has added its extent. Keep the groups of equal extents that nothing else overlaps.
+        heapsort_by_key(self.scatter_id_scratch.as_mut_slice(), |&id| id);
+        // Every user of the memory has added its extent, or for memory in pieces the number of its first piece; the
+        // extents of the pieces are there once. Keep the groups of equal extents that nothing else overlaps.
         // A long enclosing alias may start many entries earlier.
         let spans = self.scratch.as_mut_slice();
         sort_extents_by_base(spans);
@@ -5512,55 +5693,143 @@ impl<A: RmAlloc> Table<A> {
         }
         let spans = &self.scratch.as_slice()[..count];
         let mut before = u64::MAX;
-        for (slot, &stamp) in self.video_use.as_slice().iter().enumerate() {
-            if stamp == 0 || stamp >= before || self.dma_refs[slot] != 0 {
+        for slot in 0..self.objects.len() {
+            let stamp = self.video_use.as_slice().get(slot).copied().unwrap_or(0);
+            if !all && (stamp == 0 || stamp >= before) {
                 continue;
             }
-            let Some(obj) = self.objects[slot] else {
+            let Some(obj) = self.objects[slot].filter(|o| o.gpu == gpu && o.handle != 0) else {
                 continue;
             };
-            let Backing::Video {
-                offset,
-                bytes,
-                scatter_id: 0,
-                pte_kind: 0 | 0x06,
-                ..
-            } = obj.backing
-            else {
+            if !matches!(obj.backing, Backing::Video { .. }) {
                 continue;
+            }
+            // A second handle is not memory of its own; once the first is freed, the report counts one of them.
+            let first = |other_slot, other: &Object| !other.duped || other_slot < slot;
+            if obj.duped && (!all || self.any_on_memory_of(&obj, first)) {
+                continue;
+            }
+            let why = if obj.duped {
+                Some(Stay::OtherUser)
+            } else if stamp == 0 {
+                Some(Stay::Requested)
+            } else {
+                self.stay_reason(slot, &obj, spans, pins.as_deref_mut(), &exclude)?
             };
-            if obj.gpu != gpu
-                || obj.handle == 0
-                || obj.duped
-                || (obj.p2p != 0 && pins.is_none())
-                || bytes == 0
-                || bytes != obj.size
-                || (offset | bytes) & 0xfff != 0
-            {
-                continue;
+            if all || why.is_none() {
+                before = take(&obj, stamp, why);
             }
-            let group = &spans[spans.partition_point(|ext| ext.base < offset)..];
-            let users = group.partition_point(|ext| ext.base == offset);
-            if users == 0 || offset.checked_add(bytes - 1) != Some(group[0].last) {
-                continue;
-            }
-            let held: &[u32] = match pins.as_deref_mut() {
-                Some(pins) => {
-                    pins.clear();
-                    self.collect_pins(&obj, pins)?;
-                    if pins.is_empty() {
-                        continue;
-                    }
-                    pins.as_slice()
-                }
-                None => &[],
-            };
-            if users != held.len() + 1 || exclude(&obj, held) {
-                continue;
-            }
-            before = take(&obj, stamp);
         }
         Ok(())
+    }
+
+    /// Why `obj` in `slot` stays in video memory; `None`: it can move. `spans`: the extents of all users of video memory
+    /// that overlap in no other way than being equal. `exclude` sees the object with each piece of its memory.
+    fn stay_reason(
+        &self,
+        slot: usize,
+        obj: &Object,
+        spans: &[Extent],
+        pins: Option<&mut DynVec<u32, A>>,
+        exclude: &impl Fn(&Object, MapUsers<'_>) -> Option<Stay>,
+    ) -> Result<Option<Stay>, NvStatus> {
+        let rm_maps = self.dma_refs.get(slot).copied().unwrap_or(0);
+        let Backing::Video {
+            offset,
+            bytes,
+            // The uncompressed kinds from Turing on (`dev_mmu.h`), before which no mapped memory moves: plain, depth and
+            // stencil. The copy takes the bytes as they are, and system memory gets the same kind.
+            pte_kind: 0..=0x06,
+            scatter_id,
+            ..
+        } = obj.backing
+        else {
+            return Ok(Some(Stay::PageKind));
+        };
+        let mapped = pins.is_some();
+        if (obj.p2p != 0 && !mapped)
+            || bytes == 0
+            || bytes != obj.size
+            || (offset | bytes) & 0xfff != 0
+        {
+            return Ok(Some(Stay::OtherUser));
+        }
+        if rm_maps != 0 && !mapped {
+            return Ok(Some(Stay::Mapping));
+        }
+        let held: &[u32] = match pins {
+            Some(pins) => {
+                pins.clear();
+                self.collect_pins(obj, pins)?;
+                pins.as_slice()
+            }
+            None => &[],
+        };
+        // The object, UVM's pins, and the export pin of each RM API mapping.
+        let known = 1 + held.len() + rm_maps as usize;
+        let ids = self.scatter_id_scratch.as_slice();
+        let ids = &ids[ids.partition_point(|&id| id < scatter_id)..];
+        let users = ids.partition_point(|&id| id == scatter_id);
+        let (known, alone) = if scatter_id == 0 {
+            (known, true)
+        } else {
+            (1, users == known)
+        };
+        let shared = |piece: Extent| {
+            let group = &spans[spans.partition_point(|ext| ext.base < piece.base)..];
+            let users = group.partition_point(|ext| ext.base == piece.base);
+            users != known || group[0].last != piece.last
+        };
+        let pieces = self.visit_video_extents(offset, bytes, scatter_id, |piece| {
+            (!shared(piece)).then_some(()).ok_or(status::STATE_IN_USE)
+        });
+        if !alone || pieces.is_err() {
+            let of_obj = |m: &Mapping| (m.client, m.memory) == (obj.client, obj.handle);
+            return Ok(Some(if self.mappings.iter().flatten().any(of_obj) {
+                Stay::CpuMapped
+            } else {
+                Stay::OtherUser
+            }));
+        }
+        if mapped && !self.mapped_one_way(slot, obj.gpu, obj.backing, held) {
+            return Ok(Some(if rm_maps == 0 {
+                Stay::Unmapped
+            } else {
+                Stay::Mapping
+            }));
+        }
+        let mut why = None;
+        self.any_piece(obj, |piece| {
+            why = exclude(piece, (held, rm_maps));
+            why.is_some()
+        });
+        Ok(why)
+    }
+
+    /// Whether `test` holds for `object` with one of the pieces of its video memory as its backing; stops there.
+    pub(super) fn any_piece(&self, object: &Object, mut test: impl FnMut(&Object) -> bool) -> bool {
+        let Backing::Video {
+            offset,
+            bytes,
+            page,
+            pte_kind,
+            scatter_id,
+        } = object.backing
+        else {
+            return test(object);
+        };
+        self.visit_video_extents(offset, bytes, scatter_id, |piece| {
+            let backing = Backing::Video {
+                offset: piece.base,
+                bytes: piece.last - piece.base + 1,
+                page,
+                pte_kind,
+                scatter_id: 0,
+            };
+            let hit = test(&Object { backing, ..*object });
+            (!hit).then_some(()).ok_or(status::STATE_IN_USE)
+        })
+        .is_err()
     }
 
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
@@ -11201,10 +11470,15 @@ mod tests {
     fn mapped_victim(table: &mut Table) -> Option<(Object, std::vec::Vec<u32>)> {
         let mut pins = DynVec::new();
         table
-            .select_mapped_victim(&crate::rmapi::channel::NoEngine, 7, &mut pins, |_, held| {
-                assert!(!held.is_empty());
-                false
-            })
+            .select_mapped_victim(
+                &crate::rmapi::channel::NoEngine,
+                7,
+                &mut pins,
+                |_, (held, _)| {
+                    assert!(!held.is_empty());
+                    None
+                },
+            )
             .unwrap()
             .map(|victim| (victim, pins.as_slice().to_vec()))
     }
@@ -11621,11 +11895,16 @@ mod tests {
     fn the_movable_bytes_are_those_of_every_possible_victim() {
         let (mut table, a, b) = tracked_eviction_pair();
         let bytes = |table: &mut Table, leave: u32| {
+            let mut out = [0; Stay::COUNT + 1];
             table
-                .mapped_victim_bytes(&crate::rmapi::channel::NoEngine, 7, |obj, _| {
-                    obj.client == leave
-                })
-                .unwrap()
+                .video_by_stay(
+                    &crate::rmapi::channel::NoEngine,
+                    7,
+                    |obj, _| (obj.client == leave).then_some(Stay::InUse),
+                    &mut out,
+                )
+                .unwrap();
+            out[0]
         };
         assert_eq!(bytes(&mut table, 0), 0, "nothing is mapped");
         table.pin_object(a.client, a.handle).unwrap();
@@ -11637,6 +11916,65 @@ mod tests {
         let host = System::gtt(victim.size).backing(0x77, 0, true);
         table.retarget_mapped(victim, host, &pins).unwrap();
         assert_eq!(bytes(&mut table, 0), a.size + b.size - victim.size);
+    }
+
+    #[test]
+    fn compressed_memory_stays_mapped_or_not() {
+        for kind in 0..=0x0f {
+            let (mut table, a, b) = tracked_eviction_pair();
+            table.remove(b.client, b.handle).unwrap();
+            let object = table.find_mut(a.client, a.handle).unwrap();
+            let Backing::Video { pte_kind, .. } = &mut object.backing else {
+                panic!("not video memory");
+            };
+            *pte_kind = kind;
+            let moves = kind <= 0x06;
+            let unmapped = table
+                .select_eviction_victim(&crate::rmapi::channel::NoEngine, 7, |_| false)
+                .unwrap();
+            assert_eq!(unmapped.is_some(), moves, "{kind:#x}");
+            table.pin_object(a.client, a.handle).unwrap();
+            assert_eq!(mapped_victim(&mut table).is_some(), moves, "{kind:#x}");
+            let mut bytes = [0; Stay::COUNT + 1];
+            table
+                .video_by_stay(&crate::rmapi::channel::NoEngine, 7, |_, _| None, &mut bytes)
+                .unwrap();
+            let place = if moves { 0 } else { Stay::PageKind as usize };
+            assert_eq!(bytes[place], a.size, "{kind:#x}");
+        }
+    }
+
+    #[test]
+    fn the_report_counts_memory_without_a_record_or_a_first_handle_once() {
+        let report = |table: &mut Table| {
+            let mut bytes = [0; Stay::COUNT + 1];
+            let engine = &crate::rmapi::channel::NoEngine;
+            let known = table.video_by_stay(engine, 7, |_, _| None, &mut bytes);
+            known.map(|()| {
+                let of = |why: Stay| bytes[why as usize];
+                let sum: u64 = bytes.iter().sum();
+                (of(Stay::Requested), of(Stay::OtherUser), sum)
+            })
+        };
+        let (mut table, a, b) = tracked_eviction_pair();
+        table.remove(b.client, b.handle).unwrap();
+        table.video_use = DynVec::new();
+        assert_eq!(report(&mut table), Ok((a.size, 0, a.size)), "no record");
+        for handle in [11, 12] {
+            table
+                .insert(Object {
+                    handle,
+                    duped: true,
+                    ..a
+                })
+                .unwrap();
+        }
+        assert_eq!(report(&mut table), Ok((a.size, 0, a.size)), "all handles");
+        table.remove(a.client, a.handle).unwrap();
+        assert_eq!(report(&mut table), Ok((0, a.size, a.size)), "without it");
+        assert_eq!(mapped_victim(&mut table), None);
+        assert!(table.scrub_hold.try_push(7));
+        assert_eq!(report(&mut table), Err(status::INVALID_STATE));
     }
 
     #[test]
@@ -11684,6 +12022,102 @@ mod tests {
                 _ => assert!(table.record_dma_va(a.client, 3, 4, a.handle, 0x10000, a.size, true)),
             }
             assert_eq!(mapped_victim(&mut table), None, "{case}");
+            let mut bytes = [0; Stay::COUNT + 1];
+            table
+                .video_by_stay(&crate::rmapi::channel::NoEngine, 7, |_, _| None, &mut bytes)
+                .unwrap();
+            let why = if case == "CPU mapping" {
+                Stay::CpuMapped
+            } else {
+                Stay::OtherUser
+            };
+            assert_eq!(bytes[why as usize], a.size, "{case}");
+            assert_eq!(bytes[0], 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn memory_in_pieces_moves_unless_someone_else_uses_any_of_it() {
+        for case in [
+            "nobody",
+            "export",
+            "piece exported",
+            "part exported",
+            "CPU map",
+            "second handle",
+        ] {
+            let (mut table, a, b) = tracked_eviction_pair();
+            table.remove(a.client, a.handle).unwrap();
+            // Half of it lies on either side of `b`.
+            for (next, base) in [(2, 0x6000), (0, 0xc000)] {
+                let at = table.scatter_segments.alloc_slot().unwrap();
+                table.scatter_segments[at] = Some(ScatterSegment {
+                    logical_offset: if next == 0 { 0x2000 } else { 0 },
+                    extent: Extent {
+                        base,
+                        last: base + 0x1fff,
+                    },
+                    next,
+                });
+            }
+            let mut a = Object {
+                backing: eviction_video(0x6000, 0x4000),
+                ..a
+            };
+            if let Backing::Video { scatter_id, .. } = &mut a.backing {
+                *scatter_id = 1;
+            }
+            table.insert(a).unwrap();
+            table.track_video(
+                a.client,
+                a.handle,
+                &make_video_block(0x4000, 0, 0, 0),
+                false,
+            );
+            table.pin_object(a.client, a.handle).unwrap();
+            match case {
+                "nobody" => {}
+                "export" => assert!(table.pin_export(a.gpu, a.backing)),
+                "piece exported" => {
+                    assert!(table.pin_export(a.gpu, eviction_video(0xc000, 0x2000)))
+                }
+                "part exported" => assert!(table.pin_export(a.gpu, eviction_video(0xd000, 0x1000))),
+                "CPU map" => {
+                    let slot = table.reserve_cpu_map_pin().unwrap();
+                    table.commit_cpu_map_pin(slot, 42, a.gpu, a.backing);
+                }
+                _ => table
+                    .insert(Object {
+                        handle: 11,
+                        duped: true,
+                        ..a
+                    })
+                    .unwrap(),
+            }
+            let victim = mapped_victim(&mut table).map(|(victim, _)| victim);
+            assert_eq!(victim, (case == "nobody").then_some(a), "{case}");
+            if case != "nobody" {
+                continue;
+            }
+            // Each piece is asked about.
+            for (piece, moves) in [(0x6000, false), (0xc000, false), (b.size, true)] {
+                let mut pins = DynVec::new();
+                let engine = &crate::rmapi::channel::NoEngine;
+                let found = table.select_mapped_victim(engine, 7, &mut pins, |object, _| {
+                    let Backing::Video { offset, bytes, .. } = object.backing else {
+                        panic!("not in video memory")
+                    };
+                    assert_eq!((bytes, object.size), (0x2000, 0x4000));
+                    (offset == piece).then_some(Stay::Driver)
+                });
+                assert_eq!(found.unwrap().is_some(), moves, "{piece:x}");
+            }
+            // The note names no piece: their numbers are given out again.
+            let host = System::gtt(a.size).backing(0x77, 0, true);
+            let pin = mapped_victim(&mut table).unwrap().1;
+            table.retarget_mapped(a, host, &pin).unwrap();
+            let (_, _, old) = table.promotions[0];
+            assert_eq!(old, eviction_video(0x6000, 0x4000));
         }
     }
 
@@ -11825,20 +12259,10 @@ mod tests {
     fn memory_that_moved_unmapped_can_return_after_uvm_maps_it() {
         let (mut table, a, _) = displaced_pair();
         let host = table.find(a.client, a.handle).unwrap();
-        let heap = VideoRegion {
-            base: 0,
-            last: 0xffff,
-        };
         let select = |table: &mut Table| {
             let mut pins = DynVec::new();
             let found = table
-                .select_return(
-                    &crate::rmapi::channel::NoEngine,
-                    7,
-                    heap,
-                    &mut pins,
-                    |_, _| false,
-                )
+                .select_return(&mut 0, 7, &mut pins, |_, _| None)
                 .unwrap();
             let mut pins = pins.as_slice().to_vec();
             pins.sort_unstable();
@@ -11932,7 +12356,7 @@ mod tests {
         table.commit_cpu_map_pin(slot, 42, 7, eviction_video(0, 0xc000));
         table.unpin_export(7, partial);
         assert_eq!(pick(&mut table), None);
-        table.release_cpu_map_pins(42);
+        table.release_cpu_map_pins(42, &mut crate::rmapi::channel::NoEngine);
         assert_eq!(pick(&mut table), Some(b));
         table
             .add_mapping(Mapping {
@@ -12405,11 +12829,11 @@ mod tests {
             0x00e0_0000
         );
         // Another file's release changes nothing.
-        table.release_cpu_map_pins(0x66);
+        table.release_cpu_map_pins(0x66, &mut crate::rmapi::channel::NoEngine);
         assert!(table.has_backing_ref(5, backing));
         assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
         // The release of the file: the chain and its frames are free.
-        table.release_cpu_map_pins(0x55);
+        table.release_cpu_map_pins(0x55, &mut crate::rmapi::channel::NoEngine);
         assert!(!table.has_backing_ref(5, backing));
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
