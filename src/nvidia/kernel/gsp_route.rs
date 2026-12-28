@@ -6150,14 +6150,13 @@ fn gpumon_samples_reply(gpu: u32, userspace_major: impl FnOnce() -> Option<u32>,
 /// (`gpuGetProcWithObject_IMPL`). The mirrors are the objects user clients have on it: a subdevice for
 /// `NV20_SUBDEVICE_0`, a device for a client with `MPS_COMPUTE`, or an object of the requested class under one of
 /// the GPU's channels (a `ChannelDescendant`).
-/// The processes come in the order of the mirrors, not of the clients (stock divergence SD-253).
+/// Match mirrors here and let the server emit the processes in client allocation order.
 #[inline(never)]
-fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
+fn get_pids(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
     let query = match pi::pid_query(params) {
         Ok(q) => q,
         Err(st) => return st.0,
     };
-    let mut count = 0;
     let mirrors = &*table();
     for m in &mirrors[..mirror_hi()] {
         if !m.used || m.gpu != gpu {
@@ -6173,15 +6172,10 @@ fn get_pids(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Nothing => false,
         };
         if holds {
-            // The caller's PID namespace view, as on the native path (node.rs).
-            let pid = ns_pid(node.server.client_pid(m.client).unwrap_or(0));
-            count = pi::pids_add(params, count, pid);
-            if count == pi::GET_PIDS_MAX {
-                break;
-            }
+            node.server.mark_pid_client(m.client);
         }
     }
-    pi::pids_finish(params, count);
+    node.server.finish_pid_query(params, ns_pid);
     0
 }
 
@@ -16822,10 +16816,10 @@ mod tests {
         assert_eq!(usage(96), [0, 0, 0x2000]);
     }
 
-    /// `GET_PIDS` lists the processes in the order of their mirrors in the table (SD-253), and an object counts when
+    /// `GET_PIDS` keeps client order when mirror slots are reused. An object counts when
     /// one of the mirrors with its parent's handles is a channel, whichever of them the hash chain gives first.
     #[test]
-    fn get_pids_lists_the_holders_in_slot_order() {
+    fn get_pids_keeps_client_order_across_mirror_reuse() {
         const GPU: u32 = 0x0007_0010;
         const OTHER_GPU: u32 = 0x0007_0011;
         const DEVICE: u32 = 0x80;
@@ -16862,11 +16856,11 @@ mod tests {
         mirror(OTHER_GPU, b, DEVICE, SUBDEVICE);
         mirror(GPU, 0x7fff_0001, DEVICE, SUBDEVICE);
 
-        let ask = |id_type: u32, id: u32| {
+        let mut ask = |id_type: u32, id: u32| {
             let mut p = std::vec![0xa5u8; pi::GET_PIDS_PARAMS];
             wr(&mut p, 0, id_type);
             wr(&mut p, 4, id);
-            assert_eq!(get_pids(&node, GPU, &mut p), 0);
+            assert_eq!(get_pids(&mut node, GPU, &mut p), 0);
             let n = rd(&p, 8) as usize;
             // the entries past the count keep what the caller sent
             assert!(p[12 + 4 * n..].iter().all(|&b| b == 0xa5));
@@ -16879,8 +16873,8 @@ mod tests {
         for client in [a, b] {
             drop_client(OTHER_GPU, client);
         }
-        assert_eq!(got[0], [4100, 4400, 4300]);
-        assert_eq!(got[1], [4100, 4400, 4300]);
+        assert_eq!(got[0], [4100, 4300, 4400]);
+        assert_eq!(got[1], [4100, 4300, 4400]);
         assert!(got[2].is_empty() && got[3].is_empty());
     }
 
@@ -16899,10 +16893,10 @@ mod tests {
         };
         device(gpu, other);
         device(other_gpu, mps);
-        let query = |gpu| {
+        let mut query = |gpu| {
             let mut p = std::vec![0u8; pi::GET_PIDS_PARAMS];
             wr(&mut p, 4, CLASS_MPS_COMPUTE);
-            assert_eq!(get_pids(&node, gpu, &mut p), 0);
+            assert_eq!(get_pids(&mut node, gpu, &mut p), 0);
             (rd(&p, 8), rd(&p, 12))
         };
         let wrong_gpu = query(gpu);
