@@ -89,7 +89,10 @@ static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS], nv_rs_kms_removing_count
 static struct { void (*gpu_probe)(u32); void (*gpu_remove)(u32); } nv_rs_drm_cbs;
 
 static struct nv_rs_kms_device old, successor, other, *drm_ref;
-static u32 step, owner_released, waiters_cancelled;
+#define GPU 0x100U
+#define OTHER_GPU 0x200U
+static struct nv_rs_modeset_file a, b;
+static u32 drm_probes, step, owner_released, waiters_cancelled;
 
 static void kms_close_device(struct nv_rs_kms_device *dev)
 {
@@ -99,7 +102,7 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 }
 static void kms_revoke_bar1(u32 gpu_id, bool include_static)
 {
-    (void)gpu_id;
+    assert(gpu_id == GPU);
     assert(include_static && step == 1U && !locks_held);
     step = 2U;
 }
@@ -111,6 +114,7 @@ static void nv_rs_modeset_release_owner_locked(struct nv_rs_modeset_file *f, u32
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev, struct nv_rs_modeset_file *f, u32 handle, bool all)
 {
     assert(!locks_held && dev->refcount > 0 && f && handle && !all);
+    assert(step == 2U && f == (handle == 0x1U || handle == 0x4U ? &a : &b));
     waiters_cancelled += handle;
 }
 /* #2000 also ends the display session in the removal callback; that is not under test here. */
@@ -118,9 +122,6 @@ __attribute__((unused)) static void kms_teardown_gpu_display(u32 gpu_id) { (void
 """
 
 MAIN = r"""
-#define GPU 0x100U
-#define OTHER_GPU 0x200U
-static struct nv_rs_modeset_file a, b;
 
 static struct nv_rs_kms_device *get(struct nv_rs_kms_device *dev) { return kms_dev_get(dev); }
 /* nvidia-drm: the unplugged DRM device gives its KMS device back. No new reference is admitted by then. */
@@ -134,7 +135,8 @@ static void drm_remove(u32 gpu_id)
 static void drm_probe(u32 gpu_id)
 {
     mutex_lock(&nv_rs_kms_lock);
-    assert(!kms_gpu_removing_locked(gpu_id));
+    assert(gpu_id == GPU && !kms_gpu_removing_locked(gpu_id));
+    drm_probes++;
     mutex_unlock(&nv_rs_kms_lock);
 }
 static void open_dev(struct nv_rs_kms_device *dev, u32 gpu_id)
@@ -194,6 +196,7 @@ int main(void)
 
     /* The GPU is back under its old gpu_id. The old device and the one in creation stay refused. */
     nv_rs_ms_cb_probe(&info);
+    assert(drm_probes == 1U);
     mutex_lock(&nv_rs_kms_lock);
     assert(kms_creating_end_locked() && !nv_rs_kms_creating);
     mutex_unlock(&nv_rs_kms_lock);
