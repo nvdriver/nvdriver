@@ -8701,11 +8701,20 @@ mod tests {
         });
     }
 
+    fn empty_thermal_info_reply() -> std::vec::Vec<u8> {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut reply = std::vec![0; h + ht::LEN_THERMAL_CHANNEL_GET_INFO];
+        // A zero mask still admits an explicit primary index, including slot zero.
+        reply[h + 0x24..=h + 0x28].fill(0xff);
+        assert!(ht::parse_thermal_channels(&reply[h..]).is_empty());
+        reply
+    }
+
     #[test]
     fn hwmon_thermal_discovery_caches_initial_absence_and_permanent_refusals() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        let h = RM_CONTROL_HEADER_BYTES;
-        let empty = std::vec![0; h + ht::LEN_THERMAL_CHANNEL_GET_INFO];
+        let empty = empty_thermal_info_reply();
         let mut refused = [0; RM_CONTROL_HEADER_BYTES];
         fw::wr32(&mut refused, 12, 0x56).unwrap();
         let rpc = function::GSP_RM_CONTROL;
@@ -8737,10 +8746,9 @@ mod tests {
     fn hwmon_rechecks_thermal_channels_after_losing_the_last_slot() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let h = RM_CONTROL_HEADER_BYTES;
-        let empty = std::vec![0; h + ht::LEN_THERMAL_CHANNEL_GET_INFO];
+        let empty = empty_thermal_info_reply();
         let mut info = empty.clone();
         fw::wr32(&mut info, h + 4, 1 << 7).unwrap();
-        info[h + 0x24..=h + 0x28].fill(0xff);
         info[h + 0x24] = 7; // The new GPU edge slot.
         let mut reading = std::vec![0; h + ht::LEN_THERMAL_CHANNEL_GET_STATUS];
         fw::wr32(&mut reading, h + 4, 1 << 7).unwrap();
