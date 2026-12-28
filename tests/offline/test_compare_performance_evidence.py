@@ -31,7 +31,7 @@ def fixture():
 
 
 def structured_captures(manifest, root):
-    manifest["schema"] = 2
+    manifest["schema"] = max(2, manifest["schema"])
     for pair in manifest["pairs"]:
         for role in ("stock", "candidate"):
             c = pair[role]
@@ -248,7 +248,7 @@ class EvidenceTest(unittest.TestCase):
 
     def latency_fixture(self, comparison="stock-matched"):
         f = fixture()
-        f.update(comparison=comparison, required_metrics=["latency_ms", "latency_p95_ms", "latency_p99_ms"])
+        f.update(schema=3, comparison=comparison, required_metrics=["latency_ms", "latency_p95_ms", "latency_p99_ms"])
         for pair in f["pairs"]:
             for role, scale in (("stock", 2.), ("candidate", 1.)):
                 capture = pair[role]
@@ -271,6 +271,29 @@ class EvidenceTest(unittest.TestCase):
         self.assertEqual(out["metrics"]["latency_p99_ms"]["median_ratio"], 2.)
         self.assertEqual(out["conditions"]["concurrent_clients"], 4)
         json.dumps(out, allow_nan=False)
+
+    def test_latency_is_the_median_even_for_skewed_or_huge_samples(self):
+        self.assertEqual(p.latency_metrics([1.] * 99 + [1000.])[0]["latency_ms"], 1.)
+        self.assertEqual(p.latency_metrics([1.] * 50 + [3.] * 50)[0]["latency_ms"], 2.)
+        self.assertEqual(p.latency_metrics([1.] * 50 + [3.] * 51)[0]["latency_ms"], 3.)
+        for count in (100, 101):
+            f = self.latency_fixture()
+            for pair in f["pairs"]:
+                for role in ("stock", "candidate"):
+                    pair[role]["latency_samples_ms"] = [1e308] * count
+            out = p.compare(f)
+            self.assertTrue(out["passes_declared_checks"], out["blockers"])
+            self.assertEqual(out["pairs"][0]["stock"]["latency_ms"], 1e308)
+            self.assertEqual(out["pairs"][0]["latency_spread"]["stock"]["variance_ms2"], 0)
+
+    def test_median_regression_not_hidden_by_tail(self):
+        f = self.latency_fixture()
+        for pair in f["pairs"]:
+            pair["stock"]["latency_samples_ms"] = [1.] * 90 + [500.] * 10
+            pair["candidate"]["latency_samples_ms"] = [2.] * 100
+        out = p.compare(f)
+        self.assertGreater(out["metrics"]["latency_p99_ms"]["median_ratio"], 1)
+        self.assertEqual(out["blockers"], ["latency_ms: material regression"])
 
     def test_tail_latency_regression_not_hidden_by_median(self):
         f = self.latency_fixture()
@@ -321,8 +344,17 @@ class EvidenceTest(unittest.TestCase):
                 p.compare(f)
         f = self.latency_fixture()
         del f["comparison"]
-        with self.assertRaisesRegex(ValueError, "declared comparison"):
+        with self.assertRaisesRegex(ValueError, "comparison must be"):
             p.compare(f)
+        for schema in (1, 2):
+            # Older checkers accept these schemas and would ignore the unlock state.
+            f = self.latency_fixture("unlocked")
+            f["schema"] = schema
+            with self.assertRaisesRegex(ValueError, "requires schema 3"):
+                p.compare(f)
+            del f["comparison"]
+            with self.assertRaisesRegex(ValueError, "require a declared comparison"):
+                p.compare(f)
         self.assertIsNone(p.compare(fixture())["comparison"])
 
     def test_run_conditions_are_complete_and_matched(self):
@@ -356,6 +388,18 @@ class EvidenceTest(unittest.TestCase):
                 f["pairs"][0]["candidate"][key] = value
                 with self.assertRaisesRegex(ValueError, "contents differ"):
                     p.verify_artifacts(f, Path(tmp))
+
+    def test_cli_requires_and_checks_schema_3_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "manifest.json"
+            path.write_text(json.dumps(structured_captures(self.latency_fixture(), root)))
+            cmd = [sys.executable, p.__file__, str(path)]
+            refused = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("require --artifact-dir", refused.stderr)
+            result = subprocess.run(cmd + ["--artifact-dir", tmp], check=True, capture_output=True)
+            self.assertTrue(json.loads(result.stdout)["capture_contents_checked"])
 
     def test_general_workload(self):
         f = fixture()

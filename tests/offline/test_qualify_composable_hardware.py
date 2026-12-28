@@ -193,12 +193,13 @@ class MatrixTests(unittest.TestCase):
     def test_unlocked_comparison_cannot_qualify(self):
         def declare(candidate_state, comparison):
             def update(d):
-                d["comparison"] = comparison
+                d.update(schema=3, comparison=comparison)
                 for pair in d["pairs"]:
                     for role, state in (("stock", "locked"), ("candidate", candidate_state)):
                         pair[role].update(unlock_state=state, conditions={
                             "workload_size": "fixture", "cache_state": "cold",
                             "concurrent_clients": 1, "warmup_iterations": 0})
+                structured_captures(d, self.root)
             return update
         rows = [self.row(0x14), self.row(0x17)]
         matched = self.modify_report(rows[1], "performance", declare("locked", "stock-matched"))

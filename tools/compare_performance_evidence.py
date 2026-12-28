@@ -28,6 +28,9 @@ LATENCY = {"latency_ms", "latency_p95_ms", "latency_p99_ms"}
 # "stock-matched" compares driver overhead with equal unlock state. "unlocked"
 # compares a capability stock does not have, so it says nothing about overhead.
 COMPARISONS = ("stock-matched", "unlocked")
+# Manifest schemas whose artifacts are structured capture records. Schema 3 adds
+# the declared comparison, so a checker that would ignore it refuses the manifest.
+STRUCTURED = (2, 3)
 
 
 def number(value, name, *, positive=True):
@@ -76,10 +79,12 @@ def latency_metrics(raw):
         variance = statistics.variance(samples)
     except OverflowError as exc:
         raise ValueError("invalid latency variance") from exc
-    metrics = {"latency_ms": number(statistics.median(samples), "latency_ms"),
+    n = len(samples)
+    # statistics.median adds the two middle values first, which can overflow.
+    metrics = {"latency_ms": _exact_float_mean(samples[(n - 1) // 2:n // 2 + 1]),
                "latency_p95_ms": nearest_rank(samples, .95),
                "latency_p99_ms": nearest_rank(samples, .99)}
-    spread = {"samples": len(samples), "min_ms": samples[0], "max_ms": samples[-1],
+    spread = {"samples": n, "min_ms": samples[0], "max_ms": samples[-1],
               "variance_ms2": number(variance, "latency variance", positive=False)}
     return metrics, spread
 
@@ -141,7 +146,7 @@ def capture_metrics(capture, required):
 
 
 def compare(manifest):
-    if type(manifest.get("schema")) is not int or manifest["schema"] not in (1, 2):
+    if type(manifest.get("schema")) is not int or manifest["schema"] not in (1, 2, 3):
         raise ValueError("unsupported schema")
     required = manifest.get("required_metrics")
     if not isinstance(required, list) or not required or not all(isinstance(k, str) and k in METRICS for k in required) or len(set(required)) != len(required):
@@ -156,8 +161,11 @@ def compare(manifest):
     if not isinstance(pairs, list) or len(pairs) < 5:
         raise ValueError("at least five paired captures required")
     comparison = manifest.get("comparison")
-    if "comparison" in manifest and comparison not in COMPARISONS:
-        raise ValueError("comparison must be stock-matched or unlocked")
+    if manifest["schema"] != 3:
+        if "comparison" in manifest:
+            raise ValueError("a declared comparison requires schema 3")
+    elif comparison not in COMPARISONS:
+        raise ValueError("schema 3 comparison must be stock-matched or unlocked")
     conditions = None
     unlock_states = None
     failures = {role: {"captures": 0, "incomplete": 0, "unverified_output": 0,
@@ -305,7 +313,7 @@ def verify_artifacts(manifest, directory):
                 raise ValueError(f"{name}: expected an artifact file inside {root}")
             # For structured evidence, verify and parse the SAME bytes.
             # Legacy raw logs retain streaming hashes and no content claim.
-            if manifest["schema"] == 2:
+            if manifest["schema"] in STRUCTURED:
                 raw = path.read_bytes()
                 digest = hashlib.sha256(raw)
             else:
@@ -315,7 +323,7 @@ def verify_artifacts(manifest, directory):
                         digest.update(chunk)
             if digest.hexdigest() != capture["artifact_sha256"]:
                 raise ValueError(f"{name}: artifact digest differs from the manifest")
-            if manifest["schema"] == 2:
+            if manifest["schema"] in STRUCTURED:
                 actual = load_evidence(raw)
                 expected = {"schema": 1, "pair_id": pair["id"], "order": pair["order"],
                             "role": role, "capture": {k:v for k,v in capture.items()
@@ -339,11 +347,11 @@ def main():
     try:
         manifest = load_evidence(args.manifest.read_text())
         result = compare(manifest)
-        if manifest["schema"] == 2 and args.artifact_dir is None:
-            raise ValueError("schema 2 requires --artifact-dir")
+        if manifest["schema"] in STRUCTURED and args.artifact_dir is None:
+            raise ValueError("schemas 2 and 3 require --artifact-dir")
         if args.artifact_dir is not None:
             result["verified_artifact_count"] = verify_artifacts(manifest, args.artifact_dir)
-            result["capture_contents_checked"] = manifest["schema"] == 2
+            result["capture_contents_checked"] = manifest["schema"] in STRUCTURED
         serialized = json.dumps(result, indent=2, allow_nan=False)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         parser.error(str(exc))
