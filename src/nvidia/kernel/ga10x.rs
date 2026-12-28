@@ -943,6 +943,22 @@ impl Slot {
         !gpu.is_null() && unsafe { (*gpu).has_live_irq() }
     }
 
+    /// Releases a clean quarantine back to `FREE`, re-arming the GMC boot latch from the
+    /// slot's stored `(gpu_id, dsn)` before `finish_teardown` clears `dsn` whenever `rearm_gmc`
+    /// is true and neither a DMA leak nor a live IRQ remains.
+    fn release_clean_quarantine(&self, rearm_gmc: bool) {
+        if rearm_gmc
+            && !self.dma_leaked.load(Ordering::Relaxed)
+            && !self.irq_leaked.load(Ordering::Relaxed)
+            && !self.has_retained_live_irq()
+        {
+            // Read the stored DSN before `finish_teardown` clears it: `gmc_tried_before` keys on it.
+            let dsn = self.dsn.load(Ordering::Relaxed);
+            gmc_rearm(self.gpu_id.load(Ordering::Relaxed), dsn);
+        }
+        self.finish_teardown(0, 0, false, false, 0);
+    }
+
     /// Retries closing any live Linux IRQ owner and abandoning DMA leases on a retained GPU.
     /// Clears `irq_leaked` once the IRQ owner closes, and releases the slot to `FREE` when
     /// neither a DMA leak nor a pending HBM baseline restore keeps it quarantined.
@@ -955,10 +971,7 @@ impl Slot {
             && !self.dma_leaked.load(Ordering::Relaxed)
             && self.pending_hbm_baseline.load(Ordering::Relaxed) == 0
         {
-            // Read the DSN before `finish_teardown` clears it: `gmc_tried_before` keys on it.
-            let dsn = self.dsn.load(Ordering::Relaxed);
-            gmc_rearm(self.gpu_id.load(Ordering::Relaxed), dsn);
-            self.finish_teardown(0, 0, false, false, 0);
+            self.release_clean_quarantine(true);
         }
         gpu_ptr.is_null()
     }
@@ -982,10 +995,11 @@ impl Slot {
 
     fn try_pending_hbm(&self, pci: usize, dsn: u64, restore: impl FnOnce(u32) -> bool) -> bool {
         let pending = self.pending_hbm_baseline.load(Ordering::Relaxed);
-        if self.same_device(pci, dsn) && !restore(pending) {
+        let restored_same = self.same_device(pci, dsn);
+        if restored_same && !restore(pending) {
             return false;
         }
-        self.finish_teardown(0, 0, false, false, 0);
+        self.release_clean_quarantine(restored_same);
         true
     }
 
@@ -10131,6 +10145,138 @@ mod tests {
         assert!(
             !gmc_tried_before(gpu_id, dsn),
             "GMC latch must be re-armed once retained IRQ closes cleanly"
+        );
+    }
+
+    #[test]
+    fn try_pending_hbm_rearms_gmc_latch_on_hbm_only_and_irq_first_recovery() {
+        use crate::gsp_bringup::nv_rs_gpu_pm_retry_retained_cleanup;
+
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_gsp_regs_of(pci: *mut c_void);
+            fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
+            fn fixture_gp102_irq_close_rc_set(close_rc: i32);
+        }
+
+        struct GmcHbmRetryGuard {
+            pci: *mut c_void,
+            gpu_id: u32,
+            dsn: u64,
+        }
+        impl Drop for GmcHbmRetryGuard {
+            fn drop(&mut self) {
+                gmc_rearm(self.gpu_id, self.dsn);
+                reset_slots_for_test();
+                reset_native_quarantine_for_test();
+                // SAFETY: Restores global kernel-unit test fixtures even on panic.
+                unsafe {
+                    fixture_gp102_irq_mock(false, 0, 0, 0);
+                    fixture_gsp_regs(false);
+                    if !self.pci.is_null() {
+                        let _ = fixture_pci_close(self.pci);
+                    }
+                }
+            }
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        let gpu_id = 0x0003_0079u32;
+        let dsn = 0x1122_3344_5566_7788u64;
+        let baseline = 0x0001_003cu32;
+        gmc_rearm(gpu_id, dsn);
+
+        // SAFETY: Single-threaded kernel-unit fixture setup under `test_quarantine_lock()`.
+        let pci = unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_gsp_regs(true);
+            fixture_gsp_regs_of(pci);
+            fixture_gp102_irq_mock(true, 0, 0, EIO);
+            pci
+        };
+        let _cleanup = GmcHbmRetryGuard { pci, gpu_id, dsn };
+
+        // Path 1: HBM-only recovery via `end_with_restore` (which passes `dsn = 0` to
+        // `try_pending_hbm`, exercising the slot's stored `dsn` lookup before `finish_teardown`).
+        assert!(!gmc_tried_before(gpu_id, dsn));
+        assert!(gmc_tried_before(gpu_id, dsn));
+        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        SLOTS[0].finish_teardown(pci as usize, dsn, false, false, baseline);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+        assert_eq!(SLOTS[0].dsn.load(Ordering::Relaxed), dsn);
+
+        // Failed HBM restore keeps quarantine and the GMC latch set.
+        assert_eq!(end_with_restore(gpu_id, false, |_, _| false), Err(EIO));
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+        assert!(gmc_tried_before(gpu_id, dsn));
+
+        // Successful HBM restore releases the slot and re-arms the GMC latch.
+        assert_eq!(
+            end_with_restore(gpu_id, false, |p, v| p == pci && v == baseline),
+            Ok(())
+        );
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert_eq!(SLOTS[0].dsn.load(Ordering::Relaxed), 0);
+        assert!(
+            !gmc_tried_before(gpu_id, dsn),
+            "HBM-only recovery must re-arm the GMC latch using the slot's stored DSN"
+        );
+
+        // Path 2: IRQ-first, then HBM recovery (failed GMC boot left both IRQ live and pending HBM).
+        assert!(gmc_tried_before(gpu_id, dsn));
+        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
+        let gpu = device.get();
+        gpu.gpu_id = gpu_id;
+        gpu.pci = pci;
+        gpu.ev = ev.into_raw();
+        assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu), 0);
+        SLOTS[0].gpu.store(device.into_raw(), Ordering::Relaxed);
+        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        SLOTS[0].finish_teardown(pci as usize, dsn, false, true, baseline);
+
+        // Closing the IRQ while HBM baseline is still pending clears `irq_leaked` but keeps
+        // quarantine and the GMC latch set.
+        // SAFETY: Test fixture control under `test_quarantine_lock()`.
+        unsafe { fixture_gp102_irq_close_rc_set(0) };
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), 0);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+        assert!(!SLOTS[0].irq_leaked.load(Ordering::Acquire));
+        assert_eq!(SLOTS[0].pending_hbm_baseline.load(Ordering::Relaxed), baseline);
+        assert!(gmc_tried_before(gpu_id, dsn));
+
+        // Completing the pending HBM restore via `end_with_restore` (passing `dsn = 0`) frees
+        // the slot and re-arms the GMC latch.
+        assert_eq!(
+            end_with_restore(gpu_id, false, |p, v| p == pci && v == baseline),
+            Ok(())
+        );
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert_eq!(SLOTS[0].dsn.load(Ordering::Relaxed), 0);
+        assert!(
+            !gmc_tried_before(gpu_id, dsn),
+            "IRQ-first then HBM recovery must re-arm the GMC latch once HBM restore succeeds"
+        );
+
+        // Negative control: freeing the slot for a different card (`same_device == false`) without
+        // restoring the old card's HBM baseline must NOT clear the old card's GMC latch.
+        assert!(gmc_tried_before(gpu_id, dsn));
+        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        SLOTS[0].finish_teardown(pci as usize, dsn, false, false, baseline);
+        assert!(SLOTS[0].try_pending_hbm((pci as usize).wrapping_add(0x100), dsn ^ 1, |_| {
+            unreachable!("restore must not run for a different card")
+        }));
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert!(
+            gmc_tried_before(gpu_id, dsn),
+            "un-restored old card's GMC latch must remain set when slot is released for another card"
         );
     }
 
