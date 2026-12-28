@@ -55,8 +55,8 @@ On Debian/Ubuntu the same steps need `qemu-system-x86`, `busybox-static` and
 `bubblewrap`. Debian 12 also needs `libdrm-dev`, because its kernel headers
 package leaves out `drm/drm.h`.
 
-RHEL 9 and its rebuilds can run the offline check too (checked on Rocky
-Linux 9, not on RHEL itself), with four differences from Fedora:
+On x86-64, RHEL 9 and its rebuilds can run the offline check too (checked on
+Rocky Linux 9, not on RHEL itself), with four differences from Fedora:
 
 - The tools need Python 3.10 or newer and the default `python3` is 3.9: install
   `python3.12`
@@ -101,6 +101,12 @@ With binutils 2.35 (RHEL 9), two duplicate-section-name cases of
 On every distribution, the QEMU steps use KVM and need read/write access to
 `/dev/kvm` (for example through the `kvm` group). On a machine without it, set
 `NV_RS_VM_ACCEL=tcg` for the check to use software emulation, which is slower.
+
+Both KVM and TCG need a non-empty kernel image matching the guest module build.
+The initramfs builder tries `/usr/lib/modules/$(uname -r)/vmlinuz` and then
+`/boot/vmlinuz-$(uname -r)`. If neither is readable and you cannot read the
+latter with `sudo -n cat`, set `NV_RS_VMLINUZ` to the path of a readable
+matching image before running the check.
 
 ### NixOS
 
