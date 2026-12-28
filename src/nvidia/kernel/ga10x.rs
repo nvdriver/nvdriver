@@ -955,6 +955,9 @@ impl Slot {
             && !self.dma_leaked.load(Ordering::Relaxed)
             && self.pending_hbm_baseline.load(Ordering::Relaxed) == 0
         {
+            // Read the DSN before `finish_teardown` clears it: `gmc_tried_before` keys on it.
+            let dsn = self.dsn.load(Ordering::Relaxed);
+            gmc_rearm(self.gpu_id.load(Ordering::Relaxed), dsn);
             self.finish_teardown(0, 0, false, false, 0);
         }
         gpu_ptr.is_null()
@@ -10010,6 +10013,125 @@ mod tests {
         let mut closes_final = 0u32;
         unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes_final) };
         assert_eq!(closes_final, closes_while_failing + 1);
+    }
+
+    #[test]
+    fn retry_retained_cleanup_rearms_gmc_latch_when_irq_closes() {
+        use crate::gsp_bringup::nv_rs_gpu_pm_retry_retained_cleanup;
+
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_gsp_regs_of(pci: *mut c_void);
+            fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
+            fn fixture_gp102_irq_close_rc_set(close_rc: i32);
+        }
+
+        struct GmcIrqRetryGuard {
+            pci: *mut c_void,
+            gpu_id: u32,
+            dsn: u64,
+        }
+        impl Drop for GmcIrqRetryGuard {
+            fn drop(&mut self) {
+                gmc_rearm(self.gpu_id, self.dsn);
+                reset_slots_for_test();
+                reset_native_quarantine_for_test();
+                // SAFETY: Restores global kernel-unit test fixtures even on panic.
+                unsafe {
+                    fixture_gp102_irq_mock(false, 0, 0, 0);
+                    fixture_gsp_regs(false);
+                    if !self.pci.is_null() {
+                        let _ = fixture_pci_close(self.pci);
+                    }
+                }
+            }
+        }
+
+        let _guard = test_quarantine_lock();
+        reset_native_quarantine_for_test();
+        reset_slots_for_test();
+
+        let gpu_id = 0x0003_0078u32;
+        let dsn = 0xfeed_face_cafe_beefu64;
+        gmc_rearm(gpu_id, dsn);
+
+        // SAFETY: Single-threaded kernel-unit fixture setup under `test_quarantine_lock()`.
+        let pci = unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_gsp_regs(true);
+            fixture_gsp_regs_of(pci);
+            fixture_gp102_irq_mock(true, 0, 0, EIO);
+            pci
+        };
+        let _cleanup = GmcIrqRetryGuard { pci, gpu_id, dsn };
+
+        // Model a failed GMC boot whose GSP-RM + DMA stopped cleanly, leaving only the IRQ live.
+        assert!(!gmc_tried_before(gpu_id, dsn));
+        assert!(gmc_tried_before(gpu_id, dsn));
+
+        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
+        let ev_raw = ev.into_raw();
+        let gpu = device.get();
+        gpu.gpu_id = gpu_id;
+        gpu.pci = pci;
+        gpu.ev = ev_raw;
+        assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu), 0);
+        assert!(gpu.has_live_irq());
+
+        let gpu_raw = device.into_raw();
+        SLOTS[0].gpu.store(gpu_raw, Ordering::Relaxed);
+        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        SLOTS[0].finish_teardown(pci as usize, dsn, false, true, 0);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+        assert_eq!(SLOTS[0].dsn.load(Ordering::Relaxed), dsn);
+
+        // While IRQ close still fails, the slot stays quarantined and the GMC latch remains set.
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), EIO);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+        assert!(SLOTS[0].irq_leaked.load(Ordering::Acquire));
+        assert!(gmc_tried_before(gpu_id, dsn));
+
+        // Negative control: with `dma_leaked == true`, closing the IRQ must NOT re-arm the latch.
+        SLOTS[0].dma_leaked.store(true, Ordering::Relaxed);
+        // SAFETY: Test fixture control under `test_quarantine_lock()`.
+        unsafe { fixture_gp102_irq_close_rc_set(0) };
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), EIO);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+        assert!(SLOTS[0].gpu.load(Ordering::Relaxed).is_null());
+        assert!(!SLOTS[0].irq_leaked.load(Ordering::Acquire));
+        assert!(gmc_tried_before(gpu_id, dsn));
+
+        // Now repeat the clean-stop case (`dma_leaked == false`, `pending_hbm == 0`): closing the
+        // retained IRQ returns the slot to `FREE` and re-arms the GMC boot latch for `(gpu_id, dsn)`.
+        // SAFETY: Test fixture control under `test_quarantine_lock()`.
+        unsafe { fixture_gp102_irq_close_rc_set(EIO) };
+        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
+        let mut device2 = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        let ev2 = unsafe { Heap::<Events>::zeroed() }.unwrap();
+        let ev2_raw = ev2.into_raw();
+        let gpu2 = device2.get();
+        gpu2.gpu_id = gpu_id;
+        gpu2.pci = pci;
+        gpu2.ev = ev2_raw;
+        assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu2), 0);
+        SLOTS[0].gpu.store(device2.into_raw(), Ordering::Relaxed);
+        SLOTS[0].finish_teardown(pci as usize, dsn, false, true, 0);
+
+        // SAFETY: Test fixture control under `test_quarantine_lock()`.
+        unsafe { fixture_gp102_irq_close_rc_set(0) };
+        assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), 0);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert!(SLOTS[0].gpu.load(Ordering::Relaxed).is_null());
+        assert_eq!(SLOTS[0].dsn.load(Ordering::Relaxed), 0);
+        assert!(
+            !gmc_tried_before(gpu_id, dsn),
+            "GMC latch must be re-armed once retained IRQ closes cleanly"
+        );
     }
 
 }
