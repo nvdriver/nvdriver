@@ -1961,22 +1961,22 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
 
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
-    find_slot_of(table(), client, object, |class| class != CLASS_ROOT)
+    find_slot_of(table(), client, object, |m| m.class != CLASS_ROOT)
 }
 
-/// [`find_slot`] for an object of a class `wanted` takes. A retained mirror can have the same handles as a newer one of
-/// another class: this looks past the newer one. `t` is [`table`], from the caller, which may hold a borrow of it.
+/// Search past mirrors with the same handles but a different class, owner or GPU.
+/// The caller passes [`table`] because it may already hold a borrow of it.
 fn find_slot_of(
     t: &[Mirror; MAX_MIRRORS],
     client: u32,
     object: u32,
-    wanted: impl Fn(u32) -> bool,
+    wanted: impl Fn(&Mirror) -> bool,
 ) -> Option<usize> {
     let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
-        let m = t[idx];
-        if m.used && m.client == client && m.object == object && wanted(m.class) {
+        let m = &t[idx];
+        if m.used && m.client == client && m.object == object && wanted(m) {
             return Some(idx);
         }
         cur = m.next;
@@ -6166,13 +6166,15 @@ fn get_pids(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
             pi::PidQuery::Subdevice => m.class == 0x2080,
             pi::PidQuery::ChannelObject(class) => {
                 m.class == class
-                    && find_slot_of(mirrors, m.client, m.parent, is_gsp_channel_class).is_some()
+                    && find_slot_of(mirrors, m.client, m.parent, |parent| {
+                        parent.owner == m.owner && parent.gpu == gpu && is_gsp_channel_class(parent.class)
+                    }).is_some()
             }
             pi::PidQuery::MpsCompute => m.is_device() && node.classes.client_has_mps_compute(m.client),
             pi::PidQuery::Nothing => false,
         };
         if holds {
-            node.server.mark_pid_client(m.client);
+            node.server.mark_pid_client(m.client, Some(m.owner));
         }
     }
     node.server.finish_pid_query(params, ns_pid);
@@ -16829,7 +16831,8 @@ mod tests {
         let mut node = std::boxed::Box::new(Node::new());
         let [a, b, c, d] = [4100, 4200, 4300, 4400].map(|pid| client_of(&mut node, pid));
         let mirror = |gpu: u32, client: u32, parent: u32, class: u32| {
-            assert!(add(Mirror { gpu, owner: 1, client, parent, object: class, class, ..EMPTY }));
+            let owner = node.server.client_owner(client).unwrap_or(1);
+            assert!(add(Mirror { gpu, owner, client, parent, object: class, class, ..EMPTY }));
         };
         for client in [a, b, c] {
             mirror(GPU, client, DEVICE, SUBDEVICE);
@@ -16876,6 +16879,41 @@ mod tests {
         assert_eq!(got[0], [4100, 4300, 4400]);
         assert_eq!(got[1], [4100, 4300, 4400]);
         assert!(got[2].is_empty() && got[3].is_empty());
+    }
+
+    #[test]
+    fn get_pids_ignores_retained_mirrors_of_another_owner_or_gpu() {
+        const GPU: u32 = 0x0007_0010;
+        const OTHER: u32 = 0x0007_0011;
+        const CHANNEL: u32 = 0xc56f;
+        const COMPUTE: u32 = 0xc7c0;
+        let mut node = std::boxed::Box::new(Node::new());
+        let client = client_of(&mut node, 4100);
+        let owner = node.server.client_owner(client).unwrap();
+        let mirror = |gpu, owner, parent, object, class| {
+            assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+        };
+        let mut count = |class| {
+            let mut p = std::vec![0u8; pi::GET_PIDS_PARAMS];
+            wr(&mut p, 4, class);
+            assert_eq!(get_pids(&mut node, GPU, &mut p), 0);
+            rd(&p, 8)
+        };
+        // A previous file's unconfirmed free left a subdevice at this client handle.
+        mirror(GPU, owner + 1, 1, 2, 0x2080);
+        let stale = count(0x2080);
+        mirror(GPU, owner, 3, 4, COMPUTE);
+        mirror(OTHER, owner, 1, 3, CHANNEL);
+        let wrong_gpu = count(COMPUTE);
+        mirror(GPU, owner + 1, 1, 3, CHANNEL);
+        let wrong_owner = count(COMPUTE);
+        mirror(GPU, owner, 1, 3, CHANNEL);
+        // A retained channel nearer the hash chain head must not hide the live one.
+        mirror(OTHER, owner + 1, 1, 3, CHANNEL);
+        let live = count(COMPUTE);
+        drop_client(GPU, client);
+        drop_client(OTHER, client);
+        assert_eq!((stale, wrong_gpu, wrong_owner, live), (0, 0, 0, 1));
     }
 
     #[test]

@@ -1169,9 +1169,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     /// Mark a matching object owner during the native or GSP GET_PIDS scan.
     /// A client with multiple matching objects still contributes just once.
-    pub fn mark_pid_client(&mut self, handle: u32) {
+    /// A retained GSP mirror can outlive its client's handle. Only accept
+    /// it if the live client still belongs to the file that made the mirror.
+    pub fn mark_pid_client(&mut self, handle: u32, mirror_owner: Option<u64>) {
         if let Some(slot) = self.client_slot(handle) {
-            self.clients[slot].as_mut().unwrap().pid_match = true;
+            let client = self.clients[slot].as_mut().unwrap();
+            if mirror_owner.is_none_or(|owner| client.owned_by(owner)) {
+                client.pid_match = true;
+            }
         }
     }
 

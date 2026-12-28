@@ -5830,7 +5830,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         pi::PidQuery::Nothing => false,
                     };
                     if holds {
-                        self.server.mark_pid_client(entry.client);
+                        self.server.mark_pid_client(entry.client, None);
                     }
                 }
                 self.server

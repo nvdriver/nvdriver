@@ -841,7 +841,7 @@ fn marked_client_pids<const C: usize, const R: usize>(
     handles: &[u32],
 ) -> Vec<u32> {
     for &handle in handles {
-        server.mark_pid_client(handle);
+        server.mark_pid_client(handle, None);
     }
     let mut params = std::vec![0xa5; super::pid_info::GET_PIDS_PARAMS];
     server.finish_pid_query(&mut params, |pid| pid);
@@ -868,7 +868,7 @@ fn get_pids_follows_client_creation_across_slot_and_handle_reuse() {
     }
     // With all four slots in use, the replacement takes the middle slot and the old
     // handle, but joins the end of the list and inherits no pending match.
-    server.mark_pid_client(b);
+    server.mark_pid_client(b, None);
     assert!(server.free_client_by_handle(b, &mut NoObjects));
     add(&mut server, b, 50);
     assert_eq!(marked_client_pids(&mut server, &[d, a, c]), [40, 30, 20]);
