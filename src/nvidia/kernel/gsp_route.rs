@@ -4440,6 +4440,14 @@ pub(crate) fn pre_for_file(
                 return Some(0);
             }
         }
+        nv_rs_core::rmapi::ctrl_ext6::CMD_CE_2A01
+            if m.class == 0x2080
+                && !g.gmc()
+                && Node::r580_ce_caps_v1(top)
+                && node.negotiated_major_for(file_owner, owner).is_none_or(|major| major == 580) =>
+        {
+            return ce_get_caps_v1_gsp(g, client, object, top, params, nested);
+        }
         // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 B: ceEngineType at +0, capsTbl[2] at +4):
         // GSP-RM serves CE_GET_ALL_CAPS (0x20802a0a, 136 B); translate through it + objs::kernel_view
         // so exposed CEs report exact 580.178.04 `subdeviceCtrlCmdCeGetCapsV2_IMPL` caps.
@@ -5702,6 +5710,33 @@ fn userd_location_r620_on_580(
     userspace_major()
         .is_some_and(|major| major >= 620)
         .then_some(ST_NOT_SUPPORTED)
+}
+
+/// R580 CE_GET_CAPS uses the V2 engine lookup. Only the selector enters the inline request.
+#[inline(never)]
+fn ce_get_caps_v1_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    top: &mut [u8],
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> Option<i32> {
+    let Some(table) = Node::nested_plan(top, params).and_then(|plan| nested.get_mut(..plan.len)) else {
+        // Stock 580.178.04 clears capsTbl only for the zero-size probe.
+        if rd(params, 4) == 0 {
+            wr64(params, 8, 0);
+        }
+        wr(top, 28, ST_INVALID_ARGUMENT);
+        return Some(0);
+    };
+    let mut v2 = [0u8; 8];
+    wr(&mut v2, 0, rd(params, 0));
+    let rc = ce_get_caps_v2_gsp(g, client, object, top, &mut v2)?;
+    if rd(top, 28) == 0 {
+        nv_rs_core::le::idx::copy(table, &v2[4..6]);
+    }
+    Some(rc)
 }
 
 /// Translates `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B: `ceEngineType` at `+0`,
@@ -25862,6 +25897,97 @@ mod tests {
         // GSP-RM without an OBJVBIOS answers NOT_SUPPORTED; that is the reply, not the CPU-side record.
         assert!(gsp_not_supported_is_final(0x2080, CMD));
         assert!(!gsp_not_supported_is_final(0x0080, CMD));
+    }
+
+    #[test]
+    fn ce_caps_v1_r580_stages_only_two_bytes_and_uses_the_v2_lookup() {
+        use nv_rs_core::rmapi::ctrl_ext6::CMD_CE_2A01 as CMD;
+        use nv_rs_core::rmapi::gpu::CMD_CE_ALL_CAPS as ALL;
+        use nv_rs_core::rmapi::node::Nested;
+        const PTR: u64 = 0x1234_5678_9000;
+        let (gpu, owner, client, sub) = (0x0007_2a01, 0x0007_2a01, 0xc1e0_2a01, 0x2080_0a01);
+        // Stock 580.178.04 on TU102 and AD102: COPY0 and COMP_DECOMP_COPY0 both return e3 03.
+        let mut all = [0u8; 0x88];
+        wr(&mut all, 0, 0x03e3);
+        wr(&mut all, 0x80, 1);
+        let reply = control_reply(ALL, 0, &all);
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &reply)], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
+                assert!(add(Mirror {
+                    gpu,
+                    owner,
+                    client,
+                    parent: client,
+                    object: sub,
+                    class: 0x2080,
+                    ..EMPTY
+                }));
+                let mut node = Node::new();
+                let mut top = [0u8; 32];
+                wr(&mut top, 8, CMD);
+                wr(&mut top, 24, 16);
+                for (engine, size, ptr, available, expected) in [
+                    (9, 0, PTR, 0, ST_INVALID_ARGUMENT),
+                    (9, 1, PTR, 0, ST_INVALID_ARGUMENT),
+                    (9, 3, PTR, 0, ST_INVALID_ARGUMENT),
+                    (9, u32::MAX, PTR, 0, ST_INVALID_ARGUMENT),
+                    (9, 2, 0, 0, ST_INVALID_ARGUMENT),
+                    (9, 2, PTR, 1, ST_INVALID_ARGUMENT),
+                    (0x13, 2, PTR, 2, ST_NOT_SUPPORTED),
+                    (9, 2, PTR, 3, 0),
+                    (0x40, 2, PTR, 2, 0),
+                    (10, 2, PTR, 2, ST_NOT_SUPPORTED),
+                ] {
+                    let mut params = [0u8; 16];
+                    wr(&mut params, 0, engine);
+                    wr(&mut params, 4, size);
+                    wr64(&mut params, 8, ptr);
+                    let plan = (size == 2 && ptr != 0).then_some(Nested { input: PTR, output: PTR, len: 2 });
+                    assert_eq!(Node::nested_plan(&top, &params), plan);
+                    let mut table = [0xa5; 3];
+                    let result = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        sub,
+                        CMD,
+                        &mut params,
+                        &mut table[..available],
+                    );
+                    assert_eq!(result, (Some(0), expected));
+                    assert_eq!((rd(&params, 0), rd(&params, 4)), (engine, size));
+                    assert_eq!(rd64(&params, 8), if size == 0 { 0 } else { ptr });
+                    assert_eq!(table, if expected == 0 { [0xe3, 3, 0xa5] } else { [0xa5; 3] });
+                    wr(&mut top, 28, expected);
+                    assert_eq!(Node::nested_copy_out(&top), expected == 0);
+                    if size == 0 || expected == 0 {
+                        assert!(Node::params_copy_out(0x2a, &top));
+                    }
+                }
+                let mut params = [0u8; 16];
+                wr(&mut params, 0, 9);
+                wr(&mut params, 4, 2);
+                wr64(&mut params, 8, PTR);
+                wr(&mut top, 12, nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED);
+                wr(&mut top, 28, ST_INVALID_ARGUMENT);
+                assert_eq!(Node::nested_plan(&top, &params), None);
+                assert!(!Node::params_copy_out(0x2a, &top));
+                // R620 userspace on R580 firmware keeps the original fallback.
+                let mut version = [0u8; 72];
+                version[8..17].copy_from_slice(b"620.85.02");
+                assert_eq!(node.check_version_str(owner, &mut version), 0);
+                let mut table = [0xa5; 2];
+                let result = control_through_pre(&mut node, (client, owner), sub, CMD, &mut params, &mut table);
+                assert_eq!(result, (None, 0));
+                assert_eq!(table, [0xa5; 2]);
+                drop_client(gpu, client);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 1);
+            let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+            let sent = gsp.test_cmdq_payload(0, h + all.len());
+            assert_eq!((rd(&sent, 8), rd(&sent, 16)), (ALL, 0x88));
+            assert_eq!(&sent[h..], &[0; 0x88]);
+        });
     }
 
     #[test]
