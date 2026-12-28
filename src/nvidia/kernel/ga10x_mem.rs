@@ -2196,7 +2196,7 @@ pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
                     fb += 2 << 20;
                 }
                 let restored_hw =
-                    writes_ok && g.fb_flush().is_ok() && g.mem.invalidate_locked(|| kind.issue(g, root)).is_ok();
+                    writes_ok && g.fb_flush().is_ok() && g.mem.invalidate_locked(|| g.mem.bar1_invalidate.issue(g, root)).is_ok();
                 if restored_hw {
                     let upper_probe = fw::bar1_static_fallback_probe_va(
                         g.mem.client_base,
