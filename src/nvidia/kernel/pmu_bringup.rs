@@ -9721,13 +9721,13 @@ fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
 }
 
 /// Sends `PERF 0x0a` with NAFLL and MCLK readings, P0 DISP, and fixed HUB/PWR/PCIe/HOST.
-/// Refuses zero clock domains that could halt the PMU at `0x20628`, and defers when the active budget has under 300 ms left.
+/// Refuses zero clocks that could halt the PMU at `0x20628`. Runtime notices need 300 ms left in the tick budget.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_send_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: u32, mclk_khz: u32, gpc_word: u32) -> Option<u32> {
+fn pmu_send_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: u32, mclk_khz: u32, gpc_word: u32, startup: bool) -> Option<u32> {
     let saved_budget = *field!(io, budget);
     let wait = level_guard::Budget::lasting(crate::clock::LinuxClock.monotonic_ns(), 300_000);
-    if saved_budget.is_some_and(|b| b.deadline_ns() < wait.deadline_ns()) { return None; }
+    if !startup && saved_budget.is_some_and(|b| b.deadline_ns() < wait.deadline_ns()) { return None; }
     let decode = |w: u32| nv_rs_core::gpu::nafll_clock::decode_nafll_khz_with_min(0x1400_00a1, w, 18).unwrap_or(0);
     let mut nafll = |reg: u32| decode(io.registers.read32(reg).unwrap_or(0));
     let live @ [gpc, xbar, mclk, sys, nvd] = [decode(gpc_word), nafll(0x13_6458), mclk_khz, nafll(0x13_6e58), nafll(0x13_6658)];
@@ -9756,7 +9756,7 @@ fn runtime_pmu_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: Option<u32>, mclk_kh
     });
     let word = io.registers.read32(nv_rs_core::gpu::gv100_p0_boost::NAFLL_GPC + nv_rs_core::gpu::gv100_p0_boost::NAFLL_OFF_SW_FREQ_REQ).unwrap_or(0);
     if !startup && (word == 0 || word == *field!(io, clock_notice_word)) { return; }
-    let Some(st) = pmu_send_clock_notice(io, gpu_id, mclk_khz, word) else { return; };
+    let Some(st) = pmu_send_clock_notice(io, gpu_id, mclk_khz, word, startup) else { return; };
     *field!(io, clock_notice_word) = word;
     *field!(io, clock_notice_state) = if st != 0 { 0 } else if startup { 1 } else { 2 };
     // SAFETY: scalar diagnostic values only.

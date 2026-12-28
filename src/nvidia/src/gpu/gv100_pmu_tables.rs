@@ -2071,7 +2071,7 @@ fn vpstate_row(vb: &Vbios<'_>, id: u8) -> Option<(u8, Option<usize>)> {
 /// P0 VPSTATE rank and the PSTATE row's nominal DISP in MHz (domain 7).
 pub fn p0_clock_notice(vb: &Vbios<'_>) -> Option<(u8, u16)> {
     let (level, disp) = vpstate_row(vb, 0x0f)?;
-    Some((level, vb.u16(disp?)?))
+    Some((level, vb.u16(disp?)? & 0x3fff))
 }
 
 // ------------------------------------------------------------------- PMGR

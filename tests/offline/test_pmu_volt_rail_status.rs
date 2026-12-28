@@ -6443,8 +6443,9 @@ fn power_balance_sends_clock_notice_after_perf_load_and_on_gpc_change() {
     let s27 = || POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 4).map(|l| (l.2, l.3)).collect::<Vec<_>>());
     runtime_case(693_750, |io| {
         let req = |ndiv: u32| 0x3020_000c | (ndiv << 4);
-        setup(io, req(172), 810, true); assert!(io.state.pmu_vbios.borrow().is_none()); runtime_pmu_clock_notice(io, None, 877_500);
-        assert_eq!((notices(io), *io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow()), (vec![NOTICE], 1, req(172)));
+        setup(io, req(172), 810, true); assert!(io.state.pmu_vbios.borrow().is_none());
+        let startup_budget = Some(level_guard::Budget::lasting(clock::NS.get(), 100_000)); io.state.budget.replace(startup_budget); runtime_pmu_clock_notice(io, None, 877_500);
+        assert_eq!((notices(io), *io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow(), io.state.budget.replace(None)), (vec![NOTICE], 1, req(172), startup_budget));
         runtime_pmu_clock_notice(io, Some(0), 877_500); assert_eq!(notices(io).len(), 1);
         io.registers.clocks.insert(GPC_REQUEST, req(160)); io.reply_ns = Some(200_000_000);
         for left_us in [0, 100_000, 299_999] {
@@ -6462,7 +6463,7 @@ fn power_balance_sends_clock_notice_after_perf_load_and_on_gpc_change() {
         assert_eq!((notices(io).len(), *io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow(), s27()), (5, 2, req(172), vec![(0, req(172)), (0, req(40))]));
         assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4) && (*io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow()) == (0, 0));
     });
-    for (enabled, mclk, gpc, disp, invalid_reg) in [(false, 877_500, 172 << 4, 1080, None), (true, 0, 172 << 4, 1080, None), (true, 877_500, 0, 1080, None), (true, 877_500, 0xbadf_1100, 1080, None), (true, 877_500, 172 << 4, 0, None)].into_iter().chain([0x13_6458, 0x13_6e58, 0x13_6658].map(|reg| (true, 877_500, 172 << 4, 1080, Some(reg)))) {
+    for (enabled, mclk, gpc, disp, invalid_reg) in [(false, 877_500, 172 << 4, 1080, None), (true, 0, 172 << 4, 1080, None), (true, 877_500, 0, 1080, None), (true, 877_500, 0xbadf_1100, 1080, None), (true, 877_500, 172 << 4, 0x4000, None)].into_iter().chain([0x13_6458, 0x13_6e58, 0x13_6658].map(|reg| (true, 877_500, 172 << 4, 1080, Some(reg)))) {
         runtime_case(693_750, |io| {
             setup(io, gpc, disp, enabled);
             if let Some(reg) = invalid_reg { io.registers.clocks.insert(reg, 0); }
@@ -6472,7 +6473,7 @@ fn power_balance_sends_clock_notice_after_perf_load_and_on_gpc_change() {
     }
     for mode in [Mode::Fw(0x56), Mode::Unclean(2, 0, 1), Mode::Unclean(0, 1, 0)] {
         runtime_case(693_750, |io| {
-            setup(io, 172 << 4, 1080, true); runtime_pmu_clock_notice(io, None, 877_500);
+            setup(io, 172 << 4, 0xc000 | 1080, true); runtime_pmu_clock_notice(io, None, 877_500);
             assert_eq!(nv_rs_core::le::idx::u32(&io.surface, (io.posts.last().unwrap().element + REQUEST_OFFSET) as usize + 0x68), 1_080_000);
             io.cmd_mode = Some((NOTICE, 3, mode));
             for gpc in [160 << 4, 150 << 4, 140 << 4] { io.registers.clocks.insert(0x13_2a58, gpc); runtime_pmu_clock_notice(io, Some(0), 877_500); }
