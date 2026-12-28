@@ -251,6 +251,7 @@ struct nv_rs_pci {
     struct mutex mmu_invalidate_lock;
     struct kref refs;
     bool removed;
+    bool aer_master_blocked;
     bool suspend_dma_revoked;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
@@ -1672,15 +1673,38 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *p)
     mutex_unlock(&p->access);
 }
 
+static void nv_rs_pci_block_aer_locked(struct nv_rs_pci *p)
+{
+    p->aer_master_blocked = true;
+    if (!READ_ONCE(p->removed))
+        pci_clear_master(p->pdev);
+}
+
+/* AER must stop new enables before waiting for peer admission. Unlike a
+ * lost suspend, this must leave the running GSP's teardown generation valid. */
+void nv_rs_pci_block_bus_master_for_aer(struct nv_rs_pci *p)
+{
+    if (!p)
+        return;
+    mutex_lock(&p->access);
+    nv_rs_pci_block_aer_locked(p);
+    mutex_unlock(&p->access);
+}
+
+static void nv_rs_pci_revoke_bus_master_locked(struct nv_rs_pci *p)
+{
+    p->suspend_dma_gen++;
+    WRITE_ONCE(p->suspend_dma_revoked, true);
+    if (!READ_ONCE(p->removed))
+        pci_clear_master(p->pdev);
+}
+
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *p)
 {
     if (!p)
         return;
     mutex_lock(&p->access);
-    p->suspend_dma_gen++;
-    WRITE_ONCE(p->suspend_dma_revoked, true);
-    if (!READ_ONCE(p->removed))
-        pci_clear_master(p->pdev);
+    nv_rs_pci_revoke_bus_master_locked(p);
     mutex_unlock(&p->access);
 }
 bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *p)
@@ -1715,7 +1739,7 @@ static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
 
     if (nv_rs_pci_is_removed(p)) {
         error = -ENODEV;
-    } else if (enable && READ_ONCE(p->suspend_dma_revoked)) {
+    } else if (enable && (p->aer_master_blocked || READ_ONCE(p->suspend_dma_revoked))) {
         error = -EACCES;
     } else if (enable) {
         u16 cmd;
@@ -1772,6 +1796,26 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
     mutex_unlock(&p->access);
     return error;
 }
+/* Slot reset has verified worker retirement and checked quarantine. Keep
+ * other enables excluded until the hardware readback succeeds. */
+int nv_rs_pci_finish_aer(struct nv_rs_pci *p, bool diagnostic_only)
+{
+    int error = 0;
+
+    mutex_lock(&p->access);
+    p->aer_master_blocked = false;
+    if (diagnostic_only) {
+        if (!p->suspend_dma_revoked)
+            nv_rs_pci_revoke_bus_master_locked(p);
+    } else {
+        error = nv_rs_pci_bus_master_locked(p, true);
+        if (error)
+            nv_rs_pci_block_aer_locked(p);
+    }
+    mutex_unlock(&p->access);
+    return error;
+}
+
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *p, u64 expected_gen)
 {
     int error = -ESTALE;

@@ -208,10 +208,11 @@ older backing. A reboot may be needed to recover retained memory.
 
 Suspend gates new peer work on the affected endpoints until resume. A
 PCI error or removal closes admission on that endpoint for the rest
-of the module lifetime. PCI error recovery revokes the DMA lease before
-waiting for peer admission so an overlapping runtime or diagnostic boot
-cannot re-enable bus mastering. Recovery checks both inbound and
-outbound DMA before allowing a slot reset. A retained backing pin
+of the module lifetime. PCI error recovery blocks bus-master enables
+before waiting for peer admission. A running GSP can still use its
+original DMA generation to finish teardown. A concurrent diagnostic
+open, permanent PCI failure or active inbound or outbound peer DMA
+requires full revocation. Active peer DMA prevents slot reset. A retained backing pin
 alone still prevents suspend but allows ordinary PCI recovery.
 Before provider teardown, removal clears the
 remaining peer PTEs on each requester, flushes BAR1 writes, requests a
