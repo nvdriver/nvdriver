@@ -125,15 +125,15 @@ CUDA total memory:
 On a GeForce GTX 750 Ti (2 GiB), stock 580.178.04 answers `HEAP_SIZE` with 2,090,532,864 B;
 the `total / 8` rule gives 1,879,048,192 B.
 
-### Physical evidence (GP102: Tesla P40 24 GiB ECC-enabled and GTX 1080 Ti 11 GiB, bare metal)
+### Stock physical evidence and nvdriver window calculation (GP102: Tesla P40 24 GiB ECC-enabled and GTX 1080 Ti 11 GiB)
 
-CUDA `cuDeviceTotalMem`:
+Bare-metal stock `580.178.04` CUDA `cuDeviceTotalMem` measurements (`[O]`) compared against `legacy_vram_window` (`[V]` offline-verified unit tests):
 
 | | Tesla P40 (`10de:1b38`, 23,040 MiB usable ECC) | GTX 1080 Ti (`10de:1b06`, 11,264 MiB usable) |
 |---|---|---|
-| stock 580.178.04 | 24,018,616,320 B (22,906 MiB free, 135 MiB reserved) | 11,707,809,792 B (11,166 MiB free, 99 MiB reserved) |
-| nvdriver before | 23,622,320,128 B (22,528 MiB) | 11,274,289,152 B (10,752 MiB) |
-| nvdriver now | 24,018,616,320 B (22,906 MiB) | 11,707,809,792 B (11,166 MiB) |
+| stock 580.178.04 (bare-metal `[O]`) | 24,018,616,320 B (22,906 MiB free, 135 MiB reserved) | 11,707,809,792 B (11,166 MiB free, 99 MiB reserved) |
+| nvdriver before (512 MiB heuristic, calculated) | 23,622,320,128 B (22,528 MiB) | 11,274,289,152 B (10,752 MiB) |
+| nvdriver now (`legacy_vram_window`, offline `[V]`) | 24,018,616,320 B (22,906 MiB) | 11,707,809,792 B (11,166 MiB) |
 
 ### Physical evidence (GP104: Tesla P4, 8 GiB ECC-enabled, VFIO guest)
 

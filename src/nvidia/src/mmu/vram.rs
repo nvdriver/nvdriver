@@ -1733,33 +1733,46 @@ mod tests {
 
     #[test]
     fn legacy_window_matches_stock_gp102_p40_and_1080_ti_total_mem() {
-        // Tesla P40 (10de:1b38): 24 GiB DRAM with ECC enabled (15/16 = 23,040 MiB usable).
-        // Stock 580.178.04: cuDeviceTotalMem = 24,018,616,320 B = 23,040 MiB - 0x0861_0000.
         let p40_usable = 23_040u64 << 20;
-        let (p40_cursor, p40_floor, p40_last) = legacy_vram_window(ChipId::Gp102, p40_usable);
-        assert_eq!(p40_floor, 24_018_616_320);
-        assert_eq!(p40_last, 0x5_979e_ffff);
-        assert_eq!(p40_last + 1, p40_floor);
-        assert!(p40_last < p40_floor && p40_floor < p40_cursor && p40_cursor < p40_usable);
-        assert_eq!(p40_floor >> 10, 23_455_680);
-        assert_eq!(p40_usable - p40_floor, STOCK_GP102_23040M_RESERVED_BYTES);
-        assert_eq!(p40_usable - p40_cursor, LEGACY_TOP_GUARD_BYTES);
-        assert_eq!(p40_cursor - p40_floor, 0x0561_0000);
-        assert!(p40_cursor - p40_floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES);
-
-        // GeForce GTX 1080 Ti (10de:1b06): 11 GiB (11,264 MiB) usable.
-        // Stock 580.178.04: cuDeviceTotalMem = 11,707,809,792 B = 11 GiB - 0x0629_0000.
         let ti_usable = 11u64 << 30;
-        let (ti_cursor, ti_floor, ti_last) = legacy_vram_window(ChipId::Gp102, ti_usable);
-        assert_eq!(ti_floor, 11_707_809_792);
-        assert_eq!(ti_last, 0x2_b9d6_ffff);
-        assert_eq!(ti_last + 1, ti_floor);
-        assert!(ti_last < ti_floor && ti_floor < ti_cursor && ti_cursor < ti_usable);
-        assert_eq!(ti_floor >> 10, 11_433_408);
-        assert_eq!(ti_usable - ti_floor, STOCK_GP102_11G_RESERVED_BYTES);
-        assert_eq!(ti_usable - ti_cursor, LEGACY_TOP_GUARD_BYTES);
-        assert_eq!(ti_cursor - ti_floor, 0x0329_0000);
-        assert!(ti_cursor - ti_floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+        // (board, usable, stock cuDeviceTotalMem, video_last, heap_kib, reserve, internal_window)
+        for (board, usable, expected_floor, expected_last, heap_kib, reserve, window) in [
+            (
+                "Tesla P40 (23,040 MiB ECC)",
+                p40_usable,
+                24_018_616_320u64,
+                0x5_979e_ffffu64,
+                23_455_680u64,
+                STOCK_GP102_23040M_RESERVED_BYTES,
+                0x0561_0000u64,
+            ),
+            (
+                "GTX 1080 Ti (11 GiB)",
+                ti_usable,
+                11_707_809_792u64,
+                0x2_b9d6_ffffu64,
+                11_433_408u64,
+                STOCK_GP102_11G_RESERVED_BYTES,
+                0x0329_0000u64,
+            ),
+        ] {
+            let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gp102, usable);
+            assert_eq!(floor, expected_floor, "{board}");
+            assert_eq!(video_last, expected_last, "{board}");
+            assert_eq!(video_last + 1, floor, "{board}");
+            assert!(
+                video_last < floor && floor < cursor && cursor < usable,
+                "{board}"
+            );
+            assert_eq!(floor >> 10, heap_kib, "{board}");
+            assert_eq!(usable - floor, reserve, "{board}");
+            assert_eq!(usable - cursor, LEGACY_TOP_GUARD_BYTES, "{board}");
+            assert_eq!(cursor - floor, window, "{board}");
+            assert!(
+                cursor - floor >= LEGACY_INTERNAL_WINDOW_MIN_BYTES,
+                "{board}"
+            );
+        }
 
         // Measured on GP102 only: other chips keep the 512 MiB heuristic at both sizes.
         for chip in [
