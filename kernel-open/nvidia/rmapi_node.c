@@ -1558,6 +1558,14 @@ int nv_rs_chrdev_add(struct cdev **out_cdev, const struct file_operations *fops,
     return 0;
 }
 
+void nv_rs_chrdev_del(struct cdev **cdev)
+{
+    if (*cdev) {
+        cdev_del(*cdev);
+        *cdev = NULL;
+    }
+}
+
 static DEFINE_MUTEX(nv_rs_sysmem_pool_lock);
 
 #ifdef CONFIG_PROC_FS
@@ -1631,10 +1639,7 @@ static void nv_rs_caps_chrdev_exit(void)
 {
     if (!nv_rs_caps_registered)
         return;
-    if (nv_rs_caps_cdev) {
-        cdev_del(nv_rs_caps_cdev);
-        nv_rs_caps_cdev = NULL;
-    }
+    nv_rs_chrdev_del(&nv_rs_caps_cdev);
     unregister_chrdev_region(nv_rs_caps_devno, NV_RS_CAPS_MINOR_COUNT);
     nv_rs_caps_registered = false;
 }
@@ -16424,10 +16429,7 @@ int nv_rs_rmapi_node_init(void)
                         if (!IS_ERR(d)) {
                             nv_rs_compat_ctl_registered = true;
                         } else {
-                            if (nv_rs_compat_ctl_cdev) {
-                                cdev_del(nv_rs_compat_ctl_cdev);
-                                nv_rs_compat_ctl_cdev = NULL;
-                            }
+                            nv_rs_chrdev_del(&nv_rs_compat_ctl_cdev);
                             unregister_chrdev_region(ctl_dev, 1);
                         }
                     } else {
@@ -16470,10 +16472,7 @@ int nv_rs_rmapi_node_init(void)
                             smp_store_release(&nv_rs_std_major_ready, true);
                         } else {
                             smp_store_release(&nv_rs_std_major_ready, false);
-                            if (nv_rs_rmapi_ctl_cdev) {
-                                cdev_del(nv_rs_rmapi_ctl_cdev);
-                                nv_rs_rmapi_ctl_cdev = NULL;
-                            }
+                            nv_rs_chrdev_del(&nv_rs_rmapi_ctl_cdev);
                             unregister_chrdev_region(gpu_dev, NV_RS_RMAPI_MAX_GPUS);
                             unregister_chrdev_region(ctl_dev, 1);
                         }
@@ -16582,35 +16581,23 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_sysfs_nvidia_linked = false;
     }
     if (nv_rs_chrdev_gpu_registered) {
-        if (nv_rs_rmapi_gpu_cdev) {
-            cdev_del(nv_rs_rmapi_gpu_cdev);
-            nv_rs_rmapi_gpu_cdev = NULL;
-        }
+        nv_rs_chrdev_del(&nv_rs_rmapi_gpu_cdev);
         unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
         nv_rs_chrdev_gpu_registered = false;
     }
     if (nv_rs_chrdev_ctl_registered) {
-        if (nv_rs_rmapi_ctl_cdev) {
-            cdev_del(nv_rs_rmapi_ctl_cdev);
-            nv_rs_rmapi_ctl_cdev = NULL;
-        }
+        nv_rs_chrdev_del(&nv_rs_rmapi_ctl_cdev);
         unregister_chrdev_region(MKDEV(NV_RS_NV_MAJOR, NV_RS_NV_CTL_MINOR), 1);
         nv_rs_chrdev_ctl_registered = false;
     }
     if (nv_rs_compat_gpu_registered) {
-        if (nv_rs_compat_gpu_cdev) {
-            cdev_del(nv_rs_compat_gpu_cdev);
-            nv_rs_compat_gpu_cdev = NULL;
-        }
+        nv_rs_chrdev_del(&nv_rs_compat_gpu_cdev);
         unregister_chrdev_region(MKDEV(NV_RS_COMPAT_MAJOR, 0), NV_RS_RMAPI_MAX_GPUS);
         nv_rs_compat_gpu_registered = false;
     }
     if (nv_rs_compat_ctl_registered) {
         device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR));
-        if (nv_rs_compat_ctl_cdev) {
-            cdev_del(nv_rs_compat_ctl_cdev);
-            nv_rs_compat_ctl_cdev = NULL;
-        }
+        nv_rs_chrdev_del(&nv_rs_compat_ctl_cdev);
         unregister_chrdev_region(MKDEV(NV_RS_COMPAT_MAJOR, NV_RS_COMPAT_CTL_MINOR), 1);
         nv_rs_compat_ctl_registered = false;
     }

@@ -64,6 +64,7 @@ struct class *nv_rs_devnode_class(void);
  * when `name` is NULL, the caller already reserved `*devno` via register_chrdev_region(). */
 int nv_rs_chrdev_add(struct cdev **out_cdev, const struct file_operations *fops, dev_t *devno,
                      unsigned int served, unsigned int minors, const char *name);
+void nv_rs_chrdev_del(struct cdev **cdev);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */

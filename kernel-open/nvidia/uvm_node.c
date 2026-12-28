@@ -3912,10 +3912,7 @@ static int nv_rs_uvm_chardev_create(void)
             return 0;
         }
         err = PTR_ERR(dev);
-        if (nv_rs_uvm_cdev) {
-            cdev_del(nv_rs_uvm_cdev);
-            nv_rs_uvm_cdev = NULL;
-        }
+        nv_rs_chrdev_del(&nv_rs_uvm_cdev);
         unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
     }
     pr_warn("nvidia_rs: no nvidia-uvm character device (%d); /dev/%s becomes a misc device\n", err,
@@ -3927,10 +3924,7 @@ static void nv_rs_uvm_chardev_destroy(void)
 {
     device_unregister(nv_rs_uvm_chardev);
     nv_rs_uvm_chardev = NULL;
-    if (nv_rs_uvm_cdev) {
-        cdev_del(nv_rs_uvm_cdev);
-        nv_rs_uvm_cdev = NULL;
-    }
+    nv_rs_chrdev_del(&nv_rs_uvm_cdev);
     unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
 }
 
