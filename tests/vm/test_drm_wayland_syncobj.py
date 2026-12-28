@@ -2361,6 +2361,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_retain_mem_entry("),
                 extract_function(source, "static void kms_free_memory_entry("),
+                "static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }",
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd("),

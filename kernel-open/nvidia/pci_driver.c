@@ -69,7 +69,9 @@ extern bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+#ifdef CONFIG_PM
 static void nv_rs_pm_queue_modeset_resume(struct nv_rs_gpu_owner *owner);
+#endif
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u

@@ -212,6 +212,7 @@ struct nv_rs_kms_memory {
 	bool bar1_zap_done;
 	bool bar1_drain_failed;
 	u64 bar1_revoke_pass;
+	u64 bar1_restore_done_pass;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;

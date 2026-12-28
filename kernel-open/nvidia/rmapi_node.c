@@ -15389,7 +15389,11 @@ void nv_rs_rmapi_rollback_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
     if (slot >= 0)
         mutex_unlock(&nv_rs_bar1_op_locks[slot]);
     if (pdev) {
-        nv_rs_dmabuf_restore_runtime_gen(pdev, expected_rt_gen);
+        unsigned long slice = msecs_to_jiffies(50);
+
+        if (!slice)
+            slice = 1;
+        nv_rs_dmabuf_restore_runtime_bounded(pdev, jiffies + slice, expected_rt_gen);
         pci_dev_put(pdev);
     }
 }

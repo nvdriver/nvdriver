@@ -1080,6 +1080,10 @@ struct nv_rs_kms_device {
 	struct nv_rs_modeset_dma_buf notify_pb;
 	u32 notify_slot; /* the 16-byte notifier of the next synchronous core update (kms_core_update_sync) */
 	u64 bar1_revoke_epoch;
+	u64 bar1_restore_pass;
+	struct nv_rs_kms_mem_entry *bar1_restore_next;
+	bool bar1_restore_done;
+	bool bar1_restore_retry_needed;
 	struct ida fb_slot_ida;
 	struct mutex scanout_bind_lock;
 	bool bar1_quiesced;
@@ -2844,6 +2848,22 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
  * so those masks move to the retained-DSC table where the next device on this GPU adopts them
  * and retries the link work.  The caller has already marked the record retiring and linked it into
  * the retiring list, so a concurrent open cannot pick the same record. */
+static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *dev,
+					       struct nv_rs_kms_mem_entry *entry)
+{
+	if (dev && dev->bar1_restore_next == entry)
+		dev->bar1_restore_next = (entry->link.next == &dev->mem_list) ?
+			NULL : list_next_entry(entry, link);
+}
+
+static void kms_bar1_restore_reset_dev_locked(struct nv_rs_kms_device *dev)
+{
+	dev->bar1_restore_pass = 0;
+	dev->bar1_restore_next = NULL;
+	dev->bar1_restore_done = false;
+	dev->bar1_restore_retry_needed = false;
+}
+
 static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id);
 
 static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
@@ -3990,6 +4010,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
+		kms_bar1_restore_cursor_del_locked(dev, entry);
 		list_del(&entry->link);
 		kms_free_memory_entry(dev, entry);
 	}
@@ -5666,8 +5687,11 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
 		return;
 	}
 	/* a disowned entry with an unconfirmed DMA mapping is linked on the RM side's list, which it leaves there */
-	if (!entry->dma_unconfirmed)
+	if (!entry->dma_unconfirmed) {
+		if (!disowned)
+			kms_bar1_restore_cursor_del_locked(dev, entry);
 		list_del_init(&entry->link);
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 	kms_free_memory_entry(disowned ? NULL : dev, entry);
 }
@@ -5699,6 +5723,7 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
 	mutex_lock(&nv_rs_kms_lock);
 	if (!entry->disowned) {
+		kms_bar1_restore_cursor_del_locked(dev, entry);
 		list_del_init(&entry->link);
 		entry->disowned = true;
 		if (!kms_release_entry_rm_handles(dev, entry, false)) {
@@ -15788,8 +15813,11 @@ static int kms_bar1_quiesce_update_locked(u32 gpu_id, bool set, bool runtime_own
 		active = false;
 	}
 	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-		if (dev->gpu_id == gpu_id)
+		if (dev->gpu_id == gpu_id) {
 			dev->bar1_quiesced = active;
+			if (set)
+				kms_bar1_restore_reset_dev_locked(dev);
+		}
 	}
 	if (out_active)
 		*out_active = active;
@@ -15975,7 +16003,29 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 		mutex_unlock(&kms_bar1_restore_lock);
 		return true;
 	}
-	pass = ++kms_bar1_revoke_pass;
+	struct nv_rs_kms_device *scan_dev;
+
+	pass = 0;
+	list_for_each_entry(scan_dev, &nv_rs_kms_devices, link) {
+		if (scan_dev->gpu_id == gpu_id && scan_dev->bar1_restore_pass != 0) {
+			pass = scan_dev->bar1_restore_pass;
+			break;
+		}
+	}
+	if (!pass) {
+		pass = ++kms_bar1_revoke_pass;
+		if (!pass)
+			pass = ++kms_bar1_revoke_pass;
+	}
+	list_for_each_entry(scan_dev, &nv_rs_kms_devices, link) {
+		if (scan_dev->gpu_id == gpu_id && scan_dev->bar1_restore_pass != pass) {
+			scan_dev->bar1_restore_pass = pass;
+			scan_dev->bar1_restore_next = list_first_entry_or_null(
+				&scan_dev->mem_list, struct nv_rs_kms_mem_entry, link);
+			scan_dev->bar1_restore_done = false;
+			scan_dev->bar1_restore_retry_needed = false;
+		}
+	}
 	mutex_unlock(&nv_rs_kms_lock);
 
 	for (;;) {
@@ -15992,37 +16042,88 @@ static bool kms_restore_bar1_until(u32 gpu_id, bool runtime_owner,
 			mutex_lock(&nv_rs_kms_lock);
 		}
 		if (kms_bar1_quiesce_active_locked(gpu_id)) {
+			list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+				if (dev->gpu_id == gpu_id)
+					kms_bar1_restore_reset_dev_locked(dev);
+			}
 			mutex_unlock(&nv_rs_kms_lock);
 			break;
 		}
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
 			if (dev->gpu_id != gpu_id)
 				continue;
-			list_for_each_entry(entry, &dev->mem_list, link) {
+			if (dev->bar1_restore_pass != pass) {
+				dev->bar1_restore_pass = pass;
+				dev->bar1_restore_next = list_first_entry_or_null(
+					&dev->mem_list, struct nv_rs_kms_mem_entry, link);
+				dev->bar1_restore_done = false;
+				dev->bar1_restore_retry_needed = false;
+			} else if (dev->bar1_restore_retry_needed) {
+				dev->bar1_restore_next = list_first_entry_or_null(
+					&dev->mem_list, struct nv_rs_kms_mem_entry, link);
+				dev->bar1_restore_done = false;
+				dev->bar1_restore_retry_needed = false;
+			}
+			if (dev->bar1_restore_done)
+				continue;
+			entry = dev->bar1_restore_next;
+			while (entry) {
+				struct nv_rs_kms_mem_entry *next =
+					(entry->link.next == &dev->mem_list) ?
+					NULL : list_next_entry(entry, link);
+
+				dev->bar1_restore_next = next;
 				if (entry->mem.is_vidmem && !entry->mem.bar1_revoked &&
-				    entry->mem.bar1_revoke_pass != pass) {
-					entry->mem.bar1_revoke_pass = pass;
+				    entry->mem.bar1_restore_done_pass != pass) {
 					entry->mem.refcount++;
 					dev->refcount++;
 					target_dev = dev;
 					target_entry = entry;
 					break;
 				}
+				entry = next;
 			}
 			if (target_entry)
 				break;
+			dev->bar1_restore_next = NULL;
+			dev->bar1_restore_done = true;
+		}
+		if (!target_entry) {
+			list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+				if (dev->gpu_id == gpu_id && dev->bar1_restore_pass == pass)
+					kms_bar1_restore_reset_dev_locked(dev);
+			}
+			mutex_unlock(&nv_rs_kms_lock);
+			break;
 		}
 		mutex_unlock(&nv_rs_kms_lock);
 
-		if (!target_entry)
-			break;
 		if (!kms_restore_mem_bar1_revokers(gpu_id, &target_entry->mem,
 						   has_deadline, deadline)) {
+			if (!has_deadline ||
+			    (time_after(deadline, jiffies) &&
+			     kms_mutex_lock_until(&nv_rs_kms_lock, deadline))) {
+				if (!has_deadline)
+					mutex_lock(&nv_rs_kms_lock);
+				if (target_dev->bar1_restore_pass == pass &&
+				    !target_entry->disowned) {
+					target_dev->bar1_restore_next = target_entry;
+					target_dev->bar1_restore_done = false;
+				} else if (target_dev->bar1_restore_pass == pass) {
+					target_dev->bar1_restore_retry_needed = true;
+					target_dev->bar1_restore_done = false;
+				}
+				mutex_unlock(&nv_rs_kms_lock);
+			} else {
+				target_dev->bar1_restore_retry_needed = true;
+				target_dev->bar1_restore_done = false;
+			}
 			kms_release_bar1_refs(target_dev, target_entry,
 					      has_deadline, deadline);
 			ret = false;
 			break;
 		}
+		target_entry->mem.bar1_restore_done_pass = pass;
 		kms_release_bar1_refs(target_dev, target_entry,
 				      has_deadline, deadline);
 	}
@@ -16138,8 +16239,10 @@ static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
 		struct nv_rs_kms_device *dev;
 
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-			if (dev->gpu_id == gpu_id)
+			if (dev->gpu_id == gpu_id) {
 				dev->bar1_revoke_epoch++;
+				kms_bar1_restore_reset_dev_locked(dev);
+			}
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
@@ -16241,8 +16344,10 @@ static int kms_commit_bar1_suspend(u32 gpu_id, bool has_deadline,
 		struct nv_rs_kms_device *dev;
 
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
-			if (dev->gpu_id == gpu_id)
+			if (dev->gpu_id == gpu_id) {
 				dev->bar1_revoke_epoch++;
+				kms_bar1_restore_reset_dev_locked(dev);
+			}
 		}
 	}
 	mutex_unlock(&nv_rs_kms_lock);
