@@ -42,6 +42,8 @@ unsafe extern "C" {
     fn nv_rs_ga10x_route_trace() -> bool;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
+    #[cfg(test)]
+    fn fixture_gsp_delay_ns(ns: u64);
     fn nv_rs_current_uid() -> u32;
     fn nv_rs_rmapi_os_get_pid(pid: u32) -> u64;
     fn nv_rs_rmapi_os_put_pid(handle: u64);
@@ -5743,6 +5745,13 @@ pub(crate) fn pre_for_file(
     } else {
         0
     };
+    let shunts = PmgrShuntMirror::capture(cmd, || {
+        if g.gmc() {
+            None
+        } else {
+            g.hwmon_pwr_rails_for_mirror().copied()
+        }
+    });
     if cmd == nv_rs_core::rmapi::gpu::CMD_THERMAL_SYSTEM_EXECUTE_V2 && m.class == 0x2080 {
         nv_rs_core::rmapi::nvml_ctrl::thermal_system_execute_v2_clear_executed(params);
     }
@@ -6024,12 +6033,11 @@ pub(crate) fn pre_for_file(
             }
         }
         let mut sample = ht::HwmonSample::default();
-        if ht::mirror_control_reply_with_rails(
+        if shunts.decode_sample(
             cmd,
             params,
             g.hwmon_therm_map(),
             g.primary_hwmon_volt_rail(),
-            g.hwmon_pwr_rails_for_mirror(),
             &mut sample,
         ) {
             crate::rmapi_node::publish_hwmon_sample(m.gpu, &sample);
@@ -6233,6 +6241,7 @@ fn forward_r620_resized_gsp(
     let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
     // 580 GSP-RM has no byte for it in its `0x2080_9029` answer; 620 GSP-RM sets it per chip.
     let clk_client_path = g.boot_id().clk_client_vf_offsets();
+    let shunts = PmgrShuntMirror::capture(cmd, || mirror_pwr_rails);
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
         r620::encode_single_req(cmd, params, v580)?;
         Ok(())
@@ -6273,12 +6282,11 @@ fn forward_r620_resized_gsp(
                 // reply here (a translated R620 `0x2080_853b` thermal status would otherwise
                 // never reach hwmon).
                 let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
-                if nv_rs_core::gpu::hwmon_telemetry::mirror_control_reply_with_rails(
+                if shunts.decode_sample(
                     cmd,
                     v580,
                     mirror_therm_map,
                     mirror_volt_rail,
-                    mirror_pwr_rails.as_ref(),
                     &mut sample,
                 ) {
                     crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
@@ -6925,6 +6933,52 @@ fn get_pids(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
     }
     node.server.finish_pid_query(params, ns_pid);
     0
+}
+
+/// Snapshot the rail bindings and request time before the RPC borrows the
+/// GPU scratch buffer. Only eligible R580 PMGR status requests read the clock.
+struct PmgrShuntMirror(Option<(nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap, u64)>);
+
+impl PmgrShuntMirror {
+    fn capture(
+        cmd: u32,
+        rails: impl FnOnce() -> Option<nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap>,
+    ) -> Self {
+        if cmd != nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_STATUS {
+            return Self(None);
+        }
+        Self(rails().map(|map| (map, crate::ga10x_gsp::now_ns())))
+    }
+
+    #[inline(never)]
+    fn decode_sample(
+        &self,
+        cmd: u32,
+        reply: &[u8],
+        therm: nv_rs_core::gpu::hwmon_telemetry::ThermalChannelMap,
+        volt: Option<u8>,
+        sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+    ) -> bool {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        // Expired shunts must not suppress the independent board total.
+        let rails = self.0.as_ref().and_then(|(map, start)| {
+            // Match the active poll and NV_RS_HWMON_PIN_MAX_AGE_MS.
+            let age = crate::ga10x_gsp::now_ns()
+                .saturating_sub(*start)
+                .div_ceil(1_000_000);
+            if age >= 2_000 {
+                return None;
+            }
+            sample.pin_acq_age_ms = age as u32;
+            Some(map)
+        });
+        let hit = ht::mirror_control_reply_with_rails(cmd, reply, therm, volt, rails, sample);
+        #[cfg(test)]
+        if hit && cmd == ht::CMD_PMGR_PWR_MONITOR_GET_STATUS {
+            tests::TEST_PMGR_SAMPLE.set(Some(*sample));
+        }
+        hit
+    }
 }
 
 /// `NV2080_CTRL_CMD_GPU_GET_PID_INFO`: the video memory the clients of the asked processes hold on this GPU
@@ -25155,6 +25209,8 @@ mod tests {
     }
 
     std::thread_local! {
+        pub(super) static TEST_PMGR_SAMPLE: std::cell::Cell<Option<nv_rs_core::gpu::hwmon_telemetry::HwmonSample>> =
+            const { std::cell::Cell::new(None) };
         static POSTED_FILES: std::cell::RefCell<std::vec::Vec<u64>> =
             const { std::cell::RefCell::new(std::vec::Vec::new()) };
         static POSTED_EVENT_DATA: std::cell::RefCell<std::vec::Vec<(u64, u32, u32, u32, u16)>> =
@@ -29574,6 +29630,89 @@ mod tests {
         let replies = short.each_ref().map(|r| (fw::function::GSP_RM_CONTROL, &r[..]));
         crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| ask(gsp, ST_INVALID_STATE));
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| ask(gsp, ST_INVALID_STATE));
+    }
+
+    #[test]
+    fn mirrored_pmgr_shunts_age_during_status_request() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::rmapi::{nvml_ctrl, r620_translate as r620};
+
+        struct DoorbellDelay;
+        impl Drop for DoorbellDelay {
+            fn drop(&mut self) {
+                // SAFETY: Release the serial fixture's mock clock even on unwind.
+                unsafe { fixture_gsp_delay_ns(0) };
+            }
+        }
+
+        let (gpu, owner, client, subdev) = (0x0007_0a05, 0x7795, 0xc1e0_0f06, 0x2080_0f06);
+        let cmd = ht::CMD_PMGR_PWR_MONITOR_GET_STATUS;
+        let mut info = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info).0, 0);
+        let mask = ht::parse_pwr_monitor_info(&info).unwrap();
+        let discovery = control_reply(ht::CMD_PMGR_PWR_MONITOR_GET_INFO, 0, &info);
+        let mut power = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_status_with_mw(39_500, &mut power).0, 0);
+        let reply = control_reply(cmd, 0, &power);
+        let replies = [&discovery, &reply].map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        for size in [power.len(), r620::SIZE_610_PMGR_PWR_MONITOR_GET_STATUS] {
+            for (delay, age) in [
+                (1_500_000_001, Some(1501)),
+                (1_999_000_000, Some(1999)),
+                (1_999_000_001, None),
+                (2_000_000_000, None),
+            ] {
+                crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                            assert!(add(Mirror {
+                                gpu,
+                                owner,
+                                client,
+                                parent,
+                                object,
+                                class,
+                                ..EMPTY
+                            }));
+                        }
+                        ga10x::get(gpu).unwrap().test_mirror_pin_mode = 1;
+                        let mut node = Node::new();
+                        let found = control_through_pre(
+                            &mut node,
+                            (client, owner),
+                            subdev,
+                            ht::CMD_PMGR_PWR_MONITOR_GET_INFO,
+                            &mut std::vec![0; info.len()],
+                            &mut [],
+                        );
+                        assert_eq!(found, (Some(0), 0));
+                        let mut params = std::vec![0; size];
+                        wr(&mut params, 4, mask);
+                        TEST_PMGR_SAMPLE.set(None);
+                        let _delay = DoorbellDelay;
+                        // SAFETY: The serial fixture owns the mock doorbell and clock.
+                        unsafe { fixture_gsp_delay_ns(delay) };
+                        let result = control_through_pre(
+                            &mut node,
+                            (client, owner),
+                            subdev,
+                            cmd,
+                            &mut params,
+                            &mut [],
+                        );
+                        drop_client(gpu, client);
+                        assert_eq!(result, (Some(0), 0));
+                        assert_eq!(rd(&params, if size == power.len() { 8 } else { 0x24 }), 39_500);
+                        let sample = TEST_PMGR_SAMPLE.take().unwrap();
+                        assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
+                        assert_eq!(sample.power_uw, 39_500_000);
+                        let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
+                        assert_eq!(pins.then_some(sample.pin_acq_age_ms), age, "size {size}");
+                        assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
+                    });
+                });
+            }
+        }
     }
 
     /// The MIG monitor capability opens the RC error list only while GSP-RM says that MIG is on
