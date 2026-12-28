@@ -728,6 +728,10 @@ impl SavedP0State {
         }
     }
 
+    pub fn clocks_fit_pmu_rollback(&self, uv: u32) -> bool {
+        ndivs_at_most(self.orig_ndiv, pmu_rollback_clock_limits(uv))
+    }
+
     pub fn gpc_request_confirmed(&self, regs: &mut impl RegisterIo) -> bool {
         read_gv100_gpc_nafll_ndiv(regs) == Some(self.cur_gpc_ndiv)
     }
@@ -1635,7 +1639,8 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 /// Lowers any GV100 NAFLL domain currently above `saved.orig_ndiv` down to `saved.orig_ndiv`
 /// and confirms via readback that all four domains sit at `<= saved.orig_ndiv`.
 ///
-/// Used as Phase 1 of [`restore_gv100_p0`] before restoring `VID0_PWM`.
+/// Used as Phase 1 of [`restore_gv100_p0`] and its PMU-backed variant so
+/// `VID0_PWM` is never lowered while any NAFLL domain is still boosted above boot clocks.
 #[inline(never)]
 pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
@@ -1786,8 +1791,7 @@ pub fn restore_gv100_p0_with_rail<R: RegisterIo, D: FnMut(u32)>(
 ) -> P0RestoreOutcome {
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100
         || rail.is_some_and(|rail| {
-            !ndivs_at_most(saved.orig_ndiv, pmu_rollback_clock_limits(rail.lower_uv()))
-                || locked_ndivs(regs).is_err()
+            !saved.clocks_fit_pmu_rollback(rail.lower_uv()) || locked_ndivs(regs).is_err()
         })
     {
         return P0RestoreOutcome::Incomplete;
@@ -1811,15 +1815,23 @@ pub fn restore_gv100_p0_with_rail<R: RegisterIo, D: FnMut(u32)>(
     let (period, duty) = rail.map_or((saved.vid_pwm0, saved.vid_pwm1), |rail| {
         (rail.period(), rail.duty())
     });
-    let vid_restored = !failed.contains(&true)
-        && if rail.is_some() {
+    let vid_restored = if !failed[0]
+        && !failed[1]
+        && !failed[2]
+        && !failed[3]
+        && (rail.is_some()
+            || write_vid_pwm(regs, saved.vid_pwm0, saved.vid_pwm1, &mut delay_us)
+                == VidWriteResult::Applied)
+    {
+        if rail.is_some() {
             vid_pwm_settled_at(regs, period, duty)
-        } else if write_vid_pwm(regs, period, duty, &mut delay_us) == VidWriteResult::Applied {
+        } else {
             delay_us(VR_SETTLE_US);
             true
-        } else {
-            false
-        };
+        }
+    } else {
+        false
+    };
 
     // Phase 3: Only after both LDIVs and the settled PWM pair are confirmed,
     // ramp UP any domain sitting below `saved.orig_ndiv` so clocks never exceed the live rail.

@@ -3776,7 +3776,8 @@ fn start_up(io: &mut PmuIo<'_, '_>) -> (RuntimeP0State, bool, Option<u32>) {
 
 fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, bool, Option<u32>) {
     let mut st = RuntimeP0State {
-        baseline: Some(SavedP0State {
+        baseline: io.registers.clocks.contains_key(&gv100_p0_boost::PMC_BOOT_0)
+            .then(|| gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers)).flatten().or(Some(SavedP0State {
             vid_pwm0: io.registers.pwm0.get(),
             vid_pwm1: io.registers.pwm1.get(),
             ldiv0: 0x8710_0404,
@@ -3787,7 +3788,7 @@ fn start_up_with(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, boo
             cur_vid_duty: 0,
             tier: ThermalTier::Full,
             fabric_pending: false,
-        }),
+        })),
         touched: false,
         boost_dirty: false,
         pending_pmu_volt: io.registers.retained_gv100_pmu_volt(),
@@ -4069,15 +4070,29 @@ fn runtime_pmu_volt_restore_to(io: &mut PmuIo<'_, '_>, cur: u32, target: u32, lo
     restore_to_measured_rail(io, cur, target, loaded).map(drop)
 }
 
+fn runtime_pmu_volt_init_and_scale(io: &mut PmuIo<'_, '_>, target: u32, saved: Option<u32>) -> pmu_volt::PmuVoltInitResult {
+    init_and_scale_with_baseline(io, target, saved, None)
+}
+
 #[test]
-fn voltage_only_rollback_requires_four_locked_safe_clocks() {
+fn startup_and_voltage_only_rollback_require_four_safe_clocks() {
+    let domains = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+    for (base, ndiv) in domains.into_iter().zip([155, 145, 150, 172]) {
+        runtime_case(700_000, |io| {
+            io.registers.set_boot_clocks();
+            io.registers.clocks.insert(base + NAFLL_OFF_SW_FREQ_REQ, ndiv << 4);
+            let (st, raised, _) = start_up_to(io, 800_000);
+            assert!(!raised && io.set_rpcs.is_empty());
+            assert!(st.pending_pmu_volt.is_none() && st.start_volt_tries == 0);
+        });
+    }
     runtime_case(700_000, |io| {
         io.registers.set_boot_clocks();
         let (_, raised, _) = start_up_to(io, 800_000);
         assert!(raised);
         let pending = io.registers.retained_gv100_pmu_volt().unwrap();
         io.set_rpcs.clear();
-        for base in [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC] {
+        for base in domains {
             let req = base + NAFLL_OFF_SW_FREQ_REQ;
             for (ctrl, word) in [(0, 74 << 4), (gv100_p0_boost::NAFLL_LOCKED_MASK, 204 << 4),
                                  (gv100_p0_boost::NAFLL_LOCKED_MASK, 0xbad0_0001)] {

@@ -5491,7 +5491,8 @@ fn runtime_startup_pmu_volt_and_pmgr(
         }
         let saved_target_uv = st.pending_pmu_volt.map(|p| p.target_uv)
             .or_else(|| st.baseline.and_then(|b| nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(b.vid_pwm0, b.vid_pwm1)));
-        let outcome = runtime_pmu_volt_init_and_scale(io, startup_volt_uv, saved_target_uv);
+        let fresh_baseline = st.baseline.as_ref().filter(|_| st.pending_pmu_volt.is_none());
+        let outcome = runtime_pmu_volt_init_and_scale(io, startup_volt_uv, saved_target_uv, fresh_baseline);
         st.pmu_volt_loaded = outcome.loaded;
         if outcome.volt_ambig_or_changed {
             let target_uv = saved_target_uv.unwrap_or(outcome.orig_uv);
@@ -6364,25 +6365,29 @@ fn teardown_gv100_pmu_volt(
     } else {
         Err(pending.cur_uv)
     };
-    let cur_uv = match restored {
-        Ok(rail)
-            if saved_p0.is_none_or(|saved| teardown_gv100_p0(io.registers, saved, Some(rail))) =>
-        {
+    if restored.is_err() && let Some(saved) = saved_p0 {
+        io.registers.retain_gv100_p0(saved);
+    }
+    match restored.and_then(|rail| {
+        saved_p0.is_none_or(|saved| teardown_gv100_p0(io.registers, saved, Some(rail)))
+            .then_some(())
+            .ok_or_else(|| rail.upper_uv())
+    }) {
+        Ok(()) => {
             io.registers.clear_retained_gv100_pmu_volt();
-            return true;
+            true
         }
-        Ok(rail) => rail.upper_uv(),
-        Err(cur_uv) => {
-            if let Some(saved) = saved_p0 {
-                io.registers.retain_gv100_p0(saved);
-            }
-            cur_uv
+        Err(rem_uv) => {
+            let next_pending = crate::gpu::PendingPmuVoltRestore {
+                cur_uv: rem_uv,
+                target_uv: pending.target_uv,
+            };
+            io.registers.retain_gv100_pmu_volt(next_pending);
+            Notes(io.registers.pci_token())
+                .note(NOTE_PMU_VOLT_RESTORE_INCOMPLETE, next_pending.cur_uv);
+            false
         }
-    };
-    io.registers
-        .retain_gv100_pmu_volt(crate::gpu::PendingPmuVoltRestore { cur_uv, ..pending });
-    Notes(io.registers.pci_token()).note(NOTE_PMU_VOLT_RESTORE_INCOMPLETE, cur_uv);
-    false
+    }
 }
 
 /// PMU Load `_nv051860rm` (core `pmu_ls_start`).
@@ -9657,6 +9662,7 @@ fn runtime_pmu_volt_init_and_scale(
     io: &mut PmuIo<'_, '_>,
     target_uv: u32,
     saved_target_uv: Option<u32>,
+    fresh_baseline: Option<&nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
 ) -> pmu_volt::PmuVoltInitResult {
     // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for the
     // duration of this locked runtime call.
@@ -9717,6 +9723,9 @@ fn runtime_pmu_volt_init_and_scale(
     // while allowing exact upper endpoint (`upper == target`) raises.
     let boot_can_raise = boot_rail.is_some_and(|br| {
         target_uv > br.lower_uv() && !pmu_volt_interval_strictly_straddles(br, target_uv)
+            && fresh_baseline.is_none_or(|saved| {
+                saved_target_uv.is_some_and(|uv| saved.clocks_fit_pmu_rollback(uv.min(br.lower_uv())))
+            })
     });
     if volt_loaded && boot_can_raise {
         // Mandatory pre-SET gate: read live `VOLT_RAIL[0]` status from the PMU and
