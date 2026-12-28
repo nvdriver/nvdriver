@@ -359,11 +359,11 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         Some((first_w0, None, saw_malformed_jffs))
     }
 
-    /// Confirms that no block boundary after `base..base + size` carries `"JFFS"` magic
-    /// (neither a malformed header nor a second JFFS area that could hold the requested tag).
+    /// Confirms that no block boundary after `base` (including inside `base..base + size`
+    /// where an overlapping secondary header could start) carries `"JFFS"` magic.
     /// Returns `None` on PROM read failure.
-    fn no_other_jffs_after(&mut self, base: u32, size: u32) -> Option<bool> {
-        let mut off = base.saturating_add(size);
+    fn no_other_jffs_after(&mut self, base: u32) -> Option<bool> {
+        let mut off = base.saturating_add(BLOCK);
         while off + BLOCK <= PROM_WINDOW {
             if self.word(off)? == MAGIC {
                 return Some(false);
@@ -735,7 +735,7 @@ pub fn read_object_checked(
             return match has_any_current_tag_chunk(&mut prom, base, size, tag) {
                 Some(false)
                     if !saw_malformed_jffs
-                        && prom.no_other_jffs_after(base, size) == Some(true)
+                        && prom.no_other_jffs_after(base) == Some(true)
                         && jffs_rom_confirms_tag_absent(&mut prom, base, size, tag, buf) =>
                 {
                     BlockFsObjectRead::Absent
@@ -1881,6 +1881,21 @@ mod tests {
         im_valid_then_malformed.bytes[0x5_0004..0x5_0008].copy_from_slice(&3u32.to_le_bytes());
         assert_eq!(
             read_pbl_checked(|addr| im_valid_then_malformed.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+
+        // 12. Valid JFFS area at 0x40000 (size 0x8000) without PBL containing an overlapping
+        //     secondary JFFS header at 0x47f80 -> Error (overlapping areas must fail closed).
+        let mut im_overlapping = Image::new(0x4_0000);
+        im_overlapping.bytes[0] = 0x55;
+        im_overlapping.bytes[1] = 0xaa;
+        im_overlapping.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
+        im_overlapping.block(0x02, b"IMG", 0, 1, &img);
+        im_overlapping.bytes[0x4_7f80..0x4_7f84].copy_from_slice(&MAGIC.to_le_bytes());
+        im_overlapping.bytes[0x4_7f84..0x4_7f88].copy_from_slice(&2u32.to_le_bytes());
+        im_overlapping.bytes[0x4_7f88..0x4_7f8c].copy_from_slice(&0x8000u32.to_le_bytes());
+        assert_eq!(
+            read_pbl_checked(|addr| im_overlapping.dword(addr), &mut buf),
             BlockFsObjectRead::Error
         );
     }
