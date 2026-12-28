@@ -1135,8 +1135,7 @@ pub(crate) struct Ga10xGpu {
     hwmon_pwr_policy_idx: u8,
     hwmon_temp_max_mc: i32,
     hwmon_temp_crit_mc: i32,
-    hwmon_volt_rail_mask: u32,
-    hwmon_volt_rail_idx: u8,
+    hwmon_volt_rails: nv_rs_core::gpu::hwmon_telemetry::VoltRailMap,
     hwmon_pwr_rails: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
     hwmon_i2c_state: u8,
     hwmon_i2c_port: u8,
@@ -2502,6 +2501,12 @@ impl Ga10xGpu {
         core::mem::replace(&mut self.gsp, gsp)
     }
 
+    /// Start with only thermal limit discovery pending.
+    #[cfg(test)]
+    pub(crate) fn test_pending_thermal_limits(&mut self) {
+        self.hwmon_disc = tests::pending_thermal_limits();
+    }
+
     /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
     #[cfg(test)]
     pub(crate) fn test_report_engine(&mut self, engine: usize) {
@@ -3505,10 +3510,8 @@ impl Ga10xGpu {
                 |_| {},
             ) {
                 Ok(rsp) => {
-                    if let Some((mask, idx)) = ht::parse_volt_rails_info(rsp) {
-                        self.hwmon_volt_rail_mask = mask;
-                        self.hwmon_volt_rail_idx = idx;
-                        self.hwmon_disc.volt_rail_state = ht::PROBE_READY;
+                    if let Some(rails) = ht::VoltRailMap::from_info(rsp) {
+                        self.record_hwmon_volt_rail(rails);
                     } else {
                         self.hwmon_disc.volt_rail_state = ht::PROBE_UNSUPPORTED;
                     }
@@ -3629,19 +3632,26 @@ impl Ga10xGpu {
         }
     }
 
-    /// Records the primary GPU voltage rail mask and logic rail index discovered from `0x2080_b201`.
-    pub(crate) fn record_hwmon_volt_rail(&mut self, mask: u32, idx: u8) {
-        if mask != 0 && idx < 32 {
-            self.hwmon_volt_rail_mask = mask;
-            self.hwmon_volt_rail_idx = idx;
-            self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+    /// Keep the confirmed LOGIC rail and its poll mask together when a
+    /// subsequent GET_INFO supplies only a fallback for `in0_input`.
+    pub(crate) fn record_hwmon_volt_rail(&mut self, rails: nv_rs_core::gpu::hwmon_telemetry::VoltRailMap) {
+        if !nv_rs_core::gpu::gv100_pmu_tables::e32_contains(rails.mask, rails.primary)
+            || (self.hwmon_volt_rails.is_logic && !rails.is_logic)
+        {
+            return;
         }
+        self.hwmon_volt_rails = rails;
+        self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
     }
 
-    /// Returns the discovered primary GPU logic voltage rail index, if known.
-    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+    /// The poll mask and primary index come from the same discovery reply.
+    pub(crate) fn hwmon_volt_rails(&self) -> Option<nv_rs_core::gpu::hwmon_telemetry::VoltRailMap> {
         (self.hwmon_disc.volt_rail_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
-            .then_some(self.hwmon_volt_rail_idx)
+            .then_some(self.hwmon_volt_rails)
+    }
+
+    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+        self.hwmon_volt_rails().map(|rails| rails.primary)
     }
 
     /// The original bindings are needed even while I2C or module settings suppress publication.
@@ -4060,6 +4070,15 @@ impl Ga10xGpu {
     }
 
     fn poll_hwmon_live(&mut self, s: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
+        self.poll_hwmon_live_with(s, hwmon_12vhpwr_pins_mode(), ga10x_gsp::now_ns);
+    }
+
+    fn poll_hwmon_live_with(
+        &mut self,
+        s: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+        pin_mode: u32,
+        pin_now_ns: impl Fn() -> u64,
+    ) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let therm_map = self.hwmon_therm_map();
         let therm_mask = therm_map.poll_mask();
@@ -4078,12 +4097,17 @@ impl Ga10xGpu {
                 Err(_) => {}
             }
         }
-        let pin_mode = hwmon_12vhpwr_pins_mode();
         let mut pmgr_pin_snap = nv_rs_core::gpu::hwmon_12vhpwr::PinTelemetrySnapshot::default();
         let mut pmgr_pin_acq_ns = 0u64;
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_READY && self.hwmon_pwr_mask != 0 {
             let mask = self.hwmon_pwr_mask;
             let pwr_rails = self.hwmon_pwr_rails;
+            let poll_shunts = pin_mode != 0 && !pwr_rails.is_empty();
+            if poll_shunts {
+                // Bound shunt age from the status request. A slow reply can
+                // consume the entire pin lifetime before we decode it.
+                pmgr_pin_acq_ns = pin_now_ns();
+            }
             match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
                 ht::LEN_PMGR_PWR_MONITOR_GET_STATUS,
@@ -4096,15 +4120,12 @@ impl Ga10xGpu {
                         s.power_uw = uw;
                         s.valid_mask |= ht::VALID_POWER;
                     }
-                    if pin_mode != 0 && !pwr_rails.is_empty() {
+                    if poll_shunts {
                         pmgr_pin_snap =
                             nv_rs_core::gpu::hwmon_12vhpwr::decode_pwr_monitor_rail_status(
                                 rsp,
                                 &pwr_rails,
                             );
-                        if pmgr_pin_snap.valid_mask != 0 {
-                            pmgr_pin_acq_ns = ga10x_gsp::now_ns();
-                        }
                     }
                 }
                 Err(SubdevCtrlErr::Transport) => return,
@@ -4188,19 +4209,16 @@ impl Ga10xGpu {
                 Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
                 Err(_) => {}
             }
-            if self.hwmon_disc.volt_rail_state == ht::PROBE_READY && self.hwmon_volt_rail_mask != 0
-            {
-                let mask = self.hwmon_volt_rail_mask;
-                let idx = self.hwmon_volt_rail_idx;
+            if let Some(rails) = self.hwmon_volt_rails() {
                 match self.scratch_subdev_control_status(
                     ht::CMD_VOLT_RAILS_GET_STATUS,
                     ht::LEN_VOLT_RAILS_GET_STATUS,
                     |buf| {
-                        let _ = ht::encode_volt_rails_status_req(buf, mask);
+                        let _ = ht::encode_volt_rails_status_req(buf, rails.mask);
                     },
                 ) {
                     Ok(rsp) => {
-                        if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(idx)) {
+                        if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(rails.primary)) {
                             s.volt_mv = mv;
                             s.valid_mask |= ht::VALID_VOLT;
                         }
@@ -4240,7 +4258,7 @@ impl Ga10xGpu {
             && !self.hwmon_pin_channels_reserved_for_i2c(pin_mode)
             && pmgr_pin_snap.valid_mask != 0
         {
-            let age_ms = ga10x_gsp::now_ns()
+            let age_ms = pin_now_ns()
                 .saturating_sub(pmgr_pin_acq_ns)
                 .div_ceil(1_000_000);
             if age_ms < HWMON_PIN_ACQ_MAX_AGE_MS && s.apply_pin_telemetry(&pmgr_pin_snap) {
@@ -8474,7 +8492,7 @@ mod tests {
         });
     }
 
-    fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+    pub(super) fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         ht::HwmonDiscovery {
             therm_ch_state: ht::PROBE_UNSUPPORTED,
@@ -8531,8 +8549,7 @@ mod tests {
     fn shutdown_fallback_mirrors_slowdown_only_when_discovered_together() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let h = RM_CONTROL_HEADER_BYTES;
-        let mut refused = [0u8; RM_CONTROL_HEADER_BYTES];
-        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let refused = refused_control_reply();
         let mut info = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_INFO];
         fw::wr32(&mut info, h + 8, 3).unwrap();
         info[h + 0x13] = 1;
@@ -8564,6 +8581,78 @@ mod tests {
             });
             assert_eq!(gsp.test_cmdq_writes(), 4);
         });
+    }
+
+    fn refused_control_reply() -> [u8; RM_CONTROL_HEADER_BYTES] {
+        let mut refused = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        refused
+    }
+
+    #[test]
+    fn hwmon_pmgr_shunts_age_during_status_request() {
+        use nv_rs_core::gpu::{hwmon_12vhpwr as p12, hwmon_telemetry as ht};
+        use nv_rs_core::rmapi::nvml_ctrl;
+
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut info = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info).0, 0);
+        let rails = p12::parse_pwr_monitor_rail_channels(&info);
+        let mask = ht::parse_pwr_monitor_info(&info).unwrap();
+        let mut status = std::vec![0; h + ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        assert_eq!(
+            nvml_ctrl::pmgr_pwr_monitor_status_with_mw(39_500, &mut status[h..]).0,
+            0
+        );
+        let refused = refused_control_reply();
+        // Thermal, PMGR, clocks, utilization and P-state. Only PMGR succeeds.
+        let rpc = function::GSP_RM_CONTROL;
+        let mut replies = [(rpc, refused.as_slice()); 5];
+        replies[1] = (rpc, &status);
+        for (status_ns, later_ns, age_ms) in [
+            (1_500_000_001, 0, Some(1501)),
+            (1_999_000_000, 0, Some(1999)),
+            (1_999_000_001, 0, None),
+            (2_000_000_000, 0, None),
+            (1_500_000_000, 500_000_000, None),
+        ] {
+            let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+            ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let id = 0x0007_0a02;
+                with_test_control_gpu(id, gsp, || {
+                    let g = get(id).unwrap();
+                    g.hwmon_disc = pending_thermal_limits();
+                    g.hwmon_i2c_state = ht::PROBE_UNSUPPORTED;
+                    g.record_hwmon_therm_map(ht::ThermalChannelMap {
+                        gpu_edge: Some(0),
+                        ..Default::default()
+                    });
+                    g.hwmon_disc.pwr_mon_state = ht::PROBE_READY;
+                    g.hwmon_pwr_mask = mask;
+                    g.hwmon_pwr_rails = rails;
+                    let mut sample = ht::HwmonSample::default();
+                    // Advance on actual mock queue submissions. The first second
+                    // belongs to the earlier thermal request, not the shunts.
+                    g.poll_hwmon_live_with(&mut sample, 1, || {
+                        let requests = crate::ga10x_mem::fixture_log::accesses()
+                            .into_iter()
+                            .filter(|op| *op == (b'w', 0x11_0c00, 0))
+                            .count();
+                        match requests {
+                            0 => 0,
+                            1 => 1_000_000_000,
+                            2 => 1_000_000_000 + status_ns,
+                            _ => 1_000_000_000 + status_ns + later_ns,
+                        }
+                    });
+                    assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
+                    assert_eq!(sample.power_uw, 39_500_000);
+                    let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
+                    assert_eq!(pins.then_some(sample.pin_acq_age_ms), age_ms);
+                    assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
+                });
+            });
+        }
     }
 
     #[test]

@@ -3925,7 +3925,19 @@ pub(crate) fn pre_for_file(
     // Deprecated v1 NV0080_CTRL_CMD_GPU_GET_CLASSLIST (0x0080_0201): its classList pointer
     // lives in `nested`; translate through GET_CLASSLIST_V2 (`class_list_v2`: CPU-RM's or GSP-RM's) so
     // stock nvidia-modeset.ko and userspace see real Turing–Blackwell display & 3D classes.
-    if cmd == 0x0080_0201 && m.is_device() && params.len() >= 16 {
+    if cmd == 0x0080_0201 && m.is_device() && params.len() == 16 {
+        if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+            return None;
+        }
+        if nv_rs_core::rmapi::abi::control_list_refused(
+            rd(params, 0),
+            rd64(params, 8),
+            4,
+            owner == KERNEL_MODESET_OWNER,
+        ) {
+            wr(top, 28, ST_INVALID_ARGUMENT);
+            return Some(0);
+        }
         return class_list_v1_gsp(g, client, object, top, params, nested);
     }
     // Deprecated v1 GET_CAPS pointer controls on Device (0x80): NEVER forward raw user pointers
@@ -5192,9 +5204,9 @@ pub(crate) fn pre_for_file(
             }
         }
     }
-    // R610 NVML asks `0x2080_8546` event `0x15` for GPU Shutdown Temp; R580 GSP-RM answers
-    // that event (and `0x16`) with NOT_SUPPORTED. Answer it from the thermal limits the
-    // `0x2080_852a`/`0x2080_852c` policy reply already carries (e.g. 94 C on a CMP 50HX).
+    // R610 NVML uses event 0x15 for GPU shutdown. R580 NVML also enumerates it,
+    // but stock 580.178.04 on TU102 and AD102 preserves NOT_SUPPORTED there.
+    // Substituting the GPU shutdown reading can change the AD102 slowdown T.Limit.
     if !g.gmc()
         && m.class == 0x2080
         && cmd == 0x2080_8546
@@ -5213,7 +5225,10 @@ pub(crate) fn pre_for_file(
                     nv_rs_hwmon_update_sample(m.gpu, &sample);
                 }
             }
-            if let Some(tc_mc) = shutdown {
+            // Passive hwmon still needs discovery when the caller sees the refusal.
+            let preserve_refusal =
+                event == 0x15 && node.negotiated_major_for(file_owner, owner) == Some(580);
+            if let Some(tc_mc) = shutdown.filter(|_| !preserve_refusal) {
                 if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
                     params,
                     event,
@@ -5370,8 +5385,8 @@ pub(crate) fn pre_for_file(
                 g.record_hwmon_therm_map(map);
             }
         } else if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
-            if let Some((mask, idx)) = ht::parse_volt_rails_info(params) {
-                g.record_hwmon_volt_rail(mask, idx);
+            if let Some(rails) = ht::VoltRailMap::from_info(params) {
+                g.record_hwmon_volt_rail(rails);
             }
         } else if cmd == ht::CMD_PMGR_PWR_MONITOR_GET_INFO {
             if let Some((mask, rails)) = g.hwmon_pwr_bindings().rediscovered(params) {
@@ -19066,20 +19081,20 @@ mod tests {
         assert_eq!(sent[MAX..], [boost_renewed(client); MAX]);
     }
 
-    #[test]
-    fn cuda_limit_native_fallback_syncs_mirror_on_success_and_keeps_rollback_on_failure() {
+    /// A node with GPU `gpu` open, on which `caller` allocated `client` and then each `(parent, object, class,
+    /// parameter bytes)` natively, so that a control the route leaves alone has its native object.
+    fn node_with_native_objects(
+        gpu: u32,
+        caller: &nv_rs_core::rmapi::server::Caller,
+        client: u32,
+        objects: &[(u32, u32, u32, usize)],
+    ) -> Node {
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::client::UserWrites;
         use nv_rs_core::rmapi::memory::NoOs;
         use nv_rs_core::rmapi::node::Call;
-        use nv_rs_core::rmapi::server::Caller;
         use nv_rs_core::rmapi::status;
         use nv_rs_core::rmapi::system::Gpu;
-
-        let gpu = 1u32;
-        let owner = 0x7788u64;
-        let client = 0xc1d0_0099u32;
-        let dev = 0x0080_0099u32;
 
         let mut node = Node::new();
         node.gpus
@@ -19117,7 +19132,175 @@ mod tests {
             .unwrap();
         node.gpu_open(0).unwrap();
 
-        // Allocate client + device natively in `node` so native `0x0080_1909` fallback executes.
+        for &(parent, object, class, len) in [(0, client, 0x41, 0)].iter().chain(objects) {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, parent);
+            wr(&mut top, 8, object);
+            wr(&mut top, 12, class);
+            wr(&mut top, 16, if len == 0 { 0 } else { 0x1000 });
+            wr(&mut top, 24, len as u32);
+            let mut params = std::vec![0u8; len];
+            let call = Call {
+                caller: *caller,
+                escape: 0x2b,
+                control_node: true,
+            };
+            let value = node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &call,
+                &mut top,
+                &mut params,
+                &mut [],
+                &mut UserWrites::default(),
+            );
+            assert_eq!((value, rd(&top, 40)), (0, status::OK.0), "{class:#x}");
+        }
+        node
+    }
+
+    /// #2355: Nsight Systems called GPU_EXEC_REG_OPS (48 bytes with the user pointer `regOps`) eleven times on its
+    /// subdevice; each call went to GSP-RM, which stopped at the last one. The route must leave every call to
+    /// nvdriver's own server, which refuses it, and send nothing. The results are checked after the fixture is down, so
+    /// that a failure leaves nothing behind for the other tests.
+    #[test]
+    fn exec_reg_ops_on_a_gsp_subdevice_is_refused_here_and_never_sent() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::status;
+
+        let (gpu, owner) = (1u32, 0x7790u64);
+        let (client, dev, sub) = (0xc1d0_009au32, 0x0080_009au32, 0x2080_009au32);
+        // The reporter's profiler ran as an ordinary user.
+        let caller = Caller {
+            owner,
+            pid: 100,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut node = node_with_native_objects(
+            gpu,
+            &caller,
+            client,
+            &[(client, dev, 0x80, 56), (dev, sub, 0x2080, 4)],
+        );
+        let control = |cmd: u32, len: usize| {
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, sub);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 16, 0x1000);
+            wr(&mut top, 24, len as u32);
+            wr(&mut top, 28, u32::MAX);
+            top
+        };
+        let mut reg_ops = [0u8; 48];
+        wr(&mut reg_ops, 20, 1); // regOpCount
+        reg_ops[24..32].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes()); // regOps
+        let regs = RegsFixture::on();
+        // No reply is queued: a control that goes to GSP-RM counts as a write and times out.
+        let (cached, calls, sent) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let (cached, calls) = ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
+                for (parent, object, class) in [
+                    (0, client, CLASS_ROOT),
+                    (client, dev, 0x80),
+                    (dev, sub, 0x2080),
+                ] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                // The route does handle controls on this subdevice: it answers this one from its cache.
+                let mut engines = [0u8; 340];
+                ga10x::get(gpu).unwrap().rm_ctrl_cache.note_answer(
+                    0x2080,
+                    0x2080_0170,
+                    None,
+                    0,
+                    Some(&mut engines),
+                );
+                let mut top = control(0x2080_0170, engines.len());
+                let routed = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut engines,
+                    &mut [],
+                );
+                let cached = (routed, rd(&top, 28));
+
+                let calls = [(); 11].map(|()| {
+                    let (mut top, mut params) = (control(0x2080_0122, reg_ops.len()), reg_ops);
+                    let routed = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                    );
+                    let after_route = rd(&top, 28);
+                    let value = node.execute_full(
+                        &mut NoOs,
+                        &mut NoEngine,
+                        &Call {
+                            caller,
+                            escape: 0x2a,
+                            control_node: true,
+                        },
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                        &mut UserWrites::default(),
+                    );
+                    (routed, after_route, value, rd(&top, 28), params)
+                });
+                drop_client(gpu, client);
+                (cached, calls)
+            });
+            (cached, calls, gsp.test_cmdq_writes())
+        });
+        drop(regs);
+        assert_eq!(cached, (Some(0), 0));
+        assert_eq!(sent, 0, "messages sent to GSP-RM");
+        assert_eq!(
+            calls,
+            [(None, u32::MAX, 0, status::NOT_SUPPORTED.0, reg_ops); 11]
+        );
+    }
+
+    #[test]
+    fn cuda_limit_native_fallback_syncs_mirror_on_success_and_keeps_rollback_on_failure() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::status;
+
+        let gpu = 1u32;
+        let owner = 0x7788u64;
+        let client = 0xc1d0_0099u32;
+        let dev = 0x0080_0099u32;
+
+        // The client and the device are native too, so that the native `0x0080_1909` fallback executes.
         let caller = Caller {
             owner,
             pid: 100,
@@ -19125,54 +19308,8 @@ mod tests {
             gpu_access: u32::MAX,
             pinned: false,
         };
+        let mut node = node_with_native_objects(gpu, &caller, client, &[(client, dev, 0x80, 56)]);
         let mut writes = UserWrites::default();
-        let mut root_top = [0u8; 0x30];
-        wr(&mut root_top, 0, client);
-        wr(&mut root_top, 8, client);
-        wr(&mut root_top, 12, 0x0041);
-        assert_eq!(
-            node.execute_full(
-                &mut NoOs,
-                &mut NoEngine,
-                &Call {
-                    caller,
-                    escape: 0x2b,
-                    control_node: true,
-                },
-                &mut root_top,
-                &mut [],
-                &mut [],
-                &mut writes,
-            ),
-            0
-        );
-        assert_eq!(rd(&root_top, 40), status::OK.0);
-
-        let mut dev_top = [0u8; 0x30];
-        wr(&mut dev_top, 0, client);
-        wr(&mut dev_top, 4, client);
-        wr(&mut dev_top, 8, dev);
-        wr(&mut dev_top, 12, 0x0080);
-        wr(&mut dev_top, 16, 0x1000);
-        wr(&mut dev_top, 24, 56);
-        let mut dev_params = [0u8; 56];
-        assert_eq!(
-            node.execute_full(
-                &mut NoOs,
-                &mut NoEngine,
-                &Call {
-                    caller,
-                    escape: 0x2b,
-                    control_node: true,
-                },
-                &mut dev_top,
-                &mut dev_params,
-                &mut [],
-                &mut writes,
-            ),
-            0
-        );
-        assert_eq!(rd(&dev_top, 40), status::OK.0);
 
         let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -24475,6 +24612,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn thermal_shutdown_event_respects_the_callers_release() {
+        let (gpu, owner, client, subdev) = (0x580c_a015, 0x580c_0015, 0xc1e5_8015, 0x2080_8015);
+        let cmd = 0x2080_8546;
+        let refused = control_reply(cmd, ST_NOT_SUPPORTED, &[]);
+        let limit = |event, degrees| {
+            let mut reply = [0u8; 24];
+            reply[0] = event;
+            wr(&mut reply, 4, degrees << 8);
+            control_reply(cmd, 0, &reply)
+        };
+        let slowdown = limit(0x0d, 99u32);
+        let shutdown = limit(0x16, 104u32);
+        // Discover on the first refusal and reuse the limits on the second.
+        // A refused R580 event must retain the entire request, including
+        // the offset selector and dirty output.
+        for (version, event, want) in [
+            (&b"580.178.04"[..], 0x15, ST_NOT_SUPPORTED),
+            (b"610.43.02", 0x15, 0),
+            (b"620.85.02", 0x15, 0),
+            (b"580.178.04", 0x16, 0),
+        ] {
+            let replies = [&refused, &slowdown, &shutdown, &refused]
+                .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut node = Node::new();
+                    let mut request = [0u8; 72];
+                    request[8..8 + version.len()].copy_from_slice(version);
+                    assert_eq!(node.check_version_str(owner, &mut request), 0);
+                    ga10x::get(gpu).unwrap().test_pending_thermal_limits();
+                    for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+                    }
+                    for offset in [0, 1] {
+                        let mut params = [0u8; 24];
+                        params[0] = event;
+                        params[4] = 0xa5;
+                        params[8] = offset;
+                        let before = params;
+                        let r = control_through_pre(
+                            &mut node, (client, owner), subdev, cmd, &mut params, &mut [],
+                        );
+                        assert_eq!(r, (Some(0), want), "{version:?}, event {event:#x}");
+                        if want == ST_NOT_SUPPORTED {
+                            assert_eq!(params, before);
+                        } else {
+                            assert_eq!(params[0], event);
+                            assert_eq!(rd(&params, 4), 104 << 8);
+                        }
+                    }
+                    drop_client(gpu, client);
+                });
+                assert_eq!(gsp.test_cmdq_writes(), 4);
+                let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                for (i, id) in (0u32..).zip([event, 0x0d, 0x16, event]) {
+                    assert_eq!(gsp.test_cmdq_payload(i, h + 24)[h], id);
+                }
+            });
+        }
+    }
+
     /// GSP-RM's reply to an RM control: `params` is what it copies back.
     fn control_reply(cmd: u32, status: u32, params: &[u8]) -> std::vec::Vec<u8> {
         let mut reply = std::vec![0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
@@ -24502,6 +24701,52 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    #[test]
+    fn hwmon_logic_rail_survives_unlabelled_rediscovery() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let cmd = ht::CMD_VOLT_RAILS_GET_INFO;
+        // Synthetic full-length replies. Discover a fallback, upgrade to LOGIC,
+        // then see only the other rail. A later explicit label still wins.
+        // (reply mask, LOGIC index, expected poll mask and primary)
+        let cases = [
+            (1, None, (1, 0)),
+            (3, Some(1), (3, 1)),
+            (1, None, (3, 1)),
+            (3, Some(0), (3, 0)),
+            (2, None, (3, 0)),
+        ];
+        let replies = cases.map(|(mask, logic, _)| {
+            let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
+            wr(&mut info, 4, mask);
+            if let Some(idx) = logic {
+                info[0x3f + idx * 0x44] = ht::VOLT_RAIL_DOMAIN_LOGIC;
+            }
+            control_reply(cmd, 0, &info)
+        });
+        let rpcs = replies.each_ref().map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        let (gpu, owner, client, subdev) = (0x0007_0a03, 0x7793, 0xc1e0_0f04, 0x2080_0f04);
+        crate::ga10x_gsp::with_test_rm_replies(&rpcs, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (object, parent, class) in [(client, 0, CLASS_ROOT), (subdev, client, 0x2080)] {
+                    assert!(add(Mirror { gpu, owner, client, object, parent, class, ..EMPTY }));
+                }
+                let mut node = Node::new();
+                for (mask, logic, expected) in cases {
+                    let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
+                    let result = control_through_pre(&mut node, (client, owner), subdev, cmd, &mut info, &mut []);
+                    assert_eq!(result, (Some(0), 0));
+                    assert_eq!(rd(&info, 4), mask);
+                    let g = ga10x::get(gpu).unwrap();
+                    let rails = g.hwmon_volt_rails().unwrap();
+                    assert_eq!((rails.mask, rails.primary), expected, "mask {mask}, logic {logic:?}");
+                    assert_eq!(g.primary_hwmon_volt_rail(), Some(expected.1));
+                }
+                drop_client(gpu, client);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), cases.len() as u32);
+        });
     }
 
     /// `ga10x_nvlink=status` with NVLink discovered on a GA102 (580 GSP-RM, no bridge): CAPS is answered without
@@ -28836,6 +29081,15 @@ mod tests {
                 assert_eq!(gr_info(1), (0, 0x9988_7766));
                 assert_eq!(gr_info(0), (0, 0x1234_5678));
 
+                // Reject invalid embedded lists before consuming a V2 reply.
+                for (count, ptr) in [(0, 0x1000), (5, 0), (0x4_0001, 0x1000)] {
+                    let mut bad = [0u8; 16];
+                    wr(&mut bad, 0, count);
+                    wr(&mut bad, 8, ptr);
+                    let r = ask(dev, 0x0080_0201, &mut bad, &mut []);
+                    assert_eq!(r, (Some(0), ST_INVALID_ARGUMENT));
+                }
+
                 // 580 GET_CLASSLIST with room for two classes
                 let mut params_v1 = [0u8; 16];
                 wr(&mut params_v1, 0, 2);
@@ -28866,6 +29120,14 @@ mod tests {
                 let r = ask(dev, 0x0080_0201, &mut params_v1, &mut nested_v1);
                 assert_eq!(r, (Some(0), 0));
                 assert_eq!((rd(&nested_v1, 0), rd(&nested_v1, 4)), (0xc597, 0xc5c0));
+
+                let mut roomy = [0xa5u8; 804];
+                wr(&mut params_v1, 0, 201);
+                let r = ask(dev, 0x0080_0201, &mut params_v1, &mut roomy);
+                assert_eq!(r, (Some(0), 0));
+                assert_eq!(rd(&params_v1, 0), 2);
+                assert_eq!(&roomy[..8], &nested_v1);
+                assert!(roomy[8..].iter().all(|&b| b == 0xa5));
 
                 // 3. Each 0x2080_8546 query reaches GSP-RM and returns its answer (no GV100
                 // fallback), also after a refusal of the same event: refused, refused with a

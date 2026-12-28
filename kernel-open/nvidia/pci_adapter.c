@@ -115,8 +115,8 @@ static bool nv_rs_pci_is_primary_display(struct pci_dev *pdev)
     return vga_default_device() == pdev;
 }
 
-#if !defined(NV_RS_PCI_HOST_FIXTURE)
-#if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PCI_IOV)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
+#ifdef CONFIG_PCI_IOV
 struct nv_rs_vf_bar_snap {
     unsigned long flags;
     resource_size_t size;
@@ -1183,7 +1183,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     if (enable_resizable_bar) {
         bool skip_rebar = false;
         bool sriov_layout_err = false;
-#if !defined(NV_RS_PCI_HOST_FIXTURE)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
         int reveal_target = nv_rs_sriov_is_verified_reveal_target(pdev);
 
         skip_rebar = pdev->is_physfn || reveal_target > 0;
@@ -1202,7 +1202,7 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
             /* Layout verification failed transiently on a matched GA10x target;
              * avoid growing BAR1 into bridge window space that VF BARs may need. */
         } else if (skip_rebar) {
-#if !defined(NV_RS_PCI_HOST_FIXTURE)
+#if !defined(NV_RS_PCI_HOST_FIXTURE) || defined(NV_RS_PCI_TEST_SRIOV)
             const int bar1 = nv_rs_pci_bar_index(pdev, 1);
             const int bar3 = nv_rs_pci_bar_index(pdev, 2);
             const int target_bar1_size = 8; /* 256 MiB (1 MiB << 8) */
@@ -1243,6 +1243,13 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
                 if (vf_bars_assigned) {
                     dev_info(&pdev->dev,
                              "nvidia_rs: SR-IOV VF BARs already assigned; keeping firmware BAR1 size\n");
+                } else if (reveal_target <= 0) {
+                    /* Stock 580.178.04 nv_resize_pcie_bars() never makes BAR1 smaller than the
+                     * firmware did. Only a GA10x PF opted in through sriov_bdfs, whose SR-IOV
+                     * capability is hidden until then, trades BAR1 for VF BAR space
+                     * (stock divergence SD-3860). */
+                    dev_info(&pdev->dev,
+                             "nvidia_rs: SR-IOV VF BARs not all assigned; keeping firmware BAR1 size\n");
                 } else if (had_bar1 &&
                     old_size > target_bar1_size &&
                     target_supported &&
