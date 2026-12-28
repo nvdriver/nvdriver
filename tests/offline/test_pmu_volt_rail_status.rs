@@ -197,7 +197,7 @@ impl RegisterIo for Reg {
             }
         }
         self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
-        if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
+        if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1 | nv_rs_core::gpu::registers::PCFG_BASE) {
             return Reg::read32(self, offset);
         }
         self.fan_reads += 1;
@@ -6071,6 +6071,7 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             // Close to the limit: the power governor raises nothing, so the retune comes first.
             io.copy_out_power = vec![(0, 295_000)];
             seconds(io, &mut run, 1);
+            io.registers.gpc_writes.clear();
             match rail {
                 Some(uv) => {
                     io.set_synced_uv(uv);
@@ -6086,15 +6087,15 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             // step holds nothing back. A retune can come for another reason, for example after a failed clock write.
             let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
             assert_eq!((run.p0_state.boost_dirty, io.registers.gpc_ndiv(), max), (false, 180, 190), "{case}");
+            let retune_start = if rail.is_none() { io.registers.gpc_writes.len() } else { 0 };
             run.p0_state.boost_dirty = true;
-            io.registers.gpc_writes.clear();
             while run.p0_state.boost_dirty {
                 tick_once(io, &mut run);
             }
             // The retune went down to the capped clock and replaced the saved ceiling. The power step of the same tick
             // measures the rail and goes up again, within the power ceiling of the hot spell. The target is kept.
             let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
-            assert!(io.registers.gpc_writes.iter().any(|w| w.0 <= 172), "{case}");
+            assert!(io.registers.gpc_writes[retune_start..].iter().any(|w| w.0 <= 172), "{case}");
             assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
             io.copy_out_power = vec![(0, 100_000)];
             if silent_s != 0 {
