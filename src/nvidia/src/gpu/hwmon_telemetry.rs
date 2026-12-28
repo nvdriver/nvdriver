@@ -1081,7 +1081,9 @@ pub fn mirror_control_reply_with_rails(
                 return true;
             }
         }
-        CMD_VOLT_RAILS_GET_STATUS => {
+        // GET_STATUS can select any subset of rails. Only GET_INFO identifies
+        // which rail supplies in0_input, just as in the polling path.
+        CMD_VOLT_RAILS_GET_STATUS if primary_volt_rail.is_some() => {
             if let Some(mv) = decode_volt_rails_status_mv(params, primary_volt_rail) {
                 out.volt_mv = mv;
                 out.valid_mask |= VALID_VOLT;
@@ -1794,24 +1796,39 @@ mod tests {
         let mut info = vec![0u8; LEN_VOLT_RAILS_GET_INFO];
         wr32(&mut info, 0x00, 0xff);
         wr32(&mut info, 0x04, 0b11);
-        info[0x3f + 0x44] = VOLT_RAIL_DOMAIN_LOGIC;
-        assert_eq!(parse_volt_rails_info(&info), Some((0b11, 1)));
-
         let mut st = vec![0u8; LEN_VOLT_RAILS_GET_STATUS];
         assert!(encode_volt_rails_status_req(&mut st, 0b11));
+        wr32(&mut st, 0x24, 700_000);
         wr32(&mut st, 0x24 + 0x64, 670_000);
-        assert_eq!(decode_volt_rails_status_mv(&st, Some(1)), Some(670));
 
-        let mut sample = HwmonSample::default();
-        assert!(mirror_control_reply_with_volt(
+        // Before GET_INFO, the first selected rail is readable but its domain is unknown.
+        assert_eq!(decode_volt_rails_status_mv(&st, None), Some(700));
+        let before = HwmonSample::default().with_pstate(8);
+        let mut sample = before;
+        assert!(!mirror_control_reply_with_volt(
             CMD_VOLT_RAILS_GET_STATUS,
             &st,
             Some(0),
-            Some(1),
+            None,
             &mut sample,
         ));
-        assert_eq!(sample.volt_mv, 670);
-        assert_ne!(sample.valid_mask & VALID_VOLT, 0);
+        assert_eq!(sample, before);
+
+        // GET_INFO prefers the logic rail, falling back to its lowest rail if unlabelled.
+        for (domain, expected_idx, mv) in [(VOLT_RAIL_DOMAIN_LOGIC, 1, 670), (0, 0, 700)] {
+            info[0x3f + 0x44] = domain;
+            let (mask, primary) = parse_volt_rails_info(&info).unwrap();
+            assert_eq!((mask, primary), (0b11, expected_idx));
+            assert_eq!(decode_volt_rails_status_mv(&st, Some(primary)), Some(mv));
+            assert!(mirror_control_reply_with_volt(
+                CMD_VOLT_RAILS_GET_STATUS,
+                &st,
+                Some(0),
+                Some(primary),
+                &mut sample,
+            ));
+            assert_eq!(sample, before.with_volt_uv(mv * 1000));
+        }
 
         // Out-of-range / zero voltage is rejected safely.
         wr32(&mut st, 0x24 + 0x64, 0);
