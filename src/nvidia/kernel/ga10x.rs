@@ -3389,22 +3389,17 @@ impl Ga10xGpu {
             }
         }
         if self.hwmon_disc.pwr_mon_state == ht::PROBE_PENDING {
+            let bindings = self.hwmon_pwr_rails;
             match self.scratch_subdev_control_status(
                 ht::CMD_PMGR_PWR_MONITOR_GET_INFO,
                 ht::LEN_PMGR_PWR_MONITOR_GET_INFO,
                 |_| {},
             ) {
                 Ok(rsp) => {
-                    let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(rsp);
-                    let mask = ht::parse_pwr_monitor_info(rsp);
-                    self.record_hwmon_pwr_rails(rails);
-                    if let Some(mask) = mask {
-                        self.hwmon_pwr_mask = mask;
-                        self.hwmon_disc.pwr_mon_state = ht::PROBE_READY;
-                    } else {
-                        self.hwmon_disc.pwr_mon_state = ht::PROBE_UNSUPPORTED;
+                    if let Some((mask, rails)) = bindings.rediscovered(rsp) {
+                        self.record_hwmon_pwr_rails(mask, rails);
+                        progress = true;
                     }
-                    progress = true;
                 }
                 Err(SubdevCtrlErr::RmPermanent) => {
                     self.hwmon_disc.pwr_mon_state = ht::PROBE_UNSUPPORTED;
@@ -3649,15 +3644,26 @@ impl Ga10xGpu {
             .then_some(self.hwmon_volt_rail_idx)
     }
 
-    /// Records PMGR electrical rail channel indices discovered from `0x2080_a612`.
-    /// Immutable once populated for this runtime so partial NVML queries cannot shift slot semantics.
+    /// The original bindings are needed even while I2C or module settings suppress publication.
+    pub(crate) fn hwmon_pwr_bindings(&self) -> nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap {
+        self.hwmon_pwr_rails
+    }
+
+    /// Keep the board poll mask and the confirmed shunts from the same GET_INFO.
+    /// Summation-only boards still supply total power.
     pub(crate) fn record_hwmon_pwr_rails(
         &mut self,
+        mask: u32,
         map: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
     ) {
-        if self.hwmon_pwr_rails.is_empty() && !map.is_empty() {
-            self.hwmon_pwr_rails = map;
-        }
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        self.hwmon_pwr_rails = map;
+        self.hwmon_pwr_mask = mask;
+        self.hwmon_disc.pwr_mon_state = if mask == 0 {
+            ht::PROBE_UNSUPPORTED
+        } else {
+            ht::PROBE_READY
+        };
     }
 
     /// True when this board is eligible for dedicated `NV40_I2C` 12V-2x6 pin probing under `mode`.
@@ -8401,6 +8407,73 @@ mod tests {
         PM_QUARANTINE_PERMANENT,
     };
 
+    fn settled_hwmon_discovery() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        ht::HwmonDiscovery {
+            temp_max_state: ht::PROBE_UNSUPPORTED,
+            temp_crit_state: ht::PROBE_UNSUPPORTED,
+            therm_pol_state: ht::PROBE_UNSUPPORTED,
+            ..pending_thermal_limits()
+        }
+    }
+
+    #[test]
+    fn hwmon_pmgr_rediscovery_keeps_surviving_shunts_in_place() {
+        use nv_rs_core::gpu::{hwmon_12vhpwr as p12, hwmon_telemetry as ht};
+        use nv_rs_core::rmapi::nvml_ctrl;
+
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut info = std::vec![0; h + ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+        assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info[h..]).0, 0);
+        let mut status = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        assert_eq!(
+            nvml_ctrl::pmgr_pwr_monitor_status_with_mw(39_500, &mut status).0,
+            0
+        );
+        // Leave the old status tuples readable. First channel 0 becomes a
+        // summation, then only the original summation (7) is selected.
+        let mut changed = info.clone();
+        changed[h + 0x1c] = 1;
+        let mut total = info.clone();
+        fw::wr32(&mut total, h + 8, 0x80).unwrap();
+        let mut board = std::vec![0; h];
+        board.extend_from_slice(&status);
+        fw::wr32(&mut board, h + 4, 0x80).unwrap();
+        let replies =
+            [&info, &changed, &total, &board].map(|r| (function::GSP_RM_CONTROL, r.as_slice()));
+        // The clock RPC after the board power poll times out in the fixture.
+        let _regs = crate::ga10x_objects::tests::TestGspRegsGuard::enable();
+        ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = settled_hwmon_discovery();
+                for (mask, slots) in [(0x83, 3), (0x83, 2), (0x80, 0)] {
+                    g.hwmon_disc.pwr_mon_state = ht::PROBE_PENDING;
+                    assert!(g.probe_hwmon_static());
+                    assert_eq!(g.hwmon_pwr_mask, mask);
+                    assert_eq!(g.hwmon_disc.pwr_mon_state, ht::PROBE_READY);
+                    let snap = p12::decode_pwr_monitor_rail_status(&status, &g.hwmon_pwr_rails);
+                    assert_eq!(snap.valid_mask, slots);
+                    if slots != 0 {
+                        assert_eq!(snap.curr_ma[1], 49_096);
+                    }
+                }
+                let mut sample = ht::HwmonSample::default();
+                g.poll_hwmon_live(&mut sample);
+                assert_eq!(sample.valid_mask, ht::VALID_POWER);
+                assert_eq!(sample.power_uw, 39_500_000);
+            });
+            // Three GET_INFO requests each take three command pages.
+            let req = gsp.test_cmdq_payload(9, h + 8);
+            assert_eq!(
+                fw::rd32(&req, 8).unwrap(),
+                ht::CMD_PMGR_PWR_MONITOR_GET_STATUS
+            );
+            assert_eq!(fw::rd32(&req, h + 4).unwrap(), 0x80);
+        });
+    }
+
     fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         ht::HwmonDiscovery {
@@ -8507,11 +8580,9 @@ mod tests {
             let id = 0x0007_0a02;
             with_test_control_gpu(id, gsp, || {
                 let g = get(id).unwrap();
-                g.hwmon_disc = pending_thermal_limits();
+                g.hwmon_disc = settled_hwmon_discovery();
                 g.hwmon_disc.temp_max_state = ht::PROBE_READY;
                 g.hwmon_temp_max_mc = 89_000;
-                g.hwmon_disc.temp_crit_state = ht::PROBE_UNSUPPORTED;
-                g.hwmon_disc.therm_pol_state = ht::PROBE_UNSUPPORTED;
                 g.record_hwmon_therm_map(ht::ThermalChannelMap {
                     gpu_edge: Some(0),
                     ..Default::default()

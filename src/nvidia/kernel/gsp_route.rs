@@ -5374,8 +5374,9 @@ pub(crate) fn pre_for_file(
                 g.record_hwmon_volt_rail(mask, idx);
             }
         } else if cmd == ht::CMD_PMGR_PWR_MONITOR_GET_INFO {
-            let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(params);
-            g.record_hwmon_pwr_rails(rails);
+            if let Some((mask, rails)) = g.hwmon_pwr_bindings().rediscovered(params) {
+                g.record_hwmon_pwr_rails(mask, rails);
+            }
         }
         let mut sample = ht::HwmonSample::default();
         if ht::mirror_control_reply_with_rails(
@@ -5581,6 +5582,7 @@ fn forward_r620_resized_gsp(
     // maps it needs first (a 853a/a612 map recorded by the previous call is already in place).
     let mirror_therm_map = g.hwmon_therm_map();
     let mirror_volt_rail = g.primary_hwmon_volt_rail();
+    let pwr_bindings = g.hwmon_pwr_bindings();
     let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
     // 580 GSP-RM has no byte for it in its `0x2080_9029` answer; 620 GSP-RM sets it per chip.
     let clk_client_path = g.boot_id().clk_client_vf_offsets();
@@ -5601,8 +5603,7 @@ fn forward_r620_resized_gsp(
     let st = match fw::route_control_reply(r) {
         Some(Ok(v580)) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
-                r620_pwr_rails =
-                    Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
+                r620_pwr_rails = pwr_bindings.rediscovered(v580);
             } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
                 && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
             {
@@ -5663,8 +5664,8 @@ fn forward_r620_resized_gsp(
             ST_NOT_SUPPORTED
         }
     };
-    if let Some(rails) = r620_pwr_rails {
-        g.record_hwmon_pwr_rails(rails);
+    if let Some((mask, rails)) = r620_pwr_rails {
+        g.record_hwmon_pwr_rails(mask, rails);
     }
     if let Some(map) = r620_therm_map {
         if !map.is_empty() {
@@ -16094,6 +16095,70 @@ mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    #[test]
+    fn hwmon_pmgr_mirror_revalidates_rail_identity() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::rmapi::r620_translate as r620;
+        let (gpu, owner, client, subdev) = (0x0007_0a05, 0x7795, 0xc1e0_0f06, 0x2080_0f06);
+        let cmd = ht::CMD_PMGR_PWR_MONITOR_GET_INFO;
+        // Only +8 selects channels in GET_INFO, even with a populated +4
+        // word. After an empty reply, reject a different rail at the same index.
+        let cases = [
+            (1, 0xf503, true),
+            (0, 0xf503, false),
+            (1, 0xff03, false),
+            (1, 0xf503, true),
+        ];
+        let replies = cases.map(|(mask, descriptor, _)| {
+            let mut info = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+            wr(&mut info, 4, 1);
+            wr(&mut info, 8, mask);
+            wr(&mut info, 0x1c, descriptor);
+            control_reply(cmd, 0, &info)
+        });
+        let rpcs = replies
+            .each_ref()
+            .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        for size in [
+            ht::LEN_PMGR_PWR_MONITOR_GET_INFO,
+            r620::SIZE_620_PMGR_PWR_MONITOR_INFO,
+        ] {
+            crate::ga10x_gsp::with_test_rm_replies(&rpcs, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            ..EMPTY
+                        }));
+                    }
+                    let mut node = Node::new();
+                    for (mask, descriptor, confirmed) in cases {
+                        let mut info = std::vec![0; size];
+                        let result = control_through_pre(
+                            &mut node,
+                            (client, owner),
+                            subdev,
+                            cmd,
+                            &mut info,
+                            &mut [],
+                        );
+                        assert_eq!(result, (Some(0), 0));
+                        assert_eq!((rd(&info, 8), rd(&info, 0x1c)), (mask, descriptor));
+                        let rails = ga10x::get(gpu).unwrap().hwmon_pwr_bindings();
+                        assert_eq!(!rails.is_empty(), confirmed, "size {size}, mask {mask}");
+                        assert_eq!(rails.rediscovered(&info[..0x20]), None);
+                    }
+                    drop_client(gpu, client);
+                });
+            });
+        }
+    }
 
     #[test]
     fn mirrored_thermal_events_keep_millidegrees_and_validate_limits() {

@@ -552,12 +552,7 @@ pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32,
 /// `NV2080_CTRL_PMGR_PWR_MONITOR_GET_INFO_PARAMS`: `channelMask` is at `+0x08`
 /// (`super.objMask` after the 8-byte header).
 pub fn parse_pwr_monitor_info(buf: &[u8]) -> Option<u32> {
-    let mask8 = rd32(buf, 0x08).unwrap_or(0);
-    if mask8 != 0 {
-        return Some(mask8);
-    }
-    let mask4 = rd32(buf, 0x04).unwrap_or(0);
-    (mask4 != 0).then_some(mask4)
+    rd32(buf, 0x08).filter(|&mask| mask != 0)
 }
 
 /// Encodes a `0x2080_a613` (`PMGR_PWR_MONITOR_GET_STATUS`) request.
