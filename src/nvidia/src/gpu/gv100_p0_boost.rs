@@ -721,13 +721,15 @@ pub struct SavedP0State {
     pub fabric_cap: u16,
     /// A thermal step left one of the four clocks behind, so XBAR, NVD and SYS may not match the GPC clock.
     pub fabric_pending: bool,
+    /// The explicit limit left a reduction pending. A stable tick can only lower followers.
+    pub fabric_retry_lower_only: bool,
 }
 
 impl SavedP0State {
     /// Returns a copy of `self` preserving the untouched pre-first-write teardown baseline
     /// (`vid_pwm0`, `vid_pwm1`, `ldiv0`, `ldiv1`, `orig_ndiv`) captured in `baseline`, while
     /// keeping `self`'s newly boosted live tracking fields (`max_gpc_ndiv`, `cur_gpc_ndiv`,
-    /// `cur_vid_duty`, `tier`, `fabric_cap`, `fabric_pending`).
+    /// `cur_vid_duty`, `tier` and the fabric limit and retry fields).
     #[inline]
     pub const fn with_baseline(self, baseline: Self) -> Self {
         Self {
@@ -751,6 +753,7 @@ impl SavedP0State {
     pub fn sync_after_failed_boost<R: RegisterIo>(&mut self, regs: &mut R) {
         self.cur_vid_duty = VID_DUTY_UNKNOWN;
         self.fabric_pending = true;
+        self.fabric_retry_lower_only = false;
         if let Some(live) = read_gv100_gpc_nafll_ndiv(regs) {
             if (MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV).contains(&live) {
                 self.cur_gpc_ndiv = live;
@@ -810,6 +813,7 @@ pub fn snapshot_gv100_p0_baseline<R: RegisterIo>(regs: &mut R) -> Option<SavedP0
         tier: ThermalTier::Full,
         fabric_cap: u16::MAX,
         fabric_pending: false,
+        fabric_retry_lower_only: false,
     })
 }
 
@@ -1022,6 +1026,15 @@ fn fabric_ndiv_for_gpc(gpc_ndiv: u16, fabric_cap: u16) -> [u16; 3] {
     let [xbar, nvd, sys, _] =
         BoardClockCal::P0_FABRIC.scale_fabric_from_master_mhz(gpc_ndiv, master_mhz, u16::MAX);
     [xbar, nvd, sys].map(|ndiv| ndiv.max(MIN_SAFE_GPC_NDIV).min(fabric_cap))
+}
+
+/// Whether the explicit limit can require a reduction beyond the GPC-derived targets.
+fn fabric_cap_requires_reduction(gpc: u16, cap: u16, live: [u16; 3]) -> bool {
+    cap != u16::MAX
+        && fabric_ndiv_for_gpc(gpc, u16::MAX)
+            .into_iter()
+            .zip(live)
+            .any(|(target, current)| target.min(current) > cap)
 }
 
 /// P0 targets in [`NAFLLS`] order on a rail that allows `rail_cap`.
@@ -1358,6 +1371,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         tier: ThermalTier::Full,
         fabric_cap,
         fabric_pending: false,
+        fabric_retry_lower_only: false,
     };
 
     // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks above boot.
@@ -1583,12 +1597,8 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         // A lower live request alone does not schedule a thermal raise.
         return None;
     }
-    if !tier_changed
-        && live == next_ndiv
-        && state.cur_gpc_ndiv == next_ndiv
-        && skip_pwm
-        && !state.fabric_pending
-    {
+    let at_target = live == next_ndiv && state.cur_gpc_ndiv == next_ndiv;
+    if !tier_changed && at_target && skip_pwm && !state.fabric_pending {
         return None;
     }
 
@@ -1596,6 +1606,9 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         // A bad or unlocked follower does not stop the GPC descent.
         let followed = lower_fabric(regs, next_ndiv, state.fabric_cap, &mut delay_us);
         state.fabric_pending = true;
+        // SD-200: a tighter limit can fail after the ordinary descent would have completed.
+        state.fabric_retry_lower_only =
+            !followed && fabric_cap_requires_reduction(next_ndiv, state.fabric_cap, [u16::MAX; 3]);
         if live < next_ndiv || !ramp_single_gpc(regs, live, next_ndiv, &mut delay_us) {
             refresh_thermal_gpc(regs, state, next_ndiv, live);
             return None;
@@ -1605,9 +1618,15 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         if !skip_pwm {
             lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
         }
-    } else if !skip_pwm && live == next_ndiv && state.cur_gpc_ndiv == next_ndiv {
-        lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
-        lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
+    } else if at_target && (!skip_pwm || state.fabric_retry_lower_only) {
+        let followed = lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
+        if state.fabric_retry_lower_only {
+            state.fabric_pending = !followed;
+            state.fabric_retry_lower_only = !followed;
+        }
+        if !skip_pwm {
+            lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
+        }
     } else {
         if !skip_pwm {
             lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
@@ -1644,9 +1663,12 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             [xbar, nvd, sys, next_ndiv],
             &mut delay_us,
         ) {
+            state.fabric_retry_lower_only =
+                fabric_cap_requires_reduction(next_ndiv, state.fabric_cap, [x, n, s]);
             return None;
         }
         state.fabric_pending = false;
+        state.fabric_retry_lower_only = false;
     }
     state.tier = next_tier;
     (tier_changed || live != next_ndiv).then_some((temp_c, ndiv_to_khz(next_ndiv)))
@@ -4243,6 +4265,99 @@ mod tests {
                 return Err(NvStatus(0x40));
             }
             self.0.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn capped_reduction_retries_leave_undershot_followers_alone() {
+        struct Readback {
+            io: Written,
+            reads_until_fault: usize,
+        }
+        impl RegisterIo for Readback {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ && self.reads_until_fault != 0 {
+                    self.reads_until_fault -= 1;
+                    if self.reads_until_fault == 0 {
+                        return Ok((141 << 4) | NAFLL_SW_OVERRIDE_NDIV);
+                    }
+                }
+                self.io.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.io.write32(offset, value)
+            }
+        }
+
+        let xbar = NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ;
+        let nvd = NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ;
+        let (_, duty) = pwm_for(750_000);
+        // Independent faults on hot descent, a cap-only reduction on cool recovery, and a success control.
+        for (cool, refuse, inconsistent, start) in [
+            (false, true, false, 141),
+            (false, false, true, 139),
+            (true, true, false, 163),
+            (false, false, false, 141),
+        ] {
+            for pwm1 in [duty | VID_PWM_TRIGGER, duty] {
+                let mut io = Readback {
+                    io: Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0),
+                    reads_until_fault: 0,
+                };
+                let P0BoostStatus::Boosted { mut saved, .. } =
+                    boost_gv100_p0_capped(&mut io, 172, 140, false, |_| {})
+                else {
+                    panic!("expected capped boost");
+                };
+                let mut tick = |io: &mut Readback| {
+                    thermal_tick_gv100_p0_on_rail(io, &mut saved, false, None, false, |_| {});
+                    (saved.cur_gpc_ndiv, saved.fabric_pending)
+                };
+                io.io.0.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+                if cool {
+                    assert_eq!(tick(&mut io), (160, false));
+                    io.io.0.regs.insert(THERM_TEMP_C, 50);
+                }
+                io.io
+                    .0
+                    .regs
+                    .insert(xbar, (start << 4) | NAFLL_SW_OVERRIDE_NDIV);
+                io.io.2 = if refuse { xbar } else { 0 };
+                io.reads_until_fault = if inconsistent { 2 } else { 0 };
+                let gpc = if cool { 172 } else { 160 };
+                assert_eq!(tick(&mut io), (gpc, refuse || inconsistent));
+                assert_eq!(io.reads_until_fault, 0);
+
+                io.io
+                    .0
+                    .regs
+                    .insert(nvd, (139 << 4) | NAFLL_SW_OVERRIDE_NDIV);
+                io.io.0.regs.insert(VID0_PWM_1, pwm1);
+                if refuse {
+                    io.io.1.clear();
+                    assert_eq!(tick(&mut io), (gpc, true));
+                    assert!(io.io.1.iter().all(|&(reg, _)| reg == xbar));
+                }
+                io.io.2 = 0;
+                io.io.1.clear();
+                assert_eq!(tick(&mut io), (gpc, false));
+                assert_eq!(
+                    requested(&mut io.io.0),
+                    [if inconsistent { 139 } else { 140 }, 139, 140, gpc.into()]
+                );
+                assert_eq!(io.io.0.regs[&VID0_PWM_1], pwm1);
+                let writes = if refuse {
+                    if cool {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    0
+                };
+                assert_eq!(io.io.1.len(), writes);
+                assert!(io.io.1.iter().all(|&(reg, _)| reg == xbar));
+            }
         }
     }
 

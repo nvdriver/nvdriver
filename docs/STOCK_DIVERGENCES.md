@@ -584,7 +584,8 @@ Existing entries keep their original numbers.
   constants made for V100-SXM2 boards, not from the curve of the card. While the PMU has not confirmed the voltage, the
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
   the PMU confirms the voltage. The open-loop thermal targets also honor an explicit fabric limit while it is in
-  effect. A hot descent can still complete with followers below their targets.
+  effect. A retry of a reduction required by that limit only lowers followers. A hot descent can complete with
+  followers below their targets.
   With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
   once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
   lowers the GPC without it or its own lock. Ramp steps check the request before and after each write. A failed descent

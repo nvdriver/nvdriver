@@ -4685,6 +4685,7 @@ mod pm_tests {
             fabric_cap: u16::MAX,
             tier: nv_rs_core::gpu::gv100_p0_boost::ThermalTier::Full,
             fabric_pending: false,
+            fabric_retry_lower_only: false,
         };
         let saved_p0_b = nv_rs_core::gpu::gv100_p0_boost::SavedP0State {
             vid_pwm1: 0x48,
