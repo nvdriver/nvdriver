@@ -483,6 +483,8 @@ struct nv_rs_pci {
 struct nv_rs_gpu_owner {
     struct nv_rs_pci *lease;
     int gpu_state_token;
+    bool display_pending;
+    unsigned int display_attempts;
 };
 
 struct bus_type pci_bus_type = { .name = "pci" };
@@ -618,6 +620,7 @@ struct mock_state {
 
     /* RMAPI / modeset mocks */
     int modeset_suspend_calls;
+    u32 preserve_session;
     int modeset_resume_calls;
     int revoke_userd_calls;
     bool revoke_userd_last_lost;
@@ -982,8 +985,29 @@ int nv_rs_platform_driver_register(void) { return 0; }
 void nv_rs_platform_driver_unregister(void) {}
 bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced) { (void)gpu_id; (void)quiesced; return true; }
 bool nv_rs_modeset_unregister_gpu(u32 gpu_id) { (void)gpu_id; return true; }
-void nv_rs_modeset_notify_suspend(u32 gpu_id) { (void)gpu_id; M.modeset_suspend_calls++; }
-void nv_rs_modeset_notify_resume(u32 gpu_id) { (void)gpu_id; M.modeset_resume_calls++; }
+bool nv_rs_gpu_owner_display_resume_pending(struct nv_rs_gpu_owner *owner)
+{
+    return owner && owner->display_pending;
+}
+void nv_rs_gpu_owner_set_display_resume_pending(struct nv_rs_gpu_owner *owner, bool pending)
+{
+    if (owner) owner->display_pending = pending;
+}
+unsigned int nv_rs_gpu_owner_display_resume_attempts(struct nv_rs_gpu_owner *owner)
+{
+    return owner ? owner->display_attempts : 0;
+}
+void nv_rs_gpu_owner_set_display_resume_attempts(struct nv_rs_gpu_owner *owner, unsigned int attempts)
+{
+    if (owner) owner->display_attempts = attempts;
+}
+void nv_rs_modeset_notify_suspend(u32 gpu_id, u32 preserve_session)
+{
+    (void)gpu_id;
+    M.preserve_session = preserve_session;
+    M.modeset_suspend_calls++;
+}
+int nv_rs_modeset_notify_resume(u32 gpu_id) { (void)gpu_id; M.modeset_resume_calls++; return 0; }
 bool nv_rs_has_retained(struct device *dev) { (void)dev; return false; }
 unsigned int nv_rs_free_retained(struct device *dev) { (void)dev; return 0; }
 bool nv_rs_uvm_gpu_in_use(unsigned int gpu_id) { (void)gpu_id; return M.uvm_in_use; }
@@ -1220,7 +1244,7 @@ static void test_system_suspend_resume_and_errors(void)
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->suspend(&pdev.dev) == 0);
     assert(M.pci_pm_err_flush_calls == 1);
-    assert(M.modeset_suspend_calls == 1);
+    assert(M.modeset_suspend_calls == 1 && M.preserve_session == 0);
     assert(M.revoke_userd_calls == 1 && M.revoke_userd_last_lost == false);
     assert(M.runtime_stop_calls == 1);
     assert(M.suspend_cleanup_calls == 1);
@@ -1256,6 +1280,7 @@ static void test_system_suspend_resume_and_errors(void)
     M.verify_alive_ret = -EIO;
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->suspend(&pdev.dev) == 0);
+    assert(M.modeset_suspend_calls == 1 && M.preserve_session == 1);
     assert(M.revoke_userd_calls == 1 && M.revoke_userd_last_lost == true);
     assert(M.pci_revoke_calls == 1 && M.lease_obj.suspend_dma_revoked == true);
     assert(M.teardown_skipped_calls == 1);

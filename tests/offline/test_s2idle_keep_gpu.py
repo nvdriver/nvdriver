@@ -77,9 +77,25 @@ static bool nv_rs_uvm_gpu_in_use(u32 id) { assert(id == 0x100 && (gate_closed ||
 static int nv_rs_gpu_pm_verify_alive(void *g) { (void)g; assert(!stopped); return lost ? -EIO : 0; }
 static bool nv_rs_ga10x_gsp_alive(u32 id) { assert(id == 0x100); return !stopped; }
 #define NV_RS_PM_QUARANTINE_NONE 0
-static bool asleep; static int save_result, d3_error, power_error, restore_error, displays;
-static void nv_rs_modeset_notify_suspend(u32 id) { (void)id; --displays; }
-static void nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; }
+static bool asleep; static int save_result, d3_error, power_error, restore_error, displays, display_resume_result;
+static void nv_rs_modeset_notify_suspend(u32 id, u32 preserve) { (void)id; (void)preserve; --displays; }
+static int nv_rs_modeset_notify_resume(u32 id) { (void)id; ++displays; return display_resume_result; }
+static bool pending, runtime_off, runtime_suspended;
+static unsigned retry_attempts, reconciled;
+#define nv_rs_gpu_owner_display_resume_pending(o) ((void)(o), pending)
+#define nv_rs_gpu_owner_display_resume_attempts(o) ((void)(o), retry_attempts)
+#define nv_rs_gpu_owner_set_display_resume_pending(o, v) ((void)(o), pending = (v))
+#define nv_rs_gpu_owner_set_display_resume_attempts(o, v) ((void)(o), retry_attempts = (v))
+#define nv_rs_gpu_pm_is_runtime_suspended(g) ((void)(g), runtime_suspended)
+#define device_lock(d) ((void)(d))
+#define device_unlock(d) ((void)(d))
+#define pm_runtime_disable(d) ((void)(d), runtime_off = true)
+#define pm_runtime_enable(d) ((void)(d), runtime_off = false)
+#define pm_runtime_set_active(d) ((void)(d), assert(runtime_off), ++reconciled)
+struct work_struct { int unused; };
+#define DECLARE_DELAYED_WORK(name, fn) int name
+static struct device *retry_dev;
+#define driver_for_each_device(driver, start, arg, fn) fn(retry_dev, arg)
 static bool saved_for_hibernation, nv_rs_pm_image_made; static int reserved;
 static void nv_rs_ga10x_sleep_reserve(u32 id, bool reserve) { (void)id; reserved = reserve; }
 static bool outgrown; static bool nv_rs_ga10x_sleep_outgrown(u32 id) { (void)id; return outgrown; }
@@ -145,7 +161,8 @@ static int nv_rs_pm_do_resume(struct device *d) { (void)d; assert(gate_closed); 
 MAIN = r"""
 static void reset(void) {
     s2idle_keep_gpu = 1; active = in_use = bound = true; supplied = 1; suspended = lost = stopped = false;
-    sleep_save_vram = 0; asleep = false; save_result = d3_error = power_error = restore_error = displays = 0;
+    pending = runtime_suspended = false; retry_attempts = reconciled = 0;
+    sleep_save_vram = 0; asleep = false; save_result = d3_error = power_error = restore_error = displays = display_resume_result = 0;
     late_save = kept = channels_off = mappings_away = gone = false;
     pm_suspend_target_state = PM_SUSPEND_TO_IDLE; saves = save_error = teardowns = resumes = slept = 0;
     gate_error = 0; gate_closed = false; gate_timeouts = nv_rs_pm_gate_timeouts; boosts_paused = false; boost_calls = 0;
@@ -271,6 +288,24 @@ int main(void) {
     assert(nv_rs_pmops_suspend_noirq(&pdev.dev) == 0 && saves == 0);
     assert(nv_rs_pmops_resume_noirq(&pdev.dev) == 0 && pdev.state_saved);
     assert(nv_rs_pmops_resume(&pdev.dev) == 0 && !asleep && teardowns == 0 && resumes == 0 && displays == 0 && !gate_closed);
+    /* the GPU state returns, but the display session does not: fail with the gate still closed */
+    reset(); sleep_save_vram = true; supplied = 0; display_resume_result = -EIO;
+    assert(nv_rs_pmops_suspend(&pdev.dev) == 0 && asleep && gate_closed);
+    assert(nv_rs_pmops_resume(&pdev.dev) == -EIO && !asleep && gate_closed && displays == 0);
+    /* The worker must defer while runtime suspended, then retry a failed
+     * session and reconcile PM only after a successful recovery. */
+    retry_dev = &pdev.dev;
+    assert(pending && !retry_attempts);
+    runtime_suspended = true;
+    nv_rs_pm_display_retry_fn(NULL);
+    assert(pending && !retry_attempts && !runtime_off && !reconciled);
+    runtime_suspended = false;
+    queued = 0;
+    nv_rs_pm_display_retry_fn(NULL);
+    assert(pending && retry_attempts == 1 && queued == 1 && !runtime_off && !reconciled);
+    display_resume_result = 0;
+    nv_rs_pm_display_retry_fn(NULL);
+    assert(!pending && !retry_attempts && !runtime_off && reconciled == 1);
     /* not without a program, and not when the save fails */
     TORN_DOWN((sleep_save_vram = 1, supplied = 0, in_use = false));
     TORN_DOWN((sleep_save_vram = 1, supplied = 0, save_result = -EIO));
@@ -444,9 +479,204 @@ int main(void) {
 
 
 class S2idleKeepGpu(unittest.TestCase):
+    def test_failed_head_replay(self) -> None:
+        source = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
+        start = source.index("static int nv_rs_drm_replay(")
+        replay = source[start:source.index("\n}", source.index("static int nv_rs_drm_cb_gpu_resume(", start)) + 2]
+        start = source.index("if (crtc_state && crtc_state->active &&\n\t    READ_ONCE(nv_dev->replay_state)")
+        report = source[start:source.index(";", start) + 1]
+        fixture = r"""
+#define EDEADLK 35
+struct drm_modeset_acquire_ctx { int unused; };
+struct drm_crtc { int unused; };
+struct drm_crtc_state { bool active, mode_changed; };
+typedef struct {
+    struct drm_modeset_acquire_ctx *acquire_ctx;
+    bool allow_modeset;
+} nv_rs_drm_atomic_state_t;
+static nv_rs_drm_atomic_state_t transaction;
+static struct drm_crtc_state head = { .active = true };
+static struct drm_device {
+    nv_rs_drm_atomic_state_t *replay_state;
+    int replay_error;
+    bool replay_on_resume;
+} device = { .replay_on_resume = true };
+static int failure, notifications;
+#define to_nv_drm_dev(d) (d)
+#define nv_rs_drm_get_modeset_dev(id) (&device)
+#define drm_dev_enter(d, i) (*(i) = 0, true)
+#define drm_dev_exit(i) ((void)(i))
+#define drm_dev_put(d) ((void)(d))
+#define drm_kms_helper_poll_enable(d) ((void)(d))
+#define drm_kms_helper_hotplug_event(d) (++notifications)
+#define drm_modeset_acquire_init(...) ((void)0)
+#define drm_modeset_lock_all_ctx(...) 0
+#define drm_modeset_backoff(...) ((void)0)
+#define drm_modeset_drop_locks(...) ((void)0)
+#define drm_modeset_acquire_fini(...) ((void)0)
+#define drm_atomic_helper_duplicate_state(...) (&transaction)
+#define drm_atomic_state_put(...) ((void)0)
+#define IS_ERR(s) false
+#define PTR_ERR(s) (-EIO)
+#define for_each_new_crtc_in_state(s, c, cs, i) \
+    for ((c) = NULL, (cs) = &head, (i) = 0; (i) < 1; ++(i))
+static void flush(nv_rs_drm_atomic_state_t *state, int commit_rc)
+{
+    struct drm_device *nv_dev = &device;
+    struct drm_crtc_state *crtc_state = &head;
+    bool kms = true;
+""" + report + r"""
+}
+static int drm_atomic_commit(nv_rs_drm_atomic_state_t *state)
+{
+    assert(head.mode_changed);
+    flush(state, failure);
+    flush(state, 0);
+    return 0;
+}
+"""
+        main = r"""
+int main(void)
+{
+    failure = -EIO;
+    assert(nv_rs_drm_cb_gpu_resume(1) == -EIO);
+    assert(device.replay_on_resume && !notifications && !device.replay_state);
+    failure = 0;
+    assert(nv_rs_drm_cb_gpu_resume(1) == 0);
+    assert(!device.replay_on_resume && notifications == 1);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory, "test")
+            source_file = program.with_suffix(".c")
+            source_file.write_text(PRELUDE.split("struct kernel_param")[0] + fixture + replay + main)
+            subprocess.run([*cc_cmd(), "-std=c2x", str(source_file), "-o", str(program)], check=True)
+            run_probe(program, "failed_head_replay")
+
+    def test_deep_resume_rebind(self) -> None:
+        source = (ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c").read_text()
+        rebind = source[source.index("static int kms_rebind_vram_entry("):
+                        source.index("static int kms_rebind_sysmem_entry(")]
+        resume = source[source.index("static bool kms_pm_resume_session_ready("):
+                        source.index("static void kms_pm_suspend_gpu(", source.index("static bool kms_pm_resume_session_ready("))]
+        fixture = r"""
+#define NV_RS_KMS_MAX_HEADS 1
+#define NV_RS_KMS_MAX_CONNECTORS 1
+#define NV_KMS_H_DEVICE 1
+#define NV_KMS_H_FB_MEM_BASE 100
+#define NV_KMS_H_FB_CTX_BASE 200
+#define PAGE_ALIGN(n) (n)
+#define PAGE_SHIFT 12
+typedef uint64_t u64;
+typedef uint8_t u8;
+struct list_head { int unused; };
+struct nv_rs_kms_connector_info { int unused; };
+struct nv_rs_modeset_vram_alloc { u64 size, vram_offset, bar1_phys; };
+struct nv_rs_kms_mem_entry {
+    struct {
+        u64 size, vram_offset, vram_token, bar1_phys, bar1_cookie;
+        u32 page_count, rm_mem_handle, rm_ctxdma_handle;
+        bool block_linear, is_vidmem, bar1_revoked, bar1_zap_done;
+        int pages, bar1_lock;
+    } mem;
+    bool imported_vram, scanout_vram_valid;
+    u32 fb_slot, unconfirmed_ctxdma_handle;
+};
+struct nv_rs_kms_device {
+    u32 gpu_id, h_client, suspended_client, num_heads, core_put, win_put[1];
+    bool pm_suspended, rm_disp_ready, core_ch_ready, hw_channels_ready, notify_ready;
+    bool win_ready[1], cursor_ready[1], rm_open;
+    int disp_bar0, fb_slot_ida, pm_mem_lock, retained_mem_lock, hotplug_irq_slot;
+    struct list_head retained_mem_list;
+    struct nv_rs_kms_mem_entry *mem_list;
+    struct { u32 generic_page_kind, window_channel_class, core_channel_class;
+             bool display_present; u64 bar0_phys; } caps;
+    struct { int crc_notifier_ready, crc_notifier_ctxdma, vblank_irq_slot, vblank_irq_armed; } heads[1];
+};
+static int nv_rs_kms_lock;
+static bool incomplete, bind_failed;
+static int releases, slots, sessions;
+#define pr_warn(...) ((void)0)
+#define pr_info(...) ((void)0)
+#define pr_err(...) ((void)0)
+#define mutex_lock(p) ((void)(p))
+#define mutex_unlock(p) ((void)(p))
+#define spin_lock_irqsave(p, f) ((void)(p), (f) = 0)
+#define spin_unlock_irqrestore(p, f) ((void)(p), (void)(f))
+#define INIT_LIST_HEAD(p) ((void)(p))
+#define list_splice_init(p, q) ((void)(p), (void)(q))
+#define list_for_each_entry(e, p, link) for ((e) = *(p); (e); (e) = NULL)
+#define kms_release_retained_mem_list(...) ((void)0)
+#define nv_rs_modeset_query_gpu_caps(...) 0
+#define kms_map_disp_bar0(d) ((d)->disp_bar0 = 1)
+#define kms_dp_adopt_retained_cleanups_locked(...) ((void)0)
+#define kms_query_connectors_impl(d, c, n, count, held) ((void)(c), (void)(count), 0)
+#define kms_vblank_sem_fail_imported(...) ((void)0)
+#define kms_rebind_sysmem_entry(...) (-EIO)
+#define nv_rs_modeset_register_irq_callback(...) 0
+#define ida_alloc_range(...) (++slots)
+#define ida_free(...) (--slots)
+#define kms_rm_alloc_sized(...) 0
+#define nv_rs_modeset_query_rm_mem(c, h, q) ((q)->bar1_phys = 4096, 0)
+#define nv_rs_modeset_vram_bar1_info(...) (-EIO)
+#define nv_rs_modeset_bar1_map(...) (-EIO)
+#define nv_rs_modeset_bar1_unmap(...) ((void)0)
+#define nv_rs_modeset_gsp_register_mem(...) 0
+#define kms_bind_fb_ctxdma(d, e, m, c, freed) \
+    (*(freed) = !bind_failed, (e)->mem.rm_ctxdma_handle = bind_failed ? 0 : (c), !bind_failed)
+static bool kms_rm_free_confirmed(u32 client, u32 parent, u32 handle)
+{
+    assert(client == 9);
+    if (!parent) return true;
+    ++releases;
+    return handle < NV_KMS_H_FB_CTX_BASE;
+}
+static void kms_init_rm_display_session(struct nv_rs_kms_device *d)
+{
+    ++sessions;
+    d->h_client = 9;
+    d->rm_disp_ready = d->core_ch_ready = d->hw_channels_ready = true;
+    d->win_ready[0] = !incomplete;
+}
+"""
+        main = r"""
+int main(void)
+{
+    struct nv_rs_kms_mem_entry entry = { .mem = { .size = 4096, .is_vidmem = true, .bar1_revoked = true } };
+    struct nv_rs_kms_device dev = { .pm_suspended = true, .num_heads = 1, .mem_list = &entry };
+    incomplete = true;
+    assert(kms_pm_resume_device(&dev) == -EIO && dev.pm_suspended && !slots && !dev.h_client);
+    incomplete = false;
+    assert(!kms_pm_resume_device(&dev) && sessions == 2 && !dev.pm_suspended);
+    assert(entry.mem.rm_ctxdma_handle == 201 && !entry.mem.bar1_revoked);
+    entry = (struct nv_rs_kms_mem_entry){ .mem = { .size = 4096, .is_vidmem = true } };
+    dev.pm_suspended = true;
+    dev.h_client = 0;
+    bind_failed = true;
+    assert(kms_pm_resume_device(&dev) == -EIO && entry.mem.bar1_revoked);
+    assert(releases == 1 && slots == 2 && entry.fb_slot == 2);
+    assert(entry.unconfirmed_ctxdma_handle == 202 && entry.mem.rm_mem_handle == 102);
+    assert(dev.pm_suspended);
+    bind_failed = false;
+    assert(kms_pm_resume_device(&dev) == 0 && !dev.pm_suspended);
+    assert(entry.mem.rm_ctxdma_handle == 202 && !entry.mem.bar1_revoked);
+    assert(!entry.unconfirmed_ctxdma_handle && slots == 2);
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory, "test")
+            source_file = program.with_suffix(".c")
+            source_file.write_text(PRELUDE.split("struct kernel_param")[0] + fixture + rebind + resume + main)
+            subprocess.run([*cc_cmd(), "-std=c2x", str(source_file), "-o", str(program)], check=True)
+            run_probe(program, "deep_resume_rebind")
+
     def test_decision_and_resume(self) -> None:
         source = (ROOT / "kernel-open/nvidia/pci_driver.c").read_text()
-        functions = [
+        start = source.index("#define NV_RS_PM_DISPLAY_RETRY_MS")
+        retry = source[start:source.index("static int nv_rs_pm_do_resume(", start)]
+        functions = [retry] + [
             re.search(rf"^static \w+ {name}\([^;{{]*\n{{.*?^}}\n", source, re.S | re.M).group(0)
             for name in (
                 "nv_rs_sleep_save_vram_set",

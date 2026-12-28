@@ -461,6 +461,10 @@ struct nv_rs_drm_device {
 	u32 num_heads;
 	u32 num_connectors;
 	bool mode_config_inited;
+	bool replay_on_resume;
+	/* Synchronous replay holds all modeset locks through the commit tail. */
+	nv_rs_drm_atomic_state_t *replay_state;
+	int replay_error;
 	bool is_placeholder;
 	bool removing;
 	/* GEM objects of this device (nv_rs_gem_track), so the GPU's removal can take each off its KMS memory. */
@@ -5107,6 +5111,10 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
+	if (crtc_state && crtc_state->active &&
+	    READ_ONCE(nv_dev->replay_state) == state && !nv_dev->replay_error)
+		nv_dev->replay_error = kms ? commit_rc : -EIO;
+
 	if (crtc_state && crtc_state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (crtc_state->async_flip && commit_rc == 0)
@@ -6073,12 +6081,14 @@ static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 	return dev;
 }
 
-static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
+static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id, bool rebuild)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
 
 	if (!dev)
 		return;
+	if (rebuild)
+		to_nv_drm_dev(dev)->replay_on_resume = true;
 	drm_kms_helper_poll_disable(dev);
 	drm_dev_put(dev);
 }
@@ -6095,15 +6105,70 @@ static void nv_rs_drm_send_hotplug(struct drm_device *dev)
 	drm_dev_exit(idx);
 }
 
-static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
+/* Deep sleep cleared the hardware heads. Replay the current configuration
+ * under the modeset locks so a newer userspace commit cannot be overwritten. */
+static int nv_rs_drm_replay(struct drm_device *dev)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	nv_rs_drm_atomic_state_t *state;
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *cs;
+	int i, rc;
+
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	rc = drm_modeset_lock_all_ctx(dev, &ctx);
+	if (rc)
+		goto out;
+	state = drm_atomic_helper_duplicate_state(dev, &ctx);
+	if (IS_ERR(state)) {
+		rc = PTR_ERR(state);
+		goto out;
+	}
+	state->acquire_ctx = &ctx;
+	state->allow_modeset = true;
+	for_each_new_crtc_in_state(state, crtc, cs, i) {
+		if (cs->active)
+			cs->mode_changed = true;
+	}
+	to_nv_drm_dev(dev)->replay_error = 0;
+	WRITE_ONCE(to_nv_drm_dev(dev)->replay_state, state);
+	rc = drm_atomic_commit(state);
+	WRITE_ONCE(to_nv_drm_dev(dev)->replay_state, NULL);
+	if (!rc && to_nv_drm_dev(dev)->replay_error)
+		rc = -EIO;
+	drm_atomic_state_put(state);
+out:
+	if (rc == -EDEADLK) {
+		drm_modeset_backoff(&ctx);
+		goto retry;
+	}
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	return rc;
+}
+
+static int nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+	int idx, rc = 0;
 
 	if (!dev)
-		return;
-	drm_kms_helper_poll_enable(dev);
-	nv_rs_drm_send_hotplug(dev);
+		return 0;
+	if (drm_dev_enter(dev, &idx)) {
+		if (to_nv_drm_dev(dev)->replay_on_resume) {
+			rc = nv_rs_drm_replay(dev);
+			if (!rc)
+				to_nv_drm_dev(dev)->replay_on_resume = false;
+		}
+		if (!rc) {
+			drm_kms_helper_poll_enable(dev);
+			drm_kms_helper_hotplug_event(dev);
+		}
+		drm_dev_exit(idx);
+	}
 	drm_dev_put(dev);
+	return rc;
 }
 
 static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)

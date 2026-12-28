@@ -2918,7 +2918,8 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    int scanout_bind_lock, commit_lock, retained_mem_lock, dp_aux_lock[32];
+    u32 suspended_client;
+    int scanout_bind_lock, commit_lock, pm_mem_lock, retained_mem_lock, dp_aux_lock[32];
     struct list_head retained_mem_list;
 }};
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
@@ -3189,7 +3190,9 @@ int main(void) {{
         pending_fn = extract_function(
             source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
         )
-        query_fn = extract_function(source, "static int kms_query_connectors(")
+        query_fn = extract_function(
+            source, "static int kms_query_connectors_impl("
+        ) + "\n" + extract_function(source, "static int kms_query_connectors(")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -3654,7 +3657,8 @@ struct nv_rs_kms_device {{
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct list_head mem_list;
     int fb_slot_ida;
-    mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
+    u32 suspended_client;
+    mutex_t scanout_bind_lock, commit_lock, pm_mem_lock, dp_aux_lock[32];
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
     struct list_head vblank_sem_list;
@@ -4367,7 +4371,7 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; bool bar1_revoked; }};
 {extract_block(source, "struct nv_rs_dp_dsc_plan {", "};")}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
@@ -4388,6 +4392,7 @@ struct nv_rs_kms_head_state {{
 }};
 struct nv_rs_kms_device {{
     bool rm_open; u32 gpu_id;
+    bool pm_suspended;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     int commit_lock; u32 h_client;
@@ -4663,6 +4668,14 @@ int main(void) {{
     dev.caps.max_sors = 4U;
     dev.disp_bar0 = bar0;
     dev.core_pb.cpu_va = &pb;
+
+    /* A suspended display session must not report a physical commit as success. */
+    dev.pm_suspended = true;
+    dev.has_physical_connectors = false;
+    memset(&c, 0, sizeof(c));
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
+    dev.pm_suspended = false;
+    dev.has_physical_connectors = true;
 
     /* 1. C21bw: Live C77D DSC head rejects 2,147,484 kHz with -EINVAL BEFORE detaching
      * active head or calling link training; 2,147,483 kHz passes cleanly! */
@@ -6726,6 +6739,9 @@ static int nv_rs_modeset_dma_alloc(u32 g, u64 s, struct nv_rs_modeset_dma_buf *b
     (void)g; (void)s; (void)b;
     return -ENOMEM;
 }}
+static int kms_dma_reuse_or_alloc(u32 g, u64 s, struct nv_rs_modeset_dma_buf *b) {{
+    return nv_rs_modeset_dma_alloc(g, s, b);
+}}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{ (void)b; }}
 static int nv_rs_modeset_gsp_register_mem(u32 g, u32 c, u32 d, u32 m, u32 cl, u64 a, u64 s, u32 k, u32 f) {{
     (void)g; (void)c; (void)d; (void)m; (void)cl; (void)a; (void)s; (void)k; (void)f;
@@ -7135,7 +7151,7 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; bool bar1_revoked; }};
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
@@ -7158,6 +7174,7 @@ struct nv_rs_kms_device {{
     int commit_lock;
     bool removing;
     bool rm_open; u32 gpu_id;
+    bool pm_suspended;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
@@ -7321,7 +7338,7 @@ static int mock_rearm_vblank_rc = 0;
 static int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head) {{ (void)gpu_id; (void)head; return mock_rearm_vblank_rc; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, bool pre) {{ (void)d; (void)hs; (void)pre; }}
 static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
-static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{ (void)d; (void)dpy; (void)head; }}
+static void __attribute__((unused)) kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 head) {{ (void)d; (void)dpy; (void)head; }}
 static void kms_audio_enable_head(struct nv_rs_kms_device *d, u32 h, struct nv_rs_kms_head_state *hs, const struct nv_rs_kms_head_commit *c) {{ (void)d; (void)h; (void)hs; (void)c; }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return true; }}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 sor, u32 head,

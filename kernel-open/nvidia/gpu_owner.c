@@ -75,6 +75,8 @@ struct nv_rs_gpu_owner {
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
+    bool display_resume_pending;
+    unsigned int display_resume_attempts;
 };
 /* TickPace::FAST_TICKS (thermal_power.rs) is the ratio of the two. */
 #define NV_RS_RUNTIME_TICK_MS 200
@@ -2119,6 +2121,29 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
 {
     return &owner->runtime_pm_parked;
+}
+
+bool nv_rs_gpu_owner_display_resume_pending(struct nv_rs_gpu_owner *owner)
+{
+    return owner && READ_ONCE(owner->display_resume_pending);
+}
+
+void nv_rs_gpu_owner_set_display_resume_pending(struct nv_rs_gpu_owner *owner, bool pending)
+{
+    if (owner)
+        WRITE_ONCE(owner->display_resume_pending, pending);
+}
+
+unsigned int nv_rs_gpu_owner_display_resume_attempts(struct nv_rs_gpu_owner *owner)
+{
+    return owner ? READ_ONCE(owner->display_resume_attempts) : 0;
+}
+
+void nv_rs_gpu_owner_set_display_resume_attempts(struct nv_rs_gpu_owner *owner,
+                                                 unsigned int attempts)
+{
+    if (owner)
+        WRITE_ONCE(owner->display_resume_attempts, attempts);
 }
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,

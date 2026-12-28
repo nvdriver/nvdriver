@@ -65,8 +65,8 @@ extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
-extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
-extern void nv_rs_modeset_notify_resume(u32 gpu_id);
+extern void nv_rs_modeset_notify_suspend(u32 gpu_id, u32 preserve_session);
+extern int nv_rs_modeset_notify_resume(u32 gpu_id);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -559,7 +559,8 @@ static bool nv_rs_pm_runtime_can_retry(struct pci_dev *pdev)
         return false;
     gpu = nv_rs_gpu_owner_state(owner);
     return nv_rs_gpu_pm_is_runtime_suspended(gpu) ||
-           nv_rs_gpu_pm_is_suspended(gpu);
+           nv_rs_gpu_pm_is_suspended(gpu) ||
+           nv_rs_gpu_owner_display_resume_pending(owner);
 }
 
 static void nv_rs_pm_return_to_d3hot(struct pci_dev *pdev, bool disable_device)
@@ -740,8 +741,8 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return -EBUSY;
     }
 
-    nv_rs_modeset_notify_suspend(gpu_id);
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
+    nv_rs_modeset_notify_suspend(gpu_id, lost ? 1u : 0u);
     nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false);
@@ -837,6 +838,102 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     return 0;
 }
 
+#define NV_RS_PM_DISPLAY_RETRY_MS 500
+#define NV_RS_PM_DISPLAY_MAX_RETRIES 10
+
+static void nv_rs_pm_display_retry_later(void);
+
+/* A display resume is complete only after modeset rebuilt the session and
+ * re-probed its connectors. Keep that failure recorded on the owner so a
+ * later system/runtime resume or the delayed retry retries it even though the
+ * GPU's own PM state already completed. */
+static int nv_rs_pm_display_resume(struct pci_dev *pdev,
+                                   struct nv_rs_gpu_owner *owner,
+                                   u32 gpu_id, bool from_retry)
+{
+    int error;
+
+    if (!owner)
+        return 0;
+    if (!from_retry)
+        nv_rs_gpu_owner_set_display_resume_attempts(owner, 0);
+    nv_rs_gpu_owner_set_display_resume_pending(owner, true);
+    error = nv_rs_modeset_notify_resume(gpu_id);
+    if (error) {
+        dev_err(&pdev->dev,
+                "display session did not resume after PM resume (%d)%s\n",
+                error, from_retry ? "; retry failed" : "; retrying");
+        if (!from_retry)
+            nv_rs_pm_display_retry_later();
+        return -EIO;
+    }
+    nv_rs_gpu_owner_set_display_resume_pending(owner, false);
+    nv_rs_gpu_owner_set_display_resume_attempts(owner, 0);
+    return 0;
+}
+
+static int nv_rs_pm_display_retry_one(struct device *dev, void *arg)
+{
+    struct pci_dev *pdev = to_pci_dev(dev);
+    struct nv_rs_gpu_owner *owner;
+    void *gpu;
+    bool *again = arg;
+
+    device_lock(dev);
+    owner = pci_get_drvdata(pdev);
+    if (!owner || !nv_rs_gpu_owner_display_resume_pending(owner))
+        goto unlock;
+    /* Drain runtime callbacks before checking GPU state and keep them
+     * excluded until the PM core has recorded the recovery result. */
+    pm_runtime_disable(dev);
+    if (nv_rs_gpu_owner_display_resume_pending(owner)) {
+        gpu = nv_rs_gpu_owner_state(owner);
+        if (!nv_rs_gpu_pm_is_suspended(gpu) &&
+            !nv_rs_gpu_pm_is_runtime_suspended(gpu)) {
+            unsigned int attempts = nv_rs_gpu_owner_display_resume_attempts(owner);
+
+            if (attempts < NV_RS_PM_DISPLAY_MAX_RETRIES) {
+                int error;
+
+                nv_rs_gpu_owner_set_display_resume_attempts(owner, attempts + 1);
+                error = nv_rs_pm_display_resume(pdev, owner,
+                                                nv_rs_pdev_gpu_id(pdev), true);
+                if (error) {
+                    if (attempts + 1 < NV_RS_PM_DISPLAY_MAX_RETRIES)
+                        *again = true;
+                } else {
+                    /* A runtime-resume display failure can leave the PM core
+                     * with runtime_error even though the GPU is active. */
+                    (void)pm_runtime_set_active(dev);
+                }
+            }
+        }
+    }
+    pm_runtime_enable(dev);
+unlock:
+    device_unlock(dev);
+    return 0;
+}
+
+static void nv_rs_pm_display_retry_fn(struct work_struct *work)
+{
+    bool again = false;
+
+    (void)work;
+    (void)driver_for_each_device(&nv_rs_driver.driver, NULL, &again,
+                                 nv_rs_pm_display_retry_one);
+    if (again)
+        nv_rs_pm_display_retry_later();
+}
+
+static DECLARE_DELAYED_WORK(nv_rs_pm_display_retry_work, nv_rs_pm_display_retry_fn);
+
+static void nv_rs_pm_display_retry_later(void)
+{
+    queue_delayed_work(system_freezable_wq, &nv_rs_pm_display_retry_work,
+                       msecs_to_jiffies(NV_RS_PM_DISPLAY_RETRY_MS));
+}
+
 static int nv_rs_pm_do_resume(struct device *dev)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
@@ -856,7 +953,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
     if (decision < 0)
         return -EIO;
     if (decision == 0)
-        return 0;
+        return nv_rs_gpu_owner_display_resume_pending(owner)
+                   ? nv_rs_pm_display_resume(pdev, owner, gpu_id, false)
+                   : 0;
 
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
@@ -942,7 +1041,9 @@ static int nv_rs_pm_do_resume(struct device *dev)
     (void)pm_runtime_set_active(dev);
     pm_runtime_enable(dev);
     /* Notify modeset after GPU and runtime engines are restored (nv.c:4590). */
-    nv_rs_modeset_notify_resume(gpu_id);
+    error = nv_rs_pm_display_resume(pdev, owner, gpu_id, false);
+    if (error)
+        return -EIO;
     return 0;
 }
 
@@ -1064,11 +1165,11 @@ static bool nv_rs_pm_saved(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, 
 
     if (!nv_rs_pm_can_save(pdev, owner))
         return false;
-    nv_rs_modeset_notify_suspend(gpu_id);
+    nv_rs_modeset_notify_suspend(gpu_id, 1u);
     error = nv_rs_ga10x_sleep_save(gpu_id, hibernate);
     if (error) {
         /* the teardown stops the display again, unless it is refused and the GPU runs on */
-        nv_rs_modeset_notify_resume(gpu_id);
+        (void)nv_rs_pm_display_resume(pdev, owner, gpu_id, false);
         dev_warn(&pdev->dev, "video memory not saved (%d): the sleep ends the programs that use the GPU\n", error);
     }
     return error == 0;
@@ -1085,10 +1186,8 @@ static int nv_rs_pm_restore_saved(struct device *dev, struct pci_dev *pdev)
 {
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
-    if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0) {
-        nv_rs_modeset_notify_resume(gpu_id);
-        return 0;
-    }
+    if (nv_rs_ga10x_sleep_restore(gpu_id, true) == 0)
+        return nv_rs_pm_display_resume(pdev, pci_get_drvdata(pdev), gpu_id, false);
     dev_err(dev, "the saved GPU state did not return: restarting the GPU without its programs\n");
     if (nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY))
         return -EIO;
@@ -1565,8 +1664,14 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (was_revoked)
             nv_rs_rmapi_engine_events_later();
         nv_rs_gpu_pm_runtime_resume_finish(gpu);
-        if (flags & NV_RS_PM_RESUME_FROM_SYSTEM)
-            nv_rs_modeset_notify_resume(gpu_id);
+    }
+    if ((flags & NV_RS_PM_RESUME_FROM_SYSTEM) ||
+        nv_rs_gpu_owner_display_resume_pending(owner)) {
+        error = nv_rs_pm_display_resume(pdev, owner, gpu_id, false);
+        if (error) {
+            nv_rs_pm_schedule_runtime_err_recovery(owner, gpu_id);
+            return -EIO;
+        }
     }
     return 0;
 }
@@ -1926,10 +2031,14 @@ void nv_rs_pci_driver_unregister(void)
 #ifdef CONFIG_PM
     (void)unregister_pm_notifier(&nv_rs_pm_notifier);
     cancel_delayed_work_sync(&nv_rs_pm_restart_work);
+    cancel_delayed_work_sync(&nv_rs_pm_display_retry_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();
     nv_rs_platform_driver_unregister();
     pci_unregister_driver(&nv_rs_driver);
+#ifdef CONFIG_PM
+    cancel_delayed_work_sync(&nv_rs_pm_display_retry_work);
+#endif
     nv_rs_gsp_clk_override_exit();
     nv_rs_laptop_tgp_exit();
     nv_rs_acpi_power_exit();

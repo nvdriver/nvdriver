@@ -26,6 +26,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool);
     fn nv_rs_rmapi_os_free_pages(token: u64);
+    fn nv_rs_modeset_resume_tx_begin(gpu_id: u32) -> i32;
+    fn nv_rs_modeset_resume_tx_end(gpu_id: u32) -> i32;
 }
 
 /// Registered `NVOS61` (`0x3d` `Nv04AddVblankCallbackKernel`) callback entry for stock `nvidia-modeset.ko`.
@@ -670,12 +672,14 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
 /// close by GPU ID always finds the registration whose open it gives back.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_retire_gpu(gpu_id: u32) -> bool {
+    // SAFETY: The guard serializes registry access with opens and closes.
     unsafe {
         let _guard = LockGuard::acquire();
-        if reg_mut().in_use(gpu_id) {
+        let reg = reg_mut();
+        if reg.in_use(gpu_id) {
             return false;
         }
-        reg_mut().unregister_gpu(gpu_id);
+        reg.unregister_gpu(gpu_id);
         true
     }
 }
@@ -683,34 +687,50 @@ pub unsafe extern "C" fn nv_rs_modeset_retire_gpu(gpu_id: u32) -> bool {
 /// Dispatches `nvidia_modeset_callbacks_t::suspend` matching `nv-modeset-interface.c`
 /// and marks the GPU suspended in `DISP_IRQS`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_modeset_notify_suspend(gpu_id: u32, preserve_session: u32) {
+    // SAFETY: Registration keeps callbacks live through dispatch. The guard
+    // snapshots the address and its ABI together before invoking outside the lock.
     unsafe {
-        let suspend_fn = {
+        let (suspend_fn, standalone) = {
             let _guard = LockGuard::acquire();
             irqs_mut().set_gpu_suspended(gpu_id & 0x1f, true);
-            reg_mut().callbacks().map_or(0, |cb| cb.suspend)
+            (reg_mut().callbacks().map_or(0, |cb| cb.suspend), STANDALONE_CALLBACKS)
         };
-        if suspend_fn != 0 {
+        if suspend_fn == 0 {
+            return;
+        }
+        if standalone {
+            let cb: extern "C" fn(u32, u32) = core::mem::transmute(suspend_fn);
+            cb(gpu_id, preserve_session);
+        } else {
             let cb: extern "C" fn(u32) = core::mem::transmute(suspend_fn);
             cb(gpu_id);
         }
     }
 }
 
-/// Dispatches `nvidia_modeset_callbacks_t::resume` matching `nv-modeset-interface.c`
-/// and clears the GPU suspended flag in `DISP_IRQS`.
+/// Dispatches `nvidia_modeset_callbacks_t::resume` matching `nv-modeset-interface.c`,
+/// clears the GPU suspended flag in `DISP_IRQS`, and returns the standalone modeset
+/// module's resume status (0 when no callback is registered or for stock void callbacks).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_modeset_notify_resume(gpu_id: u32) -> i32 {
+    // SAFETY: Both registrations supply a one-argument C resume callback
+    // live through dispatch. The guard protects registry and IRQ access.
     unsafe {
         let resume_fn = {
             let _guard = LockGuard::acquire();
             irqs_mut().set_gpu_suspended(gpu_id & 0x1f, false);
             reg_mut().callbacks().map_or(0, |cb| cb.resume)
         };
-        if resume_fn != 0 {
-            let cb: extern "C" fn(u32) = core::mem::transmute(resume_fn);
-            cb(gpu_id);
+        if resume_fn == 0 {
+            return 0;
         }
+        if nv_rs_modeset_resume_tx_begin(gpu_id) != 0 {
+            return -5; /* -EIO */
+        }
+        let cb: extern "C" fn(u32) = core::mem::transmute(resume_fn);
+        cb(gpu_id);
+        nv_rs_modeset_resume_tx_end(gpu_id)
     }
 }
 
@@ -1593,6 +1613,8 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
     flags: u32,
     out: *mut NvRsModesetVramAlloc,
 ) -> i32 {
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         if out.is_null() {
             return -22;
@@ -1605,31 +1627,22 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            let _ = (gpu_id, flags);
-            *out = NvRsModesetVramAlloc {
-                vram_offset: 0,
-                bar1_phys: 0,
-                size: 0,
-                token: 0,
-                pte_kind: 0,
-                bar1_mappable: 0,
-                pad: [0; 6],
-            };
+            let _ = (gpu_id, size, align, flags);
+            *out = NvRsModesetVramAlloc::default();
             if size == 0 || (align != 0 && !align.is_power_of_two()) {
                 return -22;
             }
-            -19 // -ENODEV
+            -19
         }
     }
 }
 
-/// Frees a VRAM scanout buffer previously allocated via [`nv_rs_modeset_vram_alloc`].
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -1639,9 +1652,6 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
     let _ = (gpu_id, token);
 }
 
-/// Resolves the BAR1 physical address for `[vram_offset, vram_offset + size)` on `gpu_id`.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
@@ -1650,6 +1660,8 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
     size: u64,
     out_bar1_phys: *mut u64,
 ) -> i32 {
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         if out_bar1_phys.is_null() {
             return -22;
@@ -1667,19 +1679,16 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_bar1_info(
         }
         #[cfg(nv_rs_edu_guest)]
         {
-            let _ = gpu_id;
+            let _ = (gpu_id, vram_offset, size);
             *out_bar1_phys = 0;
             if size == 0 || vram_offset.checked_add(size).is_none() {
                 return -22;
             }
-            -19 // -ENODEV
+            -19
         }
     }
 }
 
-/// Reserves a revocable contiguous dynamic BAR1 window for `[vram_offset, vram_offset + size)`.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_bar1_map(
@@ -1689,6 +1698,8 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_map(
     out_bar1_phys: *mut u64,
     out_cookie: *mut u64,
 ) -> i32 {
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         if out_bar1_phys.is_null() || out_cookie.is_null() {
             return -22;
@@ -1715,13 +1726,12 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_map(
     }
 }
 
-/// Releases a revocable dynamic BAR1 mapping previously returned by [`nv_rs_modeset_bar1_map`].
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -1731,10 +1741,6 @@ pub unsafe extern "C" fn nv_rs_modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
     let _ = (gpu_id, cookie);
 }
 
-/// Imports a retained RM export `struct file *` into modeset client `h_client` without
-/// installing a temporary userspace descriptor. `h_object` is updated on success.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
@@ -1743,8 +1749,8 @@ pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
     h_parent: u32,
     h_object: *mut u32,
 ) -> i32 {
-    // SAFETY: C callers pass a live retained `struct file *` and a writable `h_object`,
-    // or we return -EINVAL; the RM API and node locks serialize the import.
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         if h_object.is_null() {
             return -22;
@@ -1753,7 +1759,12 @@ pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
         {
             let _guard = LockGuard::acquire();
             let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::import_modeset_rm_file(h_client, filp, h_parent, &mut *h_object)
+            crate::rmapi_node::import_modeset_rm_file(
+                h_client,
+                filp,
+                h_parent,
+                &mut *h_object,
+            )
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -1764,11 +1775,6 @@ pub unsafe extern "C" fn nv_rs_modeset_import_rm_file(
     }
 }
 
-/// Queries backing VRAM/BAR1/pte_kind metadata for an RM memory handle owned by `h_client`
-/// (e.g. imported via `0x00003d06` or allocated via `0x0040`) so `nvidia_rs_modeset.ko` can
-/// bind host-side `NV01_CONTEXT_DMA` descriptors on Ada/Ampere display channels.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
@@ -1776,6 +1782,8 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
     h_memory: u32,
     out: *mut NvRsModesetVramAlloc,
 ) -> i32 {
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         if out.is_null() {
             return -22;
@@ -1795,10 +1803,6 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
     }
 }
 
-/// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem/user-pages
-/// handle (`Backing::System` or `Backing::UserPages`) imported via `0x00003d06`.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` -> `nv_rs_rmapi_alloc_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
@@ -1810,8 +1814,8 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
     out_cache: *mut u32,
     out_pin_token: *mut u64,
 ) -> i32 {
-    // SAFETY: C callers pass writable out pointers or we return -EINVAL; the RM API
-    // and node locks serialize the acquire for the duration of this call.
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         if out_pages.is_null()
             || out_page_count.is_null()
@@ -1848,13 +1852,6 @@ pub unsafe extern "C" fn nv_rs_modeset_acquire_rm_sysmem_pages_v2(
     }
 }
 
-/// Reads slot `index` of a `0x00da` `NV_SEMAPHORE_SURFACE` handle owned by modeset client
-/// `h_client` directly from its retained RM backing.
-///
-/// Best-effort: both RM locks are taken with trylock. Returns `-EBUSY` (`-16`) when
-/// either lock is held, so a timeout worker never waits on RM progress.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
@@ -1863,17 +1860,17 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
     index: u64,
     out_value: *mut u64,
 ) -> i32 {
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         if out_value.is_null() {
             return -22;
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // SAFETY: trylock of `nv_rs_rm_api_lock`; None means another holder has it.
             let Some(_guard) = LockGuard::try_acquire() else {
                 return -16;
             };
-            // SAFETY: trylock of the node mutex after rm_api, matching the blocking order.
             let Some(_node_guard) = RmapiNodeLockGuard::try_acquire() else {
                 return -16;
             };
@@ -1888,10 +1885,6 @@ pub unsafe extern "C" fn nv_rs_modeset_read_semsurf(
     }
 }
 
-/// Registers a VRAM or DMA-coherent display memory handle with GSP-RM when active.
-/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1907,6 +1900,8 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     flags: u32,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -1915,30 +1910,18 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
         );
         if rc == 0 && (h_class == 0 || h_class == 0x0040) {
             let _ = crate::rmapi_node::register_modeset_video_mem(
-                h_client,
-                h_device,
-                h_memory,
-                gpu_id,
-                phys_addr,
-                size,
-                pte_kind as u8,
+                h_client, h_device, h_memory, gpu_id, phys_addr, size, pte_kind as u8,
             );
         }
         rc
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (
-            gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
-        );
+        let _ = (gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags);
         0x56
     }
 }
 
-/// Allocates an `NV01_CONTEXT_DMA` (`0x0002`) handle on GSP-RM when active.
-/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1954,6 +1937,8 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
     limit: u64,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -1971,25 +1956,11 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_alloc_ctxdma(
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (
-            gpu_id,
-            h_client,
-            h_device,
-            h_subdevice,
-            h_ctxdma,
-            h_memory,
-            flags,
-            offset,
-            limit,
-        );
+        let _ = (gpu_id, h_client, h_device, h_subdevice, h_ctxdma, h_memory, flags, offset, limit);
         0x56
     }
 }
 
-/// Binds an allocated `NV01_CONTEXT_DMA` handle to display channel `h_channel` on GSP-RM when active.
-/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
@@ -1999,6 +1970,8 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     h_ctxdma: u32,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
@@ -2011,13 +1984,6 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_bind_ctxdma(
     }
 }
 
-/// Detaches display channel `class`/`inst` from its push buffer through
-/// `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`) with nothing bound, so the FE
-/// push-buffer client stops reading instance memory the next driver will reuse. The equivalent of nouveau
-/// `r535_chan_fini()` -> `r535_disp_chan_set_pushbuf(..., NULL)`.
-/// Returns `NV_OK` (`0`) on success or `0x56` (`NV_ERR_NOT_SUPPORTED`) when no GSP-RM GPU is active.
-///
-/// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
@@ -2027,10 +1993,14 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
     h_instance: u32,
 ) -> u32 {
     #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: The caller supplies live arguments and writable outputs. The RM API
+    // lock precedes the node lock and both guard the backing objects.
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::gsp_route::modeset_gsp_detach_pushbuf(gpu_id, h_client, h_class, h_instance)
+        crate::gsp_route::modeset_gsp_detach_pushbuf(
+            gpu_id, h_client, h_class, h_instance,
+        )
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -2041,10 +2011,30 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_detach_pushbuf(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_set_callbacks(cb: *const NvModesetCallbacks) -> i32 {
+    // SAFETY: The caller supplies the stock callback table or NULL.
+    unsafe { set_callbacks(cb, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_set_standalone_callbacks(cb: *const NvModesetCallbacks) -> i32 {
+    // SAFETY: The caller supplies the standalone callback table or NULL.
+    unsafe { set_callbacks(cb, true) }
+}
+
+// Protected by LockGuard alongside the registered table.
+static mut STANDALONE_CALLBACKS: bool = false;
+
+unsafe fn set_callbacks(cb: *const NvModesetCallbacks, standalone: bool) -> i32 {
+    // SAFETY: The caller keeps the table readable through registration and
+    // the callbacks live through dispatch. The guard serializes both stores.
     unsafe {
         let _guard = LockGuard::acquire();
         let val = if cb.is_null() { None } else { Some(*cb) };
-        reg_mut().set_callbacks(val)
+        let status = reg_mut().set_callbacks(val);
+        if status == 0 {
+            STANDALONE_CALLBACKS = standalone && !cb.is_null();
+        }
+        status
     }
 }
 

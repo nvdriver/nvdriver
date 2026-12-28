@@ -244,6 +244,8 @@ int main(void)
     call_count = 0;
     kms_audio_disable_head(&dev, &hs, false);
     assert(!hs.hw_audio_active);
+    /* HDMI disable: invalidate ELD, then mute only the audio stream. GCP Set_AVMUTE
+     * is link-wide and must not blank a still-active video head. */
     assert(call_count == 2);
     assert(calls[0].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS);
     assert(rd32(calls[0].payload + 0x08) == 0U);
@@ -327,7 +329,9 @@ int main(void)
     fail_cmd = 0U;
     call_count = 0;
     kms_audio_disable_head(&dev, &hs, false);
-    assert(call_count == 1 && calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[0].payload[8] == 1U);
+    /* ELD already cleared, so the retry sends only HDMI mutestream. */
+    assert(call_count == 1);
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && calls[0].payload[8] == 1U);
     assert(hs.hw_audio_cleanup_mask == 0U && hs.hw_audio_cleanup_dpy_id == 0U);
 
     /* 7. Live ELD refresh failure on active HDMI preserves ELD + mute cleanup bits. */
@@ -376,8 +380,10 @@ int main(void)
     kms_audio_disable_head(&dev, &dev.heads[1], false);
     assert(!dev.heads[1].hw_audio_active);
     assert(pm_refcount == 0 && hda_puts == 1);
-    /* ELD skipped due to failed HDA resume -> ELD cleanup bit retained; HDMI mute still ran. */
-    assert(call_count == 1 && calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
+    /* ELD skipped due to failed HDA resume -> ELD cleanup bit retained; the HDMI
+     * stream mute still ran, without link-wide GCP AVMUTE. */
+    assert(call_count == 1);
+    assert(calls[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM);
     assert(dev.heads[1].hw_audio_cleanup_mask == NV_KMS_AUDIO_CLEANUP_ELD);
     assert(dev.heads[1].hw_audio_cleanup_dpy_id == 0x00000100U);
 

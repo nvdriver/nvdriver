@@ -78,7 +78,7 @@ struct nv_rs_modeset_gpu_info {
 };
 
 struct nv_rs_modeset_callbacks {
-	void (*suspend)(u32 gpu_id);
+	void (*suspend)(u32 gpu_id, u32 preserve_session);
 	void (*resume)(u32 gpu_id);
 	void (*remove)(u32 gpu_id);
 	void (*probe)(const struct nv_rs_modeset_gpu_info *gpu_info);
@@ -260,8 +260,8 @@ int nv_rs_kms_semsurf_advance(struct nv_rs_kms_semsurf *ss, u64 index,
 struct nv_rs_kms_drm_callbacks {
 	void (*gpu_probe)(u32 gpu_id);
 	void (*gpu_remove)(u32 gpu_id);
-	void (*gpu_suspend)(u32 gpu_id);
-	void (*gpu_resume)(u32 gpu_id);
+	void (*gpu_suspend)(u32 gpu_id, bool rebuild);
+	int (*gpu_resume)(u32 gpu_id);
 	void (*hotplug)(u32 gpu_id, u32 dpy_mask);
 	void (*vblank)(u32 gpu_id, u32 head);
 };

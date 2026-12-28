@@ -90,6 +90,7 @@ int main(void)
                 "kms_vblank_sem_write",
                 "kms_vblank_sem_revoke_bar1",
                 "kms_vblank_sem_detach_bar1_revoker",
+                "kms_vblank_sem_fail_imported",
                 "kms_vblank_sem_free",
                 "nv_rs_modeset_find_device_locked",
                 "kms_vblank_sem_disp_locked",
@@ -153,6 +154,11 @@ static inline void list_del_init(struct list_head *e) {
     for (pos = list_entry((head)->next, typeof(*pos), member); \
          &pos->member != (head); \
          pos = list_entry(pos->member.next, typeof(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = list_entry((head)->next, typeof(*pos), member), \
+         n = list_entry(pos->member.next, typeof(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = list_entry(n->member.next, typeof(*n), member))
 
 struct mutex { int dummy; };
 static struct mutex nv_rs_modeset_owner_lock;
@@ -245,6 +251,7 @@ struct nv_rs_modeset_file {
     struct mutex lock;
     struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
     struct list_head vblank_sems;
+    int event_wq;
 };
 struct nv_rs_kms_vblank_sem_data_one_head {
     u32 request_counter_accel;
@@ -253,12 +260,16 @@ struct nv_rs_kms_vblank_sem_data_one_head {
     u32 semaphore;
     u64 vblank_count;
 };
+static unsigned failure_wakes;
+#define wake_up_interruptible(wq) ((void)(wq), ++failure_wakes)
 struct nv_rs_kms_vblank_sem {
+    struct nv_rs_modeset_file *owner_file;
     struct list_head dev_link;
     struct list_head file_link;
     struct nv_rs_kms_device *kms_dev;
     struct nv_rs_kms_memory *mem;
     volatile struct nv_rs_kms_vblank_sem_data_one_head *data;
+    bool failed;
     u32 device_handle;
     u32 disp_handle;
     u32 handle;
@@ -549,6 +560,24 @@ int main(void)
     assert(disable_one(&file_b, 1, 1) == 0);
     assert(atomic_read(&kdev.vblank_sem_count) == 0);
     assert(live_allocs == 0);
+
+    /* An imported-VRAM control detached after resume is releasable by DISABLE and
+     * does not stop a later healthy control from being created. */
+    assert(enable_one(&file_a, 1, 0, &h1) == 0);
+    {
+        struct nv_rs_kms_vblank_sem *failed = list_entry(
+            kdev.vblank_sem_list.next, struct nv_rs_kms_vblank_sem, dev_link);
+
+        kms_vblank_sem_fail_imported(&kdev, failed->mem);
+        assert(failure_wakes == 1 && failed->owner_file == &file_a);
+        assert(failed->failed && failed->data == NULL &&
+               list_empty(&kdev.vblank_sem_list));
+        assert(atomic_read(&kdev.vblank_sem_count) == 0);
+    }
+    assert(disable_one(&file_a, 1, h1) == -EIO);
+    assert(live_allocs == 0);
+    assert(enable_one(&file_a, 1, 0, &h1) == 0 && h1 == 1u);
+    assert(disable_one(&file_a, 1, h1) == 0 && live_allocs == 0);
 
     /* Physical ENABLE requires an armed vblank IRQ on every head. */
     kdev.has_physical_connectors = true;
