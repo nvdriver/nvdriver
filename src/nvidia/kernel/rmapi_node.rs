@@ -8447,7 +8447,23 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         // 2. Subsequent activation with unmapped PROM (0xffffffff) resets to fail-closed.
         assert!(!run_scan(node, &unmapped_rom));
 
-        // 3. Re-verified clean PROM succeeds again, then a BAR0 read failure fails closed.
+        // 3. Independent JFFS veto: clean flat scan + malformed JFFS header keeps carving disabled.
+        assert!(run_scan(node, &gp106_rom));
+        let mut malformed_jffs_rom = gp106_rom.clone();
+        malformed_jffs_rom[0x1000..0x1004].copy_from_slice(b"JFFS");
+        malformed_jffs_rom[0x1004..0x1008].copy_from_slice(&3u32.to_le_bytes());
+        assert!(!run_scan(node, &malformed_jffs_rom));
+
+        // 4. Independent flat veto: corrupt flat ROM directory + clean JFFS scan keeps carving disabled.
+        assert!(run_scan(node, &gp106_rom));
+        let mut corrupt_flat_rom = gp106_rom.clone();
+        corrupt_flat_rom[0x100..0x140].fill(0);
+        corrupt_flat_rom[0x100..0x103].copy_from_slice(b"ROM");
+        corrupt_flat_rom[0x105..0x107].copy_from_slice(&0x40u16.to_le_bytes());
+        corrupt_flat_rom[0x107] = 1; // invalid checksum (sum != 0 mod 256)
+        assert!(!run_scan(node, &corrupt_flat_rom));
+
+        // 5. Re-verified clean PROM succeeds again, then a BAR0 read failure fails closed.
         assert!(run_scan(node, &gp106_rom));
         fixture_mmio_fail_read(0x30_0200);
         assert!(!run_scan(node, &gp106_rom));

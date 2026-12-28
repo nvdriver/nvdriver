@@ -1212,6 +1212,13 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
     parse_inforom_header_with_checksum(raw, true)
 }
 
+/// Returns whether `tag` is one of the InfoROM root directory object types (`ROM`, `RFR`, `ROX`).
+pub(crate) fn is_inforom_dir_tag(tag: &[u8]) -> bool {
+    crate::le::idx::eq(tag, b"ROM")
+        || crate::le::idx::eq(tag, b"RFR")
+        || crate::le::idx::eq(tag, b"ROX")
+}
+
 /// Validates an InfoROM `ROM`/`RFR`/`ROX` root directory header (`_nv013760rm`) and returns
 /// `(header, max_slots)` without copying the 19-entry table by value.
 fn validate_inforom_directory_header(
@@ -1219,10 +1226,7 @@ fn validate_inforom_directory_header(
     verify_checksum: bool,
 ) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
     let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
-    if !crate::le::idx::eq(&header.object_type, b"ROM")
-        && !crate::le::idx::eq(&header.object_type, b"RFR")
-        && !crate::le::idx::eq(&header.object_type, b"ROX")
-    {
+    if !is_inforom_dir_tag(&header.object_type) {
         return Err(NvStatus(0x25));
     }
     let max_slots = match header.size {

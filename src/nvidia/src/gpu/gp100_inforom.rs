@@ -721,8 +721,11 @@ pub fn read_object_checked(
         return BlockFsObjectRead::Error;
     };
     let Some((base, size)) = area else {
-        let has_sig = |w: u32| (w & 0xffff) == 0xaa55;
-        return if !saw_malformed_jffs && has_sig(first_w0) && prom.word(0).is_some_and(has_sig) {
+        use crate::gpu::inforom_spi::has_pci_rom_signature;
+        return if !saw_malformed_jffs
+            && has_pci_rom_signature(first_w0)
+            && prom.word(0).is_some_and(has_pci_rom_signature)
+        {
             BlockFsObjectRead::Absent
         } else {
             BlockFsObjectRead::Error
