@@ -5124,6 +5124,7 @@ pub(crate) fn pre_for_file(
     }
     // Capture the policy from the request before copyback replaces the parameter buffer.
     let mirror_policy = hwmon_reply_allowed(cmd, params, g.hwmon_power_policy());
+    let requested_policy_idx = params.first().copied().unwrap_or(0xff);
     let mut r = g.rm_control_with_copyback_staged(client, object, wire_cmd, params);
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
@@ -5178,8 +5179,7 @@ pub(crate) fn pre_for_file(
     }
     if cmd == 0x2080_e61e && m.class == 0x2080 && control_reply_may_mutate(r) {
         let from_remap = remapped_policy_idx.is_some();
-        let eff_idx =
-            remapped_policy_idx.unwrap_or_else(|| params.first().copied().unwrap_or(0xff));
+        let eff_idx = remapped_policy_idx.unwrap_or(requested_policy_idx);
         let client_idx = params.get(1).copied().unwrap_or(0xff);
         let confirmed = matches!(r, Ok((0, _)));
         g.on_external_power_limit_set(eff_idx, client_idx, tgp_gen_before, confirmed, tgp_ext_mw);
@@ -24400,7 +24400,15 @@ mod tests {
             cap[0] = returned;
             wr(&mut cap, 4, 250_000);
             let reply = control_reply(cmd, 0, &cap);
-            let replies = [(fw::function::GSP_RM_CONTROL, &reply[..]); 2];
+            let mut set = [0u8; 12];
+            set[0] = idx;
+            wr(&mut set, 4, 250_000);
+            let mut set_reply = set;
+            set_reply[0] = returned;
+            let set_cmd = 0x2080_e61e;
+            let written = control_reply(set_cmd, 0, &set_reply);
+            let rpc = fw::function::GSP_RM_CONTROL;
+            let replies = [(rpc, &reply[..]), (rpc, &written[..]), (rpc, &reply[..])];
             crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     let g = ga10x::get(gpu).unwrap();
@@ -24424,13 +24432,24 @@ mod tests {
                     assert_eq!(params, cap);
                     assert_eq!(calls() - before, updates, "boot {boot:?}, reply {idx}");
 
-                    // An explicit readback after a SET must use the same policy selection.
-                    let g = ga10x::get(gpu).unwrap();
-                    sync_hwmon_after_power_limit_set(&mut node, gpu, g, client, subdev, idx, false);
+                    let r = control_through_pre(
+                        &mut node,
+                        (client, owner),
+                        subdev,
+                        set_cmd,
+                        &mut set,
+                        &mut [],
+                    );
+                    assert_eq!(r, (Some(0), 0));
+                    assert_eq!(set, set_reply);
                     drop_client(gpu, client);
                     assert_eq!(calls() - before, updates * 2, "boot {boot:?}, SET {idx}");
                 });
-                assert_eq!(gsp.test_cmdq_writes(), 2);
+                assert_eq!(gsp.test_cmdq_writes(), 3);
+                let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                let readback = gsp.test_cmdq_payload(2, h + cap.len());
+                assert_eq!(rd(&readback, 8), cmd);
+                assert_eq!(readback[h], idx);
             });
         }
     }
