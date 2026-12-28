@@ -347,6 +347,277 @@ class DesktopOutputRouteTests(unittest.TestCase):
                            input=FIXTURE, text=True, cwd=ROOT, check=True, timeout=60)
             run_probe(probe, "desktop_output_route", cwd=tmp, capture_output=True, text=True)
 
+    def test_evo_eopnotsupp_and_physical_notify_vblank_scanout(self):
+        evo_fixture = r'''
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+static int evo_open(const char *path, int flags, ...);
+static int evo_ioctl(int fd, unsigned long op, ...);
+static int evo_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+static ssize_t evo_read(int fd, void *buf, size_t count);
+
+#define open evo_open
+#define ioctl evo_ioctl
+#define poll evo_poll
+#define read evo_read
+#define main desktop_smoke_main
+#include "tools/desktop_drm_smoke.c"
+#undef open
+#undef ioctl
+#undef poll
+#undef read
+#undef main
+
+static int ms_open_seq, next_ev_fd = -1;
+static int mock_drm_fd = 900;
+static uint32_t g_gpu_id = 7, g_page_kind = 0xfe, g_page_gen = 0;
+static int scanout_active, atomic_enable_cnt, atomic_disable_cnt;
+static int blob_cnt, fb_cnt, dumb_cnt, pending_flip, nvkms_cmd59_head = -1;
+static uint64_t pending_cookie;
+
+static int evo_open(const char *path, int flags, ...) {
+    (void)flags;
+    if (!strcmp(path, "./mock-ms")) {
+        int id = 1000 + ms_open_seq++;
+        if (ms_open_seq >= 6) next_ev_fd = id; /* ev_fd opened at cmd 59 */
+        return id;
+    }
+    errno = ENOENT;
+    return -1;
+}
+
+static int evo_poll(struct pollfd *fds, nfds_t nfds, int timeout) {
+    (void)timeout;
+    for (nfds_t i = 0; i < nfds; i++) {
+        if ((fds[i].fd == mock_drm_fd && pending_flip) || fds[i].fd == next_ev_fd) {
+            fds[i].revents = POLLIN;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static ssize_t evo_read(int fd, void *buf, size_t count) {
+    if (fd == mock_drm_fd && pending_flip && count >= sizeof(struct drm_event_vblank)) {
+        struct drm_event_vblank ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.base.type = DRM_EVENT_FLIP_COMPLETE;
+        ev.base.length = sizeof(ev);
+        ev.user_data = pending_cookie;
+        ev.crtc_id = 42;
+        memcpy(buf, &ev, sizeof(ev));
+        pending_flip = 0;
+        return (ssize_t)sizeof(ev);
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+static int evo_ioctl(int fd, unsigned long op, ...) {
+    va_list ap;
+    va_start(ap, op);
+    void *arg = va_arg(ap, void *);
+    va_end(ap);
+
+    if (op == DRM_IOCTL_NVIDIA_GET_DEV_INFO) {
+        struct drm_nvidia_get_dev_info_params *q = arg;
+        q->gpu_id = g_gpu_id;
+        q->generic_page_kind = g_page_kind;
+        q->page_kind_generation = g_page_gen;
+        q->supports_alloc = q->supports_sync_fd = q->supports_semsurf = 1;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_GETPLANERESOURCES) {
+        struct drm_mode_get_plane_res *q = arg;
+        if (q->count_planes >= 1 && q->plane_id_ptr) *(uint32_t *)(uintptr_t)q->plane_id_ptr = 33;
+        q->count_planes = 1;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_GETPLANE) {
+        struct drm_mode_get_plane *q = arg;
+        q->possible_crtcs = 2;
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_OBJ_GETPROPERTIES) {
+        struct drm_mode_obj_get_properties *q = arg;
+        if (q->obj_type == DRM_MODE_OBJECT_PLANE) {
+            uint32_t pids[11] = {100,101,102,103,104,105,106,107,108,109,110};
+            uint64_t pvals[11] = {DRM_PLANE_TYPE_PRIMARY,0,0,0,0,0,0,0,0,0,0};
+            if (q->count_props >= 11 && q->props_ptr) {
+                memcpy((void *)(uintptr_t)q->props_ptr, pids, sizeof(pids));
+                memcpy((void *)(uintptr_t)q->prop_values_ptr, pvals, sizeof(pvals));
+            }
+            q->count_props = 11;
+        } else if (q->obj_type == DRM_MODE_OBJECT_CONNECTOR) {
+            if (q->count_props >= 1 && q->props_ptr) {
+                *(uint32_t *)(uintptr_t)q->props_ptr = 200;
+                *(uint64_t *)(uintptr_t)q->prop_values_ptr = 0;
+            }
+            q->count_props = 1;
+        } else if (q->obj_type == DRM_MODE_OBJECT_CRTC) {
+            uint32_t pids[2] = {300, 301};
+            uint64_t pvals[2] = {0, 0};
+            if (q->count_props >= 2 && q->props_ptr) {
+                memcpy((void *)(uintptr_t)q->props_ptr, pids, sizeof(pids));
+                memcpy((void *)(uintptr_t)q->prop_values_ptr, pvals, sizeof(pvals));
+            }
+            q->count_props = 2;
+        }
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_GETPROPERTY) {
+        struct drm_mode_get_property *q = arg;
+        const char *names[] = {"type","FB_ID","CRTC_ID","SRC_X","SRC_Y","SRC_W","SRC_H","CRTC_X","CRTC_Y","CRTC_W","CRTC_H"};
+        if (q->prop_id >= 100 && q->prop_id <= 110) strcpy(q->name, names[q->prop_id - 100]);
+        else if (q->prop_id == 200) strcpy(q->name, "CRTC_ID");
+        else if (q->prop_id == 300) strcpy(q->name, "ACTIVE");
+        else if (q->prop_id == 301) strcpy(q->name, "MODE_ID");
+        return 0;
+    }
+    if (op == DRM_IOCTL_MODE_CREATE_DUMB) { ((struct drm_mode_create_dumb *)arg)->handle = 77; dumb_cnt++; return 0; }
+    if (op == DRM_IOCTL_MODE_DESTROY_DUMB) { dumb_cnt--; return 0; }
+    if (op == DRM_IOCTL_MODE_ADDFB2) { ((struct drm_mode_fb_cmd2 *)arg)->fb_id = 88; fb_cnt++; return 0; }
+    if (op == DRM_IOCTL_MODE_RMFB) { fb_cnt--; return 0; }
+    if (op == DRM_IOCTL_MODE_CREATEPROPBLOB) { ((struct drm_mode_create_blob *)arg)->blob_id = 99; blob_cnt++; return 0; }
+    if (op == DRM_IOCTL_MODE_DESTROYPROPBLOB) { blob_cnt--; return 0; }
+    if (op == DRM_IOCTL_MODE_ATOMIC) {
+        struct drm_mode_atomic *q = arg;
+        uint64_t *vals = (uint64_t *)(uintptr_t)q->prop_values_ptr;
+        if (vals[1] == 1) { scanout_active = 1; atomic_enable_cnt++; }
+        else { scanout_active = 0; atomic_disable_cnt++; }
+        if (q->flags & DRM_MODE_PAGE_FLIP_EVENT) { pending_flip = 1; pending_cookie = q->user_data; }
+        return 0;
+    }
+    if (op == DRM_IOCTL_NVIDIA_GEM_ALLOC_NVKMS_MEMORY) {
+        ((struct drm_nvidia_gem_alloc_nvkms_memory_params *)arg)->handle = 55;
+        return 0;
+    }
+    if (op == DRM_IOCTL_PRIME_HANDLE_TO_FD) {
+        ((struct drm_prime_handle *)arg)->fd = 901;
+        return 0;
+    }
+    if (op == NVKMS_IOCTL_IOWR) {
+        struct nv_rs_nvkms_ioctl_params *q = arg;
+        uint8_t *b = (uint8_t *)(uintptr_t)q->address;
+        uint32_t dev_in = 0, cmd_head = 0;
+        memcpy(&dev_in, b, 4);
+        /* Non-owner fd (1001) gets EPERM on owner-only ops */
+        if (fd == 1001 && (q->cmd == 9 || q->cmd == 11 || q->cmd == 15 || q->cmd == 40)) {
+            errno = EPERM;
+            return -1;
+        }
+        switch (q->cmd) {
+        case 0: {
+            uint32_t v[5] = {0, (fd == 1000) ? 1u : 2u, 2u, 1u, 10u};
+            memcpy(b + 624, &v[0], 4); memcpy(b + 628, &v[1], 4); memcpy(b + 636, &v[2], 4);
+            memcpy(b + 640, &v[3], 4); memcpy(b + 644, &v[4], 4);
+            return 0;
+        }
+        case 1: return 0;
+        case 2: {
+            uint32_t valid = 1u, n = 1u, c = 1u;
+            memcpy(b + 8, &valid, 4); memcpy(b + 24, &n, 4); memcpy(b + 28, &c, 4);
+            return 0;
+        }
+        case 3: { uint32_t dpy = 1u, sf = 1u; memcpy(b + 12, &dpy, 4); memcpy(b + 32, &sf, 4); return 0; }
+        case 4: b[12] = 1; return 0;
+        case 5: { uint32_t c = 1u; memcpy(b + 12, &c, 4); return 0; }
+        case 6: {
+            uint32_t max_pclk = 148500u;
+            uint16_t edid_sz = 128u;
+            b[0x818 + 0x084] = 1;
+            b[0x818 + 0x0d0] = 1;
+            memcpy(b + 0x818 + 0x080, &max_pclk, 4);
+            memcpy(b + 0x818 + 0x0ce, &edid_sz, 2);
+            return 0;
+        }
+        case 7: {
+            uint32_t idx = 0; memcpy(&idx, b + 188, 4);
+            if (idx == 99) { b[0xd0] = 1; b[0xd1] = 0; }
+            else {
+                uint16_t w = 1920, h = (uint16_t)(1080 + idx);
+                b[0xd0] = 0; b[0xd1] = 1;
+                memcpy(b + 0xd0 + 8 + 12, &w, 2); memcpy(b + 0xd0 + 8 + 22, &h, 2);
+            }
+            return 0;
+        }
+        case 8: b[0x120] = 1; return 0;
+        case 9: case 15: case 22: case 25: case 35: case 36: case 50: case 54:
+            errno = ENODEV; return -1;
+        case 10: case 12: case 14: case 37:
+            errno = EOPNOTSUPP; return -1;
+        case 11: case 44:
+            errno = EOPNOTSUPP; return -1;
+        case 13:
+            errno = ENODEV; return -1;
+        case 17: { uint32_t s = 11; memcpy(b + 144, &s, 4); return 0; }
+        case 20: { uint32_t d = 2, s = 12; memcpy(b + 4, &d, 4); memcpy(b + 8, &s, 4); return 0; }
+        case 24: { uint32_t vt = 3; int64_t mn = -1024, mx = 1023;
+            b[16] = 1; b[17] = 1; memcpy(b + 20, &vt, 4); memcpy(b + 24, &mn, 8); memcpy(b + 32, &mx, 8); return 0; }
+        case 41: { uint32_t d = 2, pt = 2; memcpy(b + 4, &d, 4); memcpy(b + 8, &pt, 4); b[12] = 0x03; return 0; }
+        case 46: { uint32_t sg = 21; memcpy(b + 36, &sg, 4); return 0; }
+        case 52: { uint32_t d = 2, sg = 22; memcpy(b + 4, &d, 4); memcpy(b + 8, &sg, 4); return 0; }
+        case 55: { uint32_t ms = 2; memcpy(b + 12, &ms, 4); return 0; }
+        case 48: case 49: case 56: case 57: case 58: case 60: case 61: case 62:
+            errno = EINVAL; return -1;
+        case 65: errno = EPERM; return -1;
+        case 59:
+            memcpy(&cmd_head, b + 8, 4);
+            nvkms_cmd59_head = (int)cmd_head;
+            if (g_gpu_id != 0 && !scanout_active) { errno = EAGAIN; return -1; }
+            return 0;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+int main(void) {
+    struct smoke_result r;
+
+    /* 1. EVO physical GPU: -EOPNOTSUPP on cmds 10/12/14/37 accepted, scanout enabled around cmd 59 on crtc_mask head 1 */
+    memset(&r, 0, sizeof(r));
+    r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
+    r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
+    assert(check_dev_info(mock_drm_fd, &r) == 1);
+    assert(evo_page_kind(&r) == 1);
+    assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 1);
+    assert(nvkms_cmd59_head == 1);
+    assert(atomic_enable_cnt == 1 && atomic_disable_cnt == 1 && !scanout_active);
+    assert(blob_cnt == 0 && fb_cnt == 0 && dumb_cnt == 0);
+
+    /* 2. Non-EVO physical GPU: -EOPNOTSUPP on cmd 10 must still fail */
+    g_page_kind = 0x00; g_page_gen = 2;
+    ms_open_seq = 0; next_ev_fd = -1;
+    memset(&r, 0, sizeof(r));
+    r.first_crtc_id = 42; r.crtc_mask = 0x2; r.first_connector_id = 55;
+    r.first_mode.hdisplay = 1920; r.first_mode.vdisplay = 1080;
+    assert(check_dev_info(mock_drm_fd, &r) == 1);
+    assert(evo_page_kind(&r) == 0);
+    assert(check_modeset_ioctl("./mock-ms", mock_drm_fd, &r) == 0);
+
+    /* 3. Virtual GPU reporting 0xfe/0 is never treated as EVO */
+    g_gpu_id = 0; g_page_kind = 0xfe; g_page_gen = 0;
+    assert(check_dev_info(mock_drm_fd, &r) == 1);
+    assert(evo_page_kind(&r) == 0);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "evo_probe"
+            subprocess.run([*cc_cmd(), "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(probe)],
+                           input=evo_fixture, text=True, cwd=ROOT, check=True, timeout=60)
+            run_probe(probe, "desktop_output_route_evo", cwd=tmp, capture_output=True, text=True)
+
 
 if __name__ == "__main__":
     unittest.main()
