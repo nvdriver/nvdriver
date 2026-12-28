@@ -90,9 +90,11 @@ applies to Maxwell and Pascal boards and reserves, for boards
 >= 512 MiB:
 
 - `min(total / 8, 512 MiB)` at the top, or the stock reserve where it was
-  measured (`0x050a_0000` at 7,680 MiB on an ECC-enabled GP104 Tesla P4;
-  `0x04bf_0000` at 6 GiB, from a GP106 P106-090; on a GM107 `0x0475_0000`
-  at 8 GiB, `0x03cc_0000` at 4 GiB and `0x0365_0000` at 2 GiB), hosting the downward internal
+  measured (`0x0861_0000` at 23,040 MiB on an ECC-enabled GP102 Tesla P40;
+  `0x0629_0000` at 11 GiB on a GP102 GTX 1080 Ti; `0x050a_0000` at 7,680 MiB
+  on an ECC-enabled GP104 Tesla P4; `0x04bf_0000` at 6 GiB, from a GP106
+  P106-090; on a GM107 `0x0475_0000` at 8 GiB, `0x03cc_0000` at 4 GiB and
+  `0x0365_0000` at 2 GiB), hosting the downward internal
   allocator (page tables, dummy page, runlists, GR group contexts) below a
   top guard that is capped at 48 MiB and shrinks inside the reserve when
   needed so the internal window stays at least 48 MiB wide;
@@ -122,6 +124,16 @@ CUDA total memory:
 
 On a GeForce GTX 750 Ti (2 GiB), stock 580.178.04 answers `HEAP_SIZE` with 2,090,532,864 B;
 the `total / 8` rule gives 1,879,048,192 B.
+
+### Physical evidence (GP102: Tesla P40 24 GiB ECC-enabled and GTX 1080 Ti 11 GiB, bare metal)
+
+CUDA `cuDeviceTotalMem`:
+
+| | Tesla P40 (`10de:1b38`, 23,040 MiB usable ECC) | GTX 1080 Ti (`10de:1b06`, 11,264 MiB usable) |
+|---|---|---|
+| stock 580.178.04 | 24,018,616,320 B (22,906 MiB free, 135 MiB reserved) | 11,707,809,792 B (11,166 MiB free, 99 MiB reserved) |
+| nvdriver before | 23,622,320,128 B (22,528 MiB) | 11,274,289,152 B (10,752 MiB) |
+| nvdriver now | 24,018,616,320 B (22,906 MiB) | 11,707,809,792 B (11,166 MiB) |
 
 ### Physical evidence (GP104: Tesla P4, 8 GiB ECC-enabled, VFIO guest)
 
