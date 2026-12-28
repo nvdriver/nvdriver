@@ -761,10 +761,11 @@ Existing entries keep their original numbers.
     removing an overlapping mapping if the translated kind exceeds 0xf. A GB20x mapping GPU also rejects peer
     depth/stencil kinds 1–5 and 0xa–0xe. For system and local video memory a kind above 0xf still produces an
     empty entry and a successful map call, and access faults as unmapped.
-  - On a first multi-GPU external map, integrated UVM checks later targets for those layout refusals before
-    publishing the first mapping. Other validation failures keep the ordered map and rollback behavior of
-    R580 `uvm_map_external_allocation`. An early layout refusal can precede a failure that would only surface
-    while pinning the memory or installing the first mapping.
+  - On a first multi-GPU external map, integrated UVM looks for those layout refusals before publishing
+    the first mapping. It stops at an intermediate target if readiness needs a rollback retry, a pin buffer
+    allocation or another check that can fail. The scan resumes after that target passes its ordered checks.
+    A refusal then unwinds earlier mappings. Other validation failures keep R580’s ordered map and rollback
+    behavior. A layout refusal can precede a failure that only surfaces while pinning or installing a mapping.
 - **No longer different**: integrated UVM's own entries (managed memory, semaphore pools) had kind 0 also from Turing
   on. `ga10x_kind` now writes 6 there, in MMU versions 2 and 3. External peer mappings now use the same kind selection
   as local mappings, including BAR1 at 4 KiB and 2 MiB. Both UVM paths resolve an explicit generic block-linear

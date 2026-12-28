@@ -790,6 +790,9 @@ impl Backend for Mock {
     fn external_map_rollback_pending(&self, _token: u64) -> bool {
         self.rollback_pending
     }
+    fn external_map_ready_without_work(&self, token: u64, _pins: usize) -> bool {
+        !self.rollback_pending && !matches!(self.not_ready, Some((refused, _)) if refused == token)
+    }
     fn flush_pending_external_rollback(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
         self.rollback_flush_calls
             .push(format!("flush_pending_external_rollback {token:x}"));
@@ -8217,6 +8220,105 @@ fn initial_external_map_rejects_a_later_unsupported_layout_before_publication() 
     assert_eq!(map(&mut file, &mut mock, base, PAGE_SIZE, &both, 2), 0);
     assert_eq!(checked_maps(&file).len(), 2);
     assert!(mock.prepare_replace_calls.is_empty());
+}
+
+fn three_gpu_layout_fixture<const R: usize>() -> (File<R, 4>, Mock, u64) {
+    let (mut file, mut mock) = ready_in::<R, 4>();
+    for uuid in [&UUID_B, &UUID_C] {
+        assert_eq!(register_gpu(&mut file, &mut mock, uuid).0, 0);
+        assert_eq!(register_va_space(&mut file, &mut mock, uuid), 0);
+    }
+    let base = 0x2_0000_0000;
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            base,
+            PAGE_SIZE
+        ),
+        0
+    );
+    mock.taken();
+    mock.unsupported_layout = Some(0x103);
+    (file, mock, base)
+}
+
+#[test]
+fn initial_external_map_keeps_an_intermediate_readiness_error_before_a_layout_refusal() {
+    let (mut file, mut mock, base) = three_gpu_layout_fixture::<3>();
+    mock.rollback_flush_calls.clear();
+    let entries = [UUID_A, UUID_B, UUID_C].map(|uuid| attributes(&uuid, [0; 5]));
+    let timeout = NvStatus(0x65);
+    mock.not_ready = Some((0x102, timeout));
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+        timeout.0
+    );
+    let mapped_then_undone = [
+        "map_external 101 5c000052 200000000 1000 0 0",
+        "unmap_external 101 200000000 1000",
+    ];
+    assert_eq!(mock.taken(), mapped_then_undone);
+    assert!(mock
+        .rollback_flush_calls
+        .iter()
+        .any(|call| call.ends_with(" 102")));
+    assert!(!mock
+        .rollback_flush_calls
+        .iter()
+        .any(|call| call.ends_with(" 103")));
+
+    // B now needs work, but its ordered readiness check succeeds. Resume at B,
+    // reject C before publishing B, and unwind A through the normal cleanup.
+    mock.not_ready = None;
+    mock.rollback_pending = true;
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(mock.taken(), mapped_then_undone);
+    assert!(checked_maps(&file).is_empty());
+    assert!(mock.pins.is_empty());
+
+    // With no work pending, the scan can reach C before A is mapped.
+    mock.rollback_pending = false;
+    mock.rollback_flush_calls.clear();
+    assert_eq!(
+        map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+        status::NOT_SUPPORTED.0
+    );
+    assert!(mock.taken().is_empty());
+    assert_eq!(
+        mock.rollback_flush_calls,
+        ["flush_pending_external_rollback 101"]
+    );
+    assert!(checked_maps(&file).is_empty());
+    assert!(mock.pins.is_empty());
+    assert!(mock.prepare_replace_calls.is_empty());
+    assert!(mock.release_replace_calls.is_empty());
+}
+
+#[test]
+fn initial_layout_scan_counts_only_distinct_targets_against_map_capacity() {
+    let (mut file, mut mock, base) = three_gpu_layout_fixture::<1>();
+    for (middle, expected) in [(UUID_B, status::NO_MEMORY), (UUID_A, status::NOT_SUPPORTED)] {
+        let entries = [UUID_A, middle, UUID_C].map(|uuid| attributes(&uuid, [0; 5]));
+        assert_eq!(
+            map(&mut file, &mut mock, base, PAGE_SIZE, &entries, 3),
+            expected.0
+        );
+        assert!(checked_maps(&file).is_empty());
+        assert!(mock.pins.is_empty());
+        let log = mock.taken();
+        if middle == UUID_A {
+            assert!(log.is_empty());
+        } else {
+            assert!(log
+                .iter()
+                .any(|call| call == "external map table full gpu=1"));
+        }
+    }
 }
 
 #[test]

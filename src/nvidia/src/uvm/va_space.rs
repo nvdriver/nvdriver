@@ -639,6 +639,11 @@ pub trait Backend {
     ) -> Result<(), Unavailable> {
         Ok(())
     }
+    /// Can the layout scan pass this intermediate target without skipping a possible
+    /// readiness error? False defers to the ordered flush and pin-capacity check.
+    fn external_map_ready_without_work(&self, _gpu_va_space: u64, _pins: usize) -> bool {
+        false
+    }
     /// Reserves capacity in `gpu_va_space` for up to `count` deferred external pins so a later
     /// VA-space teardown (`defer_external_pin_on_va_space_destroy`) cannot run out of memory and
     /// drop pin ownership.
@@ -2713,7 +2718,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
             let mut mapped = 0u32;
             let mut result = status::OK;
-            for index in 0..count as usize {
+            let mut scan_at = 0;
+            'targets: for index in 0..count as usize {
                 let (gpu, token, attributes) = match self.validate_external_map_entry(
                     environment,
                     backend,
@@ -2739,13 +2745,24 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                     result = reserve_status;
                     break;
                 }
-                // A first mapping has no replacement preflight. After the first target's
-                // checks, reject a known incompatible peer layout before publishing any
-                // leaf (SD-52). Stop at any other error and keep R580's ordered map and
-                // rollback path. Check each entry, including repeated GPUs with overrides.
-                if index == 0 && count > 1 && prepared_gpus == 0 && self.map_count < R {
-                    for next in 1..count as usize {
-                        let Ok((_, target, attrs)) =
+                // On an initial map, reject incompatible peer layouts before publication
+                // where possible (SD-52). Never skip a flush or fallible reservation to do
+                // so. Resume the scan after that target passes its normal readiness check.
+                if index == scan_at && index + 1 < count as usize && prepared_gpus == 0 {
+                    scan_at = count as usize;
+                    let mut seen = mapped;
+                    let mut projected = self.map_count;
+                    let mut previous = gpu.id;
+                    for next in index + 1..count as usize {
+                        // A repeated GPU replaces the same window, consuming no extra slot.
+                        if seen & (1 << previous) == 0 {
+                            if projected >= R {
+                                break;
+                            }
+                            seen |= 1 << previous;
+                            projected += 1;
+                        }
+                        let Ok((other, target, attrs)) =
                             self.external_map_target(environment, block, next, base, length)
                         else {
                             break;
@@ -2753,10 +2770,24 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         match backend
                             .external_layout_supported(target, &memory, length, offset, &attrs)
                         {
-                            Ok(false) => return Ok(status::NOT_SUPPORTED),
+                            Ok(false) => {
+                                // A resumed scan can have earlier mappings to roll back.
+                                result = status::NOT_SUPPORTED;
+                                break 'targets;
+                            }
                             Ok(true) => {}
                             Err(_) => break,
                         }
+                        if next + 1 < count as usize
+                            && !backend.external_map_ready_without_work(
+                                target,
+                                projected.saturating_add(2),
+                            )
+                        {
+                            scan_at = next;
+                            break;
+                        }
+                        previous = other.id;
                     }
                 }
                 // For multi-GPU replacements, Phase 1 already prepared boundary splits and

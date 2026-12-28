@@ -6081,6 +6081,15 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn external_map_ready_without_work(&self, token: u64, pins: usize) -> bool {
+        // A pending rollback can fail during ensure_ready. Growing the pin vector
+        // can fail too. Neither operation belongs in the read-only layout scan.
+        find_tree(token).is_some_and(|tree| {
+            let deferred = &tree.deferred_external_pins;
+            !tree.is_quarantined() && deferred.cap() - deferred.len() >= pins
+        })
+    }
+
     fn reserve_deferred_external_pins(
         &mut self,
         gpu_va_space: u64,
@@ -20055,17 +20064,29 @@ mod tests {
         page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
+        assert!(!backend.external_map_ready_without_work(token, 32));
+        assert_eq!(find_tree(token).unwrap().deferred_external_pins.cap(), 0);
         assert_eq!(
             backend.reserve_deferred_external_pins(token, 32).unwrap(),
             status::OK
         );
         let cap = find_tree_mut(token).unwrap().deferred_external_pins.cap();
         assert!(cap >= 32);
+        assert!(backend.external_map_ready_without_work(token, cap));
+        assert!(!backend.external_map_ready_without_work(token, cap + 1));
+        find_tree_mut(token).unwrap().tlb_rollback_pending = true;
+        assert!(!backend.external_map_ready_without_work(token, 1));
+        assert!(find_tree(token).unwrap().tlb_rollback_pending);
+        find_tree_mut(token).unwrap().tlb_rollback_pending = false;
+        find_tree_mut(token).unwrap().pdb_detached = true;
+        assert!(!backend.external_map_ready_without_work(token, 1));
+        find_tree_mut(token).unwrap().pdb_detached = false;
         for pin in 1u32..=32 {
             backend
                 .defer_external_pin_on_va_space_destroy(token, pin)
                 .unwrap();
         }
+        assert!(!backend.external_map_ready_without_work(token, cap));
         let tree = find_tree_mut(token).unwrap();
         assert_eq!(tree.deferred_external_pins.len(), 32);
         assert_eq!(tree.deferred_external_pins.cap(), cap);
