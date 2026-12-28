@@ -11666,7 +11666,8 @@ unsafe fn finish_quiesced_irq_rearm(
         // SAFETY: Caller guarantees `pci_for_note` is the GPU's live PCI handle or null.
         unsafe { crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err) };
         // SAFETY: Caller holds `nv_rs_rmapi_lock` and `rearm_irq_handle` has returned.
-        unsafe { mask_all_or_fail_close_irq_for_gpu(gpu_id, irq_handle) };
+        if rearm_err != crate::rmapi_engine::STALL_ARM_REFUSED { unsafe { mask_all_or_fail_close_irq_for_gpu(gpu_id, irq_handle) } }
+        if crate::rmapi_engine::irq_refresh_owed(gpu_id) { return; } // the next poll is arranged already: one poll uses one fast retry
         crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         return;
     }

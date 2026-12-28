@@ -2989,6 +2989,7 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool, top_locked: bool)
             || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
         {
             // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
+            // A refused stall arm is no error here: the C adapter would mask these sources too (`STALL_ARM_REFUSED`).
             rc = e.unmask_hw(owner_arm);
         }
         rc

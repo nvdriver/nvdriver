@@ -1348,6 +1348,7 @@ int nv_rs_irq_arm_with(void *ptr, int (*bound)(void *), int (*unmask)(void *))
             size_t flags = nv_rs_irq_top_lock(ptr);
             int err = unmask(irq_ctx);
             nv_rs_irq_top_unlock(ptr, flags);
+            if (err) irq_ops->mask(irq_ctx); /* irq_adapter.c rolls back */
             return err;
         }
         return irq_ops->unmask(irq_ctx);
