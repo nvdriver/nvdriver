@@ -1519,7 +1519,7 @@ pub fn service_pbdma_intr_with_sink(
     let reg1 = PPBDMA_INTR_1_BASE + p * PPBDMA_STRIDE;
     let i0 = read_non_pri_fault(io, reg0)?;
     let i1 = read_non_pri_fault(io, reg1)?;
-    let unreadable_bank = i0.is_none() || i1.is_none();
+    let mut unreadable_bank = i0.is_none() || i1.is_none();
     let valid_i0 = i0.unwrap_or(0);
     let valid_i1 = i1.unwrap_or(0);
     if valid_i0 == 0 && valid_i1 == 0 {
@@ -1592,6 +1592,7 @@ pub fn service_pbdma_intr_with_sink(
         && (i0_clear & (PPBDMA_INTR_0_METHOD_OR_SEMAPHORE | PPBDMA_INTR_0_CLEAR_FAULTED_ERROR)) != 0
     {
         i0_clear &= !(PPBDMA_INTR_0_METHOD_OR_SEMAPHORE | PPBDMA_INTR_0_CLEAR_FAULTED_ERROR);
+        unreadable_bank = true;
     } else {
         let drop_mask = failed_pbdma_method_mask(boot0_arch, i0_clear, pbdma_ctx != 0);
         if drop_mask != 0 {
@@ -2288,6 +2289,8 @@ impl StormGuardedServicer {
             } else {
                 (false, false, false)
             };
+        let mut ever_drained_pgraph = pgraph_drained;
+        let mut pgraph_recheck_budget_ex = false;
 
         if (self.active_mask & PMC_BIT_PMU) != 0 {
             let pmu_intr = Self::tag_err(io.read32(PPWR_FALCON_IRQSTAT), outcome, PMC_BIT_PMU)?;
@@ -2357,17 +2360,22 @@ impl StormGuardedServicer {
                     if fresh_gr == PGRAPH_INTR_SW_METHOD
                         || ((fresh_gr & PGRAPH_INTR_EXCEPTION) != 0
                             && (!sink.can_accept()
-                                || (pgraph_drained && pgraph_budget == 0 && pure_ex)))
+                                || (pgraph_budget == 0
+                                    && ever_drained_pgraph
+                                    && (pgraph_drained || pgraph_recheck_budget_ex)
+                                    && pure_ex)))
                     {
                         remaining &= !PMC_BIT_PGRAPH;
                     } else if fresh_gr != 0 && pgraph_drained && pgraph_budget != 0 {
-                        let (drained2, deferred2, _) = Self::tag_err(
+                        let (drained2, deferred2, last_real_ex2) = Self::tag_err(
                             self.drain_pgraph_intr(io, outcome, sink, &mut pgraph_budget),
                             outcome,
                             PMC_BIT_PGRAPH,
                         )?;
                         pgraph_drained = drained2;
+                        ever_drained_pgraph |= drained2;
                         pgraph_deferred_for_batch = deferred2;
+                        pgraph_recheck_budget_ex = !drained2 && pgraph_budget == 0 && last_real_ex2;
                         remaining =
                             Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
                         continue;
@@ -5592,5 +5600,95 @@ mod tests {
             .unwrap();
         assert!(!srv2.pgraph_fifo_restore_pending);
         assert_eq!(fifo_gpu.get(PGRAPH_FIFO), 1);
+
+        // Unreadable PMC_BOOT_0 with METHOD/SEMAPHORE pending leaves those bits unacked and
+        // returns UnreadableBank rather than reporting Serviced.
+        let mut boot_fault = FakeGpu::new();
+        boot_fault.set(PMC_BOOT_0, 0xbadf_1100);
+        boot_fault.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_METHOD_OR_SEMAPHORE);
+        boot_fault.set(PPBDMA_INTR_1_BASE, 0);
+        let mut out3 = ServiceOutcome::default();
+        assert_eq!(
+            service_pbdma_intr_with_sink(&mut boot_fault, 0, &mut out3, &mut (), true).unwrap(),
+            PbdmaServiceStep::UnreadableBank
+        );
+        assert_eq!(
+            boot_fault.get(PPBDMA_INTR_0_BASE),
+            PPBDMA_INTR_0_METHOD_OR_SEMAPHORE
+        );
+    }
+
+    #[test]
+    fn racing_pgraph_exceptions_exhausting_recheck_budget_do_not_quarantine() {
+        struct RacingExGpu {
+            phase: u32,
+            gr_intr: u32,
+            pmc_reads: u32,
+            pmc_intr_en: u32,
+        }
+        impl RegisterIo for RacingExGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    PMC_INTR_EN_0 => self.pmc_intr_en,
+                    PMC_INTR_0 => {
+                        self.pmc_reads += 1;
+                        if self.pmc_reads == 1 {
+                            // First recheck after 63 drained exceptions: 2 fresh exceptions arrive.
+                            self.gr_intr = PGRAPH_INTR_EXCEPTION;
+                            self.phase = 65;
+                            PMC_BIT_PGRAPH
+                        } else if self.gr_intr != 0 {
+                            PMC_BIT_PGRAPH
+                        } else {
+                            0
+                        }
+                    }
+                    PGRAPH_INTR => self.gr_intr,
+                    PGRAPH_EXCEPTION => {
+                        if self.gr_intr != 0 {
+                            0x1
+                        } else {
+                            0
+                        }
+                    }
+                    PGRAPH_FIFO => 1,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_CLEAR_0 => self.pmc_intr_en &= !value,
+                    PMC_INTR_EN_SET_0 => self.pmc_intr_en |= value,
+                    PGRAPH_INTR if (value & PGRAPH_INTR_EXCEPTION) != 0 => {
+                        if self.phase < 62 {
+                            self.phase += 1;
+                            self.gr_intr = PGRAPH_INTR_EXCEPTION;
+                        } else if self.phase == 62 {
+                            // 63rd exception cleared -> read 0 on first drain with budget=1 left.
+                            self.phase = 63;
+                            self.gr_intr = 0;
+                        } else if self.phase == 65 {
+                            // 64th exception cleared on recheck -> 2nd racing exception remains.
+                            self.phase = 66;
+                            self.gr_intr = PGRAPH_INTR_EXCEPTION;
+                        } else {
+                            self.gr_intr = 0;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut gpu = RacingExGpu {
+            phase: 0,
+            gr_intr: PGRAPH_INTR_EXCEPTION,
+            pmc_reads: 0,
+            pmc_intr_en: PMC_BIT_PGRAPH,
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
     }
 }

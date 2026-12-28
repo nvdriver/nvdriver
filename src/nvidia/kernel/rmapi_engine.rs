@@ -7885,17 +7885,20 @@ impl LiveEngine {
             },
         };
         let mut io = IrqCheckedIo(self.pci, None);
-        let mut outcome = ServiceOutcome::default();
         let mut poll_outcome = PfifoPollOutcome::Complete;
         let has_sink = batch.is_some();
         for p in 0..pbdma_count {
+            let mut bank_outcome = ServiceOutcome::default();
             let step = if let Some(b) = batch.as_deref_mut() {
                 b.set_gpu_id(self.gpu_id);
-                service_pbdma_intr_with_sink(&mut io, p, &mut outcome, b, true)
+                service_pbdma_intr_with_sink(&mut io, p, &mut bank_outcome, b, true)
             } else {
                 let mut noop = ();
-                service_pbdma_intr_with_sink(&mut io, p, &mut outcome, &mut noop, false)
+                service_pbdma_intr_with_sink(&mut io, p, &mut bank_outcome, &mut noop, false)
             };
+            if has_sink && bank_outcome.pbdma_fatal_xid != 0 {
+                log_gv100_service_outcome(self.gpu_id, &bank_outcome, 0, 0, 0);
+            }
             match step {
                 Ok(PbdmaServiceStep::Serviced) => {}
                 Ok(PbdmaServiceStep::DeferredForSink) => {
@@ -7906,9 +7909,6 @@ impl LiveEngine {
                     poll_outcome = poll_outcome.combine(PfifoPollOutcome::RetryableIoError);
                 }
             }
-        }
-        if has_sink && outcome.pbdma_fatal_xid != 0 {
-            log_gv100_service_outcome(self.gpu_id, &outcome, 0, 0, 0);
         }
         let Ok(intr) = self.pci_read32_checked(0x2100) else {
             return PfifoPollOutcome::RetryableIoError;
@@ -11330,6 +11330,8 @@ impl LiveEngine {
             return outcome.combine(PfifoPollOutcome::RetryableIoError);
         }
         let mut drained_zero = false;
+        let mut pgraph_deferred = false;
+        let mut pgraph_io_err = false;
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
             let Some(gr_intr) = self.read_pri_register(0x40_0100) else {
@@ -11441,6 +11443,7 @@ impl LiveEngine {
                 let has_capacity = true;
                 if !has_capacity {
                     ack_mask &= !0x0020_0000;
+                    pgraph_deferred = true;
                     outcome = outcome.combine(PfifoPollOutcome::Deferred);
                 } else {
                     let mut summary = PgraphExceptionSummary::default();
@@ -11467,6 +11470,7 @@ impl LiveEngine {
                     }
                     if clear_res.is_err() {
                         ack_mask &= !0x0020_0000;
+                        pgraph_io_err = true;
                         outcome = outcome.combine(PfifoPollOutcome::RetryableIoError);
                     }
                 }
@@ -11483,7 +11487,7 @@ impl LiveEngine {
                 return outcome.combine(PfifoPollOutcome::RetryableIoError);
             }
         }
-        if !drained_zero && outcome.is_complete() {
+        if !drained_zero && !pgraph_deferred && !pgraph_io_err {
             match self.read_pri_register(0x40_0100) {
                 Some(0) => {}
                 Some(_) => outcome = outcome.combine(PfifoPollOutcome::BudgetExhausted),
@@ -34832,6 +34836,31 @@ mod tests {
         assert_eq!(
             (merged.xid_code, merged.warp_esr, merged.detail),
             (XID_PBDMA_PUSHBUFFER_CRC_MISMATCH, 0x3, 0x3)
+        );
+
+        // 3. PFIFO Deferred (full local batch) must not hide PGRAPH BudgetExhausted.
+        let mut full_batch = FatalFaultBatch::new(eng.gpu_id);
+        for i in 0..8u64 {
+            full_batch.record(
+                PgraphExceptionSummary {
+                    exception: 1,
+                    current_ctx: 0x8000_0001 + (i as u32),
+                    ..PgraphExceptionSummary::default()
+                },
+                XID_PBDMA_ERROR,
+            );
+        }
+        assert!(full_batch.is_full());
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, PFIFO_INTR_0_PBDMA_INTR);
+            m.plain_regs.insert(pbdma_reg(0, 0x108), 0x0008_0000);
+            m.plain_regs.insert(pbdma_reg(1, 0x148), 0);
+            m.plain_regs.insert(0x40_0100, 0x200);
+            m.plain_regs.insert(0x40_0500, 1);
+        });
+        assert_eq!(
+            eng.service_interrupts_outcome(Some(&mut full_batch)),
+            PfifoPollOutcome::BudgetExhausted
         );
     }
 

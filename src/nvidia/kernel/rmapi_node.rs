@@ -11701,13 +11701,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         );
         match poll_outcome {
             crate::rmapi_engine::PfifoPollOutcome::BudgetExhausted => {
+                // Yield via a 1 ms delayed poll so a continuously reasserting PGRAPH source
+                // with `live_pci_irq=0` cannot spin the RC worker unboundedly.
+                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(1));
+            }
+            crate::rmapi_engine::PfifoPollOutcome::Deferred => {
+                // Capacity-aware follow-up: `nv_rs_pgraph_rc_work_fn` only polls when
+                // `(count + reserved) < RING_CAP`, so a full RC ring waits until capacity
+                // frees while a full local 8-entry batch resumes cleanly after flushing.
                 crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, None);
             }
             crate::rmapi_engine::PfifoPollOutcome::RetryableIoError => {
                 crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
             }
-            crate::rmapi_engine::PfifoPollOutcome::Complete
-            | crate::rmapi_engine::PfifoPollOutcome::Deferred => {}
+            crate::rmapi_engine::PfifoPollOutcome::Complete => {}
         }
         if !refresh_ok {
             if irq_quiesced {
