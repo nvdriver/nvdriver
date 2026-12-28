@@ -137,6 +137,19 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    // The GP102 pre-acknowledgement GR fault capture is a diagnostic outside
+    // the MMIO order under test. Keep it disabled in the fixture; `rd32` only
+    // type-checks the disabled diagnostic branch.
+    fn gr_diag_enabled(&self) -> bool {
+        false
+    }
+
+    fn rd32(&self, _: u64) -> u32 {
+        0
+    }
+
+    fn log_gr_interrupt_state(&mut self, _: u32) {}
+
     /* ENGINE_METHODS */
 }
 

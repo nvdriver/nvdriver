@@ -705,6 +705,12 @@ struct nv_rs_rmapi_alloc {
     bool user_pinned;
     bool kms_pages;
     bool external_dma;
+    struct list_head external_dma_link;
+    bool dma_quarantined;
+    unsigned int dma_retirements;
+    bool dma_release_pending;
+    struct list_head dma_release;
+    u64 retained_charge;
     u64 atomic_pin_count;
     struct nv_rs_ext_release_work *external_rel_work;
     void *external_dma_addrs;

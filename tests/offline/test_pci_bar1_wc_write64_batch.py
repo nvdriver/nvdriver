@@ -1,8 +1,8 @@
 """Offline behavioral check for BAR1 WC 64-bit batched PTE writes/zeros.
 
-Extracts `nv_rs_pci_write_pte64`, `nv_rs_pci_bar1_wc_write64_common`,
-`nv_rs_pci_bar1_wc_write64`, `nv_rs_pci_bar1_wc_write64_batch`, and
-`nv_rs_pci_bar1_wc_zero64_batch` directly from `kernel-open/nvidia/pci_adapter.c`,
+Extracts `nv_rs_pci_bar1_wc_ready_locked`, `nv_rs_pci_write_pte64`, `nv_rs_pci_bar1_wc_write64_common`,
+`nv_rs_pci_bar1_wc_write64`, `nv_rs_pci_bar1_wc_write64_batch`, and `nv_rs_pci_bar1_wc_zero64_batch` directly from
+`kernel-open/nvidia/pci_adapter.c`,
 compiles them against instrumented MMIO/WC-flush stubs (both `CONFIG_64BIT`
 atomic 64-bit `writeq_relaxed` and 32-bit `writel_relaxed` fallback paths),
 and verifies empty no-ops, error/bounds rejection, exact-boundary stores,
@@ -35,10 +35,21 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define __iomem
 
+struct mutex { int unused; };
+static void mutex_lock(struct mutex *m) { (void)m; }
+static void mutex_unlock(struct mutex *m) { (void)m; }
+static void cond_resched(void) {}
+
+#define NV_RS_BAR1_WC_CHUNK_BYTES (2ULL << 20)
+#define NV_RS_BAR1_WC_CHUNK_WORDS ((u32)(NV_RS_BAR1_WC_CHUNK_BYTES / 4))
+#define NV_RS_BAR1_WC_CHUNK_QWORDS ((u32)(NV_RS_BAR1_WC_CHUNK_BYTES / 8))
+
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
     bool removed;
+    bool bar0_frozen;
+    struct mutex access;
 };
 
 static bool nv_rs_pci_is_removed(const struct nv_rs_pci *p)
@@ -115,6 +126,7 @@ int main(void)
     };
     int rc;
 
+    memset(&pci, 0, sizeof(pci));
     for (int i = 0; i < 10; i++)
         backing[i] = INIT;
     backing[0] = GUARD;
@@ -229,14 +241,20 @@ int main(void)
 class PciBar1WcWrite64BatchTests(unittest.TestCase):
     def _extract_production_slice(self) -> str:
         text = SOURCE.read_text(encoding="utf-8")
-        match = re.search(
+        ready = re.search(
+            r"^static int nv_rs_pci_bar1_wc_ready_locked\(.*?^\}",
+            text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(ready, "failed to extract nv_rs_pci_bar1_wc_ready_locked")
+        batch = re.search(
             r"^static inline void nv_rs_pci_write_pte64\(.*?"
             r"^int nv_rs_pci_bar1_wc_zero64_batch\(.*?^\}",
             text,
             re.M | re.S,
         )
-        self.assertIsNotNone(match, "failed to extract BAR1 WC write64 batch helpers")
-        return match.group(0)
+        self.assertIsNotNone(batch, "failed to extract BAR1 WC write64 batch helpers")
+        return ready.group(0) + "\n" + batch.group(0)
 
     def test_production_bar1_wc_write64_batch_64bit_and_32bit(self):
         cc = shutil.which("cc") or shutil.which("gcc")

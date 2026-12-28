@@ -57,6 +57,7 @@ unsafe extern "C" {
     ) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
+    fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
@@ -140,6 +141,8 @@ struct Entry {
     /// Non-stall bits enabled now (stuck bits leave it).
     nonstall: AtomicU32,
     on: AtomicBool,
+    /// Stopped because the device was abandoned (frozen BAR0 or removed): no hardware access.
+    lost: AtomicBool,
     pending: AtomicU32,
     /// Incremented on every [`start`] and [`stop`] lifecycle transition of this slot, so a
     /// deferred snapshot can tell that the slot was reused or torn down around its `pending` swap.
@@ -198,6 +201,7 @@ const EMPTY: Entry = Entry {
     owned_stall: AtomicU32::new(0),
     nonstall: AtomicU32::new(0),
     on: AtomicBool::new(false),
+    lost: AtomicBool::new(false),
     pending: AtomicU32::new(0),
     generation: AtomicU32::new(0),
     stall_pending: AtomicBool::new(false),
@@ -647,7 +651,9 @@ unsafe extern "C" fn gp100_mask(ctx: *mut c_void) -> i32 {
     // serializes all entry mutations.
     let e = unsafe { &*ctx.cast::<Entry>() };
     e.on.store(false, Ordering::Release);
-    e.clear_owned(&mut Io(e.pci()));
+    if !e.lost.load(Ordering::Acquire) {
+        e.clear_owned(&mut Io(e.pci()));
+    }
     0
 }
 
@@ -662,7 +668,11 @@ unsafe extern "C" fn gp100_unmask(ctx: *mut c_void) -> i32 {
     let pci = e.pci();
     let m = e.nonstall.load(Ordering::Acquire);
     let owned_stall = e.owned_stall_mask();
-    if pci.is_null() || e.tripped.load(Ordering::Acquire) || m | owned_stall == 0 {
+    if pci.is_null()
+        || e.lost.load(Ordering::Acquire)
+        || e.tripped.load(Ordering::Acquire)
+        || m | owned_stall == 0
+    {
         return ENODEV;
     }
     e.on.store(true, Ordering::Release);
@@ -689,7 +699,7 @@ unsafe extern "C" fn gp100_top(ctx: *mut c_void, _vector: u32) -> u32 {
     // serializes all entry mutations.
     let e = unsafe { &*ctx.cast::<Entry>() };
     let pci = e.pci();
-    if pci.is_null() {
+    if pci.is_null() || e.lost.load(Ordering::Acquire) {
         return NONE;
     }
     let mut io = Io(pci);
@@ -758,7 +768,7 @@ unsafe extern "C" fn gp100_thread(ctx: *mut c_void, _vector: u32) {
     let e = unsafe { &*ctx.cast::<Entry>() };
     let (tripped, do_stall, do_post, trip_info) = {
         let _lock = EventsLock::acquire();
-        if e.pci().is_null() {
+        if e.pci().is_null() || e.lost.load(Ordering::Acquire) {
             return;
         }
         if e.tripped.load(Ordering::Acquire) {
@@ -843,6 +853,7 @@ fn reset(e: &Entry) {
     e.owned_stall.store(0, Ordering::Release);
     e.nonstall.store(0, Ordering::Relaxed);
     e.on.store(false, Ordering::Release);
+    e.lost.store(false, Ordering::Release);
     e.pending.store(0, Ordering::Relaxed);
     e.stall_pending.store(false, Ordering::Relaxed);
     e.stall_parked.store(false, Ordering::Relaxed);
@@ -1126,9 +1137,11 @@ fn release_claimed(e: &Entry) {
 }
 
 /// Before the GP100 runtime is deactivated: everything [`start`] enabled off, the vector freed,
-/// the counters noted. Nothing happens for a GPU [`start`] did not arm.
+/// the counters noted. Nothing happens for a GPU [`start`] did not arm. `abandoned` is set when
+/// the runtime stop gave the device up (frozen BAR0 or removed): the vector is closed with the
+/// lost-device path and the slot released, while BAR0 is left alone.
 #[inline(never)]
-pub(crate) fn stop(pci: *mut c_void) {
+pub(crate) fn stop(pci: *mut c_void, abandoned: bool) {
     if pci.is_null() {
         return;
     }
@@ -1139,23 +1152,31 @@ pub(crate) fn stop(pci: *mut c_void) {
     let mut saved = ns::PfifoInterrupts::zeroed();
     let (irq, pfifo_saved) = {
         let _lock = EventsLock::acquire();
+        e.lost.store(abandoned, Ordering::Release);
         e.on.store(false, Ordering::Release);
         // Invalidate any deferred snapshot taken around the stop/release, before the slot can be
         // claimed and started again.
         e.generation.fetch_add(1, Ordering::AcqRel);
         let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
-        e.clear_owned(&mut io);
+        if !abandoned {
+            e.clear_owned(&mut io);
+        }
         let pfifo_saved = e.take_pfifo_saved(&mut saved);
         (irq, pfifo_saved)
     };
     let closed = if irq.is_null() {
         0
+    } else if abandoned {
+        // SAFETY: `irq` was taken out of the entry under `EventsLock` and is owned here; the
+        // lock is not held, and the lost path frees the handler, vectors and PCI reference
+        // without calling `gp100_mask` against an unavailable BAR0.
+        unsafe { nv_rs_irq_close_lost(irq) }
     } else {
         // SAFETY: `irq` was taken out of the entry under `EventsLock` and is owned here; the
         // lock is not held, so `nv_rs_irq_close` can run `gp100_mask`.
         unsafe { nv_rs_irq_close(irq) }
     };
-    if pfifo_saved {
+    if pfifo_saved && !abandoned {
         ns::restore_pfifo_interrupts(&mut io, &saved);
     }
     let (fl, irqs, posts, seen, registered, stall_serviced, races, parks, kicks, stuck, foreign, en_ns, en_st) = {
@@ -1164,6 +1185,14 @@ pub(crate) fn stop(pci: *mut c_void) {
         if e.stall_parked.load(Ordering::Relaxed) {
             fl |= flags::STALL_PARKED;
         }
+        let (en_ns, en_st) = if abandoned {
+            (0, 0)
+        } else {
+            (
+                io.rd(ns::PMC_INTR_EN_NONSTALL),
+                io.rd(ns::PMC_INTR_EN_STALL),
+            )
+        };
         (
             fl,
             e.irqs.load(Ordering::Relaxed),
@@ -1176,8 +1205,8 @@ pub(crate) fn stop(pci: *mut c_void) {
             e.stall_kicks.load(Ordering::Relaxed),
             e.stuck.load(Ordering::Relaxed),
             e.foreign.load(Ordering::Relaxed),
-            io.rd(ns::PMC_INTR_EN_NONSTALL),
-            io.rd(ns::PMC_INTR_EN_STALL),
+            en_ns,
+            en_st,
         )
     };
     // SAFETY: `pci` is a live PCI adapter handle; notes are emitted outside `EventsLock`.

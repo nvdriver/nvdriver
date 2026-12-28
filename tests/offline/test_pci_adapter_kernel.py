@@ -232,6 +232,33 @@ static inline void mutex_unlock(struct mutex *m) {
 #endif
 """
 
+MOCK_RWSEM_H = """\
+#ifndef _MOCK_LINUX_RWSEM_H
+#define _MOCK_LINUX_RWSEM_H
+#include <assert.h>
+struct rw_semaphore { int readers; int writer; };
+static inline void init_rwsem(struct rw_semaphore *s) { s->readers = 0; s->writer = 0; }
+static inline void down_read(struct rw_semaphore *s) {
+    assert(s->writer == 0);
+    s->readers++;
+}
+static inline void up_read(struct rw_semaphore *s) {
+    assert(s->writer == 0);
+    assert(s->readers > 0);
+    s->readers--;
+}
+static inline void down_write(struct rw_semaphore *s) {
+    assert(s->writer == 0);
+    assert(s->readers == 0);
+    s->writer = 1;
+}
+static inline void up_write(struct rw_semaphore *s) {
+    assert(s->writer == 1);
+    s->writer = 0;
+}
+#endif
+"""
+
 MOCK_SPINLOCK_H = """\
 #ifndef _MOCK_LINUX_SPINLOCK_H
 #define _MOCK_LINUX_SPINLOCK_H
@@ -1212,6 +1239,7 @@ class PciAdapterKernelHostTests(unittest.TestCase):
                 "kref.h": MOCK_KREF_H,
                 "list.h": MOCK_LIST_H,
                 "mutex.h": MOCK_MUTEX_H,
+                "rwsem.h": MOCK_RWSEM_H,
                 "spinlock.h": MOCK_SPINLOCK_H,
                 "sched.h": MOCK_SCHED_H,
                 "workqueue.h": MOCK_WORKQUEUE_H,

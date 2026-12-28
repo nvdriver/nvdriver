@@ -1,7 +1,8 @@
 """Kernel accesses to client memory while a DMA unmap of it is in flight, in rmapi_node.c.
 
-Compiles the production functions that unmap an allocation, write into client memory and read it, against host stubs
-with a bounce buffer of their own. During the unlocked part of the unmap the kernel writes into the same pages.
+Compiles the production functions that unmap an allocation, read and write client memory and check/CAS it, against host
+stubs with a bounce buffer of their own. During the unlocked part of an ordinary unmap a physical alias keeps kernel
+access to the pages; a retiring or quarantined unmap still rejects it.
 """
 
 import subprocess
@@ -29,14 +30,25 @@ typedef u64 dma_addr_t;
 #define PAGE_SHIFT 12
 #define PAGE_SIZE 4096UL
 #define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
-#define NV_RS_STATUS_NO_MEMORY 0x51u
+#define NV_RS_DMA_SCAN_BUDGET 262144u
+#define NV_RS_STATUS_OBJECT_NOT_FOUND 0x57u
+#define NV_RS_STATUS_BUSY_RETRY 0x3u
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1fu
+#define NV_RS_STATUS_NOT_SUPPORTED 0x56u
+#define NV_RS_STATUS_INVALID_STATE 0x40u
+#define NV_RS_STATUS_NO_MEMORY 0x51u
 #define smp_wmb() __atomic_thread_fence(__ATOMIC_RELEASE)
 #define wmb() smp_wmb()
 #define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
+#define READ_ONCE(x) (x)
 struct device { bool coherent; };
 #define dev_is_dma_coherent(dev) ((dev)->coherent)
 struct list_head { struct list_head *next, *prev; };
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member); \
+         &(pos)->member != (head); \
+         pos = container_of((pos)->member.next, __typeof__(*pos), member))
 static struct list_head nv_rs_rmapi_pending_unmap_list = {
     &nv_rs_rmapi_pending_unmap_list, &nv_rs_rmapi_pending_unmap_list,
 };
@@ -62,12 +74,19 @@ struct nv_rs_dma_sync_ctx {
     enum dma_data_direction dir;
 };
 struct nv_rs_rmapi_alloc { bool external_dma, writable; u64 count; void *kernel; };
+struct nv_rs_dma_check_ctx {
+    const struct nv_rs_rmapi_alloc *alloc;
+    u64 offset;
+    u64 length;
+    bool needs_sync;
+};
 struct sg_table { int unused; };
 struct nv_rs_rmapi_dma_map {
     struct device *dev;
     enum dma_data_direction dir;
     u32 gpu_id;
     bool coherent, needs_sync, sg_mapped, contiguous;
+    bool retiring, quarantined;
     u64 map_bytes, count, mapped_pages_count;
     struct sg_table sgt;
     struct list_head pending_unmap_node;
@@ -83,7 +102,11 @@ static bool locked;
 /* Two pages of client memory and what the device sees of them: address 0x1000 + offset. */
 static u8 pages[2 * PAGE_SIZE], bounce[2 * PAGE_SIZE];
 static struct nv_rs_rmapi_alloc memory = { .writable = true, .count = 2 };
+/* A second record of the same physical pages: its ordinary unmap is what the access below aliases. */
+static struct nv_rs_rmapi_alloc alias_memory = { .writable = true, .count = 2 };
 static struct nv_rs_rmapi_dma_map map, *registered;
+static u64 checked_start_pg, checked_pg_count;
+static unsigned pending_checks;
 static void copy_back(dma_addr_t addr, size_t size)
 {
     assert(addr >= 0x1000 && addr - 0x1000 + size <= sizeof(pages));
@@ -101,7 +124,7 @@ static void dma_sync_single_for_device(struct device *dev, dma_addr_t addr, size
 {
     (void)dev; (void)addr; (void)size; (void)dir;
 }
-/* An unmap starts with a kernel write into the page, and copies back only when it is asked to. */
+/* An unmap starts with a kernel access into the page, and copies back only when it is asked to. */
 static void kernel_writes(void);
 static u64 unmapped;
 static void dma_unmap_page_attrs(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir,
@@ -146,7 +169,7 @@ static struct nv_rs_rmapi_dma_map *nv_rs_dma_reg_pop_for_alloc(struct nv_rs_rmap
 {
     struct nv_rs_rmapi_dma_map *dm = registered;
 
-    assert(locked && alloc == &memory);
+    assert(locked && (alloc == &memory || alloc == &alias_memory));
     registered = NULL;
     return dm;
 }
@@ -155,6 +178,57 @@ static unsigned freed;
 static void nv_rs_rmapi_dma_map_free_unmapped(struct nv_rs_rmapi_dma_map *dm) { freed += dm == &map; }
 static void *nv_rs_rmapi_kernel_map_pages(struct nv_rs_rmapi_alloc *alloc) { (void)alloc; return pages; }
 static bool nv_rs_rmapi_kernel_is_wc(const struct nv_rs_rmapi_alloc *alloc) { (void)alloc; return false; }
+static u32 nv_rs_rmapi_alloc_ensure_kernel_locked(struct nv_rs_rmapi_alloc *alloc)
+{
+    assert(locked && alloc == &memory);
+    if (!alloc->kernel)
+        alloc->kernel = nv_rs_rmapi_kernel_map_pages(alloc);
+    return alloc->kernel ? 0 : NV_RS_STATUS_NO_MEMORY;
+}
+static int nv_rs_rmapi_has_bounced_alias_locked(struct nv_rs_rmapi_alloc *alloc, u64 offset, u64 length)
+{
+    (void)alloc; (void)offset; (void)length;
+    return 0;
+}
+static void nv_rs_dma_check_needs_sync(void *dm, void *ctx) { (void)dm; (void)ctx; }
+static void nv_rs_rmapi_sync_bounced_page_locked(struct nv_rs_rmapi_alloc *alloc,
+                                                 const struct nv_rs_dma_sync_ctx *direct,
+                                                 u64 offset, u64 length, bool for_device)
+{
+    (void)alloc; (void)direct; (void)offset; (void)length; (void)for_device;
+    assert(locked);
+}
+static u64 cmpxchg64(u64 *ptr, u64 expected, u64 desired)
+{
+    u64 old = *ptr;
+
+    if (old == expected)
+        *ptr = desired;
+    return old;
+}
+static u32 cmpxchg(u32 *ptr, u32 expected, u32 desired)
+{
+    u32 old = *ptr;
+
+    if (old == expected)
+        *ptr = desired;
+    return old;
+}
+static int nv_rs_rmapi_range_overlaps_dma_map_checked(struct nv_rs_rmapi_alloc *a, u64 start_pg,
+                                                      u64 pg_count,
+                                                      struct nv_rs_rmapi_alloc *peer_alloc,
+                                                      struct nv_rs_rmapi_dma_map *peer_dm,
+                                                      size_t *scan_budget)
+{
+    (void)peer_dm; (void)scan_budget;
+    assert(locked && a == &memory);
+    assert(peer_alloc == &memory || peer_alloc == &alias_memory);
+    assert(pg_count > 0 && start_pg < a->count && start_pg + pg_count <= a->count);
+    checked_start_pg = start_pg;
+    checked_pg_count = pg_count;
+    pending_checks++;
+    return 1;
+}
 static void nv_rs_dma_sync_range_cpu(void *dm, void *ctx) { (void)dm; (void)ctx; }
 static void nv_rs_dma_sync_range_dev(void *dm, void *ctx) { (void)dm; (void)ctx; }
 static void nv_rs_dma_reg_for_each_alloc(struct nv_rs_rmapi_alloc *alloc, void (*call)(void *, void *), void *ctx)
@@ -173,14 +247,28 @@ CASES = r"""
 static struct device coherent = { true }, noncoherent = { false };
 static unsigned writes;
 
-/* In the unlocked part of the unmap: the write is made at once, and a read finds what the device wrote. */
+/* During the unlocked part of an ordinary unmap of a physical alias, the pages stay
+ * accessible: the unmap already copied the device's data back under the lock. */
 static void kernel_writes(void)
 {
-    u8 read[8];
+    u8 read[8] = { 0 };
+    u64 val = 0, prev64 = 0;
+    u32 val32 = 0, prev32 = 0;
 
-    assert(nv_rs_rmapi_total_pending_dma_unmaps == 1 && map.pending_owner_alloc == &memory);
+    assert(nv_rs_rmapi_total_pending_dma_unmaps == 1 && map.pending_owner_alloc == &alias_memory);
     assert(!nv_rs_rmapi_os_kernel_read(3, 7, 64, read, 6) && !memcmp(read, "device", 6));
     assert(!nv_rs_rmapi_os_kernel_write(3, 7, PAGE_SIZE - 4, (const u8 *)"notifier", 8));
+    assert(!memcmp(pages + PAGE_SIZE - 4, "notifier", 8));
+    assert(!nv_rs_rmapi_os_kernel_read_u64_status(3, 7, 64, &val));
+    assert(!memcmp(&val, "device", 6) && ((const u8 *)&val)[6] == 0 && ((const u8 *)&val)[7] == 0);
+    assert(!nv_rs_rmapi_os_kernel_read_u32_status(3, 7, 64, &val32));
+    assert(!memcmp(&val32, "devi", 4));
+    assert(!nv_rs_rmapi_os_kernel_cmpxchg_u64(3, 7, 80, 0, 0x1122334455667788ULL, &prev64));
+    assert(prev64 == 0);
+    assert(!nv_rs_rmapi_os_kernel_cmpxchg_u32(3, 7, 96, 0, 0xaabbccddu, &prev32));
+    assert(prev32 == 0);
+    assert(!nv_rs_rmapi_os_mem_check_atomic(3, 7, 64, 8));
+    assert(pending_checks == 0);
     writes++;
 }
 
@@ -198,19 +286,30 @@ int main(void)
             map.sg_mapped = shape == 0;
             map.map_bytes = shape == 1 ? sizeof(pages) : 0;
             map.contiguous = shape == 2;
+            memory.kernel = NULL;
             memset(pages, 0, sizeof(pages));
             memset(bounce, 0, sizeof(bounce));
             memcpy((kind ? bounce : pages) + 64, "device", 6);
             memcpy((kind ? bounce : pages) + PAGE_SIZE + 64, "wrote", 5);
             registered = &map;
-            synced = unmapped = freed = writes = 0;
+            synced = unmapped = freed = writes = pending_checks = 0;
 
-            nv_rs_rmapi_alloc_unmap_dma(&memory);
+            nv_rs_rmapi_alloc_unmap_dma(&alias_memory);
             assert(!locked && writes == 1 && freed == 1 && !nv_rs_rmapi_total_pending_dma_unmaps);
             /* copied back once, under the lock, and only where the unmap would have copied */
             assert(unmapped == sizeof(pages) && synced == (kind ? sizeof(pages) : 0));
             assert(!memcmp(pages + 64, "device", 6) && !memcmp(pages + PAGE_SIZE + 64, "wrote", 5));
+            /* the write made during the ordinary unmap stayed */
             assert(!memcmp(pages + PAGE_SIZE - 4, "notifier", 8));
+            {
+                u64 v64;
+                u32 v32;
+
+                memcpy(&v64, pages + 80, sizeof(v64));
+                memcpy(&v32, pages + 96, sizeof(v32));
+                assert(v64 == 0x1122334455667788ULL && v32 == 0xaabbccddu);
+            }
+            assert(pending_checks == 0);
         }
     }
     /* a map without mappings has nothing to copy back or to unmap */
@@ -218,15 +317,64 @@ int main(void)
     map.dev = &noncoherent;
     registered = &map;
     synced = unmapped = freed = 0;
-    nv_rs_rmapi_alloc_unmap_dma(&memory);
+    nv_rs_rmapi_alloc_unmap_dma(&alias_memory);
     assert(freed == 1 && !synced && !unmapped);
+
+    /* a retiring physical alias rejects kernel access; quarantine keeps returning its terminal refusal */
+    memset(&map, 0, sizeof(map));
+    map.dev = &coherent;
+    map.retiring = true;
+    map.pending_owner_alloc = &alias_memory;
+    list_add(&map.pending_unmap_node, &nv_rs_rmapi_pending_unmap_list);
+    nv_rs_rmapi_total_pending_dma_unmaps = 1;
+    memset(pages, 0, sizeof(pages));
+    memory.kernel = pages;
+    pending_checks = 0;
+    {
+        u8 read[8] = { 0 };
+        u64 val = 0, prev64 = 0;
+        u32 val32 = 0, prev32 = 0;
+
+        checked_start_pg = checked_pg_count = ~0ULL;
+        assert(nv_rs_rmapi_os_kernel_read(3, 7, 64, read, 6) == NV_RS_STATUS_BUSY_RETRY);
+        assert(checked_start_pg == 0 && checked_pg_count == 1);
+        assert(!read[0]);
+        checked_start_pg = checked_pg_count = ~0ULL;
+        assert(nv_rs_rmapi_os_kernel_write(3, 7, PAGE_SIZE - 4, (const u8 *)"notifier", 8) ==
+               NV_RS_STATUS_BUSY_RETRY);
+        assert(checked_start_pg == 0 && checked_pg_count == 2);
+        assert(nv_rs_rmapi_os_kernel_read_u64_status(3, 7, 64, &val) == NV_RS_STATUS_BUSY_RETRY);
+        assert(nv_rs_rmapi_os_kernel_read_u32_status(3, 7, 64, &val32) == NV_RS_STATUS_BUSY_RETRY);
+        assert(nv_rs_rmapi_os_kernel_cmpxchg_u64(3, 7, 64, 0, 1, &prev64) == NV_RS_STATUS_BUSY_RETRY);
+        assert(nv_rs_rmapi_os_kernel_cmpxchg_u32(3, 7, 64, 0, 1, &prev32) == NV_RS_STATUS_BUSY_RETRY);
+        assert(nv_rs_rmapi_os_mem_check_atomic(3, 7, 64, 8) == NV_RS_STATUS_BUSY_RETRY);
+        assert(val == 0 && val32 == 0 && prev64 == 0 && prev32 == 0);
+        assert(!pages[64] && !pages[PAGE_SIZE - 4] && !pages[PAGE_SIZE]);
+        assert(nv_rs_rmapi_pending_unmap_had_busy);
+
+        map.quarantined = true;
+        assert(nv_rs_rmapi_os_kernel_read(3, 7, 64, read, 6) == NV_RS_STATUS_INVALID_STATE);
+        assert(nv_rs_rmapi_os_kernel_write(3, 7, PAGE_SIZE - 4, (const u8 *)"notifier", 8) ==
+               NV_RS_STATUS_INVALID_STATE);
+        assert(nv_rs_rmapi_os_kernel_read_u64_status(3, 7, 64, &val) == NV_RS_STATUS_INVALID_STATE);
+        assert(nv_rs_rmapi_os_kernel_read_u32_status(3, 7, 64, &val32) == NV_RS_STATUS_INVALID_STATE);
+        assert(nv_rs_rmapi_os_kernel_cmpxchg_u64(3, 7, 64, 0, 1, &prev64) == NV_RS_STATUS_INVALID_STATE);
+        assert(nv_rs_rmapi_os_kernel_cmpxchg_u32(3, 7, 64, 0, 1, &prev32) == NV_RS_STATUS_INVALID_STATE);
+        assert(nv_rs_rmapi_os_mem_check_atomic(3, 7, 64, 8) == NV_RS_STATUS_INVALID_STATE);
+        assert(val == 0 && val32 == 0 && prev64 == 0 && prev32 == 0);
+        assert(!pages[64] && !pages[PAGE_SIZE - 4] && !pages[PAGE_SIZE]);
+    }
+    list_del_init(&map.pending_unmap_node);
+    map.pending_owner_alloc = NULL;
+    nv_rs_rmapi_total_pending_dma_unmaps = 0;
+    nv_rs_rmapi_pending_unmap_had_busy = false;
     return 0;
 }
 """
 
 
 class KernelAccessDuringUnmapTests(unittest.TestCase):
-    def test_an_unmap_in_flight_neither_refuses_nor_undoes_a_kernel_write(self) -> None:
+    def test_ordinary_unmap_in_flight_allows_kernel_access_and_copies_back(self) -> None:
         source = RMAPI_NODE_C.read_text(encoding="utf-8")
         functions = "\n\n".join(extract_c_function(source, name) for name in (
             "nv_rs_rmapi_dma_map_has_mappings",
@@ -234,9 +382,17 @@ class KernelAccessDuringUnmapTests(unittest.TestCase):
             "nv_rs_dma_sync_range",
             "nv_rs_rmapi_dma_map_copy_back_locked",
             "nv_rs_rmapi_alloc_unmap_dma",
-            "nv_rs_rmapi_kernel_mapped_locked",
+            "nv_rs_rmapi_pending_dma_blocked_budget_locked",
+            "nv_rs_rmapi_has_pending_dma_retirement_locked",
+            "nv_rs_rmapi_kernel_range_locked",
             "nv_rs_rmapi_os_kernel_write",
             "nv_rs_rmapi_os_kernel_read",
+            "nv_rs_rmapi_atomic_range_status_locked",
+            "nv_rs_rmapi_os_mem_check_atomic",
+            "nv_rs_rmapi_os_kernel_cmpxchg_u64",
+            "nv_rs_rmapi_os_kernel_cmpxchg_u32",
+            "nv_rs_rmapi_os_kernel_read_u64_status",
+            "nv_rs_rmapi_os_kernel_read_u32_status",
         ))
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "kernel-access-unmap"

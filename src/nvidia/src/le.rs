@@ -178,24 +178,15 @@ pub mod idx {
         true
     }
 
-    /// Copy `min(dst.len(), src.len())` bytes from the start of `src` to the start of `dst`,
-    /// 8 at a time.
-    ///
-    /// What is stored is XORed with a zero from `black_box`. The compiler cannot see that it is
-    /// what was loaded, so the loop never becomes a `memcpy` call. A `black_box` around each word
-    /// does that too, but takes every word through the stack. Not inlined: the loops would make the
-    /// callers' stack frames and the module larger.
-    #[inline(never)]
-    pub fn copy(dst: &mut [u8], src: &[u8]) {
+    /// Copy `min(dst.len(), src.len())` elements from the start of `src` to the start of `dst`.
+    /// Generic so word arrays (for example GPU id lists) share the same no-`memcpy` loop.
+    #[inline]
+    pub fn copy<T: Copy>(dst: &mut [T], src: &[T]) {
         let n = dst.len().min(src.len());
-        let zero = core::hint::black_box(0u64);
-        let (dst_words, dst_tail) = dst[..n].as_chunks_mut::<8>();
-        let (src_words, src_tail) = src[..n].as_chunks::<8>();
-        for (d, s) in dst_words.iter_mut().zip(src_words) {
-            *d = (u64::from_ne_bytes(*s) ^ zero).to_ne_bytes();
-        }
-        for (d, s) in dst_tail.iter_mut().zip(src_tail) {
-            *d = *s ^ zero as u8;
+        let mut i = 0usize;
+        while i < n {
+            dst[i] = core::hint::black_box(src[i]);
+            i += 1;
         }
     }
 

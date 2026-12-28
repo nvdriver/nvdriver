@@ -705,6 +705,33 @@ mod tests {
     }
 
     #[test]
+    fn gp107_reports_the_pascal_encoder_on_nvenc0() {
+        let mut records = records_for_arch([0x130, 7, 0xa1], Stage::Swept(PRESENT));
+        assert!(records.any(|record| record == (0xc2b7, 0xe97b6c00)));
+        assert_eq!(map_class_for_arch([0x140, 0, 0xa1], 0xc3b7), Some(0xc3b7));
+    }
+
+    #[test]
+    fn gp107_advertises_nvenc0_only_other_chips_keep_all_three() {
+        // NVENC0 is engine descriptor 0xe97b6c00; instances 1 and 2 are the next two.
+        let nvenc_records = |arch: [u32; 3]| -> Vec<(u32, u32)> {
+            records_for_arch(arch, Stage::Swept(PRESENT))
+                .filter(|&(_, engine)| matches!(engine, 0xe97b_6c00..=0xe97b_6c02))
+                .collect()
+        };
+        assert_eq!(nvenc_records([0x130, 7, 0xa1]), [(0xc2b7, 0xe97b_6c00)]);
+        let three = [
+            (0xc3b7, 0xe97b_6c00),
+            (0xc3b7, 0xe97b_6c01),
+            (0xc3b7, 0xe97b_6c02),
+        ];
+        let gp102_two = [(0xc2b7, 0xe97b_6c00), (0xc2b7, 0xe97b_6c01)];
+        // GV100 keeps all three; GP102 advertises its two present NVENCs.
+        assert_eq!(nvenc_records([0x140, 0, 0xa1]), three);
+        assert_eq!(nvenc_records([0x130, 2, 0xa1]), gp102_two);
+    }
+
+    #[test]
     fn gv11b_filters_discrete_bar0_media_engines() {
         let mut list = [0u8; 800];
         let count = class_list_for_arch([0x150, 0xb, 0xa2], Stage::Swept(ABSENT), 200, &mut list)

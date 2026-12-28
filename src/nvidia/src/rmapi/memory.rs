@@ -3866,6 +3866,14 @@ pub struct Object {
     pub duped: bool,
 }
 
+impl Object {
+    /// Whether this object is a client-0 kernel pin from [`Table::pin_object`].
+    #[inline]
+    pub const fn is_pin(&self) -> bool {
+        self.client == 0 && (self.handle & 0xf000_0000) == PIN_HANDLES
+    }
+}
+
 /// Whether a GPU map of `backing` with `flags` gets read-only PTEs. `flags` are NVOS46 flags
 /// (`NV_ESC_RM_MAP_MEMORY_DMA`, and the `0x00fe` MAP op `dmaFlags`, ctrl00fe.h:47); ACCESS is
 /// bits 1:0 (0 READ_WRITE, 1 READ_ONLY, 2 WRITE_ONLY). Pinned user pages without write access
@@ -9014,6 +9022,19 @@ impl<A: RmAlloc> Table<A> {
         self.quarantined_live != 0
     }
     pub fn remove(&mut self, client: u32, handle: u32) -> Option<Object> {
+        self.remove_with_video_userd(client, handle, false)
+    }
+
+    /// Remove a named object while optionally keeping its contiguous USERD extent.
+    /// Not inlined: callers such as `Bound::destruct` must stay within the kernel's
+    /// 1,024-byte stack frame.
+    #[inline(never)]
+    pub fn remove_with_video_userd(
+        &mut self,
+        client: u32,
+        handle: u32,
+        retain_video_userd: bool,
+    ) -> Option<Object> {
         let obj_slot = self.obj_slot(client, handle);
         let need_dma_scan = self.dma_refs_disabled
             || obj_slot.is_none_or(|s| s >= self.dma_refs.len() || self.dma_refs[s] > 0);
@@ -9028,15 +9049,60 @@ impl<A: RmAlloc> Table<A> {
         }
         let slot = obj_slot?;
         self.unlink_p2p_slot(slot);
-        let removed = self.objects.clear_slot(slot)?;
-        self.forget_promotion(|i, _| i == slot);
+        let removed = self.objects[slot]?;
         self.obj_index.remove(client, handle, slot);
+        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
+            self.dma_refs[slot] = 0;
+        }
+        let retain = if retain_video_userd {
+            let other_named_holder = self.objects.iter().enumerate().any(|(index, object)| {
+                index != slot
+                    && object.is_some_and(|obj| {
+                        // Client-zero kernel pins, semaphore-surface references and
+                        // internal clients (e.g. the modeset VRAM holder) do not carry
+                        // USERD retention: their free paths can drop the object without
+                        // retaining it. When only those remain, keep an unnamed record
+                        // until the channel releases its USERD.
+                        obj.client != 0
+                            && !crate::rmapi::server::is_reserved_internal_client(obj.client)
+                            && backing_shares_resource(
+                                obj.gpu,
+                                obj.backing,
+                                removed.gpu,
+                                removed.backing,
+                            )
+                    })
+            });
+            let unnamed_holder = self.objects.iter().enumerate().any(|(index, object)| {
+                index != slot
+                    && object.is_some_and(|obj| {
+                        obj.client == 0
+                            && obj.handle == 0
+                            && backing_shares_resource(
+                                obj.gpu,
+                                obj.backing,
+                                removed.gpu,
+                                removed.backing,
+                            )
+                    })
+            });
+            !other_named_holder && !unnamed_holder
+        } else {
+            false
+        };
+        if retain {
+            // Reuse the existing slot so allocation failure cannot expose live USERD.
+            let retained = self.objects[slot].as_mut()?;
+            retained.client = 0;
+            retained.handle = 0;
+            self.obj_index.insert(0, 0, slot);
+            return Some(removed);
+        }
+        self.objects.clear_slot(slot)?;
+        self.forget_promotion(|i, _| i == slot);
         if let Some((k0, k1)) = backing_index_key(removed.gpu, removed.backing) {
             self.backing_index.remove(k0, k1, slot);
             self.backing_objects_live = self.backing_objects_live.saturating_sub(1);
-        }
-        if !self.dma_refs_disabled && slot < self.dma_refs.len() {
-            self.dma_refs[slot] = 0;
         }
         self.video_cache_on_remove(removed.gpu, removed.backing);
         self.unlink_virt_object_slot(slot, &removed);
@@ -9251,18 +9317,16 @@ impl<A: RmAlloc> Table<A> {
         }
     }
     /// Forgets the video memory range at `offset` that no object holds any more (the
-    /// frames a channel kept for its USERD after their object was freed).
-    pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) {
+    /// frames a channel kept for its USERD after their object was freed). Returns the
+    /// removed backing when no object, export pin or CPU map pin still holds it, so the
+    /// caller can scrub the frames before they become allocatable and release the scatter
+    /// chain once.
+    pub fn drop_video_orphan(&mut self, gpu: u32, offset: u64) -> Option<Backing> {
         let mut released = None;
         for i in 0..self.objects.len() {
             if let Some(object) = self.objects[i] {
                 if object.gpu == gpu && object.handle == 0 {
-                    if let Backing::Video {
-                        offset: base,
-                        scatter_id,
-                        ..
-                    } = object.backing
-                    {
+                    if let Backing::Video { offset: base, .. } = object.backing {
                         if base == offset {
                             if let Some(removed) = self.objects.clear_slot(i) {
                                 self.obj_index.remove(removed.client, removed.handle, i);
@@ -9274,21 +9338,16 @@ impl<A: RmAlloc> Table<A> {
                                         self.backing_objects_live.saturating_sub(1);
                                 }
                                 self.video_cache_on_remove(removed.gpu, removed.backing);
-                                if scatter_id != 0 {
-                                    released = Some(removed.backing);
-                                }
+                                released = Some(removed.backing);
                             }
                         }
                     }
                 }
             }
         }
-        // A dma-buf export may still pin the chain; its unpin releases it then.
-        if let Some(backing) = released {
-            if !self.has_backing_ref(gpu, backing) {
-                self.release_video_scatter(backing);
-            }
-        }
+        // A dma-buf export or CPU map pin may still hold the backing; its release path
+        // owns the scrub and scatter-chain release then.
+        released.filter(|&backing| !self.has_backing_ref(gpu, backing))
     }
     /// Returns whether an orphaned (`handle == 0`) system-memory allocation for `pages` is
     /// still retained in the table.
@@ -12888,13 +12947,30 @@ mod tests {
             .unwrap();
         assert!(table.pin_export(5, backing));
 
-        table.drop_video_orphan(5, granted.offset);
+        assert_eq!(table.drop_video_orphan(5, granted.offset), None);
         assert!(table.has_backing_ref(5, backing));
         assert_eq!(table.scatter_segment_count(), 2);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x00e0_0000));
 
         table.unpin_export(5, backing);
         assert!(!table.has_backing_ref(5, backing));
+        // Without another reference, dropping the orphan hands the backing to the caller,
+        // which owns scrubbing it and releasing the scatter chain exactly once.
+        table
+            .insert(Object {
+                client: 0,
+                handle: 0,
+                gpu: 5,
+                size: granted.size,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        assert_eq!(table.drop_video_orphan(5, granted.offset), Some(backing));
+        assert!(!table.has_backing_ref(5, backing));
+        assert_eq!(table.scatter_segment_count(), 2);
         table.release_video_scatter(backing);
         assert_eq!(table.scatter_segment_count(), 0);
         assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
@@ -14867,6 +14943,140 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_video_userd_keeps_the_extent_until_the_channel_drops_it() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        let mut table: Table = Table::new();
+        let mut blk = make_video_block(0x0020_0000, 3, 0, 0);
+        let granted = table.video_alloc(5, &mut blk, &region).unwrap();
+        let backing = Backing::Video {
+            offset: granted.offset,
+            bytes: granted.size,
+            page: granted.page,
+            pte_kind: granted.pte_kind,
+            scatter_id: granted.scatter_id,
+        };
+        table
+            .insert(Object {
+                client: 1,
+                handle: 2,
+                gpu: 5,
+                size: granted.size,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            })
+            .unwrap();
+        let pin = table.pin_object(1, 2).unwrap();
+        // Removing the named object while a channel still uses the extent as
+        // USERD keeps an orphan even though the pin survives.
+        let removed = table.remove_with_video_userd(1, 2, true).unwrap();
+        assert_eq!(removed.backing, backing);
+        assert!(table.find(0, 0).is_some());
+        assert!(table.find(0, pin).is_some());
+
+        // Dropping the pin leaves the unnamed USERD reservation intact.
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
+        assert!(table.find(0, 0).is_some());
+        assert!(table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
+
+        // The channel retirement drops the orphan and hands the backing to the
+        // caller, which scrubs it and releases the reservation.
+        assert_eq!(table.drop_video_orphan(5, granted.offset), Some(backing));
+        assert!(!table.has_backing_ref(5, backing));
+        assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    #[test]
+    fn video_userd_orphan_survives_internal_modeset_holder_for_both_free_orders() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x00ff_ffff,
+        };
+        for modeset_first in [false, true] {
+            let mut table: Table = Table::new();
+            table
+                .insert(Object {
+                    client: 1,
+                    handle: 1,
+                    gpu: 5,
+                    size: 0x0040_0000,
+                    backing: Backing::Video {
+                        offset: 0x0040_0000,
+                        bytes: 0x0040_0000,
+                        page: PAGE_2M,
+                        pte_kind: 0,
+                        scatter_id: 0,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                })
+                .unwrap();
+            let mut blk = make_video_block(0x00a0_0000, 3, 0, 0);
+            let granted = table.video_alloc(5, &mut blk, &region).unwrap();
+            let backing = Backing::Video {
+                offset: granted.offset,
+                bytes: granted.size,
+                page: granted.page,
+                pte_kind: granted.pte_kind,
+                scatter_id: granted.scatter_id,
+            };
+            let object = |client, handle| Object {
+                client,
+                handle,
+                gpu: 5,
+                size: granted.size,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.insert(object(1, 2)).unwrap();
+            table
+                .insert(object(
+                    crate::rmapi::server::INTERNAL_CLIENT_MODESET_VRAM,
+                    9,
+                ))
+                .unwrap();
+            let segments = table.scatter_segment_count();
+            assert!(segments > 0);
+            if modeset_first {
+                assert!(table
+                    .remove(crate::rmapi::server::INTERNAL_CLIENT_MODESET_VRAM, 9)
+                    .is_some());
+                assert!(table.remove_with_video_userd(1, 2, true).is_some());
+            } else {
+                assert!(table.remove_with_video_userd(1, 2, true).is_some());
+                assert!(table
+                    .remove(crate::rmapi::server::INTERNAL_CLIENT_MODESET_VRAM, 9)
+                    .is_some());
+            }
+            // The internal modeset holder does not carry USERD retention: the
+            // anonymous record keeps the extent alive regardless of free order.
+            assert!(table.find(0, 0).is_some(), "modeset_first={modeset_first}");
+            assert!(table.has_backing_ref(5, backing));
+            assert_eq!(
+                table.video_allocated_bytes(5),
+                Ok(0x0040_0000 + granted.size)
+            );
+            assert_eq!(table.scatter_segment_count(), segments);
+
+            // The channel retirement owns the single scrub/scatter release.
+            assert_eq!(table.drop_video_orphan(5, granted.offset), Some(backing));
+            assert!(!table.has_backing_ref(5, backing));
+            assert_eq!(table.video_allocated_bytes(5), Ok(0x0040_0000));
+            assert_eq!(table.scatter_segment_count(), segments);
+            table.release_video_scatter(backing);
+            assert_eq!(table.scatter_segment_count(), 0);
+        }
+    }
+
+    #[test]
     fn legacy_z_kind_matches_580_nv043847_nv043846() {
         // S8 (zspacking=0, depth=1 -> 0x2a)
         assert_eq!(choose_legacy_z_kind(0x0002_0001), Some(0x2a));
@@ -15039,7 +15249,7 @@ mod tests {
         // Video orphan teardown updates backing_index cleanly.
         table.insert(mk(0, 0, vid_a, false)).unwrap();
         assert!(table.has_backing_ref(1, vid_a));
-        table.drop_video_orphan(1, 0x2000_0000);
+        assert_eq!(table.drop_video_orphan(1, 0x2000_0000), Some(vid_a));
         assert!(!table.has_backing_ref(1, vid_a));
 
         // Mapping index: O(1) empty skip, single-mapping drop, and FIFO order for multi-mapping.

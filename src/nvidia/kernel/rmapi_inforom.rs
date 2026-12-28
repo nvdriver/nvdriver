@@ -114,7 +114,9 @@ fn copy_gp100_inforom(
     destination: &mut nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
     source: &nv_rs_core::gpu::gp100_inforom::Gp100InfoRom,
 ) {
-    use nv_rs_core::gpu::gp100_inforom::{Gp100InfoRom, ObjectVersion, IMG_SIZE, MAX_OBJECTS, OBD_SIZE};
+    use nv_rs_core::gpu::gp100_inforom::{
+        Gp100InfoRom, ObjectVersion, IMG_SIZE, MAX_OBJECTS, OBD_SIZE,
+    };
 
     let Gp100InfoRom {
         found,
@@ -651,12 +653,7 @@ pub(super) unsafe fn mount_ri_block_fs(
         return false;
     }
     let rd32 = |addr: u64| regs.read32(addr as u32).ok();
-    nv_rs_core::gpu::gp100_inforom::read_at_into(
-        rd32,
-        location.offset,
-        location.size,
-        out,
-    )
+    nv_rs_core::gpu::gp100_inforom::read_at_into(rd32, location.offset, location.size, out)
 }
 
 /// Runs `run` without the node lock, then takes the lock again. Returns `-ENODEV` (`-19`) if
@@ -905,19 +902,30 @@ mod gp100_inforom_lifetime_tests {
 
         // SAFETY: the test owns the node and serializes its test-global slot pool.
         unsafe {
-            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, || true, |_| panic!("wrong P100 reader"), |private| {
-                reads.set(reads.get() + 1);
-                *private = source;
-                assert!(!test_node_lock_held(), "reader ran under node lock");
-                // SAFETY: activation's node lock is released and the test owns the slot pool.
-                assert_eq!(&*ptr::addr_of!(GP100_INFOROM), slots_before.as_slice());
-                test_after_next_node_lock(observe_before_publication);
-                true
-            }));
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| panic!("wrong P100 reader"),
+                |private| {
+                    reads.set(reads.get() + 1);
+                    *private = source;
+                    assert!(!test_node_lock_held(), "reader ran under node lock");
+                    // SAFETY: activation's node lock is released and the test owns the slot pool.
+                    assert_eq!(&*ptr::addr_of!(GP100_INFOROM), slots_before.as_slice());
+                    test_after_next_node_lock(observe_before_publication);
+                    true
+                }
+            ));
             assert_eq!(reads.get(), 1);
             let _node_guard = RmapiNodeLockGuard::acquire();
             let published = &*facts_ptr(test_node.node, gpu_id).unwrap();
-            assert!(*published == source, "published record differs from complete source");
+            assert!(
+                *published == source,
+                "published record differs from complete source"
+            );
             assert!(published.found);
             assert_eq!((published.area, published.area_size), (0x39600, 0x8000));
             assert_eq!(published.img[0], 0x31);
@@ -927,13 +935,25 @@ mod gp100_inforom_lifetime_tests {
             assert_eq!(published.obd[127], 0xe2);
             assert!(published.obd_valid);
             assert_eq!(published.versions[0].tag, *b"IMG");
-            assert_eq!((published.versions[0].version, published.versions[0].subversion), (4, 9));
+            assert_eq!(
+                (
+                    published.versions[0].version,
+                    published.versions[0].subversion
+                ),
+                (4, 9)
+            );
             assert_eq!(published.version_count, source.versions.len() as u8);
             let first = published as *const Gp100InfoRom;
             drop(_node_guard);
-            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, || true, |_| panic!("wrong P100 reader"), |_| {
-                panic!("cached activation must not call the reader")
-            }));
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| panic!("wrong P100 reader"),
+                |_| { panic!("cached activation must not call the reader") }
+            ));
             let _node_guard = RmapiNodeLockGuard::acquire();
             assert_eq!(facts_ptr(test_node.node, gpu_id).unwrap(), first);
             assert_eq!(reads.get(), 1);
@@ -948,11 +968,19 @@ mod gp100_inforom_lifetime_tests {
         let reads = Cell::new(0);
         // SAFETY: the test owns the node and serializes its test-global slot pool.
         unsafe {
-            assert!(!activate_gp100_inforom(test_node.node, gpu_id, 0, false, || true, |_| panic!("wrong P100 reader"), |private| {
-                reads.set(reads.get() + 1);
-                private.clear();
-                false
-            }));
+            assert!(!activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| panic!("wrong P100 reader"),
+                |private| {
+                    reads.set(reads.get() + 1);
+                    private.clear();
+                    false
+                }
+            ));
             assert_eq!(reads.get(), 1);
             assert!(facts_ptr(test_node.node, gpu_id).is_none());
             assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
@@ -960,12 +988,20 @@ mod gp100_inforom_lifetime_tests {
                 .iter()
                 .zip((&*ptr::addr_of!(GP100_INFOROM_FUNCTION)).iter())
                 .any(|(&owner, &function)| owner == gpu_id && function == 0));
-            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, || true, |_| panic!("wrong P100 reader"), |private| {
-                reads.set(reads.get() + 1);
-                private.found = true;
-                private.area = 0x8000;
-                true
-            }));
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| panic!("wrong P100 reader"),
+                |private| {
+                    reads.set(reads.get() + 1);
+                    private.found = true;
+                    private.area = 0x8000;
+                    true
+                }
+            ));
             assert_eq!(reads.get(), 2);
             assert_eq!((*facts_ptr(test_node.node, gpu_id).unwrap()).area, 0x8000);
             let _node_guard = RmapiNodeLockGuard::acquire();
@@ -983,28 +1019,31 @@ mod gp100_inforom_lifetime_tests {
             let reads = Cell::new(0);
             // SAFETY: the test owns the node and serializes its test-global slot pool.
             unsafe {
-                assert!(!activate_gp100_inforom(
-                    test_node.node,
-                    gpu_id,
-                    0,
-                    is_p100,
-                    || {
-                        identity_checks.set(identity_checks.get() + 1);
-                        identity_checks.get() > 1
-                    },
-                    |private| {
-                        reads.set(reads.get() + 1);
-                        private.found = true;
-                        private.area = 0x8000;
-                        true
-                    },
-                    |private| {
-                        reads.set(reads.get() + 1);
-                        private.found = true;
-                        private.area = 0x8000;
-                        true
-                    },
-                ), "changed BOOT_0 after the reader must reject the private mount");
+                assert!(
+                    !activate_gp100_inforom(
+                        test_node.node,
+                        gpu_id,
+                        0,
+                        is_p100,
+                        || {
+                            identity_checks.set(identity_checks.get() + 1);
+                            identity_checks.get() > 1
+                        },
+                        |private| {
+                            reads.set(reads.get() + 1);
+                            private.found = true;
+                            private.area = 0x8000;
+                            true
+                        },
+                        |private| {
+                            reads.set(reads.get() + 1);
+                            private.found = true;
+                            private.area = 0x8000;
+                            true
+                        },
+                    ),
+                    "changed BOOT_0 after the reader must reject the private mount"
+                );
                 assert_eq!(reads.get(), 1);
                 assert_eq!(identity_checks.get(), 1);
                 assert!(facts_ptr(test_node.node, gpu_id).is_none());
@@ -1080,17 +1119,25 @@ mod gp100_inforom_lifetime_tests {
             let removed = Cell::new(false);
             // SAFETY: this test owns the node and the reader removes only its own test row.
             unsafe {
-                assert!(!activate_gp100_inforom(test_node.node, gpu_id, 0, false, || true, |_| panic!("wrong P100 reader"), |private| {
-                    private.found = true;
-                    let _node_guard = RmapiNodeLockGuard::acquire();
-                    assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, bus, 0), 0);
-                    removed.set(true);
-                    if bus == 0x53 {
-                        // The reader keeps working after removal; final publication must reject it.
-                        private.area = 0x8000;
+                assert!(!activate_gp100_inforom(
+                    test_node.node,
+                    gpu_id,
+                    0,
+                    false,
+                    || true,
+                    |_| panic!("wrong P100 reader"),
+                    |private| {
+                        private.found = true;
+                        let _node_guard = RmapiNodeLockGuard::acquire();
+                        assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, bus, 0), 0);
+                        removed.set(true);
+                        if bus == 0x53 {
+                            // The reader keeps working after removal; final publication must reject it.
+                            private.area = 0x8000;
+                        }
+                        true
                     }
-                    true
-                }));
+                ));
                 assert!(removed.get());
                 assert!(facts_ptr(test_node.node, gpu_id).is_none());
                 assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
@@ -1105,13 +1152,24 @@ mod gp100_inforom_lifetime_tests {
         let gpu_id = add_test_gpu_with_function(test_node.node, 0x55, 0x1b06, 0x1300_00a2, 0);
         // SAFETY: this test owns the node and serializes its test-global slot pool.
         unsafe {
-            assert!(!activate_gp100_inforom(test_node.node, gpu_id, 0, false, || true, |_| panic!("wrong P100 reader"), |private| {
-                private.found = true;
-                let _node_guard = RmapiNodeLockGuard::acquire();
-                assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x55, 0), 0);
-                assert_eq!(add_test_gpu_with_function(test_node.node, 0x55, 0x1b06, 0x1300_00a2, 1), gpu_id);
-                true
-            }));
+            assert!(!activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| panic!("wrong P100 reader"),
+                |private| {
+                    private.found = true;
+                    let _node_guard = RmapiNodeLockGuard::acquire();
+                    assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x55, 0), 0);
+                    assert_eq!(
+                        add_test_gpu_with_function(test_node.node, 0x55, 0x1b06, 0x1300_00a2, 1),
+                        gpu_id
+                    );
+                    true
+                }
+            ));
             let _node_guard = RmapiNodeLockGuard::acquire();
             assert!(facts_ptr(test_node.node, gpu_id).is_none());
             assert!(!(&*ptr::addr_of!(GP100_INFOROM_OWNER)).contains(&gpu_id));
@@ -1242,7 +1300,10 @@ mod gp100_inforom_lifetime_tests {
                 .position(|(&owner, &function)| owner == gpu_id && function == 1)
                 .unwrap();
             nv_rs_rmapi_gpu_inforom_remove(gpu_id, 1);
-            assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[function0_slot], gpu_id);
+            assert_eq!(
+                (&*ptr::addr_of!(GP100_INFOROM_OWNER))[function0_slot],
+                gpu_id
+            );
             assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[replacement_slot], 0);
             nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
             assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[function0_slot], 0);
@@ -1253,9 +1314,18 @@ mod gp100_inforom_lifetime_tests {
     fn seed_gate_requires_pascal_architecture_and_matching_pci_bdf() {
         use super::gp100_inforom_seed_function;
 
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123400, 2))), Some(2));
-        assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123500, 2))), None);
-        assert_eq!(gp100_inforom_seed_function(0x120, 0x123400, || panic!("non-Pascal queried PCI")), None);
+        assert_eq!(
+            gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123400, 2))),
+            Some(2)
+        );
+        assert_eq!(
+            gp100_inforom_seed_function(0x130, 0x123400, || Some((0x123500, 2))),
+            None
+        );
+        assert_eq!(
+            gp100_inforom_seed_function(0x120, 0x123400, || panic!("non-Pascal queried PCI")),
+            None
+        );
         assert_eq!(gp100_inforom_seed_function(0x130, 0x123400, || None), None);
     }
 
@@ -1289,15 +1359,25 @@ mod gp100_inforom_lifetime_tests {
         let gpu_id = add_test_gpu(test_node.node, 0x56, 0x1b06, 0x1300_00a2);
         // SAFETY: test models C's post-worker-join stage; no activation can run in this test.
         unsafe {
-            assert!(activate_gp100_inforom(test_node.node, gpu_id, 0, false, || true, |_| panic!("wrong P100 reader"), |private| {
-                private.found = true;
-                private.area = 0x1234;
-                true
-            }));
+            assert!(activate_gp100_inforom(
+                test_node.node,
+                gpu_id,
+                0,
+                false,
+                || true,
+                |_| panic!("wrong P100 reader"),
+                |private| {
+                    private.found = true;
+                    private.area = 0x1234;
+                    true
+                }
+            ));
             let _node_guard = RmapiNodeLockGuard::acquire();
             assert_eq!(nv_rs_rmapi_gpu_remove(test_node.node, 0, 0x56, 0), 0);
             let slot = (&*ptr::addr_of!(GP100_INFOROM_OWNER))
-                .iter().position(|&owner| owner == gpu_id).unwrap();
+                .iter()
+                .position(|&owner| owner == gpu_id)
+                .unwrap();
             nv_rs_rmapi_gpu_inforom_remove(gpu_id, 1);
             assert_eq!((&*ptr::addr_of!(GP100_INFOROM_OWNER))[slot], gpu_id);
             assert!((&*ptr::addr_of!(GP100_INFOROM))[slot].found);

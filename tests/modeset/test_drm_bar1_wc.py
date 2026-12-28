@@ -45,6 +45,17 @@ class DrmBar1WriteCombined(unittest.TestCase):
     def test_revocation_zaps_user_mappings_first(self):
         self.assert_order(body("nv_rs_gem_revoke_bar1"), "nv_rs_gem_zap_mappings(", "nv_rs_gem_unmap_bar1_wc(nv_gem)")
 
+    def test_revocation_zaps_dma_buf_vma_mappings_too(self):
+        self.assert_order(body("nv_rs_gem_zap_mappings"),
+                          "unmap_mapping_range(obj->dev->anon_inode->i_mapping",
+                          "list_for_each_entry(entry, &nv_gem->vma_mappings, link)",
+                          "unmap_mapping_range(entry->mapping, start, obj->size, 1)")
+        self.assertIn("nv_rs_gem_extra_vma_mapping(nv_gem, vma)", body("nv_rs_gem_track_vma"))
+        self.assertIn("list_add_tail(&entry->link, &nv_gem->vma_mappings)", body("nv_rs_gem_track_vma"))
+        self.assertIn("nv_rs_gem_track_vma(nv_gem, vma)", body("nv_rs_gem_mmap"))
+        self.assertIn(".open  = nv_rs_gem_vm_open", SRC)
+        self.assertIn(".close = nv_rs_gem_vm_close", SRC)
+
     def test_removal_releases_through_the_shared_function(self):
         self.assert_order(body("nv_rs_drm_detach_kms"), "nv_rs_gem_zap_mappings(", "nv_rs_gem_release_kms(")
 

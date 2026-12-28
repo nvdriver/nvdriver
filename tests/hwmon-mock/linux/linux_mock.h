@@ -17,6 +17,8 @@ typedef int32_t s32;
 typedef int64_t s64;
 typedef unsigned short umode_t;
 
+#define U32_MAX ((u32)~0U)
+
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 /* Optional one-shot hook fired at smp_rmb() (after skipping mock_smp_rmb_skip

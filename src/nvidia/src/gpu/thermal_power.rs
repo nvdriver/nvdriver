@@ -1028,6 +1028,18 @@ pub const fn is_valid_power_mw(mw: u32) -> bool {
     mw >= VALID_POWER_MW_MIN && mw <= VALID_POWER_MW_MAX
 }
 
+/// Plausible PMU/PMGR board-power range in milliwatts (`5 W ..= 500 W`). The PMGR
+/// producer validates its samples against this full window; a configured power limit is an
+/// enforcement target, not a measurement ceiling. The generic poll path keeps the narrower
+/// [`is_valid_power_mw`] window.
+pub const PMU_POWER_MW_MIN: u32 = crate::gpu::gp10x_boost3::PMGR_POWER_MIN_MW;
+pub const PMU_POWER_MW_MAX: u32 = crate::gpu::gp10x_boost3::PMGR_POWER_MAX_MW;
+
+/// Returns `true` when `mw` is inside the PMGR producer's plausible board-power window.
+pub const fn is_valid_pmu_power_mw(mw: u32) -> bool {
+    mw >= PMU_POWER_MW_MIN && mw <= PMU_POWER_MW_MAX
+}
+
 /// Integrates periodic milliwatt power readings over monotonic nanosecond intervals into
 /// cumulative millijoules (`stock divergence SD-3278`).
 ///
@@ -1044,6 +1056,11 @@ pub struct EnergyAccumulator {
 impl EnergyAccumulator {
     /// Longest gap between valid power readings that is still integrated (1 s).
     pub const MAX_GAP_NS: u64 = 1_000_000_000;
+
+    /// Longest gap between two PMU-acquired power readings that is still integrated: the
+    /// 1 s idle PMU refresh period ([`crate::gpu::gp10x_boost3::BOOST3_CURVE_REFRESH_NS`])
+    /// plus one period of scheduling/query tolerance.
+    pub const MAX_PMU_GAP_NS: u64 = 2 * crate::gpu::gp10x_boost3::BOOST3_CURVE_REFRESH_NS;
 
     /// Seeds the accumulator with an optional initial power reading at `now_ns`.
     pub const fn new(now_ns: u64, power_mw: Option<u32>) -> Self {
@@ -1064,7 +1081,32 @@ impl EnergyAccumulator {
     /// after an outage longer than [`Self::MAX_GAP_NS`]).
     #[inline(never)]
     pub fn record(&mut self, now_ns: u64, power_mw: Option<u32>) -> u64 {
-        let Some(mw) = power_mw.filter(|&v| is_valid_power_mw(v)) else {
+        self.record_within_gap(now_ns, power_mw, Self::MAX_GAP_NS, is_valid_power_mw)
+    }
+
+    /// Records a PMU-acquired reading at its acquisition time using the PMGR producer's full
+    /// plausible power window. Idle PMU sampling refreshes once per second, so scheduling/query
+    /// overhead can push consecutive acquisitions past [`Self::MAX_GAP_NS`]; this bridges up to
+    /// [`Self::MAX_PMU_GAP_NS`] and still drops longer gaps without extrapolating.
+    #[inline(never)]
+    pub fn record_pmu(&mut self, now_ns: u64, power_mw: Option<u32>) -> u64 {
+        self.record_within_gap(
+            now_ns,
+            power_mw,
+            Self::MAX_PMU_GAP_NS,
+            is_valid_pmu_power_mw,
+        )
+    }
+
+    #[inline(never)]
+    fn record_within_gap(
+        &mut self,
+        now_ns: u64,
+        power_mw: Option<u32>,
+        max_gap_ns: u64,
+        valid_power_mw: fn(u32) -> bool,
+    ) -> u64 {
+        let Some(mw) = power_mw.filter(|&v| valid_power_mw(v)) else {
             return 0;
         };
         let added = match self.last {
@@ -1073,11 +1115,12 @@ impl EnergyAccumulator {
                     return 0;
                 }
                 let dt_ns = now_ns - prev_ns;
-                if dt_ns > Self::MAX_GAP_NS {
+                if dt_ns > max_gap_ns {
                     0
                 } else {
                     // Trapezoidal area: ((prev_mw + mw) / 2) * (dt_ns / 1e9) mJ.
-                    // Max sum_mw is 900_000 and max dt_ns is 1e9, so numer <= 9e14 + 2e9 << u64::MAX.
+                    // Max sum_mw is 1_000_000 and max dt_ns is MAX_PMU_GAP_NS (2e9), so
+                    // numer <= 2e15 + 2e9 << u64::MAX.
                     const DENOM: u64 = 2_000_000_000;
                     let sum_mw = u64::from(prev_mw) + u64::from(mw);
                     let numer = sum_mw * dt_ns + self.rem_n_mj;
@@ -2397,5 +2440,51 @@ mod tests {
         assert_eq!(first.record_startup_interval(5 * MS), 0);
         assert_eq!(first.record(700 * MS, Some(40_000)), 0);
         assert_eq!(first.record(800 * MS, Some(40_000)), 4_000);
+
+        // Idle PMU sampling refreshes once per second; scheduling/query overhead can make
+        // consecutive acquisitions 1.1 s apart. The PMU bound bridges them while the normal
+        // poll bound still drops a >1 s gap, and a gap past the PMU bound drops and re-anchors.
+        let mut pmu = EnergyAccumulator::new(0, Some(20_000));
+        let mut sum_pmu = 0u64;
+        for step in 1..=10u64 {
+            sum_pmu += pmu.record_pmu(step * 1_100 * MS, Some(20_000));
+        }
+        assert_eq!(sum_pmu, 220_000);
+        let mut polled = EnergyAccumulator::new(0, Some(20_000));
+        assert_eq!(polled.record(1_100 * MS, Some(20_000)), 0);
+        assert_eq!(polled.record(1_200 * MS, Some(20_000)), 2_000);
+        let mut pmu_outage = EnergyAccumulator::new(0, Some(20_000));
+        assert_eq!(pmu_outage.record_pmu(2_100 * MS, Some(20_000)), 0);
+        assert_eq!(pmu_outage.record_pmu(2_200 * MS, Some(20_000)), 2_000);
+    }
+
+    #[test]
+    fn energy_accumulator_pmu_accepts_pmgr_power_window() {
+        const MS: u64 = 1_000_000;
+        assert!(is_valid_power_mw(100));
+        assert!(is_valid_power_mw(450_000));
+        assert!(!is_valid_power_mw(450_001));
+        assert!(!is_valid_power_mw(99));
+        assert!(is_valid_pmu_power_mw(PMU_POWER_MW_MIN));
+        assert!(is_valid_pmu_power_mw(450_001));
+        assert!(is_valid_pmu_power_mw(PMU_POWER_MW_MAX));
+        assert!(!is_valid_pmu_power_mw(PMU_POWER_MW_MIN - 1));
+        assert!(!is_valid_pmu_power_mw(PMU_POWER_MW_MAX + 1));
+
+        // PMU readings above the generic 450 W poll ceiling still integrate.
+        let mut pmu_high = EnergyAccumulator::new(0, None);
+        assert_eq!(pmu_high.record_pmu(0, Some(480_000)), 0);
+        assert_eq!(pmu_high.record_pmu(1_000 * MS, Some(480_000)), 480_000);
+        assert_eq!(pmu_high.record_pmu(2_000 * MS, Some(500_000)), 490_000);
+
+        // The generic poll path keeps the narrower window and never integrates >450 W.
+        let mut poll = EnergyAccumulator::new(0, Some(20_000));
+        assert_eq!(poll.record(500 * MS, Some(480_000)), 0);
+        assert_eq!(poll.record(1_000 * MS, Some(20_000)), 20_000);
+
+        // Out-of-window PMU readings are rejected without poisoning the anchor.
+        let mut pmu_out = EnergyAccumulator::new(0, Some(20_000));
+        assert_eq!(pmu_out.record_pmu(500 * MS, Some(500_001)), 0);
+        assert_eq!(pmu_out.record_pmu(1_000 * MS, Some(20_000)), 20_000);
     }
 }

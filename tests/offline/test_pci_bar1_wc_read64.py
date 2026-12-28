@@ -1,7 +1,8 @@
 """Offline behavioral check for the BAR1 WC word read (`nv_rs_pci_bar1_wc_read64`).
 
-Extracts the function from `kernel-open/nvidia/pci_adapter.c`, compiles it against instrumented `readq` and `readl`
-stubs, and checks the argument and bounds refusals, the value read at both ends of the window, and the reads it takes:
+Extracts `nv_rs_pci_bar1_wc_ready_locked` and `nv_rs_pci_bar1_wc_read64` from `kernel-open/nvidia/pci_adapter.c`,
+compiles them against instrumented `readq` and `readl` stubs, and checks the argument and bounds refusals, the value
+read at both ends of the window, and the reads it takes:
 one 8-byte read on a 64-bit kernel (each read through BAR1 is an uncached round trip to the GPU, about 3 us over
 Thunderbolt), the two halves, low first, on a 32-bit kernel and in the `NV_RS_PCI_HOST_FIXTURE` build.
 """
@@ -28,10 +29,16 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define __iomem
 
+struct mutex { int unused; };
+static void mutex_lock(struct mutex *m) { (void)m; }
+static void mutex_unlock(struct mutex *m) { (void)m; }
+
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
     bool removed;
+    bool bar0_frozen;
+    struct mutex access;
 };
 
 static bool nv_rs_pci_is_removed(const struct nv_rs_pci *p)
@@ -82,7 +89,7 @@ static int reads_ok(void)
 int main(void)
 {
     static u64 window[WORDS];
-    struct nv_rs_pci p = { window, sizeof window, false };
+    struct nv_rs_pci p = { window, sizeof window, false, false, { 0 } };
     u64 v = 0;
     u32 i;
 
@@ -123,8 +130,12 @@ int main(void)
 class PciBar1WcRead64Tests(unittest.TestCase):
     def _extract_production_slice(self) -> str:
         text = SOURCE.read_text(encoding="utf-8")
-        match = re.search(r"^int nv_rs_pci_bar1_wc_read64\(.*?^\}", text, re.M | re.S)
-        self.assertIsNotNone(match, "failed to extract nv_rs_pci_bar1_wc_read64")
+        match = re.search(
+            r"^static int nv_rs_pci_bar1_wc_ready_locked\(.*?^int nv_rs_pci_bar1_wc_read64\(.*?^\}",
+            text,
+            re.M | re.S,
+        )
+        self.assertIsNotNone(match, "failed to extract nv_rs_pci_bar1_wc_ready_locked and nv_rs_pci_bar1_wc_read64")
         return match.group(0)
 
     def test_production_bar1_wc_read64_kernel_and_fixture(self):

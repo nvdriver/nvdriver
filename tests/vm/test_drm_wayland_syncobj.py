@@ -3163,6 +3163,15 @@ static int drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *ob
     return 0;
 }
 
+static int drm_gem_create_mmap_offset(struct drm_gem_object *obj) {
+    (void)obj;
+    return 0;
+}
+
+static void drm_gem_object_release(struct drm_gem_object *obj) {
+    (void)obj;
+}
+
 static void nv_rs_gem_track(struct nv_rs_gem_object *nv_gem) {
     tracked_gems++;
     last_created_gem = nv_gem;

@@ -366,6 +366,9 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Per-GPU hard thermal latch for GP102 MCLK P0 thermal guard; survives runtime
+    // restarts and suspend/resume until PCI removal / module reload.
+    gp10x_thermal_hard_latched: AtomicBool,
     // Monotonic owner generation & verified 128-bit silicon fuse UUID for GV100
     // cross-rebind P0/VOLT recovery authority.
     gv100_owner_gen: u64,
@@ -380,7 +383,16 @@ pub struct KernelGpu {
     // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
-    retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
+    // Retained idle PCIe link-speed target across a runtime teardown or wake retry:
+    // part of the durable GV100 recovery record, or the durable GP102 idle-park record.
+    retained_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,
+    // Monotonic owner generation and cached silicon UUID for the GP102 idle-park
+    // recovery record across removal/re-probe.
+    gp102_owner_gen: u64,
+    gp102_silicon_uuid: Cell<Option<[u8; 16]>>,
+    // This binding observed a valid Devinit word proving a cold reset; keep the
+    // fact until removal so a later UUID read cannot import superseded state.
+    gp102_verified_cold_reset_seen: Cell<bool>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -1583,8 +1595,8 @@ impl LockedGpuRegisters {
                 if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
                     (*gpu).retained_gv100_pmu_volt.set(volt);
                 }
-                if pcie.is_some() && (*gpu).retained_gv100_idle_pcie_gen.get().is_none() {
-                    (*gpu).retained_gv100_idle_pcie_gen.set(pcie);
+                if pcie.is_some() && (*gpu).retained_idle_pcie_gen.get().is_none() {
+                    (*gpu).retained_idle_pcie_gen.set(pcie);
                 }
             }
         }
@@ -1627,11 +1639,38 @@ impl LockedGpuRegisters {
                 if volt.is_some() && (*gpu).retained_gv100_pmu_volt.get().is_none() {
                     (*gpu).retained_gv100_pmu_volt.set(volt);
                 }
-                if pcie.is_some() && (*gpu).retained_gv100_idle_pcie_gen.get().is_none() {
-                    (*gpu).retained_gv100_idle_pcie_gen.set(pcie);
+                if pcie.is_some() && (*gpu).retained_idle_pcie_gen.get().is_none() {
+                    (*gpu).retained_idle_pcie_gen.set(pcie);
                 }
             }
             ok
+        }
+    }
+    /// Reserves durable GP102 idle-park capacity for this owner before stepping the
+    /// PCIe link down, or confirms the probe-time reservation still exists. Returns
+    /// any still-pending durable link target claimed by this reservation so the
+    /// runtime can adopt it before another downshift.
+    pub(crate) fn reserve_gp102_idle_recovery_slot(
+        &mut self,
+    ) -> (bool, Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>) {
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            let boot0 = (*gpu).boot.boot0;
+            if !is_gp102_boot0(boot0) {
+                return (false, None);
+            }
+            let owner_gen = (*gpu).gp102_owner_gen;
+            let uuid = match (*gpu).gp102_silicon_uuid.get() {
+                Some(uuid) => Some(uuid),
+                None => read_or_cached_gp102_silicon_uuid(gpu),
+            };
+            retire_waiting_gp102_idle_if_verified_reset(
+                (*gpu).gp102_verified_cold_reset_seen.get(),
+                uuid,
+                boot0,
+                owner_gen,
+            );
+            reserve_gp102_idle_recovery_slot_for_owner(uuid, boot0, owner_gen)
         }
     }
     /// Releases a clean GV100 recovery reservation (and its `THIS_MODULE` pin) once
@@ -1644,7 +1683,7 @@ impl LockedGpuRegisters {
             if !(*gpu).gv100_slot_owned.get()
                 || (*gpu).retained_gv100_p0.get().is_some()
                 || (*gpu).retained_gv100_pmu_volt.get().is_some()
-                || (*gpu).retained_gv100_idle_pcie_gen.get().is_some()
+                || (*gpu).retained_idle_pcie_gen.get().is_some()
             {
                 return;
             }
@@ -1677,7 +1716,7 @@ impl LockedGpuRegisters {
             }
             (*gpu).retained_gv100_p0.set(None);
             (*gpu).retained_gv100_pmu_volt.set(None);
-            (*gpu).retained_gv100_idle_pcie_gen.set(None);
+            (*gpu).retained_idle_pcie_gen.set(None);
             self.release_clean_gv100_recovery_slot();
         }
     }
@@ -1743,30 +1782,60 @@ impl LockedGpuRegisters {
             sync_durable_gv100_recovery(gpu);
         }
     }
+    #[cfg(test)]
     pub(crate) fn retained_gv100_idle_pcie_gen(
+        &self,
+    ) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+        self.retained_idle_pcie_gen()
+    }
+    pub(crate) fn retained_idle_pcie_gen(
         &self,
     ) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
-                .retained_gv100_idle_pcie_gen
+                .retained_idle_pcie_gen
                 .get()
         }
     }
-    pub(crate) fn retain_gv100_idle_pcie_gen(
+    pub(crate) fn retain_idle_pcie_gen(
         &mut self,
         speed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     ) {
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
-            (*gpu).retained_gv100_idle_pcie_gen.set(Some(speed));
+            // Publish the GP102 durable target before recording the per-GPU copy:
+            // the durable update acquires `THIS_MODULE` before storing the target,
+            // so `rmmod` cannot discard the only link-restoration obligation.
+            sync_durable_gp102_idle_recovery(gpu, Some(speed));
+            (*gpu).retained_idle_pcie_gen.set(Some(speed));
             sync_durable_gv100_recovery(gpu);
         }
     }
-    pub(crate) fn clear_retained_gv100_idle_pcie_gen(&mut self) {
+    pub(crate) fn clear_retained_idle_pcie_gen(&mut self) {
         unsafe {
             let gpu = self.registers.gpu.raw.as_ptr();
-            (*gpu).retained_gv100_idle_pcie_gen.set(None);
+            (*gpu).retained_idle_pcie_gen.set(None);
             sync_durable_gv100_recovery(gpu);
+            sync_durable_gp102_idle_recovery(gpu, None);
+        }
+    }
+    pub(crate) fn gp10x_thermal_hard_latched(&self) -> bool {
+        // SAFETY: `LockedGpuRegisters` holds the register lock for this GPU and
+        // its `KernelGpu` allocation stays live for the borrow; the latch is an
+        // atomic, so concurrent shared access is sound.
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .gp10x_thermal_hard_latched
+                .load(Ordering::Acquire)
+        }
+    }
+    pub(crate) fn latch_gp10x_thermal_hard(&mut self) {
+        // SAFETY: `&mut self` holds the register lock and the `KernelGpu`
+        // allocation stays live for the borrow; the latch is an atomic.
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .gp10x_thermal_hard_latched
+                .store(true, Ordering::Release);
         }
     }
     pub(crate) fn probe_inputs(&self) -> Result<(PciIdentity, BootRegisters), i32> {
@@ -1969,6 +2038,7 @@ impl KernelGpu {
                 pci_dsn: 0,
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp10x_thermal_hard_latched: AtomicBool::new(false),
                 gv100_owner_gen: NEXT_GV100_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 gv100_silicon_uuid: Cell::new(None),
                 gv100_slot_owned: Cell::new(false),
@@ -1976,7 +2046,10 @@ impl KernelGpu {
                 retained_gv100_hbm: Cell::new(None),
                 retained_gv100_p0: Cell::new(None),
                 retained_gv100_pmu_volt: Cell::new(None),
-                retained_gv100_idle_pcie_gen: Cell::new(None),
+                retained_idle_pcie_gen: Cell::new(None),
+                gp102_owner_gen: NEXT_GP102_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
+                gp102_silicon_uuid: Cell::new(None),
+                gp102_verified_cold_reset_seen: Cell::new(false),
             })
         }
     }
@@ -2021,13 +2094,34 @@ impl KernelGpu {
         if self.gv100_slot_owned.replace(false) {
             let pending_p0 = self.retained_gv100_p0.take();
             let pending_volt = self.retained_gv100_pmu_volt.take();
-            let pending_pcie = self.retained_gv100_idle_pcie_gen.take();
+            let pending_pcie = self.retained_idle_pcie_gen.take();
             handoff_gv100_recovery_at_removal(
                 self.gv100_owner_gen,
                 pending_p0,
                 pending_volt,
                 pending_pcie,
             );
+        }
+        if is_gp102_boot0(self.boot.boot0) {
+            if let Some(speed) = self.retained_idle_pcie_gen.get() {
+                let uuid = self.gp102_silicon_uuid.get();
+                if !handoff_gp102_idle_recovery_at_removal(
+                    self.gp102_owner_gen,
+                    self.boot.boot0,
+                    uuid,
+                    speed,
+                ) {
+                    // Keep the per-GPU target so the cleanup retry can hand it
+                    // off once a durable slot or UUID becomes available.
+                    return Err(PCIE_RESTORE_INCOMPLETE);
+                }
+                self.retained_idle_pcie_gen.set(None);
+            } else {
+                let _ = release_gp102_idle_recovery_if_clean(
+                    self.gp102_owner_gen,
+                    self.boot.boot0,
+                );
+            }
         }
         if let Some(owner) = self.software.get_mut().as_ref() {
             // SAFETY: `self` is exclusively owned during removal teardown, `owner.operations.close_children`
@@ -2161,6 +2255,10 @@ impl KernelGpu {
                 self.gp100_hbm_baseline,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gp10x_thermal_hard_latched),
+                self.gp10x_thermal_hard_latched,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gv100_owner_gen),
                 self.gv100_owner_gen,
             );
@@ -2189,8 +2287,20 @@ impl KernelGpu {
                 self.retained_gv100_pmu_volt,
             );
             ptr::write(
-                ptr::addr_of_mut!((*storage).retained_gv100_idle_pcie_gen),
-                self.retained_gv100_idle_pcie_gen,
+                ptr::addr_of_mut!((*storage).retained_idle_pcie_gen),
+                self.retained_idle_pcie_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp102_owner_gen),
+                self.gp102_owner_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp102_silicon_uuid),
+                self.gp102_silicon_uuid,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp102_verified_cold_reset_seen),
+                self.gp102_verified_cold_reset_seen,
             );
         }
     }
@@ -2240,6 +2350,33 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                 Ordering::Acquire,
             );
         }
+        if is_gp102_boot0(boot0) {
+            let silicon_uuid = read_or_cached_gp102_silicon_uuid(storage);
+            // Record a valid cold-reset word even when the fuse UUID read fails, so a
+            // later UUID read cannot claim a pre-reset waiting target for this die.
+            if read_verified_devinit_word((*storage).pci.as_ptr())
+                .is_some_and(is_verified_cold_reset_word)
+            {
+                (*storage).gp102_verified_cold_reset_seen.set(true);
+            }
+            retire_waiting_gp102_idle_if_verified_reset(
+                (*storage).gp102_verified_cold_reset_seen.get(),
+                silicon_uuid,
+                boot0,
+                (*storage).gp102_owner_gen,
+            );
+            if let Some(uuid) = silicon_uuid {
+                if let Some(speed) = claim_or_reserve_gp102_idle_recovery_on_probe(
+                    Some(uuid),
+                    boot0,
+                    (*storage).gp102_owner_gen,
+                ) {
+                    if (*storage).retained_idle_pcie_gen.get().is_none() {
+                        (*storage).retained_idle_pcie_gen.set(Some(speed));
+                    }
+                }
+            }
+        }
         if boot0 == nv_rs_core::gpu::gv100_p0_boost::BOOT0_GV100
             && has_any_waiting_gv100_recovery()
         {
@@ -2274,7 +2411,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
                         (*storage).retained_gv100_pmu_volt.set(retained_volt);
                     }
                     if retained_pcie.is_some() {
-                        (*storage).retained_gv100_idle_pcie_gen.set(retained_pcie);
+                        (*storage).retained_idle_pcie_gen.set(retained_pcie);
                     }
                 }
             }
@@ -2690,9 +2827,15 @@ unsafe impl Sync for RetainedGv100Table {}
 /// and handoffs are authorized solely by monotonic `owner_gen` so a superseded owner can
 /// never republish or clear a record after a newer probe has claimed it.
 static NEXT_GV100_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_GP102_OWNER_GEN: AtomicU64 = AtomicU64::new(1);
 static RETAINED_GV100_LOCK: AtomicBool = AtomicBool::new(false);
 static RETAINED_GV100_RECOVERY: RetainedGv100Table =
     RetainedGv100Table(UnsafeCell::new([EMPTY_RETAINED_GV100; 32]));
+
+/// `nv_rs_gpu_retry_gv100_p0_restore` status when only a per-GPU (non-GV100)
+/// idle PCIe link restore remained unconfirmed. There is no durable record for
+/// that target, so removal must not report a retained GV100 recovery slot.
+const PCIE_RESTORE_INCOMPLETE: i32 = -121;
 
 fn real_gv100_module_get() -> bool {
     // Refuse GV100 tuning/recovery pins until nvidia_rs_init has committed past its
@@ -3217,8 +3360,461 @@ unsafe fn sync_durable_gv100_recovery(gpu: *mut KernelGpu) -> bool {
         }
         let p0 = (*gpu).retained_gv100_p0.get();
         let volt = (*gpu).retained_gv100_pmu_volt.get();
-        let pcie = (*gpu).retained_gv100_idle_pcie_gen.get();
+        let pcie = (*gpu).retained_idle_pcie_gen.get();
         update_gv100_recovery_payload_for_owner((*gpu).gv100_owner_gen, p0, volt, pcie)
+    }
+}
+
+const fn is_gp102_boot0(boot0: u32) -> bool {
+    boot0 != u32::MAX && (boot0 >> 20) & 0x1ff == 0x132
+}
+
+/// A retained GP102 idle-park link target. Any slot holding an unrestored target
+/// (`idle_pcie_gen.is_some()`) also holds one `THIS_MODULE` pin until the target is
+/// restored/cleared or a verified cold reset retires it, so `rmmod` cannot discard the
+/// only copy of the obligation; reservations without a target remain unpinned.
+#[derive(Clone, Copy)]
+struct RetainedGp102IdleSlot {
+    occupied: bool,
+    owner_gen: u64,
+    silicon_uuid: [u8; 16],
+    boot0: u32,
+    reserved: bool,
+    module_pinned: bool,
+    idle_pcie_gen: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+}
+
+const EMPTY_RETAINED_GP102_IDLE: RetainedGp102IdleSlot = RetainedGp102IdleSlot {
+    occupied: false,
+    owner_gen: 0,
+    silicon_uuid: [0u8; 16],
+    boot0: 0,
+    reserved: false,
+    module_pinned: false,
+    idle_pcie_gen: None,
+};
+
+struct RetainedGp102IdleTable(UnsafeCell<[RetainedGp102IdleSlot; 32]>);
+// SAFETY: all reads and writes to `RETAINED_GP102_IDLE_RECOVERY` are serialized by
+// `RETAINED_GP102_IDLE_LOCK` (`Gp102IdleRetentionGuard`).
+unsafe impl Sync for RetainedGp102IdleTable {}
+
+static RETAINED_GP102_IDLE_LOCK: AtomicBool = AtomicBool::new(false);
+static RETAINED_GP102_IDLE_RECOVERY: RetainedGp102IdleTable =
+    RetainedGp102IdleTable(UnsafeCell::new([EMPTY_RETAINED_GP102_IDLE; 32]));
+
+struct Gp102IdleRetentionGuard;
+impl Gp102IdleRetentionGuard {
+    fn lock() -> Self {
+        while RETAINED_GP102_IDLE_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for Gp102IdleRetentionGuard {
+    fn drop(&mut self) {
+        RETAINED_GP102_IDLE_LOCK.store(false, Ordering::Release);
+    }
+}
+
+/// # Safety
+/// `gpu` must point to a valid `KernelGpu` for the active lease/probe call.
+unsafe fn read_or_cached_gp102_silicon_uuid(gpu: *mut KernelGpu) -> Option<[u8; 16]> {
+    // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
+    unsafe {
+        if let Some(u) = (*gpu).gp102_silicon_uuid.get() {
+            return Some(u);
+        }
+        let pci = (*gpu).pci.as_ptr();
+        let computed = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
+            let mut v = 0u32;
+            (nv_rs_pci_read32(pci, off, &mut v) == 0).then_some(v)
+        })
+        .filter(|u| *u != [0u8; 16]);
+        if computed.is_some() {
+            (*gpu).gp102_silicon_uuid.set(computed);
+        }
+        computed
+    }
+}
+
+fn claim_or_reserve_gp102_idle_recovery_on_probe(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> Option<nv_rs_core::gpu::pcie_bif::PcieSpeed> {
+    if owner_gen == 0 || !is_gp102_boot0(boot0) {
+        return None;
+    }
+    let uuid = silicon_uuid.filter(|u| *u != [0u8; 16])?;
+    let _guard = Gp102IdleRetentionGuard::lock();
+    // SAFETY: caller holds `RETAINED_GP102_IDLE_LOCK` via `Gp102IdleRetentionGuard`.
+    let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.occupied && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
+            if slot.owner_gen > owner_gen || (slot.reserved && slot.owner_gen != owner_gen) {
+                return None;
+            }
+            slot.owner_gen = owner_gen;
+            slot.reserved = true;
+            // Preserve the durable target until the restore is confirmed so a
+            // failed open or clean close cannot discard the only copy.
+            return slot.idle_pcie_gen;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if !slot.occupied {
+            *slot = RetainedGp102IdleSlot {
+                occupied: true,
+                owner_gen,
+                silicon_uuid: uuid,
+                boot0,
+                reserved: true,
+                module_pinned: false,
+                idle_pcie_gen: None,
+            };
+            return None;
+        }
+    }
+    None
+}
+
+fn reserve_gp102_idle_recovery_slot_for_owner(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> (bool, Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>) {
+    if owner_gen == 0 || !is_gp102_boot0(boot0) {
+        return (false, None);
+    }
+    let _guard = Gp102IdleRetentionGuard::lock();
+    // SAFETY: caller holds `RETAINED_GP102_IDLE_LOCK` via `Gp102IdleRetentionGuard`.
+    let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.occupied && slot.owner_gen == owner_gen {
+            return (
+                slot.reserved && slot.boot0 == boot0,
+                if slot.reserved && slot.boot0 == boot0 {
+                    slot.idle_pcie_gen
+                } else {
+                    None
+                },
+            );
+        }
+    }
+    let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
+        return (false, None);
+    };
+    for slot in slots.iter_mut() {
+        if slot.occupied && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
+            if slot.owner_gen > owner_gen || (slot.reserved && slot.owner_gen != owner_gen) {
+                return (false, None);
+            }
+            slot.owner_gen = owner_gen;
+            slot.reserved = true;
+            // Claiming the waiting record transfers its saved target to the
+            // caller while the durable copy stays until restore is confirmed.
+            return (true, slot.idle_pcie_gen);
+        }
+    }
+    for slot in slots.iter_mut() {
+        if !slot.occupied {
+            *slot = RetainedGp102IdleSlot {
+                occupied: true,
+                owner_gen,
+                silicon_uuid: uuid,
+                boot0,
+                reserved: true,
+                module_pinned: false,
+                idle_pcie_gen: None,
+            };
+            return (true, None);
+        }
+    }
+    (false, None)
+}
+
+/// Retires a waiting GP102 idle-park record for this die when the binding saw a
+/// valid cold-reset word, including after a late UUID read that failed at probe time.
+fn retire_waiting_gp102_idle_if_verified_reset(
+    verified_cold_reset_seen: bool,
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> bool {
+    verified_cold_reset_seen
+        && retire_waiting_gp102_idle_after_verified_reset(silicon_uuid, boot0, owner_gen)
+}
+
+fn retire_waiting_gp102_idle_after_verified_reset(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    owner_gen: u64,
+) -> bool {
+    if owner_gen == 0 || !is_gp102_boot0(boot0) {
+        return false;
+    }
+    let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) else {
+        return false;
+    };
+    let (retired, need_put) = {
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP102_IDLE_LOCK` via `Gp102IdleRetentionGuard`.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        let mut outcome = (false, false);
+        for slot in slots.iter_mut() {
+            if slot.occupied
+                && !slot.reserved
+                && slot.silicon_uuid == uuid
+                && slot.boot0 == boot0
+                && slot.owner_gen <= owner_gen
+            {
+                let was_pinned = slot.module_pinned;
+                *slot = EMPTY_RETAINED_GP102_IDLE;
+                outcome = (true, was_pinned);
+                break;
+            }
+        }
+        outcome
+    };
+    if need_put {
+        real_gv100_module_put();
+    }
+    retired
+}
+
+fn update_gp102_idle_recovery_for_owner(
+    owner_gen: u64,
+    boot0: u32,
+    silicon_uuid: Option<[u8; 16]>,
+    speed: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+) -> bool {
+    if owner_gen == 0 || !is_gp102_boot0(boot0) {
+        return false;
+    }
+    let acquired = speed.is_some();
+    if acquired && !real_gv100_module_get() {
+        return false;
+    }
+    let (updated, need_put) = {
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP102_IDLE_LOCK` via `Gp102IdleRetentionGuard`.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        let mut updated = false;
+        let mut need_put = acquired;
+        let owner_slot = slots
+            .iter_mut()
+            .find(|slot| slot.occupied && slot.owner_gen == owner_gen);
+        if let Some(slot) = owner_slot {
+            if slot.reserved && slot.boot0 == boot0 {
+                match speed {
+                    Some(speed) => {
+                        slot.idle_pcie_gen = Some(speed);
+                        if !slot.module_pinned {
+                            slot.module_pinned = true;
+                            need_put = false;
+                        }
+                        updated = true;
+                    }
+                    None => {
+                        slot.idle_pcie_gen = None;
+                        if slot.module_pinned {
+                            slot.module_pinned = false;
+                            need_put = true;
+                        }
+                        updated = true;
+                    }
+                }
+            }
+        } else if let Some(speed) = speed {
+            if let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) {
+                let mut matched = false;
+                for slot in slots.iter_mut() {
+                    if slot.occupied && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
+                        matched = true;
+                        if slot.owner_gen <= owner_gen
+                            && !(slot.reserved && slot.owner_gen != owner_gen)
+                        {
+                            slot.owner_gen = owner_gen;
+                            slot.reserved = true;
+                            slot.idle_pcie_gen = Some(speed);
+                            if !slot.module_pinned {
+                                slot.module_pinned = true;
+                                need_put = false;
+                            }
+                            updated = true;
+                        }
+                        break;
+                    }
+                }
+                if !matched {
+                    for slot in slots.iter_mut() {
+                        if !slot.occupied {
+                            *slot = RetainedGp102IdleSlot {
+                                occupied: true,
+                                owner_gen,
+                                silicon_uuid: uuid,
+                                boot0,
+                                reserved: true,
+                                module_pinned: true,
+                                idle_pcie_gen: Some(speed),
+                            };
+                            need_put = false;
+                            updated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        (updated, need_put)
+    };
+    if need_put {
+        real_gv100_module_put();
+    }
+    updated
+}
+
+fn handoff_gp102_idle_recovery_at_removal(
+    owner_gen: u64,
+    boot0: u32,
+    silicon_uuid: Option<[u8; 16]>,
+    speed: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+) -> bool {
+    if owner_gen == 0 || !is_gp102_boot0(boot0) {
+        return false;
+    }
+    if !real_gv100_module_get() {
+        return false;
+    }
+    let (updated, need_put) = {
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP102_IDLE_LOCK` via `Gp102IdleRetentionGuard`.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        let mut updated = false;
+        let mut need_put = true;
+        let owner_slot = slots
+            .iter_mut()
+            .find(|slot| slot.occupied && slot.owner_gen == owner_gen);
+        if let Some(slot) = owner_slot {
+            if slot.reserved && slot.boot0 == boot0 {
+                slot.idle_pcie_gen = Some(speed);
+                slot.reserved = false;
+                if !slot.module_pinned {
+                    slot.module_pinned = true;
+                    need_put = false;
+                }
+                updated = true;
+            }
+        } else if let Some(uuid) = silicon_uuid.filter(|u| *u != [0u8; 16]) {
+            let mut matched = false;
+            for slot in slots.iter_mut() {
+                if slot.occupied && slot.silicon_uuid == uuid && slot.boot0 == boot0 {
+                    matched = true;
+                    if slot.owner_gen <= owner_gen
+                        && !(slot.reserved && slot.owner_gen != owner_gen)
+                    {
+                        slot.owner_gen = owner_gen;
+                        slot.reserved = false;
+                        slot.idle_pcie_gen = Some(speed);
+                        if !slot.module_pinned {
+                            slot.module_pinned = true;
+                            need_put = false;
+                        }
+                        updated = true;
+                    }
+                    break;
+                }
+            }
+            if !matched {
+                for slot in slots.iter_mut() {
+                    if !slot.occupied {
+                        *slot = RetainedGp102IdleSlot {
+                            occupied: true,
+                            owner_gen,
+                            silicon_uuid: uuid,
+                            boot0,
+                            reserved: false,
+                            module_pinned: true,
+                            idle_pcie_gen: Some(speed),
+                        };
+                        need_put = false;
+                        updated = true;
+                        break;
+                    }
+                }
+            }
+        }
+        (updated, need_put)
+    };
+    if need_put {
+        real_gv100_module_put();
+    }
+    updated
+}
+
+fn release_gp102_idle_recovery_if_clean(owner_gen: u64, boot0: u32) -> bool {
+    if owner_gen == 0 || !is_gp102_boot0(boot0) {
+        return false;
+    }
+    let (released, need_put) = {
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: caller holds `RETAINED_GP102_IDLE_LOCK` via `Gp102IdleRetentionGuard`.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        let mut outcome = (false, false);
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.owner_gen == owner_gen && slot.boot0 == boot0 && slot.reserved
+            {
+                // Keep any unrestored durable target for the next owner; a confirmed
+                // restore clears it through `sync_durable_gp102_idle_recovery`.
+                if slot.idle_pcie_gen.is_none() {
+                    // A genuinely clean owner holds no target: return the slot so a
+                    // new UUID can reserve capacity instead of exhausting the table.
+                    outcome = (true, slot.module_pinned);
+                    *slot = EMPTY_RETAINED_GP102_IDLE;
+                } else {
+                    slot.reserved = false;
+                    outcome.0 = true;
+                }
+                break;
+            }
+        }
+        outcome
+    };
+    if need_put {
+        real_gv100_module_put();
+    }
+    released
+}
+
+unsafe fn sync_durable_gp102_idle_recovery(
+    gpu: *mut KernelGpu,
+    speed: Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>,
+) -> bool {
+    unsafe {
+        let boot0 = (*gpu).boot.boot0;
+        if !is_gp102_boot0(boot0) {
+            return false;
+        }
+        let owner_gen = (*gpu).gp102_owner_gen;
+        if update_gp102_idle_recovery_for_owner(owner_gen, boot0, None, speed) {
+            return true;
+        }
+        let Some(speed) = speed else {
+            return false;
+        };
+        let uuid = read_or_cached_gp102_silicon_uuid(gpu);
+        retire_waiting_gp102_idle_if_verified_reset(
+            (*gpu).gp102_verified_cold_reset_seen.get(),
+            uuid,
+            boot0,
+            owner_gen,
+        );
+        update_gp102_idle_recovery_for_owner(owner_gen, boot0, uuid, Some(speed))
     }
 }
 
@@ -3669,10 +4265,14 @@ fn retire_waiting_gp104_recovery_after_verified_reset_with_hooks(
 /// stale state after a re-probe) or frees the reservation when completely clean.
 ///
 /// Returns:
-/// - `0` when no GV100 P0 or PMU VOLT recovery remains pending;
+/// - `0` when no GV100 P0, PMU VOLT, or idle PCIe recovery remains pending;
 /// - `-5` (`-EIO`) when GV100 P0 restoration remained `Incomplete` (baseline handed off);
 /// - `-11` (`-EAGAIN`) when P0 clocks are restored but a raised PMU VOLT override still
-///   awaits a live PMU session to step voltage back down (rollback record handed off).
+///   awaits a live PMU session to step voltage back down (rollback record handed off);
+/// - `-121` (`-EREMOTEIO`) when an idle PCIe link restore remained unconfirmed
+///   on a non-GV100 chip; a verified GP102 target is transferred to the durable
+///   idle-park recovery table for the next owner, while any other per-GPU target
+///   remains on the storage for its final close.
 /// # Safety
 /// `storage` is a live `KernelGpu` whose owner holds the serialized operation lock
 /// before `nv_rs_pci_mark_removed` tears down register access.
@@ -3693,12 +4293,15 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 (*storage).retained_gv100_p0.set(None);
             }
         }
-        if let Some(orig_speed) = (*storage).retained_gv100_idle_pcie_gen.get() {
+        let mut pcie_pending = false;
+        let boot0 = (*storage).boot.boot0;
+        let gp102_owner_gen = (*storage).gp102_owner_gen;
+        if let Some(orig_speed) = (*storage).retained_idle_pcie_gen.get() {
             let mut io = DirectPciRegIo((*storage).pci.as_ptr());
             let bif = nv_rs_core::gpu::pcie_bif::PcieBifState::new(
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
             );
-            if matches!(
+            let mut restored = matches!(
                 bif.transition_link_speed_with_retrain_tracked(
                     &mut io,
                     orig_speed,
@@ -3706,14 +4309,42 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                     |us| nv_rs_os_busy_us(us),
                 ),
                 Ok((_, after)) if after >= orig_speed
-            ) {
-                (*storage).retained_gv100_idle_pcie_gen.set(None);
+            );
+            // GP102's config-mirror retrain alone does not move the PHY; retry
+            // the link through the Pascal PEX training command before giving up.
+            if !restored && (*storage).architecture == 0x13 {
+                restored = matches!(
+                    bif.force_link_speed_with_pex(&mut io, orig_speed, |us| nv_rs_os_busy_us(us)),
+                    Ok(after) if after >= orig_speed
+                );
+            }
+            if restored {
+                (*storage).retained_idle_pcie_gen.set(None);
+                if is_gp102_boot0(boot0) {
+                    let uuid = read_or_cached_gp102_silicon_uuid(storage);
+                    let _ = update_gp102_idle_recovery_for_owner(
+                        gp102_owner_gen,
+                        boot0,
+                        uuid,
+                        None,
+                    );
+                }
+            } else {
+                pcie_pending = true;
             }
         }
         let rem_p0 = (*storage).retained_gv100_p0.take();
         let rem_volt = (*storage).retained_gv100_pmu_volt.take();
-        let rem_pcie = (*storage).retained_gv100_idle_pcie_gen.take();
-        if (*storage).gv100_slot_owned.replace(false) {
+        let slot_owned = (*storage).gv100_slot_owned.replace(false);
+        // A GV100 recovery slot hands its pending target off with the P0/VOLT
+        // record; GP102 transfers its target to the durable idle-park record
+        // below, while any other per-GPU target stays on the storage for close.
+        let rem_pcie = if slot_owned {
+            (*storage).retained_idle_pcie_gen.take()
+        } else {
+            None
+        };
+        if slot_owned {
             handoff_gv100_recovery_at_removal(
                 (*storage).gv100_owner_gen,
                 rem_p0,
@@ -3721,10 +4352,31 @@ pub unsafe extern "C" fn nv_rs_gpu_retry_gv100_p0_restore(storage: *mut KernelGp
                 rem_pcie,
             );
         }
+        if !slot_owned && pcie_pending && is_gp102_boot0(boot0) {
+            if let Some(orig_speed) = (*storage).retained_idle_pcie_gen.get() {
+                let uuid = read_or_cached_gp102_silicon_uuid(storage);
+                retire_waiting_gp102_idle_if_verified_reset(
+                    (*storage).gp102_verified_cold_reset_seen.get(),
+                    uuid,
+                    boot0,
+                    gp102_owner_gen,
+                );
+                if handoff_gp102_idle_recovery_at_removal(
+                    gp102_owner_gen,
+                    boot0,
+                    uuid,
+                    orig_speed,
+                ) {
+                    (*storage).retained_idle_pcie_gen.set(None);
+                }
+            }
+        }
         if rem_p0.is_some() || rem_pcie.is_some() {
             -5
         } else if rem_volt.is_some() {
             -11
+        } else if pcie_pending {
+            PCIE_RESTORE_INCOMPLETE
         } else {
             0
         }
@@ -4153,6 +4805,1020 @@ pub(crate) fn gp104_recovery_table() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod pm_tests {
     use super::*;
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp102_removal_keeps_the_idle_pcie_target_until_restore_is_confirmed() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+        }
+        // SAFETY: the fixture owns a fresh PCI object and this test owns the
+        // pinned GPU storage, enabling and disabling its isolated MMIO map
+        // around the fixture GPU preparation/close lifecycle.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_mmio_enable();
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (1 << 16),
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_SPEED_CONTROL),
+                0x0064_0003,
+            );
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1b06,
+                subvendor: 0x10de,
+                subdevice: 0,
+                boot0: 0x1340_00a1,
+                boot1: 0,
+                boot42: 0x1340_0000,
+            };
+            let storage = Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(nv_rs_gpu_prepare(pci, &info, storage.cast()), 0);
+            let raw = storage.cast::<KernelGpu>();
+            (*raw)
+                .retained_idle_pcie_gen
+                .set(Some(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3));
+
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), PCIE_RESTORE_INCOMPLETE);
+            assert_eq!(
+                (*raw).retained_idle_pcie_gen.get(),
+                Some(nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3),
+                "an unconfirmed restore keeps the per-GPU target for a retry"
+            );
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), PCIE_RESTORE_INCOMPLETE);
+
+            // Once the link reads back at the saved target and the PEX command
+            // has completed, the retry clears it.
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (3 << 16),
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_PEX_LINK_CONTROL),
+                0,
+            );
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(raw), 0);
+            assert_eq!((*raw).retained_idle_pcie_gen.get(), None);
+
+            assert_eq!(nv_rs_gpu_close(raw), 0);
+            drop(Box::from_raw(storage));
+            fixture_mmio_disable();
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    #[test]
+    fn gp102_idle_pcie_recovery_slot_transfers_target_to_successor_owner() {
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let uuid = [
+            0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e,
+            0x9f, 0xa0,
+        ];
+        let boot0 = 0x1320_00a1;
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 910),
+            None
+        );
+        assert!(update_gp102_idle_recovery_for_owner(
+            910,
+            boot0,
+            Some(uuid),
+            Some(PcieSpeed::Gen3)
+        ));
+        assert!(handoff_gp102_idle_recovery_at_removal(
+            910,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen3
+        ));
+        // A successor probe claims the pending pre-park target; the superseded
+        // owner can no longer republish its older copy.
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 911),
+            Some(PcieSpeed::Gen3)
+        );
+        assert!(!handoff_gp102_idle_recovery_at_removal(
+            910,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen2
+        ));
+        assert!(handoff_gp102_idle_recovery_at_removal(
+            911,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen3
+        ));
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 912),
+            Some(PcieSpeed::Gen3)
+        );
+        // A verified cold reset retires the superseded slot instead of
+        // importing it into a new binding.
+        assert!(handoff_gp102_idle_recovery_at_removal(
+            912,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen3
+        ));
+        assert!(retire_waiting_gp102_idle_after_verified_reset(
+            Some(uuid),
+            boot0,
+            913
+        ));
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 913),
+            None
+        );
+        // Release the test slot.
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: the retention guard excludes concurrent mutation of this table.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.silicon_uuid == uuid {
+                *slot = EMPTY_RETAINED_GP102_IDLE;
+            }
+        }
+    }
+
+    #[test]
+    fn gp102_idle_recovery_pins_module_while_a_target_is_outstanding() {
+        unsafe extern "C" {
+            fn fixture_module_pins() -> u32;
+            fn fixture_fail_module_gets(n: u32);
+        }
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let uuid = [
+            0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee,
+            0xef, 0xf0,
+        ];
+        let boot0 = 0x1320_00a1;
+        let base = unsafe { fixture_module_pins() };
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 3000),
+            None
+        );
+        assert_eq!(
+            unsafe { fixture_module_pins() },
+            base,
+            "a targetless reservation must not pin the module"
+        );
+        unsafe { fixture_fail_module_gets(1) };
+        assert!(
+            !handoff_gp102_idle_recovery_at_removal(3000, boot0, Some(uuid), PcieSpeed::Gen3),
+            "a pending target cannot be handed off without a module pin"
+        );
+        assert_eq!(unsafe { fixture_module_pins() }, base);
+        unsafe { fixture_fail_module_gets(1) };
+        assert!(
+            !update_gp102_idle_recovery_for_owner(3000, boot0, Some(uuid), Some(PcieSpeed::Gen3)),
+            "a target cannot be stored without a module pin"
+        );
+        assert_eq!(unsafe { fixture_module_pins() }, base);
+        assert!(update_gp102_idle_recovery_for_owner(
+            3000,
+            boot0,
+            Some(uuid),
+            Some(PcieSpeed::Gen3)
+        ));
+        assert_eq!(unsafe { fixture_module_pins() }, base + 1);
+        assert!(release_gp102_idle_recovery_if_clean(3000, boot0));
+        assert_eq!(
+            unsafe { fixture_module_pins() },
+            base + 1,
+            "a clean release keeps the pin while the target waits"
+        );
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 3001),
+            Some(PcieSpeed::Gen3)
+        );
+        assert_eq!(
+            unsafe { fixture_module_pins() },
+            base + 1,
+            "claiming the waiting target must not double-pin"
+        );
+        assert!(handoff_gp102_idle_recovery_at_removal(
+            3001,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen3
+        ));
+        assert_eq!(unsafe { fixture_module_pins() }, base + 1);
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 3002),
+            Some(PcieSpeed::Gen3)
+        );
+        assert!(update_gp102_idle_recovery_for_owner(
+            3002,
+            boot0,
+            Some(uuid),
+            None
+        ));
+        assert_eq!(
+            unsafe { fixture_module_pins() },
+            base,
+            "a confirmed restore releases the durable target pin"
+        );
+        assert!(release_gp102_idle_recovery_if_clean(3002, boot0));
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 3003),
+            None
+        );
+        assert!(update_gp102_idle_recovery_for_owner(
+            3003,
+            boot0,
+            Some(uuid),
+            Some(PcieSpeed::Gen2)
+        ));
+        assert_eq!(unsafe { fixture_module_pins() }, base + 1);
+        assert!(handoff_gp102_idle_recovery_at_removal(
+            3003,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen2
+        ));
+        assert_eq!(unsafe { fixture_module_pins() }, base + 1);
+        assert!(retire_waiting_gp102_idle_after_verified_reset(
+            Some(uuid),
+            boot0,
+            3004
+        ));
+        assert_eq!(
+            unsafe { fixture_module_pins() },
+            base,
+            "a verified-reset retirement releases the waiting target pin"
+        );
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: the retention guard excludes concurrent mutation of this table.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.silicon_uuid == uuid {
+                assert!(!slot.module_pinned);
+                *slot = EMPTY_RETAINED_GP102_IDLE;
+            }
+        }
+    }
+
+    #[test]
+    fn gp102_idle_recovery_slot_reservation_requires_uuid_and_confirms_owner() {
+        let uuid = [
+            0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe,
+            0xbf, 0xc0,
+        ];
+        let boot0 = 0x1320_00a1;
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(None, boot0, 930),
+            (false, None)
+        );
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some([0u8; 16]), boot0, 930),
+            (false, None)
+        );
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some(uuid), boot0, 0),
+            (false, None)
+        );
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some(uuid), 0x1340_00a1, 930),
+            (false, None)
+        );
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some(uuid), boot0, 930),
+            (true, None)
+        );
+        // An owner that already reserved stays eligible without another UUID read.
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(None, boot0, 930),
+            (true, None)
+        );
+        // A different live owner cannot take the reserved slot.
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some(uuid), boot0, 931),
+            (false, None)
+        );
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: the retention guard excludes concurrent mutation of this table.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.silicon_uuid == uuid {
+                *slot = EMPTY_RETAINED_GP102_IDLE;
+            }
+        }
+    }
+
+    #[test]
+    fn gp102_late_uuid_reservation_adopts_waiting_target_and_preserves_it() {
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let uuid = [
+            0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce,
+            0xcf, 0xd0,
+        ];
+        let boot0 = 0x1320_00a1;
+        // Probe could not read the UUID, so no reservation exists yet.
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(None, boot0, 940),
+            None
+        );
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 940),
+            None
+        );
+        assert!(update_gp102_idle_recovery_for_owner(
+            940,
+            boot0,
+            Some(uuid),
+            Some(PcieSpeed::Gen3)
+        ));
+        assert!(handoff_gp102_idle_recovery_at_removal(
+            940,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen3
+        ));
+        // A late idle-park reservation without the UUID still cannot claim it.
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(None, boot0, 941),
+            (false, None)
+        );
+        // When the UUID read succeeds later, claiming the waiting record
+        // returns its saved target and keeps the durable copy until restore.
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some(uuid), boot0, 941),
+            (true, Some(PcieSpeed::Gen3))
+        );
+        {
+            let _guard = Gp102IdleRetentionGuard::lock();
+            // SAFETY: the retention guard excludes concurrent mutation of this table.
+            let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+            let slot = slots
+                .iter()
+                .find(|slot| slot.occupied && slot.owner_gen == 941)
+                .expect("late reservation must claim the waiting slot");
+            assert!(slot.reserved);
+            assert_eq!(
+                slot.idle_pcie_gen,
+                Some(PcieSpeed::Gen3),
+                "the durable target stays until restoration is confirmed"
+            );
+        }
+        // A clean close does not delete the still-unrestored target.
+        assert!(release_gp102_idle_recovery_if_clean(941, boot0));
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 942),
+            Some(PcieSpeed::Gen3)
+        );
+        // A confirmed restore clears it through the durable sync.
+        assert!(update_gp102_idle_recovery_for_owner(
+            942,
+            boot0,
+            Some(uuid),
+            None
+        ));
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: the retention guard excludes concurrent mutation of this table.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        let slot = slots
+            .iter()
+            .find(|slot| slot.occupied && slot.owner_gen == 942)
+            .expect("successor claim slot");
+        assert_eq!(slot.idle_pcie_gen, None);
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.silicon_uuid == uuid {
+                *slot = EMPTY_RETAINED_GP102_IDLE;
+            }
+        }
+    }
+
+    #[test]
+    fn gp102_verified_reset_flag_retires_waiting_target_only_after_uuid_is_readable() {
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let uuid = [
+            0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e,
+            0x5f, 0x60,
+        ];
+        let boot0 = 0x1320_00a1;
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, 950),
+            None
+        );
+        assert!(update_gp102_idle_recovery_for_owner(
+            950,
+            boot0,
+            Some(uuid),
+            Some(PcieSpeed::Gen3)
+        ));
+        assert!(handoff_gp102_idle_recovery_at_removal(
+            950,
+            boot0,
+            Some(uuid),
+            PcieSpeed::Gen3
+        ));
+        // A cold-reset observation without a readable UUID cannot retire yet.
+        assert!(!retire_waiting_gp102_idle_if_verified_reset(
+            true,
+            None,
+            boot0,
+            951
+        ));
+        // Without reset evidence, the late reservation adopts the waiting target.
+        assert!(!retire_waiting_gp102_idle_if_verified_reset(
+            false,
+            Some(uuid),
+            boot0,
+            951
+        ));
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some(uuid), boot0, 951),
+            (true, Some(PcieSpeed::Gen3))
+        );
+        assert!(release_gp102_idle_recovery_if_clean(951, boot0));
+        // With reset evidence and a readable UUID, the waiting record retires and
+        // the late reservation starts targetless instead of importing pre-reset state.
+        assert!(retire_waiting_gp102_idle_if_verified_reset(
+            true,
+            Some(uuid),
+            boot0,
+            952
+        ));
+        assert_eq!(
+            reserve_gp102_idle_recovery_slot_for_owner(Some(uuid), boot0, 952),
+            (true, None)
+        );
+        let _guard = Gp102IdleRetentionGuard::lock();
+        // SAFETY: the retention guard excludes concurrent mutation of this table.
+        let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+        for slot in slots.iter_mut() {
+            if slot.occupied && slot.silicon_uuid == uuid {
+                *slot = EMPTY_RETAINED_GP102_IDLE;
+            }
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp102_probe_records_verified_reset_without_uuid_and_late_reservation_retires_waiting_target() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_pci_remove(pci: *mut core::ffi::c_void);
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+            fn fixture_module_pins() -> u32;
+            fn fixture_gpu_owner_destroy(owner: *mut core::ffi::c_void);
+            fn fixture_gpu_owner_retry(owner: *mut core::ffi::c_void);
+            fn fixture_gpu_owner_lock(owner: *mut core::ffi::c_void) -> i32;
+            fn fixture_gpu_owner_unlock(owner: *mut core::ffi::c_void);
+        }
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let boot0 = 0x1320_00a1;
+        let fuses = [
+            0x11111u32, 0x22222, 0x33333, 0x44444, 0x55555, 0x66666, 0x77777,
+        ];
+        let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|offset| {
+            match offset {
+                0x2125c => Some(fuses[0]),
+                0x21260 => Some(fuses[1]),
+                0x21264 => Some(fuses[2]),
+                0x21268 => Some(fuses[3]),
+                0x2126c => Some(fuses[4]),
+                0x21270 => Some(fuses[5]),
+                0x21274 => Some(fuses[6]),
+                0 => Some(boot0),
+                0xa00 => Some(0x1320_0000),
+                _ => None,
+            }
+        })
+        .expect("fixture fuse words produce a UUID");
+        // SAFETY: the fixture owns a fresh PCI object, its isolated MMIO map, and
+        // the pinned GPU storage through prepare/remove/release.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_mmio_enable();
+            fixture_mmio_set(0, boot0);
+            fixture_mmio_set(0xa00, 0x1320_0000);
+            fixture_mmio_set(0x2125c, fuses[0]);
+            fixture_mmio_set(0x21260, fuses[1]);
+            fixture_mmio_set(0x21264, fuses[2]);
+            fixture_mmio_set(0x21268, fuses[3]);
+            fixture_mmio_set(0x2126c, fuses[4]);
+            fixture_mmio_set(0x21270, fuses[5]);
+            fixture_mmio_set(0x21274, fuses[6]);
+            // Cold reset: REG_DEVINIT_COMPLETED bit 1 clear.
+            fixture_mmio_set(0x2240c, 0);
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1b06,
+                subvendor: 0x10de,
+                subdevice: 0,
+                boot0,
+                boot1: 0,
+                boot42: 0x1320_0000,
+            };
+            let storage =
+                Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(
+                nv_rs_gpu_prepare_owned(
+                    pci,
+                    &info,
+                    storage.cast(),
+                    storage.cast(),
+                    Some(fixture_gpu_owner_destroy),
+                    Some(fixture_gpu_owner_retry),
+                    Some(fixture_gpu_owner_lock),
+                    Some(fixture_gpu_owner_unlock),
+                ),
+                0
+            );
+            let raw = storage.cast::<KernelGpu>();
+            // A prior binding left an unrestored Gen3 target for this die.
+            let waiting_owner = (*raw).gp102_owner_gen.saturating_sub(1).max(1);
+            assert_eq!(
+                claim_or_reserve_gp102_idle_recovery_on_probe(
+                    Some(uuid),
+                    boot0,
+                    waiting_owner
+                ),
+                None
+            );
+            assert!(update_gp102_idle_recovery_for_owner(
+                waiting_owner,
+                boot0,
+                Some(uuid),
+                Some(PcieSpeed::Gen3)
+            ));
+            assert!(handoff_gp102_idle_recovery_at_removal(
+                waiting_owner,
+                boot0,
+                Some(uuid),
+                PcieSpeed::Gen3
+            ));
+            let pins_with_waiting = fixture_module_pins();
+            // Transient probe-time fuse read failure (PRI error word).
+            fixture_mmio_set(0x2125c, 0xbadf_5040);
+            assert_eq!(nv_rs_gpu_set_probe_identity(raw, 0, 0, 1, 0, 0), 0);
+            assert!((*raw).gp102_silicon_uuid.get().is_none());
+            assert!(
+                (*raw).gp102_verified_cold_reset_seen.get(),
+                "the verified cold-reset word must be recorded even when the UUID read fails"
+            );
+            assert_eq!((*raw).retained_idle_pcie_gen.get(), None);
+            assert_eq!(
+                fixture_module_pins(),
+                pins_with_waiting,
+                "a probe that could not read the UUID does not resolve the waiting record"
+            );
+
+            // The UUID becomes readable later and the runtime reserves its slot.
+            fixture_mmio_set(0x2125c, fuses[0]);
+            let lease = GpuLease::acquire_pinned(raw).expect("fixture lease");
+            let mut guard = lease.lock_register_io().expect("fixture register guard");
+            assert_eq!(guard.reserve_gp102_idle_recovery_slot(), (true, None));
+            drop(guard);
+            drop(lease);
+            assert_eq!(
+                fixture_module_pins(),
+                pins_with_waiting - 1,
+                "retiring the pre-reset target releases its module pin"
+            );
+            {
+                let _guard = Gp102IdleRetentionGuard::lock();
+                // SAFETY: the retention guard excludes concurrent mutation of this table.
+                let slots = unsafe { &*RETAINED_GP102_IDLE_RECOVERY.0.get() };
+                assert!(
+                    !slots
+                        .iter()
+                        .any(|slot| slot.occupied
+                            && slot.silicon_uuid == uuid
+                            && slot.idle_pcie_gen.is_some()),
+                    "the pre-reset Gen3 target must not be imported after a cold reset"
+                );
+                let slot = slots
+                    .iter()
+                    .find(|slot| slot.occupied && slot.owner_gen == (*raw).gp102_owner_gen)
+                    .expect("late reservation must allocate a fresh targetless slot");
+                assert!(slot.reserved);
+                assert_eq!(slot.idle_pcie_gen, None);
+            }
+
+            nv_rs_gpu_mark_removed(raw);
+            fixture_pci_remove(pci);
+            nv_rs_gpu_release_driver(raw);
+            assert_eq!(fixture_pci_close(pci), 0);
+            drop(Box::from_raw(storage.cast::<core::mem::MaybeUninit<KernelGpu>>()));
+            fixture_mmio_disable();
+            assert_eq!(fixture_module_pins(), pins_with_waiting - 1);
+        }
+    }
+
+    #[test]
+    fn gp102_clean_probe_close_returns_slot_capacity_for_new_uuids() {
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let boot0 = 0x1320_00a1;
+        // More than the table's 32 slots: each clean probe/close cycle must
+        // release its slot for the next UUID.
+        for cycle in 0u64..40 {
+            let uuid = [cycle as u8 + 1; 16];
+            let owner_gen = 1000 + cycle;
+            assert_eq!(
+                claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, owner_gen),
+                None
+            );
+            assert!(release_gp102_idle_recovery_if_clean(owner_gen, boot0));
+            let _guard = Gp102IdleRetentionGuard::lock();
+            // SAFETY: the retention guard excludes concurrent mutation of this table.
+            let slots = unsafe { &*RETAINED_GP102_IDLE_RECOVERY.0.get() };
+            assert!(
+                !slots
+                    .iter()
+                    .any(|slot| slot.occupied && slot.silicon_uuid == uuid && slot.boot0 == boot0),
+                "a clean probe/close must return its slot to empty"
+            );
+        }
+        // A record with an unrestored target still waits for the next owner.
+        let uuid = [0xd7; 16];
+        let owner_gen = 2000;
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, owner_gen),
+            None
+        );
+        assert!(update_gp102_idle_recovery_for_owner(
+            owner_gen,
+            boot0,
+            Some(uuid),
+            Some(PcieSpeed::Gen3)
+        ));
+        assert!(release_gp102_idle_recovery_if_clean(owner_gen, boot0));
+        {
+            let _guard = Gp102IdleRetentionGuard::lock();
+            // SAFETY: the retention guard excludes concurrent mutation of this table.
+            let slots = unsafe { &*RETAINED_GP102_IDLE_RECOVERY.0.get() };
+            let slot = slots
+                .iter()
+                .find(|slot| slot.occupied && slot.silicon_uuid == uuid && slot.boot0 == boot0)
+                .expect("unrestored target must keep its waiting record");
+            assert!(!slot.reserved);
+            assert_eq!(slot.idle_pcie_gen, Some(PcieSpeed::Gen3));
+        }
+        // Another new UUID still has capacity while that target is retained.
+        let new_uuid = [0xd8; 16];
+        assert_eq!(
+            claim_or_reserve_gp102_idle_recovery_on_probe(Some(new_uuid), boot0, 2001),
+            None
+        );
+        assert!(release_gp102_idle_recovery_if_clean(2001, boot0));
+        assert!(retire_waiting_gp102_idle_after_verified_reset(
+            Some(uuid),
+            boot0,
+            2002
+        ));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp102_close_keeps_idle_pcie_target_when_durable_handoff_fails() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+        }
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let uuid = [
+            0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae,
+            0xaf, 0xb0,
+        ];
+        let boot0 = 0x1320_00a1;
+        // SAFETY: the fixture owns a fresh PCI object, its isolated MMIO map,
+        // and the pinned GPU storage through prepare/close.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_mmio_enable();
+            fixture_mmio_set(0, boot0);
+            fixture_mmio_set(0xa00, 0x1320_0000);
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1b06,
+                subvendor: 0x10de,
+                subdevice: 0,
+                boot0,
+                boot1: 0,
+                boot42: 0x1320_0000,
+            };
+            let storage = Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(nv_rs_gpu_prepare(pci, &info, storage.cast()), 0);
+            let raw = storage.cast::<KernelGpu>();
+            (*raw).retained_idle_pcie_gen.set(Some(PcieSpeed::Gen3));
+
+            // No cached UUID and no reserved durable slot: close must not drop
+            // the target, and removal reports the incomplete restore.
+            assert_eq!(nv_rs_gpu_close(raw), PCIE_RESTORE_INCOMPLETE);
+            assert_eq!(
+                (*raw).retained_idle_pcie_gen.get(),
+                Some(PcieSpeed::Gen3),
+                "a failed durable handoff must keep the per-GPU target for retry"
+            );
+
+            // A retry with the durable slot reserved succeeds and clears the
+            // per-GPU target only after the handoff committed.
+            let owner_gen = (*raw).gp102_owner_gen;
+            assert_eq!(
+                claim_or_reserve_gp102_idle_recovery_on_probe(Some(uuid), boot0, owner_gen),
+                None
+            );
+            assert_eq!(nv_rs_gpu_close(raw), 0);
+            drop(Box::from_raw(storage));
+            {
+                let _guard = Gp102IdleRetentionGuard::lock();
+                // SAFETY: the retention guard excludes concurrent mutation.
+                let slots = unsafe { &*RETAINED_GP102_IDLE_RECOVERY.0.get() };
+                let slot = slots
+                    .iter()
+                    .find(|slot| slot.occupied && slot.owner_gen == owner_gen)
+                    .expect("the retried close must hand the target to a durable slot");
+                assert_eq!(slot.idle_pcie_gen, Some(PcieSpeed::Gen3));
+                assert!(!slot.reserved);
+            }
+            assert!(retire_waiting_gp102_idle_after_verified_reset(
+                Some(uuid),
+                boot0,
+                owner_gen
+            ));
+            fixture_mmio_disable();
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp102_removal_transfers_idle_pcie_target_to_durable_recovery() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+        }
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        // SAFETY: the fixture owns a fresh PCI object, its isolated MMIO map,
+        // and each pinned GPU storage through prepare/close.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_mmio_enable();
+            fixture_mmio_set(0, 0x1320_00a1);
+            fixture_mmio_set(0xa00, 0x1320_0000);
+            fixture_mmio_set(0x2240c, 2);
+            for (offset, value) in [
+                (0x2125c, 0x11111),
+                (0x21260, 0x22222),
+                (0x21264, 0x33333),
+                (0x21268, 0x44444),
+                (0x2126c, 0x55555),
+                (0x21270, 0x66666),
+                (0x21274, 0x77777),
+            ] {
+                fixture_mmio_set(offset, value);
+            }
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (1 << 16),
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_SPEED_CONTROL),
+                0x0064_0003,
+            );
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1b06,
+                subvendor: 0x10de,
+                subdevice: 0,
+                boot0: 0x1320_00a1,
+                boot1: 0,
+                boot42: 0x1320_0000,
+            };
+
+            let first = Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(nv_rs_gpu_prepare(pci, &info, first.cast()), 0);
+            assert_eq!(nv_rs_gpu_set_probe_identity(first.cast(), 0, 0, 1, 0, 0), 0);
+            let first_raw = first.cast::<KernelGpu>();
+            assert!(update_gp102_idle_recovery_for_owner(
+                (*first_raw).gp102_owner_gen,
+                0x1320_00a1,
+                (*first_raw).gp102_silicon_uuid.get(),
+                Some(PcieSpeed::Gen3)
+            ));
+            (*first_raw).retained_idle_pcie_gen.set(Some(PcieSpeed::Gen3));
+            assert_eq!(
+                nv_rs_gpu_retry_gv100_p0_restore(first_raw),
+                PCIE_RESTORE_INCOMPLETE
+            );
+            assert_eq!(
+                (*first_raw).retained_idle_pcie_gen.get(),
+                None,
+                "the GP102 target moved to the durable recovery record"
+            );
+            assert_eq!(nv_rs_gpu_close(first_raw), 0);
+            drop(Box::from_raw(first));
+
+            // A successor owner of the same die probes and imports the saved
+            // pre-park target even though the previous KernelGpu is gone.
+            let second = Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(nv_rs_gpu_prepare(pci, &info, second.cast()), 0);
+            assert_eq!(nv_rs_gpu_set_probe_identity(second.cast(), 0, 0, 2, 0, 0), 0);
+            let second_raw = second.cast::<KernelGpu>();
+            assert_eq!(
+                (*second_raw).retained_idle_pcie_gen.get(),
+                Some(PcieSpeed::Gen3),
+                "the successor imports the durable GP102 pre-park link target"
+            );
+            fixture_mmio_set(
+                u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_LINK_CONTROL_STATUS),
+                (16 << 20) | (3 << 16),
+            );
+            fixture_mmio_set(u64::from(nv_rs_core::gpu::pcie_bif::NV_XVE_PEX_LINK_CONTROL), 0);
+            assert_eq!(nv_rs_gpu_retry_gv100_p0_restore(second_raw), 0);
+            assert_eq!((*second_raw).retained_idle_pcie_gen.get(), None);
+            assert_eq!(nv_rs_gpu_close(second_raw), 0);
+            drop(Box::from_raw(second));
+
+            fixture_mmio_disable();
+            assert_eq!(fixture_pci_close(pci), 0);
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn gp102_retain_idle_target_pins_before_recording_and_clear_releases() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut core::ffi::c_void;
+            fn fixture_pci_close(pci: *mut core::ffi::c_void) -> i32;
+            fn fixture_pci_remove(pci: *mut core::ffi::c_void);
+            fn fixture_mmio_enable();
+            fn fixture_mmio_disable();
+            fn fixture_mmio_set(offset: u64, value: u32);
+            fn fixture_module_pins() -> u32;
+            fn fixture_fail_module_gets(n: u32);
+            fn fixture_gpu_owner_destroy(owner: *mut core::ffi::c_void);
+            fn fixture_gpu_owner_retry(owner: *mut core::ffi::c_void);
+            fn fixture_gpu_owner_lock(owner: *mut core::ffi::c_void) -> i32;
+            fn fixture_gpu_owner_unlock(owner: *mut core::ffi::c_void);
+        }
+        use nv_rs_core::gpu::pcie_bif::PcieSpeed;
+        let boot0 = 0x1320_00a1;
+        let fuses = [
+            0x11111u32, 0x22222, 0x33333, 0x44444, 0x55555, 0x66666, 0x77777,
+        ];
+        let uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|offset| {
+            match offset {
+                0x2125c => Some(fuses[0]),
+                0x21260 => Some(fuses[1]),
+                0x21264 => Some(fuses[2]),
+                0x21268 => Some(fuses[3]),
+                0x2126c => Some(fuses[4]),
+                0x21270 => Some(fuses[5]),
+                0x21274 => Some(fuses[6]),
+                0 => Some(boot0),
+                0xa00 => Some(0x1320_0000),
+                _ => None,
+            }
+        })
+        .expect("fixture fuse words produce a UUID");
+        // SAFETY: the fixture owns a fresh PCI object, its isolated MMIO map,
+        // and the pinned GPU storage through prepare/remove/release.
+        unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_mmio_enable();
+            fixture_mmio_set(0, boot0);
+            fixture_mmio_set(0xa00, 0x1320_0000);
+            fixture_mmio_set(0x2240c, 2);
+            fixture_mmio_set(0x2125c, fuses[0]);
+            fixture_mmio_set(0x21260, fuses[1]);
+            fixture_mmio_set(0x21264, fuses[2]);
+            fixture_mmio_set(0x21268, fuses[3]);
+            fixture_mmio_set(0x2126c, fuses[4]);
+            fixture_mmio_set(0x21270, fuses[5]);
+            fixture_mmio_set(0x21274, fuses[6]);
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1b06,
+                subvendor: 0x10de,
+                subdevice: 0,
+                boot0,
+                boot1: 0,
+                boot42: 0x1320_0000,
+            };
+            let storage =
+                Box::into_raw(Box::new(core::mem::MaybeUninit::<KernelGpu>::uninit()));
+            assert_eq!(
+                nv_rs_gpu_prepare_owned(
+                    pci,
+                    &info,
+                    storage.cast(),
+                    storage.cast(),
+                    Some(fixture_gpu_owner_destroy),
+                    Some(fixture_gpu_owner_retry),
+                    Some(fixture_gpu_owner_lock),
+                    Some(fixture_gpu_owner_unlock),
+                ),
+                0
+            );
+            let raw = storage.cast::<KernelGpu>();
+            assert_eq!(nv_rs_gpu_set_probe_identity(raw, 0, 0, 1, 0, 0), 0);
+            assert_eq!((*raw).gp102_silicon_uuid.get(), Some(uuid));
+            let owner_gen = (*raw).gp102_owner_gen;
+            let lease = GpuLease::acquire_pinned(raw).expect("fixture lease");
+            let mut guard = lease.lock_register_io().expect("fixture register guard");
+            let base = fixture_module_pins();
+
+            // A refused module pin must leave the durable slot targetless; the
+            // UUID-retry fallback also refuses while the module is unloading.
+            fixture_fail_module_gets(2);
+            guard.retain_idle_pcie_gen(PcieSpeed::Gen3);
+            assert_eq!(fixture_module_pins(), base);
+            {
+                let _lock = Gp102IdleRetentionGuard::lock();
+                // SAFETY: the retention guard excludes concurrent mutation of this table.
+                let slots = unsafe { &*RETAINED_GP102_IDLE_RECOVERY.0.get() };
+                let slot = slots
+                    .iter()
+                    .find(|slot| slot.occupied && slot.owner_gen == owner_gen)
+                    .expect("reserved GP102 slot");
+                assert_eq!(
+                    slot.idle_pcie_gen, None,
+                    "no durable target may be published without its module pin"
+                );
+                assert!(!slot.module_pinned);
+            }
+
+            // Once the pin is available, retaining records both copies and holds one pin.
+            fixture_fail_module_gets(0);
+            guard.retain_idle_pcie_gen(PcieSpeed::Gen3);
+            assert_eq!(fixture_module_pins(), base + 1);
+            assert_eq!(
+                (*raw).retained_idle_pcie_gen.get(),
+                Some(PcieSpeed::Gen3)
+            );
+            {
+                let _lock = Gp102IdleRetentionGuard::lock();
+                // SAFETY: the retention guard excludes concurrent mutation of this table.
+                let slots = unsafe { &*RETAINED_GP102_IDLE_RECOVERY.0.get() };
+                let slot = slots
+                    .iter()
+                    .find(|slot| slot.occupied && slot.owner_gen == owner_gen)
+                    .expect("reserved GP102 slot");
+                assert_eq!(slot.idle_pcie_gen, Some(PcieSpeed::Gen3));
+                assert!(slot.module_pinned);
+            }
+
+            // Restoring/clearing the target releases its pin and durable copy.
+            guard.clear_retained_idle_pcie_gen();
+            assert_eq!(fixture_module_pins(), base);
+            assert_eq!((*raw).retained_idle_pcie_gen.get(), None);
+            {
+                let _lock = Gp102IdleRetentionGuard::lock();
+                // SAFETY: the retention guard excludes concurrent mutation of this table.
+                let slots = unsafe { &*RETAINED_GP102_IDLE_RECOVERY.0.get() };
+                let slot = slots
+                    .iter()
+                    .find(|slot| slot.occupied && slot.owner_gen == owner_gen)
+                    .expect("reserved GP102 slot");
+                assert_eq!(slot.idle_pcie_gen, None);
+                assert!(!slot.module_pinned);
+            }
+            drop(guard);
+            drop(lease);
+
+            nv_rs_gpu_mark_removed(raw);
+            fixture_pci_remove(pci);
+            nv_rs_gpu_release_driver(raw);
+            assert_eq!(fixture_pci_close(pci), 0);
+            drop(Box::from_raw(storage.cast::<core::mem::MaybeUninit<KernelGpu>>()));
+            fixture_mmio_disable();
+            {
+                let _lock = Gp102IdleRetentionGuard::lock();
+                // SAFETY: the retention guard excludes concurrent mutation of this table.
+                let slots = unsafe { &mut *RETAINED_GP102_IDLE_RECOVERY.0.get() };
+                for slot in slots.iter_mut() {
+                    if slot.occupied && slot.silicon_uuid == uuid {
+                        *slot = EMPTY_RETAINED_GP102_IDLE;
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn s3_standby_resume_and_nested_count() {

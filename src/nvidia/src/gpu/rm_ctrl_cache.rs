@@ -351,7 +351,7 @@ impl RmCtrlCache {
     }
 
     /// Keeps a complete successful whole, keyed or large reply. `true`: it was kept as a large one.
-    fn store(&mut self, class: u32, cmd: u32, key_before: Option<u64>, params: &[u8]) -> bool {
+    pub fn store(&mut self, class: u32, cmd: u32, key_before: Option<u64>, params: &[u8]) -> bool {
         if class == 0x2080 && cmd == 0x2080_3002 {
             if key_before == Some(0) && nvlink_status_has_no_links(params) {
                 idx::copy(&mut self.nvlink_nolink_hdr, &params[..NVLINK_HDR_BYTES]);

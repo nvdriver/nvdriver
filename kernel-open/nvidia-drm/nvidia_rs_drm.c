@@ -87,8 +87,13 @@
 #include <drm/drm_fb_helper.h>
 #endif
 #include <drm/drm_fbdev_ttm.h>
+#define NV_RS_USE_DRM_FBDEV_TTM
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>
+#define NV_RS_USE_DRM_FBDEV_GENERIC
+#elif defined(NV_RS_HAVE_DRM_FB_HELPER_GENERIC_SETUP)
+#include <drm/drm_fb_helper.h>
+#define NV_RS_USE_DRM_FBDEV_GENERIC
 #endif
 
 #include "nv_rs_kms_abi.h"
@@ -492,6 +497,12 @@ enum nv_rs_gem_kind {
 	NV_RS_GEM_PRIME_FENCE_CTX = 4,
 };
 
+struct nv_rs_gem_vma_mapping {
+	struct list_head link;
+	struct address_space *mapping;
+	unsigned int refs;
+};
+
 struct nv_rs_gem_object {
 	struct drm_gem_object base;
 	struct nv_rs_drm_device *nv_dev;
@@ -508,6 +519,10 @@ struct nv_rs_gem_object {
 	void __iomem *prime_bar1_io;
 	/* Never read or written: registers the BAR1 range as write-combined (nv_rs_gem_mmap). */
 	void __iomem *bar1_wc;
+	/* Non-DRM-inode address spaces this NVKMS object is mapped through (exported DMA-BUF files), so BAR1 revocation
+	 * and GPU removal zap those VMAs too; where DRM maps the DMA-BUF onto the DRM inode itself, the check skips it. */
+	struct list_head vma_mappings;
+	struct mutex vma_mappings_lock;
 	/* Revocable in-kernel fbdev client BAR1 vmap state (drm_fbdev_ttm vmap_local/vunmap_local) */
 	bool is_fbdev_client;
 	bool fbdev_vmap_revoked;
@@ -627,6 +642,10 @@ static void nv_rs_gem_track(struct nv_rs_gem_object *nv_gem)
 {
 	struct nv_rs_drm_device *nv_dev = nv_gem->nv_dev;
 
+	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
+		INIT_LIST_HEAD(&nv_gem->vma_mappings);
+		mutex_init(&nv_gem->vma_mappings_lock);
+	}
 	mutex_lock(&nv_dev->gem_lock);
 	list_add_tail(&nv_gem->dev_link, &nv_dev->gem_list);
 	nv_gem->tracked = true;
@@ -695,14 +714,134 @@ static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
  * GEM / PRIME / DMA-BUF / mmap Operations
  * ========================================================================= */
 
-/* Zaps every user mapping of the object; the next access faults again (nv_rs_gem_vm_ops, nv_rs_gem_bar1_vm_ops). */
+static struct address_space *nv_rs_gem_extra_vma_mapping(struct nv_rs_gem_object *nv_gem,
+							  struct vm_area_struct *vma)
+{
+	struct address_space *mapping;
+
+	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS || !vma || !vma->vm_file)
+		return NULL;
+	mapping = vma->vm_file->f_mapping;
+	if (!mapping || !nv_gem->nv_dev || !nv_gem->nv_dev->dev ||
+	    !nv_gem->nv_dev->dev->anon_inode ||
+	    mapping == nv_gem->nv_dev->dev->anon_inode->i_mapping)
+		return NULL;
+	return mapping;
+}
+
+static struct nv_rs_gem_vma_mapping *
+nv_rs_gem_find_vma_mapping_locked(struct nv_rs_gem_object *nv_gem,
+				  struct address_space *mapping)
+{
+	struct nv_rs_gem_vma_mapping *entry;
+
+	list_for_each_entry(entry, &nv_gem->vma_mappings, link) {
+		if (entry->mapping == mapping)
+			return entry;
+	}
+	return NULL;
+}
+
+/* Track a DMA-BUF (or other non-DRM-inode) mapping of the object so nv_rs_gem_zap_mappings() can revoke it. */
+static int nv_rs_gem_track_vma(struct nv_rs_gem_object *nv_gem,
+			       struct vm_area_struct *vma)
+{
+	struct nv_rs_gem_vma_mapping *entry, *existing;
+	struct address_space *mapping = nv_rs_gem_extra_vma_mapping(nv_gem, vma);
+
+	if (!mapping)
+		return 0;
+
+	mutex_lock(&nv_gem->vma_mappings_lock);
+	existing = nv_rs_gem_find_vma_mapping_locked(nv_gem, mapping);
+	if (existing) {
+		existing->refs++;
+		mutex_unlock(&nv_gem->vma_mappings_lock);
+		return 0;
+	}
+	mutex_unlock(&nv_gem->vma_mappings_lock);
+
+	entry = kmalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+	entry->mapping = mapping;
+	entry->refs = 1;
+
+	mutex_lock(&nv_gem->vma_mappings_lock);
+	existing = nv_rs_gem_find_vma_mapping_locked(nv_gem, mapping);
+	if (existing) {
+		existing->refs++;
+		kfree(entry);
+	} else {
+		list_add_tail(&entry->link, &nv_gem->vma_mappings);
+	}
+	mutex_unlock(&nv_gem->vma_mappings_lock);
+	return 0;
+}
+
+static void nv_rs_gem_untrack_vma(struct nv_rs_gem_object *nv_gem,
+				  struct vm_area_struct *vma)
+{
+	struct nv_rs_gem_vma_mapping *entry;
+	struct address_space *mapping = nv_rs_gem_extra_vma_mapping(nv_gem, vma);
+
+	if (!mapping)
+		return;
+
+	mutex_lock(&nv_gem->vma_mappings_lock);
+	entry = nv_rs_gem_find_vma_mapping_locked(nv_gem, mapping);
+	if (entry && --entry->refs == 0) {
+		list_del_init(&entry->link);
+		mutex_unlock(&nv_gem->vma_mappings_lock);
+		kfree(entry);
+		return;
+	}
+	mutex_unlock(&nv_gem->vma_mappings_lock);
+}
+
+static void nv_rs_gem_vm_open(struct vm_area_struct *vma)
+{
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(vma->vm_private_data);
+	struct address_space *mapping = nv_rs_gem_extra_vma_mapping(nv_gem, vma);
+
+	if (mapping) {
+		struct nv_rs_gem_vma_mapping *entry;
+
+		mutex_lock(&nv_gem->vma_mappings_lock);
+		entry = nv_rs_gem_find_vma_mapping_locked(nv_gem, mapping);
+		if (entry)
+			entry->refs++;
+		mutex_unlock(&nv_gem->vma_mappings_lock);
+		WARN_ON_ONCE(!entry);
+	}
+	drm_gem_vm_open(vma);
+}
+
+static void nv_rs_gem_vm_close(struct vm_area_struct *vma)
+{
+	nv_rs_gem_untrack_vma(to_nv_gem(vma->vm_private_data), vma);
+	drm_gem_vm_close(vma);
+}
+
+/* Zaps every user mapping of the object; the next access faults again (nv_rs_gem_vm_ops, nv_rs_gem_bar1_vm_ops).
+ * The DRM device anon inode covers mmaps of the DRM node and, on kernels that map exported DMA-BUF files onto it, of
+ * the DMA-BUF too; other address spaces (DMA-BUF files on older kernels) are the tracked VMAs. */
 static void nv_rs_gem_zap_mappings(struct drm_gem_object *obj)
 {
-	if (!obj->dev || !obj->dev->anon_inode || !obj->dev->anon_inode->i_mapping)
-		return;
-	unmap_mapping_range(obj->dev->anon_inode->i_mapping,
-			    (loff_t)drm_vma_node_start(&obj->vma_node) << PAGE_SHIFT,
-			    obj->size, 1);
+	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
+	loff_t start = (loff_t)drm_vma_node_start(&obj->vma_node) << PAGE_SHIFT;
+
+	if (obj->dev && obj->dev->anon_inode && obj->dev->anon_inode->i_mapping)
+		unmap_mapping_range(obj->dev->anon_inode->i_mapping, start, obj->size, 1);
+
+	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
+		struct nv_rs_gem_vma_mapping *entry;
+
+		mutex_lock(&nv_gem->vma_mappings_lock);
+		list_for_each_entry(entry, &nv_gem->vma_mappings, link)
+			unmap_mapping_range(entry->mapping, start, obj->size, 1);
+		mutex_unlock(&nv_gem->vma_mappings_lock);
+	}
 }
 
 /* Ends the write-combined registration of the object's BAR1 range (nv_rs_gem_mmap). */
@@ -928,6 +1067,15 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 	if (nv_gem->is_fbdev_client) {
 		nv_rs_fbdev_unmap_bar1(nv_gem);
 		mutex_destroy(&nv_gem->fbdev_vmap_lock);
+	}
+	if (nv_gem->kind == NV_RS_GEM_NVKMS) {
+		struct nv_rs_gem_vma_mapping *entry, *tmp;
+
+		list_for_each_entry_safe(entry, tmp, &nv_gem->vma_mappings, link) {
+			list_del_init(&entry->link);
+			kfree(entry);
+		}
+		mutex_destroy(&nv_gem->vma_mappings_lock);
 	}
 	drm_gem_object_release(obj);
 	kfree(nv_gem);
@@ -1207,14 +1355,14 @@ out:
 
 static const struct vm_operations_struct nv_rs_gem_bar1_vm_ops = {
 	.fault = nv_rs_gem_bar1_vm_fault,
-	.open  = drm_gem_vm_open,
-	.close = drm_gem_vm_close,
+	.open  = nv_rs_gem_vm_open,
+	.close = nv_rs_gem_vm_close,
 };
 
 static const struct vm_operations_struct nv_rs_gem_vm_ops = {
 	.fault = nv_rs_gem_vm_fault,
-	.open  = drm_gem_vm_open,
-	.close = drm_gem_vm_close,
+	.open  = nv_rs_gem_vm_open,
+	.close = nv_rs_gem_vm_close,
 };
 
 static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma)
@@ -1311,8 +1459,11 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 		}
 nvkms_out:
 		nv_rs_kms_exit(idx);
-		if (ret || bar1)
+		if (ret || bar1) {
+			if (!ret)
+				ret = nv_rs_gem_track_vma(nv_gem, vma);
 			return ret;
+		}
 		/* System pages are inserted by PFN from the fault itself (nv_rs_gem_vm_fault), on a VM_IO | VM_PFNMAP
 		 * VMA as stock's drm_gem_mmap_obj() sets up. The protection is that of the kernel's vmap of the same
 		 * pages (nv_rs_gem_vmap_locked): a write-combined user alias of cacheable pages is not coherent with it
@@ -1324,7 +1475,7 @@ nvkms_out:
 		vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 #endif
 		vma->vm_page_prot = prot;
-		return 0;
+		return nv_rs_gem_track_vma(nv_gem, vma);
 	} else if (!nv_gem->user_pages) {
 		return -EINVAL;
 	}
@@ -1561,6 +1712,20 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 		nv_gem = ERR_PTR(ret);
 		goto out;
 	}
+	/* Create the mmap offset with the object, as stock nv_drm_gem_object_init() does: drm_gem_prime_mmap()
+	 * adds drm_vma_node_start() to a DMA-BUF mapping's pgoff and nv_rs_gem_zap_mappings() unmaps at it, so
+	 * the offset must be stable before a DMA-BUF mapping can be taken without DRM_IOCTL_NV_GEM_MAP_OFFSET. */
+	ret = drm_gem_create_mmap_offset(&nv_gem->base);
+	if (ret) {
+		drm_gem_object_release(&nv_gem->base);
+		if (is_fbdev_client)
+			mutex_destroy(&nv_gem->fbdev_vmap_lock);
+		nv_rs_free_fbdev_sgt(nv_dev, fbdev_sgt);
+		nv_kms.free_memory(kms, mem);
+		kfree(nv_gem);
+		nv_gem = ERR_PTR(ret);
+		goto out;
+	}
 	nv_rs_gem_track(nv_gem);
 	if (is_fbdev_client)
 		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_fbdev_revoke_bar1);
@@ -1599,6 +1764,12 @@ static struct drm_gem_object *nv_rs_gem_prime_import_sg_table(
 
 	ret = drm_gem_object_init(dev, &nv_gem->base, attach->dmabuf->size);
 	if (ret) {
+		kfree(nv_gem);
+		return ERR_PTR(ret);
+	}
+	ret = drm_gem_create_mmap_offset(&nv_gem->base);
+	if (ret) {
+		drm_gem_object_release(&nv_gem->base);
 		kfree(nv_gem);
 		return ERR_PTR(ret);
 	}
@@ -2660,6 +2831,13 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 		kfree(nv_gem);
 		goto out_exit;
 	}
+	ret = drm_gem_create_mmap_offset(&nv_gem->base);
+	if (ret) {
+		drm_gem_object_release(&nv_gem->base);
+		nv_kms.free_memory(nv_dev->kms_dev, mem);
+		kfree(nv_gem);
+		goto out_exit;
+	}
 	nv_rs_gem_track(nv_gem);
 	nv_rs_gem_attach_bar1_revoker(nv_gem);
 	drm_dev_get(dev);
@@ -2745,6 +2923,17 @@ static int nv_rs_ioctl_gem_import_userspace_memory(struct drm_device *dev,
 
 	ret = drm_gem_object_init(dev, &nv_gem->base, p->size);
 	if (ret) {
+		unpin_user_pages(pages, nr_pages);
+		kvfree(pages);
+		atomic64_sub(nr_pages, &mm->pinned_vm);
+		mmdrop(mm);
+		kfree(nv_gem);
+		drm_dev_exit(idx);
+		return ret;
+	}
+	ret = drm_gem_create_mmap_offset(&nv_gem->base);
+	if (ret) {
+		drm_gem_object_release(&nv_gem->base);
 		unpin_user_pages(pages, nr_pages);
 		kvfree(pages);
 		atomic64_sub(nr_pages, &mm->pinned_vm);
@@ -5705,6 +5894,9 @@ static struct drm_driver nv_rs_drm_driver = {
 	.num_ioctls                = ARRAY_SIZE(nv_rs_drm_ioctls),
 	.prime_handle_to_fd        = drm_gem_prime_handle_to_fd,
 	.prime_fd_to_handle        = drm_gem_prime_fd_to_handle,
+#if defined(NV_RS_USE_DRM_FBDEV_GENERIC) && defined(NV_RS_HAVE_GEM_PRIME_MMAP)
+	.gem_prime_mmap            = drm_gem_prime_mmap,
+#endif
 	.gem_prime_import_sg_table = nv_rs_gem_prime_import_sg_table,
 	.dumb_create               = nv_rs_dumb_create,
 	.name                      = "nvidia-drm",
@@ -5739,11 +5931,12 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
 {
 	if (!modeset || !fbdev)
 		return;
-#if defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)
+#if (defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) || defined(NV_RS_HAVE_DRM_CLIENT_SETUP_H)) && \
+    defined(DRM_FBDEV_TTM_DRIVER_OPS)
 	drm_client_setup(dev, NULL);
-#elif defined(NV_RS_HAVE_DRM_FBDEV_TTM_H)
+#elif defined(NV_RS_USE_DRM_FBDEV_TTM)
 	drm_fbdev_ttm_setup(dev, 32);
-#elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
+#elif defined(NV_RS_USE_DRM_FBDEV_GENERIC)
 	drm_fbdev_generic_setup(dev, 32);
 #endif
 }
@@ -6155,6 +6348,13 @@ static int __init nv_rs_drm_init(void)
 	u32 count, i;
 	int ret;
 
+#if !IS_ENABLED(CONFIG_DRM_FBDEV_EMULATION) || !defined(NV_RS_HAVE_DRM_IOSYS_MAP) || \
+    (!defined(NV_RS_USE_DRM_FBDEV_TTM) && !defined(NV_RS_USE_DRM_FBDEV_GENERIC))
+	if (modeset && fbdev) {
+		pr_err("nvidia_rs_drm: fbdev emulation requested but no kernel helper is available\n");
+		return -EOPNOTSUPP;
+	}
+#endif
 	nv_rs_drm_exiting = false;
 	ret = nv_rs_kms_get_ops_v2(&nv_kms, NV_RS_KMS_ABI_VERSION,
 				   sizeof(nv_kms),

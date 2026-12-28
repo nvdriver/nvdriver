@@ -60,6 +60,17 @@ struct mutex {int placeholder;};
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
+struct rw_semaphore { unsigned int readers; bool writer; };
+static inline void init_rwsem(struct rw_semaphore *sem)
+{ sem->readers = 0; sem->writer = false; }
+static inline void down_read(struct rw_semaphore *sem)
+{ assert(!sem->writer); sem->readers++; }
+static inline void up_read(struct rw_semaphore *sem)
+{ assert(sem->readers); sem->readers--; }
+static inline void down_write(struct rw_semaphore *sem)
+{ assert(!sem->writer && !sem->readers); sem->writer = true; }
+static inline void up_write(struct rw_semaphore *sem)
+{ assert(sem->writer); sem->writer = false; }
 typedef struct { bool held; } raw_spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)
 #define raw_spin_lock_irqsave(lock, flags) do { \
@@ -454,5 +465,21 @@ static u32 readl(const void *address)
 }
 static void writel(u32 value,void*address){mmio_writes++;assert(address>=(void*)mmio&&(char*)address<(char*)mmio+sizeof mmio);*(u32*)address=value;}
 static inline void writel_relaxed(u32 value, void *address) { writel(value, address); }
+static inline void writeq(u64 value, void *address)
+{
+    writel((u32)value, address);
+    writel((u32)(value >> 32), (char *)address + 4);
+}
+static inline void *ioremap_wc(resource_size_t phys, unsigned long bytes)
+{
+    if (!current || phys < current->start || bytes > sizeof mmio ||
+        phys - current->start > sizeof mmio - bytes)
+        return NULL;
+    return (char *)mmio + (phys - current->start);
+}
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#ifndef NV_RS_PCI_MOCK_COND_RESCHED
+static inline void cond_resched(void) {}
+#endif
 static inline void iounmap(void *addr) { (void)addr; }
 static inline void wmb(void) {}

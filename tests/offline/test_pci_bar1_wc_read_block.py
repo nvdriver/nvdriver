@@ -36,6 +36,7 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
     bool removed;
+    bool bar0_frozen;
 };
 
 static bool nv_rs_pci_is_removed(const struct nv_rs_pci *p)
@@ -83,7 +84,7 @@ int main(void)
 {
     static u64 window[WORDS];
     u64 out[9];
-    struct nv_rs_pci p = { window, sizeof window, false };
+    struct nv_rs_pci p = { window, sizeof window, false, false };
     u32 i;
 
     for (i = 0; i < WORDS; i++)

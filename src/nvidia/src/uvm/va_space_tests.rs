@@ -45,6 +45,10 @@ struct Mock {
     next_token: u64,
     /// Resources `retain_channel` reports, by channel object handle.
     channels: Vec<(u32, Option<u32>, Vec<ChannelResource>)>,
+    /// `ChannelInfo::engine_lifetime` reported by `retain_channel`.
+    engine_lifetime: u64,
+    /// Arguments of each `stop_retained_channel` call: `(channel, engine_lifetime, immediate)`.
+    stop_retained_calls: Vec<(u64, u64, bool)>,
     /// Optional `NV2080_CTRL_MC_ARCH_INFO_ARCHITECTURE_*` override (0 = Volta default).
     arch: u32,
     /// GPUs (by UUID) that do not service pageable faults (`GpuProperties::pageable_faults`).
@@ -128,6 +132,8 @@ struct Mock {
 struct MockTree {
     token: u64,
     hold: TreeHold,
+    /// A quarantine `UNSET` failed and still owns the backend hold.
+    quarantine_unset_pending: bool,
     /// `[start, end)` of each mapping.
     mapped: Vec<(u64, u64)>,
     /// External memory pins deferred until confirmed tree destruction.
@@ -254,6 +260,7 @@ impl Backend for Mock {
                 self.trees.push(MockTree {
                     token,
                     hold: TreeHold::Normal,
+                    quarantine_unset_pending: false,
                     mapped: Vec::new(),
                     deferred_pins: Vec::new(),
                 });
@@ -285,6 +292,20 @@ impl Backend for Mock {
         if let Some(tree) = self.tree(token) {
             if tree.hold == TreeHold::Normal {
                 tree.hold = TreeHold::Unstopped;
+            }
+        }
+        Ok(())
+    }
+    fn release_gpu_va_space_hold(&mut self, token: u64) -> Result<(), Unavailable> {
+        if self.trees.iter().any(|tree| {
+            tree.token == token
+                && tree.hold == TreeHold::Unstopped
+                && !tree.quarantine_unset_pending
+        }) {
+            self.log
+                .push(format!("release_gpu_va_space_hold {token:x}"));
+            if let Some(tree) = self.tree(token) {
+                tree.hold = TreeHold::Normal;
             }
         }
         Ok(())
@@ -503,6 +524,7 @@ impl Backend for Mock {
         }
         let mut info = ChannelInfo {
             token: 0x9000 + u64::from(channel.object),
+            engine_lifetime: self.engine_lifetime,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource::default(); MAX_CHANNEL_RESOURCES],
@@ -603,8 +625,21 @@ impl Backend for Mock {
             .collect();
         Ok(self.step(
             "bind_channel",
-            format!("bind_channel {channel:x} {}", pairs.join(",")),
+            format!(
+                "bind_channel {gpu_va_space:x} {channel:x} {}",
+                pairs.join(",")
+            ),
         ))
+    }
+    fn stop_retained_channel(
+        &mut self,
+        channel: u64,
+        engine_lifetime: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        self.stop_retained_calls
+            .push((channel, engine_lifetime, immediate));
+        self.stop_channel(channel, immediate)
     }
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
@@ -812,8 +847,14 @@ impl Backend for Mock {
         self.log
             .push(format!("quarantine_va_space {token:x} {unbind_pdb}"));
         if unbind_pdb && self.unconfirmed_quarantine_unset {
+            if let Some(tree) = self.tree(token) {
+                tree.quarantine_unset_pending = true;
+            }
             Ok(QuarantineOutcome::UnconfirmedUnset)
         } else {
+            if unbind_pdb && let Some(tree) = self.tree(token) {
+                tree.quarantine_unset_pending = false;
+            }
             Ok(QuarantineOutcome::Confirmed)
         }
     }
@@ -3004,6 +3045,27 @@ fn a_channel_is_retained_only_in_the_rm_va_space_of_its_gpu_va_space() {
 }
 
 #[test]
+fn channel_binding_uses_the_second_gpu_va_space_token() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(register_gpu(&mut file, &mut mock, &UUID_B).0, 0);
+    assert_eq!(register_va_space(&mut file, &mut mock, &UUID_B), 0);
+    mock.taken();
+    mock.channels = vec![(0x84, None, vec![resource(0, 0x1000, 0x1000, 0x1000)])];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_B, 0x84, 0x20000, 0x1000),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 102 84",
+            "map_channel_resource 102 0 20000",
+            "bind_channel 102 9084 0@20000",
+        ]
+    );
+}
+
+#[test]
 fn channels_follow_uvm_register_channel() {
     let (mut file, mut mock) = ready();
     // A copy-engine channel has no resources: base and length are not looked at.
@@ -3018,7 +3080,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken(),
-        ["retain_channel 101 84", "bind_channel 9084 "]
+        ["retain_channel 101 84", "bind_channel 101 9084 "]
     );
     assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
     // find_user_channel: the same (client, channel) pair again is NV_ERR_INVALID_CHANNEL.
@@ -3114,7 +3176,7 @@ fn channels_follow_uvm_register_channel() {
             "map_channel_resource 101 2 205620000",
             "map_channel_resource 101 4 205630000",
             "map_channel_resource 101 0 205601000",
-            "bind_channel 9060 2@205620000,4@205630000,0@205601000",
+            "bind_channel 101 9060 2@205620000,4@205630000,0@205601000",
         ]
     );
     let extents: Vec<(u64, u64)> = file
@@ -3149,7 +3211,7 @@ fn channels_follow_uvm_register_channel() {
         mock.taken(),
         [
             "retain_channel 101 66",
-            "bind_channel 9066 2@205620000,4@205630000,0@205601000"
+            "bind_channel 101 9066 2@205620000,4@205630000,0@205601000"
         ]
     );
     // Another group, or a channel outside a group, gets ranges of its own.
@@ -3166,7 +3228,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken()[4],
-        "bind_channel 9072 2@205650000,4@205660000,0@205604000"
+        "bind_channel 101 9072 2@205650000,4@205660000,0@205604000"
     );
     assert_eq!(
         register_channel(
@@ -3181,7 +3243,7 @@ fn channels_follow_uvm_register_channel() {
     );
     assert_eq!(
         mock.taken()[4],
-        "bind_channel 9070 2@205680000,4@205690000,0@205607000"
+        "bind_channel 101 9070 2@205680000,4@205690000,0@205607000"
     );
     // Channel ranges cannot be freed or mapped over by the caller.
     assert_eq!(
@@ -3294,6 +3356,62 @@ fn channels_follow_uvm_register_channel() {
     assert_eq!(log.last().unwrap(), "destroy_gpu_va_space 101");
     assert_eq!(file.va_space().unwrap().registered_channels(), 0);
     assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+}
+
+/// `uvm_unregister_channel` stops with the engine lifetime saved at retain, not the
+/// backend's current lifetime; a retained zero lifetime is passed through unchanged.
+#[test]
+fn unregister_channel_passes_engine_lifetime_saved_at_retain() {
+    let (mut file, mut mock) = ready();
+    mock.engine_lifetime = 0x1111_2222;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    mock.engine_lifetime = 0x3333_4444;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x84), 0);
+    assert_eq!(mock.stop_retained_calls, [(0x9084, 0x1111_2222, false)]);
+    // The default zero lifetime is still passed through to the stop.
+    mock.engine_lifetime = 0;
+    mock.stop_retained_calls.clear();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
+        0
+    );
+    mock.engine_lifetime = 0x5555_6666;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x85), 0);
+    assert_eq!(mock.stop_retained_calls, [(0x9085, 0, false)]);
+}
+
+/// GPU VA-space teardown stops its remaining channels with the lifetime each saved at
+/// retain, even after the backend's current lifetime changed.
+#[test]
+fn gpu_va_space_teardown_passes_engine_lifetime_saved_at_retain() {
+    let (mut file, mut mock) = ready();
+    mock.engine_lifetime = 0x7777_8888;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
+        0
+    );
+    mock.engine_lifetime = 0x9999_aaaa;
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        mock.stop_retained_calls,
+        [(0x9084, 0x7777_8888, false), (0x9085, 0x7777_8888, false)]
+    );
 }
 
 const ETIMEDOUT: i32 = -110;
@@ -8554,6 +8672,9 @@ mod policy_tests {
         fn hold_gpu_va_space(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
             Ok(())
         }
+        fn release_gpu_va_space_hold(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
+            Ok(())
+        }
         fn keep_gpu_va_space(&mut self, _gpu_va_space: u64) -> Result<(), Unavailable> {
             Ok(())
         }
@@ -12001,7 +12122,7 @@ fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
             "map_channel_resource 101 4 205620000",
             "map_channel_resource 101 0 205601000",
             "flush_channel_resources 101",
-            "bind_channel 9060 2@205610000,4@205620000,0@205601000",
+            "bind_channel 101 9060 2@205610000,4@205620000,0@205601000",
         ]
     );
 
@@ -12021,7 +12142,7 @@ fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
         mock.taken(),
         [
             "retain_channel 101 66",
-            "bind_channel 9066 2@205610000,4@205620000,0@205601000",
+            "bind_channel 101 9066 2@205610000,4@205620000,0@205601000",
         ]
     );
 
@@ -12437,6 +12558,593 @@ fn retained_channel_unmap_occupies_va_until_gpu_va_space_retires() {
         ),
         0
     );
+}
+
+/// An unconfirmed GP107 promotion rollback keeps the channel's MAIN VA mapping
+/// pinned and holds the GPU VA space instead of unwinding the channel ranges.
+#[test]
+fn failed_register_channel_with_unconfirmed_promotion_retains_main_va_and_holds_space() {
+    let (mut file, mut mock) = ready();
+    let resources: Vec<_> = [(0u32, 0x2000u64), (1, 0x1000)]
+        .into_iter()
+        .map(|(id, alignment)| ChannelResource {
+            id,
+            descriptor: if id == 0 { 0 } else { u64::from(id) << 4 },
+            alignment,
+            size: 0x1000,
+            page_size: 0x1000,
+        })
+        .collect();
+    mock.channels = vec![(1, None, resources)];
+    mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+    let base = 0x2_0000_0000u64;
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        crate::rmapi::status::NOT_READY.0
+    );
+    let log = mock.taken();
+    assert!(
+        log.contains(&String::from("hold_gpu_va_space 101")),
+        "an unconfirmed rollback must hold the GPU VA space: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|entry| entry.starts_with("unmap_channel_resource")),
+        "the MAIN VA mapping must stay pinned: {log:?}"
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    let ranges: Vec<_> = file.va_space().unwrap().ranges().collect();
+    assert_eq!(ranges.len(), 2);
+    assert!(ranges
+        .iter()
+        .all(|range| matches!(range.kind, RangeKind::Channel { .. })));
+    // The bind failed after add_user_channel, so the pending record remembers the
+    // fault-handler instance entry for cleanup.
+    assert_eq!(mock.instance_table, [(0x101, 0x9001)]);
+}
+
+/// A NOT_READY registration leaves a reachable pending-channel record (token, engine
+/// lifetime, ranges, enqueue status); unregister finds it and cleans it up only once
+/// the retained channel's stop is confirmed.
+#[test]
+fn failed_register_channel_not_ready_pending_record_unregister_cleans_once_stopped() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    mock.engine_lifetime = 0x1234;
+    mock.channels = vec![(1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)])];
+    mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        crate::rmapi::status::NOT_READY.0
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(mock.instance_table, [(0x101, 0x9001)]);
+    mock.taken();
+    mock.fail = None;
+
+    // Unconfirmed stop: the pending record and its range references stay.
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+    let log = mock.taken();
+    assert!(log.contains(&"stop_channel 9001".into()), "{log:?}");
+    assert!(log.contains(&"hold_gpu_va_space 101".into()), "{log:?}");
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(mock.instance_table, [(0x101, 0x9001)]);
+
+    // Confirmed stop: unregister finds the pending record again and releases everything.
+    mock.stop_replies = Some([Ok(0), Ok(0)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            String::from("stop_channel 9001"),
+            String::from("control 9001 a06f0112"),
+            String::from("control 2080 2080012c"),
+            format!("unmap_channel_resource 101 {base:x} 1000"),
+            String::from("release_channel 9001"),
+            String::from("release_gpu_va_space_hold 101"),
+        ]
+    );
+    assert_eq!(
+        mock.stop_retained_calls.last(),
+        Some(&(0x9001, 0x1234, false))
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Normal);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    assert!(mock.instance_table.is_empty());
+    assert_eq!(
+        unregister_channel(&mut file, &mut mock, 1),
+        status::INVALID_CHANNEL.0
+    );
+}
+
+/// A NOT_READY registration that failed before `add_user_channel` is still cleaned by
+/// unregister, without removing an instance-table entry it never made.
+#[test]
+fn failed_register_channel_not_ready_before_enqueue_is_cleaned_without_instance_entry() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    mock.log_channel_flushes = true;
+    mock.channels = vec![(1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)])];
+    mock.fail = Some(("flush_channel_resources", crate::rmapi::status::NOT_READY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        crate::rmapi::status::NOT_READY.0
+    );
+    assert!(mock.instance_table.is_empty());
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    mock.taken();
+    mock.fail = None;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            String::from("stop_channel 9001"),
+            format!("unmap_channel_resource 101 {base:x} 1000"),
+            String::from("release_channel 9001"),
+            String::from("release_gpu_va_space_hold 101"),
+        ]
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Normal);
+    assert!(mock.instance_table.is_empty());
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+}
+
+/// GPU VA-space teardown finds a pending channel: a confirmed stop cleans it up and
+/// lets the GPU VA space be destroyed; an unconfirmed stop keeps the GPU VA space whole.
+#[test]
+fn failed_register_channel_not_ready_pending_record_teardown_follows_stop_confirmation() {
+    for unconfirmed in [false, true] {
+        let (mut file, mut mock) = ready();
+        let base = 0x2_0000_0000u64;
+        mock.channels = vec![(1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)])];
+        mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+            crate::rmapi::status::NOT_READY.0
+        );
+        mock.taken();
+        mock.fail = None;
+        if unconfirmed {
+            mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+        }
+        assert_eq!(
+            call(
+                &mut file,
+                &mut mock,
+                ioctl::UVM_UNREGISTER_GPU_VASPACE,
+                &[(0, &UUID_A)]
+            )
+            .0,
+            0
+        );
+        let log = mock.taken();
+        assert_eq!(log[0], "stop_channel 9001", "{log:?}");
+        if unconfirmed {
+            assert!(log.contains(&"hold_gpu_va_space 101".into()), "{log:?}");
+            assert!(log.contains(&"keep_gpu_va_space 101".into()), "{log:?}");
+            assert!(
+                !log.iter()
+                    .any(|entry| entry.starts_with("unmap_channel_resource")
+                        || entry.starts_with("release_channel")
+                        || entry.starts_with("destroy_gpu_va_space")),
+                "{log:?}"
+            );
+        } else {
+            assert!(
+                log.contains(&format!("unmap_channel_resource 101 {base:x} 1000")),
+                "{log:?}"
+            );
+            assert!(log.contains(&"release_channel 9001".into()), "{log:?}");
+            assert_eq!(
+                log.last().map(String::as_str),
+                Some("destroy_gpu_va_space 101")
+            );
+        }
+        assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+        assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    }
+}
+
+/// A confirmed stop of a pending channel does not detach it while another channel in the
+/// same GPU VA space has an unconfirmed stop: its record and range references stay until
+/// the GPU VA space goes.
+#[test]
+fn pending_channel_stays_while_another_channel_has_an_unconfirmed_stop() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    mock.channels = vec![
+        (1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)]),
+        (2, None, vec![resource(0, 0x2000, 0x1000, 0x1000)]),
+    ];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        0
+    );
+    mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            2,
+            base + 0x10_0000,
+            0x10_0000
+        ),
+        crate::rmapi::status::NOT_READY.0
+    );
+    mock.fail = None;
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    mock.taken();
+
+    // Another channel in the same GPU VA space is not confirmed stopped.
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+    assert!(mock.taken().contains(&"hold_gpu_va_space 101".into()));
+
+    // The pending channel's own stop is confirmed, but the GPU-wide unconfirmed
+    // stop keeps its pending record and range references in place.
+    mock.stop_replies = None;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 2), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            String::from("stop_channel 9002"),
+            String::from("hold_gpu_va_space 101"),
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+    assert_eq!(mock.instance_table, [(0x101, 0x9001), (0x101, 0x9002)]);
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+}
+
+/// A pending channel's unconfirmed stop guards the whole GPU VA space: a sibling unregister
+/// with a confirmed stop still leaves its range mapped. Confirming the pending stop clears
+/// that guard and lets both records detach on retry.
+#[test]
+fn pending_channel_unconfirmed_stop_blocks_sibling_until_confirmed() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    mock.channels = vec![
+        (1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)]),
+        (2, None, vec![resource(0, 0x2000, 0x1000, 0x1000)]),
+    ];
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        0
+    );
+    mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            2,
+            base + 0x10_0000,
+            0x10_0000
+        ),
+        crate::rmapi::status::NOT_READY.0
+    );
+    mock.fail = None;
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+    mock.taken();
+
+    // The pending channel's stop is unconfirmed: it stays mapped and guards the GPU VA space.
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 2), 0);
+    let log = mock.taken();
+    assert_eq!(log[0], "stop_channel 9002", "{log:?}");
+    assert!(log.contains(&"hold_gpu_va_space 101".into()), "{log:?}");
+    assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+    assert_eq!(mock.instance_table, [(0x101, 0x9001), (0x101, 0x9002)]);
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+
+    // A sibling's confirmed stop cannot unmap its range while the pending stop is unconfirmed.
+    mock.stop_replies = None;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+    assert_eq!(mock.taken(), ["stop_channel 9001"]);
+    assert_eq!(file.va_space().unwrap().ranges().count(), 2);
+    assert_eq!(mock.instance_table, [(0x101, 0x9001), (0x101, 0x9002)]);
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+
+    // Confirming the pending stop clears its guard and detaches it on retry.
+    assert_eq!(unregister_channel(&mut file, &mut mock, 2), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            String::from("stop_channel 9002"),
+            format!("unmap_channel_resource 101 {:x} 1000", base + 0x10_0000),
+            String::from("release_channel 9002"),
+            String::from("release_gpu_va_space_hold 101"),
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+    assert_eq!(mock.instance_table, [(0x101, 0x9001)]);
+    assert_eq!(mock.trees[0].hold, TreeHold::Normal);
+
+    // The sibling retry then completes its detach.
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            String::from("stop_channel 9001"),
+            format!("unmap_channel_resource 101 {base:x} 1000"),
+            String::from("release_channel 9001"),
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+    assert!(mock.instance_table.is_empty());
+}
+
+/// mm_shutdown on a pending NOT_READY record: a confirmed stop detaches it and releases the
+/// GPU VA space hold, while an unconfirmed stop leaves both the record and the hold.
+#[test]
+fn failed_register_channel_not_ready_pending_record_mm_shutdown_follows_stop_confirmation() {
+    for unconfirmed in [false, true] {
+        let (mut file, mut mock) = ready();
+        let base = 0x2_0000_0000u64;
+        mock.channels = vec![(1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)])];
+        mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+            crate::rmapi::status::NOT_READY.0
+        );
+        assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+        mock.taken();
+        mock.fail = None;
+        if unconfirmed {
+            mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+        }
+        file.mm_shutdown(&mut mock).unwrap();
+        let log = mock.taken();
+        assert_eq!(log[0], "stop_channel 9001", "{log:?}");
+        if unconfirmed {
+            assert!(log.contains(&"hold_gpu_va_space 101".into()), "{log:?}");
+            assert!(
+                !log.contains(&"release_gpu_va_space_hold 101".into()),
+                "{log:?}"
+            );
+            assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+            assert_eq!(file.va_space().unwrap().ranges().count(), 1);
+        } else {
+            assert!(
+                log.contains(&"release_gpu_va_space_hold 101".into()),
+                "{log:?}"
+            );
+            assert_eq!(mock.trees[0].hold, TreeHold::Normal);
+            assert_eq!(file.va_space().unwrap().ranges().count(), 0);
+        }
+    }
+}
+
+/// Registers a pending channel on GPU A, then triggers a bulk stop through quarantine with
+/// an unconfirmed stop answer.
+fn pending_channel_after_unconfirmed_quarantine() -> (TestFile, Mock, u64) {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    mock.channels = vec![(1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)])];
+    mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        crate::rmapi::status::NOT_READY.0
+    );
+    mock.fail = None;
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    mock.taken();
+
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x20_0000,
+            0x1_0000
+        ),
+        0
+    );
+    let timeout = NvStatus(0x65);
+    mock.rollback_pending = true;
+    mock.fail = Some(("map_external", timeout));
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x20_0000,
+            0x1_0000,
+            &[attributes(&UUID_A, [1, 1, 0, 0, 0])],
+            1
+        ),
+        timeout.0
+    );
+    let log = mock.taken();
+    let stop_at = log
+        .iter()
+        .position(|entry| entry == "stop_channel 9001")
+        .expect("pending channel bulk stop");
+    let hold_at = log
+        .iter()
+        .position(|entry| entry == "hold_gpu_va_space 101")
+        .expect("pending hold");
+    let quarantine_at = log
+        .iter()
+        .position(|entry| entry == "quarantine_va_space 101 false")
+        .expect("quarantine sees the unconfirmed stop");
+    assert!(stop_at < hold_at && hold_at < quarantine_at, "{log:?}");
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|range| matches!(range.kind, RangeKind::Channel { .. }))
+            .count(),
+        1
+    );
+    (file, mock, base)
+}
+
+/// An unconfirmed stop of a pending channel in the bulk-stop path records the marker and
+/// takes only a recoverable hold; a confirmed retry detaches the channel and releases it.
+#[test]
+fn pending_channel_bulk_stop_via_quarantine_recovers_on_confirmed_retry() {
+    let (mut file, mut mock, base) = pending_channel_after_unconfirmed_quarantine();
+    mock.fail = None;
+    mock.stop_replies = None;
+    assert_eq!(unregister_channel(&mut file, &mut mock, 1), 0);
+    assert_eq!(
+        mock.taken(),
+        [
+            String::from("stop_channel 9001"),
+            format!("unmap_channel_resource 101 {base:x} 1000"),
+            String::from("release_channel 9001"),
+            String::from("release_gpu_va_space_hold 101"),
+        ]
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Normal);
+    assert!(mock.instance_table.is_empty());
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|range| matches!(range.kind, RangeKind::Channel { .. }))
+            .count(),
+        0
+    );
+}
+
+/// mm_shutdown after an unconfirmed bulk stop: a confirmed stop clears the pending marker,
+/// detaches the channel and releases the GPU VA space hold.
+#[test]
+fn mm_shutdown_confirms_pending_channel_after_unconfirmed_bulk_stop() {
+    let (mut file, mut mock, base) = pending_channel_after_unconfirmed_quarantine();
+    mock.fail = None;
+    mock.stop_replies = None;
+    file.mm_shutdown(&mut mock).unwrap();
+    assert_eq!(
+        mock.taken(),
+        [
+            String::from("stop_channel 9001"),
+            format!("unmap_channel_resource 101 {base:x} 1000"),
+            String::from("release_channel 9001"),
+            String::from("release_gpu_va_space_hold 101"),
+        ]
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Normal);
+    assert!(mock.instance_table.is_empty());
+    assert_eq!(
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|range| matches!(range.kind, RangeKind::Channel { .. }))
+            .count(),
+        0
+    );
+}
+
+/// `mm_shutdown` releases only a pending-channel hold. A GPU whose backend hold is
+/// owned by an unconfirmed quarantine `UNSET` keeps it when the mm goes, with no
+/// pending channel record to release.
+#[test]
+fn mm_shutdown_preserves_quarantine_hold_without_pending_channel() {
+    let (mut file, mut mock) = ready();
+    let timeout = NvStatus(0x65);
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x20_0000,
+            0x1_0000
+        ),
+        0
+    );
+    mock.rollback_pending = true;
+    mock.unconfirmed_quarantine_unset = true;
+    mock.fail = Some(("map_external", timeout));
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x20_0000,
+            0x1_0000,
+            &[attributes(&UUID_A, [1, 1, 0, 0, 0])],
+            1
+        ),
+        timeout.0
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    assert!(mock.trees[0].quarantine_unset_pending);
+    mock.taken();
+
+    file.mm_shutdown(&mut mock).unwrap();
+    let log = mock.taken();
+    assert!(
+        !log.contains(&"release_gpu_va_space_hold 101".into()),
+        "no pending channel owned the hold: {log:?}"
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    assert!(mock.trees[0].quarantine_unset_pending);
+}
+
+/// When a pending channel's confirmed stop detaches its record during `mm_shutdown`,
+/// the backend releases only the pending-channel hold and preserves the independent
+/// quarantine `UNSET` hold on the same GPU VA space.
+#[test]
+fn mm_shutdown_preserves_quarantine_hold_with_pending_channel() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    mock.channels = vec![(1, None, vec![resource(0, 0x2000, 0x1000, 0x1000)])];
+    mock.fail = Some(("bind_channel", crate::rmapi::status::NOT_READY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 1, base, 0x10_0000),
+        crate::rmapi::status::NOT_READY.0
+    );
+    mock.fail = None;
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+
+    assert_eq!(
+        range(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            0x20_0000,
+            0x1_0000
+        ),
+        0
+    );
+    let timeout = NvStatus(0x65);
+    mock.rollback_pending = true;
+    mock.unconfirmed_quarantine_unset = true;
+    mock.fail = Some(("map_external", timeout));
+    assert_eq!(
+        map(
+            &mut file,
+            &mut mock,
+            0x20_0000,
+            0x1_0000,
+            &[attributes(&UUID_A, [1, 1, 0, 0, 0])],
+            1
+        ),
+        timeout.0
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    assert!(mock.trees[0].quarantine_unset_pending);
+    mock.taken();
+
+    file.mm_shutdown(&mut mock).unwrap();
+    let log = mock.taken();
+    assert!(
+        !log.contains(&"release_gpu_va_space_hold 101".into()),
+        "the quarantine hold must survive the pending-channel release: {log:?}"
+    );
+    assert_eq!(mock.trees[0].hold, TreeHold::Unstopped);
+    assert!(mock.trees[0].quarantine_unset_pending);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
 }
 
 #[test]

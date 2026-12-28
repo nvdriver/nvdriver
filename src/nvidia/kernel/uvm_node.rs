@@ -3996,7 +3996,7 @@ fn flush_eager_managed_trees_trylock(trees: &mut [SysmemPageTree], owner: usize,
 /// Rolls back a partially populated `managed_map_cpu_gpu` allocation.
 ///
 /// When at least one eager GPU page tree may have received PTEs, transitions the partially
-/// allocated pages through `free_managed_range_slot(..., false)` so unmap + TLB invalidation
+/// allocated pages through `free_managed_range_slot(..., false, true)` so unmap + TLB invalidation
 /// complete *before* backing pages and DMA mappings are released (retaining them in
 /// `pending_free` if trylock contends on `nv_rs_rmapi_lock` or flush fails).
 fn rollback_managed_map_cpu_gpu(
@@ -4025,7 +4025,7 @@ fn rollback_managed_map_cpu_gpu(
             pages: allocated as u32,
             cpu_pages: ptr_array,
         };
-        free_managed_range_slot(&mut table.as_mut_slice()[slot_idx], false);
+        free_managed_range_slot(&mut table.as_mut_slice()[slot_idx], false, true);
     } else {
         free_managed_backing_pages(allocated, ptr_array);
     }
@@ -5733,6 +5733,21 @@ impl Backend for KernelUvmBackend {
         Ok(())
     }
 
+    fn release_gpu_va_space_hold(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            // A quarantine whose UNSET is still unconfirmed owns an independent hold; releasing
+            // the pending-channel hold must not clear it or let managed teardown proceed.
+            if tree.hold == TreeHold::Unstopped && !tree.quarantine_unset_pending {
+                tree.hold = TreeHold::Normal;
+                // A managed range may have waited for this hold alone (`managed_slot_held`), and
+                // its file may not send another ioctl for a long time.
+                // SAFETY: only queues the drain work, as in `publish_and_schedule_deferred_tlb_drain`.
+                unsafe { nv_rs_uvm_schedule_deferred_drain() };
+            }
+        }
+        Ok(())
+    }
+
     fn keep_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
         // A channel in it was not confirmed stopped, so the GPU may still walk this tree and reach what it maps: no
         // UNSET, unmap or free, as for a failed UNSET above. Token 0 (no RM client handle is 0) keeps any later
@@ -6271,17 +6286,27 @@ impl Backend for KernelUvmBackend {
             // (`add_user_channel`)
             return Ok(NvStatus(st));
         }
-        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
-            match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
+        let Some(tree) = find_tree(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        let lookup = unsafe {
+            rmapi_node::lookup_channel(
+                channel.client, channel.object, Some(tree.gpu_id), Some(gpu_va_space),
+                Some((tree.root_phys, !tree.root_vid())),
+            )
+        };
+        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size, lifetime) =
+            match lookup {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
             };
         // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
         // via channel_image::PdbWords using the PageDir committed in set_page_directory.
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        out.engine_lifetime = lifetime;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
-        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+        if graphics && ctx_vram != 0 && ctx_size != 0 {
             out.resources[0] = ChannelResource {
                 id: 0,
                 descriptor: ctx_vram,
@@ -6387,32 +6412,60 @@ impl Backend for KernelUvmBackend {
     ) -> Result<NvStatus, Unavailable> {
         let client = (channel >> 32) as u32;
         let handle = channel as u32;
-        if let Some(tree) = find_tree_mut(gpu_va_space)
-            && let Err(st) = tree.ensure_ready()
-        {
+        let (gpu_id, channel_st) = match unsafe {
+            rmapi_node::channel_gpu_id(client, handle, Some(gpu_va_space))
+        } {
+            Ok(id) => (Some(id), None),
+            Err(st) => {
+                // A GSP-RM channel has only a `classes` placeholder and no native
+                // `channels` entry; its GPU comes from the GSP mirror entry that
+                // `ga10x_retain_into` and `ga10x_bind` use. Native channels keep the
+                // VA-space identity check.
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(id) = crate::gsp_route::ga10x_channel_gpu(client, handle) {
+                    (Some(id), None)
+                } else {
+                    (None, Some(st))
+                }
+                #[cfg(nv_rs_edu_guest)]
+                (None, Some(st))
+            }
+        };
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(channel_st.unwrap_or(status::INVALID_STATE));
+        };
+        if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
-        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place
+        let Some(gpu_id) = gpu_id else {
+            return Ok(channel_st.unwrap_or(status::INVALID_CHANNEL));
+        };
+        if tree.gpu_id != gpu_id {
+            return Ok(status::INVALID_DEVICE);
+        }
+        // GA10x: GSP-RM binds the buffers at UVM's VAs (PROMOTE_CTX); the mappings are in place.
+        // A sibling channel reusing its TSG's context ranges skips map_channel_resource, so
+        // the tree readiness check above must gate this backend too.
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(st) = crate::gsp_route::ga10x_bind(client, handle, resources) {
             return Ok(NvStatus(st));
         }
-        let gpu_id = match unsafe { rmapi_node::channel_gpu_id(client, handle) } {
-            Ok(id) => id,
-            Err(st) => return Ok(st),
-        };
-        if let Some(tree) = find_tree_mut(gpu_va_space) {
-            // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
-            // referenced by the saved golden context image once per V2 VA space, before
-            // promoting the channel context so OOM leaves channel state untouched and
-            // fails the current bind while preserving retry on a later bind.
-            if !resources.is_empty() && !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
-                    tree.flush_rollback_tlb();
-                    return Ok(status::NO_MEMORY);
-                }
-                tree.globals_mapped = true;
+        // Map the three global GR buffers in the exact tree that owns MAIN.
+        if !resources.is_empty() && !tree.globals_mapped {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
+            if !map_global_ctx_buffers(tree, &globals) {
+                tree.flush_rollback_tlb();
+                return Ok(status::NO_MEMORY);
+            }
+            tree.globals_mapped = true;
+        }
+        // Confirm the graphics mappings before promotion makes the context
+        // schedulable. On error the caller unwinds its channel ranges, and
+        // the next tree user must invalidate again before using those VAs.
+        if !resources.is_empty() {
+            if let Err(st) = tree.flush_tlb_checked() {
+                tree.tlb_rollback_pending = true;
+                return Ok(st);
             }
         }
         // SAFETY: a UVM ioctl holds `nv_rs_rmapi_node_lock`, which guards the RM node that this looks the channel up in.
@@ -6434,6 +6487,21 @@ impl Backend for KernelUvmBackend {
             r620_table::released(tree.gpu_id, tree.va_space_key(), channel);
         }
         Ok(())
+    }
+
+    fn stop_retained_channel(
+        &mut self,
+        channel: u64,
+        engine_lifetime: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        // Internal UVM holds the RM node lock here, as at the retain lookup.
+        #[cfg(not(nv_rs_edu_guest))]
+        if engine_lifetime != 0 && unsafe { rmapi_node::uvm_channel_engine_retired(engine_lifetime) } {
+            return Ok(ChannelStop::Stopped);
+        }
+        let _ = engine_lifetime;
+        self.stop_channel(channel, immediate)
     }
 
     fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
@@ -6767,7 +6835,7 @@ impl Backend for KernelUvmBackend {
             .iter_mut()
             .find(|e| e.active && e.owner == owner && e.base == base)
         {
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, false, false);
         }
         Ok(())
     }
@@ -6886,7 +6954,7 @@ impl Backend for KernelUvmBackend {
             let page_idx = ((va - range.base) / PAGE_4K) as usize;
             let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
             let phys = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
-            if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+            if phys == 0 || !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
                 if i > 0 {
                     tree.flush_rollback_tlb();
                 }
@@ -7387,7 +7455,7 @@ fn managed_slot_held(slot: &ManagedRange, trees: &[SysmemPageTree]) -> bool {
         .any(|tree| tree.active && slot.matches_tree(tree) && managed_teardown_blocked(tree))
 }
 
-fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
+fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool, _rollback: bool) {
     if !slot.active {
         return;
     }
@@ -7808,7 +7876,7 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
         };
         if close {
             let slot = &mut table.as_mut_slice()[idx];
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, false, false);
         }
     }
     status::OK
@@ -7818,7 +7886,7 @@ fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     for slot in table.iter_mut() {
         if slot.active && slot.owner == owner {
-            free_managed_range_slot(slot, rmapi_lock_held);
+            free_managed_range_slot(slot, rmapi_lock_held, false);
         }
     }
 }
@@ -10496,7 +10564,7 @@ unsafe fn cleanup() {
         }
         // No reference to the table is held across the drain, which changes it.
         for slot in (&mut *ptr::addr_of_mut!(MANAGED_RANGES)).iter_mut() {
-            free_managed_range_slot(slot, true);
+            free_managed_range_slot(slot, true, false);
         }
         drain_deferred_tlb_and_frees(true);
 
@@ -12744,7 +12812,7 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             assert_eq!(trees.push(tree), Some(0));
             let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
-            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
             let kept = ranges.as_slice()[slot];
             assert!(kept.pending_free && kept.unmap_pending, "{hold:?}");
             assert_eq!(kept.cpu_pages, pages);
@@ -12785,7 +12853,7 @@ mod tests {
         let flushed = || TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>());
         // The healthy tree's flush is confirmed right away: no flush work is left.
         let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true, false);
         assert_eq!(flushed(), [4]);
         assert!(ranges.as_slice()[slot].pending_free);
         assert_eq!(ranges.as_slice()[slot].cpu_pages, pages);
@@ -12794,7 +12862,7 @@ mod tests {
         TLB_FLUSHES.with(|f| f.borrow_mut().clear());
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         let (second, _) = push_managed_page(ranges, 1, 0x2_0020_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[second], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[second], true, false);
         assert_eq!(flushed(), [4]);
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -12930,7 +12998,7 @@ mod tests {
         // SAFETY: as in `push_tree`, for `MANAGED_RANGES`.
         let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         let pushed = push_managed_page(ranges, owner, base);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[pushed.0], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[pushed.0], true, false);
         pushed
     }
 
@@ -12998,7 +13066,7 @@ mod tests {
             // SAFETY: as above.
             let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice();
             for slot in [before, between, after] {
-                free_managed_range_slot(&mut ranges[slot], true);
+                free_managed_range_slot(&mut ranges[slot], true, false);
             }
             let pending = || [before, between, after].map(|slot| managed_range(slot).pending_free);
             assert_eq!(pending(), [true, true, false]);
@@ -13416,6 +13484,35 @@ mod tests {
             assert!(managed_range(slot).pending_free && !flush_flag(), "waits for the hold");
             release_real_flush_fixture();
         }
+    }
+
+    /// Releasing the pending-channel hold must not clear an independent hold owned by a
+    /// quarantine whose `UNSET` is still unconfirmed; once that quarantine clears, the release
+    /// drops the hold as before.
+    #[test]
+    fn release_pending_hold_preserves_quarantine_hold() {
+        let page_trees = PageTreesTestGuard::lock();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 3;
+        tree.token = 3;
+        tree.hold = TreeHold::Unstopped;
+        tree.quarantine_unset_pending = true;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        page_trees.push(tree);
+
+        KernelUvmBackend::default().release_gpu_va_space_hold(3).unwrap();
+        // SAFETY: the test holds `PageTreesTestGuard`, which serializes `PAGE_TREES`.
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        assert_eq!(trees.as_slice()[0].hold, TreeHold::Unstopped);
+        assert!(trees.as_slice()[0].quarantine_unset_pending);
+
+        trees.as_mut_slice()[0].quarantine_unset_pending = false;
+        KernelUvmBackend::default().release_gpu_va_space_hold(3).unwrap();
+        // SAFETY: as above.
+        let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+        assert_eq!(trees.as_slice()[0].hold, TreeHold::Normal);
     }
 
     /// An eager managed mapping whose invalidate could not be confirmed under `mmap_lock` leaves it owed by
@@ -13950,7 +14047,7 @@ mod tests {
         {
             // SAFETY: as above, for this block.
             let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-            free_managed_range_slot(&mut ranges.as_mut_slice()[before], false);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[before], false, false);
         }
         // Beside the first one, so the lost tree has directories, but no PTE, for it.
         let since = push_unmapped_page(owner, 0x2_0020_0000);
@@ -14242,6 +14339,9 @@ mod tests {
             fn hold_gpu_va_space(&mut self, _: u64) -> Result<(), Unavailable> {
                 Ok(())
             }
+            fn release_gpu_va_space_hold(&mut self, _: u64) -> Result<(), Unavailable> {
+                Ok(())
+            }
             fn keep_gpu_va_space(&mut self, _: u64) -> Result<(), Unavailable> {
                 Ok(())
             }
@@ -14501,7 +14601,7 @@ mod tests {
             // SAFETY: Single-threaded test; `free_managed_range_slot` accesses `PAGE_TREES`
             // (not `MANAGED_RANGES`), and the `ranges` borrow ends at the closing brace.
             let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], false);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], false, false);
             assert!(ranges.as_slice()[slot].pending_free);
         }
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
@@ -14878,7 +14978,7 @@ mod tests {
         }
         // SAFETY: as above; `free_managed_range_slot` itself borrows only `PAGE_TREES`.
         for slot in unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.iter_mut() {
-            free_managed_range_slot(slot, true);
+            free_managed_range_slot(slot, true, false);
         }
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -18161,7 +18261,7 @@ mod tests {
                 if let Some(slot) = self.owned_active_slot {
                     let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
                     if let Some(range) = ranges.as_mut_slice().get_mut(slot) {
-                        free_managed_range_slot(range, true);
+                        free_managed_range_slot(range, true, false);
                     }
                 }
                 let _ = with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees());
@@ -18261,7 +18361,7 @@ mod tests {
         let (slot, pages_ptr) = unsafe {
             let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
             let pushed = push_managed_page(ranges, OWNER, BASE);
-            free_managed_range_slot(&mut ranges.as_mut_slice()[pushed.0], true);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[pushed.0], true, false);
             pushed
         };
         let range = managed_range(slot);
@@ -18348,7 +18448,7 @@ mod tests {
         let slot = unsafe {
             let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
             let (s, _) = push_managed_page(ranges, OWNER, BASE);
-            free_managed_range_slot(&mut ranges.as_mut_slice()[s], true);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[s], true, false);
             s
         };
         let range = managed_range(slot);
@@ -18464,7 +18564,7 @@ mod tests {
             let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
             VAS.map(|va| {
                 let (s, _) = push_managed_page(ranges, OWNER, va);
-                free_managed_range_slot(&mut ranges.as_mut_slice()[s], true);
+                free_managed_range_slot(&mut ranges.as_mut_slice()[s], true, false);
                 s
             })
         };
@@ -26390,5 +26490,39 @@ mod tests {
         assert_eq!(take_migrate_target(&mut target, OTHER), None);
         assert_eq!(target, None);
         assert_eq!(take_migrate_target(&mut target, FILE), None);
+    }
+
+    #[test]
+    fn bind_channel_resolves_a_gsp_channel_without_a_native_channels_entry() {
+        let _lock = rmapi_node::lock_test_engine_pool();
+        let _rm = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let gpu = 0xd41;
+        let client = 0xc1d0_0041;
+        let handle = 0x4444_0001;
+        let token = 0xfeed_1004u64;
+        let mut tree = SysmemPageTree::new();
+        tree.token = token;
+        tree.gpu_id = gpu;
+        tree.active = true;
+        page_trees.push(tree);
+        assert_eq!(
+            unsafe { rmapi_node::channel_gpu_id(client, handle, Some(token)) },
+            Err(status::INVALID_CHANNEL),
+            "a GSP channel has no native channel table entry"
+        );
+        let mut backend = KernelUvmBackend::default();
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                crate::gsp_route::with_test_channel_mirror(gpu, client, handle, || {
+                    backend.bind_channel(
+                        token,
+                        (u64::from(client) << 32) | u64::from(handle),
+                        &[],
+                    )
+                })
+            })
+        });
+        assert_eq!(result, Ok(status::OK));
     }
 }

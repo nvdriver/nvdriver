@@ -560,6 +560,12 @@ MOCK_HEADERS: dict[str, str] = {
             int split_page_calls;
             struct device *gpu_dev_map[8];
             int default_dma_calls;
+            unsigned int gpu_dma_bits;
+            int negotiate_dma_calls;
+            bool gpu_device_live[8];
+            bool gpu_requires_dma_device[8];
+            int gpu_device_live_calls;
+            int gpu_requires_dma_device_calls;
             struct mock_dma_entry dma_ledger[MOCK_MAX_DMA_LEDGER];
             int force_dma_insert_rc;
             u64 force_dma_existing;
@@ -972,6 +978,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
             M.pages[i].addr = M.page_mem[i];
             M.pages[i].pfn = 0x10000ULL + (u64)i;
         }
+        for (int i = 0; i < 8; i++)
+            M.gpu_device_live[i] = true;
     }
 
     void mock_assert_clean_locks(void)
@@ -1686,6 +1694,27 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(gpu_id < ARRAY_SIZE(M.gpu_dev_map) && M.gpu_dev_map[gpu_id]);
         assert(M.gpu_dev_map[gpu_id]->refs > 0);
         M.default_dma_calls++;
+    }
+    unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id) { (void)gpu_id; return M.gpu_dma_bits; }
+    bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
+    {
+        assert(dev != NULL);
+        M.gpu_device_live_calls++;
+        if (gpu_id >= ARRAY_SIZE(M.gpu_device_live))
+            return false;
+        return M.gpu_device_live[gpu_id] && M.gpu_dev_map[gpu_id] == dev;
+    }
+    bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id)
+    {
+        M.gpu_requires_dma_device_calls++;
+        if (gpu_id >= ARRAY_SIZE(M.gpu_requires_dma_device))
+            return false;
+        return M.gpu_requires_dma_device[gpu_id];
+    }
+    void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
+    {
+        (void)gpu_id; (void)bits;
+        M.negotiate_dma_calls++;
     }
     size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
     {
@@ -2617,7 +2646,14 @@ TEST_HARNESS_C = textwrap.dedent(
         assert(M.default_dma_calls == checks_before);
         u64 d0 = nv_rs_uvm_cpu_to_dma(1, p0);
         assert(d0 != 0 && dev.refs == 1);
-        assert(M.default_dma_calls == checks_before + 1);
+        assert(M.gpu_device_live_calls >= 1);
+        /* No device: requires_dma_device decides whether phys is usable as DMA */
+        int requires_before = M.gpu_requires_dma_device_calls;
+        assert(nv_rs_uvm_cpu_to_dma(2, p0) == nv_rs_uvm_cpu_to_phys(p0));
+        M.gpu_requires_dma_device[2] = true;
+        assert(nv_rs_uvm_cpu_to_dma(2, p0) == 0);
+        assert(M.gpu_requires_dma_device_calls == requires_before + 2);
+        M.gpu_requires_dma_device[2] = false;
         int maps_before = M.dma_map_calls;
         assert(nv_rs_uvm_cpu_to_dma(1, p0) == d0);
         assert(M.dma_map_calls == maps_before); /* cache hit */
@@ -2626,6 +2662,11 @@ TEST_HARNESS_C = textwrap.dedent(
         /* Race rc==1 returns existing and unmaps duplicate */
         void *p1 = NULL;
         assert(nv_rs_uvm_alloc_pt_page(&phys, &p1) == 0);
+        /* A device whose RM GPU node went away refuses new mappings */
+        M.gpu_device_live[1] = false;
+        assert(nv_rs_uvm_cpu_to_dma(1, p1) == 0);
+        assert(dev.refs == 1 && M.dma_map_calls == maps_before);
+        M.gpu_device_live[1] = true;
         M.force_dma_insert_rc = 1;
         M.force_dma_existing = 0x55550000ULL;
         int unmaps_before = M.dma_unmap_calls;

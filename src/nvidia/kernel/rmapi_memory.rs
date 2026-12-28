@@ -41,8 +41,12 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_retain_pages(token: u64) -> u32;
     fn nv_rs_rmapi_os_release_retained(token: u64);
     fn nv_rs_rmapi_os_abandon_pages(token: u64);
-    fn nv_rs_rmapi_os_alloc_rusd(gpu_id: u32, count: u64, token_out: *mut u64, dma_out: *mut u64)
-    -> u32;
+    fn nv_rs_rmapi_os_alloc_rusd(
+        gpu_id: u32,
+        count: u64,
+        token_out: *mut u64,
+        dma_out: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_unlock_user_pages(token: u64);
     fn nv_rs_rmapi_os_kernel_map(token: u64, size: u64) -> u32;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
@@ -212,7 +216,9 @@ pub(crate) fn alloc_locked_kernel_write(
     bytes: &[u8],
 ) -> NvStatus {
     // SAFETY: `nv_rs_rmapi_os_kernel_write` synchronizes via `nv_rs_rmapi_alloc_lock`, and `bytes` outlives the call.
-    NvStatus(unsafe { nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len()) })
+    NvStatus(unsafe {
+        nv_rs_rmapi_os_kernel_write(gpu, pages, offset, bytes.as_ptr(), bytes.len())
+    })
 }
 
 /// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) sysmem read; does not require `nv_rs_rmapi_lock`.
@@ -241,7 +247,11 @@ pub(crate) fn alloc_locked_cmpxchg_u64(
     let st = NvStatus(unsafe {
         nv_rs_rmapi_os_kernel_cmpxchg_u64(gpu, pages, offset, expected, desired, &mut prev)
     });
-    if st == status::OK { Ok(prev) } else { Err(st) }
+    if st == status::OK {
+        Ok(prev)
+    } else {
+        Err(st)
+    }
 }
 
 /// Alloc-lock-synchronized (`nv_rs_rmapi_alloc_lock`) 32-bit atomic compare-and-swap. Safe to call without
@@ -258,7 +268,11 @@ pub(crate) fn alloc_locked_cmpxchg_u32(
     let st = NvStatus(unsafe {
         nv_rs_rmapi_os_kernel_cmpxchg_u32(gpu, pages, offset, expected, desired, &mut prev)
     });
-    if st == status::OK { Ok(prev) } else { Err(st) }
+    if st == status::OK {
+        Ok(prev)
+    } else {
+        Err(st)
+    }
 }
 
 /// Releases one atomic-CAS pin acquired via `KernelOs::pin_atomic_backing`.
@@ -311,10 +325,7 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
         // uninitialized GSP paths have `identity_bytes == 0` and keep their existing checks
         // unchanged.
         let bar1_offset = nv_rs_core::mmu::bar1_setup::bar1_identity_offset_checked(
-            offset,
-            length,
-            bar1_base,
-            id_bytes,
+            offset, length, bar1_base, id_bytes,
         )
         .ok_or(status::INVALID_ADDRESS)?;
         if crate::gsp_route::bar1_doorbell(gpu)
@@ -333,14 +344,26 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
 }
 
 /// [`OsMemory::map_video`], and the owner token of the device file that holds the record.
-fn map_video_owned(gpu: u32, offset: u64, length: u64, descriptor: i32) -> Result<(u64, u64), NvStatus> {
+fn map_video_owned(
+    gpu: u32,
+    offset: u64,
+    length: u64,
+    descriptor: i32,
+) -> Result<(u64, u64), NvStatus> {
     let mut address = 0u64;
     let mut owner = 0u64;
     let bar1_offset = bar1_window_offset(gpu, offset, length)?;
     // SAFETY: out pointers are live locals; node mutex is held. The C side refuses a
     // descriptor whose device node is not `gpu`.
     match unsafe {
-        nv_rs_rmapi_os_map_video(gpu, bar1_offset, length, descriptor, &mut address, &mut owner)
+        nv_rs_rmapi_os_map_video(
+            gpu,
+            bar1_offset,
+            length,
+            descriptor,
+            &mut address,
+            &mut owner,
+        )
     } {
         0 => Ok((address, owner)),
         error => Err(NvStatus(error)),
@@ -348,7 +371,11 @@ fn map_video_owned(gpu: u32, offset: u64, length: u64, descriptor: i32) -> Resul
 }
 
 /// [`OsMemory::map_video_scatter`], and the owner token of the device file.
-fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Result<(u64, u64), NvStatus> {
+fn map_video_scatter_owned(
+    gpu: u32,
+    extents: &[Extent],
+    descriptor: i32,
+) -> Result<(u64, u64), NvStatus> {
     let mut address = 0u64;
     let mut owner = 0u64;
     #[cfg(not(nv_rs_edu_guest))]
@@ -361,8 +388,7 @@ fn map_video_scatter_owned(gpu: u32, extents: &[Extent], descriptor: i32) -> Res
     #[cfg(not(nv_rs_edu_guest))]
     {
         let id_bytes = super::bar1_identity_bytes(gpu);
-        let (gsp_bar1_base, gsp_bar1_len) =
-            crate::gsp_bringup::bar1_identity_window_locked(gpu);
+        let (gsp_bar1_base, gsp_bar1_len) = crate::gsp_bringup::bar1_identity_window_locked(gpu);
         let use_gsp_window =
             gsp_bar1_base != 0 && bar1_base == gsp_bar1_base && id_bytes == gsp_bar1_len;
         let doorbell = crate::gsp_route::bar1_doorbell(gpu);
@@ -697,7 +723,7 @@ impl OsMemory for KernelOs {
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(g) = crate::ga10x::get(_gpu) {
             if g.is_gb20x() {
-                use crate::ga10x_gsp::{GPU_TIMEOUT_US, now_ns};
+                use crate::ga10x_gsp::{now_ns, GPU_TIMEOUT_US};
                 let deadline = now_ns() + GPU_TIMEOUT_US * 1000;
                 let completed = nv_rs_core::gpu::ga10x_gsp::gb20x_evict_sysmem(
                     |reg| g.mem.regs.try_rd(reg).ok(),
@@ -847,7 +873,8 @@ impl OsMemory for KernelOs {
         }
         let _ = read_only;
         // A static-window map: the file keeps the record, so the caller pins the memory.
-        map_video_scatter_owned(gpu, extents, descriptor).map(|(address, owner)| (address, 0, owner))
+        map_video_scatter_owned(gpu, extents, descriptor)
+            .map(|(address, owner)| (address, 0, owner))
     }
     fn kernel_unmap_video(&mut self, _gpu: u32, address: u64) {
         // SAFETY: `address` was returned by `kernel_map_video` and is unmapped once.
@@ -1066,9 +1093,7 @@ impl OsMemory for KernelOs {
                 super::bar1_dynamic_map_contiguous(gpu, offset, length, read_only)?;
             let mut phys = 0u64;
             // SAFETY: out pointer is a live local; node mutex is held.
-            match unsafe {
-                nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys)
-            } {
+            match unsafe { nv_rs_rmapi_os_kernel_video_phys(gpu, bar1_offset, length, &mut phys) } {
                 0 => return Ok((phys, cookie, true)),
                 error => {
                     super::bar1_dynamic_unmap(gpu, cookie);
@@ -1177,7 +1202,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_can_admit(
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    ledger.can_admit(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+    ledger.can_admit(
+        count,
+        user_pinned,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    )
 }
 
 /// Admits `count` pages and keeps them reserved until `nv_rs_alloc_reg_insert` takes the reservation over or
@@ -1192,7 +1224,14 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_reserve(
     mem_max: u64,
 ) -> bool {
     let ledger = unsafe { &mut *ptr::addr_of_mut!(ALLOC_LEDGER) };
-    ledger.reserve(count, user_pinned, pool_reuse, pool_pages, total_max, mem_max)
+    ledger.reserve(
+        count,
+        user_pinned,
+        pool_reuse,
+        pool_pages,
+        total_max,
+        mem_max,
+    )
 }
 
 /// Admits the encoded addresses of a record's first per-device DMA map beside the record whose admission is being
@@ -1262,7 +1301,8 @@ pub unsafe extern "C" fn nv_rs_alloc_reg_pool_trim_target(
     out_target: *mut u64,
 ) -> bool {
     let ledger = unsafe { &*ptr::addr_of!(ALLOC_LEDGER) };
-    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max) else {
+    let Some(target) = ledger.pool_trim_target(count, map_pages, pool_pages, total_max, mem_max)
+    else {
         return false;
     };
     if !out_target.is_null() {
@@ -1820,13 +1860,19 @@ pub unsafe extern "C" fn nv_rs_dma_reg_remove(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_alloc(alloc_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_alloc_record(slots.as_mut_slice(), alloc_ptr as usize))
+    retire_dma_record(DmaMapLedger::pop_for_alloc_record(
+        slots.as_mut_slice(),
+        alloc_ptr as usize,
+    ))
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_dma_reg_pop_for_dev(dev_ptr: *mut c_void) -> *mut c_void {
     let slots = unsafe { &mut *ptr::addr_of_mut!(DMA_MAP_SLOTS) };
-    retire_dma_record(DmaMapLedger::pop_for_dev_record(slots.as_mut_slice(), dev_ptr as usize))
+    retire_dma_record(DmaMapLedger::pop_for_dev_record(
+        slots.as_mut_slice(),
+        dev_ptr as usize,
+    ))
 }
 
 #[unsafe(no_mangle)]
@@ -2484,10 +2530,7 @@ pub unsafe extern "C" fn nv_rs_uvm_dma_pop_detached_batch(
 /// `maybe_shrink_uvm_dma_storage()` is only called once `live_count == 0`,
 /// where `shrink_target()` returns either `None` or `Some(0)` (pure free).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(
-    out: *mut UvmCpuDmaRecord,
-    capacity: u32,
-) -> u32 {
+pub unsafe extern "C" fn nv_rs_uvm_dma_pop_batch(out: *mut UvmCpuDmaRecord, capacity: u32) -> u32 {
     if out.is_null() || capacity == 0 || capacity > 16 {
         return 0;
     }

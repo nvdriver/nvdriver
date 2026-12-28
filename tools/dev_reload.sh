@@ -4,8 +4,9 @@
 #   NV_RS_DEV_RELOAD_BDF=0000:01:00.0 sh tools/dev_reload.sh [path/to/nvidia_rs.ko] [extra module parameters...]
 #
 # NV_RS_DEV_RELOAD_BDF is required and names the only GPU this script may unbind; it also becomes
-# pci_target. Nothing else is bound or reset. Extra parameters are passed to insmod as given
-# (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
+# pci_target. Serialize this script with PCI bind/unbind and hotplug because driver unregister
+# can detach devices bound after the final inventory check. Extra parameters are passed to insmod
+# as given (for example dyndbg=+p, which needs CONFIG_DYNAMIC_DEBUG).
 #
 # Needs development mode (tools/dev_mode.sh on): any process holding a node pins the module.
 # The runtime thread keeps a module reference while a GPU is bound, so the script first
@@ -31,6 +32,33 @@ case "$NV_RS_DEV_RELOAD_BDF" in
 *) echo "refusing: set NV_RS_DEV_RELOAD_BDF=<lowercase domain:bus:dev.fn> (the one GPU this reload may unbind)" >&2; exit 2 ;;
 esac
 [ -d "/sys/bus/pci/devices/$NV_RS_DEV_RELOAD_BDF" ] || { echo "refusing: PCI device $NV_RS_DEV_RELOAD_BDF does not exist" >&2; exit 2; }
+check_binding_scope() {
+    for bound in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
+        [ -e "$bound" ] || continue
+        [ "${bound##*/}" = "$1" ] && continue
+        if [ -n "$1" ]; then
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; only $1 is allowed" >&2
+        else
+            echo "refusing: nvidia_rs is also bound to ${bound##*/}; module removal requires no PCI bindings" >&2
+        fi
+        return 1
+    done
+    return 0
+}
+selected_device="/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF"
+read_selected_binding() {
+    if [ -e "$selected_device" ]; then
+        # The driver symlink is recreated on bind. The PCI device it points to
+        # can survive an unbind and rebind, so stat the link itself.
+        stat -c '%d:%i' -- "$selected_device"
+    else
+        printf 'unbound\n'
+    fi
+}
+initial_binding=$(read_selected_binding) || exit 2
+selected_binding_matches() {
+    current_binding=$(read_selected_binding) && [ "$current_binding" = "$initial_binding" ]
+}
 KO=kernel-open/nvidia_rs.ko
 # A leading name=value is a module parameter, not the module path.
 case "${1:-}" in ""|*=*) ;; *) KO=$1; shift ;; esac
@@ -38,6 +66,15 @@ KO_DIR=$(dirname "$KO")
 MODESET_KO="$KO_DIR/nvidia_rs_modeset.ko"
 DRM_KO="$KO_DIR/nvidia_rs_drm.ko"
 set -- "pci_target=$NV_RS_DEV_RELOAD_BDF" runtime_engines=1 "$@"
+# Kernel module parameters are applied in order, so the last pci_target= wins.
+# The kernel treats '-' and '_' in parameter names as equivalent, so pci-target=
+# overrides the same parameter; both spellings feed the recovery guard value.
+EFFECTIVE_PCI_TARGET=$NV_RS_DEV_RELOAD_BDF
+for arg in "$@"; do
+    case "$arg" in
+    pci_target=*|pci-target=*) EFFECTIVE_PCI_TARGET=${arg#*=} ;;
+    esac
+done
 STAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 [ -f "$KO" ] || { echo "missing $KO (make CONFIG_DEBUG_INFO_BTF_MODULES= modules)"; exit 2; }
@@ -52,6 +89,7 @@ LOCK_HOLD_OPEN=0
 STAGE_DIR=
 REPORT_REMOVED_BRIDGES_ON_EXIT=0
 RESTORE_PERSIST_ON_EXIT=0
+PERSISTENCE_MARKER="/run/nv-rs-persistenced-restart"
 on_exit() {
     exit_rc=$?
     trap - 0
@@ -80,8 +118,9 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# tools/dual_gpu_parity.py locks the same file.
-LOCK_FILE=/run/nv-rs-dev-reload.lock
+# tools/gpu_binding.py and tools/dual_gpu_parity.py lock the same canonical file; no
+# environment override may split the host exclusion lock authority.
+LOCK_FILE="/run/nv-rs-dev-reload.lock"
 command -v flock >/dev/null 2>&1 || {
     echo "refusing: flock is needed to serialize reloads; no reload attempted" >&2
     exit 1
@@ -346,10 +385,13 @@ if [ -e /sys/module/nvidia_rs_modeset ]; then
         v=$(read_bool_param "/sys/module/nvidia_rs_modeset/parameters/$p")
         [ -n "$v" ] && MODESET_ARGS="$MODESET_ARGS $p=$v"
     done
-    if [ -r /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb ]; then
-        v=$(cat /sys/module/nvidia_rs_modeset/parameters/max_alloc_mb 2>/dev/null)
-        case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS max_alloc_mb=$v" ;; esac
-    fi
+    for p in virtual_heads max_alloc_mb; do
+        param="/sys/module/nvidia_rs_modeset/parameters/$p"
+        if [ -r "$param" ]; then
+            v=$(cat "$param" 2>/dev/null)
+            case "$v" in ''|*[!0-9]*) ;; *) MODESET_ARGS="$MODESET_ARGS $p=$v" ;; esac
+        fi
+    done
 fi
 
 if [ -e /sys/module/nvidia_rs_drm ]; then
@@ -482,13 +524,246 @@ rmmod_wait() {
     return 0
 }
 
+# True when the saved alias set includes an alias whose unbind removes the
+# capability nodes. Recovery must restore those nodes without widening the
+# saved alias set with extra aliases.
+saved_aliases_need_caps() {
+    case " $SAVED_ALIASES " in
+    *" nvidiactl "*|*" nvidia-uvm "*) return 0 ;;
+    esac
+    return 1
+}
+
+# A saved GPU pin is alias=BDF,BINDING,PCI,MINOR. BINDING identifies the
+# driver link when the alias was snapshotted; recovery rebuilds it from the
+# current binding while requiring the saved BDF, PCI identity and minor.
+valid_saved_gpu_pin() {
+    spec=$1
+    case "$spec" in *=*) ;; *) return 1 ;; esac
+    alias=${spec%%=*}
+    rest=${spec#*=}
+    case "$alias" in nvidia[0-9]*) ;; *) return 1 ;; esac
+    digits=${alias#nvidia}
+    case "$digits" in ''|*[!0-9]*) return 1 ;; 0) ;; 0*) return 1 ;; esac
+    IFS=, read -r bdf binding pci minor extra <<EOF
+$rest
+EOF
+    [ -n "${bdf:-}" ] && [ -n "${binding:-}" ] && [ -n "${pci:-}" ] &&
+        [ -n "${minor:-}" ] && [ -z "${extra:-}" ] || return 1
+    case "$bdf" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f].[0-7]) ;;
+        *) return 1 ;;
+    esac
+    case "$binding" in *[!0-9:]*|:*|*:|*:*:*) return 1 ;; esac
+    printf '%s\n' "$binding" | grep -Eq '^[0-9]+:[0-9]+$' || return 1
+    printf '%s\n' "$pci" | grep -Eq '^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$' || return 1
+    case "$minor" in ''|*[!0-9]*) return 1 ;; 0) ;; 0*) return 1 ;; esac
+    [ "$digits" = "$minor" ] || return 1
+    return 0
+}
+
+# Reads the live PCI identity of the device at a BDF, as bind_dev_nodes.sh
+# does. Fails closed when any attribute cannot be read.
+live_gpu_pci_identity() {
+    live_pci_bdf=$1
+    live_pci_dir="/sys/bus/pci/devices/$live_pci_bdf"
+    [ -r "$live_pci_dir/vendor" ] && [ -r "$live_pci_dir/device" ] &&
+        [ -r "$live_pci_dir/subsystem_vendor" ] && [ -r "$live_pci_dir/subsystem_device" ] || return 1
+    live_vendor=$(cat "$live_pci_dir/vendor" 2>/dev/null) || return 1
+    live_device=$(cat "$live_pci_dir/device" 2>/dev/null) || return 1
+    live_subsystem_vendor=$(cat "$live_pci_dir/subsystem_vendor" 2>/dev/null) || return 1
+    live_subsystem_device=$(cat "$live_pci_dir/subsystem_device" 2>/dev/null) || return 1
+    printf '%s:%s:%s:%s\n' "$live_vendor" "$live_device" "$live_subsystem_vendor" "$live_subsystem_device"
+}
+
+saved_gpu_pin_for() {
+    look_alias=$1
+    found_pin=
+    while IFS= read -r spec; do
+        [ -n "$spec" ] || continue
+        [ "${spec%%=*}" = "$look_alias" ] || continue
+        [ -z "$found_pin" ] || return 1
+        found_pin=$spec
+    done <<EOF
+$SAVED_GPU_PINS
+EOF
+    [ -n "$found_pin" ] || return 1
+    printf '%s\n' "$found_pin"
+}
+
+live_gpu_minor() {
+    live_minor_bdf=$1
+    live_minor_info="/proc/driver/nvidia/gpus/$live_minor_bdf/information"
+    live_minor=
+    if [ -r "$live_minor_info" ]; then
+        live_minor=$(awk '/^Device Minor:[[:space:]]/ { print $3 }' "$live_minor_info" 2>/dev/null || true)
+        case "$live_minor" in
+            ''|*[!0-9]*|0?*) live_minor= ;;
+            *) printf '%s\n' "$live_minor"; return 0 ;;
+        esac
+    fi
+    live_minor_helper="$(dirname "$0")/nvdriver_gpu_minor.py"
+    [ -r "$live_minor_helper" ] || return 1
+    live_minor=$(timeout -k 1 5 python3 "$live_minor_helper" "$live_minor_bdf" 2>/dev/null) || return 1
+    case "$live_minor" in
+        ''|*[!0-9]*|0?*) return 1 ;;
+    esac
+    printf '%s\n' "$live_minor"
+}
+
+validate_saved_gpu_identity() {
+    for alias in $SAVED_ALIASES; do
+        case "$alias" in
+            nvidia[0-9]*)
+                spec=$(saved_gpu_pin_for "$alias") || {
+                    echo "refusing: saved GPU alias /dev/$alias has no recorded GPU identity; cannot verify the recovered GPU" >&2
+                    return 1
+                }
+                valid_saved_gpu_pin "$spec" || {
+                    echo "refusing: saved GPU alias /dev/$alias has an invalid GPU identity record" >&2
+                    return 1
+                }
+                rest=${spec#*=}
+                pin_bdf=${rest%%,*}
+                if [ "$pin_bdf" != "$NV_RS_DEV_RELOAD_BDF" ]; then
+                    echo "refusing: saved GPU alias /dev/$alias is pinned to $pin_bdf, not $NV_RS_DEV_RELOAD_BDF" >&2
+                    return 1
+                fi
+                # Refuse before persistence teardown or prepare_remove when a
+                # different device is already bound at this BDF. An unbound
+                # original device is still recovered by the post-reload pin check.
+                if [ -e "/sys/bus/pci/drivers/nvidia_rs/$pin_bdf" ]; then
+                    pin_rest=${rest#*,}
+                    pin_pci=${pin_rest#*,}
+                    pin_minor=${pin_pci##*,}
+                    pin_pci=${pin_pci%%,*}
+                    live_pci=$(live_gpu_pci_identity "$pin_bdf") || {
+                        echo "refusing: cannot read live PCI identity for bound GPU at $pin_bdf to verify /dev/$alias" >&2
+                        return 1
+                    }
+                    if [ "$live_pci" != "$pin_pci" ]; then
+                        echo "refusing: bound GPU at $pin_bdf has PCI identity $live_pci, not the retained $pin_pci for /dev/$alias" >&2
+                        return 1
+                    fi
+                    live_minor=$(live_gpu_minor "$pin_bdf") || {
+                        echo "refusing: cannot verify the live GPU minor at $pin_bdf for /dev/$alias" >&2
+                        return 1
+                    }
+                    if [ "$live_minor" != "$pin_minor" ]; then
+                        echo "refusing: bound GPU at $pin_bdf owns GPU minor $live_minor, not the retained minor $pin_minor for /dev/$alias" >&2
+                        return 1
+                    fi
+                fi ;;
+        esac
+    done
+    while IFS= read -r spec; do
+        [ -n "$spec" ] || continue
+        valid_saved_gpu_pin "$spec" || {
+            echo "refusing: malformed saved GPU identity record" >&2
+            return 1
+        }
+        alias=${spec%%=*}
+        case " $SAVED_ALIASES " in
+            *" $alias "*) ;;
+            *)
+                echo "refusing: saved GPU identity for /dev/$alias has no matching alias record" >&2
+                return 1 ;;
+        esac
+    done <<EOF
+$SAVED_GPU_PINS
+EOF
+    return 0
+}
+
+# Newly snapshotted GPU alias pins belong to the module's effective PCI target.
+# Refuse a pci_target override that would carry a pinned alias obligation to a
+# different GPU before persistence teardown or prepare_remove.
+validate_saved_gpu_pin_targets() {
+    while IFS= read -r spec; do
+        [ -n "$spec" ] || continue
+        valid_saved_gpu_pin "$spec" || {
+            echo "refusing: malformed saved GPU identity record" >&2
+            return 1
+        }
+        pin_alias=${spec%%=*}
+        pin_rest=${spec#*=}
+        pin_bdf=${pin_rest%%,*}
+        if [ "$pin_bdf" != "$EFFECTIVE_PCI_TARGET" ]; then
+            echo "refusing: saved GPU alias /dev/$pin_alias is pinned to $pin_bdf, which requires effective pci_target=$pin_bdf, not $EFFECTIVE_PCI_TARGET" >&2
+            return 1
+        fi
+    done <<EOF
+$SAVED_GPU_PINS
+EOF
+    return 0
+}
+
+build_current_gpu_pin() {
+    spec=$1
+    valid_saved_gpu_pin "$spec" || {
+        echo "refusing: malformed saved GPU identity record" >&2
+        return 1
+    }
+    alias=${spec%%=*}
+    rest=${spec#*=}
+    IFS=, read -r bdf _ pci minor _ <<EOF
+$rest
+EOF
+    link="/sys/bus/pci/drivers/nvidia_rs/$bdf"
+    if [ ! -e "$link" ]; then
+        echo "cannot verify GPU for /dev/$alias: no nvidia_rs binding at $bdf; retry after the GPU binds" >&2
+        return 1
+    fi
+    binding=$(stat -c '%d:%i' -- "$link" 2>/dev/null) || binding=
+    case "$binding" in *[!0-9:]*|:*|*:|*:*:*|'')
+        echo "cannot verify GPU for /dev/$alias: cannot identify the PCI binding at $bdf" >&2
+        return 1 ;;
+    esac
+    printf '%s=%s,%s,%s,%s\n' "$alias" "$bdf" "$binding" "$pci" "$minor"
+}
+
 apply_saved_aliases() (
     mode=$1
     set -f
     # The helper only emits validated basenames; keep splitting local to this subshell.
-    # shellcheck disable=SC2086
-    set -- $SAVED_ALIASES
-    sudo bash tools/bind_dev_nodes.sh "$mode" --only "$@"
+    if [ "$mode" = --unbind ]; then
+        # shellcheck disable=SC2086
+        set -- "$mode" --only $SAVED_ALIASES
+        while IFS= read -r mount_spec; do
+            [ -n "$mount_spec" ] || continue
+            set -- "$@" --expect-mount "$mount_spec"
+        done <<EOF
+$SAVED_ALIAS_MOUNTS
+EOF
+    else
+        # Retained aliases replayed from an interrupted reload must not replace
+        # a mount another manager published at the same path.
+        if [ "$ALIAS_RECOVERY" -ne 0 ]; then
+            # shellcheck disable=SC2086
+            set -- "$mode" --only $SAVED_ALIASES --recover
+            # The reload's selective unbind removed the capability nodes when
+            # nvidiactl or nvidia-uvm was selected; replaying aliases in
+            # recovery mode must put them back without changing the alias set.
+            if saved_aliases_need_caps; then
+                set -- "$@" --restore-caps
+            fi
+        else
+            # shellcheck disable=SC2086
+            set -- "$mode" --only $SAVED_ALIASES
+        fi
+        while IFS= read -r saved_pin; do
+            [ -n "$saved_pin" ] || continue
+            current_pin=$(build_current_gpu_pin "$saved_pin") || return 1
+            set -- "$@" --pin "$current_pin"
+        done <<EOF
+$SAVED_GPU_PINS
+EOF
+    fi
+    sudo bash tools/bind_dev_nodes.sh "$@" || return 1
+    [ "$mode" = --bind ] || return 0
+    # Alias recovery is complete for this BDF; a pending daemon obligation
+    # remains recorded separately in the marker.
+    clear_persistence_restart_aliases || return 1
 )
 
 # Another GPU can have been bound by hand since the check under the lock, and rmmod would take it too.
@@ -496,11 +771,407 @@ stop_if_shared() {
     OTHERS=$(other_gpus)
     [ -n "$OTHERS" ] || return 0
     echo "refusing: nvidia_rs is now also bound to$OTHERS; not attempting $1." >&2
-    [ "$RELOAD_DRM$RELOAD_MODESET" = 00 ] || echo "the display modules were unloaded; load them again by hand" >&2
     restore_removed_bridges
-    [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-    restore_persistence || :
+    if [ "$GP107_PREPARED" -eq 0 ] && [ -n "$SAVED_ALIASES" ]; then
+        apply_saved_aliases --bind
+    fi
+    report_reload_recovery still-bound
+    if [ "$GP107_PREPARED" -eq 0 ]; then
+        restore_persistence || :
+    fi
     exit 1
+}
+
+restore_scope_aliases() {
+    [ -n "$SAVED_ALIASES" ] || return 0
+    if [ "$1" = still-bound ] && [ "$GP107_PREPARED" -eq 0 ] &&
+        [ "$initial_binding" != unbound ] && selected_binding_matches &&
+        apply_saved_aliases --bind; then
+        return 0
+    fi
+    echo "After verifying the original device nodes are available again, restore the saved aliases:" >&2
+    (
+        set -f
+        joined=
+        # shellcheck disable=SC2086
+        for alias in $SAVED_ALIASES; do joined="$joined $alias"; done
+        recover=
+        restore_caps=
+        [ "$ALIAS_RECOVERY" -eq 0 ] || recover=" --recover"
+        if [ "$ALIAS_RECOVERY" -ne 0 ] && saved_aliases_need_caps; then
+            restore_caps=" --restore-caps"
+        fi
+        pin_args=
+        while IFS= read -r saved_pin; do
+            [ -n "$saved_pin" ] || continue
+            saved_alias=${saved_pin%%=*}
+            if current_pin=$(build_current_gpu_pin "$saved_pin" 2>/dev/null); then
+                pin_args="$pin_args --pin $current_pin"
+            else
+                echo "Before restoring /dev/$saved_alias, verify its recorded GPU identity after the GPU binds." >&2
+            fi
+        done <<EOF
+$SAVED_GPU_PINS
+EOF
+        # The snapshot contains only validated alias names.
+        printf '  sudo bash tools/bind_dev_nodes.sh --bind --only%s%s%s%s\n' "$joined" "$recover" "$restore_caps" "$pin_args"
+    ) >&2
+}
+
+# Persistence marker records are grouped per BDF: a bdf= line starts a record,
+# followed by an optional restart= line for the daemon obligation and alias=
+# lines for saved alias mount identities. Updating one BDF keeps every other
+# BDF's outstanding obligation intact. Restart cancellation and alias recovery
+# are separate so one cannot discard the other's pending obligation.
+rewrite_persistence_marker() {
+    op=$1
+    restart_arg=${2:-}
+    mounts=${3:-}
+    gpu_pins=${4:-}
+    sudo sh -c '
+        umask 077
+        marker=$1
+        bdf=$2
+        op=$3
+        restart_arg=$4
+        mounts=$5
+        gpu_pins=$6
+        if [ -e "$marker" ] || [ -L "$marker" ]; then
+            [ -f "$marker" ] && [ ! -L "$marker" ] || exit 1
+        fi
+        # Read the whole marker before deriving or writing any records: a
+        # partial read must fail closed with the existing marker untouched
+        # instead of rewriting it from only the records seen so far.
+        marker_exists=0
+        marker_contents=
+        if [ -e "$marker" ]; then
+            marker_exists=1
+            marker_contents=$(cat -- "$marker") || exit 1
+        fi
+        restart=
+        aliases=
+        pins=
+        current_bdf=
+        if [ "$marker_exists" -eq 1 ]; then
+            while IFS= read -r line; do
+                case "$line" in
+                    "") ;;
+                    bdf=*) current_bdf=${line#bdf=} ;;
+                    restart=*)
+                        [ -n "$current_bdf" ] || exit 1
+                        [ "$current_bdf" = "$bdf" ] && restart=$line ;;
+                    alias=*)
+                        [ -n "$current_bdf" ] || exit 1
+                        if [ "$current_bdf" = "$bdf" ]; then
+                            aliases=${aliases:+$aliases
+}$line
+                        fi ;;
+                    pin=*)
+                        [ -n "$current_bdf" ] || exit 1
+                        if [ "$current_bdf" = "$bdf" ]; then
+                            pins=${pins:+$pins
+}$line
+                        fi ;;
+                    *) exit 1 ;;
+                esac
+            done <<EOF
+$marker_contents
+EOF
+        fi
+        new_restart=
+        new_aliases=
+        new_pins=
+        case "$op" in
+            restart)
+                new_restart="restart=$restart_arg"
+                if [ -n "$mounts" ]; then
+                    new_aliases=$(printf "%s\n" "$mounts" | while IFS= read -r line; do
+                        [ -z "$line" ] || printf "alias=%s\n" "$line"
+                    done)
+                    new_pins=$(printf "%s\n" "$gpu_pins" | while IFS= read -r line; do
+                        [ -z "$line" ] || printf "pin=%s\n" "$line"
+                    done)
+                else
+                    new_aliases=$aliases
+                    new_pins=$pins
+                fi ;;
+            alias)
+                new_restart=$restart
+                if [ -n "$mounts" ]; then
+                    new_aliases=$(printf "%s\n" "$mounts" | while IFS= read -r line; do
+                        [ -z "$line" ] || printf "alias=%s\n" "$line"
+                    done)
+                    new_pins=$(printf "%s\n" "$gpu_pins" | while IFS= read -r line; do
+                        [ -z "$line" ] || printf "pin=%s\n" "$line"
+                    done)
+                else
+                    new_aliases=$aliases
+                    new_pins=$pins
+                fi ;;
+            clear-restart) new_aliases=$aliases; new_pins=$pins ;;
+            clear-aliases) new_restart=$restart ;;
+            *) exit 1 ;;
+        esac
+        if [ "$op" = clear-restart ] || [ "$op" = clear-aliases ]; then
+            [ "$marker_exists" -eq 1 ] || exit 0
+        fi
+        tmp="$marker.tmp.$$"
+        fail_marker() {
+            rm -f -- "$tmp"
+            exit 1
+        }
+        wrote=0
+        emitted=0
+        current_bdf=
+        in_target=0
+        if [ "$marker_exists" -eq 1 ]; then
+            {
+                while IFS= read -r line; do
+                    case "$line" in
+                        "") ;;
+                        bdf=*)
+                            current_bdf=${line#bdf=}
+                            in_target=0
+                            if [ "$current_bdf" = "$bdf" ]; then
+                                if [ "$emitted" -eq 0 ] && { [ -n "$new_restart" ] || [ -n "$new_aliases" ] || [ -n "$new_pins" ]; }; then
+                                    printf "bdf=%s\n" "$bdf" || fail_marker
+                                    [ -z "$new_restart" ] || printf "%s\n" "$new_restart" || fail_marker
+                                    [ -z "$new_aliases" ] || printf "%s\n" "$new_aliases" || fail_marker
+                                    [ -z "$new_pins" ] || printf "%s\n" "$new_pins" || fail_marker
+                                    wrote=1
+                                fi
+                                emitted=1
+                                in_target=1
+                            else
+                                printf "%s\n" "$line" || fail_marker
+                                wrote=1
+                            fi ;;
+                        *)
+                            [ "$in_target" -eq 1 ] || printf "%s\n" "$line" || fail_marker ;;
+                    esac
+                done <<EOF
+$marker_contents
+EOF
+                if [ "$emitted" -eq 0 ] && { [ -n "$new_restart" ] || [ -n "$new_aliases" ] || [ -n "$new_pins" ]; }; then
+                    printf "bdf=%s\n" "$bdf" || fail_marker
+                    [ -z "$new_restart" ] || printf "%s\n" "$new_restart" || fail_marker
+                    [ -z "$new_aliases" ] || printf "%s\n" "$new_aliases" || fail_marker
+                    [ -z "$new_pins" ] || printf "%s\n" "$new_pins" || fail_marker
+                    wrote=1
+                fi
+            } > "$tmp" || fail_marker
+        elif [ -n "$new_restart" ] || [ -n "$new_aliases" ] || [ -n "$new_pins" ]; then
+            {
+                printf "bdf=%s\n" "$bdf" || fail_marker
+                [ -z "$new_restart" ] || printf "%s\n" "$new_restart" || fail_marker
+                [ -z "$new_aliases" ] || printf "%s\n" "$new_aliases" || fail_marker
+                [ -z "$new_pins" ] || printf "%s\n" "$new_pins" || fail_marker
+            } > "$tmp" || fail_marker
+            wrote=1
+        fi
+        if [ "$wrote" -eq 0 ]; then
+            rm -f -- "$marker" "$tmp"
+            exit 0
+        fi
+        mv -f -- "$tmp" "$marker" || fail_marker
+    ' _ "$PERSISTENCE_MARKER" "$NV_RS_DEV_RELOAD_BDF" "$op" "$restart_arg" "$mounts" "$gpu_pins" 2>/dev/null
+}
+
+# Record that an active nvidia-persistenced was stopped and must be restored by
+# a later successful reload even if this run exits while the GPU is draining.
+# The marker carries the BDF and the ActiveEnterTimestamp of the instance this
+# run stopped. A later start changes that timestamp, so a subsequent deliberate
+# stop can no longer match the marker and is left stopped by later reloads.
+record_persistence_restart() {
+    active_enter=$1
+    [ -n "$active_enter" ] || active_enter=-
+    rewrite_persistence_marker restart "$active_enter" "$SAVED_ALIAS_MOUNTS" "$SAVED_GPU_PINS" || {
+        echo "cannot record nvidia-persistenced restart obligation at $PERSISTENCE_MARKER" >&2
+        return 1
+    }
+}
+
+# Record the aliases about to be removed independently of any daemon restart
+# obligation, so a GP107 draining failure still lets a retry restore them when
+# nvidia-persistenced was already inactive. A restart= record for this BDF is
+# preserved and other BDF records stay intact. Refuse alias teardown when the
+# marker cannot be rewritten.
+record_alias_recovery() {
+    [ -n "$SAVED_ALIAS_MOUNTS" ] || return 0
+    rewrite_persistence_marker alias "" "$SAVED_ALIAS_MOUNTS" "$SAVED_GPU_PINS" || {
+        echo "cannot record device alias recovery obligation at $PERSISTENCE_MARKER" >&2
+        return 1
+    }
+}
+
+# Return the stored ActiveEnterTimestamp for this BDF's restart obligation.
+# Markers belonging to another BDF are ignored by the BDF/timestamp safeguard.
+read_persistence_restart_enter() {
+    sudo sh -c 'bdf=; while IFS= read -r line; do case "$line" in bdf=*) bdf=${line#bdf=} ;; restart=*) [ "$bdf" = "$2" ] && { printf "%s\n" "${line#restart=}"; exit 0; } ;; esac; done < "$1"; exit 1' _ \
+        "$PERSISTENCE_MARKER" "$NV_RS_DEV_RELOAD_BDF" 2>/dev/null
+}
+
+read_persistence_restart_aliases() {
+    sudo sh -c 'contents=$(cat -- "$1") || exit 1; bdf=; while IFS= read -r line; do case "$line" in bdf=*) bdf=${line#bdf=} ;; alias=*) [ "$bdf" = "$2" ] && printf "%s\n" "${line#alias=}" ;; esac; done <<EOF
+$contents
+EOF
+exit 0' _ \
+        "$PERSISTENCE_MARKER" "$NV_RS_DEV_RELOAD_BDF" 2>/dev/null
+}
+
+read_persistence_gpu_pins() {
+    sudo sh -c 'contents=$(cat -- "$1") || exit 1; bdf=; while IFS= read -r line; do case "$line" in bdf=*) bdf=${line#bdf=} ;; pin=*) [ "$bdf" = "$2" ] && printf "%s\n" "${line#pin=}" ;; esac; done <<EOF
+$contents
+EOF
+exit 0' _ \
+        "$PERSISTENCE_MARKER" "$NV_RS_DEV_RELOAD_BDF" 2>/dev/null
+}
+
+# Merge alias obligations left by an earlier interrupted reload with the mounts
+# snapshotted now. A live mount keeps its current identity; an absent alias
+# keeps the recorded one so the retry restores it and still verifies mounts
+# before removing them.
+merge_saved_gpu_pin() {
+    merge_pin_alias=$1
+    merge_pin_spec=$2
+    [ -n "$merge_pin_spec" ] || return 0
+    merge_pin_list=
+    while IFS= read -r merge_existing_pin; do
+        [ -n "$merge_existing_pin" ] || continue
+        [ "${merge_existing_pin%%=*}" = "$merge_pin_alias" ] && continue
+        merge_pin_list="${merge_pin_list:+$merge_pin_list
+}$merge_existing_pin"
+    done <<EOF
+$SAVED_GPU_PINS
+EOF
+    SAVED_GPU_PINS="${merge_pin_list:+$merge_pin_list
+}$merge_pin_spec"
+}
+
+merge_pending_aliases() {
+    [ -n "$PENDING_ALIAS_MOUNTS" ] || return 0
+    while IFS= read -r pending_line; do
+        [ -n "$pending_line" ] || continue
+        case "$pending_line" in *=*) ;; *) continue ;; esac
+        pending_alias=${pending_line%%=*}
+        pending_spec=${pending_line#*=}
+        case "$pending_alias" in
+            nvidiactl|nvidia-uvm|nvidia-modeset) ;;
+            nvidia[0-9]*)
+                pending_digits=${pending_alias#nvidia}
+                case "$pending_digits" in ''|*[!0-9]*) continue ;; esac ;;
+            *) continue ;;
+        esac
+        case "$pending_spec" in *"$TAB"*) ;; *) continue ;; esac
+        pending_mount_id=${pending_spec%%"$TAB"*}
+        pending_mount_source=${pending_spec#*"$TAB"}
+        case "$pending_mount_id" in ''|*[!0-9]*) continue ;; esac
+        [ -n "$pending_mount_source" ] || continue
+        pending_gpu_pin=
+        if [ -n "$PENDING_GPU_PINS" ]; then
+            while IFS= read -r pending_pin; do
+                [ -n "$pending_pin" ] || continue
+                if [ "${pending_pin%%=*}" = "$pending_alias" ]; then
+                    pending_gpu_pin=$pending_pin
+                    break
+                fi
+            done <<EOF
+$PENDING_GPU_PINS
+EOF
+        fi
+        # Keep a live mount's current identity, but retain the pending GPU pin
+        # so a replacement that published the same alias is still compared
+        # against the original BDF, PCI identity and minor.
+        merge_saved_gpu_pin "$pending_alias" "$pending_gpu_pin"
+        case " $SAVED_ALIASES " in
+            *" $pending_alias "*) continue ;;
+        esac
+        SAVED_ALIASES="${SAVED_ALIASES:+$SAVED_ALIASES }$pending_alias"
+        SAVED_ALIAS_MOUNTS="${SAVED_ALIAS_MOUNTS:+$SAVED_ALIAS_MOUNTS
+}$pending_line"
+        ALIAS_RECOVERY=1
+        echo "restoring saved device alias /dev/$pending_alias from an interrupted reload" >&2
+    done <<EOF
+$PENDING_ALIAS_MOUNTS
+EOF
+    PENDING_ALIAS_MOUNTS=
+    PENDING_GPU_PINS=
+}
+
+# Clear only this BDF's daemon restart obligation. Pending alias records stay
+# durable until alias recovery succeeds, and other BDF records stay intact.
+clear_persistence_restart() {
+    rewrite_persistence_marker clear-restart || :
+}
+
+# Clear only the alias records for this BDF after aliases were rebound. Another
+# BDF's marker records are left intact for that GPU's retry, and a failed clear
+# leaves this BDF's alias and restart records in place for the next retry.
+clear_persistence_restart_aliases() {
+    rewrite_persistence_marker clear-aliases || {
+        echo "cannot clear completed device alias records at $PERSISTENCE_MARKER; the marker is preserved, including any restart obligation" >&2
+        return 1
+    }
+}
+
+# Reconsider a marker left by an earlier aborted reload. A pending obligation is
+# adopted only once the service is inactive and ActiveEnterTimestamp still matches
+# the recorded activation; a later start/stop changes the timestamp, so a
+# deliberate stop is still respected. Runs again once a stop job finishes so a
+# retry that saw deactivating does not lose the obligation.
+reconcile_pending_persistence_restart() {
+    if [ "$PERSISTED" -ne 0 ] || [ "$PERSIST_INHERITED" -ne 0 ]; then
+        return 0
+    fi
+    [ -e "$PERSISTENCE_MARKER" ] || [ -L "$PERSISTENCE_MARKER" ] || return 0
+    command -v systemctl >/dev/null 2>&1 || return 0
+    # Reconcile only this BDF's daemon obligation. A marker recorded for a
+    # different BDF, or an alias-only record, has no timestamp to adopt here.
+    marker_stored_enter=$(read_persistence_restart_enter) || return 0
+    [ -n "$marker_stored_enter" ] || marker_stored_enter=-
+    marker_load=$(systemctl show -p LoadState --value nvidia-persistenced 2>/dev/null) || return 0
+    case "$marker_load" in
+    loaded)
+        marker_active=$(systemctl show -p ActiveState --value nvidia-persistenced 2>/dev/null) || return 0
+        case "$marker_active" in
+        active|reloading)
+            # The service is running again: the earlier obligation is satisfied.
+            clear_persistence_restart
+            ;;
+        activating)
+            # Activation has not succeeded yet: retain the marker, while
+            # stop_persistence continues to refuse teardown during the
+            # transition.
+            ;;
+        inactive)
+            marker_enter=$(systemctl show -p ActiveEnterTimestamp --value nvidia-persistenced 2>/dev/null) || return 0
+            [ -n "$marker_enter" ] || marker_enter=-
+            if [ "$marker_stored_enter" = "$marker_enter" ]; then
+                PERSIST_INHERITED=1
+                PERSIST_ENTER=$marker_enter
+            else
+                # A later start/stop changed the service instance:
+                # respect the operator's deliberate stop.
+                clear_persistence_restart
+            fi
+            ;;
+        failed)
+            # A failed unit is not an obligation to start it.
+            clear_persistence_restart
+            ;;
+        *)
+            # deactivating or an unknown state: retain the marker
+            # without assuming a restart is still owed.
+            ;;
+        esac
+        ;;
+    masked|not-found)
+        clear_persistence_restart
+        ;;
+    *)
+        # Unknown load state: retain the marker without inheriting it.
+        ;;
+    esac
 }
 
 stop_persistence() {
@@ -513,10 +1184,18 @@ stop_persistence() {
     # Removing or masking a unit file does not stop an already active daemon.
     activity=$(systemctl show -p ActiveState --value nvidia-persistenced) || return 1
     case "$activity" in
-        inactive|failed) return 0 ;;
+        inactive)
+            reconcile_pending_persistence_restart
+            return 0 ;;
+        failed) return 0 ;;
         active) [ "$load_state" = loaded ] || return 1 ;;
         *) return 1 ;;
     esac
+    active_enter=$(systemctl show -p ActiveEnterTimestamp --value nvidia-persistenced) || return 1
+    [ -n "$active_enter" ] || active_enter=-
+    # The obligation must be durable before any teardown can strand the daemon.
+    record_persistence_restart "$active_enter" || return 1
+    PERSIST_ENTER=$active_enter
     # A timed-out stop job may still be running. Never race it with teardown or restart.
     if ! sudo timeout --kill-after=5s 30s systemctl stop nvidia-persistenced; then
         echo "nvidia-persistenced was active before reload. A retry cannot recover that state." >&2
@@ -540,6 +1219,20 @@ restore_persistence() {
         echo "nvidia_rs is not live; not restarting nvidia-persistenced" >&2
         return 1
     fi
+    # An operator can recover and then deliberately stop the daemon while this
+    # run is in progress. Recheck the activation instance that authorized the
+    # restart obligation before requesting the final start.
+    if current_enter=$(systemctl show -p ActiveEnterTimestamp --value nvidia-persistenced 2>/dev/null); then
+        [ -n "$current_enter" ] || current_enter=-
+        if [ "$current_enter" != "$PERSIST_ENTER" ]; then
+            echo "nvidia-persistenced activation changed; respecting the current service state" >&2
+            clear_persistence_restart
+            return 0
+        fi
+    else
+        echo "cannot verify nvidia-persistenced activation state; not restarting it" >&2
+        return 1
+    fi
     # Bound the client wait. A timed-out systemd job may still be active;
     # fail closed without probing GPU nodes or retrying the start.
     sudo timeout --kill-after=5s 30s systemctl start nvidia-persistenced 2>/dev/null
@@ -553,16 +1246,133 @@ restore_persistence() {
         echo "failed to restore nvidia-persistenced" >&2
         return 1
     fi
+    clear_persistence_restart
+}
+
+# The failed prepare_remove write and the kernel's quarantine line are not ordered:
+# poll the journal for a bounded time before choosing the recovery text.
+prepare_remove_quarantined() {
+    attempt=0
+    while [ "$attempt" -lt 5 ]; do
+        if sudo journalctl -k --no-pager --since "$STAMP" 2>/dev/null |
+            grep -q 'nvidia_rs: GP107 runtime quarantined'; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        [ "$attempt" -lt 5 ] && sleep 1
+    done
+    return 1
+}
+
+report_draining_gpu() {
+    case "${1:-}" in
+        quarantined)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime is quarantined; reboot required before reuse or unload." >&2
+            ;;
+        unknown)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF runtime state is unknown: prepare_remove failed without a quarantine line in the journal; reboot if the runtime is quarantined, otherwise clear the blocker and retry reload." >&2
+            ;;
+        *)
+            echo "GP107 $NV_RS_DEV_RELOAD_BDF may still be draining. Clear the reported blocker and retry reload to detach and rebind the GPU." >&2
+            ;;
+    esac
+    if [ "$PERSISTED" -ne 0 ] || [ "$PERSIST_INHERITED" -ne 0 ]; then
+        echo "Restore nvidia-persistenced after the driver and device nodes are usable again." >&2
+    fi
+}
+
+report_reload_recovery() {
+    alias_state=$1
+    pending=${2:-}
+    if [ -n "$pending" ]; then
+        echo "Confirm removal of $pending has finished before using the saved recovery settings." >&2
+    fi
+    if [ "$RELOAD_MODESET" -ne 0 ] && { [ -n "$pending" ] || [ ! -e /sys/module/nvidia_rs_modeset ]; }; then
+        echo "Use modeset and DRM companion images that match the still-loaded core." >&2
+        printf 'Saved modeset arguments%s\n' "$MODESET_ARGS" >&2
+        alias_state=display-removed
+    fi
+    if [ "$RELOAD_DRM" -ne 0 ] && { [ -n "$pending" ] || [ ! -e /sys/module/nvidia_rs_drm ]; }; then
+        if [ "$alias_state" != display-removed ]; then
+            echo "Use DRM companion images that match the still-loaded core." >&2
+        fi
+        echo "Restore any missing modeset companion before DRM." >&2
+        printf 'Saved DRM arguments%s\n' "$DRM_ARGS" >&2
+    fi
+    restore_scope_aliases "$alias_state"
+    if [ "$GP107_PREPARED" -ne 0 ]; then
+        report_draining_gpu
+    elif [ "$PERSISTED" -ne 0 ] || [ "$PERSIST_INHERITED" -ne 0 ]; then
+        echo "Restore nvidia-persistenced after verifying the GPU binding, display modules and device nodes." >&2
+    fi
+}
+
+restart_old_persistence() {
+    if [ "$GP107_PREPARED" -ne 0 ]; then
+        report_draining_gpu
+    else
+        # Not draining: restart through the guarded restore_persistence path.
+        restore_persistence || :
+    fi
 }
 
 PERSISTED=0
+PERSIST_INHERITED=0
+PERSIST_ENTER=
+GP107_PREPARED=0
 SAVED_ALIASES=
+SAVED_ALIAS_MOUNTS=
+SAVED_GPU_PINS=
+ALIAS_RECOVERY=0
+PENDING_ALIAS_MOUNTS=
+PENDING_GPU_PINS=
+TAB=$(printf '\t')
 REMOVED_BRIDGES=
+if [ -e "$PERSISTENCE_MARKER" ] || [ -L "$PERSISTENCE_MARKER" ]; then
+    PENDING_ALIAS_MOUNTS=$(read_persistence_restart_aliases) || {
+        echo "cannot read retained device alias records at $PERSISTENCE_MARKER; no reload attempted" >&2
+        exit 1
+    }
+    PENDING_GPU_PINS=$(read_persistence_gpu_pins) || {
+        echo "cannot read retained GPU identity records at $PERSISTENCE_MARKER; no reload attempted" >&2
+        exit 1
+    }
+fi
+# Replaying another BDF's alias obligation against a replacement module that
+# targets a different GPU could publish that GPU and clear the saved record.
+if [ -n "$PENDING_ALIAS_MOUNTS" ] && [ "$EFFECTIVE_PCI_TARGET" != "$NV_RS_DEV_RELOAD_BDF" ]; then
+    echo "refusing: saved device alias obligations for $NV_RS_DEV_RELOAD_BDF require effective pci_target=$NV_RS_DEV_RELOAD_BDF, not $EFFECTIVE_PCI_TARGET" >&2
+    exit 1
+fi
+reconcile_pending_persistence_restart
 if [ -e /sys/module/nvidia_rs ]; then
-    SAVED_ALIASES=$(sudo bash tools/bind_dev_nodes.sh --list-bound) || {
+    BOUND_SNAPSHOT=$(sudo bash tools/bind_dev_nodes.sh --list-bound --mount-identity --gpu-pin) || {
         echo "cannot snapshot device aliases; no reload attempted" >&2
         exit 1
     }
+    while IFS=$TAB read -r alias mount_id mount_source gpu_pin; do
+        [ -n "$alias" ] || continue
+        if [ -z "$mount_id" ] || [ -z "$mount_source" ]; then
+            echo "cannot snapshot device aliases; no reload attempted" >&2
+            exit 1
+        fi
+        SAVED_ALIASES="${SAVED_ALIASES:+$SAVED_ALIASES }$alias"
+        SAVED_ALIAS_MOUNTS="${SAVED_ALIAS_MOUNTS:+$SAVED_ALIAS_MOUNTS
+}$alias=$mount_id$TAB$mount_source"
+        if [ -n "${gpu_pin:-}" ]; then
+            valid_saved_gpu_pin "$gpu_pin" || {
+                echo "cannot snapshot GPU identity for /dev/$alias; no reload attempted" >&2
+                exit 1
+            }
+            SAVED_GPU_PINS="${SAVED_GPU_PINS:+$SAVED_GPU_PINS
+}$gpu_pin"
+        fi
+    done <<EOF
+$BOUND_SNAPSHOT
+EOF
+    merge_pending_aliases
+    validate_saved_gpu_identity || exit 1
+    validate_saved_gpu_pin_targets || exit 1
     stop_persistence || {
         echo "cannot safely stop nvidia-persistenced; aborting before device teardown" >&2
         exit 1
@@ -575,14 +1385,45 @@ if [ -e /sys/module/nvidia_rs ]; then
         restore_persistence || :
         exit 1
     fi
+    if ! selected_binding_matches; then
+        echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
+        restart_old_persistence
+        exit 1
+    fi
+    prepare="$selected_device/prepare_remove"
+    if [ "$initial_binding" != unbound ] && [ -e "$prepare" ]; then
+        if ! printf '1\n' | timeout --kill-after=5s 30s sudo tee "$prepare" >/dev/null 8>&- 9<&-; then
+            echo "prepare_remove could not confirm GP107 retirement; aborting before alias or PCI unbind." >&2
+            if prepare_remove_quarantined; then
+                report_draining_gpu quarantined
+            else
+                report_draining_gpu unknown
+            fi
+            exit 1
+        fi
+        GP107_PREPARED=1
+    fi
+    # Record the removed-alias obligation before teardown so a GP107 draining
+    # failure keeps the recovery set even when no daemon restart was recorded.
+    if ! record_alias_recovery; then
+        if [ "$GP107_PREPARED" -ne 0 ]; then
+            report_draining_gpu
+        else
+            restart_old_persistence
+        fi
+        exit 1
+    fi
     # The standard-path aliases keep the old inodes across a reload; drop them now and rebind after insmod.
     if ! apply_saved_aliases --unbind; then
         echo "failed to unbind /dev/nvidia* node aliases; aborting reload" >&2
+        if [ "$GP107_PREPARED" -ne 0 ]; then
+            report_reload_recovery manual
+            exit 1
+        fi
         if [ -n "$SAVED_ALIASES" ]; then
             apply_saved_aliases --bind || echo "failed to restore saved aliases after unbind failure" >&2
         fi
-        # No module teardown has started; restore the original service intent.
-        restore_persistence || :
+        restart_old_persistence
         exit 1
     fi
     REPORT_REMOVED_BRIDGES_ON_EXIT=1
@@ -591,10 +1432,17 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_wait "$b" || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             # A user of the bridge (e.g. a stock nvidia-uvm/nvidia-modeset) keeps it loaded.
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual "$b"
+                exit 1
+            fi
             restore_removed_bridges
+            if [ "$GP107_PREPARED" -ne 0 ]; then
+                report_reload_recovery manual
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
         REMOVED_BRIDGES="$REMOVED_BRIDGES $b"
@@ -604,10 +1452,17 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_wait nvidia_rs_drm || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
             # A timed-out worker may still unregister devices; do not race it.
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual nvidia_rs_drm
+                exit 1
+            fi
             restore_removed_bridges
+            if [ "$GP107_PREPARED" -ne 0 ]; then
+                report_reload_recovery manual
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
@@ -615,7 +1470,10 @@ if [ -e /sys/module/nvidia_rs ]; then
         rmmod_rc=0
         rmmod_wait nvidia_rs_modeset || rmmod_rc=$?
         if [ "$rmmod_rc" -ne 0 ]; then
-            [ "$rmmod_rc" -ne 124 ] || exit 1
+            if [ "$rmmod_rc" -eq 124 ]; then
+                report_reload_recovery manual nvidia_rs_modeset
+                exit 1
+            fi
             if [ "$RELOAD_DRM" -ne 0 ] && [ -e /sys/module/nvidia_rs_modeset ]; then
                 if [ -z "$DRM_OLD_SNAP" ]; then
                     echo "nvidia_rs_drm was unloaded and no module file matches the loaded build; load it again by hand" >&2
@@ -625,30 +1483,47 @@ if [ -e /sys/module/nvidia_rs ]; then
                 fi
             fi
             restore_removed_bridges
+            if [ "$GP107_PREPARED" -ne 0 ]; then
+                report_reload_recovery manual
+                exit 1
+            fi
             [ -z "$SAVED_ALIASES" ] || apply_saved_aliases --bind
-            restore_persistence || :
+            restart_old_persistence
             exit 1
         fi
     fi
     stop_if_shared "unbind, rmmod or insmod"
-    d=/sys/bus/pci/drivers/nvidia_rs/$NV_RS_DEV_RELOAD_BDF
-    if [ -e "$d" ]; then
-        ( echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
+    # The selected device's own binding must not be replaced while the display
+    # modules are being removed.
+    if ! selected_binding_matches; then
+        echo "refusing: PCI binding changed for $NV_RS_DEV_RELOAD_BDF" >&2
+        report_reload_recovery still-bound
+        exit 1
+    fi
+    if [ "$initial_binding" != unbound ]; then
+        ( printf '%s\n' "$NV_RS_DEV_RELOAD_BDF" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null ) 8>&- 9<&- &
         UNBIND=$!
         i=0
         while kill -0 "$UNBIND" 2>/dev/null && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done
         if kill -0 "$UNBIND" 2>/dev/null; then
-            echo "unbind of ${d##*/} has not returned after 60 s; not attempting rmmod or insmod."
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF has not returned after 60 s; not attempting rmmod or insmod."
+            echo "Before retrying, confirm the outstanding PCI unbind has finished." >&2
+            report_reload_recovery manual
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
-        if ! wait "$UNBIND" || [ -e "$d" ]; then
-            echo "unbind of ${d##*/} failed; not attempting rmmod or insmod." >&2
+        if ! wait "$UNBIND" || [ -e "$selected_device" ]; then
+            echo "unbind of $NV_RS_DEV_RELOAD_BDF failed; not attempting rmmod or insmod." >&2
+            report_reload_recovery manual
             sudo journalctl -k --no-pager --since "$STAMP" | tail -20
             exit 1
         fi
     fi
     stop_if_shared "rmmod or insmod"
+    if ! check_binding_scope ""; then
+        report_reload_recovery detached
+        exit 1
+    fi
     rmmod_rc=0
     rmmod_wait nvidia_rs || rmmod_rc=$?
     if [ "$rmmod_rc" -ne 0 ]; then
@@ -659,8 +1534,21 @@ if [ -e /sys/module/nvidia_rs ]; then
         exit 1
     fi
 fi
+# A retry with the core already unloaded still restores aliases recorded by the
+# interrupted reload before the replacement core is loaded.
+merge_pending_aliases
+validate_saved_gpu_identity || exit 1
 
+# A retry that saw a stop job finish after the module-loaded preflight (or with
+# no loaded core) still has to adopt its pending obligation before replacement.
+reconcile_pending_persistence_restart
 sudo insmod "$KO_SNAP" "$@" || { echo "insmod failed"; sudo journalctl -k --no-pager --since "$STAMP" | tail -30; exit 1; }
+# A stop recorded by an earlier aborted reload is restored only after this run
+# actually reloads the core; a new GP107 draining failure still leaves it for later.
+if [ "$PERSIST_INHERITED" -ne 0 ]; then
+    PERSISTED=1
+    PERSIST_INHERITED=0
+fi
 # Once the replacement core is loaded, every later exit restores the original
 # persistence-service intent, even if display, alias or health checks fail.
 RESTORE_PERSIST_ON_EXIT=1
@@ -690,7 +1578,7 @@ if ! sudo udevadm settle; then
 fi
 # Restore requested aliases before reporting a settle failure.
 if [ -n "$SAVED_ALIASES" ]; then
-    apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases" >&2; exit 1; }
+    apply_saved_aliases --bind || { echo "failed to rebind /dev/nvidia* node aliases or clear their completed recovery record" >&2; exit 1; }
 fi
 sudo journalctl -k --no-pager --since "$STAMP" -g 'nvidia_rs' | grep -v 'TRACE' | tail -40
 if [ -e /dev/nvidia-modeset ]; then

@@ -115,7 +115,7 @@ nvdriver_lock_udev() {
 }
 
 nvdriver_finish_udev() {
-  local action="$1" current displaced
+  local action="$1" current displaced prior
   [ -n "${NVDRIVER_UDEV_BACKUP:-}" ] || return 0
   if [ "$action" = rollback ]; then
     # The staged inode remains linked in the private directory. It lets
@@ -152,22 +152,44 @@ nvdriver_finish_udev() {
       # entry even if another writer already recreated the live name.
       sudo ln -P -T -- "$displaced" "$NVDRIVER_UDEV_RULES" ||
         echo "WARN: could not restore displaced policy; recover it from $displaced" >&2
-      sudo udevadm control --reload-rules || true
-      echo "ABORT: displaced policy was not ours; retained $NVDRIVER_UDEV_BACKUP" >&2
+      if ! sudo udevadm control --reload-rules; then
+        echo "ABORT: restored policy reload failed; retained $NVDRIVER_UDEV_BACKUP; verify daemon adoption before removing it." >&2
+      else
+        echo "ABORT: displaced policy was not ours; retained $NVDRIVER_UDEV_BACKUP" >&2
+      fi
       return 1
     fi
     if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
-      sudo ln -P -T -- "$NVDRIVER_UDEV_BACKUP/publication-prior" "$NVDRIVER_UDEV_RULES" || {
+      prior="$NVDRIVER_UDEV_BACKUP/publication-prior"
+      if sudo test -L "$prior" || ! sudo test -f "$prior"; then
+        echo "ABORT: prior policy entry is not a regular file; retained $NVDRIVER_UDEV_BACKUP" >&2
+        return 1
+      fi
+      # A retry after a failed reload sees the live name already linked to
+      # the prior entry. Skip relinking only for that verified entry so the
+      # reload can proceed; unrelated replacements still fail the link.
+      if sudo test "$prior" -ef "$NVDRIVER_UDEV_RULES" &&
+         ! sudo test -L "$NVDRIVER_UDEV_RULES"; then
+        :
+      elif ! sudo ln -P -T -- "$prior" "$NVDRIVER_UDEV_RULES"; then
         echo "ABORT: live policy recreated during rollback; retained $NVDRIVER_UDEV_BACKUP" >&2
         return 1
-      }
-      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_BACKUP/publication-prior" || return 1
+      fi
     elif sudo test -e "$NVDRIVER_UDEV_RULES" || sudo test -L "$NVDRIVER_UDEV_RULES"; then
       echo "ABORT: live policy recreated during rollback; retained $NVDRIVER_UDEV_BACKUP" >&2
       return 1
     fi
+    # Disk state alone is not adoption: udev keeps its in-memory ruleset
+    # until this reload succeeds. Retain every backup entry on failure so
+    # the operator can verify adoption and recover without guessing.
+    if ! sudo udevadm control --reload-rules; then
+      echo "ABORT: restored policy reload failed; retained $NVDRIVER_UDEV_BACKUP; verify daemon adoption before removing it." >&2
+      return 1
+    fi
+    if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
+      sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_BACKUP/publication-prior" || return 1
+    fi
     sudo rm -- "$displaced" || return 1
-    sudo udevadm control --reload-rules || echo "WARN: restored policy reload failed; verify daemon adoption." >&2
   elif [ "$action" = commit ]; then
     if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
       sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_BACKUP/publication-prior" || return 1
@@ -184,6 +206,7 @@ nvdriver_finish_udev() {
 # before publication. Keep all evidence if the live name is occupied.
 nvdriver_restore_unpublished() {
   local prior="$NVDRIVER_UDEV_BACKUP/publication-prior"
+  local reload_ok=1
   if sudo test -e "$prior" || sudo test -L "$prior"; then
     if sudo test "$prior" -ef "$NVDRIVER_UDEV_RULES" &&
        ! sudo test -L "$prior" && ! sudo test -L "$NVDRIVER_UDEV_RULES"; then
@@ -191,10 +214,15 @@ nvdriver_restore_unpublished() {
     elif ! sudo ln -P -T -- "$prior" "$NVDRIVER_UDEV_RULES"; then
       echo "WARN: cannot restore displaced policy without overwriting; recover from $prior" >&2
     fi
-    sudo udevadm control --reload-rules || true
+    if ! sudo udevadm control --reload-rules; then
+      reload_ok=0
+      echo "ABORT: restored policy reload failed; retained $NVDRIVER_UDEV_BACKUP; verify daemon adoption before removing it." >&2
+    fi
   fi
   echo "ABORT: policy publication incomplete; retained $NVDRIVER_UDEV_BACKUP" >&2
-  NVDRIVER_UDEV_BACKUP=
+  if [ "$reload_ok" = 1 ]; then
+    NVDRIVER_UDEV_BACKUP=
+  fi
 }
 
 nvdriver_configure_udev() {
@@ -251,11 +279,9 @@ nvdriver_configure_udev() {
   fi
   NVDRIVER_UDEV_PUBLISHED=1
   if ! sudo udevadm control --reload-rules; then
-    if [ "$aliases" = "0" ]; then
-      nvdriver_finish_udev rollback || echo "ABORT: rollback failed; inspect retained $backup" >&2
-      return 1
-    fi
-    echo "WARN: udev rule reload failed; verify device permissions." >&2
+    echo "ABORT: udev rule reload failed; restoring prior policy." >&2
+    nvdriver_finish_udev rollback || echo "ABORT: rollback failed; inspect retained $backup" >&2
+    return 1
   fi
   if [ "$retain" != retain ]; then
     nvdriver_finish_udev commit || return 1

@@ -509,7 +509,7 @@ class DualGpuParityTests(unittest.TestCase):
 
     def test_reload_and_parity_run_share_one_lock(self) -> None:
         reload = (ROOT / "tools/dev_reload.sh").read_text()
-        self.assertIn(f"\nLOCK_FILE={dual_gpu_parity.HOST_LOCK}\n", reload)
+        self.assertIn(f'\nLOCK_FILE="{dual_gpu_parity.HOST_LOCK}"\n', reload)
         self.assertEqual(dual_gpu_parity.HOST_LOCK, gpu_binding.HOST_LOCK)
 
     def test_only_the_default_pair_writes_the_tracked_report(self) -> None:

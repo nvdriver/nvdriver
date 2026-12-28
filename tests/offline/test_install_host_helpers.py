@@ -12,7 +12,7 @@ HELPER = ROOT / "tools/install_host_helpers.sh"
 
 
 class InstallHostPolicyTest(unittest.TestCase):
-    def run_policy(self, code, *args):
+    def run_policy_process(self, code, *args):
         # Mock privileged actions in-process. No real sudo/mount/unmount calls.
         setup = '''
 set -eu
@@ -28,11 +28,17 @@ stat() {
     "${TEST_PYTHON:?}" -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}")' "$4"
 }
 '''
-        result = subprocess.run(
+        return subprocess.run(
             ["bash", "-c", setup + code, "test", str(HELPER), *map(str, args)],
-            check=True, text=True, capture_output=True,
+            text=True, capture_output=True,
             env={**os.environ, "TEST_PYTHON": sys.executable},
         )
+
+    def run_policy(self, code, *args):
+        result = self.run_policy_process(code, *args)
+        if result.returncode != 0:
+            raise subprocess.CalledProcessError(
+                result.returncode, result.args, result.stdout, result.stderr)
         return result.stdout.splitlines()
 
     def test_char_alias_default_only_changes_for_coexistence(self):
@@ -103,6 +109,179 @@ stat() {
             good+='if nvdriver_configure_udev 0 "$1"; then echo accepted; else echo refused; fi'
             self.assertEqual(self.run_policy(good,rules),['accepted'])
             self.assertNotIn('SYMLINK+=',rules.read_text())
+
+    def test_rollback_reload_failure_preserves_prior_and_backup(self):
+        for existed in (False, True):
+            with self.subTest(existed=existed), tempfile.TemporaryDirectory() as t:
+                rules = Path(t) / "rules"
+                if existed:
+                    rules.write_text("prior policy\n")
+                code = """reload_fails=0
+sudo() {
+    if [ "$1" = udevadm ]; then
+        [ "$reload_fails" != 1 ] || return 1
+        return 0
+    fi
+    command "$@"
+}
+nvdriver_configure_udev 0 "$1" retain
+reload_fails=1
+if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
+if [ -e "$1" ]; then cat "$1"; fi
+"""
+                result = self.run_policy_process(code, rules)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                expected = ["refused"] + (["prior policy"] if existed else [])
+                self.assertEqual(result.stdout.splitlines(), expected)
+                self.assertIn("ABORT: restored policy reload failed", result.stderr)
+                self.assertIn("verify daemon adoption", result.stderr)
+                backup = next(Path(t).glob(".nvdriver-policy.*"))
+                self.assertTrue((backup / "next").is_file())
+                self.assertTrue((backup / "displaced").is_file())
+                if existed:
+                    self.assertEqual((backup / "prior").read_text(), "prior policy\n")
+                    self.assertEqual(
+                        (backup / "publication-prior").read_text(),
+                        "prior policy\n",
+                    )
+                    self.assertEqual(rules.read_text(), "prior policy\n")
+                else:
+                    self.assertFalse(rules.exists())
+
+    def test_rollback_retry_after_reload_failure_skips_verified_prior_link(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules = Path(t) / "rules"
+            rules.write_text("prior policy\n")
+            log = Path(t) / "log"
+            code = """rules="$1"
+log="$2"
+reload_fails=0
+sudo() {
+    if [ "$1" = udevadm ]; then
+        printf 'reload fail=%s\\n' "$reload_fails" >> "$log"
+        [ "$reload_fails" = 0 ] || return 1
+        return 0
+    fi
+    if [ "$1" = ln ]; then printf 'ln %s\\n' "$*" >> "$log"; fi
+    command "$@"
+}
+nvdriver_configure_udev 0 "$rules" retain
+reload_fails=1
+if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
+reload_fails=0
+if nvdriver_finish_udev rollback; then echo retried; else echo retry-refused; fi
+cat "$rules"
+"""
+            result = self.run_policy_process(code, rules, log)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                result.stdout.splitlines(), ["refused", "retried", "prior policy"]
+            )
+            self.assertIn("ABORT: restored policy reload failed", result.stderr)
+            self.assertNotIn("live policy recreated during rollback", result.stderr)
+            self.assertEqual(list(Path(t).glob(".nvdriver-policy.*")), [])
+            lines = log.read_text().splitlines()
+            self.assertEqual(sum(line.startswith("ln ") for line in lines), 2)
+            self.assertEqual(sum(line.startswith("reload ") for line in lines), 3)
+
+    def test_rollback_retry_rejects_unrelated_live_replacement(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules = Path(t) / "rules"
+            rules.write_text("prior policy\n")
+            log = Path(t) / "log"
+            code = """rules="$1"
+log="$2"
+reload_fails=0
+sudo() {
+    if [ "$1" = udevadm ]; then
+        printf 'reload fail=%s\\n' "$reload_fails" >> "$log"
+        [ "$reload_fails" = 0 ] || return 1
+        return 0
+    fi
+    command "$@"
+}
+nvdriver_configure_udev 0 "$rules" retain
+reload_fails=1
+nvdriver_finish_udev rollback || true
+command rm -f -- "$rules"
+printf 'external replacement\\n' > "$rules"
+reload_fails=0
+if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
+cat "$rules"
+"""
+            result = self.run_policy_process(code, rules, log)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["refused", "external replacement"])
+            self.assertIn("live policy recreated during rollback", result.stderr)
+            self.assertEqual(rules.read_text(), "external replacement\n")
+            backups = list(Path(t).glob(".nvdriver-policy.*"))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual((backups[0] / "prior").read_text(), "prior policy\n")
+            self.assertEqual(
+                (backups[0] / "publication-prior").read_text(), "prior policy\n"
+            )
+            reloads = [line for line in log.read_text().splitlines()
+                       if line.startswith("reload ")]
+            self.assertEqual(len(reloads), 2)
+
+    def test_restore_unpublished_retry_skips_verified_prior_link(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules = Path(t) / "rules"
+            rules.write_text("prior policy\n")
+            log = Path(t) / "log"
+            code = """rules="$1"
+log="$2"
+reload_fails=1
+ln_next_fails=1
+sudo() {
+    if [ "$1" = udevadm ]; then
+        printf 'reload fail=%s\\n' "$reload_fails" >> "$log"
+        [ "$reload_fails" = 0 ] || return 1
+        return 0
+    fi
+    if [ "$1" = ln ]; then
+        printf 'ln %s\\n' "$*" >> "$log"
+        if [ "$ln_next_fails" = 1 ] && [[ "$*" == *"/next "* ]]; then
+            ln_next_fails=0
+            return 1
+        fi
+    fi
+    command "$@"
+}
+if nvdriver_configure_udev 0 "$rules" retain; then echo accepted; else echo refused; fi
+reload_fails=0
+if nvdriver_finish_udev rollback; then echo retried; else echo retry-refused; fi
+cat "$rules"
+"""
+            result = self.run_policy_process(code, rules, log)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["refused", "retry-refused", "prior policy"])
+            self.assertIn("ABORT: restored policy reload failed", result.stderr)
+            self.assertNotIn("cannot restore displaced policy", result.stderr)
+            self.assertEqual(rules.read_text(), "prior policy\n")
+            lines = log.read_text().splitlines()
+            self.assertEqual(sum(line.startswith("ln ") for line in lines), 2)
+            self.assertEqual(sum(line.startswith("reload ") for line in lines), 2)
+
+    def test_alias_policy_reload_failure_restores_prior_and_preserves_backup(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules = Path(t) / "rules"
+            rules.write_text("prior policy\n")
+            code = """sudo() {
+    if [ "$1" = udevadm ]; then return 1; fi
+    command "$@"
+}
+if nvdriver_configure_udev 1 "$1"; then echo accepted; else echo refused; fi
+cat "$1"
+"""
+            result = self.run_policy_process(code, rules)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), ["refused", "prior policy"])
+            self.assertIn("ABORT: udev rule reload failed", result.stderr)
+            self.assertIn("ABORT: restored policy reload failed", result.stderr)
+            backup = next(Path(t).glob(".nvdriver-policy.*"))
+            self.assertEqual((backup / "prior").read_text(), "prior policy\n")
+            self.assertTrue((backup / "next").is_file())
 
     def test_admin_symlink_policy_never_replaced(self):
         with tempfile.TemporaryDirectory() as t:

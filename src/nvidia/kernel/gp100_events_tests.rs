@@ -11,6 +11,8 @@ unsafe extern "C" {
     fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
     fn fixture_gp102_irq_prepare_masks(enable: bool);
     fn fixture_gp102_irq_counts(prepares: *mut u32, arms: *mut u32, closes: *mut u32);
+    fn fixture_gp102_irq_callback_counts(unmasks: *mut u32, masks: *mut u32);
+    fn fixture_gp102_irq_close_lost_count() -> u32;
     fn fixture_gp102_irq_last_ctx() -> *mut c_void;
     fn fixture_registry_msi_options(enable: u32, global: *const i8, per_device: *const i8);
     fn fixture_gp102_engine_events_set(rc: i32);
@@ -63,7 +65,7 @@ impl TestFixture {
 
 impl Drop for TestFixture {
     fn drop(&mut self) {
-        stop(self.pci);
+        stop(self.pci, false);
         reset_all_slots();
         crate::rmapi_node::test_locks::TRYLOCK_BUSY.set(false);
         crate::rmapi_node::test_locks::TRYLOCK_BUSY_COUNT.set(0);
@@ -183,7 +185,7 @@ fn foreign_only_stall_does_not_exhaust_engine_budget() {
         fixture_gp102_engine_events_counts(&mut posts, &mut last_mask, &mut later);
     }
     assert_eq!((posts, last_mask, later), (1, 1 << ns::SLOT_GR0, 0));
-    stop(f.pci);
+    stop(f.pci, false);
 }
 
 static HOOK_CTX: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
@@ -196,7 +198,7 @@ extern "C" fn stop_start_between_swap_and_restore() {
     // SAFETY: The test set `HOOK_CTX` to the live fixture entry before arming the hook.
     let e = unsafe { &*HOOK_CTX.load(Ordering::Acquire).cast::<Entry>() };
     let pci = e.pci();
-    stop(pci);
+    stop(pci, false);
     // Single-threaded fixture configuration for the new activation.
     nv_rs_test_pci_gpu_id_set(HOOK_NEW_GPU.load(Ordering::Acquire));
     start(pci);
@@ -225,7 +227,7 @@ fn retry_drops_word_across_generation_change() {
         // A complete stop/start with a new GPU and word lands before `retry` reacquires
         // the lock to account the post.
         let pci = f.pci;
-        stop(pci);
+        stop(pci, false);
         nv_rs_test_pci_gpu_id_set(22);
         start(pci);
         let _lock = EventsLock::acquire();
@@ -249,7 +251,7 @@ fn retry_drops_word_across_generation_change() {
     let mut next = (0u32, 0u32);
     retry(&mut |gpu, mask| next = (gpu, mask));
     assert_eq!(next, (22, 0x2));
-    stop(f.pci);
+    stop(f.pci, false);
 }
 
 #[test]
@@ -306,7 +308,7 @@ fn post_failure_drops_old_word_across_stop_and_start() {
         got = (gpu, mask);
     });
     assert_eq!(got, (22, 0x2));
-    stop(f.pci);
+    stop(f.pci, false);
 }
 
 fn start_note() -> u32 {
@@ -316,6 +318,38 @@ fn start_note() -> u32 {
         .map(|(_, value)| value)
         .last()
         .unwrap_or(u32::MAX)
+}
+
+#[test]
+fn abandoned_stop_releases_gp100_events_without_touching_bar0() {
+    let f = TestFixture::new(37, mode::NONSTALL | mode::GR_STALL);
+    program_valid_ptop(f.pci);
+    start(f.pci);
+    assert!(find(f.pci).is_some(), "start claims the GP100 event slot");
+    // SAFETY: single-threaded fixture; reset the log so only stop's accesses are observed.
+    unsafe { fixture_access_reset() };
+    stop(f.pci, true);
+    assert!(find(f.pci).is_none(), "abandoned stop releases the slot");
+    assert!(
+        access_log().is_empty(),
+        "abandoned stop must not read or write BAR0: {:?}",
+        access_log()
+    );
+    let mut unmasks = 0;
+    let mut masks = 0;
+    let mut prepares = 0;
+    let mut arms = 0;
+    let mut closes = 0;
+    // SAFETY: host fixture counters for the mocked interrupt.
+    unsafe {
+        fixture_gp102_irq_callback_counts(&mut unmasks, &mut masks);
+        fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes);
+    }
+    assert_eq!((prepares, arms, closes), (1, 1, 0));
+    assert_eq!((unmasks, masks), (1, 0));
+    // SAFETY: host fixture counter for the lost-device close path.
+    assert_eq!(unsafe { fixture_gp102_irq_close_lost_count() }, 1);
+    drop(f);
 }
 
 #[test]

@@ -70,6 +70,8 @@ pub(crate) unsafe fn request_cstr(
     let mut data = core::ptr::null();
     let mut size = 0usize;
     let mut handle = core::ptr::null_mut();
+    // SAFETY: `pci` and `name` meet the contract documented on this function;
+    // `data`, `size` and `handle` are valid stack out-pointers for the call.
     let error = unsafe { nv_rs_firmware_request(pci, name, &mut data, &mut size, &mut handle) };
     if let (0, Some(handle), Some(data)) =
         (error, NonNull::new(handle), NonNull::new(data.cast_mut()))
@@ -79,6 +81,8 @@ pub(crate) unsafe fn request_cstr(
     // Whatever the loader handed back on a failure is released, also with an
     // errno (the C loader sets no handle then; the GA10x path always did this).
     if !handle.is_null() {
+        // SAFETY: the loader returned this non-null handle for this request and
+        // no owner took it, so releasing it exactly once is valid.
         unsafe { nv_rs_firmware_release(handle) };
     }
     Err(if error != 0 {
@@ -104,9 +108,15 @@ pub(crate) unsafe fn request_bytes(
     let mut buf = core::mem::MaybeUninit::<[u8; 96]>::uninit();
     let dst = buf.as_mut_ptr().cast::<u8>();
     for (i, &b) in raw.iter().enumerate() {
+        // SAFETY: `buf` has 96 bytes and `raw.len() < 96`; `i` is in bounds and
+        // the place is initialized by this write.
         unsafe { core::ptr::write_volatile(dst.add(i), b) };
     }
+    // SAFETY: the NUL terminator is written at `raw.len()`, still below the
+    // 96-byte buffer's end, completing the initialized C string.
     unsafe { core::ptr::write_volatile(dst.add(raw.len()), 0) };
+    // SAFETY: the buffer now holds the NUL-terminated copy of `raw` and meets
+    // `request_cstr`'s caller contract.
     unsafe { request_cstr(pci, dst.cast_const()) }
 }
 

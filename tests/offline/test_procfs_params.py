@@ -130,8 +130,9 @@ class ProcfsParams(unittest.TestCase):
             self.skipTest("bash or /dev/null char device not available")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            for name in ("dev", "sys/module/nvidia_rs", "proc/driver/nvidia", "bin"):
+            for name in ("dev", "sys/module/nvidia_rs", "proc/driver/nvidia", "proc/self", "bin"):
                 (root / name).mkdir(parents=True)
+            (root / "proc/self/mountinfo").write_text("")
             (root / "dev/nvidia-rs-rmapi-ctl").write_text("")
             (root / "dev/nvidia-rs-rmapi-gpu0").write_text("")
             (root / "dev/nvidia-rs-uvm").write_text("")
@@ -145,14 +146,14 @@ class ProcfsParams(unittest.TestCase):
             # Rewrite fixed host paths in one pass so temporary roots containing /proc/ or /sys/ are safe.
             source = BIND_HOST_PATHS.sub(lambda m: f"{root}{m.group(0)}", source)
             # Regular files stand in for char devices so pre-existing non-symlink nodes are exercised.
-            source = source.replace(" -c ", " -f ")
+            source = source.replace("[ ! -c ", "[ ! -f ").replace("[ -c ", "[ -f ")
             script = root / "bind_dev_nodes.sh"
             script.write_text(source, encoding="utf-8")
             log = root / "commands.log"
             for name in ("mknod", "chmod", "chown", "mountpoint", "mount", "umount", "rm", "mkdir", "touch"):
                 cmd = root / "bin" / name
                 if name == "mountpoint":
-                    status = 1
+                    status = 32
                 elif name == "chown":
                     status = chown_status
                 else:
@@ -160,7 +161,9 @@ class ProcfsParams(unittest.TestCase):
                 cmd.write_text(
                     '#!/bin/sh\n'
                     'printf "%s\\n" "${0##*/} $*" >> "$NODE_COMMAND_LOG"\n'
-                    f'exit {status}\n',
+                    + (f'if [ "${{0##*/}}" = mount ]; then printf "100 1 0:1 /node %s rw - tmpfs tmpfs rw\\n" "$3" > "{root}/proc/self/mountinfo"; fi\n'
+                       if name == "mount" else '')
+                    + f'exit {status}\n',
                     encoding="utf-8",
                 )
                 cmd.chmod(0o755)
@@ -168,6 +171,7 @@ class ProcfsParams(unittest.TestCase):
             stat_cmd.write_text(
                 '#!/bin/sh\n'
                 'case "$*" in\n'
+                '  *"%d:%i"*"/dev/nvidiactl"*) echo "1:1" ;;\n'
                 '  *"/dev/nvidia0"*) echo "c3:0" ;;\n'
                 '  *"/dev/nvidia-rs-uvm"*) echo "a:7c" ;;\n'
                 '  *) exit 1 ;;\n'

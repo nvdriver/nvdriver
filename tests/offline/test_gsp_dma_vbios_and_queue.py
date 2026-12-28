@@ -96,9 +96,21 @@ MOCK_DEVICE_H = r"""
 #define _MOCK_LINUX_DEVICE_H
 struct device {
     int id;
+    void *acpi_handle;
 };
 void mock_dev_info(const struct device *dev, const char *fmt, ...);
 #define dev_info(dev, fmt, ...) mock_dev_info((dev), (fmt), ##__VA_ARGS__)
+#endif
+"""
+
+MOCK_ACPI_H = r"""
+#ifndef _MOCK_LINUX_ACPI_H
+#define _MOCK_LINUX_ACPI_H
+#include <linux/types.h>
+#include <linux/device.h>
+typedef void *acpi_handle;
+#define ACPI_HANDLE(dev) ((dev)->acpi_handle)
+bool acpi_has_method(acpi_handle handle, const char *method);
 #endif
 """
 
@@ -163,6 +175,7 @@ struct pci_dev {
     u16 subsystem_vendor;
     u16 subsystem_device;
     u8 revision;
+    struct device dev;
     struct resource resource[8];
 };
 
@@ -223,6 +236,7 @@ HARNESS_C = r"""
 #include <string.h>
 
 #include <asm/barrier.h>
+#include <linux/acpi.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
@@ -243,6 +257,7 @@ struct nv_rs_pci {
     int refcount;
     bool get_fails;
     bool removed;
+    bool bar0_frozen;
 };
 
 static int mock_live_allocs = 0;
@@ -278,6 +293,11 @@ void mock_dev_info(const struct device *dev, const char *fmt, ...)
     (void)dev;
     (void)fmt;
     mock_dev_info_calls++;
+}
+
+bool acpi_has_method(acpi_handle handle, const char *method)
+{
+    return handle == (acpi_handle)0x1 && strcmp(method, "_ROM") == 0;
 }
 
 void *dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t gfp)
@@ -359,8 +379,28 @@ void nv_rs_pci_put(struct nv_rs_pci *pci)
 }
 
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return &pci->dev; }
-void *nv_rs_pci_pdev(struct nv_rs_pci *pci) { return pci->pdev; }
-bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return pci->removed; }
+void *nv_rs_pci_pdev(struct nv_rs_pci *pci) { return pci ? pci->pdev : NULL; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return !pci || pci->removed; }
+
+static int mock_bar0_access_depth = 0;
+
+void nv_rs_pci_bar0_access_lock(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    mock_bar0_access_depth++;
+}
+
+void nv_rs_pci_bar0_access_unlock(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    assert(mock_bar0_access_depth > 0);
+    mock_bar0_access_depth--;
+}
+
+bool nv_rs_pci_bar0_frozen(struct nv_rs_pci *pci)
+{
+    return pci && pci->bar0_frozen;
+}
 
 int nv_rs_pci_bar_index(struct pci_dev *pdev, unsigned int bar)
 {
@@ -676,11 +716,49 @@ static void test_gsp_read_vbios(void)
     assert(dst[0] == 0x55 && dst[1] == 0xaa && dst[1023] == 0x5a);
 }
 
+static void test_gsp_board_rom_dependencies(void)
+{
+    struct pci_dev pdev = { .device = 0x1b06, .dev = { .id = 1 } };
+    struct nv_rs_pci pci = { .dev = { .id = 1 }, .pdev = &pdev, .refcount = 1 };
+    u16 device = 0;
+    bool acpi = true;
+    u8 dst[16];
+
+    assert(nv_rs_board_rom_source(NULL, &device, &acpi) == -ENODEV);
+    assert(nv_rs_board_rom_source(&pci, &device, &acpi) == 0);
+    assert(device == 0x1b06 && !acpi);
+    pdev.dev.acpi_handle = (void *)0x1;
+    assert(nv_rs_board_rom_source(&pci, &device, &acpi) == 0);
+    assert(acpi);
+    pci.removed = true;
+    assert(nv_rs_board_rom_source(&pci, &device, &acpi) == -ENODEV);
+    pci.removed = false;
+
+    size_t copied = 99;
+    mock_exp_rom_present = false;
+    assert(nv_rs_board_pci_rom(&pci, dst, sizeof(dst), &copied) == -ENOENT);
+    assert(copied == 0 && mock_bar0_access_depth == 0);
+    pci.bar0_frozen = true;
+    assert(nv_rs_board_pci_rom(&pci, dst, sizeof(dst), &copied) == -ENODEV);
+    assert(mock_bar0_access_depth == 0);
+    pci.bar0_frozen = false;
+    mock_exp_rom_present = true;
+    memset(mock_exp_rom, 0x5a, sizeof(mock_exp_rom));
+    mock_exp_rom[0] = 0x55;
+    mock_exp_rom[1] = 0xaa;
+    mock_exp_rom_size = 2048;
+    assert(nv_rs_board_pci_rom(&pci, dst, sizeof(dst), &copied) == 0);
+    assert(copied == sizeof(dst) && dst[0] == 0x55 && dst[1] == 0xaa && dst[15] == 0x5a);
+    assert(mock_exp_rom_map_balance == 0 && mock_bar0_access_depth == 0);
+    mock_exp_rom_present = false;
+}
+
 int main(void)
 {
     test_gsp_queue_lifecycle();
     test_gsp_pci_info();
     test_gsp_read_vbios();
+    test_gsp_board_rom_dependencies();
     nv_rs_gsp_log(NULL, 0, 0, 0);
     assert(mock_live_allocs == 0);
     assert(mock_live_coherent == 0);
@@ -697,6 +775,7 @@ def _write_mock_headers(inc_dir: Path) -> None:
     linux_dir.mkdir(parents=True)
     asm_dir.mkdir(parents=True)
     linux_headers = {
+        "acpi.h": MOCK_ACPI_H,
         "device.h": MOCK_DEVICE_H,
         "dma-mapping.h": MOCK_DMA_MAPPING_H,
         "errno.h": MOCK_ERRNO_H,
@@ -730,6 +809,7 @@ class GspDmaVbiosAndQueueHostTests(unittest.TestCase):
                 "-std=gnu11",
                 "-O2",
                 "-UNDEBUG",
+                "-DCONFIG_ACPI",
                 "-Wall",
                 "-Wextra",
                 "-Werror",

@@ -705,6 +705,125 @@ fn cpu_map_pin_of_a_live_object_leaves_the_scrub_to_its_free() {
     assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
 }
 
+/// A freed video object retained as an unnamed record for a live channel's USERD
+/// is scrubbed when that channel releases it, before the extent can be granted Clean.
+#[test]
+fn orphaned_userd_is_scrubbed_before_clean_reuse() {
+    let (mut table, mut engine) = armed();
+    let backing = frame_backing();
+    table
+        .insert(memory::Object {
+            client: 0,
+            handle: 0,
+            gpu: 7,
+            size: PAGE_64K,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .unwrap();
+    let channels = channel::Table::new();
+    let mut os = memory::NoOs;
+    let userd = channel::RetiredUserd::for_test(7, crate::mmu::ramin::Aperture::Video, 0, 0);
+    channel::release_userd_orphan(&channels, &mut table, &mut os, &mut engine, &userd);
+    assert!(!table.has_backing_ref(7, backing));
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+
+    // The frame is not allocatable as Clean until the submitted scrub completes.
+    engine.timeout_on_wait = true;
+    assert_eq!(
+        grant(&mut table, &mut engine).unwrap_err(),
+        status::INSUFFICIENT_RESOURCES
+    );
+    engine.sem = 1;
+    assert_clean_at(grant(&mut table, &mut engine).unwrap(), 0);
+    assert!(engine.zeros.is_empty());
+}
+
+/// The internal modeset holder does not own USERD retention: freeing the user
+/// handle while it shares the extent must still leave an orphan, and freeing the
+/// modeset holder last must not scrub or release the chain before the channel does.
+#[test]
+fn orphaned_userd_survives_an_internal_modeset_holder_freed_last() {
+    let (mut table, mut engine) = armed();
+    let backing = frame_backing();
+    let object = |client, handle| memory::Object {
+        client,
+        handle,
+        gpu: 7,
+        size: PAGE_64K,
+        backing,
+        p2p: 0,
+        device_read_only: false,
+        duped: false,
+    };
+    table.insert(object(1, 2)).unwrap();
+    table
+        .insert(object(super::server::INTERNAL_CLIENT_MODESET_VRAM, 9))
+        .unwrap();
+    assert!(table.remove_with_video_userd(1, 2, true).is_some());
+    assert!(table.find(0, 0).is_some());
+    assert!(table
+        .remove(super::server::INTERNAL_CLIENT_MODESET_VRAM, 9)
+        .is_some());
+    assert!(!channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        backing
+    ));
+    assert!(engine.submitted.is_empty());
+    assert_eq!(table.scrub_pending(7), 0);
+
+    let channels = channel::Table::new();
+    let mut os = memory::NoOs;
+    let userd = channel::RetiredUserd::for_test(7, crate::mmu::ramin::Aperture::Video, 0, 0);
+    channel::release_userd_orphan(&channels, &mut table, &mut os, &mut engine, &userd);
+    assert!(!table.has_backing_ref(7, backing));
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+}
+
+/// An export pin keeps an orphaned USERD backing alive when its channel releases
+/// it; the last pin release scrubs it before the frames become allocatable.
+#[test]
+fn orphaned_userd_scrub_waits_for_an_export_pin() {
+    let (mut table, mut engine) = armed();
+    let backing = frame_backing();
+    table
+        .insert(memory::Object {
+            client: 0,
+            handle: 0,
+            gpu: 7,
+            size: PAGE_64K,
+            backing,
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .unwrap();
+    assert!(table.pin_export(7, backing));
+    let channels = channel::Table::new();
+    let mut os = memory::NoOs;
+    let userd = channel::RetiredUserd::for_test(7, crate::mmu::ramin::Aperture::Video, 0, 0);
+    channel::release_userd_orphan(&channels, &mut table, &mut os, &mut engine, &userd);
+    assert!(engine.submitted.is_empty());
+    assert!(table.has_backing_ref(7, backing));
+    assert_eq!(table.scrub_pending(7), 0);
+
+    table.unpin_export(7, backing);
+    assert!(channel::release_video_if_unreferenced(
+        &mut table,
+        &mut engine,
+        7,
+        backing
+    ));
+    assert_eq!(engine.submitted, [(0, PAGE_64K, 1)]);
+    assert_eq!(table.scrub_pending(7), 1);
+}
+
 /// A later free drops a span whose seq has already completed.
 #[test]
 fn free_drops_a_finished_span() {
