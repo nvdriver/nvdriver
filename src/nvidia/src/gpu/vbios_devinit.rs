@@ -1212,21 +1212,13 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
     parse_inforom_header_with_checksum(raw, true)
 }
 
-/// Returns whether `tag` is one of the InfoROM root directory object types (`ROM`, `RFR`, `ROX`).
-pub(crate) fn is_inforom_dir_tag(tag: &[u8]) -> bool {
-    crate::le::idx::eq(tag, b"ROM")
-        || crate::le::idx::eq(tag, b"RFR")
-        || crate::le::idx::eq(tag, b"ROX")
-}
-
-/// Validates an InfoROM `ROM`/`RFR`/`ROX` root directory header (`_nv013760rm`) and returns
-/// `(header, max_slots)` without copying the 19-entry table by value.
-fn validate_inforom_directory_header(
-    raw: &[u8],
-    verify_checksum: bool,
-) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
-    let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
-    if !is_inforom_dir_tag(&header.object_type) {
+/// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
+pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus> {
+    let header = parse_inforom_header(raw)?;
+    if !crate::le::idx::eq(&header.object_type, b"ROM")
+        && !crate::le::idx::eq(&header.object_type, b"RFR")
+        && !crate::le::idx::eq(&header.object_type, b"ROX")
+    {
         return Err(NvStatus(0x25));
     }
     let max_slots = match header.size {
@@ -1234,29 +1226,6 @@ fn validate_inforom_directory_header(
         0x70 => 19usize,
         _ => return Err(NvStatus(0x25)),
     };
-    Ok((header, max_slots))
-}
-
-/// Checks whether a valid InfoROM `ROM`/`RFR`/`ROX` directory object lists `tag`, avoiding
-/// by-value return of [`InfoRomDirectory`] in kernel-object callers (`no memcpy` gate).
-pub fn inforom_directory_lists_tag(
-    raw: &[u8],
-    tag: &[u8; 3],
-    verify_checksum: bool,
-) -> Result<bool, NvStatus> {
-    let (_, max_slots) = validate_inforom_directory_header(raw, verify_checksum)?;
-    for slot in 0..max_slots {
-        let off = 0xe + slot * 5;
-        if crate::le::idx::eq(&raw[off..off + 3], tag) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
-pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus> {
-    let (header, max_slots) = validate_inforom_directory_header(raw, true)?;
     let mut entries = [InfoRomDirEntry {
         object_type: [0; 3],
         offset: 0,
@@ -1484,15 +1453,12 @@ pub struct PblEntries {
     /// `OK` once a list was read, also one without pages. Otherwise what stock's
     /// `FB_GET_OFFLINED_PAGES` returns for the reason that there is none.
     pub status: NvStatus,
-    /// True only when activation's PROM/InfoROM scan completed with zero read errors on a live
-    /// PROM image and confirmed that no `PBL` object exists on this board (e.g. consumer GeForce
-    /// and P106 cards without an InfoROM). Always `false` before scanning, on PROM/BAR0 read
-    /// failures, or when a `PBL` object is present but unreadable/corrupt.
+    /// True only when stock's VBIOS PCI Expansion ROM / `ISBN` `RI` locate contract
+    /// (`_nv060125rm` + `_nv037083rm`) positively proved this board carries no InfoROM
+    /// partition and neither flat nor block-FS scans found any InfoROM/`PBL` object.
+    /// Always `false` before scanning, on GPU-loss/PROM/checksum failures, or when an
+    /// InfoROM partition or `PBL` object is present.
     pub confirmed_absent: bool,
-    /// `true` when this list was recovered via fallback from an older JFFS `PBL` copy after
-    /// skipping a corrupt current `PBL` block: still applied for VRAM page retirement, but not
-    /// trusted to authorize PMU I2C top-VRAM carving.
-    pub carve_unverified: bool,
     /// Number of valid entries in each array (stock's `validEntries`).
     pub count: usize,
     /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
@@ -1513,7 +1479,6 @@ impl PblEntries {
     pub const EMPTY: Self = Self {
         status: Self::NOT_READ,
         confirmed_absent: false,
-        carve_unverified: false,
         count: 0,
         ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
         ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
@@ -1529,14 +1494,14 @@ impl PblEntries {
     pub fn clear(&mut self) {
         self.status = Self::NOT_READ;
         self.confirmed_absent = false;
-        self.carve_unverified = false;
         self.count = 0;
     }
-    /// True when retired-page state is verified safe for VRAM carving: either a clean (non-fallback)
-    /// `PBL` object was parsed (`status == OK && !carve_unverified`), or the activation scan
-    /// cleanly confirmed no `PBL` exists on this board (`confirmed_absent` with `count == 0`).
+    /// True when retired-page state is verified safe for VRAM carving: either a valid `PBL`
+    /// object was parsed (`status == OK`), or stock's VBIOS PCI Expansion ROM / `ISBN` `RI`
+    /// locate contract positively confirmed no InfoROM partition exists (`confirmed_absent`
+    /// with `count == 0`).
     pub const fn is_carve_verified(&self) -> bool {
-        (!self.carve_unverified && self.status.0 == NvStatus::OK.0)
+        self.status.0 == NvStatus::OK.0
             || (self.status.0 == Self::NOT_READ.0 && self.count == 0 && self.confirmed_absent)
     }
 }

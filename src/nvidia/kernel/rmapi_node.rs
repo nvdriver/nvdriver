@@ -5073,10 +5073,11 @@ unsafe fn apply_live_inforom_retired_pages(
     ecc_enabled: Option<bool>,
     pci: *mut core::ffi::c_void,
     try_gp100_block_fs: bool,
+    vbios_inforom_absent: bool,
 ) -> Result<(), i32> {
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    let mut saw_block_fs_pbl = false;
     if scratch.pbl.count == 0 && try_gp100_block_fs {
-        let flat_pbl_absent = scratch.pbl.confirmed_absent;
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
@@ -5085,33 +5086,35 @@ unsafe fn apply_live_inforom_retired_pages(
         // Stock reads the list only from this file system, so this result is the one to report
         // (stock divergence SD-104).
         scratch.pbl.clear();
-        if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536]) {
-            use nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead;
-            match nv_rs_core::gpu::gp100_inforom::read_pbl_checked(rd32, pbl_buf) {
-                res @ (BlockFsObjectRead::FoundClean(len)
-                | BlockFsObjectRead::FoundFallback(len)) => {
-                    if let Err(refused) =
-                        nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                            &scratch.obj_buf[..len],
-                            false,
-                            &mut scratch.pbl,
-                        )
-                    {
-                        scratch.pbl.status = refused;
-                    }
-                    if matches!(res, BlockFsObjectRead::FoundFallback(_)) {
-                        // Preserve conservative VRAM page retirement from the recovered older copy,
-                        // while keeping PMU I2C carve eligibility fail-closed.
-                        scratch.pbl.carve_unverified = true;
-                    }
-                }
-                BlockFsObjectRead::Absent => {
-                    // Both flat PROM and JFFS block-FS scans cleanly confirmed no PBL exists.
-                    scratch.pbl.confirmed_absent = flat_pbl_absent;
-                }
-                BlockFsObjectRead::Error => {}
+        if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536])
+            && let Some(len) = nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, pbl_buf)
+        {
+            saw_block_fs_pbl = true;
+            if let Err(refused) =
+                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.pbl,
+                )
+            {
+                scratch.pbl.status = refused;
             }
         }
+    }
+    // Only mark PBL confirmed absent for VRAM carving when stock's VBIOS PCI Expansion ROM / ISBN
+    // RI locate walk proved this Pascal board carries no InfoROM partition and neither the flat
+    // nor block-FS readers observed any InfoROM or PBL object (#3753).
+    if vbios_inforom_absent
+        && !saw_block_fs_pbl
+        && scratch.pbl.status == nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ
+        && scratch.pbl.count == 0
+        && !scratch.info.valid
+        && node
+            .gpus
+            .facts(gpu_id)
+            .is_some_and(|f| f.gp100_inforom.is_none())
+    {
+        scratch.pbl.confirmed_absent = true;
     }
     // The first list with pages stays in force until the GPU is removed; one without pages gives way
     // only to another list, not to a failed read (stock divergence SD-111).
@@ -5200,7 +5203,7 @@ unsafe fn apply_gv100_retired_pages(
         // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
         refresh_ecc_enabled(f, pci);
         let ecc_enabled = f.known_ecc_enabled();
-        apply_live_inforom_retired_pages(node, gpu_id, ecc_enabled, pci, true)
+        apply_live_inforom_retired_pages(node, gpu_id, ecc_enabled, pci, true, false)
     }
 }
 
@@ -5455,7 +5458,7 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl.status = nv_rs_abi::NvStatus::OK;
         let node = &mut *test_node.node;
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id, Some(true), pci, true),
+            apply_live_inforom_retired_pages(node, gpu_id, Some(true), pci, true, false),
             Ok(())
         );
         let flat_only = node.gpus.pbl_status(gpu_id).0;
@@ -5513,7 +5516,8 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
             let facts = node.gpus.facts_mut(gpu_id).unwrap();
             let flash_list = facts.has_flash_page_list();
             populate_live_inforom(gpu_id, pci, &mut facts.props);
-            let applied = apply_live_inforom_retired_pages(node, gpu_id, Some(ecc), pci, flash_list);
+            let applied =
+                apply_live_inforom_retired_pages(node, gpu_id, Some(ecc), pci, flash_list, false);
             assert_eq!(applied, Ok(()));
             let kept_back = [0x27_a4ddu64, 0x2a_4971, 0x27_a4de].map(|page| {
                 let (base, last) = (page << 12, (page << 12) + 0xfff);
@@ -5570,7 +5574,10 @@ fn every_pascal_board_keeps_the_pages_of_its_flash_list_out_of_use() {
                 let facts = node.gpus.facts_mut(gpu_id).unwrap();
                 let (ecc, flash_list) = (facts.known_ecc_enabled(), facts.has_flash_page_list());
                 populate_live_inforom(gpu_id, pci, &mut facts.props);
-                assert_eq!(apply_live_inforom_retired_pages(node, gpu_id, ecc, pci, flash_list), Ok(()));
+                assert_eq!(
+                    apply_live_inforom_retired_pages(node, gpu_id, ecc, pci, flash_list, false),
+                    Ok(())
+                );
                 node.classes.memory.retired_pages().to_vec()
             } else {
                 std::vec::Vec::new()
@@ -5634,8 +5641,14 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
             }
             let node = &mut *test_node.node;
             nv_rs_test_rmapi_alloc_fails(fails);
-            let result =
-                apply_live_inforom_retired_pages(node, gpu_id, Some(true), ptr::null_mut(), false);
+            let result = apply_live_inforom_retired_pages(
+                node,
+                gpu_id,
+                Some(true),
+                ptr::null_mut(),
+                false,
+                false,
+            );
             nv_rs_test_rmapi_alloc_fails(false);
             let listed = node.gpus.pbl_entries(gpu_id).map(|entries| entries.count);
             assert_eq!(node.gpus.pbl_status(gpu_id).0 == 0, result.is_ok());
@@ -5701,7 +5714,7 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
         }
         let node = &mut *test_node.node;
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id, None, ptr::null_mut(), false),
+            apply_live_inforom_retired_pages(node, gpu_id, None, ptr::null_mut(), false, false),
             Ok(())
         );
         // The list that a client can ask for still has one row per entry.
@@ -5732,7 +5745,14 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
             (pbl.ecc_on[3], pbl.ecc_off[3]) = (0x3001, 0x3002);
         }
         assert_eq!(
-            apply_live_inforom_retired_pages(&mut *test_node.node, gpu2, None, ptr::null_mut(), false),
+            apply_live_inforom_retired_pages(
+                &mut *test_node.node,
+                gpu2,
+                None,
+                ptr::null_mut(),
+                false,
+                false,
+            ),
             Ok(())
         );
         assert_eq!(
@@ -8506,8 +8526,8 @@ pub(crate) unsafe fn legacy_ina3221_config(
 }
 
 /// Collects live retired VRAM page addresses and reserved user-VRAM ranges for `gpu_id`
-/// from an already-locked `Node`. Fails closed (`false`) unless `pbl_status(gpu_id)` is
-/// `NvStatus::OK` and `facts.video` is `Some` with valid bounds, preserving verified empty
+/// from an already-locked `Node`. Fails closed (`false`) unless `pbl_carve_verified(gpu_id)`
+/// is `true` and `facts.video` is `Some` with valid bounds, preserving verified empty
 /// retired-page lists while rejecting unreadable/unknown PBLs or missing video bounds.
 #[cfg(not(nv_rs_edu_guest))]
 fn collect_legacy_pmu_i2c_carve_constraints(
@@ -8669,7 +8689,14 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
         scratch.pbl.ecc_on[0] = 0x1_ffc0_0;
         scratch.pbl.ecc_off[0] = 0x1_ffc0_0;
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id, Some(true), ptr::null_mut(), false),
+            apply_live_inforom_retired_pages(
+                node,
+                gpu_id,
+                Some(true),
+                ptr::null_mut(),
+                false,
+                false,
+            ),
             Ok(())
         );
         let mut retired2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
@@ -8722,23 +8749,64 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
     }
 }
 
-/// End-to-end activation scan for consumer/mining GP106 boards (e.g. P106-090, #3753):
-/// a live `0x55 0xaa` PROM with neither a flat InfoROM `PBL` nor a JFFS `PBL` keeps stock
-/// `NOT_SUPPORTED` (`0x56`) for `0x20801322` while verifying the empty retired-page list for
-/// `gp104_pmu_i2c` top-VRAM carving; unmapped (`0xffffffff`) or failing PROM reads fail closed.
+/// End-to-end activation check for consumer/mining Pascal boards (e.g. P106-090, #3753):
+/// stock's VBIOS PCI Expansion ROM / `ISBN` `RI` locate contract (`locate_pascal_ri_inforom`)
+/// positively proves absence of an InfoROM partition so `gp104_pmu_i2c` top-VRAM carving is
+/// admitted while `0x20801322` keeps stock `NOT_SUPPORTED` (`0x56`); unmapped PROMs, bad
+/// checksums, `RI` partitions, `NVGI` prefixes, GPU loss, flat directories, and BAR0 read
+/// failures all fail closed.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
     let _pool = lock_test_engine_pool();
     let test_node = test_rmapi_node();
-    let mut gp106_rom = std::vec![0xffu8; 0x2000];
-    gp106_rom[0] = 0x55;
-    gp106_rom[1] = 0xaa;
+
+    let put_pci_img = |rom: &mut [u8], at: usize, blocks: u16, code: u8, last: bool| {
+        rom[at..at + 2].copy_from_slice(&[0x55, 0xaa]);
+        rom[at + 0x18..at + 0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+        rom[at + 0x40..at + 0x44].copy_from_slice(b"PCIR");
+        rom[at + 0x4a..at + 0x4c].copy_from_slice(&0x18u16.to_le_bytes());
+        rom[at + 0x50..at + 0x52].copy_from_slice(&blocks.to_le_bytes());
+        rom[at + 0x54] = code;
+        rom[at + 0x55] = u8::from(last) << 7;
+    };
+    let finish_img_checksum = |rom: &mut [u8], at: usize, len: usize| {
+        rom[at + len - 1] = 0;
+        let sum = rom[at..at + len - 1]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[at + len - 1] = 0u8.wrapping_sub(sum);
+    };
+    let build_vbios_chain = |kind_0x70: &[u8; 2]| -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0xffu8; 0x2000];
+        // Image 0: legacy x86 VBIOS (`code_type = 0`, 2 KiB = 4 blocks).
+        rom[0..0x800].fill(0);
+        put_pci_img(&mut rom, 0, 4, 0x00, false);
+        finish_img_checksum(&mut rom, 0, 0x800);
+        // Image 1: `code_type = 0x70` ISBN extension (`BV` on consumer/mining, `RI` on InfoROM).
+        rom[0x800..0x1000].fill(0);
+        put_pci_img(&mut rom, 0x800, 4, 0x70, true);
+        let rec = 0x800 + 0x58;
+        rom[rec..rec + 4].copy_from_slice(b"ISBN");
+        rom[rec + 4..rec + 8].copy_from_slice(&0xeu32.to_le_bytes());
+        rom[rec + 8..rec + 10].copy_from_slice(&[2, 1]);
+        rom[rec + 10..rec + 12].copy_from_slice(kind_0x70);
+        rom[rec + 0xe + 8..rec + 0xe + 10].copy_from_slice(b"RI");
+        rom[rec + 0xe + 10..rec + 0xe + 14].copy_from_slice(&0x1010u32.to_le_bytes());
+        finish_img_checksum(&mut rom, 0x800, 0x800);
+        rom
+    };
+
+    let gp106_rom = build_vbios_chain(b"BV");
+    let ri_inforom_rom = build_vbios_chain(b"RI");
     let unmapped_rom = std::vec![0xffu8; 0x2000];
-    // SAFETY: `test_node` exclusively owns `Node`, `_pool` serializes `INFOROM_SCAN_SCRATCH`
-    // and the global MMIO/PROM fixtures, and both ROM buffers outlive `fixture_prom_set`.
+    let probe_boot0 = 0x1360_00a1u32;
+
+    // SAFETY: `test_node` exclusively owns `Node`, `_pool` serializes `INFOROM_SCAN_SCRATCH`,
+    // `RI_INFOROM_DESCRIPTORS`, and the global MMIO/PROM fixtures, and all ROM buffers outlive
+    // `fixture_prom_set`.
     unsafe {
-        let gpu_id = add_test_gpu(test_node.node, 0x04, 0x1c09, 0x1360_00a1);
+        let gpu_id = add_test_gpu(test_node.node, 0x04, 0x1c09, probe_boot0);
         let node = &mut *test_node.node;
         node.gpus.facts_mut(gpu_id).unwrap().video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
@@ -8746,12 +8814,18 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         });
         let pci = fixture_pci_create();
         fixture_mmio_enable();
+        fixture_mmio_set(0x0, probe_boot0);
+        fixture_mmio_set(0x4, 0x0000_0000);
 
         let run_scan = |node: &mut Node, image: &[u8]| -> bool {
             fixture_prom_set(image.as_ptr(), image.len());
+            let vbios_absent = matches!(
+                inforom::locate_pascal_ri_inforom(0x130, 6, probe_boot0, pci, false),
+                inforom::PascalRiLocate::ConfirmedAbsent
+            );
             populate_live_inforom(gpu_id, pci, &mut node.gpus.facts_mut(gpu_id).unwrap().props);
             assert_eq!(
-                apply_live_inforom_retired_pages(node, gpu_id, Some(false), pci, true),
+                apply_live_inforom_retired_pages(node, gpu_id, Some(false), pci, true, vbios_absent),
                 Ok(())
             );
             let mut retired =
@@ -8760,8 +8834,7 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
                 crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
             let ok =
                 collect_legacy_pmu_i2c_carve_constraints(node, gpu_id, &mut retired.0, &mut reserved.0);
-            if ok {
-                assert!(retired.0.as_slice().is_empty());
+            if ok && retired.0.as_slice().is_empty() {
                 assert!(
                     nv_rs_core::gpu::pmu_i2c::CarveLayout::from_vram(
                         Some(6u64 << 30),
@@ -8775,7 +8848,8 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
             ok
         };
 
-        // 1. Clean P106-090 PROM without InfoROM: carve succeeds, 0x20801322 stays 0x56.
+        // 1. Clean zero-based P106-090 VBIOS chain (`code 0` + `0x70 BV`, no `RI`):
+        //    carve succeeds while `0x20801322` keeps stock `NOT_SUPPORTED` (`0x56`).
         assert!(run_scan(node, &gp106_rom));
         assert_eq!(
             node.gpus.pbl_status(gpu_id),
@@ -8783,64 +8857,87 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         );
         assert!(node.gpus.pbl_entries(gpu_id).is_none());
 
-        // 2. Subsequent activation with unmapped PROM (0xffffffff) resets to fail-closed.
+        // 2. Subsequent activation with unmapped PROM (`0xffffffff`) resets to fail-closed.
         assert!(!run_scan(node, &unmapped_rom));
 
-        // 3. Independent JFFS veto: clean flat scan + malformed JFFS header keeps carving disabled.
+        // 3. Valid VBIOS chain containing a `0x70 ISBN/RI` InfoROM partition fails closed
+        //    when no `OK` PBL is parsed.
         assert!(run_scan(node, &gp106_rom));
-        let mut malformed_jffs_rom = gp106_rom.clone();
-        malformed_jffs_rom[0x1000..0x1004].copy_from_slice(b"JFFS");
-        malformed_jffs_rom[0x1004..0x1008].copy_from_slice(&3u32.to_le_bytes());
-        assert!(!run_scan(node, &malformed_jffs_rom));
+        assert!(!run_scan(node, &ri_inforom_rom));
 
-        // 4. Independent flat veto: corrupt flat ROM directory + clean JFFS scan keeps carving disabled.
-        assert!(run_scan(node, &gp106_rom));
-        let mut corrupt_flat_rom = gp106_rom.clone();
-        corrupt_flat_rom[0x100..0x140].fill(0);
-        corrupt_flat_rom[0x100..0x103].copy_from_slice(b"ROM");
-        corrupt_flat_rom[0x105..0x107].copy_from_slice(&0x40u16.to_le_bytes());
-        corrupt_flat_rom[0x107] = 1; // invalid checksum (sum != 0 mod 256)
-        assert!(!run_scan(node, &corrupt_flat_rom));
+        // 4. Bad PCI ROM image checksum fails closed.
+        let mut bad_csum = gp106_rom.clone();
+        bad_csum[0x200] ^= 0x01;
+        assert!(!run_scan(node, &bad_csum));
 
-        // 5. Fallback JFFS PBL recovery (older intact copy + newer corrupt block) installs the
-        //    recovered retired pages for VRAM exclusion & 0x20801322 while keeping carving refused.
-        let mut fallback_jffs_rom = std::vec![0xffu8; 0x4_2000];
-        fallback_jffs_rom[0] = 0x55;
-        fallback_jffs_rom[1] = 0xaa;
+        // 5. Corrupted `0x70` `ISBN` header fails closed.
+        let mut bad_isbn = gp106_rom.clone();
+        bad_isbn[0x858..0x85c].copy_from_slice(b"XXXX");
+        finish_img_checksum(&mut bad_isbn, 0x800, 0x800);
+        assert!(!run_scan(node, &bad_isbn));
+
+        // 6. Non-zero-based `NVGI`-prefixed PROM fails closed.
+        let mut nvgi_rom = std::vec![0u8; 0x2600];
+        nvgi_rom[0..4].copy_from_slice(b"NVGI");
+        nvgi_rom[4..8].copy_from_slice(&((0x10u32 << 16) | (1 << 8)).to_le_bytes());
+        nvgi_rom[0x14..0x18].copy_from_slice(&0x600u32.to_le_bytes());
+        nvgi_rom[0x600..0x2600].copy_from_slice(&gp106_rom);
+        assert!(!run_scan(node, &nvgi_rom));
+
+        // 7. Lost GPU (`NV_PMC_BOOT_0` mismatch) and VF/PRI-fault `NV_PMC_BOOT_1` fail closed.
+        fixture_mmio_set(0x0, u32::MAX);
+        assert!(!run_scan(node, &gp106_rom));
+        fixture_mmio_set(0x0, probe_boot0);
+        fixture_mmio_set(0x4, 0x0001_0000);
+        assert!(!run_scan(node, &gp106_rom));
+        fixture_mmio_set(0x4, 0xbadf_0000);
+        assert!(!run_scan(node, &gp106_rom));
+        fixture_mmio_set(0x4, 0x0000_0000);
+
+        // 8. Clean no-RI VBIOS chain that still carries a flat InfoROM `ROM` directory without
+        //    a valid `PBL` (`scratch.info.valid == true`) fails closed.
+        let mut with_flat_dir = gp106_rom.clone();
+        let mut dir = [0u8; 0x40];
+        dir[0..3].copy_from_slice(b"ROM");
+        dir[3] = 1;
+        dir[5..7].copy_from_slice(&0x40u16.to_le_bytes());
+        let dir_sum = dir.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        dir[7] = 0u8.wrapping_sub(dir_sum);
+        with_flat_dir[0x1100..0x1140].copy_from_slice(&dir);
+        assert!(!run_scan(node, &with_flat_dir));
+
+        // 9. Clean no-RI VBIOS chain that still holds a JFFS `PBL` installs its retired pages
+        //    and sets `status == OK` (never dropped as `confirmed_absent`).
+        let mut with_jffs_pbl = std::vec![0xffu8; 0x4_2000];
+        with_jffs_pbl[..gp106_rom.len()].copy_from_slice(&gp106_rom);
         let area = 0x4_0000usize;
-        fallback_jffs_rom[area..area + 4].copy_from_slice(b"JFFS");
-        fallback_jffs_rom[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
-        fallback_jffs_rom[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        with_jffs_pbl[area..area + 4].copy_from_slice(b"JFFS");
+        with_jffs_pbl[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
+        with_jffs_pbl[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
         let mut pbl_v21 = [0u8; 336];
         pbl_v21[0..3].copy_from_slice(b"PBL");
         pbl_v21[3] = 2;
         pbl_v21[4] = 1;
         pbl_v21[5..7].copy_from_slice(&336u16.to_le_bytes());
-        pbl_v21[8] = 16; // 64 KiB pages
-        pbl_v21[9] = 1; // 1 retired entry
+        pbl_v21[8] = 16;
+        pbl_v21[9] = 1;
         pbl_v21[11..15].copy_from_slice(&0x0012_3400u32.to_le_bytes());
         pbl_v21[171..175].copy_from_slice(&((1u32 << 29) | 0x0012_3400u32).to_le_bytes());
-        let write_jffs_blk = |img: &mut [u8], idx: usize, off: u16, seq: u8, data: &[u8]| -> usize {
-            let at = area + idx * 0x80;
-            img[at..at + 0x80].fill(0);
-            img[at] = 0x02;
-            img[at + 1..at + 4].copy_from_slice(b"PBL");
-            img[at + 4..at + 6].copy_from_slice(&off.to_le_bytes());
-            img[at + 6] = data.len() as u8;
-            img[at + 7] = seq;
-            img[at + 16..at + 16 + data.len()].copy_from_slice(data);
-            let sum = img[at..at + 0x80]
+        for (idx, chunk) in pbl_v21.chunks(112).enumerate() {
+            let at = area + (idx + 1) * 0x80;
+            with_jffs_pbl[at..at + 0x80].fill(0);
+            with_jffs_pbl[at] = 0x02;
+            with_jffs_pbl[at + 1..at + 4].copy_from_slice(b"PBL");
+            with_jffs_pbl[at + 4..at + 6].copy_from_slice(&((idx * 112) as u16).to_le_bytes());
+            with_jffs_pbl[at + 6] = chunk.len() as u8;
+            with_jffs_pbl[at + 7] = 1;
+            with_jffs_pbl[at + 16..at + 16 + chunk.len()].copy_from_slice(chunk);
+            let sum = with_jffs_pbl[at..at + 0x80]
                 .iter()
                 .fold(0u8, |acc, &b| acc.wrapping_add(b));
-            img[at + 8] = 0u8.wrapping_sub(sum);
-            at
-        };
-        write_jffs_blk(&mut fallback_jffs_rom, 1, 0, 1, &pbl_v21[..112]);
-        write_jffs_blk(&mut fallback_jffs_rom, 2, 112, 1, &pbl_v21[112..224]);
-        write_jffs_blk(&mut fallback_jffs_rom, 3, 224, 1, &pbl_v21[224..336]);
-        let bad_newer = write_jffs_blk(&mut fallback_jffs_rom, 4, 0, 2, &pbl_v21[..112]);
-        fallback_jffs_rom[bad_newer + 20] ^= 0xff; // corrupt seq-2 checksum
-        assert!(!run_scan(node, &fallback_jffs_rom));
+            with_jffs_pbl[at + 8] = 0u8.wrapping_sub(sum);
+        }
+        assert!(run_scan(node, &with_jffs_pbl));
         assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
         assert_eq!(
             node.gpus.pbl_entries(gpu_id).map(|p| (p.count, p.ecc_off[0])),
@@ -8852,18 +8949,22 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
                 .retired_pages()
                 .contains(&(gpu_id, 0x0012_3400u64 << 12))
         );
-        assert!(!node.gpus.pbl_carve_verified(gpu_id));
 
-        // 6. Re-verified clean PROM on a fresh GPU succeeds, then a BAR0 read failure fails closed.
-        let gpu_id2 = add_test_gpu(test_node.node, 0x05, 0x1c09, 0x1360_00a1);
+        // 10. BAR0 read failure mid-walk fails closed on a fresh GPU.
+        let gpu_id2 = add_test_gpu(test_node.node, 0x05, 0x1c09, probe_boot0);
         node.gpus.facts_mut(gpu_id2).unwrap().video = Some(nv_rs_core::rmapi::memory::VideoRegion {
             base: 0,
             last: (6u64 << 30) - nv_rs_core::mmu::vram::STOCK_GP106_6G_RESERVED_BYTES - 1,
         });
         fixture_prom_set(gp106_rom.as_ptr(), gp106_rom.len());
+        let ok_absent = matches!(
+            inforom::locate_pascal_ri_inforom(0x130, 6, probe_boot0, pci, false),
+            inforom::PascalRiLocate::ConfirmedAbsent
+        );
+        assert!(ok_absent);
         populate_live_inforom(gpu_id2, pci, &mut node.gpus.facts_mut(gpu_id2).unwrap().props);
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id2, Some(false), pci, true),
+            apply_live_inforom_retired_pages(node, gpu_id2, Some(false), pci, true, ok_absent),
             Ok(())
         );
         let mut r2 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
@@ -8872,9 +8973,14 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
             node, gpu_id2, &mut r2.0, &mut s2.0
         ));
         fixture_mmio_fail_read(0x30_0200);
+        let failed_absent = matches!(
+            inforom::locate_pascal_ri_inforom(0x130, 6, probe_boot0, pci, false),
+            inforom::PascalRiLocate::ConfirmedAbsent
+        );
+        assert!(!failed_absent);
         populate_live_inforom(gpu_id2, pci, &mut node.gpus.facts_mut(gpu_id2).unwrap().props);
         assert_eq!(
-            apply_live_inforom_retired_pages(node, gpu_id2, Some(false), pci, true),
+            apply_live_inforom_retired_pages(node, gpu_id2, Some(false), pci, true, failed_absent),
             Ok(())
         );
         let mut r3 = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
@@ -9052,8 +9158,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
         // The second facts section must not give another registration the register reads of this
         // device, or the PBL pages of an earlier scan. The engine in the pool is still the one
         // made above: another activation needs the RM API lock, so end this one the usual way.
-        let node_guard = match relocked {
-            Ok(guard) => guard,
+        let (node_guard, vbios_inforom_absent) = match relocked {
+            Ok(res) => res,
             Err(err) => {
                 return Err(LegacyActivationFailure {
                     error: err,
@@ -9104,8 +9210,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .gpus
             .facts(gpu_id)
             .map_or((None, false), |f| (f.known_ecc_enabled(), f.has_flash_page_list()));
-        let retired_pages =
-            apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
+        let retired_pages = apply_live_inforom_retired_pages(
+            &mut *node,
+            gpu_id,
+            legacy_ecc_enabled,
+            pci,
+            flash_list,
+            vbios_inforom_absent,
+        );
         let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1());
