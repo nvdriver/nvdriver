@@ -11667,7 +11667,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             false
         };
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
-        let (eng_runtime_gen, pci_for_note, refresh_ok) = {
+        let (eng_runtime_gen, pci_for_note, refresh_ok, poll_outcome) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
             let mut refresh_ok = true;
@@ -11679,7 +11679,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                     refresh_ok = eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                 }
             }
-            engines.service_interrupts_for_gpu(gpu_id);
+            let poll_outcome =
+                engines.service_interrupts_for_gpu_outcome(gpu_id, &mut follow_up_faults);
             if deferred_rearm
                 && !irq_quiesced
                 && let Some(eng) = engines.by_gpu_mut(gpu_id)
@@ -11691,13 +11692,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             let (gen_val, pci_val) = engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci));
-            (gen_val, pci_val, refresh_ok)
+            (gen_val, pci_val, refresh_ok, poll_outcome)
         };
         crate::rmapi_engine::schedule_pgraph_rc_batch(
             gpu_id,
             eng_runtime_gen,
             &mut follow_up_faults,
         );
+        match poll_outcome {
+            crate::rmapi_engine::PfifoPollOutcome::BudgetExhausted => {
+                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, None);
+            }
+            crate::rmapi_engine::PfifoPollOutcome::RetryableIoError => {
+                crate::rmapi_engine::request_pgraph_rc_poll(gpu_id, Some(5));
+            }
+            crate::rmapi_engine::PfifoPollOutcome::Complete
+            | crate::rmapi_engine::PfifoPollOutcome::Deferred => {}
+        }
         if !refresh_ok {
             if irq_quiesced {
                 // `live_irq_mask` only masks managed PFIFO/PGRAPH bits; when refresh fails
