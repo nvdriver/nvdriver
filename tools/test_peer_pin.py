@@ -18,6 +18,7 @@ impl<T> SlotStorage<T> for V<Option<T>> {
  fn as_slice(&self)->&[Option<T>]{&self.0}
  fn as_mut_slice(&mut self)->&mut[Option<T>]{&mut self.0}
  fn push_none(&mut self)->Option<usize>{self.0.push(None);Some(self.0.len()-1)}
+ fn pop_slot(&mut self){self.0.pop();}
 }
 impl<T> VecStorage<T> for V<T>{
  const EMPTY: Self=V(Vec::new());
