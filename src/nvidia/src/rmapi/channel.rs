@@ -27,7 +27,7 @@
 //!
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
-use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::fifo::{self, RamfcParameters};
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -2460,22 +2460,6 @@ fn quad(params: &[u8], offset: usize) -> u64 {
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
     crate::le::idx::put_u32(params, offset, value);
-}
-
-/// The RAMFC services of `fifo::initialize_ramfc` for a channel that is being built: the
-/// timeslice registration and the copy-engine runlist lookup belong to the provider's
-/// schedule path, and the flush follows the write of the words.
-struct ImageOnly;
-impl RamfcServices for ImageOnly {
-    fn register_timeslice(&mut self) -> Result<NvStatus, NvStatus> {
-        Ok(status::OK)
-    }
-    fn resolve_copy_engine_runlist(&mut self) -> Result<NvStatus, NvStatus> {
-        Ok(status::OK)
-    }
-    fn flush_system_memory(&mut self, _: &[u8]) -> Result<NvStatus, NvStatus> {
-        Ok(status::OK)
-    }
 }
 
 /// A group request after the resource server.
@@ -7252,14 +7236,10 @@ struct Physical<'a> {
 }
 
 /// The RAMFC of a new channel as the write sequence of `_nv028300rm`; the values are
-/// those of `fifo::initialize_ramfc`.
+/// those of `fifo::ramfc_words` / `fifo::initialize_ramfc`.
 #[inline(never)]
 fn ramfc(parameters: &RamfcParameters, sink: &mut dyn FnMut(Op) -> NvStatus) -> NvStatus {
-    let mut memory = [0u8; image::RAMFC_IMAGE_BYTES];
-    if fifo::initialize_ramfc(&mut memory, *parameters, &mut ImageOnly).is_err() {
-        return status::INVALID_ARGUMENT;
-    }
-    image::ramfc_words(&memory, parameters, sink)
+    image::ramfc_from_parameters(parameters, sink)
 }
 
 impl<A: RmAlloc> RunlistOwner for Table<A> {

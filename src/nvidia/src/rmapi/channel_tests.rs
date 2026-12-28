@@ -5996,7 +5996,50 @@ fn ramfc_write_list_reproduces_the_encoder() {
         }
         slots.extend([0xf4, 0xf4, 0xac]);
         assert_eq!(order, slots);
+
+        let mut direct_built = [0u8; image::RAMFC_IMAGE_BYTES];
+        let mut direct_order = Vec::new();
+        let direct_result = image::ramfc_from_parameters(&parameters, &mut |op| {
+            match op {
+                image::Op::Write(words) => {
+                    for (offset, value) in words {
+                        direct_order.push(*offset);
+                        direct_built[*offset as usize..*offset as usize + 4]
+                            .copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+                image::Op::Write64 { .. } | image::Op::Flush => unreachable!(),
+                image::Op::Modify { offset, clear, set } => {
+                    direct_order.push(offset);
+                    let at = offset as usize;
+                    let old = word(&direct_built, at);
+                    put(&mut direct_built, at, old & !clear | set);
+                }
+            }
+            status::OK
+        });
+        assert_eq!(direct_result, status::OK);
+        assert_eq!(direct_built[..], expected[..]);
+        assert_eq!(direct_order, slots);
     }
+    let invalid = RamfcParameters {
+        gpfifo_va: 0,
+        gpfifo_entries: 3, // not a power of two
+        channel_id: 0,
+        veid: 0,
+        device_mask: 0,
+        default_device: 0,
+        acquire_timeout_ms: 0,
+        acquire_timeout_enabled: false,
+        privileged: false,
+        flag_3f9: false,
+        engine_mode_84c: None,
+        method_buffer: None,
+    };
+    assert_eq!(
+        image::ramfc_from_parameters(&invalid, &mut |_| unreachable!()),
+        status::INVALID_ARGUMENT
+    );
 }
 
 #[test]
