@@ -110,7 +110,10 @@ impl Engines for EngineTopology<'_> {
     }
 
     fn in_caps(&self, engine_type: u32) -> bool {
-        self.reported_capability(engine_type).unwrap_or(false)
+        self.mapping
+            .rm_slot(engine_type)
+            .and_then(|rm| self.reported_capability(rm as u32))
+            .unwrap_or(false)
     }
 }
 
@@ -140,6 +143,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvdec0_capability_is_independent_of_copy10() {
+        for (bit, present) in [(29, true), (19, false)] {
+            let caps = [1 << bit, 0, 0];
+            let topology = EngineTopology::new(&[0; 64], &[false; 64], &caps);
+            assert_eq!(topology.in_caps(0x13), present);
+            assert_eq!(topology.reported_capability(19), Some(!present));
+        }
+    }
+
+    #[test]
     fn all_engine_types_preserve_distinct_existing_projections() {
         for seed in 0..64 {
             let runlists = core::array::from_fn(|i| (i * 17 + seed) as u8);
@@ -167,7 +180,8 @@ mod tests {
                 assert_eq!(t.in_fifo(client), client < 64 && valid[client as usize]);
                 assert_eq!(
                     t.in_caps(client),
-                    client < 96 && caps[(client / 32) as usize] >> (client % 32) & 1 != 0
+                    nv2080_to_rm_engine_type(client)
+                        .is_some_and(|rm| caps[rm / 32] >> (rm % 32) & 1 != 0)
                 );
                 for policy in [DoorbellPolicy::Legacy, DoorbellPolicy::Runlist] {
                     for chid in [0, 1, 0xfff, 0x1000, u32::MAX] {

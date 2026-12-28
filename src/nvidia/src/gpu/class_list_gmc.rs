@@ -51,7 +51,7 @@ pub enum Eng {
     Pmu,
     /// `ENG_SEC2` (`HOPPER_SEC2_WORK_LAUNCH_A` on GB20x+, checked against `RM_ENGINE_TYPE_SEC2`
     /// caps in `ogkm-620.85.02` `gpu.c:7018-7020`).
-    Sec2(u32),
+    Sec2Caps(u32),
     /// Explicitly classified future firmware-owned engine instance. An extractor
     /// must establish the report source before emitting this descriptor.
     Reported(ReportedEngine),
@@ -112,10 +112,7 @@ pub fn boot_class_list_probe(
     let Some(b) = reply.filter(|_| status == 0) else {
         return Ok(None);
     };
-    let word = |i: usize| {
-        b.get(4 * i..4 * i + 4)
-            .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-    };
+    let word = |i: usize| crate::le::get::u32(b, 4 * i);
     let n = (word(0).unwrap_or(0) as usize).min(CLASSLIST_MAX);
     Ok(Some((1..=n).any(|i| word(i) == Some(PMU_CLASS))))
 }
@@ -147,7 +144,7 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         Eng::Sec2 => ReportedEngine::Caps(SEC2).present(engines),
         Eng::Gr(t) => t == GR0 || ReportedEngine::Fifo(t).present(engines),
         Eng::Ce(t) => ReportedEngine::Fifo(t).present(engines),
-        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) | Eng::Sec2(t) => {
+        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) | Eng::Sec2Caps(t) => {
             ReportedEngine::Caps(t).present(engines)
         }
         Eng::Reported(report) => report.present(engines),

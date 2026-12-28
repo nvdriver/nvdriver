@@ -406,7 +406,7 @@ fn gb203_620_class_db_filters_sec2_by_caps() {
         .find(|p| p.version == "620.85.02")
         .expect("620.85.02 profile");
     let db = local_class_db(p, 0x1b0, 3).expect("GB203 class_db admitted in 620.85.02");
-    assert!(db.iter().any(|&(c, e)| c == 0xcba2 && e == Eng::Sec2(0x26)));
+    assert!(db.iter().any(|&(c, e)| c == 0xcba2 && e == Eng::Sec2Caps(0x26)));
 
     struct Sec2Caps(bool);
     impl Engines for Sec2Caps {

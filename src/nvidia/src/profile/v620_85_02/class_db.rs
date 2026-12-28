@@ -259,7 +259,7 @@ static GB202: [(u32, Eng); 170] = [
     (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
     (0xc076, Sw), // GP100_UVM_SW
     (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
-    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xcba2, Sec2Caps(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
     (0xc661, Gpu), // HOPPER_USERMODE_A
     (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
     (0xa080, Gpu), // KEPLER_DEVICE_VGPU
@@ -433,7 +433,7 @@ static GB203: [(u32, Eng); 165] = [
     (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
     (0xc076, Sw), // GP100_UVM_SW
     (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
-    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xcba2, Sec2Caps(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
     (0xc661, Gpu), // HOPPER_USERMODE_A
     (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
     (0xa080, Gpu), // KEPLER_DEVICE_VGPU
@@ -602,7 +602,7 @@ static GB205: [(u32, Eng); 161] = [
     (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
     (0xc076, Sw), // GP100_UVM_SW
     (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
-    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xcba2, Sec2Caps(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
     (0xc661, Gpu), // HOPPER_USERMODE_A
     (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
     (0xa080, Gpu), // KEPLER_DEVICE_VGPU
@@ -767,7 +767,7 @@ static GB207: [(u32, Eng); 160] = [
     (0x9096, KernelMemorySystem), // GF100_ZBC_CLEAR
     (0xc076, Sw), // GP100_UVM_SW
     (0xc86f, KernelFifo), // HOPPER_CHANNEL_GPFIFO_A
-    (0xcba2, Sec2(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
+    (0xcba2, Sec2Caps(0x26)), // HOPPER_SEC2_WORK_LAUNCH_A, ENG_SEC2
     (0xc661, Gpu), // HOPPER_USERMODE_A
     (0xa06c, KernelFifo), // KEPLER_CHANNEL_GROUP_A
     (0xa080, Gpu), // KEPLER_DEVICE_VGPU
