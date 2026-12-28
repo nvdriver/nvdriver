@@ -1165,6 +1165,7 @@ mod tests {
                     }
                 }
 
+                let g = crate::ga10x::get(gpu_id).unwrap();
                 // Re-retain and destroy via `obj_free` -> `channel_gone_registration` also removes cleanly.
                 assert!(channel_retained(g, client, ce_chan, va_space));
                 {

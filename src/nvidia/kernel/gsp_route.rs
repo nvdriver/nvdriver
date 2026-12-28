@@ -14671,8 +14671,8 @@ pub(crate) fn ga10x_retain_into(
     // so the channel's work-submit token is written to its error notifier (`hObjectError`
     // slot `notif_index`, default 1) before `UVM_REGISTER_CHANNEL` returns.
     match objs::work_submit_token(g, client, object) {
-        Ok(Some(_)) => {}
-        Ok(None) => return Some(ST_INVALID_STATE),
+        Ok(None) if tsg.is_none() => return Some(ST_INVALID_STATE),
+        Ok(_) => {}
         Err(st) => return Some(st),
     }
     out.token = (u64::from(client) << 32) | u64::from(object);
@@ -29698,69 +29698,7 @@ mod tests {
         client: u32,
         device: u32,
     ) -> u64 {
-        use nv_rs_core::rmapi::{
-            channel::NoEngine,
-            client::UserWrites,
-            escape,
-            memory::NoOs,
-            node::Call,
-            server::Caller,
-            status as rm_status,
-        };
-
-        node.gpu_open(0).unwrap();
-        let mut writes = UserWrites::default();
-        let call = Call {
-            caller: Caller {
-                owner,
-                pid,
-                admin: false,
-                gpu_access: u32::MAX,
-                pinned: false,
-            },
-            escape: escape::RM_ALLOC,
-            control_node: true,
-        };
-        let mut top = [0u8; 48];
-        wr(&mut top, 0, client);
-        wr(&mut top, 8, client);
-        wr(&mut top, 12, 0x0041);
-        assert_eq!(
-            node.execute_full(
-                &mut NoOs,
-                &mut NoEngine,
-                &call,
-                &mut top,
-                &mut [],
-                &mut [],
-                &mut writes
-            ),
-            0
-        );
-        assert_eq!(rd(&top, 40), rm_status::OK.0);
-
-        let mut top = [0u8; 48];
-        wr(&mut top, 0, client);
-        wr(&mut top, 4, client);
-        wr(&mut top, 8, device);
-        wr(&mut top, 12, 0x0080);
-        top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
-        let mut dev_params = [0u8; 56];
-        wr(&mut dev_params, 4, client);
-        dev_params[48] = 2;
-        assert_eq!(
-            node.execute_full(
-                &mut NoOs,
-                &mut NoEngine,
-                &call,
-                &mut top,
-                &mut dev_params,
-                &mut [],
-                &mut writes
-            ),
-            0
-        );
-        assert_eq!(rd(&top, 40), rm_status::OK.0);
+        crate::rmapi_node::test_alloc_client_device(node, owner, pid, client, device);
         let space_id = node.classes.device_default_space_id(client, device);
         assert_ne!(space_id, 0);
         space_id
@@ -29817,8 +29755,8 @@ mod tests {
                 |gsp| {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
                         let g = ga10x::get(gpu).unwrap();
-                        g.runlist[1] = 0;
-                        g.runlist_valid[1] = true;
+                        // Grouped retention must succeed without a local doorbell observation.
+                        g.runlist_valid[1] = false;
                         g.runlist[0x0b] = 4;
                         g.runlist_valid[0x0b] = true;
 
@@ -29968,6 +29906,7 @@ mod tests {
                     let bad_ret =
                         ga10x_retain_into(client, bad_chan, Some((gpu, space_id)), &mut bad_info);
 
+                    let g = ga10x::get(gpu).unwrap();
                     g.mem.test_set_ram_backing(
                         err_base,
                         1,
