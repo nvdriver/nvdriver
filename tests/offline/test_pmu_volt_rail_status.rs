@@ -6433,43 +6433,36 @@ fn power_balance_sends_clock_notice_after_perf_load_and_on_gpc_change() {
         rom[0x660..0x664].copy_from_slice(&0xf00u32.to_le_bytes());
         rom[0xf00..0xf07].copy_from_slice(&[0x50, 6, 3, 2, 6, 8, 0x07]);
         let p0 = 0xf06 + 3 + 8 * 6;
-        rom[p0] = 0x0f;
-        rom[p0 + 45..][..2].copy_from_slice(&disp.to_le_bytes());
+        rom[p0] = 0x0f; rom[p0 + 45..][..2].copy_from_slice(&disp.to_le_bytes());
         io.state.pmu_vbios.replace(Some(PmuVbios(rom)));
         for (r, v) in [(0x13_2a58, gpc), (0x13_6458, 163 << 4), (0x13_6e58, 159 << 4), (0x13_6658, 154 << 4)] { io.registers.clocks.insert(r, v); }
-        POWER_BALANCE.set(enabled);
-        POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
-        let _ = start_up_to(io, 0);
-        POWER_ACCEPTED.set(None);
-        POWER_BALANCE.set(false);
+        POWER_BALANCE.set(enabled); POWER_ACCEPTED.set(Some(Some((1, 1, 9))));
+        let _ = start_up_to(io, 0); POWER_ACCEPTED.set(None); POWER_BALANCE.set(false);
     };
     let notices = |io: &PmuIo<'_, '_>| io.posts.iter().map(|p| p.command).filter(|c| c[0] == 0x13 && c[1] == 0x0a).collect::<Vec<_>>();
     let s27 = || POWER_LOGS.with(|v| v.borrow().iter().filter(|l| l.0 == 27 && l.1 == 4).map(|l| (l.2, l.3)).collect::<Vec<_>>());
     runtime_case(693_750, |io| {
         let req = |ndiv: u32| 0x3020_000c | (ndiv << 4);
-        setup(io, req(172), 810, true);
-        assert!(io.state.pmu_vbios.borrow().is_none());
-        runtime_pmu_clock_notice(io, None, 877_500);
+        setup(io, req(172), 810, true); assert!(io.state.pmu_vbios.borrow().is_none()); runtime_pmu_clock_notice(io, None, 877_500);
         assert_eq!((notices(io), *io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow()), (vec![NOTICE], 1, req(172)));
-        runtime_pmu_clock_notice(io, Some(0), 877_500);
-        assert_eq!(notices(io).len(), 1);
+        runtime_pmu_clock_notice(io, Some(0), 877_500); assert_eq!(notices(io).len(), 1);
+        io.registers.clocks.insert(GPC_REQUEST, req(160)); io.reply_ns = Some(200_000_000);
+        for left_us in [0, 100_000, 299_999] {
+            let b = Some(level_guard::Budget::lasting(clock::NS.get(), left_us));
+            io.state.budget.replace(b); runtime_pmu_clock_notice(io, Some(0), 877_500);
+            assert_eq!((notices(io).len(), *io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow(), s27().len(), *io.state.budget.borrow()), (1, 1, req(172), 1, b));
+        }
+        let mut b = Some(level_guard::Budget::lasting(clock::NS.get(), 300_000));
         for ndiv in [40, 18, 300, 172] {
-            io.registers.clocks.insert(GPC_REQUEST, req(ndiv));
-            io.registers.gpc_after_read = (ndiv == 40).then_some(req(18));
-            runtime_pmu_clock_notice(io, Some(0), 877_500);
+            io.state.budget.replace(b); io.registers.clocks.insert(GPC_REQUEST, req(ndiv)); io.registers.gpc_after_read = (ndiv == 40).then_some(req(18));
+            runtime_pmu_clock_notice(io, Some(0), 877_500); assert_eq!(*io.state.budget.borrow(), b); b = None; io.reply_ns = None; io.state.budget.replace(None);
             let payload = (io.posts.last().unwrap().element + REQUEST_OFFSET) as usize;
-            let sent = core::array::from_fn(|i| nv_rs_core::le::idx::u32(&io.surface, payload + 0x14 + 12 * i));
-            assert_eq!(sent, [ndiv * 7_500, 1_222_500, 877_500, 1_192_500, 540_000, 1_155_000, 540_000, 810_000, 3, 571_000]);
+            assert_eq!(core::array::from_fn(|i| nv_rs_core::le::idx::u32(&io.surface, payload + 0x14 + 12 * i)), [ndiv * 7_500, 1_222_500, 877_500, 1_192_500, 540_000, 1_155_000, 540_000, 810_000, 3, 571_000]);
         }
         assert_eq!((notices(io).len(), *io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow(), s27()), (5, 2, req(172), vec![(0, req(172)), (0, req(40))]));
-        assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4));
-        assert_eq!((*io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow()), (0, 0));
+        assert!(pmu_handle_halted_cpuctl(io, 0, 1 << 4) && (*io.state.clock_notice_state.borrow(), *io.state.clock_notice_word.borrow()) == (0, 0));
     });
-    for (enabled, mclk, gpc, disp, invalid_reg) in [
-        (false, 877_500, 172 << 4, 1080, None), (true, 0, 172 << 4, 1080, None),
-        (true, 877_500, 0, 1080, None), (true, 877_500, 0xbadf_1100, 1080, None),
-        (true, 877_500, 172 << 4, 0, None),
-    ].into_iter().chain([0x13_6458, 0x13_6e58, 0x13_6658].map(|reg| (true, 877_500, 172 << 4, 1080, Some(reg)))) {
+    for (enabled, mclk, gpc, disp, invalid_reg) in [(false, 877_500, 172 << 4, 1080, None), (true, 0, 172 << 4, 1080, None), (true, 877_500, 0, 1080, None), (true, 877_500, 0xbadf_1100, 1080, None), (true, 877_500, 172 << 4, 0, None)].into_iter().chain([0x13_6458, 0x13_6e58, 0x13_6658].map(|reg| (true, 877_500, 172 << 4, 1080, Some(reg)))) {
         runtime_case(693_750, |io| {
             setup(io, gpc, disp, enabled);
             if let Some(reg) = invalid_reg { io.registers.clocks.insert(reg, 0); }
@@ -6479,8 +6472,7 @@ fn power_balance_sends_clock_notice_after_perf_load_and_on_gpc_change() {
     }
     for mode in [Mode::Fw(0x56), Mode::Unclean(2, 0, 1), Mode::Unclean(0, 1, 0)] {
         runtime_case(693_750, |io| {
-            setup(io, 172 << 4, 1080, true);
-            runtime_pmu_clock_notice(io, None, 877_500);
+            setup(io, 172 << 4, 1080, true); runtime_pmu_clock_notice(io, None, 877_500);
             assert_eq!(nv_rs_core::le::idx::u32(&io.surface, (io.posts.last().unwrap().element + REQUEST_OFFSET) as usize + 0x68), 1_080_000);
             io.cmd_mode = Some((NOTICE, 3, mode));
             for gpc in [160 << 4, 150 << 4, 140 << 4] { io.registers.clocks.insert(0x13_2a58, gpc); runtime_pmu_clock_notice(io, Some(0), 877_500); }
@@ -6488,25 +6480,29 @@ fn power_balance_sends_clock_notice_after_perf_load_and_on_gpc_change() {
             assert!(*io.state.clock_notice_state.borrow() == 0 && notices(io).len() == 3 && logs.len() == 3 && logs[2].0 != 0 && logs[2].1 == 150 << 4, "{mode:?} {logs:?}");
         });
     }
+    // Shared 4 s tick deadline: defer notices when < 300 ms remains (missed raise or slow power read), then send on the next tick.
+    for missed in [true, false] {
+        runtime_case(693_750, |io| {
+            io.set_lands = missed.then_some((718_750, 160));
+            let mut run = started(io, 750_000);
+            (io.set_lands, run.tick_aux.live_mclk_khz) = (None, 877_500);
+            for reg in [0x13_6458, 0x13_6e58, 0x13_6658] { io.registers.clocks.insert(reg, 160 << 4); }
+            (*io.state.clock_notice_state.borrow_mut(), *io.state.clock_notice_p0.borrow_mut()) = (1, Some((1, 1080)));
+            if missed { io.reply_ns = Some(760_000_000); } else { (*io.state.status_shape.borrow_mut(), io.copy_out_power, io.power_reply_ns, io.reply_ns) = (Some((1, 1)), vec![(0, 400_000)], Some(3_850_000_000), Some(10_000_000)); }
+            assert!(tick_once(io, &mut run) < 4 * S + S / 10 && notices(io).is_empty() && *io.state.clock_notice_state.borrow() == 1);
+            (io.power_reply_ns, io.reply_ns) = (None, Some(90_000_000));
+            assert!(tick_once(io, &mut run) < S && (notices(io).len(), *io.state.clock_notice_state.borrow()) == (1, 2));
+        });
+    }
+    // A silent startup notice waits 300 ms, blocks the first power read and seeds the floor.
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
-        for reg in [0x13_6458, 0x13_6e58, 0x13_6658] { io.registers.clocks.insert(reg, 160 << 4); }
-        run.tick_aux.live_mclk_khz = 877_500;
-        (*io.state.clock_notice_state.borrow_mut(), *io.state.clock_notice_p0.borrow_mut()) = (1, Some((1, 1080)));
-        tick_once(io, &mut run);
-        assert_eq!((notices(io).len(), *io.state.clock_notice_state.borrow()), (1, 2));
-    });
-    // A silent startup notice blocks the first power read and seeds the floor.
-    runtime_case(693_750, |io| {
-        let mut run = started(io, 750_000);
-        watch_an_input(io);
-        io.copy_out_power = vec![(0, 100_000), (3, 12_000)];
+        watch_an_input(io); io.copy_out_power = vec![(0, 100_000), (3, 12_000)];
         for (r, v) in [(0x13_6458, 163 << 4), (0x13_6e58, 159 << 4), (0x13_6658, 154 << 4)] { io.registers.clocks.insert(r, v); }
-        (*io.state.perf_loaded.borrow_mut(), *io.state.clock_notice_p0.borrow_mut()) = (true, Some((1, 1080)));
-        io.cmd_mode = Some((NOTICE, 1, Mode::Silent));
-        runtime_pmu_clock_notice(io, None, 877_500);
+        (*io.state.perf_loaded.borrow_mut(), *io.state.clock_notice_p0.borrow_mut(), io.cmd_mode, io.reply_ns) = (true, Some((1, 1080)), Some((NOTICE, 1, Mode::Silent)), Some(S));
+        let t0 = clock::NS.get(); runtime_pmu_clock_notice(io, None, 877_500);
+        io.reply_ns = None; assert_eq!(clock::NS.get() - t0, 300_000_000); assert_eq!(pmu_power_read(io), None);
         let posts = io.posts.len();
-        assert_eq!(pmu_power_read(io), None);
         seed_power_cap_gov(io, false, &mut run.tick_aux.power_cap_gov, run.tick_aux.applied_gpc_ndiv);
         assert_eq!((run.tick_aux.power_cap_gov.ceiling(250_000), io.registers.gpc_ndiv()), (74, 172));
         tick_once(io, &mut run);

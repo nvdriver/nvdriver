@@ -95,8 +95,7 @@ FUNCTIONS = [
     "runtime_pmu_clk_load_groups",
     "pmu_read_vf_status",
     "runtime_pmu_perf_load",
-    "pmu_send_clock_notice",
-    "runtime_pmu_clock_notice",
+    "pmu_send_clock_notice", "runtime_pmu_clock_notice",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -350,6 +349,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertIn(unwatched + check, source)
         init_aux = source.split("fn runtime_init_tick_aux(", 1)[1].split("struct RuntimeP0State", 1)[0]
         seed = "seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);"
+        self.assertLess(init_aux.index("if goes_on { runtime_pmu_clock_notice(io, None, hbm_session.current_khz); }"), init_aux.index(".or_else(|| pmu_power_read(io))"))
         self.assertLess(init_aux.index(".or_else(|| pmu_power_read(io))"), init_aux.index(seed))
         # A new worker resets energy, seeds it with the first reading and includes startup time.
         self.assertIn("reset_live_energy_mj(init_gpu_id);", init_aux)

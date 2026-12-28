@@ -5147,6 +5147,7 @@ fn run_runtime_engines(
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
+                                        set_parts_budget(parts_ptr, Some(level_guard::Budget::lasting(tick_start_ns, TICK_PMU_US)));
                                         let mut pio = PmuIo {
                                             registers: &mut *regs,
                                             // SAFETY: `parts_ptr` stays valid for the hold; no other borrow is live.
@@ -9720,23 +9721,25 @@ fn runtime_pmu_perf_load(io: &mut PmuIo<'_, '_>, groups_clean: bool) {
 }
 
 /// Sends `PERF 0x0a` with NAFLL and MCLK readings, P0 DISP, and fixed HUB/PWR/PCIe/HOST.
-/// Refuses zero clock domains that could halt the PMU at `0x20628`.
+/// Refuses zero clock domains that could halt the PMU at `0x20628`, and defers when the active budget has under 300 ms left.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pmu_send_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: u32, mclk_khz: u32, gpc_word: u32) -> u32 {
+fn pmu_send_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: u32, mclk_khz: u32, gpc_word: u32) -> Option<u32> {
+    let saved_budget = *field!(io, budget);
+    let wait = level_guard::Budget::lasting(crate::clock::LinuxClock.monotonic_ns(), 300_000);
+    if saved_budget.is_some_and(|b| b.deadline_ns() < wait.deadline_ns()) { return None; }
     let decode = |w: u32| nv_rs_core::gpu::nafll_clock::decode_nafll_khz_with_min(0x1400_00a1, w, 18).unwrap_or(0);
     let mut nafll = |reg: u32| decode(io.registers.read32(reg).unwrap_or(0));
     let live @ [gpc, xbar, mclk, sys, nvd] = [decode(gpc_word), nafll(0x13_6458), mclk_khz, nafll(0x13_6e58), nafll(0x13_6658)];
-    if live.contains(&0) { return 0x207; }
-    let Some((level, disp)) = *field!(io, clock_notice_p0) else { return 0x208; };
-    if disp == 0 { return 0x207; }
+    if live.contains(&0) { return Some(0x207); }
+    let Some((level, disp)) = *field!(io, clock_notice_p0) else { return Some(0x208); };
+    if disp == 0 { return Some(0x207); }
     let khz = [gpc, xbar, mclk, sys, 540_000, nvd, 540_000, u32::from(disp) * 1_000, 3, 571_000];
     let mut rpc = nv_rs_core::gpu::pmu_vfe::build_gv100_clock_notice_rpc(level, &khz);
-    let saved_budget = *field!(io, budget);
-    *field!(io, budget) = Some(level_guard::Budget::lasting(crate::clock::LinuxClock.monotonic_ns(), 300_000));
+    *field!(io, budget) = Some(wait);
     let st = pmu_exec_clean_rpc(io, gpu_id, &mut rpc);
     *field!(io, budget) = saved_budget;
-    if st != 0 { st } else if field!(io, transport).has_failed() { 0x20a } else { 0 }
+    Some(if st != 0 { st } else if field!(io, transport).has_failed() { 0x20a } else { 0 })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -9753,7 +9756,7 @@ fn runtime_pmu_clock_notice(io: &mut PmuIo<'_, '_>, gpu_id: Option<u32>, mclk_kh
     });
     let word = io.registers.read32(nv_rs_core::gpu::gv100_p0_boost::NAFLL_GPC + nv_rs_core::gpu::gv100_p0_boost::NAFLL_OFF_SW_FREQ_REQ).unwrap_or(0);
     if !startup && (word == 0 || word == *field!(io, clock_notice_word)) { return; }
-    let st = pmu_send_clock_notice(io, gpu_id, mclk_khz, word);
+    let Some(st) = pmu_send_clock_notice(io, gpu_id, mclk_khz, word) else { return; };
     *field!(io, clock_notice_word) = word;
     *field!(io, clock_notice_state) = if st != 0 { 0 } else if startup { 1 } else { 2 };
     // SAFETY: scalar diagnostic values only.
