@@ -65,6 +65,7 @@ struct State {
     volt_standard_loaded: RefCell<bool>,
     clk_groups_loaded: RefCell<bool>,
     perf_loaded: RefCell<bool>,
+    clock_notice: RefCell<Option<ClockNotice>>,
     kernel_state: RefCell<u32>,
     events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
@@ -6342,6 +6343,76 @@ fn power_balance_sends_clk_groups_one_through_five_in_order() {
         assert_eq!(sent, vec![[0x0d, 0, 1, 0], [0x0d, 0, 2, 0]]);
         assert!(!*io.state.clk_groups_loaded.borrow());
         assert_eq!(stage27_clk(), vec![(2, 0x202, 2)]);
+    });
+}
+
+const NOTICE: [u8; 4] = [0x13, 0x0a, 0, 0];
+
+#[test]
+fn startup_notice_uses_the_same_disp_as_pstate_and_restores_budget() {
+    for (raw, expected) in [(0x4000u16, 0), (0xc000 | 1080, 1_080_000)] {
+        runtime_case(693_750, |io| {
+            let PmuVbios(mut rom) = PmuVbios::with_fan();
+            rom[0x40..0x42].copy_from_slice(&[0x80, 0x03]);
+            rom[0x380..0x389].copy_from_slice(&[0x50, 6, 3, 1, 6, 8, 15, 0, 0]);
+            rom[0x3b3..0x3b5].copy_from_slice(&raw.to_le_bytes());
+            let image = PmuVbios(rom);
+            let vb = image.tables().unwrap();
+            let group = gv100_pmu_tables::GROUPS.iter().position(|g| g.class == 0x1c).unwrap();
+            let mut disp = [0xff; 4];
+            let offset = 0x10 + 0x14 + 7 * 12;
+            gv100_pmu_tables::emit(&vb, group, &mut |at, byte| {
+                if (offset..offset + 4).contains(&at) { disp[(at - offset) as usize] = byte; }
+            }).unwrap();
+            assert_eq!(u32::from_le_bytes(disp), expected, "serialized DISP");
+            let (rank, disp_khz) = gv100_pmu_tables::p0_notice_data(&vb).unwrap();
+            io.registers.set_boot_clocks();
+            io.state.clock_notice.replace(Some(ClockNotice { rank, disp_khz, word: 0, changed: false }));
+            io.state.perf_loaded.replace(true);
+            let saved = level_guard::Budget::lasting(clock::NS.get(), 50_000);
+            io.state.budget.replace(Some(saved));
+            io.reply_ns = Some(S / 10);
+            runtime_clock_notice(io, 0, 877_000, true);
+            assert_eq!(*io.state.budget.borrow(), Some(saved));
+            assert_eq!(io.state.clock_notice.borrow().is_some(), expected != 0);
+            if expected == 0 {
+                assert!(io.posts.is_empty());
+            } else {
+                let post = io.posts.last().unwrap();
+                assert_eq!(post.command, NOTICE);
+                let off = (post.element + REQUEST_OFFSET) as usize + 0x14 + 7 * 12;
+                assert_eq!(nv_rs_core::le::idx::u32(&io.surface, off), expected);
+            }
+        });
+    }
+}
+
+#[test]
+fn fan_goes_first_and_short_tick_defers_without_losing_the_change() {
+    with_running_fan(|io| {
+        let mut run = started(io, 750_000);
+        run.tick_aux.live_mclk_khz = 877_000;
+        io.state.perf_loaded.replace(true);
+        io.state.clock_notice.replace(Some(ClockNotice { rank: 0, disp_khz: 810_000, word: 74 << 4, changed: false }));
+        io.state.status_shape.replace(Some((1, 1)));
+        for delay in [1_850_000_000, 0] {
+            run.tick_aux.tick_pace = Default::default();
+            io.power_reply_ns = Some(1_900_000_000);
+            io.reply_ns = Some(delay);
+            let before = io.posts.len();
+            tick_once(io, &mut run);
+            let posts: Vec<_> = io.posts[before..].iter().map(|p| p.command)
+                .filter(|p| matches!(*p, FAN_STATUS | NOTICE)).collect();
+            assert_eq!(posts, if delay == 0 { &[FAN_STATUS, NOTICE][..] } else { &[FAN_STATUS][..] });
+        }
+        *io.registers.clocks.get_mut(&GPC_REQUEST).unwrap() ^= 1;
+        io.fw_on_func = Some((0x0a, 0x56));
+        runtime_clock_notice(io, 0, 877_000, false);
+        assert!(io.state.clock_notice.borrow().is_none(), "firmware refusal");
+        let count = io.posts.len();
+        *io.registers.clocks.get_mut(&GPC_REQUEST).unwrap() ^= 1;
+        runtime_clock_notice(io, 0, 877_000, false);
+        assert_eq!(io.posts.len(), count, "notice after failure");
     });
 }
 

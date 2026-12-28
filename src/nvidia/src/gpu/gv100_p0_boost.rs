@@ -1093,7 +1093,8 @@ fn write_vid_pwm<R: RegisterIo, D: FnMut(u32)>(
     VidWriteResult::PostWriteAmbiguous
 }
 
-fn ramp_ndiv(word: u32) -> Option<u16> {
+/// Decode a GV100 clock request down to the 135 MHz idle floor.
+pub fn ramp_ndiv(word: u32) -> Option<u16> {
     let ndiv = ((word & NAFLL_NDIV_MASK) >> 4) as u16;
     (!is_bus_error(word) && (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(&ndiv)).then_some(ndiv)
 }

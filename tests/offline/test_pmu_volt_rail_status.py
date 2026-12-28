@@ -95,6 +95,7 @@ FUNCTIONS = [
     "runtime_pmu_clk_load_groups",
     "pmu_read_vf_status",
     "runtime_pmu_perf_load",
+    "runtime_clock_notice",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -261,8 +262,11 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("impl RuntimeP0State {")
     chunks.append(source[start:source.index("\n}", start) + 2])
     chunks.append(extract_tick(source))
+    start = source.index("fn runtime_init_tick_aux(")
+    startup = source[start:source.index("    let init_power_mw", start)]
+    assert startup.index("runtime_hbm_startup(") < startup.index("runtime_clock_notice(io,")
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
-    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
+    for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", "#[derive(Clone, Copy)]\nstruct ClockNotice {", no_fan):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])
     start = source.index("    if field!(io, fan).is_none() {")
