@@ -3932,10 +3932,17 @@ pub(crate) fn pre_for_file(
         && owner != KERNEL_MODESET_OWNER
         && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
         && node.explicit_major_for(file_owner, owner).is_none_or(|major| major == 580)
-        && let Err(st) = prepare_nvdec_caps_r580(g, top, params, nested)
     {
-        wr(top, 28, st);
-        return Some(0);
+        match prepare_nvdec_caps_r580(g, top, params, nested) {
+            Err(st) => {
+                wr(top, 28, st);
+                return Some(0);
+            }
+            Ok(Some(instance)) => {
+                return nvdec_caps_v1_gsp(g, client, object, top, nested, instance);
+            }
+            Ok(None) => {}
+        }
     }
     // Deprecated v1 NV0080_CTRL_CMD_GPU_GET_CLASSLIST (0x0080_0201): its classList pointer
     // lives in `nested`; translate through GET_CLASSLIST_V2 (`class_list_v2`: CPU-RM's or GSP-RM's) so
@@ -5716,6 +5723,7 @@ fn forward_r620_resized_gsp(
     Some(0)
 }
 
+/// Return the normalized selector for an advertised V1 decoder to query through V2.
 /// Stock 580.178.04 TU102 and AD102 return OUT_OF_RANGE for an oversized V1 table.
 /// AD102 also does this with an absent decoder or a null table pointer.
 #[inline(never)]
@@ -5724,7 +5732,7 @@ fn prepare_nvdec_caps_r580(
     top: &[u8],
     params: &mut [u8],
     nested: &mut [u8],
-) -> Result<(), u32> {
+) -> Result<Option<u32>, u32> {
     use nv_rs_core::rmapi::channel::ENGINE_NVDEC0;
     use nv_rs_core::rmapi::providers::nvdec_caps::decoder_instance;
     let v1 = rd(top, 8) == 0x0080_1c01;
@@ -5735,10 +5743,9 @@ fn prepare_nvdec_caps_r580(
         rd(params, 8)
     };
     let instance = decoder_instance(requested);
-    // Like kernel_view, leave an unavailable report to the existing route. The caps bits
-    // use NV2080 types (NVDEC0..7 = 0x13..0x1a), not the firmware's RM engine numbers.
-    if g.mem.info.engine_caps[0] == 0 {
-        return Ok(());
+    // The caps bits use NV2080 types (NVDEC0..7 = 0x13..0x1a).
+    if !g.mem.has_engine_report() {
+        return Ok(None);
     }
     if !g.mem.exposed_engines().contains(ENGINE_NVDEC0 + instance) {
         return Err(ST_NOT_SUPPORTED);
@@ -5747,7 +5754,7 @@ fn prepare_nvdec_caps_r580(
     if !v1 && instance != requested {
         wr(params, 8, instance);
     }
-    Ok(())
+    Ok(v1.then_some(instance))
 }
 
 /// The status `NV2080_CTRL_CMD_FIFO_GET_USERD_LOCATION` (`0x2080_110d`) is answered with on the 580 firmware instead of
@@ -6025,6 +6032,44 @@ fn dev_get_caps_v1_gsp(
         return Some(0);
     }
     let v2 = scratch(v2_len);
+    finish_dev_caps_v1(g, (client, object), cmd, v2_cmd, top, v2, &mut nested[..req_len], tbl_len)
+}
+
+fn nvdec_caps_v1_gsp(
+    g: &mut Ga10xGpu,
+    client: u32,
+    object: u32,
+    top: &mut [u8],
+    nested: &mut [u8],
+    instance: u32,
+) -> Option<i32> {
+    use nv_rs_core::rmapi::providers::nvdec_caps::TABLE_BYTES;
+    let v2 = scratch(12);
+    wr(v2, 8, instance);
+    finish_dev_caps_v1(
+        g,
+        (client, object),
+        0x0080_1c01,
+        nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_BSP_1C02,
+        top,
+        v2,
+        &mut nested[..TABLE_BYTES],
+        TABLE_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_dev_caps_v1(
+    g: &mut Ga10xGpu,
+    (client, object): (u32, u32),
+    cmd: u32,
+    v2_cmd: u32,
+    top: &mut [u8],
+    v2: &mut [u8],
+    nested: &mut [u8],
+    tbl_len: usize,
+) -> Option<i32> {
+    let req_len = nested.len();
     let hit = g.rm_ctrl_cache.try_get(0x0080, v2_cmd, v2)
         || (cmd == 0x0080_1102 && g.rm_ctrl_cache.try_get(0x2080, 0x2080_1227, v2));
     if !hit {
@@ -24993,6 +25038,7 @@ mod tests {
                 g.mem.info.engine_caps[0] = 1 << 0x13;
                 for id in [0, 1] {
                     let mut reply = [1, 0, 0, 0, 0x16, 0, 0, 0, 0, 0, 0, 0];
+                    reply[0] += id as u8;
                     wr(&mut reply, 8, id);
                     let key = g.rm_ctrl_cache.pre_key(0x80, V2, &reply);
                     g.rm_ctrl_cache.note_answer(0x80, V2, key, 0, Some(&mut reply));
@@ -25000,6 +25046,7 @@ mod tests {
                 let mut node = Node::new();
                 #[cfg(not(nv_rs_edu_guest))]
                 assert_eq!(node.negotiated_major(owner), Some(620));
+                let expected = |id| [1 + (id == 1) as u8, 0, 0, 0, 0x16, 0, 0, 0];
                 let legacy = |node: &mut Node, id, size, ptr| {
                     let mut p = [0u8; 24];
                     wr(&mut p, 0, size);
@@ -25009,7 +25056,11 @@ mod tests {
                     let mut table = [0xa5; 8];
                     let r = control_through_pre(node, (client, owner), dev, V1, &mut p, &mut table);
                     assert_eq!(p, before);
-                    assert_eq!(table, [0xa5; 8]);
+                    if r == (Some(0), 0) {
+                        assert_eq!(table, expected(id));
+                    } else {
+                        assert_eq!(table, [0xa5; 8]);
+                    }
                     r
                 };
                 let inline = |node: &mut Node, id| {
@@ -25019,7 +25070,7 @@ mod tests {
                     let (rc, st) = control_through_pre(node, (client, owner), dev, V2, &mut p, &mut []);
                     assert_eq!(rc, Some(0));
                     if st == 0 {
-                        assert_eq!(&p[..8], &[1, 0, 0, 0, 0x16, 0, 0, 0]);
+                        assert_eq!(&p[..8], &expected(id));
                     } else {
                         assert_eq!(p, before);
                     }
@@ -25035,14 +25086,20 @@ mod tests {
                     assert_eq!(legacy(&mut node, id, 8, 0x1000), (Some(0), ST_NOT_SUPPORTED));
                     assert_eq!(inline(&mut node, id), (ST_NOT_SUPPORTED, id));
                 }
-                // Valid V1 headers continue to the native provider. V2 uses decoder zero's cache key.
+                // SEC2 alone is a report, even when exposure policy hides it.
+                ga10x::get(gpu).unwrap().mem.info.engine_caps = [0, 0x40, 0];
+                assert_eq!(legacy(&mut node, 0, 8, 0x1000), (Some(0), ST_NOT_SUPPORTED));
+                assert_eq!(inline(&mut node, 0), (ST_NOT_SUPPORTED, 0));
+                ga10x::get(gpu).unwrap().mem.info.engine_caps = [0; 3];
+                assert_eq!(legacy(&mut node, 0, 8, 0x1000), (None, 0));
+                ga10x::get(gpu).unwrap().mem.info.engine_caps[0] = 1 << 0x13;
                 for id in [0, 8, 255] {
-                    assert_eq!(legacy(&mut node, id, 8, 0x1000), (None, 0));
+                    assert_eq!(legacy(&mut node, id, 8, 0x1000), (Some(0), 0));
                     assert_eq!(inline(&mut node, id), (0, 0));
                 }
                 // A synthetic second decoder is usable when its NV2080 engine bit is present.
                 ga10x::get(gpu).unwrap().mem.info.engine_caps[0] |= 1 << 0x14;
-                assert_eq!(legacy(&mut node, 1, 8, 0x1000), (None, 0));
+                assert_eq!(legacy(&mut node, 1, 8, 0x1000), (Some(0), 0));
                 assert_eq!(inline(&mut node, 1), (0, 1));
                 ga10x::get(gpu).unwrap().mem.info.engine_caps[0] = 1 << 0x13;
                 let mut version = [0u8; 72];
