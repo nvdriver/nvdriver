@@ -13839,22 +13839,46 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         Ok((base, page.wrapping_add(offset & 0xfff)))
     }
 
-    /// 0x503c0104 and 0x503c0105 on a ThirdPartyP2P object: the registration of a video
-    /// memory object. Only the workload's form is established: a video memory object of
-    /// the client, registered once, then unregistered.
+    /// ThirdPartyP2P registration (0x503c0104) and removal (0x503c0105).
     fn p2p_video_memory(
         &mut self,
         object: &ObjectRef,
         register: bool,
         params: &mut [u8],
     ) -> NvStatus {
+        let client = object.client;
         let handle = get(params, 0);
-        let Some(entry) = self.classes.memory.find_mut(object.client, handle) else {
-            return if register {
-                status::NOT_SUPPORTED
-            } else {
-                status::OBJECT_NOT_FOUND
+        let Some(device) = self.device_above(object) else {
+            return status::INVALID_OBJECT_PARENT;
+        };
+        if !register {
+            // Removal only looks up an existing registration on this ThirdPartyP2P.
+            let Some(entry) = self.classes.memory.find_mut(client, handle) else {
+                return status::OBJECT_NOT_FOUND;
             };
+            if entry.p2p != object.handle {
+                return status::OBJECT_NOT_FOUND;
+            }
+            entry.p2p = 0;
+            return status::OK;
+        }
+
+        // memGetByHandleAndDevice compares device handles, even on the same GPU.
+        let Some(resource) = self.classes.find(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if resource.kind != Kind::Memory {
+            return status::INVALID_OBJECT_HANDLE;
+        }
+        let owner = self
+            .classes
+            .find(client, resource.parent)
+            .and_then(|parent| self.classes.device_of(&parent));
+        if owner.is_none_or(|d| d.handle != device.handle) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let Some(entry) = self.classes.memory.find_mut(client, handle) else {
+            return status::INVALID_OBJECT;
         };
         // A spilled class 0x40 object is video memory to the client.
         if !matches!(
@@ -13863,22 +13887,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         ) {
             return status::NOT_SUPPORTED;
         }
-        if register {
-            if entry.p2p != 0
-                || quad(params, 24)
-                    .checked_add(quad(params, 16))
-                    .is_none_or(|end| end > entry.size)
-            {
-                return status::NOT_SUPPORTED;
-            }
-            entry.p2p = object.handle;
-            status::OK
-        } else if entry.p2p == object.handle {
-            entry.p2p = 0;
-            status::OK
-        } else {
-            status::OBJECT_NOT_FOUND
+
+        // R580 third_party_p2p_ctrl.c validates the range before inserting the handle.
+        let (address, size, offset) = (quad(params, 8), quad(params, 16), quad(params, 24));
+        if size == 0
+            || !(address | size | offset).is_multiple_of(memory::PAGE_64K)
+            || address.checked_add(size).is_none()
+            || offset.checked_add(size).is_none_or(|end| end > entry.size)
+        {
+            return status::INVALID_ARGUMENT;
         }
+        if entry.p2p != 0 {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        entry.p2p = object.handle;
+        status::OK
     }
 
     /// The device above the parent of a channel-class object, when its GPU is one the

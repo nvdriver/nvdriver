@@ -2934,26 +2934,17 @@ Existing entries keep their original numbers.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
-### SD-273: a ThirdPartyP2P object does not check the address range or the device of the memory registered with it
-- **Stock:** by the open source (580.178.04, `third_party_p2p_ctrl.c`, `third_party_p2p.c`), `0x503c0104` finds the
-  memory with `memGetByHandleAndDevice`: memory of another device object than the ThirdPartyP2P object's own is
-  OBJECT_NOT_FOUND. The object keeps its registrations by memory handle and in a tree of their address ranges
-  (`btreeInsert`): a range that overlaps another one is INSERT_DUPLICATE_NAME.
-- **nvdriver:** the memory object keeps the handle of the one ThirdPartyP2P object it is registered with, and no
-  address. An overlapping range and memory of another device of the client are accepted. A second ThirdPartyP2P object
-  gets NOT_SUPPORTED for memory that is registered with the first, not OBJECT_NOT_FOUND. The numbers of the request are
-  hardly checked either: a size of 0, a range that is not on 64 KiB and a virtual address that wraps when the size is
-  added are accepted (stock: INVALID_ARGUMENT). An unknown memory handle, an offset plus size that wraps or lies behind
-  the end of the memory, and a second registration with the same object get NOT_SUPPORTED (stock: OBJECT_NOT_FOUND,
-  INVALID_ARGUMENT and INSERT_DUPLICATE_NAME).
-- **Why:** nothing in nvdriver uses the virtual address: `nv_rs_p2p_get_pages` takes a BAR1 offset. The offset and the
-  size are compared with the size of the memory and not kept. One registration for each memory object is enough,
-  because stock has no second one either: a memory object has one device, and a subdevice has at most one ThirdPartyP2P
-  object, which cannot be copied.
+### SD-273: a ThirdPartyP2P object accepts overlapping address ranges on different handles
+- **Stock:** 580.178.04 `third_party_p2p_ctrl.c` and `third_party_p2p.c` keep registrations by memory handle and in
+  a tree of their virtual address ranges. A range that overlaps another on the same ThirdPartyP2P object gives
+  INSERT_DUPLICATE_NAME.
+- **nvdriver:** `0x503c0104` checks the device, backing, 64 KiB alignment, nonzero size, both sums and the allocation
+  bounds before rejecting a duplicate handle. It keeps the ThirdPartyP2P handle on the memory object but discards
+  the range, so two different handles can still register the same address.
+- **Why:** `nv_rs_p2p_get_pages` takes a BAR1 offset and has no lookup by registered virtual address.
 - **Stock's likely reason:** `nvidia_p2p_get_pages` finds the memory by its address in that tree, so an address must
   lead to one object.
-- **Suspect it when:** a program that registers a wrong range, or memory of another GPU, gets an error with stock and
-  none here.
+- **Suspect it when:** a second memory handle registers an overlapping range here and stock refuses it.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`p2p_video_memory`), `src/nvidia/src/rmapi/memory.rs` (`Object::p2p`,
   comment `stock divergence SD-273`).
 - **Status:** open.

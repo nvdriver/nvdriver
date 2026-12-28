@@ -26799,6 +26799,108 @@ mod pr10_tests {
         assert_eq!(classes.eviction_candidate(&eng, gpu, |_| false), Ok(None));
     }
 
+    #[test]
+    fn p2p_registration_validates_memory_and_range_before_duplicates() {
+        const PAGE: u64 = memory::PAGE_64K;
+        const LAST: u64 = u64::MAX - (PAGE - 1);
+        for (id, boot) in [(0x1e30, 0x1620_00a1), (0x2684, 0x1920_00a1)] {
+            let (mut node, _os, mut eng, mem, dev) = eviction_fixture(gsp_gpu(0, 0x100, id, boot));
+            let cl = mem.client;
+            let who = caller(74, false, 0b11);
+            node.gpus.add(gsp_gpu(1, 0x200, id, boot)).unwrap();
+            node.gpu_open(1).unwrap();
+            let mut block = device_block(cl);
+            block[0] = 1;
+            let (rc, other) = alloc(&mut node, &who, cl, CLASS_DEVICE, &block);
+            assert_eq!(rc, 0);
+            let mut make_p2p = |parent| {
+                let (rc, sub) = alloc(&mut node, &who, parent, CLASS_SUBDEVICE, &[0; 4]);
+                assert_eq!(rc, 0);
+                let (rc, p2p) = alloc(&mut node, &who, sub, 0x503c, &1u32.to_le_bytes());
+                assert_eq!(rc, 0);
+                (sub, p2p)
+            };
+            let (sub, p2p) = make_p2p(dev);
+            let (_, foreign) = make_p2p(other);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut register =
+                |node: &mut Node, target, h: u32, va: u64, size: u64, offset: u64| {
+                    let mut params = [0u8; 32];
+                    params[..4].copy_from_slice(&h.to_le_bytes());
+                    params[8..16].copy_from_slice(&va.to_le_bytes());
+                    params[16..24].copy_from_slice(&size.to_le_bytes());
+                    params[24..].copy_from_slice(&offset.to_le_bytes());
+                    let input = params;
+                    let rc = capability_control(
+                        node,
+                        &mut eng,
+                        &call,
+                        [cl, target],
+                        memory::CMD_P2P_REGISTER_VIDMEM,
+                        &mut params,
+                        &mut [],
+                    );
+                    assert_eq!(params, input);
+                    rc
+                };
+            let h = mem.handle;
+            assert_eq!(
+                register(&mut node, foreign, h, 0, PAGE, 0),
+                status::OBJECT_NOT_FOUND.0
+            );
+            assert_eq!(
+                register(&mut node, p2p, 0xdead, 0, 0, 0),
+                status::OBJECT_NOT_FOUND.0
+            );
+            assert_eq!(
+                register(&mut node, p2p, sub, 0, 0, 0),
+                status::INVALID_OBJECT_HANDLE.0
+            );
+            for (va, size, offset) in [
+                (0, 0, 0),
+                (1, PAGE, 0),
+                (0, PAGE - 1, 0),
+                (0, PAGE, 1),
+                (LAST, PAGE, 0),
+                (0, PAGE, LAST),
+                (0, PAGE, mem.size),
+            ] {
+                assert_eq!(
+                    register(&mut node, p2p, h, va, size, offset),
+                    status::INVALID_ARGUMENT.0
+                );
+                assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p, 0);
+            }
+            assert_eq!(register(&mut node, p2p, h, 0, PAGE, mem.size - PAGE), 0);
+            assert_eq!(
+                register(&mut node, p2p, h, PAGE, 0, 0),
+                status::INVALID_ARGUMENT.0
+            );
+            assert_eq!(
+                register(&mut node, p2p, h, PAGE, PAGE, 0),
+                status::INSERT_DUPLICATE_NAME.0
+            );
+            assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p, p2p);
+            assert_eq!(
+                capability_control(
+                    &mut node,
+                    &mut eng,
+                    &call,
+                    [cl, foreign],
+                    memory::CMD_P2P_UNREGISTER_VIDMEM,
+                    &mut h.to_le_bytes(),
+                    &mut []
+                ),
+                status::OBJECT_NOT_FOUND.0
+            );
+            assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p, p2p);
+        }
+    }
+
     /// A registration with a ThirdPartyP2P object (0x503c0104) belongs to one handle: a copy of the memory in
     /// another client, as CUDA IPC makes, starts without one. It ends with the ThirdPartyP2P object.
     #[test]
@@ -27045,6 +27147,10 @@ mod pr10_tests {
         assert_eq!(
             p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
             status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            p2p_control(&mut node, memory::CMD_P2P_UNREGISTER_VIDMEM, &mut unregister),
+            status::OBJECT_NOT_FOUND.0
         );
         node.classes
             .memory
