@@ -331,6 +331,12 @@ pub struct InfoRomScanScratch {
     pub pbl: crate::gpu::vbios_devinit::PblEntries,
     pub ecc_v41_valid: bool,
     pub ecc_v41_entries: [[u32; 8]; 16],
+    /// True only when the last `scan_inforom_from_prom_with_scratch` completed the full BAR0 PROM
+    /// window with zero read errors and observed no `ROM`/`RFR`/`ROX` root directory signature.
+    pub flat_prom_no_rom_dir: bool,
+    /// Single-use carry from `read_legacy_inforom`'s stock VBIOS `ISBN`/`RI` locate walk into
+    /// `apply_live_inforom_retired_pages` (#3753); cleared on scan start and after consumption.
+    pub vbios_inforom_absent: bool,
 }
 
 impl InfoRomScanScratch {
@@ -342,6 +348,8 @@ impl InfoRomScanScratch {
             pbl: crate::gpu::vbios_devinit::PblEntries::new(),
             ecc_v41_valid: false,
             ecc_v41_entries: [[0u32; 8]; 16],
+            flat_prom_no_rom_dir: false,
+            vbios_inforom_absent: false,
         }
     }
 }
@@ -352,29 +360,49 @@ impl Default for InfoRomScanScratch {
     }
 }
 
+enum FlatDirLookup {
+    Found(usize, usize),
+    NotPresent,
+    Failed,
+}
+
 #[inline(never)]
 fn find_prom_dir_base_with_buf<R: RegisterIo>(
     regs: &mut R,
     hdr_buf: &mut [u8; 256],
-) -> Option<(usize, usize)> {
+) -> FlatDirLookup {
+    let mut saw_dir_sig = false;
     let mut off = 0usize;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
-        let w0 = regs.read32((NV_PROM_DATA_BASE + off) as u32).ok()?;
-        if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
-            let w1 = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32).ok()?;
-            let sz = ((w1 >> 8) & 0xffff) as usize;
-            if sz >= 16
-                && sz <= hdr_buf.len()
-                && off + sz <= NV_PROM_WINDOW_BYTES
-                && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
-                && inforom_verify_checksum(&hdr_buf[..sz])
-            {
-                return Some((off, sz));
+        let Ok(w0) = regs.read32((NV_PROM_DATA_BASE + off) as u32) else {
+            return FlatDirLookup::Failed;
+        };
+        let sig = w0 & 0x00ff_ffff;
+        if sig == 0x004d_4f52 {
+            saw_dir_sig = true;
+            if let Ok(w1) = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32) {
+                let sz = ((w1 >> 8) & 0xffff) as usize;
+                if sz >= 16
+                    && sz <= hdr_buf.len()
+                    && off + sz <= NV_PROM_WINDOW_BYTES
+                    && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
+                    && inforom_verify_checksum(&hdr_buf[..sz])
+                {
+                    return FlatDirLookup::Found(off, sz);
+                }
             }
+        } else if sig == 0x0052_4652 || sig == 0x0058_4f52 {
+            // Alternate InfoROM root directory tags (`RFR`, `ROX`): keep scanning for `ROM`,
+            // but never classify this PROM as cleanly free of flat InfoROM directories.
+            saw_dir_sig = true;
         }
         off += 256;
     }
-    None
+    if saw_dir_sig {
+        FlatDirLookup::Failed
+    } else {
+        FlatDirLookup::NotPresent
+    }
 }
 
 use crate::le::idx::copy as copy_bytes_novecc;
@@ -486,9 +514,15 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch.info.clear();
     scratch.pbl.clear();
     scratch.ecc_v41_valid = false;
+    scratch.flat_prom_no_rom_dir = false;
+    scratch.vbios_inforom_absent = false;
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
-        Some(v) => v,
-        None => return,
+        FlatDirLookup::Found(base, dir_sz) => (base, dir_sz),
+        FlatDirLookup::NotPresent => {
+            scratch.flat_prom_no_rom_dir = true;
+            return;
+        }
+        FlatDirLookup::Failed => return,
     };
 
     if !read_prom_bytes(regs, base, &mut scratch.dir_buf[..dir_sz])
@@ -542,8 +576,8 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
     let mut obj_buf = [0u8; 512];
     info.clear();
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut dir_buf) {
-        Some(v) => v,
-        None => return,
+        FlatDirLookup::Found(base, dir_sz) => (base, dir_sz),
+        FlatDirLookup::NotPresent | FlatDirLookup::Failed => return,
     };
     if !read_prom_bytes(regs, base, &mut dir_buf[..dir_sz])
         || !inforom_verify_checksum(&dir_buf[..dir_sz])

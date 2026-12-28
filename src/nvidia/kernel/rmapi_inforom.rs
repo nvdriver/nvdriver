@@ -400,20 +400,24 @@ pub(super) enum PascalRiLocate {
     /// A `0x70` `"ISBN"`/`"RI"` InfoROM partition was located.
     Found(nv_rs_core::gpu::inforom_locate::Location),
     /// The GPU passed `admits_mount` before and after the walk, the zero-based PCI Expansion ROM
-    /// / `NPDE` descriptor chain checksummed cleanly to its last image, every `0x70` image
-    /// carried `"ISBN"`, and none carried an `'R' 'I'` InfoROM partition.
+    /// / `NPDE` descriptor chain had nonzero 512-byte-aligned non-overlapping in-bounds extents
+    /// up to its last image, every `0x70` image passed full 8-bit checksum validation (no NPDE
+    /// bit-2 checksum skip), and two full `locate` passes plus direct `"ISBN"` + partition-tag
+    /// reads confirmed no `'R' 'I'` InfoROM partition exists.
     ConfirmedAbsent,
     /// Non-Pascal, lost/faulted GPU identity, unreadable/unmapped PROM, bad ROM checksum,
-    /// non-zero-based `NVGI` view, failed DCB gate (when requested), or malformed descriptor chain.
+    /// skipped `0x70` checksum, zero-length/malformed descriptor chain, non-zero-based `NVGI`
+    /// view, failed DCB gate (when requested), or unstable `0x70` partition record.
     Refused,
 }
 
 /// Shared stock `_nv060125rm` + `_nv037083rm` VBIOS InfoROM locator for Pascal (`GP100`–`GP108`).
 ///
 /// When `require_dcb_gate` is `true` (`mount_ri_block_fs`), enforces the stock DCB >= `0x40`
-/// SPI-setup threshold before locating. When `false` (proving InfoROM absence for PMU I2C VRAM
-/// carving, #3753), any clean, checksummed descriptor chain with zero `0x70` `"ISBN"`/`"RI"`
-/// records proves stock `_nv037083rm` finds no InfoROM regardless of DCB version.
+/// SPI-setup threshold before locating and preserves stock's descriptor walk directly. When
+/// `false` (proving InfoROM absence for PMU I2C VRAM carving, #3753), additionally requires
+/// nonzero valid extents, verified 8-bit checksums on every `0x70` image, and stable non-`RI`
+/// / non-all-ones `0x70` partition tags across two full locate passes.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rm_api_lock` (serializing `RI_INFOROM_DESCRIPTORS`) and passes a live PCI
@@ -466,7 +470,11 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
     // SAFETY: runs only from activation under the RM API lock, which serialises every
     // use of this scratch descriptor table.
     let descriptors = unsafe { &mut *ptr::addr_of_mut!(RI_INFOROM_DESCRIPTORS) };
-    if reader.descriptors_into(descriptors).is_err() {
+    let mut checksummed_mask = 0u64;
+    if reader
+        .descriptors_into_with_checksum_mask(descriptors, Some(&mut checksummed_mask))
+        .is_err()
+    {
         return PascalRiLocate::Refused;
     }
     if !descriptors.is_zero_based() || descriptors.entries().is_empty() {
@@ -495,15 +503,76 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
     let outcome = match location {
         Ok(Some(location)) => PascalRiLocate::Found(location),
         Ok(None) => {
-            // Confirm every `0x70` descriptor still reads `"ISBN"` after `locate` so a transient
-            // PROM glitch between `descriptors_into` and `locate` cannot turn an `RI` record into
-            // `ConfirmedAbsent`.
-            let isbn_stable = descriptors.entries().iter().all(|d| {
-                d.code_type != 0x70
-                    || reader.read(d.relative_offset.wrapping_add(d.extension_offset), 4)
-                        == Ok(0x4e42_5349)
-            });
-            if isbn_stable {
+            // Confirm absence only when every descriptor has nonzero 512-byte-aligned size and
+            // non-overlapping in-bounds extent, every `0x70` image passed full checksum
+            // validation (rejecting NPDE bit-2 skipped checksums), and a second full `locate`
+            // pass plus direct `"ISBN"` + partition-tag reads agree (guarding against transient
+            // all-ones PROM reads hiding an `RI` record).
+            let mut valid_chain = true;
+            let mut prev_end = 0u32;
+            let mut kinds = [0u16; 8];
+            for (i, d) in descriptors.entries().iter().enumerate() {
+                let Some(end) = d.relative_offset.checked_add(d.bytes) else {
+                    valid_chain = false;
+                    break;
+                };
+                if i >= kinds.len()
+                    || d.bytes == 0
+                    || !d.bytes.is_multiple_of(512)
+                    || d.relative_offset < prev_end
+                    || (end as usize) > selection.max_bytes()
+                    || d.extension_offset >= d.bytes
+                {
+                    valid_chain = false;
+                    break;
+                }
+                prev_end = end;
+                if d.code_type == 0x70 {
+                    let Some(rec) = d.relative_offset.checked_add(d.extension_offset) else {
+                        valid_chain = false;
+                        break;
+                    };
+                    let entry_checksummed =
+                        i < 64 && (checksummed_mask & (1u64 << i)) != 0;
+                    if !entry_checksummed
+                        || rec.checked_add(12).is_none_or(|r_end| r_end > end)
+                    {
+                        valid_chain = false;
+                        break;
+                    }
+                    let Ok(magic) = reader.read(rec, 4) else {
+                        valid_chain = false;
+                        break;
+                    };
+                    let Ok(kind) = reader.read(rec + 10, 2) else {
+                        valid_chain = false;
+                        break;
+                    };
+                    // Reject `"RI"` (`0x4952`) or bus-loss/erased `0xffff` partition tags.
+                    if magic != 0x4e42_5349 || kind == 0x4952 || kind == 0xffff {
+                        valid_chain = false;
+                        break;
+                    }
+                    kinds[i] = kind as u16;
+                }
+            }
+            if valid_chain
+                && matches!(
+                    nv_rs_core::gpu::inforom_locate::locate(
+                        descriptors.entries(),
+                        &mut |offset, width| reader.read(offset, width),
+                    ),
+                    Ok(None)
+                )
+                && descriptors.entries().iter().enumerate().all(|(i, d)| {
+                    if d.code_type != 0x70 {
+                        return true;
+                    }
+                    let rec = d.relative_offset.wrapping_add(d.extension_offset);
+                    reader.read(rec, 4) == Ok(0x4e42_5349)
+                        && reader.read(rec + 10, 2) == Ok(u32::from(kinds[i]))
+                })
+            {
                 PascalRiLocate::ConfirmedAbsent
             } else {
                 PascalRiLocate::Refused

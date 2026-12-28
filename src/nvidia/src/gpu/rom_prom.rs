@@ -114,7 +114,21 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
         &mut self,
         result: &mut Descriptors<N>,
     ) -> Result<(), Error> {
+        self.descriptors_into_with_checksum_mask(result, None)
+    }
+
+    /// Like [`Self::descriptors_into`], optionally recording a bitmask of entries (`1 << i`)
+    /// that passed full 8-bit image checksum validation (excluding `code_type == 3`, NPDE
+    /// bit-2 skip-checksum, zero-length, and overlapped images).
+    pub fn descriptors_into_with_checksum_mask<const N: usize>(
+        &mut self,
+        result: &mut Descriptors<N>,
+        mut checksummed_mask: Option<&mut u64>,
+    ) -> Result<(), Error> {
         result.count = 0;
+        if let Some(mask) = checksummed_mask.as_deref_mut() {
+            *mask = 0;
+        }
         let signed = rom_descriptors::signed_base(true, &mut self.accessor())?;
         let base = match signed {
             Ok(base) => base,
@@ -142,6 +156,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             let last = (self.read(add(header, 0x15)?, 1)? >> 7) as u8;
             let (next_blocks, last, npde_flags) = self.npde(header, blocks, last)?;
             let code_type = self.read(add(header, 0x14)?, 1)? as u8;
+            let mut entry_checksummed = false;
             if code_type != 3 && npde_flags & 4 == 0 && checksummed_end <= offset {
                 let end = add(offset, blocks * 512)?;
                 let mut at = offset;
@@ -159,6 +174,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                     return Err(Error::InvalidData(0x27));
                 }
                 checksummed_end = end;
+                entry_checksummed = blocks > 0 && blocks == next_blocks;
             }
             if result.count == N {
                 return Err(Error::Capacity);
@@ -179,6 +195,12 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 extension_offset: extension,
                 code_type,
             };
+            if entry_checksummed
+                && result.count < 64
+                && let Some(mask) = checksummed_mask.as_deref_mut()
+            {
+                *mask |= 1u64 << result.count;
+            }
             result.count += 1;
             if last != 0 {
                 return Ok(());

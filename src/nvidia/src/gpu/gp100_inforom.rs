@@ -332,16 +332,45 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         Some(Some(size))
     }
 
-    /// Looks for the area header on a block boundary.
-    fn find_area(&mut self) -> Option<(u32, u32)> {
+    /// Looks for the area header on a block boundary, distinguishing a clean scan with zero
+    /// read errors and zero `"JFFS"` magic words (`NotPresent`) from a read failure or a
+    /// malformed `"JFFS"` candidate (`Failed`). Stops immediately on any failed PROM read.
+    fn find_area_status(&mut self) -> AreaLookup {
+        let mut saw_magic = false;
         let mut off = 0u32;
         while off + BLOCK <= PROM_WINDOW {
-            if let Some(size) = self.area_header_size(off, None)? {
-                return Some((off, size));
+            let Some(w0) = self.word(off) else {
+                return AreaLookup::Failed;
+            };
+            if w0 == MAGIC {
+                saw_magic = true;
+                let Some(ver) = self.word(off + 4) else {
+                    return AreaLookup::Failed;
+                };
+                if ver == 2 {
+                    let Some(size) = self.word(off + 8) else {
+                        return AreaLookup::Failed;
+                    };
+                    if area_bounds_valid(off, size) {
+                        return AreaLookup::Found(off, size);
+                    }
+                }
             }
             off += BLOCK;
         }
-        None
+        if saw_magic {
+            AreaLookup::Failed
+        } else {
+            AreaLookup::NotPresent
+        }
+    }
+
+    /// Looks for the area header on a block boundary.
+    fn find_area(&mut self) -> Option<(u32, u32)> {
+        match self.find_area_status() {
+            AreaLookup::Found(off, size) => Some((off, size)),
+            AreaLookup::NotPresent | AreaLookup::Failed => None,
+        }
     }
 
     /// Validates a caller located area without scanning the PROM window.
@@ -349,6 +378,23 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         self.area_header_size(base, Some(expected_size))??;
         Some((base, expected_size))
     }
+}
+
+/// Outcome of scanning the PROM window for a JFFS block-FS area header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AreaLookup {
+    Found(u32, u32),
+    NotPresent,
+    Failed,
+}
+
+/// Outcome of reading a JFFS block-FS `PBL` object while distinguishing a clean window with no
+/// `"JFFS"` area (`NotPresent`) from a read failure or an unreadable/corrupt JFFS area (`Failed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFsPblRead {
+    Found(usize),
+    NotPresent,
+    Failed,
 }
 
 /// The shared geometry rule for scanned and caller-located areas.
@@ -542,21 +588,17 @@ fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     Some(best)
 }
 
-/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
-/// into caller-supplied scratch `buf`. Reassembles iteratively by byte offset so any valid chunk
-/// length (`1..=112` bytes) is supported without fixed-size chunk arrays. Returns `Some(obj_size)`
-/// when a complete object was reassembled.
-#[inline(never)]
-pub fn read_object_into(
-    rd32: impl FnMut(u64) -> Option<u32>,
+/// Reassembles one object (`tag`) inside an already-located JFFS area (`base`, `size`) into `buf`.
+fn read_object_in_area<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<usize> {
-    let mut prom = Prom::new(rd32);
-    let (base, size) = prom.find_area()?;
     let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
-            let chunk = pick_chunk_covering(&mut prom, base, size, tag, *pos as u16)??;
+            let chunk = pick_chunk_covering(prom, base, size, tag, *pos as u16)??;
             let start = usize::from(chunk.offset);
             let end = start.saturating_add(usize::from(chunk.len));
             if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
@@ -581,6 +623,43 @@ pub fn read_object_into(
     // not with state bit 3) and does not maintain the inner InfoROM object checksum byte,
     // so callers must skip `inforom_verify_checksum`.
     Some(obj_len)
+}
+
+/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
+/// into caller-supplied scratch `buf`. Reassembles iteratively by byte offset so any valid chunk
+/// length (`1..=112` bytes) is supported without fixed-size chunk arrays. Returns `Some(obj_size)`
+/// when a complete object was reassembled.
+#[inline(never)]
+pub fn read_object_into(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> Option<usize> {
+    let mut prom = Prom::new(rd32);
+    let (base, size) = prom.find_area()?;
+    read_object_in_area(&mut prom, base, size, tag, buf)
+}
+
+/// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
+/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B, #1683), distinguishing
+/// a clean PROM window containing no `"JFFS"` area (`NotPresent`) from a PROM read failure or
+/// an unreadable/corrupt JFFS area (`Failed`).
+#[inline(never)]
+pub fn read_pbl_checked_presence(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    buf: &mut [u8; 1536],
+) -> BlockFsPblRead {
+    let mut prom = Prom::new(rd32);
+    match prom.find_area_status() {
+        AreaLookup::NotPresent => BlockFsPblRead::NotPresent,
+        AreaLookup::Failed => BlockFsPblRead::Failed,
+        AreaLookup::Found(base, size) => {
+            match read_object_in_area(&mut prom, base, size, b"PBL", buf) {
+                Some(len) => BlockFsPblRead::Found(len),
+                None => BlockFsPblRead::Failed,
+            }
+        }
+    }
 }
 
 /// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
