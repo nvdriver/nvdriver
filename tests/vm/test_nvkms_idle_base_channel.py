@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 MOCK = r"""
 #include <assert.h>
@@ -47,7 +52,7 @@ static void kms_close_device(struct nv_rs_kms_device *d) { (void)d; assert(!nv_r
 /* the mock device carries no EVO display class */
 static bool kms_is_evo(const struct nv_rs_kms_device *d) { (void)d; return false; }
 static bool nv_rs_modeset_get_device_info(struct nv_rs_modeset_file *f, u32 h, void *a, void *b, void *c,
-					  struct nv_rs_kms_device **out)
+	struct nv_rs_kms_device **out)
 {
 	(void)a; (void)b; (void)c;
 	if (h != 1 || freed) return false;
@@ -147,7 +152,7 @@ class IdleBaseChannelTests(unittest.TestCase):
             probe = Path(tmp) / "probe"
             subprocess.run(
                 [
-                    "cc",
+                    *cc_cmd(),
                     "-std=c11",
                     "-Wall",
                     "-Werror",
@@ -161,7 +166,7 @@ class IdleBaseChannelTests(unittest.TestCase):
                 text=True,
                 check=True,
             )
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "idle_base_channel", cwd=tmp)
 
 
 if __name__ == "__main__":

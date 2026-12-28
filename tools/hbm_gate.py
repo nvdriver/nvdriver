@@ -701,7 +701,7 @@ def query_ecc_and_temp_nvidia_smi(gpu_id: Union[int, str]) -> EccSample:
         "--format=csv,noheader,nounits",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError) as exc:
         return EccSample(available=False, error=f"nvidia-smi execution failed: {exc}")
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -734,7 +734,7 @@ def query_gpu_pci_bdf_nvidia_smi(gpu_id: Union[int, str]) -> Optional[str]:
         return None
     cmd = [smi, f"--id={gpu_id}", "--query-gpu=pci.bus_id", "--format=csv,noheader"]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0 or not proc.stdout.strip():
@@ -806,6 +806,32 @@ def write_sysfs_ndiv(param_path: Path, ndiv: int) -> None:
     param_path.write_text(f"{ndiv}\n")
 
 
+def _verify_torch_buffer_chunks(
+    torch,
+    device,
+    dev_buf,
+    pattern: str,
+    total_bytes: int,
+    sweep_idx: int,
+) -> int:
+    def _write_chunk(byte_off: int, data: bytes) -> None:
+        host_t = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+        dev_buf[byte_off : byte_off + len(data)].copy_(host_t, non_blocking=False)
+
+    def _read_chunk(byte_off: int, byte_len: int) -> bytes:
+        return dev_buf[byte_off : byte_off + byte_len].to("cpu").numpy().tobytes()
+
+    return verify_full_buffer_chunks(
+        pattern,
+        total_bytes,
+        sweep_idx,
+        _write_chunk,
+        _read_chunk,
+        chunk_bytes=DEFAULT_VERIFY_CHUNK_BYTES,
+        sync_fn=lambda: torch.cuda.synchronize(device),
+    )
+
+
 def run_cuda_vram_and_gemm_sweep(
     gpu_index: int,
     chunk_mb: int,
@@ -850,21 +876,13 @@ def run_cuda_vram_and_gemm_sweep(
         for pat in PATTERN_NAMES:
             dev_buf = torch.empty(total_bytes, dtype=torch.uint8, device=device)
             try:
-                def _write_chunk(byte_off: int, data: bytes) -> None:
-                    host_t = torch.frombuffer(bytearray(data), dtype=torch.uint8)
-                    dev_buf[byte_off : byte_off + len(data)].copy_(host_t, non_blocking=False)
-
-                def _read_chunk(byte_off: int, byte_len: int) -> bytes:
-                    return dev_buf[byte_off : byte_off + byte_len].to("cpu").numpy().tobytes()
-
-                mm = verify_full_buffer_chunks(
+                mm = _verify_torch_buffer_chunks(
+                    torch,
+                    device,
+                    dev_buf,
                     pat,
                     total_bytes,
                     sweep_idx,
-                    _write_chunk,
-                    _read_chunk,
-                    chunk_bytes=DEFAULT_VERIFY_CHUNK_BYTES,
-                    sync_fn=lambda: torch.cuda.synchronize(device),
                 )
             finally:
                 del dev_buf
@@ -1158,7 +1176,7 @@ def query_gpu_compute_pids_nvidia_smi(gpu_id: Union[int, str]) -> List[int]:
         return []
     cmd = [smi, "pmon", "-c", "1", "-s", "u", "-i", str(gpu_id)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return []
     if proc.returncode != 0:
@@ -1546,7 +1564,7 @@ def run_rung_probe(
             return
         checks_run.append("reference_text")
         ref_sha = hashlib.sha256(reference_text.encode("utf-8", "surrogateescape")).hexdigest()[:16]
-        for ref_idx in range(reference_runs):
+        for _ref_idx in range(reference_runs):
             rc_i, gpu_i, text_i = _invoke_workload_capture(
                 run_workload_fn, workload, _live_workload_check, mid_samples
             )

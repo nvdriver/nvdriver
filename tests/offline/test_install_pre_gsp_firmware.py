@@ -15,6 +15,7 @@ PACKS = (
     "gm20x.fw",
     "gp100.fw",
     "gp10x.fw",
+    "gp104-runtime.fw",
     "gp107-acr.fw",
     "gp107-pmu.fw",
     "gp107-nvenc.fw",
@@ -257,7 +258,10 @@ class InstallPreGspFirmware(unittest.TestCase):
             "/lib64",
         ]
         probe = subprocess.run(
-            [*cls.sandbox, "/usr/bin/true"], capture_output=True, timeout=15
+            [*cls.sandbox, "/usr/bin/true"],
+            check=False,
+            capture_output=True,
+            timeout=15,
         )
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
@@ -405,11 +409,16 @@ class InstallPreGspFirmware(unittest.TestCase):
                 )
             (work / "tools").mkdir()
             shutil.copyfile(
-                ROOT / "tools/bind_dev_nodes.sh", work / "tools/bind_dev_nodes.sh"
+                ROOT / "tools/install_host_helpers.sh",
+                work / "tools/install_host_helpers.sh",
             )
             shutil.copyfile(
-                ROOT / "tools/stage_ad102_firmware.sh",
-                work / "tools/stage_ad102_firmware.sh",
+                ROOT / "tools/bind_dev_nodes.sh", work / "tools/bind_dev_nodes.sh"
+            )
+            # install.sh sources the AD102 boot-firmware stager (#502); it has its own test (test_stage_ad102.py) and
+            # stages nothing for the pre-GSP packs checked here
+            (work / "tools/stage_ad102_firmware.sh").write_text(
+                "stage_ad102_firmware() { :; }\n"
             )
             (work / "tools/extract_gv100_firmware.py").write_text(f"""
 from pathlib import Path
@@ -667,7 +676,15 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     def test_extracts_maxwell_and_pascal_when_only_volta_is_staged(self):
         self.assert_extracts_missing_packs(
             ["gv100.fw"],
-            ["gm20x", "gp100", "gp10x", "gp107-acr", "gp107-pmu", "gp107-nvenc"],
+            [
+                "gm20x",
+                "gp100",
+                "gp10x",
+                "gp104-runtime",
+                "gp107-acr",
+                "gp107-pmu",
+                "gp107-nvenc",
+            ],
         )
 
     def test_extracts_with_no_staging_directory(self):

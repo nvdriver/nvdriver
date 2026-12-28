@@ -5,8 +5,15 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
 
-DRM_SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+
+DRM_SOURCE = (
+    Path(__file__).resolve().parents[2] / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
+)
 MOCK = r"""
 #include <assert.h>
 #include <errno.h>
@@ -60,6 +67,9 @@ struct drm_connector {
     struct nv_rs_drm_device *dev;
     int blob, eld;
     struct list_head probed_modes;
+    u8 edid_bytes[NV_RS_KMS_EDID_MAX_BYTES];
+    size_t edid_size;
+    int blob_updates;
 };
 struct nv_rs_drm_connector {
     struct drm_connector base;
@@ -84,11 +94,14 @@ static u8 block0_sum; /* The base block's byte sum as read: a fixed-up count kee
 #define kfree free
 static int get_edid(void *dev, u32 id, u8 *buf, u32 capacity, u32 *len)
 {
+    memset(buf, 0, capacity);
     *len = length;
     buf[0] = marker;
     buf[EDID_EXTENSION_COUNT] = 1;
-    buf[EDID_BLOCK_BYTES] = CTA_TAG;
-    buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
+    if (length >= 2 * EDID_BLOCK_BYTES) {
+        buf[EDID_BLOCK_BYTES] = CTA_TAG;
+        buf[CTA_FLAGS] = audio_edid ? CTA_BASIC_AUDIO : 0;
+    }
     block0_sum = 0;
     for (u32 i = 0; i < EDID_BLOCK_BYTES; i++)
         block0_sum += buf[i];
@@ -150,58 +163,93 @@ static bool drm_detect_monitor_audio(const struct edid *edid)
            (bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) != 0;
 }
 
+static int update_edid_blob(struct drm_connector *c, const u8 *bytes, size_t size)
+{
+    assert(size <= sizeof(c->edid_bytes));
+    if (c->edid_size != size || (size > 0 && memcmp(c->edid_bytes, bytes, size) != 0)) {
+        memset(c->edid_bytes, 0, sizeof(c->edid_bytes));
+        if (size > 0)
+            memcpy(c->edid_bytes, bytes, size);
+        c->edid_size = size;
+        c->blob_updates++;
+    }
+    return 0;
+}
+
 #ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
-struct drm_edid { u8 bytes[EDID_BLOCK_BYTES]; };
+struct drm_edid {
+    u8 bytes[NV_RS_KMS_EDID_MAX_BYTES];
+    size_t size;
+};
 static const struct drm_edid *drm_edid_read_custom(struct drm_connector *c,
         int (*read_block)(void *, u8 *, unsigned int, size_t), void *ctx)
 {
     static struct drm_edid edid;
-    return read_block(ctx, edid.bytes, 0, sizeof(edid.bytes)) ? NULL : &edid;
+    unsigned int blk, ext_count;
+
+    (void)c;
+    memset(&edid, 0, sizeof(edid));
+    if (read_block(ctx, edid.bytes, 0, EDID_BLOCK_BYTES))
+        return NULL;
+    edid.size = EDID_BLOCK_BYTES;
+    ext_count = edid.bytes[EDID_EXTENSION_COUNT];
+    assert((1U + ext_count) * EDID_BLOCK_BYTES <= sizeof(edid.bytes));
+    for (blk = 1; blk <= ext_count; blk++) {
+        if (read_block(ctx, edid.bytes + blk * EDID_BLOCK_BYTES, blk, EDID_BLOCK_BYTES))
+            return NULL;
+        edid.size = (blk + 1) * EDID_BLOCK_BYTES;
+    }
+    return &edid;
 }
 /* drm_edid_connector_update() fills the ELD; drm_edid_connector_add_modes() only adds modes. */
-#define drm_edid_connector_update(c, e) \
-    ((c)->blob = (e) ? ((const struct drm_edid *)(e))->bytes[0] : 0, \
-     (c)->eld = (e) && audio_edid ? (c)->blob : 0)
+static int drm_edid_connector_update(struct drm_connector *c, const struct drm_edid *e)
+{
+    int ret = update_edid_blob(c, e ? e->bytes : NULL, e ? e->size : 0);
+
+    c->eld = (e && audio_edid) ? e->bytes[0] : 0;
+    return ret;
+}
 #define drm_edid_connector_add_modes(c) add_edid_modes(c, -1)
 #define drm_edid_free(e) ((void)(e))
 #else
 /* The legacy helpers read (1 + extension count) blocks: never more than were read. */
-static const struct edid *whole_edid(const void *e)
+static int drm_connector_update_edid_property(struct drm_connector *c, const struct edid *e)
 {
-    const u8 *bytes = e;
-    u8 sum = 0;
-    u32 i;
+    const u8 *bytes = (const u8 *)e;
+    size_t blocks;
 
-    if (!e)
-        return NULL;
-    assert((1U + bytes[EDID_EXTENSION_COUNT]) * EDID_BLOCK_BYTES <= length);
-    for (i = 0; i < EDID_BLOCK_BYTES; i++)
-        sum += bytes[i];
-    assert(sum == block0_sum);
-    return e;
+    if (!bytes)
+        return update_edid_blob(c, NULL, 0);
+    blocks = 1U + (size_t)bytes[EDID_EXTENSION_COUNT];
+    return update_edid_blob(c, bytes, blocks * EDID_BLOCK_BYTES);
 }
-#define drm_connector_update_edid_property(c, e) \
-    ((c)->blob = whole_edid(e) ? ((const struct edid *)(e))->bytes[0] : 0)
 /* drm_add_edid_modes() is the only legacy helper that fills the ELD. */
 #define drm_add_edid_modes(c, e) \
-    (whole_edid(e) ? add_edid_modes(c, audio_edid ? ((const struct edid *)(e))->bytes[0] : 0) : 0)
+    add_edid_modes(c, drm_detect_monitor_audio((const struct edid *)(e)) ? ((const u8 *)(e))[0] : 0)
 #endif
 #define drm_add_modes_noedid(c, w, h) ((w) == 1920 && (h) == 1080 ? 2 : 0)
 #define drm_set_preferred_mode(c, w, h) (preferred_fallback = (w) == 1920 && (h) == 1080)
+struct nv_rs_kms_device;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d->kms_dev; }
+static void nv_rs_kms_exit(int idx) { (void)idx; }
 """
 
 CASES = r"""
-static void check(struct drm_connector *c, int modes, int blob, int fallback, bool has_audio)
+static void check(struct drm_connector *c, int modes, int blob_marker, int updates,
+                  int fallback, bool has_audio)
 {
     struct drm_display_mode *mode, *tmp;
 
     preferred_fallback = 0;
     assert(nv_rs_conn_get_modes(c) == modes);
-    assert(c->blob == blob);
+    assert((c->edid_size ? c->edid_bytes[0] : 0) == blob_marker);
+    if (c->edid_size >= 2 * EDID_BLOCK_BYTES && length >= 2 * EDID_BLOCK_BYTES)
+        assert((c->edid_bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) == (audio_edid ? CTA_BASIC_AUDIO : 0));
+    assert(c->blob_updates == updates);
     assert(preferred_fallback == fallback);
     assert(to_nv_conn(c)->edid_has_audio == has_audio);
     if (has_audio)
-        assert(c->eld == blob);
+        assert(c->eld == blob_marker);
     listed_edid = listed_kept = 0;
     list_for_each_entry_safe(mode, tmp, &c->probed_modes, head) {
         probed_fixed += mode->hdisplay == FIXED_HDISPLAY;
@@ -219,41 +267,62 @@ int main(void)
     struct drm_connector *c = &out.base;
 
     c->probed_modes = (struct list_head){ &c->probed_modes, &c->probed_modes };
-    check(c, 3, 42, 0, true);
+    check(c, 3, 42, 1, 0, true);
     assert(listed_edid == 3);
+    /* Identical EDID reprobe must not bump the blob update counter. */
+    check(c, 3, 42, 1, 0, true);
     audio_edid = false;
     marker = 43;
-    check(c, 3, 43, 0, false);
+    check(c, 3, 43, 2, 0, false);
+    /* Flipping only the CTA audio flag in block 1 must count as a blob update. */
     audio_edid = true;
-    check(c, 3, 43, 0, true);
+    check(c, 3, 43, 3, 0, true);
+    audio_edid = false;
+    check(c, 3, 43, 4, 0, false);
+    audio_edid = true;
+    check(c, 3, 43, 5, 0, true);
+    /* Advertised CTA extension outside the reported length: drm_edid_read_custom fails
+     * block 1 with -ENODATA and returns NULL (clearing the blob and falling back); the
+     * legacy path receives a zero-filled block 1 and clears edid_has_audio via edid_len. */
+    length = EDID_BLOCK_BYTES;
+#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM
+    check(c, 2, 0, 6, 1, false);
+    assert(c->edid_size == 0);
+#else
+    check(c, 3, 43, 6, 0, false);
+    assert(c->edid_bytes[CTA_FLAGS] == 0);
+#endif
+    length = 2 * EDID_BLOCK_BYTES;
+    check(c, 3, 43, 7, 0, true);
     read_error = -EIO;
-    check(c, 2, 0, 1, false);
+    check(c, 2, 0, 8, 1, false);
+    /* Repeating a failed probe while the blob is already cleared does not bump updates. */
+    check(c, 2, 0, 8, 1, false);
     read_error = 0;
-    length = EDID_BLOCK_BYTES; /* The advertised CTA extension is outside the reported length. */
-    check(c, 3, 43, 0, false);
     length = 64;
-    check(c, 2, 0, 1, false);
+    check(c, 2, 0, 8, 1, false);
     length = 2 * EDID_BLOCK_BYTES;
     mode_count = 0; /* A real EDID may have no usable modes. */
-    check(c, 2, 43, 1, true);
+    check(c, 2, 43, 9, 1, true);
+    assert(c->edid_size == 2 * EDID_BLOCK_BYTES);
     alloc_fails = 1;
-    check(c, 2, 0, 1, false);
+    check(c, 2, 0, 10, 1, false);
     alloc_fails = 0;
     mode_count = 3;
-    check(c, 3, 43, 0, true);
+    check(c, 3, 43, 11, 0, true);
     /* Fixed mode: only that mode is listed, but the EDID still updates the connector,
      * its ELD included, and a mode probed before get_modes is kept. */
     fixed_mode = true;
     marker = 44;
     probe_mode(c, KEPT_HDISPLAY);
-    check(c, 1, 44, 0, true);
+    check(c, 1, 44, 12, 0, true);
     assert(probed_fixed == 1 && listed_edid == 0 && listed_kept == 1);
     read_error = -EIO;
-    check(c, 1, 0, 0, false);
+    check(c, 1, 0, 13, 0, false);
     read_error = 0;
     fixed_mode = false;
     dev.kms_dev = NULL;
-    check(c, 2, 0, 1, false);
+    check(c, 2, 0, 13, 1, false);
     return 0;
 }
 """
@@ -262,16 +331,41 @@ int main(void)
 class ConnectorEdidTest(unittest.TestCase):
     def test_reprobe(self):
         source = DRM_SOURCE.read_text()
-        start = source.index("#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM\nstruct nv_rs_edid_ctx")
-        end = source.index("\n}\n", source.index("static int nv_rs_conn_get_modes(", start)) + 3
+        start = source.index(
+            "#ifdef NV_RS_HAVE_DRM_EDID_READ_CUSTOM\nstruct nv_rs_edid_ctx"
+        )
+        end = (
+            source.index(
+                "\n}\n", source.index("static int nv_rs_conn_get_modes(", start)
+            )
+            + 3
+        )
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
             for flags in ([], ["-DNV_RS_HAVE_DRM_EDID_READ_CUSTOM"]):
                 with self.subTest(flags=flags):
-                    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", *flags,
-                                    "-x", "c", "-", "-o", str(probe)],
-                                   input=MOCK + source[start:end] + CASES, text=True, check=True)
-                    subprocess.run([probe], cwd=tmp, check=True)
+                    subprocess.run(
+                        [
+                            *cc_cmd(),
+                            "-std=c11",
+                            "-Wall",
+                            "-Werror",
+                            *flags,
+                            "-x",
+                            "c",
+                            "-",
+                            "-o",
+                            str(probe),
+                        ],
+                        input=MOCK + source[start:end] + CASES,
+                        text=True,
+                        check=True,
+                    )
+                    run_probe(
+                        probe,
+                        f"connector_edid ({' '.join(flags) or 'legacy'})",
+                        cwd=tmp,
+                    )
 
 
 if __name__ == "__main__":
