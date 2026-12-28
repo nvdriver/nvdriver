@@ -1055,10 +1055,13 @@ fn qualify_p0_rail(regs: &mut impl RegisterIo) -> bool {
 
 // Stock divergence SD-200: require the Standard open-loop curve above the boot allowance.
 fn p0_rail_ceiling(pwm0: u32, pwm1: u32, qualify: bool) -> Option<u16> {
-    use super::pmu_volt::max_ndiv_for_volt_ceiling;
-    let uv = vid_pwm_to_rail_uv(pwm0, pwm1)?;
+    use super::pmu_volt::{PwmVoltScale, max_ndiv_for_volt_ceiling};
+    let uv = if qualify {
+        PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1).settled()?.rail_uv
+    } else {
+        vid_pwm_to_rail_uv(pwm0, pwm1)?
+    };
     match classify_boot_rail_uv(uv) {
-        _ if qualify && pwm1 & VID_PWM_TRIGGER != 0 => None,
         RailCap::Derated(cap) => Some(cap),
         RailCap::Unknown => None,
         RailCap::Nominal if qualify => {
@@ -1687,7 +1690,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         return None;
     }
     let at_target = live == next_ndiv && state.cur_gpc_ndiv == next_ndiv;
-    if !tier_changed && at_target && skip_pwm && !state.fabric_pending {
+    if !tier_changed && at_target && skip_pwm && !rail_low && !state.fabric_pending {
         return None;
     }
 
@@ -1711,16 +1714,17 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         rail_cap = read_p0_rail_ceiling(regs, false);
     }
     // A failed PWM update cannot certify an increase, but a fresh sample can require a descent.
-    if qualify
-        && (descending || !skip_pwm)
-        && let Some(cap) = rail_cap
+    if qualify && (descending || !skip_pwm || rail_low) {
+        // Without a settled sample, an already running clock loses its elevated allowance.
+        let cap = rail_cap
             .filter(|_| !skip_pwm)
             .or_else(|| read_p0_rail_ceiling(regs, true))
-        && cap < current
-    {
-        next_ndiv = cap;
-        lower_thermal_clocks(regs, state, current, cap, &mut delay_us).then_some(())?;
-        clocks_done = true;
+            .unwrap_or(BOOT_VOLT_MAX_GPC_NDIV);
+        if cap < current {
+            next_ndiv = cap;
+            lower_thermal_clocks(regs, state, current, cap, &mut delay_us).then_some(())?;
+            clocks_done = true;
+        }
     }
 
     if !clocks_done {
@@ -2283,6 +2287,45 @@ mod tests {
             thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
             assert_eq!(requested(&mut gpu.0), cool);
             assert!(!saved.fabric_pending);
+        }
+    }
+
+    #[test]
+    fn unsettled_pwm_during_warm_descent_requires_retune() {
+        let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+        gpu.0.regs.insert(PCFG_BASE, 0x1db4_10de);
+        gpu.set_rail(900_000);
+        let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 190, |_| {}) else {
+            panic!("boost failed");
+        };
+        gpu.0.regs.insert(THERM_TEMP_C, TEMP_WARM_ENTER_C);
+        gpu.set_rail(750_000);
+        *gpu.0.regs.get_mut(&VID0_PWM_1).unwrap() |= VID_PWM_TRIGGER;
+        assert!(thermal_tick_gv100_p0_on_rail(
+            &mut gpu,
+            &mut saved,
+            true,
+            Some(750_000),
+            false,
+            |_| {},
+        ));
+        assert_eq!(requested(&mut gpu.0)[3], 172);
+    }
+
+    #[test]
+    fn stable_hot_tick_preserves_capped_fabric() {
+        let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
+        gpu.0.regs.insert(PCFG_BASE, 0x1dba_10de);
+        gpu.set_rail(900_000);
+        let status = boost_gv100_p0_capped(&mut gpu, 190, 150, false, |_| {});
+        let P0BoostStatus::Boosted { mut saved, .. } = status else {
+            panic!("{status:?}");
+        };
+        gpu.0.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
+        for _ in 0..2 {
+            thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert!(!saved.fabric_pending);
+            assert_eq!(requested(&mut gpu.0)[0], 150);
         }
     }
 

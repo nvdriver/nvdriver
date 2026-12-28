@@ -180,6 +180,8 @@ struct Reg {
     p0_register_writes: Vec<u32>,
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
+    clock_phase: &'static str,
+    phase_writes: Vec<(&'static str, u16, u32)>,
     hbm_celsius: Cell<Option<u8>>,
     hbm_reads: Cell<usize>,
     hbm_delay_ns: Cell<u64>,
@@ -221,7 +223,9 @@ impl RegisterIo for Reg {
             return Ok(());
         }
         if offset == GPC_REQUEST {
-            self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
+            let write = ((value >> 4) as u16 & 0x1ff, self.rail_uv());
+            self.gpc_writes.push(write);
+            self.phase_writes.push((self.clock_phase, write.0, write.1));
         }
         // Only the PMU moves the rail: a direct write to its PWM is lost.
         if matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -257,6 +261,8 @@ impl Default for Reg {
             clocks: BTreeMap::new(),
             p0_register_writes: Vec::new(),
             gpc_writes: Vec::new(),
+            clock_phase: "",
+            phase_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
             hbm_reads: Cell::new(0),
             hbm_delay_ns: Cell::new(0),
@@ -6080,6 +6086,7 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
                 }
                 None => run.tick_aux.live_volt_uv = None,
             }
+            io.registers.phase_writes.clear();
             io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 50);
             while run.p0_state.restore.as_ref().unwrap().tier != ThermalTier::Full {
                 tick_once(io, &mut run);
@@ -6089,7 +6096,10 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
             assert_eq!((run.p0_state.boost_dirty, io.registers.gpc_ndiv(), max), (false, 180, 190), "{case}");
             run.p0_state.boost_dirty = true;
-            let retune_start = io.registers.gpc_writes.len();
+            if rail.is_some() {
+                assert!(io.registers.phase_writes.contains(&("thermal", 172, 750_000)), "{case}");
+            }
+            io.registers.phase_writes.clear();
             while run.p0_state.boost_dirty {
                 tick_once(io, &mut run);
             }
@@ -6097,7 +6107,12 @@ fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
             // The retune went down to the capped clock and replaced the saved ceiling. The power step of the same tick
             // measures the rail and goes up again, within the power ceiling of the hot spell. The target is kept.
             let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
-            assert!(match io.registers.gpc_writes.split_at(retune_start) { ([.., (172, 750_000), (180, 787_500)], []) => rail.is_some(), (_, writes) => rail.is_none() && writes.iter().any(|w| w.0 <= 172) }, "{case}");
+            let mut retune = io.registers.phase_writes.iter().filter(|w| w.0 == "retune");
+            if rail.is_some() {
+                assert!(retune.next().is_none(), "{case}");
+            } else {
+                assert!(retune.any(|w| w.1 <= 172), "{case}");
+            }
             assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
             io.copy_out_power = vec![(0, 100_000)];
             if silent_s != 0 {
