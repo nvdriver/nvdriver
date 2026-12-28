@@ -1579,6 +1579,8 @@ impl SysmemPageTree {
     }
 
     fn pde0_alloc(&mut self, va: u64) -> Option<(usize, u16)> {
+        #[cfg(test)]
+        tests::PDE0_WALKS.with(|n| n.set(n.get() + 1));
         if !self.active || self.vid_lost {
             return None;
         }
@@ -2355,12 +2357,38 @@ impl SysmemPageTree {
     /// every page of the window keeps its translation, and the result is `false`. Beside a 64 KiB table the 4 KiB
     /// table is attached first and a valid 64 KiB PTE covering `va` split into it ([`Self::split_64k_if_valid`]).
     fn write_pte_4k_in(&mut self, va: u64, pte: u64, tlb: SplitTlb) -> bool {
+        self.write_pte_4k_in_window(va, pte, tlb, &mut None)
+    }
+
+    /// Keep only the upper directory walk for consecutive writes in one tree under
+    /// nv_rs_uvm_lock. Directory indices survive growth of pages and a split can
+    /// release only a leaf table. Recheck the leaf and split state on every page.
+    #[inline]
+    fn write_pte_4k_in_window(
+        &mut self,
+        va: u64,
+        pte: u64,
+        tlb: SplitTlb,
+        directory: &mut Option<(u64, usize, u16)>,
+    ) -> bool {
         if !self.active || self.vid_lost || self.pending_orphan_clear.is_some() {
             return false;
         }
-        let Some((p0, i0)) = self.pde0_alloc(va) else {
-            return false;
+        let window = nv_rs_core::uvm::managed::block_align_down(va);
+        let (p0, i0) = match *directory {
+            Some((base, p0, i0)) if base == window => (p0, i0),
+            _ => {
+                let Some((p0, i0)) = self.pde0_alloc(va) else {
+                    return false;
+                };
+                *directory = Some((window, p0, i0));
+                (p0, i0)
+            }
         };
+        self.write_pte_4k_slot(va, pte, tlb, p0, i0)
+    }
+
+    fn write_pte_4k_slot(&mut self, va: u64, pte: u64, tlb: SplitTlb, p0: usize, i0: u16) -> bool {
         if self.find_big_child(p0, i0).is_some() {
             // the big half of the dual PDE holds the 64 KiB table, so the entry holds no 2 MiB PTE
             let Some(pt) = self.attach_small_table(p0, i0) else {
@@ -2606,14 +2634,12 @@ impl SysmemPageTree {
         cached: bool,
         tlb: SplitTlb,
     ) -> bool {
-        let pte = self.convert_leaf_pte(mmu_v2::make_pte_4k_kind(
-            phys,
-            is_video,
-            prot,
-            cached,
-            mmu_v2::PTE_KIND_PITCH,
-        ));
+        let pte = self.pitch_leaf_pte(phys, is_video, prot, cached);
         self.write_pte_4k_in(va, pte, tlb)
+    }
+
+    fn pitch_leaf_pte(&self, phys: u64, is_video: bool, prot: Protection, cached: bool) -> u64 {
+        self.convert_leaf_pte(mmu_v2::make_pte_4k(phys, is_video, prot, cached))
     }
 
     fn map_sked_reflected_4k(&mut self, va: u64) -> bool {
@@ -6633,11 +6659,15 @@ impl Backend for KernelUvmBackend {
                 // a failed chunk may have filled some entries; the rollback skips the null ones
                 allocated = first + n;
                 failed = rc != 0;
+                // Only reuse a walk for consecutive writes to the same tree in
+                // this chunk. Its index cannot change under nv_rs_uvm_lock.
+                let mut last_tree = 0;
+                let mut directory = None;
                 for i in first..allocated {
                     // SAFETY: `i < allocated <= pages`, the length of the array, which was zeroed before it was filled.
                     let cpu = unsafe { ptr::read(ptr_array.add(i)) };
                     let va = base + (i as u64) * PAGE_4K;
-                    for tree in trees.iter_mut() {
+                    for (idx, tree) in trees.iter_mut().enumerate() {
                         if !failed && eager.takes(tree, owner) {
                             // SAFETY: `!failed`, so the chunk was allocated whole and `cpu` is a page of it.
                             let dma = unsafe { nv_rs_uvm_cpu_to_dma(tree.gpu_id, cpu) };
@@ -6646,12 +6676,16 @@ impl Backend for KernelUvmBackend {
                                 break;
                             }
                             mapped_any_gpu = true;
-                            failed = !tree.map_page_4k_in(
+                            if idx != last_tree {
+                                directory = None;
+                                last_tree = idx;
+                            }
+                            let pte = tree.pitch_leaf_pte(dma, false, Protection::ReadWriteAtomic, false);
+                            failed = !tree.write_pte_4k_in_window(
                                 va,
-                                dma,
-                                Protection::ReadWriteAtomic,
-                                false,
+                                pte,
                                 SplitTlb::TryLock,
+                                &mut directory,
                             );
                         }
                     }
@@ -10695,6 +10729,7 @@ mod tests {
     }
 
     std::thread_local! {
+        pub(super) static PDE0_WALKS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
         static PAGES_VEC_GROW_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
@@ -17530,6 +17565,24 @@ mod tests {
     }
 
     #[test]
+    fn managed_walk_rechecks_pending_splits() {
+        let mut tree = tree_with_root(7);
+        let mut directory = None;
+        let va = PAGE_2M;
+        let pte = pte_2m(0x20_0000);
+        let tlb = SplitTlb::Unavailable;
+        assert!(tree.write_pte_4k_in_window(va, pte, tlb, &mut directory));
+        let (p0, i0) = tree.pde0_of(va).unwrap();
+        tree.set_pending_split_slot(p0, i0, true);
+        assert!(!tree.write_pte_4k_in_window(va + PAGE_4K, pte, tlb, &mut directory));
+        assert!(tree.pending_split_slot(p0, i0));
+        assert_eq!(read_pte(&tree, va + PAGE_4K), 0);
+        assert_eq!(read_pte(&tree, va), pte);
+        tree.set_pending_split_slot(p0, i0, false);
+        tree.destroy(&mut SemaphorePoolTable::new());
+    }
+
+    #[test]
     fn managed_map_allocates_in_chunks_and_rolls_back_a_partial_chunk() {
         unsafe extern "C" {
             static mut test_uvm_insert_calls: u32;
@@ -17539,7 +17592,8 @@ mod tests {
         const OWNER: usize = 0x77a;
         const GPU_TU106: u32 = 0x0000_2904;
         const PAGES: u64 = 130;
-        let base = 0x0000_7fd5_8800_0000u64;
+        // Cross a PDE0 directory boundary seven pages into the first chunk.
+        let base = 0x0000_7fd5_8000_0000u64 - 7 * PAGE_4K;
 
         let mut tree = SysmemPageTree::new();
         tree.active = true;
@@ -17592,17 +17646,21 @@ mod tests {
             );
         }
         let _tlb = TlbInvalidateGuard::completes();
+        PDE0_WALKS.with(|n| n.set(0));
         assert_eq!(
             backend.managed_map_cpu_gpu(base, PAGES * PAGE_4K),
             Ok(status::OK)
         );
+        // SAFETY: serialized under PageTreesTestGuard.
         assert_eq!(unsafe { test_uvm_insert_calls }, 3);
+        // Two walks in the first chunk, then one per chunk, instead of 130.
+        assert_eq!(PDE0_WALKS.with(|n| n.get()), 4);
+        // SAFETY: the live range owns PAGES entries until managed_unmap below.
+        let backing = unsafe { (*ptr::addr_of!(MANAGED_RANGES)).as_slice()[0].cpu_pages };
         for i in 0..PAGES {
-            assert_ne!(
-                pte(base + i * PAGE_4K) & mmu_v2::PTE_VALID_TRUE,
-                0,
-                "page {i}"
-            );
+            // SAFETY: i is in bounds. The kernel-unit DMA stub returns the CPU address.
+            let dma = unsafe { *backing.add(i as usize) } as u64;
+            assert_eq!(pte(base + i * PAGE_4K), pte_2m(dma), "page {i}");
         }
         assert_eq!(backend.managed_unmap(base), Ok(()));
         assert_eq!(pte(base + (PAGES - 1) * PAGE_4K), 0);
@@ -17619,10 +17677,30 @@ mod tests {
         );
         assert_eq!(unsafe { test_uvm_insert_calls }, 2);
         assert_eq!(pte(base), 0);
+        assert_eq!(pte(base + 63 * PAGE_4K), 0);
         assert_eq!(live_ranges(), 0);
 
+        // A second tree of the same GPU and owner needs its own directory
+        // walk at every switch. The GPU ID alone cannot identify a tree.
+        // SAFETY: the guard serializes the kernel-unit insert stub.
+        unsafe { test_uvm_insert_fail_call = 0 };
+        let mut second = tree_with_root(GPU_TU106);
+        second.owner = OWNER;
+        second.token = 0x112;
+        page_trees.push(second);
+        PDE0_WALKS.with(|n| n.set(0));
+        assert_eq!(backend.managed_map_cpu_gpu(base, 2 * PAGE_4K), Ok(status::OK));
+        assert_eq!(PDE0_WALKS.with(|n| n.get()), 4);
+        for va in [base, base + PAGE_4K] {
+            // SAFETY: serialized under PageTreesTestGuard, both trees are live.
+            let other = unsafe { &(*ptr::addr_of!(PAGE_TREES)).as_slice()[1] };
+            assert_eq!(read_pte(other, va), pte(va));
+        }
+        assert_eq!(backend.managed_unmap(base), Ok(()));
+        assert_eq!(live_ranges(), 0);
+
+        // SAFETY: restore the test globals under PageTreesTestGuard.
         unsafe {
-            test_uvm_insert_fail_call = 0;
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = prev_file;
             *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = prev_vma;
             (*ptr::addr_of_mut!(MANAGED_RANGES)).clear_and_free();
