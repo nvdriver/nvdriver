@@ -1,6 +1,6 @@
 # Driver benchmark
 
-Run from the repository root on Linux with Python 3.10 or newer, an NVIDIA GPU,
+Capture from the repository root on Linux with Python 3.10 or newer, an NVIDIA GPU,
 and a working driver with its userspace CUDA library (`libcuda.so.1`). The
 regular tests use Python’s standard library and the CUDA driver API. The
 command-timing tests use `nvidia-smi` and `vulkaninfo` if they are installed.
@@ -23,6 +23,14 @@ Use `--libcuda /absolute/path/to/libcuda.so.1` to select a specific library.
 
    ```sh
    python3 tools/driver_bench.py run --out nvdriver.json
+   ```
+
+3. With both raw schema-1 captures available, compare them from the repository
+   root on a Unix-like system with Python 3.10 or newer (including the standard
+   library's `fcntl` module). The comparison also works on macOS and does not
+   require an NVIDIA GPU or CUDA.
+
+   ```sh
    python3 tools/driver_bench.py compare stock.json nvdriver.json
    ```
 
