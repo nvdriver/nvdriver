@@ -6392,22 +6392,13 @@ fn disp_get_hotplug_unplug_state_gsp(
             fw::copy(&mut params[..16], req);
             0
         }
-        Ok((0, false)) => {
-            wr(params, 8, 0);
-            wr(params, 12, 0);
-            ST_INVALID_STATE
-        }
-        Ok((st, _)) => {
-            wr(params, 8, 0);
-            wr(params, 12, 0);
-            st
-        }
-        Err(_) => {
-            wr(params, 8, 0);
-            wr(params, 12, 0);
-            ST_INVALID_STATE
-        }
+        Ok((0, false)) | Err(_) => ST_INVALID_STATE,
+        Ok((st, _)) => st,
     };
+    if st != 0 {
+        wr(params, 8, 0);
+        wr(params, 12, 0);
+    }
     wr(top, 28, st);
     trace(
         b"control GET_HOTPLUG_UNPLUG_STATE 0x73012d->0x730401 (object, plug, unplug, status)\0",

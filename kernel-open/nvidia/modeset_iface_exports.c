@@ -23,14 +23,6 @@
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
 #include "modeset_iface_exports.h"
 
-#ifdef __KERNEL__
-unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
-						   struct device **devs,
-						   unsigned int max_devs);
-void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
-					   unsigned int count);
-#endif
-
 struct nv_rs_retained_dma;
 
 struct nv_rs_modeset_dma_handle {

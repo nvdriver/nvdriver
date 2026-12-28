@@ -196,6 +196,33 @@ void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
+#ifdef NV_RS_PCI_HOST_FIXTURE
+/* The modeset module is outside the PCI fixture. Model one codec and its device pin. */
+static struct device mock_hda_codec;
+static unsigned int mock_hda_codec_refs;
+
+static unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda,
+                                                          struct device **devs,
+                                                          unsigned int max_devs)
+{
+    assert(hda->dev.power.runtime_usage > 0 && max_devs > 0);
+    if (pm_runtime_resume_and_get(&mock_hda_codec))
+        return 0;
+    mock_hda_codec_refs++;
+    devs[0] = &mock_hda_codec;
+    return 1;
+}
+
+static void nv_rs_modeset_audio_dynamic_power_put(struct device **devs, unsigned int count)
+{
+    if (!count)
+        return;
+    assert(count == 1 && devs[0] == &mock_hda_codec && mock_hda_codec_refs);
+    pm_runtime_put_autosuspend(devs[0]);
+    mock_hda_codec_refs--;
+    devs[0] = NULL;
+}
+#endif
 static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,unsigned int devfn){
  assert(domain>=0&&bus<=255&&devfn<=255);lookup_calls++;
 #if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_SRIOV)

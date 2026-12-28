@@ -551,8 +551,10 @@ int main(void){
          CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
          CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
          CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
-         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
          hda2.dev.power.is_suspended = false;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_refs == 1);
          CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
          CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
 
@@ -563,8 +565,10 @@ int main(void){
          CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
          CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
          CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
-         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
          hda2.dev.power.runtime_disabled = false;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_refs == 1);
          CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
          CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
 
@@ -575,8 +579,10 @@ int main(void){
          CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
          CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
          CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
-         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 1);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
          hda2.dev.power.runtime_resume_error = 0;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_refs == 1);
          CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
          CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
 
@@ -603,20 +609,31 @@ int main(void){
          }
          CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
          CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
-         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
-
-         /* Function 1 removed completely while held: next wake drops stale binding cleanly
-          * and preserves the outstanding logical wake count until released. */
-         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
-         CHECK(hda2.dev.power.runtime_usage == 1 && hda2.references == 2);
-         lookup_device = NULL;
-         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
-         CHECK(hda.references == 1 && hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
-         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 1);
+         CHECK(lease->audio_pm_refs == 1);
          CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
          CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
-         CHECK(hda.references == 1 && hda2.references == 1);
-         CHECK(hda.dev.power.runtime_usage == 0 && hda2.dev.power.runtime_usage == 0);
+
+         /* Old controller, absent fn1, replacement. Only the third sleep releases it. */
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(mock_hda_codec.power.runtime_usage == 1 && mock_hda_codec_refs == 1);
+         lookup_device = NULL;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(hda2.dev.power.runtime_usage == 0 && hda2.references == 1);
+         CHECK(mock_hda_codec.power.runtime_usage == 0 && mock_hda_codec_refs == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 2);
+
+         lookup_device = &hda;
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, false) == 0);
+         CHECK(lease->audio_pm_refs == 3);
+         for (unsigned int i = 0; i < 2; i++) {
+             CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+             CHECK(hda.dev.power.runtime_usage == 1 && hda.references == 2);
+             CHECK(mock_hda_codec.power.runtime_usage == 1 && mock_hda_codec_refs == 1);
+         }
+         CHECK(nv_rs_pci_audio_dynamic_power(lease, true) == 0);
+         CHECK(lease->audio_pm_dev == NULL && lease->audio_pm_refs == 0);
+         CHECK(hda.dev.power.runtime_usage == 0 && hda.references == 1);
+         CHECK(mock_hda_codec.power.runtime_usage == 0 && mock_hda_codec_refs == 0);
      }
      nv_rs_pci_mark_removed(lease); nv_rs_pci_put(lease); clean(&p);
  }

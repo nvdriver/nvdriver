@@ -4,6 +4,7 @@
 #include "pci_mock.h"
 #else
 #include <linux/pci.h>
+#include "modeset_iface_exports.h"
 #include <linux/module.h>
 #include <linux/moduleparam.h>
 #include <linux/version.h>
@@ -240,6 +241,8 @@ struct nv_rs_pci {
     struct mutex access;
     struct mutex audio_pm_lock;
     struct pci_dev *audio_pm_dev;
+    struct device *audio_pm_codecs[8];
+    unsigned int audio_pm_codec_count;
     unsigned int audio_pm_refs;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
@@ -1141,8 +1144,10 @@ static struct pci_dev *nv_rs_pci_hda_sibling_get(struct pci_dev *pdev)
     return hda;
 }
 
-static void nv_rs_pci_hda_pm_put(struct pci_dev *hda)
+static void nv_rs_pci_hda_pm_put(struct nv_rs_pci *p, struct pci_dev *hda)
 {
+    nv_rs_modeset_audio_dynamic_power_put(p->audio_pm_codecs, p->audio_pm_codec_count);
+    p->audio_pm_codec_count = 0;
     pm_runtime_mark_last_busy(&hda->dev);
     pm_runtime_put_autosuspend(&hda->dev);
     pci_dev_put(hda);
@@ -1159,7 +1164,7 @@ static void nv_rs_pci_audio_pm_drain(struct nv_rs_pci *p)
     p->audio_pm_dev = NULL;
     if (hda && p->audio_pm_refs > 0) {
         p->audio_pm_refs = 0;
-        nv_rs_pci_hda_pm_put(hda);
+        nv_rs_pci_hda_pm_put(p, hda);
     } else {
         p->audio_pm_refs = 0;
         if (hda)
@@ -1187,11 +1192,9 @@ int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
 
         if (p->audio_pm_refs > 0 && p->audio_pm_dev && hda == p->audio_pm_dev) {
             pci_dev_put(hda);
-            if (p->audio_pm_refs < NV_RS_PCI_AUDIO_PM_MAX_REFS)
-                p->audio_pm_refs++;
-            else
+            if (p->audio_pm_refs >= NV_RS_PCI_AUDIO_PM_MAX_REFS)
                 rc = -EBUSY;
-            goto out;
+            goto count_wake;
         }
         /* Revalidate sibling identity: if fn1 was removed or re-enumerated as a new pci_dev,
          * release the stale hardware hold while preserving outstanding logical wake counts. */
@@ -1200,43 +1203,48 @@ int nv_rs_pci_audio_dynamic_power(struct nv_rs_pci *p, bool enter)
 
             p->audio_pm_dev = NULL;
             if (p->audio_pm_refs > 0)
-                nv_rs_pci_hda_pm_put(old);
+                nv_rs_pci_hda_pm_put(p, old);
             else
                 pci_dev_put(old);
         }
-        if (!hda)
-            goto out;
         if (p->audio_pm_refs >= NV_RS_PCI_AUDIO_PM_MAX_REFS) {
-            pci_dev_put(hda);
+            if (hda)
+                pci_dev_put(hda);
             rc = -EBUSY;
             goto out;
         }
+        if (!hda)
+            goto count_wake;
 #if defined(CONFIG_PM_SLEEP) || defined(NV_RS_PCI_HOST_FIXTURE)
         if (hda->dev.power.is_suspended) {
             pci_dev_put(hda);
-            goto out;
+            goto count_wake;
         }
 #endif
         if (!pm_runtime_enabled(&hda->dev)) {
             pci_dev_put(hda);
-            goto out;
+            goto count_wake;
         }
         rc = pm_runtime_resume_and_get(&hda->dev);
         if (rc < 0) {
             pci_dev_put(hda);
             if (rc == -EACCES)
                 rc = 0;
-            goto out;
+            goto count_wake;
         }
         p->audio_pm_dev = hda;
-        p->audio_pm_refs++;
+        p->audio_pm_codec_count = nv_rs_modeset_audio_dynamic_power_get(
+            hda, p->audio_pm_codecs, sizeof(p->audio_pm_codecs) / sizeof(p->audio_pm_codecs[0]));
+count_wake:
+        if (rc == 0)
+            p->audio_pm_refs++;
     } else if (p->audio_pm_refs > 0) {
         p->audio_pm_refs--;
         if (p->audio_pm_refs == 0 && p->audio_pm_dev) {
             struct pci_dev *hda = p->audio_pm_dev;
 
             p->audio_pm_dev = NULL;
-            nv_rs_pci_hda_pm_put(hda);
+            nv_rs_pci_hda_pm_put(p, hda);
         }
     }
 out:

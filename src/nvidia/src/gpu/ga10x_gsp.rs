@@ -10166,7 +10166,7 @@ mod tests {
             (
                 "src/nvidia/kernel/pci_mock.h",
                 "pm_runtime_put_autosuspend(",
-                1,
+                2,
             ),
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
