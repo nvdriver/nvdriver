@@ -6,6 +6,8 @@
 //! cross-checked bit-for-bit against the original GV100 `OBJGPU` in Unicorn. All handlers
 //! and [`dispatch`] are `#[inline(never)]` so kernel stack usage stays <= 1,024 bytes, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u16, put_u32, put_u64, u32 as get_u32, u64 as get_u64};
+use crate::rmapi::ctrl_common::{fill_slice, zero_and_return, zero_slice};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -17,11 +19,11 @@ pub const CMD_DEV_GR_1102: u32 = 0x0080_1102;
 pub const CMD_DEV_GR_1110: u32 = 0x0080_1110;
 /// `_nv022151rm` (273 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_CIPHER_1204: u32 = 0x0080_1204;
-/// `_nv022177rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022177rm`: device framebuffer capabilities returned through a nested table.
 pub const CMD_DEV_FB_1301: u32 = 0x0080_1301;
-/// `_nv022230rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022230rm`: device host capabilities returned through a nested table.
 pub const CMD_DEV_HOST_1401: u32 = 0x0080_1401;
-/// `_nv022182rm` (16 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
+/// `_nv022182rm`: device FIFO capabilities returned through a nested table.
 pub const CMD_DEV_FIFO_1701: u32 = 0x0080_1701;
 /// `_nv022262rm` (64 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_DEV_DMA_1815: u32 = 0x0080_1815;
@@ -290,61 +292,6 @@ pub const CMD_HSHUB_3D01: u32 = 0x2080_3d01;
 /// `_nv058347rm` (4 B): GV100 REA-verified (`st0=0x1f`, `stA=0x1f`).
 pub const CMD_HSHUB_3D02: u32 = 0x2080_3d02;
 
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline(always)]
-fn get_u64(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline(always)]
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(always)]
-fn put_u64(buf: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
-
 /// `0x00801e01` (`_nv022255rm`): mode 3 -> `OK`, modes != 1,2,3 -> `INVALID_ARGUMENT`.
 #[inline(never)]
 fn dev_os_1e01(params: &mut [u8]) -> NvStatus {
@@ -431,7 +378,7 @@ fn gpu_0162(params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
-/// `0x2080016e`, `0x2080019b`, `0x208001af`: writes `u32@0 = 0`, returns `OK`.
+/// `0x2080019b`, `0x208001af`: writes `u32@0 = 0`, returns `OK`.
 #[inline(never)]
 fn zero_u32_0_ok(params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
@@ -547,6 +494,36 @@ fn zero_u32_0_unsup(params: &mut [u8]) -> NvStatus {
     status::NOT_SUPPORTED
 }
 
+/// `0x20801320` (`_nv057663rm`) on a GPU with one framebuffer region: the count, then 16 entries of
+/// 0x38 bytes from +8. An entry has the first and the last address, the reserved size (0), the
+/// performance (the number of L2 partitions), then the flags for compression, display and
+/// protection, and one byte for each of 18 surface types that the region refuses. Stock marks all
+/// 18 in an entry without a region. It does not write the last 7 bytes of an entry, nor the 4 bytes
+/// after the count.
+#[inline(never)]
+pub fn one_fb_region(params: &mut [u8], first: u64, last: u64, performance: u32) -> NvStatus {
+    if params.len() < 0x388 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put_u32(params, 0, 1);
+    for (index, entry) in params[8..0x388]
+        .as_chunks_mut::<0x38>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let used = index == 0;
+        put_u64(entry, 0, if used { first } else { 0 });
+        put_u64(entry, 8, if used { last } else { 0 });
+        put_u64(entry, 0x10, 0);
+        put_u32(entry, 0x18, if used { performance } else { 0 });
+        put_u16(entry, 0x1c, if used { 0x0101 } else { 0 });
+        entry[0x1e] = 0;
+        fill_slice(&mut entry[0x1f..0x31], u8::from(!used));
+    }
+    status::OK
+}
+
 /// `0x20802503` (`_nv057605rm`): `u32@0 > 0x100` -> `INVALID_PARAM_STRUCT`, `0` -> `OK`,
 /// else checks entries for non-zero -> `INVALID_ARGUMENT`.
 #[inline(never)]
@@ -648,27 +625,8 @@ fn dev_gr_1110(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20800123` (`_nv057801rm`): `u64@8 == 0` -> `u32@0 = 16; OK`; `u32@0 == 0 || u32@0 > 64`
-/// -> `INVALID_ARGUMENT`; else `INVALID_POINTER`.
-#[inline(never)]
-fn gpu_0123_ms(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u64(params, 8) == 0 {
-        put_u32(params, 0, 16);
-        status::OK
-    } else {
-        let cnt = get_u32(params, 0);
-        if cnt == 0 || cnt > 64 {
-            status::INVALID_ARGUMENT
-        } else {
-            status::INVALID_POINTER
-        }
-    }
-}
-
-/// `0x20800124` (`_nv057795rm`): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
+/// `0x20800124` without a class database for this engine (`gpu.rs` answers pre-Turing
+/// and R580 AD10x GR0): `u32@0 == 0 || u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`,
 /// else `INVALID_POINTER`.
 #[inline(never)]
 fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {
@@ -677,23 +635,6 @@ fn gpu_0124_ms(params: &mut [u8]) -> NvStatus {
     }
     let eng = get_u32(params, 0);
     if eng == 0 || eng == 0xffff_ffff {
-        status::INVALID_ARGUMENT
-    } else {
-        status::INVALID_POINTER
-    }
-}
-
-/// `0x2080016e` (`_nv057827rm`): `u64@8 == 0` -> `u32@0 = 0; OK`; `u32@0 == 0xffffffff` -> `INVALID_ARGUMENT`;
-/// else `INVALID_POINTER`.
-#[inline(never)]
-fn gpu_016e_ms(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u64(params, 8) == 0 {
-        put_u32(params, 0, 0);
-        status::OK
-    } else if get_u32(params, 0) == 0xffff_ffff {
         status::INVALID_ARGUMENT
     } else {
         status::INVALID_POINTER
@@ -841,7 +782,7 @@ fn nvlink_le1_ok_inv(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20803b01` / `0x20803b02`: `u32@0 == 1` -> `OK`; `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
+/// `0x20803b01` / `0x20803b02` (`_nv057384rm` / `_nv057390rm`): `u32@0 == 1` -> `OK`; `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
 /// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
 #[inline(never)]
 fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
@@ -855,51 +796,6 @@ fn bif_3b01_3b02_ms(params: &mut [u8]) -> NvStatus {
     } else {
         put_u32(params, 0x104, 0x56);
         status::NOT_SUPPORTED
-    }
-}
-
-/// `0x20803b01` (`_nv057384rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b01(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
-}
-
-/// `0x20803b02` (`_nv057390rm`): `u32@0x108 > 0x20` -> `INVALID_ARGUMENT`;
-/// else writes `u32@0x104 = 0x56` and returns `NOT_SUPPORTED`.
-#[inline(never)]
-fn bif_3b02(params: &mut [u8]) -> NvStatus {
-    if params.len() < 268 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 0x108) > 0x20 {
-        return status::INVALID_ARGUMENT;
-    }
-    put_u32(params, 0x104, status::NOT_SUPPORTED.0);
-    status::NOT_SUPPORTED
-}
-
-/// `0x20800123` (`_nv057801rm`): if `u64@8 == 0` writes GV100 count `u32@0 = 16`, `OK`;
-/// else zeroes `params[8..16]` and returns `INVALID_ARGUMENT`.
-#[inline(never)]
-fn gpu_0123(params: &mut [u8]) -> NvStatus {
-    if params.len() < 16 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    if get_u32(params, 8) == 0 && get_u32(params, 12) == 0 {
-        put_u32(params, 0, 16);
-        status::OK
-    } else {
-        put_u32(params, 8, 0);
-        put_u32(params, 12, 0);
-        status::INVALID_ARGUMENT
     }
 }
 
@@ -948,13 +844,11 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_DEV_GR_1110 => dev_gr_1110(params),
         CMD_DEV_OS_1E01 => dev_os_1e01(params),
         CMD_DMA_2503 => dma_check_count_2503(params),
-        CMD_GPU_0123 => gpu_0123_ms(params),
         CMD_GPU_0124 => gpu_0124_ms(params),
         CMD_GPU_013B => gpu_013b(params),
         CMD_GPU_0147 => gpu_0147(params),
         CMD_GPU_014D => gpu_014d(params),
         CMD_GPU_0162 => gpu_0162(params),
-        CMD_GPU_016E => gpu_016e_ms(params),
         CMD_GPU_0182 => gpu_0182_ms(params),
         CMD_GPU_018C => gpu_018c(params),
         CMD_GPU_018E => gpu_018e_ms(params),
@@ -1013,7 +907,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
                     if lce >= GV100_LCE_PCE_MASK.len() {
                         status::NOT_SUPPORTED
                     } else {
-                        params[4..8].copy_from_slice(&GV100_LCE_PCE_MASK[lce].to_le_bytes());
+                        crate::le::idx::put_u32(params, 4, GV100_LCE_PCE_MASK[lce]);
                         status::OK
                     }
                 }
@@ -1029,8 +923,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
                 status::INVALID_ARGUMENT
             }
         }
-        CMD_DEV_GR_1102 | CMD_DEV_FB_1301 | CMD_DEV_HOST_1401 | CMD_DEV_FIFO_1701
-        | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D | CMD_INTERNAL_0A4E
+        CMD_DEV_GR_1102 | CMD_GPU_013D | CMD_GPIO_0620 | CMD_INTERNAL_0A1D | CMD_INTERNAL_0A4E
         | CMD_INTERNAL_0A64 | CMD_INTERNAL_0ACD | CMD_INTERNAL_0AD9 | CMD_RC_2204 | CMD_CE_2A07
         | CMD_CE_2A0C | CMD_FIFO_3101 | CMD_FIFO_3118 => status::INVALID_ARGUMENT,
         CMD_GR_1124 => status::INVALID_PARAMETER,

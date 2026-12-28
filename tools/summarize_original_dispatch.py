@@ -55,12 +55,12 @@ def main(argv=None):
     for n, line in enumerate(a.registers.read_text(encoding='utf-8').splitlines(), 1):
         if not line.strip():
             continue
-        m = re.search(r'\s(\d+)/(\d+)\s+(?:(\d+\.\d+):\s+)?mem:(0x[\da-f]+):x:\s+([\da-f]+) ABI:(\d+)', line)
+        m = re.search(r'\s(\d+)/(\d+)\s+(?:(\d+)\.(\d{1,9}):\s+)?mem:(0x[\da-f]+):x:\s+([\da-f]+) ABI:(\d+)', line)
         regs = {k: int(v, 16) for k, v in re.findall(r'\b(AX|DI|SI|DX):(0x[\da-f]+)', line)}
         if not m or len(regs) != 4:
             rejected.append({'line': n, 'reason': 'unparsed sample'})
             continue
-        pid, tid, t, event_ip, ip, abi = m.groups()
+        pid, tid, seconds, fraction, event_ip, ip, abi = m.groups()
         ip = int(ip, 16)
         if ip not in sites or int(event_ip, 16) != ip or abi != '2':
             rejected.append({'line': n, 'reason': 'unexpected site/event/ABI'})
@@ -73,7 +73,7 @@ def main(argv=None):
             'source_line': n,
             'pid': int(pid),
             'tid': int(tid),
-            'perf_time_ns': int(t.replace('.', '')) if t else None,
+            'perf_time_ns': int(seconds + fraction.ljust(9, '0')) if seconds is not None else None,
             'stage': sites[ip]['stage'],
             'site': hex(ip),
             'gpu_owner': g,
@@ -104,7 +104,7 @@ def main(argv=None):
                 'engine_owner_count': len(set(e['engine_owner'] for e in es)),
                 'stage_counts': dict(collections.Counter(e['stage'] for e in es)),
                 'timestamp_ordered': (
-                    all(x['perf_time_ns'] <= y['perf_time_ns'] for x, y in zip(es, es[1:]))
+                    all(x['perf_time_ns'] <= y['perf_time_ns'] for x, y in zip(es, es[1:], strict=False))
                     if all(e['perf_time_ns'] is not None for e in es)
                     else None
                 ),

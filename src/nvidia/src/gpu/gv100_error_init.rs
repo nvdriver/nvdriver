@@ -1,17 +1,15 @@
 //! Original BIF +0x558=_nv017188 -> _nv017186 and selected GV100 children.
 //! Actual register programming, cached state and ordered owned-pool reset.
 //! Actual object/child callbacks still require owned state and a real dispatcher.
-use super::{LoadInputs, LoadIo, LoadState, POLL_BUDGET_EXHAUSTED};
+use super::{byte, word, LoadInputs, LoadIo, LoadState, POLL_BUDGET_EXHAUSTED};
 use nv_rs_abi::NvStatus;
 pub struct ClockManagerSnapshot {
     pub pool_present: bool,
 }
 impl ClockManagerSnapshot {
     pub fn decode_original_layout(clock: &[u8]) -> Result<Self, NvStatus> {
-        let b = clock.get(0x8a0..0x8a8).ok_or(NvStatus::INVALID_ARGUMENT)?;
         Ok(Self {
-            pool_present: u64::from_le_bytes(b.try_into().map_err(|_| NvStatus::INVALID_ARGUMENT)?)
-                != 0,
+            pool_present: crate::le::get::u64(clock, 0x8a0).ok_or(NvStatus::INVALID_ARGUMENT)? != 0,
         })
     }
 }
@@ -33,13 +31,6 @@ pub struct ErrorState {
 }
 impl ErrorState {
     pub fn decode_original_layout(gpu: &[u8], bif: &[u8]) -> Result<Self, NvStatus> {
-        fn byte(b: &[u8], o: usize) -> Result<u8, NvStatus> {
-            b.get(o).copied().ok_or(NvStatus::INVALID_ARGUMENT)
-        }
-        fn word(b: &[u8], o: usize) -> Result<u32, NvStatus> {
-            let v = b.get(o..o + 4).ok_or(NvStatus::INVALID_ARGUMENT)?;
-            Ok(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
-        }
         Ok(Self {
             bif_994: word(bif, 0x994)?,
             bif_97b: byte(bif, 0x97b)? != 0,

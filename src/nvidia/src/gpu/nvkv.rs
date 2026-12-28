@@ -66,7 +66,7 @@ impl<'a> Encoder<'a> {
 
     fn put(&mut self, word_index: u64, value: u64) {
         let at = (word_index * 8) as usize;
-        self.buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u64(self.buf, at, value);
     }
 
     /// Copies `bytes` to word `word_index` onward and zero-fills the rest of `words` words.
@@ -74,7 +74,7 @@ impl<'a> Encoder<'a> {
         let at = (word_index * 8) as usize;
         let end = at + (words * 8) as usize;
         let dst = &mut self.buf[at..end];
-        // byte loops, not memcpy/memset: this code runs in the kernel object
+        // not memcpy/memset: this code runs in the kernel object
         crate::gpu::ga10x_gsp::copy(&mut dst[..bytes.len()], bytes);
         crate::gpu::ga10x_gsp::zero(&mut dst[bytes.len()..]);
     }
@@ -118,21 +118,20 @@ impl<'a> Encoder<'a> {
 
     /// `nvkvSetSeq64_1U..4U` (`NVKV_SET_SEQ64_*`): one word per value, consecutive keys.
     pub fn seq64(&mut self, index: u64, key: u64, values: &[u64]) {
-        let n = values.len() as u64;
-        if self.room(1 + n) {
-            self.put(self.index, instruction(OPCODE_SEQ64, index, key, n));
-            for (i, &v) in values.iter().enumerate() {
-                self.put(self.index + 1 + i as u64, v);
-            }
-        }
-        self.index += 1 + n;
+        self.list64(OPCODE_SEQ64, index, key, values);
     }
 
     /// `nvkvSetArray64` (`NVKV_SET_ARRAY64`)
     pub fn array64(&mut self, index: u64, key: u64, values: &[u64]) {
+        self.list64(OPCODE_ARRAY64, index, key, values);
+    }
+
+    /// An instruction with `opcode` and `values.len()` 64-bit words after it (`seq64`, `array64`); counted
+    /// even when the buffer has no room for it.
+    fn list64(&mut self, opcode: u64, index: u64, key: u64, values: &[u64]) {
         let n = values.len() as u64;
         if self.room(1 + n) {
-            self.put(self.index, instruction(OPCODE_ARRAY64, index, key, n));
+            self.put(self.index, instruction(opcode, index, key, n));
             for (i, &v) in values.iter().enumerate() {
                 self.put(self.index + 1 + i as u64, v);
             }
@@ -148,7 +147,7 @@ impl<'a> Encoder<'a> {
             self.put(self.index, instruction(OPCODE_ARRAY32, index, key, n));
             let at = ((self.index + 1) * 8) as usize;
             for (i, &v) in values.iter().enumerate() {
-                self.buf[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                crate::le::idx::put_u32(self.buf, at + i * 4, v);
             }
             for b in &mut self.buf[at + values.len() * 4..at + (words * 8) as usize] {
                 *b = 0;
@@ -227,10 +226,7 @@ pub enum DecodeError {
 }
 
 fn word(kv: &[u8], i: u64) -> u64 {
-    let at = (i * 8) as usize;
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&kv[at..at + 8]);
-    u64::from_le_bytes(b)
+    crate::le::idx::u64(kv, (i * 8) as usize)
 }
 
 /// `nvkvDecode(keyHandler, pKV, maxKVCount, ctx)`: `max_words` is clamped to the buffer; `handler` returns
@@ -270,9 +266,7 @@ pub fn decode<'a>(
                 let base = (i * 8) as usize;
                 for v in 0..count {
                     let at = base + (v * 4) as usize;
-                    let mut b = [0u8; 4];
-                    b.copy_from_slice(&kv[at..at + 4]);
-                    if !handler(call(key + v, Value::U32(u32::from_le_bytes(b)))) {
+                    if !handler(call(key + v, Value::U32(crate::le::idx::u32(kv, at)))) {
                         return Ok(());
                     }
                 }
@@ -330,15 +324,11 @@ mod tests;
 // NVIDIA 620.73.04 GMCAPI header, NVKV codec, SystemInfo, and StaticConfig
 // ============================================================================
 
+use crate::le::idx;
 use nv_rs_abi::NvStatus;
 
 const NV_ERR_INVALID_DATA: NvStatus = NvStatus(0x25);
 const NV_ERR_OUT_OF_RANGE: NvStatus = NvStatus(0x5b);
-
-/// `sizeof(GMCAPI_HEADER)` = 40 bytes (`gmcapi_base.h`).
-pub const GMCAPI_HEADER_BYTES: usize = 40;
-pub const GMCAPI_HEADER_COMMAND_ID_MASK: u32 = 0x00ff_ffff;
-pub const GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE: u32 = 0x0100_0000;
 
 /// Exact 620.73.04 `GMCAPI_COMMANDS` (`gmcapi_table.h`).
 pub mod cmd {
@@ -540,73 +530,6 @@ pub mod sc_key {
     pub const GPU_GID_SHA1: u16 = 0x2002;
 }
 
-/// 40-byte `GMCAPI_HEADER` (`gmcapi_base.h`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GmcApiHeader {
-    pub command: u32,
-    pub size: u32,
-    pub sequence: u64,
-    /// `max_response_size` on requests; `NV_STATUS` on responses.
-    pub param: u32,
-}
-
-impl GmcApiHeader {
-    pub const fn request(command: u32, size: u32, sequence: u64, max_response_size: u32) -> Self {
-        Self {
-            command: command & GMCAPI_HEADER_COMMAND_ID_MASK,
-            size,
-            sequence,
-            param: max_response_size,
-        }
-    }
-
-    pub const fn response(command: u32, size: u32, sequence: u64, status: u32) -> Self {
-        Self {
-            command: (command & GMCAPI_HEADER_COMMAND_ID_MASK)
-                | GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE,
-            size,
-            sequence,
-            param: status,
-        }
-    }
-
-    pub const fn is_response(&self) -> bool {
-        (self.command & GMCAPI_HEADER_COMMAND_FLAGS_RESPONSE) != 0
-    }
-
-    pub const fn command_id(&self) -> u32 {
-        self.command & GMCAPI_HEADER_COMMAND_ID_MASK
-    }
-
-    pub fn encode(&self, out: &mut [u8]) -> Result<(), NvStatus> {
-        if out.len() < GMCAPI_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        wr_u32_le(out, 0x00, self.command);
-        wr_u32_le(out, 0x04, self.size);
-        wr_u64_le(out, 0x08, self.sequence);
-        wr_u32_le(out, 0x10, self.param);
-        let mut i = 0x14;
-        while i < GMCAPI_HEADER_BYTES {
-            out[i] = core::hint::black_box(0);
-            i += 1;
-        }
-        Ok(())
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self, NvStatus> {
-        if bytes.len() < GMCAPI_HEADER_BYTES {
-            return Err(NvStatus::INVALID_ARGUMENT);
-        }
-        Ok(Self {
-            command: rd_u32_le(bytes, 0x00),
-            size: rd_u32_le(bytes, 0x04),
-            sequence: rd_u64_le(bytes, 0x08),
-            param: rd_u32_le(bytes, 0x10),
-        })
-    }
-}
-
 /// Zero-allocation NVKV encoder writing 64-bit little-endian instructions into a byte buffer.
 pub struct NvkvWriter<'a> {
     buf: &'a mut [u8],
@@ -626,7 +549,7 @@ impl<'a> NvkvWriter<'a> {
         if self.byte_pos + 8 > self.buf.len() {
             return Err(NvStatus(0x02));
         }
-        wr_u64_le(self.buf, self.byte_pos, word);
+        idx::put_u64(self.buf, self.byte_pos, word);
         self.byte_pos += 8;
         Ok(())
     }
@@ -707,24 +630,21 @@ impl<'a> NvkvWriter<'a> {
         Ok(())
     }
 
+    fn push_padded_bytes(&mut self, hdr: u64, src: &[u8], needed: usize) -> Result<(), NvStatus> {
+        self.require_capacity(needed)?;
+        self.push_u64(hdr)?;
+        crate::le::idx::copy(&mut self.buf[self.byte_pos..self.byte_pos + src.len()], src);
+        crate::le::idx::zero(&mut self.buf[self.byte_pos + src.len()..self.byte_pos + needed]);
+        self.byte_pos += needed;
+        Ok(())
+    }
+
     pub fn set_array8(&mut self, idx: u16, key: u16, bytes: &[u8]) -> Result<(), NvStatus> {
         let count = u32::try_from(bytes.len()).map_err(|_| NvStatus::INVALID_ARGUMENT)?;
         let hdr = Self::checked_hdr_word(opcode::ARRAY8, idx, key, count)?;
         let count64 = bytes.len().div_ceil(8);
         let needed = count64.checked_mul(8).ok_or(NvStatus(0x02))?;
-        self.require_capacity(needed)?;
-        self.push_u64(hdr)?;
-        let mut i = 0usize;
-        while i < bytes.len() {
-            self.buf[self.byte_pos + i] = core::hint::black_box(bytes[i]);
-            i += 1;
-        }
-        while i < needed {
-            self.buf[self.byte_pos + i] = core::hint::black_box(0);
-            i += 1;
-        }
-        self.byte_pos += needed;
-        Ok(())
+        self.push_padded_bytes(hdr, bytes, needed)
     }
 
     /// Encodes a NUL-terminated ASCII string (`NVKV_SET_STRING8` includes trailing NUL in count).
@@ -735,19 +655,7 @@ impl<'a> NvkvWriter<'a> {
         let hdr = Self::checked_hdr_word(opcode::ARRAY8, idx, key, count)?;
         let count64 = total.div_ceil(8);
         let needed = count64.checked_mul(8).ok_or(NvStatus(0x02))?;
-        self.require_capacity(needed)?;
-        self.push_u64(hdr)?;
-        let mut i = 0usize;
-        while i < str_len {
-            self.buf[self.byte_pos + i] = core::hint::black_box(s[i]);
-            i += 1;
-        }
-        while i < needed {
-            self.buf[self.byte_pos + i] = core::hint::black_box(0);
-            i += 1;
-        }
-        self.byte_pos += needed;
-        Ok(())
+        self.push_padded_bytes(hdr, &s[..str_len], needed)
     }
 
     pub fn set_array32(&mut self, idx: u16, key: u16, vals: &[u32]) -> Result<(), NvStatus> {
@@ -807,7 +715,7 @@ where
     }
     let mut off = 0usize;
     while off + 8 <= bytes.len() {
-        let word = rd_u64_le(bytes, off);
+        let word = idx::u64(bytes, off);
         off += 8;
         let key = (word & 0xffff) as u16;
         let idx = ((word >> 16) & 0x0fff) as u16;
@@ -835,7 +743,7 @@ where
                     return Err(NV_ERR_INVALID_DATA);
                 }
                 for i in 0..n {
-                    let v = rd_u32_le(bytes, off + i * 4);
+                    let v = idx::u32(bytes, off + i * 4);
                     let cur_key = key + (i as u16);
                     if !handler(idx, cur_key, NvkvItem::U32(v)) {
                         return Ok(());
@@ -857,7 +765,7 @@ where
                     return Err(NV_ERR_INVALID_DATA);
                 }
                 for i in 0..n {
-                    let v = rd_u64_le(bytes, off + i * 8);
+                    let v = idx::u64(bytes, off + i * 8);
                     let cur_key = key + (i as u16);
                     if !handler(idx, cur_key, NvkvItem::U64(v)) {
                         return Ok(());
@@ -1145,7 +1053,7 @@ pub mod sc_present {
     pub const INTERNAL_SUBDEVICE: u32 = 1 << 16;
     pub const FB_REGION_COUNT: u32 = 1 << 17;
 
-    /// Minimum fields required before `gsp_msgq` / boot state installs a decoded static config.
+    /// Minimum fields required before boot state installs a decoded static config.
     pub const REQUIRED_FOR_INSTALL: u32 =
         FB_LENGTH | INTERNAL_CLIENT | INTERNAL_DEVICE | INTERNAL_SUBDEVICE | FB_REGION_COUNT;
 }
@@ -1224,7 +1132,7 @@ impl R620GspStaticConfig {
     }
 
     /// Validates that a sparsely decoded static configuration is complete enough to install
-    /// into live `gsp_msgq` / boot state without replacing an active configuration with
+    /// into live boot state without replacing an active configuration with
     /// omitted zero defaults or missing declared framebuffer region bounds.
     pub fn validate_for_install(&self) -> Result<(), NvStatus> {
         if !self.has_fields(sc_present::REQUIRED_FOR_INSTALL) {
@@ -1263,17 +1171,9 @@ impl R620GspStaticConfig {
     }
 
     pub fn decode_into(bytes: &[u8], out: &mut Self) -> Result<(), NvStatus> {
-        let mut i = 0usize;
-        while i < 16 {
-            out.gpu_uuid[i] = core::hint::black_box(0);
-            i += 1;
-        }
-        i = 0;
-        while i < 64 {
-            out.gpu_name[i] = core::hint::black_box(0);
-            out.gpu_short_name[i] = core::hint::black_box(0);
-            i += 1;
-        }
+        crate::le::idx::zero(&mut out.gpu_uuid);
+        crate::le::idx::zero(&mut out.gpu_name);
+        crate::le::idx::zero(&mut out.gpu_short_name);
         out.chip_sub_rev = 0;
         out.fb_length = 0;
         out.non_wpr_heap_offset = 0;
@@ -1293,11 +1193,7 @@ impl R620GspStaticConfig {
         for r in out.fb_regions.iter_mut() {
             *r = NvgmcFbRegion::empty();
         }
-        i = 0;
-        while i < MAX_NVGMC_FB_REGIONS {
-            out.fb_region_present[i] = 0;
-            i += 1;
-        }
+        crate::le::idx::zero(&mut out.fb_region_present);
 
         let mut shape_err: Option<NvStatus> = None;
         let mut seen_fb_region_count = false;
@@ -1310,7 +1206,7 @@ impl R620GspStaticConfig {
             let ok = match key {
                 sc_key::GPU_GID_SHA1 => match (idx, item) {
                     (0, NvkvItem::Array8(b)) if b.len() == 16 => {
-                        copy_bytes_novec(&mut out.gpu_uuid, b);
+                        idx::copy(&mut out.gpu_uuid, b);
                         out.present_fields |= sc_present::GPU_UUID;
                         true
                     }
@@ -1550,48 +1446,10 @@ impl R620GspStaticConfig {
 }
 
 #[inline]
-fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-#[inline]
-fn rd_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
-}
-
-#[inline]
-fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline]
-fn wr_u64_le(buf: &mut [u8], off: usize, val: u64) {
-    let b = val.to_le_bytes();
-    let mut i = 0usize;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline]
 fn item_as_u64(item: NvkvItem<'_>) -> Option<u64> {
     match item {
         NvkvItem::U64(v) => Some(v),
-        NvkvItem::Array64(b) if b.len() == 8 => Some(rd_u64_le(b, 0)),
+        NvkvItem::Array64(b) if b.len() == 8 => Some(idx::u64(b, 0)),
         _ => None,
     }
 }
@@ -1600,18 +1458,8 @@ fn item_as_u64(item: NvkvItem<'_>) -> Option<u64> {
 fn item_as_u32(item: NvkvItem<'_>) -> Option<u32> {
     match item {
         NvkvItem::U32(v) => Some(v),
-        NvkvItem::Array32(b) if b.len() == 4 => Some(rd_u32_le(b, 0)),
+        NvkvItem::Array32(b) if b.len() == 4 => Some(idx::u32(b, 0)),
         _ => None,
-    }
-}
-
-#[inline]
-fn copy_bytes_novec(dst: &mut [u8], src: &[u8]) {
-    let n = dst.len().min(src.len());
-    let mut i = 0usize;
-    while i < n {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
     }
 }
 
@@ -1623,19 +1471,12 @@ fn copy_cstr_novec(dst: &mut [u8], src: &[u8]) -> bool {
         return false;
     }
     let max_copy = dst.len() - 1;
-    let mut i = 0usize;
-    while i < src.len() && i < max_copy {
-        let b = src[i];
-        if b == 0 {
-            break;
-        }
-        dst[i] = core::hint::black_box(b);
-        i += 1;
+    let mut len = 0usize;
+    while len < src.len() && len < max_copy && src[len] != 0 {
+        len += 1;
     }
-    while i < dst.len() {
-        dst[i] = core::hint::black_box(0);
-        i += 1;
-    }
+    crate::le::idx::copy(&mut dst[..len], &src[..len]);
+    crate::le::idx::zero(&mut dst[len..]);
     true
 }
 
@@ -1695,6 +1536,9 @@ mod r620_tests {
 
     #[test]
     fn gmcapi_header_and_gsp_init_roundtrip() {
+        // The 40-byte header is defined once by the GSP-RM wire module; the
+        // NVKV 620 codec only needs to agree with that layout.
+        use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
         let hdr = GmcApiHeader::request(cmd::GSP_INIT, 256, 7, 49152);
         let mut hbuf = [0u8; GMCAPI_HEADER_BYTES];
         hdr.encode(&mut hbuf).unwrap();

@@ -22,12 +22,30 @@ def word(data, offset):
     try:
         raw = bytes.fromhex(data)
     except ValueError as error:
-        raise SystemExit(f"Rejected capture: invalid hex payload: {error}")
+        raise SystemExit(f"Rejected capture: invalid hex payload: {error}") from error
     if len(raw) < offset + 4:
         raise SystemExit(
             f"Rejected capture: payload shorter than required offset {offset + 4} (got {len(raw)})"
         )
     return struct.unpack_from("<I", raw, offset)[0]
+
+
+def request_counts(records, field, key_offset, status_offset, total):
+    groups = {}
+    for record in records:
+        key = word(record.get("before"), key_offset)
+        result = record.get("result")
+        require_capture(result is None or type(result) is int, "invalid ioctl result")
+        status = None
+        if result == 0 and record.get("after") is not None:
+            status = hex(word(record["after"], status_offset))
+        groups.setdefault(key, Counter())[(result, status)] += 1
+    return [
+        {field: hex(key), total: sum(counts.values()),
+         "outcomes": [{"ioctl_result": result, "rm_status": status, "count": n}
+                      for (result, status), n in counts.items()]}
+        for key, counts in groups.items()
+    ]
 
 
 def main(argv=None):
@@ -38,11 +56,11 @@ def main(argv=None):
     try:
         capture_bytes = args.capture.read_bytes()
     except OSError as error:
-        raise SystemExit(f"Rejected capture: cannot read {args.capture}: {error}")
+        raise SystemExit(f"Rejected capture: cannot read {args.capture}: {error}") from error
     try:
         evidence = json.loads(capture_bytes.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise SystemExit(f"Rejected capture: unreadable JSON: {error}")
+        raise SystemExit(f"Rejected capture: unreadable JSON: {error}") from error
     require_capture(isinstance(evidence, dict) and isinstance(evidence.get("normalized_result"), dict),
                     "missing normalized_result object")
     result = evidence["normalized_result"]
@@ -74,7 +92,7 @@ def main(argv=None):
     try:
         workload = json.loads(stdout)
     except json.JSONDecodeError as error:
-        raise SystemExit(f"Rejected capture: invalid workload stdout JSON: {error}")
+        raise SystemExit(f"Rejected capture: invalid workload stdout JSON: {error}") from error
     require_capture(isinstance(workload, dict)
                     and workload.get("passed") is True and workload.get("verified_words") == 64,
                     "CUDA workload did not verify all 64 words")
@@ -90,8 +108,6 @@ def main(argv=None):
 
     allocations = [call for call in calls if call["request"] == 0xc030462b]
     controls = [call for call in calls if call["request"] == 0xc020462a]
-    classes = Counter(word(call.get("before"), 12) for call in allocations)
-    commands = Counter(word(call.get("before"), 8) for call in controls)
     summary = {
         "evidence_id": evidence.get("evidence_id"),
         "capture_sha256": hashlib.sha256(capture_bytes).hexdigest(),
@@ -101,8 +117,8 @@ def main(argv=None):
         "cuda_calls": completed,
         "device_ioctls": len(calls),
         "ioctls_by_synchronous_api": dict(Counter(call.get("synchronous_api") or "unattributed" for call in calls)),
-        "resource_classes": [{"class": hex(key), "observed_allocations": count} for key, count in classes.items()],
-        "control_commands": [{"command": hex(key), "observed_calls": count} for key, count in commands.items()],
+        "resource_classes": request_counts(allocations, "class", 12, 40, "observed_allocations"),
+        "control_commands": request_counts(controls, "command", 8, 28, "observed_calls"),
         "device_allocations": [call for call in allocations if word(call.get("before"), 12) == 0x80],
         "full_replacement_parity_proven": False,
         "limits": [

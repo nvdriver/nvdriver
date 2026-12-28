@@ -5,6 +5,10 @@ use super::RuntimeVariant;
 use core::num::NonZeroU64;
 use nv_rs_abi::NvStatus;
 pub const GPU_BYTES: usize = 0x6e70;
+/// Highest byte any fixed-offset PF image reader touches: the timer link at
+/// `0x1f60..0x1f68`, the simulation/emulation flags at `0x4de2`, the
+/// adapter-start reader at `0x6d29`, and the PMU policy field at `0x6d59`.
+pub const REQUIRED_IMAGE_BYTES: usize = 0x6d5a;
 #[derive(Clone, Copy)]
 enum Value {
     Gpu(u64),
@@ -36,6 +40,19 @@ pub struct PciSelection {
     pub virtualization_8f020: Option<u32>,
     pub linux_is_virtfn: bool,
 }
+/// Whether the GPU is virtual, as `_nv031364rm` (`0x3cb40..0x3cb59`, `0x3cca8..0x3ccca`) decides it for `GPU+0xe00`
+/// from `PMC_BOOT_1` (register 4) bits 17:16: 2 is an SR-IOV virtual function, 1 depends on `0x8f020` bits 13:12,
+/// which only that case reads.
+pub fn is_virtual_device<E>(
+    boot1: u32,
+    read_8f020: impl FnOnce() -> Result<u32, E>,
+) -> Result<bool, E> {
+    Ok(match (boot1 >> 16) & 3 {
+        2 => true,
+        1 => ((read_8f020()? >> 12) & 3).wrapping_sub(1) > 2,
+        _ => false,
+    })
+}
 impl Profile {
     /// Original031364 normal-PCI legacy selection +031399 factor decoding.
     /// Conservative Linux VF rejection is additional; it never selects another
@@ -50,15 +67,9 @@ impl Profile {
         {
             return Err(NvStatus::NOT_SUPPORTED);
         }
-        let virtual_device = match (input.boot4 >> 16) & 3 {
-            2 => true,
-            1 => {
-                let value = (input.virtualization_8f020.ok_or(NvStatus(0x40))? >> 12) & 3;
-                value.wrapping_sub(1) > 2
-            }
-            _ => false,
-        };
-        if virtual_device {
+        if is_virtual_device(input.boot4, || {
+            input.virtualization_8f020.ok_or(NvStatus(0x40))
+        })? {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         Ok(Self {
@@ -342,5 +353,15 @@ mod tests {
             linux_is_virtfn: false
         })
         .is_err());
+    }
+    #[test]
+    fn required_image_covers_every_fixed_offset() {
+        let required = REQUIRED_IMAGE_BYTES;
+        let image = GPU_BYTES;
+        assert!(required > 0x1f60 + 8);
+        assert!(required > 0x4de2);
+        assert!(required > 0x6d29);
+        assert!(required > 0x6d59);
+        assert!(required <= image);
     }
 }

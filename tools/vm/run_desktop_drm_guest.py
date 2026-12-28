@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Boot a disposable QEMU/KVM guest running the host Linux kernel, load standalone
 nvidia_rs.ko + nvidia_rs_modeset.ko + nvidia_rs_drm.ko (zero stock modules),
-execute tools/desktop_drm_smoke.c against /dev/dri/card0 and /dev/nvidia-rs-modeset,
+execute tools/desktop_drm_smoke.c (bare run: /dev/dri/card0 and /dev/nvidia-rs-modeset),
 and verify clean module unload with zero kernel oops/warnings.
 """
 from pathlib import Path
+import argparse
 import json
 import os
-import pwd
 import re
 import shutil
 import subprocess
@@ -18,10 +18,15 @@ ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "target" / "vm-desktop"
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from emulated_qemu import qemu_command
 from run_vfio_guest import stage_busybox  # noqa: E402
 
 PROJECT_MODULES = ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
 PROJECT_MODULE_NAMES = {Path(m).stem.replace("-", "_") for m in PROJECT_MODULES}
+
+
+TOOL_TIMEOUT = 60
+INITRAMFS_TIMEOUT = 120
 
 
 def normalize_mod_name(name: str) -> str:
@@ -29,12 +34,16 @@ def normalize_mod_name(name: str) -> str:
 
 
 def decompress_ko(src: Path, dst: Path) -> None:
-    if src.suffix == ".zst":
-        subprocess.run(["zstd", "-dc", str(src)], stdout=dst.open("wb"), check=True)
-    elif src.suffix == ".xz":
-        subprocess.run(["xz", "-dc", str(src)], stdout=dst.open("wb"), check=True)
-    elif src.suffix == ".gz":
-        subprocess.run(["gzip", "-dc", str(src)], stdout=dst.open("wb"), check=True)
+    tool_map = {".zst": "zstd", ".xz": "xz", ".gz": "gzip"}
+    tool = tool_map.get(src.suffix)
+    if tool is not None:
+        with dst.open("wb") as out_fh:
+            subprocess.run(
+                [tool, "-dc", str(src)],
+                stdout=out_fh,
+                check=True,
+                timeout=TOOL_TIMEOUT,
+            )
     else:
         shutil.copy2(src, dst)
 
@@ -44,7 +53,7 @@ def find_kernel_mod(name: str, krel: str | None = None) -> Path | None:
     if krel:
         cmd.extend(["-k", krel])
     cmd.extend(["-n", name])
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
     if p.returncode != 0:
         return None
     out = p.stdout.strip()
@@ -59,7 +68,7 @@ def query_mod_depends(target: str | Path, krel: str | None = None) -> list[str]:
     if krel and not isinstance(target, Path):
         cmd.extend(["-k", krel])
     cmd.extend(["-F", "depends", str(target)])
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
     if p.returncode != 0:
         return []
     deps: list[str] = []
@@ -105,7 +114,73 @@ def resolve_kernel_dep_closure(krel: str, project_ko_paths: list[Path]) -> list[
     return ordered
 
 
+def guest_console_text(serial: str) -> str:
+    # printk can insert a full timestamped line into a userspace write to ttyS0.
+    return re.sub(r"\[ *[0-9]+\.[0-9]+\] [^\n]*\n", "", serial)
+
+
+def validate_desktop_serial(serial: str) -> list[str]:
+    errors = []
+    guest_text = guest_console_text(serial)
+    for marker in (
+        "NV_RS_DESKTOP_VM_START",
+        "NV_RS_DESKTOP_MODULES_LOADED",
+        "NV_RS_DESKTOP_SMOKE_OK",
+        "NV_RS_DESKTOP_CLEAN_UNLOAD",
+    ):
+        if marker not in serial and marker not in guest_text:
+            errors.append(f"missing marker: {marker}")
+    for bad in (
+        "BUG:", "Oops:", "WARNING: CPU:", "Kernel panic", "checksum is invalid",
+        "NV_RS_MOD_FAIL", "NV_RS_DESKTOP_SMOKE_FAIL", "NV_RS_DESKTOP_UNLOAD_FAIL",
+        "NV_RS_DESKTOP_POWEROFF_FAIL",
+    ):
+        if bad in serial or bad in guest_text:
+            errors.append(f"found error pattern: {bad}")
+    return errors
+
+
+def write_initramfs(fs: Path, initrd: Path) -> None:
+    with (
+        initrd.open("wb") as output,
+        subprocess.Popen(["find", ".", "-print0"], cwd=fs, stdout=subprocess.PIPE) as find_p,
+        subprocess.Popen(
+            ["cpio", "--null", "-o", "-H", "newc"],
+            cwd=fs,
+            stdin=find_p.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as cpio_p,
+    ):
+        assert find_p.stdout is not None
+        assert cpio_p.stdout is not None
+        find_p.stdout.close()
+        try:
+            subprocess.run(
+                ["gzip", "-n", "-1"],
+                stdin=cpio_p.stdout,
+                stdout=output,
+                check=True,
+                timeout=INITRAMFS_TIMEOUT,
+            )
+        except Exception:
+            for proc in (cpio_p, find_p):
+                if proc.poll() is None:
+                    proc.kill()
+            raise
+        finally:
+            cpio_p.stdout.close()
+
+    for writer in (cpio_p, find_p):
+        if writer.returncode:
+            raise subprocess.CalledProcessError(writer.returncode, writer.args)
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--virtual-heads", type=int, choices=range(1, 5), default=1,
+                        help="number of virtual DisplayPort outputs to exercise (default 1)")
+    virtual_heads = parser.parse_args().virtual_heads
     OUT.mkdir(parents=True, exist_ok=True)
     smoke_src = ROOT / "tools" / "desktop_drm_smoke.c"
     smoke_bin = OUT / "desktop-drm-smoke"
@@ -116,6 +191,7 @@ def main() -> int:
     subprocess.run(
         ["gcc", "-static", "-O2", "-Wall", "-Wextra", "-o", str(smoke_bin), str(smoke_src)],
         check=True,
+        timeout=TOOL_TIMEOUT,
     )
 
     krel = os.uname().release
@@ -125,11 +201,13 @@ def main() -> int:
     elif Path(f"/usr/lib/modules/{krel}/vmlinuz").is_file():
         shutil.copy2(f"/usr/lib/modules/{krel}/vmlinuz", vmlinuz)
     else:
-        subprocess.run(
-            ["sudo", "-n", "cat", f"/boot/vmlinuz-{krel}"],
-            stdout=vmlinuz.open("wb"),
-            check=True,
-        )
+        with vmlinuz.open("wb") as vm_fh:
+            subprocess.run(
+                ["sudo", "-n", "cat", f"/boot/vmlinuz-{krel}"],
+                stdout=vm_fh,
+                check=True,
+                timeout=TOOL_TIMEOUT,
+            )
 
     for ko in ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"):
         if not (ROOT / "kernel-open" / ko).exists():
@@ -140,8 +218,7 @@ def main() -> int:
         fs = Path(tmp)
         for d in ("bin", "dev", "proc", "sys", "tmp", "mods"):
             (fs / d).mkdir(parents=True, exist_ok=True)
-        busybox_env = os.environ.get("BUSYBOX")
-        stage_busybox(fs, Path(busybox_env) if busybox_env else None)
+        stage_busybox(fs)
         shutil.copy2(smoke_bin, fs / "desktop-drm-smoke")
 
         project_ko_paths = [ROOT / "kernel-open" / ko for ko in PROJECT_MODULES]
@@ -159,14 +236,25 @@ def main() -> int:
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+shutdown_guest() {{
+    sync
+    # Some BusyBox builds omit poweroff. SysRq can return before the kernel
+    # shuts down, so keep PID 1 alive and report a request that never completes.
+    if poweroff -f 2>/dev/null || echo o > /proc/sysrq-trigger; then
+        sleep 10
+    fi
+    echo NV_RS_DESKTOP_POWEROFF_FAIL
+    exit 1
+}}
 echo NV_RS_DESKTOP_VM_START
 {dep_lines}
-insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; poweroff -f; }}
-insmod /mods/nvidia_rs_modeset.ko virtual_display=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; poweroff -f; }}
-insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; poweroff -f; }}
+insmod /mods/nvidia_rs.ko pci_target="" || {{ echo NV_RS_MOD_FAIL nvidia_rs; shutdown_guest; }}
+insmod /mods/nvidia_rs_modeset.ko virtual_display=1 virtual_heads={virtual_heads} || {{ echo NV_RS_MOD_FAIL nvidia_rs_modeset; shutdown_guest; }}
+insmod /mods/nvidia_rs_drm.ko modeset=1 compat_drm_name=1 || {{ echo NV_RS_MOD_FAIL nvidia_rs_drm; shutdown_guest; }}
 echo NV_RS_DESKTOP_MODULES_LOADED
 ls -la /dev/dri /dev/nvidia-rs-modeset 2>&1 || true
-if /desktop-drm-smoke /dev/dri/card0 /dev/nvidia-rs-modeset > /tmp/smoke.json; then
+# a bare run: only it has the live NVKMS part (a named node is checked over DRM only); same nodes by default
+if /desktop-drm-smoke > /tmp/smoke.json; then
     echo "NV_RS_DESKTOP_JSON $(cat /tmp/smoke.json)"
     echo NV_RS_DESKTOP_SMOKE_OK
 else
@@ -174,46 +262,35 @@ else
     echo "NV_RS_DESKTOP_JSON $(cat /tmp/smoke.json)"
     echo NV_RS_DESKTOP_SMOKE_FAIL exit=$smoke_rc
 fi
+# The bare run exercises just one usable route. On multi-head guests
+# require an atomic modeset and vblank on every named output in turn.
+for output in /sys/class/drm/card0-*; do
+    [ -f "$output/status" ] || continue
+    read -r state < "$output/status" || state=unknown
+    read -r mode < "$output/modes" || mode=none
+    echo "NV_RS_DESKTOP_OUTPUT ${{output##*/}} $state $mode"
+    if [ {virtual_heads} -gt 1 ]; then
+        name=${{output##*/card0-}}
+        rc=0
+        /desktop-drm-smoke --connector "$name" > /tmp/route.json || rc=$?
+        echo "NV_RS_DESKTOP_ROUTE $name $rc $(cat /tmp/route.json)"
+    fi
+done
 if rmmod nvidia_rs_drm && rmmod nvidia_rs_modeset && rmmod nvidia_rs; then
     echo NV_RS_DESKTOP_CLEAN_UNLOAD
 else
     echo NV_RS_DESKTOP_UNLOAD_FAIL
 fi
-sync
-poweroff -f
+shutdown_guest
 """
         init_path = fs / "init"
         init_path.write_text(init_script)
         init_path.chmod(0o755)
 
         initrd = OUT / "initramfs.cpio.gz"
-        find_p = subprocess.Popen(["find", ".", "-print0"], cwd=fs, stdout=subprocess.PIPE)
-        cpio_p = subprocess.Popen(
-            ["cpio", "--null", "-o", "-H", "newc"],
-            cwd=fs,
-            stdin=find_p.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
-        assert find_p.stdout is not None
-        find_p.stdout.close()
-        with initrd.open("wb") as out_f:
-            gzip_p = subprocess.Popen(["gzip", "-n", "-1"], stdin=cpio_p.stdout, stdout=out_f)
-            assert cpio_p.stdout is not None
-            cpio_p.stdout.close()
-            assert gzip_p.wait() == 0
-        assert cpio_p.wait() == 0
-        assert find_p.wait() == 0
+        write_initramfs(fs, initrd)
 
-    user = pwd.getpwuid(os.getuid()).pw_name
-    qemu = (
-        ["qemu-system-x86_64"]
-        if os.access("/dev/kvm", os.R_OK | os.W_OK)
-        else ["sudo", "-n", "-u", user, "-g", "kvm", "qemu-system-x86_64"]
-    )
-    args = qemu + [
-        "-machine", "q35,accel=kvm",
-        "-cpu", "host",
+    args = qemu_command() + [
         "-m", "1024",
         "-smp", "2",
         "-nodefaults",
@@ -229,7 +306,7 @@ poweroff -f
 
     errors: list[str] = []
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=90)
+        p = subprocess.run(args, capture_output=True, text=True, check=False, timeout=90)
         out = (p.stdout or "") + (p.stderr or "")
         exit_code = p.returncode
     except subprocess.TimeoutExpired as exc:
@@ -250,35 +327,97 @@ poweroff -f
     log_path = ROOT / "reports" / "vm-desktop-drm-serial.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(out)
-    for marker in (
-        "NV_RS_DESKTOP_VM_START",
-        "NV_RS_DESKTOP_MODULES_LOADED",
-        "NV_RS_DESKTOP_SMOKE_OK",
-        "NV_RS_DESKTOP_CLEAN_UNLOAD",
-    ):
-        if marker not in out:
-            errors.append(f"missing marker: {marker}")
-    for bad in ("BUG:", "Oops:", "WARNING: CPU:", "checksum is invalid", "NV_RS_MOD_FAIL", "NV_RS_DESKTOP_SMOKE_FAIL", "NV_RS_DESKTOP_UNLOAD_FAIL"):
-        if bad in out:
-            errors.append(f"found error pattern: {bad}")
+    errors.extend(validate_desktop_serial(out))
 
-    smoke_json = None
-    for line in out.splitlines():
-        line = line.strip()
-        if line.startswith("NV_RS_DESKTOP_JSON "):
-            try:
-                smoke_json = json.loads(line[len("NV_RS_DESKTOP_JSON "):])
-            except json.JSONDecodeError:
-                pass
+    smoke_json = read_smoke_result(out, errors, expected_heads=virtual_heads)
 
     report = {
-        "passed": len(errors) == 0 and exit_code == 0 and bool(smoke_json and smoke_json.get("passed")),
+        "passed": not errors and exit_code == 0 and smoke_json is not None and smoke_json["passed"],
         "errors": errors,
         "exit_code": exit_code,
         "smoke_result": smoke_json,
     }
     print(json.dumps(report, indent=2))
     return 0 if report["passed"] else 1
+
+
+def read_connector_probes(lines: list[str], outputs: set[str], errors: list[str]) -> dict:
+    """A named probe exits 3 only when DRM passes and the live NVKMS suite was skipped."""
+    routes = {}
+    displays = set()
+    for line in lines:
+        if not line.startswith("NV_RS_DESKTOP_ROUTE "):
+            continue
+        try:
+            _, name, rc, payload = line.split(maxsplit=3)
+            probe = json.loads(payload)
+        except ValueError:
+            errors.append(f"invalid connector probe: {line}")
+            continue
+        if name in routes:
+            errors.append(f"duplicate connector probe: {name}")
+            continue
+        if not isinstance(probe, dict):
+            errors.append(f"{name}: expected a connector result object")
+            continue
+        routes[name] = probe
+        checks = probe.get("checks")
+        if (rc != "3" or probe.get("nvkms_skipped") is not True or probe.get("passed") is not False
+                or probe.get("connector_name") != name or not isinstance(checks, dict)
+                or checks.get("atomic_modeset_vblank") is not True):
+            errors.append(f"{name}: expected a successful DRM-only probe, exit={rc}")
+        dpy_id = probe.get("dpy_id")
+        if type(dpy_id) is not int or dpy_id <= 0 or dpy_id in displays:
+            errors.append(f"{name}: missing or repeated display ID {dpy_id}")
+        else:
+            displays.add(dpy_id)
+    if {f"card0-{name}" for name in routes} != outputs:
+        errors.append(f"connector probes {sorted(routes)} do not match outputs {sorted(outputs)}")
+    return routes
+
+
+def read_smoke_result(
+    serial: str, errors: list[str], expected_heads: int | None = None,
+) -> dict | None:
+    prefix = "NV_RS_DESKTOP_JSON "
+    lines = [line.strip() for line in guest_console_text(serial).splitlines()]
+    payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
+    if len(payloads) != 1:
+        errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")
+        return None
+    try:
+        result = json.loads(payloads[0])
+    except json.JSONDecodeError:
+        errors.append("invalid desktop smoke JSON")
+        return None
+    if not isinstance(result, dict) or type(result.get("passed")) is not bool:
+        errors.append("desktop smoke result must contain a boolean passed field")
+        return None
+    if expected_heads is not None:
+        counts = result.get("counts")
+        for resource in ("crtcs", "encoders", "connectors"):
+            actual = counts.get(resource) if isinstance(counts, dict) else None
+            if type(actual) is not int or actual != expected_heads:
+                errors.append(f"expected {expected_heads} {resource}, got {actual}")
+        outputs = set()
+        for line in lines:
+            if not line.startswith("NV_RS_DESKTOP_OUTPUT "):
+                continue
+            fields = line.split(maxsplit=3)
+            if len(fields) != 4 or not fields[1].startswith("card0-"):
+                errors.append(f"invalid virtual output record: {line}")
+                continue
+            _, connector, state, mode = fields
+            if connector in outputs:
+                errors.append(f"duplicate virtual output: {connector}")
+            outputs.add(connector)
+            if state != "connected" or mode == "none":
+                errors.append(f"{connector}: expected a connected output with modes, got {state} {mode}")
+        if len(outputs) != expected_heads:
+            errors.append(f"expected {expected_heads} virtual outputs, got {len(outputs)}")
+        if expected_heads > 1:
+            result["per_connector_drm"] = read_connector_probes(lines, outputs, errors)
+    return result
 
 
 if __name__ == "__main__":

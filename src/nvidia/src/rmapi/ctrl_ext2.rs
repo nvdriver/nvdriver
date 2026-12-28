@@ -5,6 +5,8 @@
 //! bit-for-bit against the original GV100 `OBJGPU` in Unicorn. All handlers and [`dispatch`]
 //! are `#[inline(never)]` so kernel stack usage stays well below the 1,024-byte limit, and
 //! buffer clears use `core::hint::black_box(0)` so LLVM emits zero `memset`/`memcpy` calls.
+use crate::le::idx::{put_u32, put_u64, u32 as get_u32};
+use crate::rmapi::ctrl_common::zero_and_return;
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
@@ -68,8 +70,6 @@ pub const CMD_INTERNAL_B_0B01: u32 = 0x2080_0b01;
 pub const CMD_INTERNAL_B_0B08: u32 = 0x2080_0b08;
 /// `_nv057767rm` (8 B): GV100 REA-verified (`st0=0x56`, `stA=0x56`).
 pub const CMD_FB_1353: u32 = 0x2080_1353;
-/// `_nv058614rm` (8200 B): GV100 REA-verified (`st0=0x40`, `stA=0x40`).
-pub const CMD_RC_2213: u32 = 0x2080_2213;
 /// `_nv057748rm` (8 B): GV100 REA-verified (`st0=0x0`, `stA=0x0`).
 pub const CMD_FLA_270E: u32 = 0x2080_270e;
 /// `_nv058213rm` (4 B): GV100 REA-verified (`st0=0x3f`, `stA=0x3f`).
@@ -314,45 +314,6 @@ pub const CMD_VOLT_F2_F208: u32 = 0x2080_f208;
 // ---------------------------------------------------------------------------
 // Low-level helpers (no memcpy/memset/SIMD)
 // ---------------------------------------------------------------------------
-#[inline(always)]
-fn get_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
-}
-
-fn put_u32(buf: &mut [u8], off: usize, v: u32) {
-    let b = v.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
-#[inline(always)]
-fn put_u64(buf: &mut [u8], off: usize, v: u64) {
-    let b = v.to_le_bytes();
-    let mut i = 0;
-    while i < 8 {
-        buf[off + i] = b[i];
-        i += 1;
-    }
-}
-
-#[inline(never)]
-fn zero_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        *b = core::hint::black_box(0);
-    }
-}
-
-#[inline(never)]
-fn zero_and_return(params: &mut [u8], len: usize, ret: NvStatus) -> NvStatus {
-    if params.len() < len {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    zero_slice(&mut params[..len]);
-    ret
-}
-
 // ---------------------------------------------------------------------------
 // Individual `#[inline(never)]` handlers
 // ---------------------------------------------------------------------------
@@ -489,14 +450,14 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_INTERNAL_0AB4 => status::INVALID_PARAMETER,
         CMD_INTERNAL_0AD4 | CMD_INTERNAL_0AD5 | CMD_INTERNAL_0AD6 => status::INVALID_POINTER,
         CMD_LPWR_2802 => status::INVALID_REQUEST,
-        CMD_INTERNAL_0A7E | CMD_RC_2213 | CMD_THERM_853C | CMD_THERM_8549 | CMD_CLK_901B
-        | CMD_CLK_901C | CMD_CLK_9021 | CMD_CLK_9022 | CMD_CLK_902E | CMD_CLK_9033
-        | CMD_CLK_9034 | CMD_CLK_9035 | CMD_PERF_A022 | CMD_PERF_A024 | CMD_PERF_A0B1
-        | CMD_PERF_A0B5 | CMD_PERF_A0C2 | CMD_PERF_A0C6 | CMD_PERF_A0CC | CMD_PERF_A0CE
-        | CMD_PERF_A0D0 | CMD_PERF_A0D4 | CMD_PERF_A0E0 | CMD_PERF_A0E2 | CMD_PERF_A0E5
-        | CMD_PERF_A0E7 | CMD_VOLT_B2_B214 | CMD_THERM_C5_C53D | CMD_CLK_D0_D01C
-        | CMD_CLK_D0_D036 | CMD_PERF_E0_E025 | CMD_PERF_E0_E0A6 | CMD_PERF_E0_E0C3
-        | CMD_PERF_E0_E0C7 | CMD_PERF_E0_E0CF | CMD_PERF_E0_E0E3 => status::INVALID_STATE,
+        CMD_INTERNAL_0A7E | CMD_THERM_853C | CMD_THERM_8549 | CMD_CLK_901B | CMD_CLK_901C
+        | CMD_CLK_9021 | CMD_CLK_9022 | CMD_CLK_902E | CMD_CLK_9033 | CMD_CLK_9034
+        | CMD_CLK_9035 | CMD_PERF_A022 | CMD_PERF_A024 | CMD_PERF_A0B1 | CMD_PERF_A0B5
+        | CMD_PERF_A0C2 | CMD_PERF_A0C6 | CMD_PERF_A0CC | CMD_PERF_A0CE | CMD_PERF_A0D0
+        | CMD_PERF_A0D4 | CMD_PERF_A0E0 | CMD_PERF_A0E2 | CMD_PERF_A0E5 | CMD_PERF_A0E7
+        | CMD_VOLT_B2_B214 | CMD_THERM_C5_C53D | CMD_CLK_D0_D01C | CMD_CLK_D0_D036
+        | CMD_PERF_E0_E025 | CMD_PERF_E0_E0A6 | CMD_PERF_E0_E0C3 | CMD_PERF_E0_E0C7
+        | CMD_PERF_E0_E0CF | CMD_PERF_E0_E0E3 => status::INVALID_STATE,
         CMD_BIOS_080B => status::NOT_READY,
         CMD_DEV_CIPHER_1207 | CMD_DEV_CIPHER_1208 | CMD_GPU_0169 | CMD_GPU_0173 | CMD_GPU_01AC
         | CMD_GPU_01AD | CMD_CIPHER_0907 | CMD_CIPHER_0908 | CMD_INTERNAL_0ADE

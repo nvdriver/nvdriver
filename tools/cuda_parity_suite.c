@@ -3,14 +3,17 @@
  *
  * Build: cc -O2 -Wall -Wextra tools/cuda_parity_suite.c -ldl -o target/hardware-hello/cuda-parity-suite
  * Run:   target/hardware-hello/cuda-parity-suite <cubin> <pci_bdf>
+ * NV_RS_PARITY_PROGRESS=1 logs checked calls and child waits to stderr.
  */
 #include <dlfcn.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -275,13 +278,24 @@ static const char PTX_GLOBAL_AND_TEX[] =
     "    ret;\n"
     "}\n";
 
+static void parity_progress(int line, const char *phase, const char *operation) {
+    const char *enabled = getenv("NV_RS_PARITY_PROGRESS");
+    if (enabled && strcmp(enabled, "1") == 0) {
+        fprintf(stderr, "parity pid=%ld line=%d %s %s\n", (long)getpid(), line, phase, operation);
+        fflush(stderr);
+    }
+}
+
 #define CHECK(expr) do { \
+    parity_progress(__LINE__, "begin", #expr); \
     CUresult _r = (expr); \
     if (_r != 0) { \
+        parity_progress(__LINE__, "failed", #expr); \
         fprintf(stderr, "FAIL %s: status=%d\n", #expr, _r); \
         printf("{\"passed\":false,\"failed_call\":\"%s\",\"status\":%d}\n", #expr, _r); \
         return 1; \
     } \
+    parity_progress(__LINE__, "done", #expr); \
 } while (0)
 
 static void *must_sym(void *h, const char *name) {
@@ -311,6 +325,16 @@ static void *must_calloc(size_t nmemb, size_t size) {
     return p;
 }
 
+/* The inline PTX in this file is written for sm_70 and retargeted for older GPUs (see
+ * cuda_ptx_target.h). Section 1o (WMMA) is the exception and is skipped below sm_70. */
+static char *ptx_for_device(const char *ptx, int cc_major, int cc_minor) {
+    size_t n = strlen(ptx);
+    char *out = must_malloc(n + 1);
+    memcpy(out, ptx, n + 1);
+    ptx_retarget(out, cc_major, cc_minor);
+    return out;
+}
+
 static uint32_t expected_word(uint32_t seed, uint32_t i) {
     /* Same formula verified by native_hello.sm70.cubin:
      * check native-hello output or run with seed and compare against stock nvidia! */
@@ -336,6 +360,123 @@ static CUresult select_cuda_device(void *clib, CUdevice *out, const char *select
     return c_bdf ? c_bdf(out, selector) : 1;
 }
 
+static int read_all(int fd, void *buf, size_t len) {
+    unsigned char *p = (unsigned char *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, p + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+static int write_all(int fd, const void *buf, size_t len) {
+    const unsigned char *p = (const unsigned char *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = write(fd, p + sent, len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static pid_t waitpid_eintr(pid_t pid, int *status) {
+    pid_t r;
+    do {
+        r = waitpid(pid, status, 0);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static uint8_t run_ipc_child_cuda(const char *bdf, const unsigned char hbytes[128]) {
+    typedef struct { unsigned char reserved[64]; } CUipcMemHandle_local;
+    typedef struct { unsigned char reserved[64]; } CUipcEventHandle_local;
+    uint8_t status = 1;
+    CUipcMemHandle_local ih;
+    CUipcEventHandle_local eh;
+    memcpy(ih.reserved, hbytes, 64);
+    memcpy(eh.reserved, hbytes + 64, 64);
+    void *clib = dlopen("libcuda.so.1", RTLD_NOW);
+    if (!clib) return status;
+
+    CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
+    CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
+    CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
+    CUresult (*c_open)(CUdeviceptr *, CUipcMemHandle_local, unsigned int) = dlsym(clib, "cuIpcOpenMemHandle_v2");
+    CUresult (*c_close)(CUdeviceptr) = dlsym(clib, "cuIpcCloseMemHandle");
+    CUresult (*c_eopen)(CUevent *, CUipcEventHandle_local) = dlsym(clib, "cuIpcOpenEventHandle");
+    CUresult (*c_esync)(CUevent) = dlsym(clib, "cuEventSynchronize");
+    CUresult (*c_edest)(CUevent) = dlsym(clib, "cuEventDestroy_v2");
+    CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
+    CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
+    CUresult (*c_sync)(void) = dlsym(clib, "cuCtxSynchronize");
+    CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; CUevent ie = NULL; uint32_t v = 0;
+    CUresult r_init = c_init ? c_init(0) : -1;
+    CUresult r_dev = (r_init == 0) ? select_cuda_device(clib, &d, bdf) : -1;
+    CUresult r_cc = (r_dev == 0 && c_cc) ? c_cc(&c, 0, d) : -1;
+    CUresult r_ev = (r_cc == 0 && c_eopen) ? c_eopen(&ie, eh) : -1;
+    if (r_ev == 0) {
+        if (c_esync) {
+            parity_progress(__LINE__, "begin", "cuEventSynchronize");
+            r_ev = c_esync(ie);
+            parity_progress(__LINE__, "returned", "cuEventSynchronize");
+        } else {
+            r_ev = -1;
+        }
+    }
+    CUresult r_open = (r_cc == 0 && c_open) ? c_open(&p, ih, 1) : -1;
+    CUresult r_sy = -1;
+    if (r_open == 0) {
+        CUresult r_dh = c_dh ? c_dh(&v, p, 4) : -1;
+        CUresult r_ms = (r_dh == 0 && v == 0x42420000u && c_ms) ? c_ms(p, 0xBEEF7777u, 1024) : -1;
+        r_sy = (r_ms == 0 && c_sync) ? c_sync() : -1;
+    }
+    CUresult r_close = (r_open == 0) ? (c_close ? c_close(p) : -1) : 0;
+    CUresult r_edest = ie ? (c_edest ? c_edest(ie) : -1) : 0;
+    CUresult r_cd = c ? (c_cd ? c_cd(c) : -1) : 0;
+    if (r_sy == 0 && r_close == 0 && r_edest == 0 && r_cd == 0) {
+        status = (r_ev == 0) ? 0 : 2;
+    }
+    dlclose(clib);
+    return status;
+}
+
+static int run_independent_cuda_child(const char *bdf) {
+    void *clib = dlopen("libcuda.so.1", RTLD_NOW);
+    if (!clib) return 10;
+    CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
+    CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
+    CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
+    CUresult (*c_ma)(CUdeviceptr *, size_t) = dlsym(clib, "cuMemAlloc_v2");
+    CUresult (*c_mf)(CUdeviceptr) = dlsym(clib, "cuMemFree_v2");
+    CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
+    CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
+    CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; uint32_t v = 0;
+    int rc = 0;
+    if (!c_init || c_init(0) != 0) rc = 11;
+    else if (select_cuda_device(clib, &d, bdf) != 0) rc = 12;
+    else if (!c_cc || c_cc(&c, 0, d) != 0) rc = 13;
+    else if (!c_ma || c_ma(&p, 4096) != 0) rc = 14;
+    else if (!c_ms || c_ms(p, 0x13579BDFu, 1024) != 0) rc = 15;
+    else if (!c_dh || c_dh(&v, p, 4) != 0) rc = 16;
+    CUresult r_mf = p ? (c_mf ? c_mf(p) : -1) : 0;
+    CUresult r_cd = c ? (c_cd ? c_cd(c) : -1) : 0;
+    dlclose(clib);
+    if (rc != 0) return rc;
+    if (r_mf != 0) return 18;
+    if (r_cd != 0) return 19;
+    return (v == 0x13579BDFu) ? 0 : 17;
+}
+
 int main(int argc, char **argv) {
     if (argc < 3) {
         fprintf(stderr, "usage: %s <cubin> <bdf>\n", argv[0]);
@@ -349,81 +490,49 @@ int main(int argc, char **argv) {
     int mp_ok = 0;
     int p2c[2] = {-1, -1}, c2p[2] = {-1, -1};
     pid_t ipc_pid = -1;
-    if (pipe(p2c) == 0 && pipe(c2p) == 0) {
-        ipc_pid = fork();
-        if (ipc_pid == 0) {
-            close(p2c[1]); close(c2p[0]);
-            unsigned char hbytes[128];
-            typedef struct { unsigned char reserved[64]; } CUipcMemHandle_local;
-            typedef struct { unsigned char reserved[64]; } CUipcEventHandle_local;
-            uint8_t status = 1;
-            if (read(p2c[0], hbytes, 128) == 128) {
-                CUipcMemHandle_local ih;
-                CUipcEventHandle_local eh;
-                memcpy(ih.reserved, hbytes, 64);
-                memcpy(eh.reserved, hbytes + 64, 64);
-                void *clib = dlopen("libcuda.so.1", RTLD_NOW);
-                if (clib) {
-                    CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
-                    CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
-                    CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
-                    CUresult (*c_open)(CUdeviceptr *, CUipcMemHandle_local, unsigned int) = dlsym(clib, "cuIpcOpenMemHandle_v2");
-                    CUresult (*c_close)(CUdeviceptr) = dlsym(clib, "cuIpcCloseMemHandle");
-                    CUresult (*c_eopen)(CUevent *, CUipcEventHandle_local) = dlsym(clib, "cuIpcOpenEventHandle");
-                    CUresult (*c_esync)(CUevent) = dlsym(clib, "cuEventSynchronize");
-                    CUresult (*c_edest)(CUevent) = dlsym(clib, "cuEventDestroy_v2");
-                    CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
-                    CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
-                    CUresult (*c_sync)(void) = dlsym(clib, "cuCtxSynchronize");
-                    CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; CUevent ie = NULL; uint32_t v = 0;
-                    CUresult r_init = c_init ? c_init(0) : -1;
-                    CUresult r_dev = (r_init == 0) ? select_cuda_device(clib, &d, bdf) : -1;
-                    CUresult r_cc = (r_dev == 0 && c_cc) ? c_cc(&c, 0, d) : -1;
-                    CUresult r_ev = (r_cc == 0 && c_eopen) ? c_eopen(&ie, eh) : -1;
-                    if (r_ev == 0 && c_esync) r_ev = c_esync(ie);
-                    CUresult r_open = (r_cc == 0 && c_open) ? c_open(&p, ih, 1) : -1;
-                    if (r_open == 0) {
-                        CUresult r_dh = c_dh(&v, p, 4);
-                        CUresult r_ms = (r_dh == 0 && v == 0x42420000u) ? c_ms(p, 0xBEEF7777u, 1024) : -1;
-                        CUresult r_sy = (r_ms == 0) ? c_sync() : -1;
-                        if (r_sy == 0) status = (r_ev == 0) ? 0 : 2;
-                        c_close(p);
-                        if (ie && c_edest) c_edest(ie);
-                        c_cd(c);
-                    }
+    if (pipe(p2c) == 0) {
+        if (pipe(c2p) == 0) {
+            ipc_pid = fork();
+            if (ipc_pid == 0) {
+                close(p2c[1]); close(c2p[0]);
+                unsigned char hbytes[128];
+                uint8_t status = 1;
+                parity_progress(__LINE__, "wait", "IPC handles");
+                if (read_all(p2c[0], hbytes, 128) == 0) {
+                    parity_progress(__LINE__, "begin", "IPC child CUDA");
+                    status = run_ipc_child_cuda(bdf, hbytes);
+                    parity_progress(__LINE__, "returned", "IPC child CUDA");
                 }
+                parity_progress(__LINE__, "send", "IPC status");
+                (void)write_all(c2p[1], &status, 1);
+                close(p2c[0]); close(c2p[1]);
+                _exit(status);
+            } else if (ipc_pid > 0) {
+                close(p2c[0]); close(c2p[1]);
+                p2c[0] = -1; c2p[1] = -1;
+            } else {
+                close(p2c[0]); close(p2c[1]); close(c2p[0]); close(c2p[1]);
+                p2c[0] = p2c[1] = c2p[0] = c2p[1] = -1;
             }
-            if (write(c2p[1], &status, 1) != 1) {}
-            _exit(status);
+        } else {
+            close(p2c[0]); close(p2c[1]);
+            p2c[0] = p2c[1] = -1;
         }
-        close(p2c[0]); close(c2p[1]);
     }
     {
         pid_t pid = fork();
         if (pid == 0) {
-            void *clib = dlopen("libcuda.so.1", RTLD_NOW);
-            if (!clib) _exit(10);
-            CUresult (*c_init)(unsigned int) = dlsym(clib, "cuInit");
-            CUresult (*c_cc)(CUcontext *, unsigned int, CUdevice) = dlsym(clib, "cuCtxCreate_v2");
-            CUresult (*c_cd)(CUcontext) = dlsym(clib, "cuCtxDestroy_v2");
-            CUresult (*c_ma)(CUdeviceptr *, size_t) = dlsym(clib, "cuMemAlloc_v2");
-            CUresult (*c_mf)(CUdeviceptr) = dlsym(clib, "cuMemFree_v2");
-            CUresult (*c_ms)(CUdeviceptr, unsigned int, size_t) = dlsym(clib, "cuMemsetD32_v2");
-            CUresult (*c_dh)(void *, CUdeviceptr, size_t) = dlsym(clib, "cuMemcpyDtoH_v2");
-            CUdevice d = 0; CUcontext c = NULL; CUdeviceptr p = 0; uint32_t v = 0;
-            if (!c_init || c_init(0) != 0) _exit(11);
-            if (select_cuda_device(clib, &d, bdf) != 0) _exit(12);
-            if (!c_cc || c_cc(&c, 0, d) != 0) _exit(13);
-            if (!c_ma || c_ma(&p, 4096) != 0) _exit(14);
-            if (!c_ms || c_ms(p, 0x13579BDFu, 1024) != 0) _exit(15);
-            if (!c_dh || c_dh(&v, p, 4) != 0) _exit(16);
-            c_mf(p); c_cd(c);
-            _exit(v == 0x13579BDFu ? 0 : 17);
+            /* Do not hold the parent's IPC pipe ends open in the independent child. */
+            if (p2c[1] >= 0) close(p2c[1]);
+            if (c2p[0] >= 0) close(c2p[0]);
+            _exit(run_independent_cuda_child(bdf));
         } else if (pid > 0) {
             int st = 0;
-            if (waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+            parity_progress(__LINE__, "wait", "independent CUDA child");
+            if (waitpid_eintr(pid, &st) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
                 mp_ok = 1;
             }
+            parity_progress(__LINE__, "returned", "independent CUDA child");
         }
     }
 
@@ -660,6 +769,20 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < nattrs; i++) {
         CHECK(cuDeviceGetAttribute(&attr_vals[i], attrs[i].attr, dev));
     }
+    int cc_major = 0, cc_minor = 0;
+    CHECK(cuDeviceGetAttribute(&cc_major, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, dev));
+    CHECK(cuDeviceGetAttribute(&cc_minor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, dev));
+    const int wmma_skipped = cc_major < 7; /* WMMA (section 1o) needs sm_70 tensor cores */
+    int coop_supported = 0;                /* cooperative launch (section 1n) needs sm_60+ */
+    for (size_t i = 0; i < nattrs; i++)
+        if (attrs[i].attr == 95 /* CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH */) coop_supported = attr_vals[i];
+    const int coop_skipped = !coop_supported;
+    int mempools = 0; /* stream-ordered allocator (section 1r) is not supported on Maxwell */
+    CHECK(cuDeviceGetAttribute(&mempools, 115 /* CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED */, dev));
+    const int mempool_skipped = !mempools;
+    char *ptx_shmem_atomic = ptx_for_device(PTX_SHMEM_ATOMIC, cc_major, cc_minor);
+    char *ptx_fp64_3d_dynshmem = ptx_for_device(PTX_FP64_3D_DYNSHMEM, cc_major, cc_minor);
+    char *ptx_global_and_tex = ptx_for_device(PTX_GLOBAL_AND_TEX, cc_major, cc_minor);
 
     /* Test 1: Context create/destroy cycle #1 + HtoD/DtoH + memset + pinned host + stream/event */
     CUcontext ctx = NULL;
@@ -825,7 +948,7 @@ int main(int argc, char **argv) {
     /* 1h: Multi-block SM70 PTX kernel (64 blocks x 256 threads = 16,384 threads, shared mem + atomicAdd) */
     CUmodule ptx_mod = NULL;
     CUfunction ptx_fn = NULL;
-    CHECK(cuModuleLoadData(&ptx_mod, PTX_SHMEM_ATOMIC));
+    CHECK(cuModuleLoadData(&ptx_mod, ptx_shmem_atomic));
     CHECK(cuModuleGetFunction(&ptx_fn, ptx_mod, "shmem_atomic_sum"));
     CUdeviceptr d_sum = 0;
     CHECK(cuMemAlloc(&d_sum, 65 * sizeof(uint32_t)));
@@ -851,7 +974,7 @@ int main(int argc, char **argv) {
     /* 1j: FP64 (fma.rn.f64) + 3D grid/block (4x2x2 x 8x8x2 = 2048 threads) + dynamic shared mem */
     CUmodule fp64_mod = NULL;
     CUfunction fp64_fn = NULL;
-    CHECK(cuModuleLoadData(&fp64_mod, PTX_FP64_3D_DYNSHMEM));
+    CHECK(cuModuleLoadData(&fp64_mod, ptx_fp64_3d_dynshmem));
     CHECK(cuModuleGetFunction(&fp64_fn, fp64_mod, "fp64_3d_dyn"));
     CUdeviceptr d_fp64 = 0;
     CHECK(cuMemAlloc(&d_fp64, 2048 * sizeof(double)));
@@ -934,43 +1057,50 @@ int main(int argc, char **argv) {
     CHECK(cuGraphDestroy(graph));
     CHECK(cuMemFree(d_graph));
 
-    /* 1n: Cooperative kernel launch (cuLaunchCooperativeKernel) */
-    CUdeviceptr d_coop = 0;
-    CHECK(cuMemAlloc(&d_coop, 64 * sizeof(uint32_t)));
-    uint32_t coop_seed = 0x66666666u;
-    void *coop_p[] = { &d_coop, &n64, &coop_seed };
-    CHECK(cuLaunchCooperativeKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, coop_p));
-    CHECK(cuStreamSynchronize(stream));
-    uint32_t coop_out[64] = {0};
-    CHECK(cuMemcpyDtoH(coop_out, d_coop, sizeof(coop_out)));
+    /* 1n: Cooperative kernel launch (cuLaunchCooperativeKernel).
+     * Skipped where CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH is 0 (pre-Pascal);
+     * reported as "coop_skipped":true. */
     uint32_t coop_digest = 2166136261u;
-    for (int i = 0; i < 64; i++) {
-        coop_digest ^= coop_out[i];
-        coop_digest *= 16777619u;
+    if (!coop_skipped) {
+        CUdeviceptr d_coop = 0;
+        CHECK(cuMemAlloc(&d_coop, 64 * sizeof(uint32_t)));
+        uint32_t coop_seed = 0x66666666u;
+        void *coop_p[] = { &d_coop, &n64, &coop_seed };
+        CHECK(cuLaunchCooperativeKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, coop_p));
+        CHECK(cuStreamSynchronize(stream));
+        uint32_t coop_out[64] = {0};
+        CHECK(cuMemcpyDtoH(coop_out, d_coop, sizeof(coop_out)));
+        for (int i = 0; i < 64; i++) {
+            coop_digest ^= coop_out[i];
+            coop_digest *= 16777619u;
+        }
+        CHECK(cuMemFree(d_coop));
     }
-    CHECK(cuMemFree(d_coop));
 
-    /* 1o: Volta SM70 Tensor Core WMMA (16x16x16 FP16->FP32) + Warp Shuffle (shfl.sync.bfly) */
-    CUmodule wmma_mod = NULL;
-    CUfunction wmma_fn = NULL;
-    CHECK(cuModuleLoadData(&wmma_mod, PTX_WMMA_SHFL));
-    CHECK(cuModuleGetFunction(&wmma_fn, wmma_mod, "wmma_shfl_test"));
-    CUdeviceptr d_wmma = 0, d_shfl = 0;
-    CHECK(cuMemAlloc(&d_wmma, 256 * sizeof(float)));
-    CHECK(cuMemAlloc(&d_shfl, 32 * sizeof(uint32_t)));
-    void *wmma_p[] = { &d_wmma, &d_shfl };
-    CHECK(cuLaunchKernel(wmma_fn, 1, 1, 1, 32, 1, 1, 0, stream, wmma_p, NULL));
-    CHECK(cuStreamSynchronize(stream));
-    float wmma_out[256] = {0};
-    uint32_t shfl_out[32] = {0};
-    CHECK(cuMemcpyDtoH(wmma_out, d_wmma, sizeof(wmma_out)));
-    CHECK(cuMemcpyDtoH(shfl_out, d_shfl, sizeof(shfl_out)));
+    /* 1o: Volta SM70 Tensor Core WMMA (16x16x16 FP16->FP32) + Warp Shuffle (shfl.sync.bfly).
+     * Skipped below sm_70 (no tensor cores); reported as "wmma_shfl_skipped":true. */
     int wmma_shfl_ok = 1;
-    for (int i = 0; i < 256; i++) if (wmma_out[i] != 32.0f) wmma_shfl_ok = 0;
-    for (int i = 0; i < 32; i++) if (shfl_out[i] != 528u) wmma_shfl_ok = 0;
-    CHECK(cuMemFree(d_shfl));
-    CHECK(cuMemFree(d_wmma));
-    CHECK(cuModuleUnload(wmma_mod));
+    if (!wmma_skipped) {
+        CUmodule wmma_mod = NULL;
+        CUfunction wmma_fn = NULL;
+        CHECK(cuModuleLoadData(&wmma_mod, PTX_WMMA_SHFL));
+        CHECK(cuModuleGetFunction(&wmma_fn, wmma_mod, "wmma_shfl_test"));
+        CUdeviceptr d_wmma = 0, d_shfl = 0;
+        CHECK(cuMemAlloc(&d_wmma, 256 * sizeof(float)));
+        CHECK(cuMemAlloc(&d_shfl, 32 * sizeof(uint32_t)));
+        void *wmma_p[] = { &d_wmma, &d_shfl };
+        CHECK(cuLaunchKernel(wmma_fn, 1, 1, 1, 32, 1, 1, 0, stream, wmma_p, NULL));
+        CHECK(cuStreamSynchronize(stream));
+        float wmma_out[256] = {0};
+        uint32_t shfl_out[32] = {0};
+        CHECK(cuMemcpyDtoH(wmma_out, d_wmma, sizeof(wmma_out)));
+        CHECK(cuMemcpyDtoH(shfl_out, d_shfl, sizeof(shfl_out)));
+        for (int i = 0; i < 256; i++) if (wmma_out[i] != 32.0f) wmma_shfl_ok = 0;
+        for (int i = 0; i < 32; i++) if (shfl_out[i] != 528u) wmma_shfl_ok = 0;
+        CHECK(cuMemFree(d_shfl));
+        CHECK(cuMemFree(d_wmma));
+        CHECK(cuModuleUnload(wmma_mod));
+    }
 
     /* 1p: CUDA Stream Capture -> Graph Instantiate -> Launch */
     CUdeviceptr d_cap = 0;
@@ -1042,19 +1172,21 @@ int main(int argc, char **argv) {
     CHECK(cuMemAddressFree(vmm_va, vmm_gran));
 
     /* 1r: Stream-Ordered Memory Allocator (cuMemAllocAsync / cuMemFreeAsync) */
-    CUdeviceptr d_async_pool = 0;
-    CHECK(cuMemAllocAsync(&d_async_pool, 64 * sizeof(uint32_t), stream));
-    uint32_t async_pool_seed = 0x99999999u;
-    void *ap_p[] = { &d_async_pool, &n64, &async_pool_seed };
-    CHECK(cuLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, ap_p, NULL));
-    uint32_t ap_out[64] = {0};
-    CHECK(cuMemcpyDtoHAsync(ap_out, d_async_pool, sizeof(ap_out), stream));
-    CHECK(cuMemFreeAsync(d_async_pool, stream));
-    CHECK(cuStreamSynchronize(stream));
     uint32_t async_pool_digest = 2166136261u;
-    for (int i = 0; i < 64; i++) {
-        async_pool_digest ^= ap_out[i];
-        async_pool_digest *= 16777619u;
+    if (!mempool_skipped) {
+        CUdeviceptr d_async_pool = 0;
+        CHECK(cuMemAllocAsync(&d_async_pool, 64 * sizeof(uint32_t), stream));
+        uint32_t async_pool_seed = 0x99999999u;
+        void *ap_p[] = { &d_async_pool, &n64, &async_pool_seed };
+        CHECK(cuLaunchKernel(fn, 1, 1, 1, 64, 1, 1, 0, stream, ap_p, NULL));
+        uint32_t ap_out[64] = {0};
+        CHECK(cuMemcpyDtoHAsync(ap_out, d_async_pool, sizeof(ap_out), stream));
+        CHECK(cuMemFreeAsync(d_async_pool, stream));
+        CHECK(cuStreamSynchronize(stream));
+        for (int i = 0; i < 64; i++) {
+            async_pool_digest ^= ap_out[i];
+            async_pool_digest *= 16777619u;
+        }
     }
 
     /* 1s & 1t: Real unmodified libcublas.so.11 SGEMM (256x256x256 FP32) +
@@ -1066,6 +1198,7 @@ int main(int argc, char **argv) {
     int cublas_ok = 0;
     void *cublas = dlopen("libcublas.so.11", RTLD_NOW);
     if (!cublas) cublas = dlopen("libcublas.so.12", RTLD_NOW);
+    if (!cublas) cublas = dlopen("libcublas.so.13", RTLD_NOW);
     if (cublas) {
         typedef void *cublasHandle_t;
         int (*cublasCreate)(cublasHandle_t *) = must_sym(cublas, "cublasCreate_v2");
@@ -1205,6 +1338,7 @@ int main(int argc, char **argv) {
     int cufft2d_ok = 0;
     void *cufft = dlopen("libcufft.so.10", RTLD_NOW);
     if (!cufft) cufft = dlopen("libcufft.so.11", RTLD_NOW);
+    if (!cufft) cufft = dlopen("libcufft.so.12", RTLD_NOW);
     if (cufft) {
         typedef int cufftHandle;
         int (*cufftPlan1d)(cufftHandle *, int, int, int) = must_sym(cufft, "cufftPlan1d");
@@ -1328,6 +1462,7 @@ int main(int argc, char **argv) {
     int cublaslt_ok = 0;
     void *cublaslt = dlopen("libcublasLt.so.11", RTLD_NOW);
     if (!cublaslt) cublaslt = dlopen("libcublasLt.so.12", RTLD_NOW);
+    if (!cublaslt) cublaslt = dlopen("libcublasLt.so.13", RTLD_NOW);
     if (cublaslt) {
         typedef void *cublasLtHandle_t;
         typedef void *cublasLtMatmulDesc_t;
@@ -1467,7 +1602,7 @@ int main(int argc, char **argv) {
         if (ur == 0 && d_uvm != 0) {
             CUmodule mod_uvm = NULL;
             CUfunction fn_uvm = NULL;
-            CHECK(cuModuleLoadData(&mod_uvm, PTX_SHMEM_ATOMIC));
+            CHECK(cuModuleLoadData(&mod_uvm, ptx_shmem_atomic));
             CHECK(cuModuleGetFunction(&fn_uvm, mod_uvm, "shmem_atomic_sum"));
             uint32_t *uptr = (uint32_t *)(uintptr_t)d_uvm;
             for (size_t i = 0; i < 65; i++) uptr[i] = 0;
@@ -1505,7 +1640,7 @@ int main(int argc, char **argv) {
     {
         CUmodule mod_gt = NULL;
         CUfunction fn_glob = NULL, fn_tex = NULL;
-        CHECK(cuModuleLoadData(&mod_gt, PTX_GLOBAL_AND_TEX));
+        CHECK(cuModuleLoadData(&mod_gt, ptx_global_and_tex));
         CHECK(cuModuleGetFunction(&fn_glob, mod_gt, "add_global_bias"));
         CHECK(cuModuleGetFunction(&fn_tex, mod_gt, "sample_tex2d"));
 
@@ -1540,12 +1675,12 @@ int main(int argc, char **argv) {
         if (ar == 0 && arr != NULL) {
             float h_tex_in[256], h_tex_out[256];
             for (int i = 0; i < 256; i++) { h_tex_in[i] = (float)(i + 1) * 0.5f; h_tex_out[i] = 0.0f; }
-            CUDA_MEMCPY2D_LOCAL cp;
-            memset(&cp, 0, sizeof(cp));
-            cp.srcMemoryType = 1 /* HOST */; cp.srcHost = h_tex_in; cp.srcPitch = 16 * sizeof(float);
-            cp.dstMemoryType = 3 /* ARRAY */; cp.dstArray = arr;
-            cp.WidthInBytes = 16 * sizeof(float); cp.Height = 16;
-            CHECK(cuMemcpy2D(&cp));
+            CUDA_MEMCPY2D_LOCAL cp2d;
+            memset(&cp2d, 0, sizeof(cp2d));
+            cp2d.srcMemoryType = 1 /* HOST */; cp2d.srcHost = h_tex_in; cp2d.srcPitch = 16 * sizeof(float);
+            cp2d.dstMemoryType = 3 /* ARRAY */; cp2d.dstArray = arr;
+            cp2d.WidthInBytes = 16 * sizeof(float); cp2d.Height = 16;
+            CHECK(cuMemcpy2D(&cp2d));
 
             CUDA_RESOURCE_DESC_LOCAL rdesc;
             memset(&rdesc, 0, sizeof(rdesc));
@@ -1696,14 +1831,14 @@ int main(int argc, char **argv) {
         memset(hbytes, 0, sizeof(hbytes));
         CUresult ir = cuIpcGetMemHandle(hbytes, d_ipc);
         CUresult er = cuIpcGetEventHandle(hbytes + 64, ipc_ev);
+        int child_reaped_ok = 0;
+        uint8_t child_st = 1;
+        int got_child_status = 0;
         if (ir == 0 && er == 0) {
-            if (write(p2c[1], hbytes, 128) == 128) {
-                uint8_t child_st = 1;
-                if (read(c2p[0], &child_st, 1) == 1 && (child_st == 0 || child_st == 2)) {
-                    uint32_t v = 0;
-                    CHECK(cuMemcpyDtoH(&v, d_ipc, sizeof(v)));
-                    mp_ipc_ok = (v == 0xBEEF7777u);
-                    ipc_event_ok = (child_st == 0);
+            if (write_all(p2c[1], hbytes, 128) == 0) {
+                parity_progress(__LINE__, "wait", "IPC status");
+                if (read_all(c2p[0], &child_st, 1) == 0) {
+                    got_child_status = 1;
                 }
             }
         } else if (is_integrated && (ir == 0 || ir == 801) && (er == 0 || er == 801)) {
@@ -1714,7 +1849,18 @@ int main(int argc, char **argv) {
         }
         close(p2c[1]); close(c2p[0]);
         int st = 0;
-        waitpid(ipc_pid, &st, 0);
+        parity_progress(__LINE__, "wait", "IPC child exit");
+        if (waitpid_eintr(ipc_pid, &st) == ipc_pid && WIFEXITED(st)) {
+            child_reaped_ok = 1;
+        }
+        parity_progress(__LINE__, "returned", "IPC child exit");
+        if (got_child_status && child_reaped_ok &&
+            WEXITSTATUS(st) == child_st && (child_st == 0 || child_st == 2)) {
+            uint32_t v = 0;
+            CHECK(cuMemcpyDtoH(&v, d_ipc, sizeof(v)));
+            mp_ipc_ok = (v == 0xBEEF7777u);
+            ipc_event_ok = (child_st == 0);
+        }
         CHECK(cuEventDestroy(ipc_ev));
         CHECK(cuMemFree(d_ipc));
     }
@@ -1793,8 +1939,10 @@ int main(int argc, char **argv) {
     /* 1af (v19): Real unmodified libnvrtc.so.11.2 (runtime CUDA C++ -> PTX -> SM70 execution) */
     int nvrtc_ok = 0;
     uint32_t nvrtc_digest = 0;
+    int nvrtc_from_so13 = 0;
     void *nvrtc = dlopen("libnvrtc.so.11.2", RTLD_NOW);
     if (!nvrtc) nvrtc = dlopen("libnvrtc.so.12", RTLD_NOW);
+    if (!nvrtc) { nvrtc = dlopen("libnvrtc.so.13", RTLD_NOW); nvrtc_from_so13 = (nvrtc != NULL); }
     if (nvrtc) {
         typedef void *nvrtcProgram;
         int (*nvrtcCreateProgram)(nvrtcProgram *, const char *, const char *, int, const char *const *, const char *const *) =
@@ -1809,48 +1957,73 @@ int main(int argc, char **argv) {
             "  if (i < n) y[i] = a * x[i] + y[i];\n"
             "}\n";
         nvrtcProgram prog = NULL;
-        const char *cuda_arch = getenv("NV_RS_CUDA_ARCH");
-        char arch_opt[64];
-        snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=%s",
-                 (cuda_arch && *cuda_arch) ? cuda_arch : "compute_70");
-        const char *opts[] = {arch_opt};
-        CHECK(nvrtcCreateProgram(&prog, src, "saxpy.cu", 0, NULL, NULL));
-        CHECK(nvrtcCompileProgram(prog, 1, opts));
-        size_t ptx_sz = 0;
-        CHECK(nvrtcGetPTXSize(prog, &ptx_sz));
-        char *ptx = must_malloc(ptx_sz + 1);
-        CHECK(nvrtcGetPTX(prog, ptx));
-        ptx[ptx_sz] = '\0';
-        CHECK(nvrtcDestroyProgram(&prog));
+        char *ptx = NULL;
         CUmodule nmod = NULL;
         CUfunction nfn = NULL;
-        CHECK(cuModuleLoadData(&nmod, ptx));
+        const char *cuda_arch = getenv("NV_RS_CUDA_ARCH");
+        char arch_opt[64];
+        if (cuda_arch && *cuda_arch)
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=%s", cuda_arch);
+        else if (cc_major < 7)
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_%d%d", cc_major, cc_minor);
+        else if (nvrtc_from_so13)
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_75");
+        else
+            snprintf(arch_opt, sizeof(arch_opt), "--gpu-architecture=compute_70");
+        const char *opts[] = {arch_opt};
+        /* nvrtcCreateProgram/nvrtcCompileProgram/nvrtcGetPTXSize/nvrtcGetPTX/cuModuleLoadData
+         * are soft-checked: an arch mismatch between NV_RS_CUDA_ARCH (or the guess above) and
+         * the dlopen'd NVRTC is a parity-suite config problem, not a driver bug, so it must
+         * leave nvrtc_ok=0 and fall through to the rest of the suite and the JSON summary
+         * instead of aborting the whole process like CHECK does. */
+        do {
+            int nr = nvrtcCreateProgram(&prog, src, "saxpy.cu", 0, NULL, NULL);
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcCreateProgram: status=%d\n", nr); break; }
+            parity_progress(__LINE__, "begin", "nvrtcCompileProgram");
+            nr = nvrtcCompileProgram(prog, 1, opts);
+            parity_progress(__LINE__, "returned", "nvrtcCompileProgram");
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcCompileProgram: status=%d\n", nr); break; }
+            size_t ptx_sz = 0;
+            nr = nvrtcGetPTXSize(prog, &ptx_sz);
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcGetPTXSize: status=%d\n", nr); break; }
+            ptx = must_malloc(ptx_sz + 1);
+            nr = nvrtcGetPTX(prog, ptx);
+            if (nr != 0) { fprintf(stderr, "FAIL nvrtcGetPTX: status=%d\n", nr); break; }
+            ptx[ptx_sz] = '\0';
+            CHECK(nvrtcDestroyProgram(&prog));
+            prog = NULL;
+            nr = cuModuleLoadData(&nmod, ptx);
+            if (nr != 0) { fprintf(stderr, "FAIL cuModuleLoadData: status=%d\n", nr); break; }
+            free(ptx);
+            ptx = NULL;
+            CHECK(cuModuleGetFunction(&nfn, nmod, "saxpy_k"));
+            const int NN = 1024;
+            float hx[1024], hy[1024];
+            for (int i = 0; i < NN; i++) { hx[i] = (float)(i + 1); hy[i] = 0.5f * (float)i; }
+            CUdeviceptr dx = 0, dy = 0;
+            CHECK(cuMemAlloc(&dx, sizeof(hx)));
+            CHECK(cuMemAlloc(&dy, sizeof(hy)));
+            CHECK(cuMemcpyHtoD(dx, hx, sizeof(hx)));
+            CHECK(cuMemcpyHtoD(dy, hy, sizeof(hy)));
+            float alpha = 2.5f; int nn = NN;
+            void *kargs[] = {&alpha, &dx, &dy, &nn};
+            CHECK(cuLaunchKernel(nfn, 4, 1, 1, 256, 1, 1, 0, stream, kargs, NULL));
+            CHECK(cuStreamSynchronize(stream));
+            CHECK(cuMemcpyDtoH(hy, dy, sizeof(hy)));
+            nvrtc_digest = 2166136261u;
+            nvrtc_ok = 1;
+            for (int i = 0; i < NN; i++) {
+                float exp = 2.5f * (float)(i + 1) + 0.5f * (float)i;
+                if (hy[i] != exp) nvrtc_ok = 0;
+                uint32_t bits = 0; memcpy(&bits, &hy[i], 4);
+                nvrtc_digest ^= bits; nvrtc_digest *= 16777619u;
+            }
+            CHECK(cuMemFree(dy));
+            CHECK(cuMemFree(dx));
+            CHECK(cuModuleUnload(nmod));
+        } while (0);
+        if (prog) nvrtcDestroyProgram(&prog);
         free(ptx);
-        CHECK(cuModuleGetFunction(&nfn, nmod, "saxpy_k"));
-        const int NN = 1024;
-        float hx[1024], hy[1024];
-        for (int i = 0; i < NN; i++) { hx[i] = (float)(i + 1); hy[i] = 0.5f * (float)i; }
-        CUdeviceptr dx = 0, dy = 0;
-        CHECK(cuMemAlloc(&dx, sizeof(hx)));
-        CHECK(cuMemAlloc(&dy, sizeof(hy)));
-        CHECK(cuMemcpyHtoD(dx, hx, sizeof(hx)));
-        CHECK(cuMemcpyHtoD(dy, hy, sizeof(hy)));
-        float alpha = 2.5f; int nn = NN;
-        void *kargs[] = {&alpha, &dx, &dy, &nn};
-        CHECK(cuLaunchKernel(nfn, 4, 1, 1, 256, 1, 1, 0, stream, kargs, NULL));
-        CHECK(cuStreamSynchronize(stream));
-        CHECK(cuMemcpyDtoH(hy, dy, sizeof(hy)));
-        nvrtc_digest = 2166136261u;
-        nvrtc_ok = 1;
-        for (int i = 0; i < NN; i++) {
-            float exp = 2.5f * (float)(i + 1) + 0.5f * (float)i;
-            if (hy[i] != exp) nvrtc_ok = 0;
-            uint32_t bits = 0; memcpy(&bits, &hy[i], 4);
-            nvrtc_digest ^= bits; nvrtc_digest *= 16777619u;
-        }
-        CHECK(cuMemFree(dy));
-        CHECK(cuMemFree(dx));
-        CHECK(cuModuleUnload(nmod));
     }
 
     /* 1ag (v19): Real unmodified libcusparse.so.11 (64x64 CSR tridiagonal SpMV) */
@@ -1934,6 +2107,7 @@ int main(int argc, char **argv) {
     int cusolver_ok = 0;
     uint32_t cusolver_digest = 0;
     void *cusolver = dlopen("libcusolver.so.11", RTLD_NOW);
+    if (!cusolver) cusolver = dlopen("libcusolver.so.12", RTLD_NOW);
     if (cusolver) {
         typedef void *cusolverDnHandle_t;
         int (*cusolverDnCreate)(cusolverDnHandle_t *) = must_sym(cusolver, "cusolverDnCreate");
@@ -2113,7 +2287,16 @@ int main(int argc, char **argv) {
            concurrent_managed,
            concurrent_managed ? "false" : "true",
            ipc_unsupported ? "true" : "false");
+    if (coop_skipped)
+        printf("\"coop_skipped\":true,");
+    if (wmma_skipped)
+        printf("\"wmma_shfl_skipped\":true,");
+    if (mempool_skipped)
+        printf("\"mempool_skipped\":true,");
     printf("\"kernel_digests\":[\"0x%08x\",\"0x%08x\",\"0x%08x\",\"0x%08x\"]}\n",
            digests[0], digests[1], digests[2], digests[3]);
+    free(ptx_shmem_atomic);
+    free(ptx_fp64_3d_dynshmem);
+    free(ptx_global_and_tex);
     return all_ok ? 0 : 1;
 }

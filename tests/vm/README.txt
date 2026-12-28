@@ -7,6 +7,9 @@ module is admitted only to QEMU's EDU device (1234:11e8). No host GPU or PCI
 device is passed through. The production build's NVIDIA admission predicate
 is not replaced: NV_RS_PCI_TEST_EDU exists only in this guest test build.
 
+On a host without KVM, set NV_RS_VM_ACCEL=tcg to use QEMU's emulated CPU.
+The EDU and desktop DRM runners default to KVM.
+
 The guest verifies BAR MMIO, coherent allocation and a 64-byte DMA round trip,
 MSI and shared INTx delivery, interrupt acknowledgement and clean unload.
 A second boot enables an emulated Intel IOMMU and requires a DMA-translating
@@ -152,3 +155,22 @@ freeze pins, refusal to free frozen backing and explicit unpublished quiescence
 before cleanup. All four IRQ/IOMMU variants pass. The GV100 probe identity is
 synthetic on EDU; no root, channel or runlist is installed in hardware and no
 shader executes. See reports/native-memory-vm-validation.json.
+
+GP100 profile
+The init loads the module a third time with gp100=1. That load does nothing but
+tests/vm/gp100_profile.c: a synthetic P100 identity takes the production first
+open for Pascal, with a register model where the GPU would be. The model answers
+from public sources (named beside each rule) and records every write. Checked are
+the flush page (set before the start, kept while the GPU may still write to it,
+cleared only after bus mastering is off, freed only after that), the start steps
+in their order, an open without a memory size, a second open, the runtime PM
+references of the open files and removal. The PCI command register, the DMA
+memory and the IOMMU mapping are real. EDU is not a PCIe device, so the wait for
+pending PCIe transactions is not covered.
+
+A write to a register without a rule fails the run and names the register. If the
+start of GP100 gets a new step, add a rule with its public source. A read without
+a rule is logged and gets the error word of a register that is not there.
+
+The model has no engine, firmware, memory or timing. This load shows what the
+driver does and in which order, not that a card accepts it.

@@ -46,6 +46,7 @@ mod vectors {
 struct LogRegs {
     values: [u32; 0x100],
     log: Vec<String>,
+    refuse: Option<u32>,
 }
 
 impl LogRegs {
@@ -60,9 +61,19 @@ impl Regs for LogRegs {
         self.log.push(format!("R {reg} {v}"));
         v
     }
-    fn write(&mut self, reg: u32, value: u32) {
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32> {
+        if self.refuse == Some(reg) {
+            return Err(-5);
+        }
+        before_write();
         self.log.push(format!("W {reg} {value}"));
         self.values[Self::idx(reg)] = value;
+        Ok(())
     }
 }
 
@@ -75,6 +86,7 @@ fn msgq_matches_reference_trace() {
     let mut regs = LogRegs {
         values: [0; 0x100],
         log: Vec::new(),
+        refuse: None,
     };
     let mut store = [[0u8; 256]; 2];
     let mut q = [Msgq::new(), Msgq::new()];
@@ -137,11 +149,11 @@ fn msgq_matches_reference_trace() {
                 regs.log.push(format!("rbuf -> {}", offset(r)));
             }
             Step::Submit(ep, n) => {
-                let r = q[ep].tx_submit(&mut regs, n);
+                let r = q[ep].tx_submit(&mut regs, n).map_or(-1, |()| 0);
                 regs.log.push(format!("submit -> {r}"));
             }
             Step::Consume(ep, n) => {
-                let r = q[ep].rx_mark_consumed(&mut regs, n);
+                let r = q[ep].rx_mark_consumed(&mut regs, n).map_or(-1, |()| 0);
                 regs.log.push(format!("consume -> {r}"));
             }
             Step::SetReg(reg, v) => regs.values[LogRegs::idx(reg)] = v,
@@ -163,6 +175,7 @@ fn queue_registers_follow_dev_gsp() {
     let mut regs = LogRegs {
         values: [0; 0x100],
         log: Vec::new(),
+        refuse: None,
     };
     let mut q = Msgq::new();
     assert_eq!(
@@ -258,6 +271,7 @@ fn element_framing_matches_reference_trace() {
     let mut regs = LogRegs {
         values: [0; 0x100],
         log: Vec::new(),
+        refuse: None,
     };
     let mut st = Stores {
         a: std::vec![0u8; CMD_SIZE as usize],
@@ -359,7 +373,7 @@ fn element_framing_matches_reference_trace() {
                         None => regs.log.push(String::from("E null")),
                     }
                 }
-                let r = gsp.rx_mark_consumed(&mut regs, n);
+                let r = gsp.rx_mark_consumed(&mut regs, n).map_or(-1, |()| 0);
                 regs.log.push(format!("take -> {r}"));
                 regs.log.push(format!("A {} B {}", fnv(&st.a), fnv(&st.b)));
             }
@@ -396,7 +410,7 @@ fn element_framing_matches_reference_trace() {
                     let (o, s) = (off as usize, (i * 0x1000) as usize);
                     st.b[o..o + 0x1000].copy_from_slice(&gbuf[s..s + 0x1000]);
                 }
-                let r = gsp.tx_submit(&mut regs, submit);
+                let r = gsp.tx_submit(&mut regs, submit).map_or(-1, |()| 0);
                 regs.log.push(format!("post -> {r}"));
                 regs.log.push(format!("A {} B {}", fnv(&st.a), fnv(&st.b)));
             }
@@ -425,9 +439,18 @@ impl Regs for SharedLog<'_> {
         self.flush();
         self.inner.read(reg)
     }
-    fn write(&mut self, reg: u32, value: u32) {
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32> {
+        if self.inner.refuse == Some(reg) {
+            return Err(-5);
+        }
+        before_write();
         self.flush();
-        self.inner.write(reg, value);
+        self.inner.write_checked(reg, value, || {})
     }
 }
 
@@ -437,6 +460,7 @@ fn element_header_is_mctp_nvdm() {
     let mut regs = LogRegs {
         values: [0; 0x100],
         log: Vec::new(),
+        refuse: None,
     };
     let mut q = Msgq::new();
     assert_eq!(
@@ -457,6 +481,18 @@ fn element_header_is_mctp_nvdm() {
         b: Vec::new(),
     };
     let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
+    let before = (q.tx_write_ptr, q.tx_free);
+    let head = gsp_queue_head(0);
+    regs.refuse = Some(head);
+    assert_eq!(
+        send_command(&mut q, &mut regs, &mut st, &mut staging, 0x55, 100, || {
+            false
+        }),
+        Err(QueueError::Register(-5))
+    );
+    assert_eq!((q.tx_write_ptr, q.tx_free), before);
+    assert_eq!(regs.values[LogRegs::idx(head)], 0);
+    regs.refuse = None;
     send_command(&mut q, &mut regs, &mut st, &mut staging, 0x55, 100, || {
         false
     })
@@ -486,6 +522,7 @@ fn rx_link_refuses_entries_inside_the_peer_header() {
     let mut regs = LogRegs {
         values: [0; 0x100],
         log: Vec::new(),
+        refuse: None,
     };
     let (size, msg) = (112u32, 16u32);
     // 0xffff_fff0: entry_off + msg_size wraps to 0 and (size - entry_off) / msg_size to 8, so the reference's own
@@ -536,4 +573,341 @@ fn rx_link_refuses_entries_inside_the_peer_header() {
             assert!(regs.log.is_empty(), "entry_off {entry_off}: {:?}", regs.log);
         }
     }
+}
+
+#[test]
+fn tx_create_can_retry_after_head_reset_is_refused() {
+    let (head, tail) = (gsp_queue_head(0), gsp_queue_tail(0));
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+        refuse: Some(head),
+    };
+    let mut q = Msgq::new();
+    let mut header = [0; TX_HEADER_BYTES];
+    let mut write_header = |bytes: &[u8; TX_HEADER_BYTES]| {
+        header = *bytes;
+        true
+    };
+    regs.values[LogRegs::idx(head)] = 3;
+
+    assert_eq!(
+        q.tx_create(&mut regs, 112, 16, 4, 3, head, tail, &mut write_header),
+        -5
+    );
+    assert!(!q.tx_linked());
+    assert_eq!(q.tx_write_buffer(&mut regs, 0), None);
+    assert_eq!(regs.values[LogRegs::idx(head)], 3);
+
+    regs.refuse = None;
+    assert_eq!(
+        q.tx_create(&mut regs, 112, 16, 4, 3, head, tail, &mut write_header),
+        0
+    );
+    assert!(q.tx_linked());
+    assert_eq!(q.tx_write_buffer(&mut regs, 0), Some(q.tx.entry_off));
+    assert_eq!(regs.values[LogRegs::idx(head)], 0);
+    assert_eq!(TxHeader::from_bytes(&header), Some(q.tx));
+
+    let mut q = Msgq::new();
+    regs.log.clear();
+    assert_eq!(
+        q.tx_create(&mut regs, 112, 16, 4, 3, head, tail, |_| false),
+        -1
+    );
+    assert!(q.tx_linked());
+    assert!(regs.log.is_empty());
+}
+
+#[test]
+fn rx_link_can_retry_after_tail_reset_is_refused() {
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+        refuse: None,
+    };
+    let mut q = Msgq::new();
+    let (size, msg) = (112, 16);
+    assert_eq!(
+        q.tx_create(
+            &mut regs,
+            size,
+            msg,
+            4,
+            3,
+            gsp_queue_head(0),
+            gsp_queue_tail(0),
+            |_| true
+        ),
+        0
+    );
+    let their = q.tx;
+    let (head, tail) = (gsp_msgq_head(0), gsp_msgq_tail(0));
+    regs.values[LogRegs::idx(tail)] = 3;
+    regs.refuse = Some(tail);
+
+    assert_eq!(q.rx_link(&mut regs, &their, size, msg, head, tail), -5);
+    assert!(!q.rx_linked());
+    assert_eq!((q.reg_rx_head, q.reg_rx_tail), (0, 0));
+    assert_eq!(regs.values[LogRegs::idx(tail)], 3);
+
+    regs.refuse = None;
+    assert_eq!(q.rx_link(&mut regs, &their, size, msg, head, tail), 0);
+    assert!(q.rx_linked());
+    assert_eq!((q.reg_rx_head, q.reg_rx_tail), (head, tail));
+    assert_eq!(regs.values[LogRegs::idx(tail)], 0);
+}
+
+#[test]
+fn incomplete_status_record_stays_queued_until_whole() {
+    // GSP publishes a 3-element record one element at a time: peek_status keeps it queued (no tail write) until all
+    // three are published, then receive_status reads it whole, once
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+        refuse: None,
+    };
+    let size = 0x8000u32;
+    let mut st = Stores {
+        a: Vec::new(),
+        b: std::vec![0u8; size as usize],
+    };
+    let (mut cpu, mut gsp) = (Msgq::new(), Msgq::new());
+    let (head, tail) = (gsp_msgq_head(0), gsp_msgq_tail(0));
+    let b = &mut st.b;
+    assert_eq!(
+        gsp.tx_create(&mut regs, size, 0x1000, 4, 12, head, tail, |h| {
+            b[..TX_HEADER_BYTES].copy_from_slice(h);
+            true
+        }),
+        0
+    );
+    // msgqRxLink links only behind the CPU's own command queue
+    assert_eq!(
+        cpu.tx_create(
+            &mut regs,
+            size,
+            0x1000,
+            4,
+            12,
+            gsp_queue_head(0),
+            gsp_queue_tail(0),
+            |_| true
+        ),
+        0
+    );
+    let hdr = TxHeader::from_bytes(&st.b).unwrap();
+    assert_eq!(cpu.rx_link(&mut regs, &hdr, size, 0x1000, head, tail), 0);
+    let payload = 0x2000u32;
+    let total = ELEMENT_HDR_BYTES + payload;
+    assert_eq!(bytes_to_elements(total), 3);
+    let mut rec = std::vec![0u8; 3 * 0x1000];
+    fill(&mut rec, 7);
+    for (i, w) in [MCTP_MAGIC, total, 0xc000_0001, 0x1010_de7e, payload, 0]
+        .into_iter()
+        .enumerate()
+    {
+        rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let tail_reg = |r: &LogRegs| r.values[LogRegs::idx(tail)];
+    let tail_before = tail_reg(&regs);
+    let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
+    assert_eq!(
+        peek_status(&mut cpu, &mut regs, &mut st),
+        Ok(StatusPeek::Empty)
+    );
+    for i in 0..3usize {
+        let off = gsp.tx_write_buffer(&mut regs, 0).unwrap() as usize;
+        st.b[off..off + 0x1000].copy_from_slice(&rec[i * 0x1000..(i + 1) * 0x1000]);
+        assert_eq!(gsp.tx_submit(&mut regs, 1), Ok(()));
+        let want = if i < 2 {
+            StatusPeek::Incomplete
+        } else {
+            StatusPeek::Ready
+        };
+        assert_eq!(
+            peek_status(&mut cpu, &mut regs, &mut st),
+            Ok(want),
+            "element {i}"
+        );
+        assert_eq!(
+            tail_reg(&regs),
+            tail_before,
+            "nothing consumed after element {i}"
+        );
+    }
+    assert_eq!(
+        receive_status(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(Some(0x10))
+    );
+    assert_eq!(&staging[0x18..3 * 0x1000], &rec[0x18..]);
+    assert_eq!(tail_reg(&regs), tail_before.wrapping_add(3));
+    assert_eq!(
+        peek_status(&mut cpu, &mut regs, &mut st),
+        Ok(StatusPeek::Empty)
+    );
+    assert_eq!(
+        receive_status(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(None)
+    );
+}
+
+#[test]
+fn stale_record_before_an_incomplete_one_retires_only_the_stale_one() {
+    // a stale (MCTP_MAGIC_SEEN) 1-element record at the head, then a 3-element record GSP publishes one element at a
+    // time: receive_status_whole reports retirement of the stale record before reading the next head, then reads
+    // it once
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+        refuse: None,
+    };
+    let size = 0x8000u32;
+    let mut st = Stores {
+        a: Vec::new(),
+        b: std::vec![0u8; size as usize],
+    };
+    let (mut cpu, mut gsp) = (Msgq::new(), Msgq::new());
+    let (head, tail) = (gsp_msgq_head(0), gsp_msgq_tail(0));
+    let b = &mut st.b;
+    assert_eq!(
+        gsp.tx_create(&mut regs, size, 0x1000, 4, 12, head, tail, |h| {
+            b[..TX_HEADER_BYTES].copy_from_slice(h);
+            true
+        }),
+        0
+    );
+    // msgqRxLink links only behind the CPU's own command queue
+    assert_eq!(
+        cpu.tx_create(
+            &mut regs,
+            size,
+            0x1000,
+            4,
+            12,
+            gsp_queue_head(0),
+            gsp_queue_tail(0),
+            |_| true
+        ),
+        0
+    );
+    let hdr = TxHeader::from_bytes(&st.b).unwrap();
+    assert_eq!(cpu.rx_link(&mut regs, &hdr, size, 0x1000, head, tail), 0);
+    let header = |rec: &mut [u8], magic: u32, payload: u32| {
+        for (i, w) in [
+            magic,
+            ELEMENT_HDR_BYTES + payload,
+            0xc000_0001,
+            0x1010_de7e,
+            payload,
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            rec[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    };
+    let mut stale = std::vec![0u8; 0x1000];
+    fill(&mut stale, 3);
+    header(&mut stale, MCTP_MAGIC_SEEN, 8);
+    let mut rec = std::vec![0u8; 3 * 0x1000];
+    fill(&mut rec, 7);
+    header(&mut rec, MCTP_MAGIC, 0x2000);
+    let tail_reg = |r: &LogRegs| r.values[LogRegs::idx(tail)];
+    let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
+    let mut publish = |regs: &mut LogRegs, st: &mut Stores, elem: &[u8]| {
+        let off = gsp.tx_write_buffer(regs, 0).unwrap() as usize;
+        st.b[off..off + 0x1000].copy_from_slice(elem);
+        assert_eq!(gsp.tx_submit(regs, 1), Ok(()));
+    };
+    publish(&mut regs, &mut st, &stale);
+    assert_eq!(
+        receive_status_whole(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(Received::Stale)
+    );
+    for i in 0..3usize {
+        publish(&mut regs, &mut st, &rec[i * 0x1000..(i + 1) * 0x1000]);
+        if i == 2 {
+            let avail = cpu.rx_available(&mut regs);
+            let before = (cpu.rx_read_ptr, avail);
+            let first = cpu.rx_read_buffer(&mut regs, 0).unwrap() as usize;
+            regs.refuse = Some(tail);
+            assert_eq!(
+                receive_status_whole(&mut cpu, &mut regs, &mut st, &mut staging),
+                Err(QueueError::Register(-5))
+            );
+            assert_eq!((cpu.rx_read_ptr, cpu.rx_avail), before);
+            assert_eq!(tail_reg(&regs), 1);
+            assert_eq!(idx::u32(&st.b, first), MCTP_MAGIC);
+            regs.refuse = None;
+        }
+        let r = receive_status_whole(&mut cpu, &mut regs, &mut st, &mut staging);
+        if i < 2 {
+            assert_eq!(r, Ok(Received::Incomplete), "element {i}");
+            // the stale record (1 element) is retired, nothing of the incomplete one
+            assert_eq!(tail_reg(&regs), 1, "element {i}");
+        } else {
+            assert_eq!(r, Ok(Received::Record(0x10)));
+            assert_eq!(tail_reg(&regs), 4);
+        }
+    }
+    assert_eq!(&staging[0x18..3 * 0x1000], &rec[0x18..]);
+    assert_eq!(
+        receive_status_whole(&mut cpu, &mut regs, &mut st, &mut staging),
+        Ok(Received::Empty)
+    );
+    assert_eq!(tail_reg(&regs), 4);
+}
+
+#[test]
+fn failed_head_write_rolls_back_tx_state_and_returns_reg_write() {
+    let mut regs = LogRegs {
+        values: [0; 0x100],
+        log: Vec::new(),
+        refuse: None,
+    };
+    let size = 0x8000u32;
+    let mut st = Stores {
+        a: std::vec![0u8; size as usize],
+        b: Vec::new(),
+    };
+    let mut cpu = Msgq::new();
+    let (head, tail) = (gsp_queue_head(0), gsp_queue_tail(0));
+    let a = &mut st.a;
+    assert_eq!(
+        cpu.tx_create(&mut regs, size, 0x1000, 4, 12, head, tail, |h| {
+            a[..TX_HEADER_BYTES].copy_from_slice(h);
+            true
+        }),
+        0
+    );
+    let initial_pending = cpu.tx_pending(&mut regs);
+    let first_off = cpu.tx_write_buffer(&mut regs, 0).unwrap();
+
+    // Confirmed no-write on command head must fail with QueueError::Register(-5) and leave
+    // tx_write_ptr / tx_free rolled back so no phantom element is published later.
+    regs.refuse = Some(head);
+    let mut staging = std::vec![0u8; ELEMENT_SIZE_MAX as usize];
+    staging[0x18..0x20].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(
+        send_command(&mut cpu, &mut regs, &mut st, &mut staging, 0x25, 8, || {
+            false
+        }),
+        Err(QueueError::Register(-5))
+    );
+    assert_eq!(regs.values[LogRegs::idx(head)], 0);
+    assert_eq!(cpu.tx_pending(&mut regs), initial_pending);
+    assert_eq!(cpu.tx_write_buffer(&mut regs, 0), Some(first_off));
+
+    // Once BAR0 writes succeed again, submission publishes cleanly at the exact same slot.
+    regs.refuse = None;
+    assert_eq!(
+        send_command(&mut cpu, &mut regs, &mut st, &mut staging, 0x25, 8, || {
+            false
+        }),
+        Ok(())
+    );
+    assert_eq!(regs.values[LogRegs::idx(head)], 1);
+    assert_eq!(cpu.tx_pending(&mut regs), 1);
 }

@@ -28,6 +28,8 @@ pub const RAMIN_SC_PDB_VALID: u32 = 0x298;
 pub const RAMIN_SC_PAGE_DIR_BASE: u32 = 0x2a0;
 /// RAMFC word that holds the VEID in bits 5:0 beyond the zeroed range.
 pub const RAMFC_VEID_WORD: u32 = 0x218;
+/// The timeslice of the channel: timeout in bits 7:0, scale in 15:12, enable in bit 28.
+pub const RAMFC_TIMESLICE_WORD: u32 = 0xf8;
 
 const PDB_TARGET_SYS_COHERENT: u32 = 2;
 const PDB_VOLATILE: u32 = 1 << 2;
@@ -118,17 +120,18 @@ pub fn dummy_words(address: u64) -> PdbWords {
 /// directory of a valid subcontext, 1 / 1 for an invalid one), each followed by a flush
 /// (one `kgmmuInstBlkInit` per subcontext); then the valid mask, low word then high word. `space_of` gives the directory words of a valid subcontext.
 pub fn subcontext_words(
-    space_of: &dyn Fn(u32) -> Option<PdbWords>,
+    space_of: &mut dyn FnMut(u32) -> Result<Option<PdbWords>, NvStatus>,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
     let mut valid = 0u64;
     for veid in 0..MAX_SUBCONTEXTS {
         let (lo, hi) = match space_of(veid) {
-            Some(words) => {
+            Ok(Some(words)) => {
                 valid |= 1 << veid;
                 (words.lo, words.hi)
             }
-            None => SC_INVALID,
+            Ok(None) => SC_INVALID,
+            Err(status) => return status,
         };
         let offset = RAMIN_SC_PAGE_DIR_BASE + 16 * veid;
         let result = sink(Op::Write(&[(offset + 4, hi), (offset, lo)]));
@@ -147,19 +150,15 @@ pub fn subcontext_words(
 }
 
 fn get(memory: &[u8], offset: u32) -> u32 {
-    let offset = offset as usize;
-    u32::from_le_bytes(memory[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(memory, offset as usize)
 }
 
-/// The RAMFC slot sequence of `_nv028300rm` for the image `fifo::initialize_ramfc` built
-/// in `memory` from `parameters`. The word at 0x218 lies beyond the zeroed range, so its
-/// VEID field is a read-modify-write, as in the original.
-pub fn ramfc_words(
-    memory: &[u8; RAMFC_IMAGE_BYTES],
+fn emit_ramfc_words(
+    mut word_at: impl FnMut(u32) -> u32,
     parameters: &RamfcParameters,
     sink: &mut dyn FnMut(Op) -> NvStatus,
 ) -> NvStatus {
-    let word = |offset: u32| (offset, get(memory, offset));
+    let mut word = |offset: u32| (offset, word_at(offset));
     let config = if parameters.flag_3f9 { 0x100 } else { 0 };
     // GP_BASE, GP_BASE_HI, GP_PUT, GP_GET; SIGNATURE; PB_HEADER; SUBDEVICE; ACQUIRE; the
     // timeslice word; the channel id; HCE_CTRL; the VEID.
@@ -204,6 +203,29 @@ pub fn ramfc_words(
         word(0xf4),
         word(0xac),
     ]))
+}
+
+/// The RAMFC slot sequence of `_nv028300rm` for the image `fifo::initialize_ramfc` built
+/// in `memory` from `parameters`. The word at 0x218 lies beyond the zeroed range, so its
+/// VEID field is a read-modify-write, as in the original.
+pub fn ramfc_words(
+    memory: &[u8; RAMFC_IMAGE_BYTES],
+    parameters: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    emit_ramfc_words(|offset| get(memory, offset), parameters, sink)
+}
+
+/// The RAMFC slot sequence of `_nv028300rm` computed directly from `parameters` via
+/// `fifo::ramfc_words`, avoiding a 552-byte stack buffer in `rmapi::channel::ramfc`.
+pub fn ramfc_from_parameters(
+    parameters: &RamfcParameters,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let Ok(words) = fifo::ramfc_words(*parameters) else {
+        return status::INVALID_ARGUMENT;
+    };
+    emit_ramfc_words(|offset| words.word(offset), parameters, sink)
 }
 
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.

@@ -38,7 +38,7 @@ impl Objects for FixtureObjects {
     fn destruct(&mut self, object: &ObjectRef) {
         self.destroyed.push(object.handle);
     }
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -314,14 +314,19 @@ fn original_escape_path_record() {
                                 ControlPlan::Done(status) => status,
                                 ControlPlan::Copy(size) => {
                                     // The oracle's user buffer is followed by zeroed slack.
+                                    // Stock 580.178.04 uses a fixed version string (strict mode).
+                                    let strict_store = super::client::VersionStore::new();
+                                    strict_store.set_strict_check(true);
                                     params.resize(params.len().max(size), 0);
-                                    server.control(
+                                    server.control_with_version(
                                         &caller,
                                         &control,
                                         &mut params[..size],
                                         &system,
                                         &mut objects,
                                         &mut last_writes,
+                                        &strict_store,
+                                        None,
                                     )
                                 }
                             };

@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "cuda_ptx_target.h"
 
 typedef int CUresult;
 typedef int CUdevice;
@@ -83,7 +84,7 @@ static uint32_t expected_digest(uint32_t count, uint32_t seed) {
     return h;
 }
 
-static const char PTX_KERNELS[] =
+static char PTX_KERNELS[] =
     ".version 6.0\n"
     ".target sm_70\n"
     ".address_size 64\n"
@@ -198,13 +199,23 @@ static int run_healthy_phase(const CudaApi *api, CUcontext ctx, uint32_t seed,
         return 0;
     }
     rc = api->cuMemcpyDtoH(host_buf, d_buf, NUM_WORDS * sizeof(uint32_t));
-    api->cuMemFree(d_buf);
-    api->cuModuleUnload(mod);
+    CUresult free_rc = api->cuMemFree(d_buf);
+    CUresult unload_rc = api->cuModuleUnload(mod);
     if (rc != CUDA_SUCCESS) { *out_rc = rc; return 0; }
+    if (free_rc != CUDA_SUCCESS) { *out_rc = free_rc; return 0; }
+    if (unload_rc != CUDA_SUCCESS) { *out_rc = unload_rc; return 0; }
 
     *out_digest = fnv1a_u32(host_buf, NUM_WORDS);
     *out_rc = CUDA_SUCCESS;
     return (*out_digest == expected_digest(NUM_WORDS, seed)) ? 1 : 0;
+}
+
+static void destroy_checked_ctx(const CudaApi *api, CUcontext ctx, int *ok, CUresult *rc) {
+    CUresult destroy_rc = api->cuCtxDestroy(ctx);
+    if (*ok && destroy_rc != CUDA_SUCCESS) {
+        *ok = 0;
+        *rc = destroy_rc;
+    }
 }
 
 static int run_phase3_child(void) {
@@ -224,6 +235,7 @@ static int run_phase3_child(void) {
         fprintf(stderr, "child cuDeviceGet failed: %d\n", rc);
         return 11;
     }
+    ptx_retarget_for_device(PTX_KERNELS, dev);
     CUcontext ctx = NULL;
     rc = api.cuCtxCreate(&ctx, 0, dev);
     if (rc != CUDA_SUCCESS) {
@@ -233,7 +245,7 @@ static int run_phase3_child(void) {
     uint32_t digest = 0;
     CUresult phase_rc = CUDA_SUCCESS;
     int ok = run_healthy_phase(&api, ctx, PHASE3_SEED, &digest, &phase_rc);
-    api.cuCtxDestroy(ctx);
+    destroy_checked_ctx(&api, ctx, &ok, &phase_rc);
     alarm(0);
     printf("CHILD_PHASE3 ok=%d rc=%d digest=0x%08x\n", ok, phase_rc, digest);
     fflush(stdout);
@@ -268,6 +280,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cuDeviceGet failed: %d\n", rc);
         return 1;
     }
+    ptx_retarget_for_device(PTX_KERNELS, dev);
 
     /* Phase 1: Healthy Baseline on Context 1 */
     CUcontext ctx1 = NULL;
@@ -324,7 +337,7 @@ int main(int argc, char **argv) {
     int same_proc_ok = 0;
     if (same_proc_create_rc == CUDA_SUCCESS) {
         same_proc_ok = run_healthy_phase(&api, ctx2, PHASE3_SEED, &same_proc_digest, &same_proc_run_rc);
-        api.cuCtxDestroy(ctx2);
+        destroy_checked_ctx(&api, ctx2, &same_proc_ok, &same_proc_run_rc);
     }
 
     /* Phase 3B: Fresh-Process Recovery on same GPU if needed (or to verify cross-process) */

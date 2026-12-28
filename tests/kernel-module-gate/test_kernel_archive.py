@@ -2,11 +2,13 @@
 """Exercise the production archive preparer with real assembler/ar/linker inputs."""
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+SUBPROCESS_TIMEOUT = 30
 spec = importlib.util.spec_from_file_location("kernel_archive", ROOT / "tools/prepare_kernel_archive.py")
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
@@ -24,12 +26,20 @@ class KernelArchiveTest(unittest.TestCase):
         paths = []
         for name, assembly in objects:
             path = self.root / name
-            subprocess.run(["as", "-o", str(path)], input=assembly, text=True, check=True)
+            subprocess.run(
+                ["as", "-o", str(path)],
+                input=assembly,
+                text=True,
+                check=True,
+                timeout=SUBPROCESS_TIMEOUT,
+            )
             paths.append(str(path))
-        subprocess.run(["ar", "rcs", str(self.source), *paths], check=True)
+        subprocess.run(["ar", "rcs", str(self.source), *paths], check=True, timeout=SUBPROCESS_TIMEOUT)
 
     def symbols(self, path):
-        return subprocess.check_output(["nm", "--format=posix", str(path)], text=True)
+        return subprocess.check_output(
+            ["nm", "--format=posix", str(path)], text=True, timeout=SUBPROCESS_TIMEOUT
+        )
 
     def test_link_imports_kernel_strlen_and_keeps_other_helpers(self):
         self.archive([
@@ -40,8 +50,14 @@ class KernelArchiveTest(unittest.TestCase):
         original = self.source.read_bytes()
         module.prepare(self.source, self.destination)
         linked = self.root / "linked.o"
-        subprocess.run(["ld", "-r", "--gc-sections", "-u", "entry", "--whole-archive",
-                        str(self.destination), "--no-whole-archive", "-o", str(linked)], check=True)
+        subprocess.run(
+            [
+                "ld", "-r", "--gc-sections", "-u", "entry", "--whole-archive",
+                str(self.destination), "--no-whole-archive", "-o", str(linked),
+            ],
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         symbols = self.symbols(linked)
         self.assertIn("strlen U", symbols)
         self.assertIn("helper T", symbols)
@@ -69,7 +85,11 @@ class KernelArchiveTest(unittest.TestCase):
     def test_refuses_ambiguous_duplicate_members(self):
         name = "compiler_builtins-duplicate.o"
         self.archive([(name, ".text\n.weak strlen\nstrlen: ret\n")])
-        subprocess.run(["ar", "q", str(self.source), str(self.root / name)], check=True)
+        subprocess.run(
+            ["ar", "q", str(self.source), str(self.root / name)],
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
         with self.assertRaisesRegex(ValueError, "cannot safely omit"):
             module.prepare(self.source, self.destination)
         self.assertFalse(self.destination.exists())
@@ -80,6 +100,42 @@ class KernelArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must differ"):
             module.prepare(self.source, self.source)
         self.assertEqual(self.source.read_bytes(), original)
+
+    def test_failed_objcopy_retries_the_kernel_link_recipe(self):
+        for name in ("utils.mk", "src/nvidia/Makefile", "tools/timer-timeout-build-product.py"):
+            copy = self.root / name
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / name, copy)
+        build = self.root / "src/nvidia"
+        (build / "src").mkdir()
+        (build / "kernel").mkdir()
+        self.archive([("entry.o", ".text\n.globl nv_rs_protocol_version\nnv_rs_protocol_version: ret\n")])
+        archive = self.root / "libnv_rs_kernel.kernel.a"
+        self.source.rename(archive)
+        product = self.root / "nv-rust.o_binary"
+        rustc = self.root / "rustc-must-not-run"
+        rustc.write_text("#!/bin/sh\nexit 1\n")
+        rustc.chmod(0o755)
+        make = ["make", "-C", str(build), "-o", str(archive), f"OUT={self.root}", f"RUSTC={rustc}",
+                "LD=ld", str(product)]
+        failed = subprocess.run(
+            [*make, "OBJCOPY=false"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertNotIn("rustc not found", failed.stderr)
+        self.assertFalse(product.exists())
+        subprocess.run(
+            [*make, "OBJCOPY=objcopy"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=SUBPROCESS_TIMEOUT,
+        )
+        self.assertIn("nv_rs_protocol_version", self.symbols(product))
 
 
 if __name__ == "__main__":

@@ -5,12 +5,15 @@
  * Build:
  *   nvcc -O3 -arch=sm_70 -lcublas -lcurand \
  *     -o target/hardware-hello/cuda-llm-engine-parity tools/cuda_llm_engine_parity.cu
+ * Use the architecture of your GPU, for example -arch=sm_60 for a Tesla P100.
  */
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
 #include <curand.h>
+
+#include "cuda_llm_greedy.h"
 
 #include <cmath>
 #include <cstdint>
@@ -826,8 +829,11 @@ int main() {
     uint64_t prefill_logits_digest = fnv1a_update(
         fnv1a_init(), h_prefill_logits.data(), h_prefill_logits.size() * sizeof(float));
 
+    bool greedy_tokens_ok = true;
     int cur_tok = 0;
     CHECK_CUDA(cudaMemcpy(&cur_tok, m0.d_next_tok, sizeof(int), cudaMemcpyDeviceToHost));
+    cur_tok = checked_greedy_token(h_prefill_logits.data() + (PREFILL_LEN - 1) * VOCAB,
+                                   VOCAB, greedy_tokens_ok, &cur_tok);
 
     /* Autoregressive greedy decode of 32 new tokens */
     std::vector<int> generated_tokens(DECODE_LEN);
@@ -845,6 +851,7 @@ int main() {
         decode_logits_digest = fnv1a_update(
             decode_logits_digest, h_step_logits.data(), VOCAB * sizeof(float));
         CHECK_CUDA(cudaMemcpy(&cur_tok, m0.d_next_tok, sizeof(int), cudaMemcpyDeviceToHost));
+        cur_tok = checked_greedy_token(h_step_logits.data(), VOCAB, greedy_tokens_ok, &cur_tok);
     }
 
     /* Digest populated KV-cache (all 4 layers, positions 0..63, K and V) */
@@ -936,12 +943,7 @@ int main() {
         int cur_batch_tok[MP_BATCH];
         for (int b = 0; b < MP_BATCH; ++b) {
             const float *row = &ref_logits[((size_t)b * PREFILL_LEN + (PREFILL_LEN - 1)) * VOCAB];
-            int best_i = 0;
-            float best_v = row[0];
-            for (int v = 1; v < VOCAB; ++v) {
-                if (row[v] > best_v) { best_v = row[v]; best_i = v; }
-            }
-            cur_batch_tok[b] = best_i;
+            cur_batch_tok[b] = checked_greedy_token(row, VOCAB, greedy_tokens_ok);
         }
 
         /* Batched TP Autoregressive Decode (32 steps) */
@@ -970,12 +972,7 @@ int main() {
 
             for (int b = 0; b < MP_BATCH; ++b) {
                 const float *row = &ref_dec[(size_t)b * VOCAB];
-                int best_i = 0;
-                float best_v = row[0];
-                for (int v = 1; v < VOCAB; ++v) {
-                    if (row[v] > best_v) { best_v = row[v]; best_i = v; }
-                }
-                cur_batch_tok[b] = best_i;
+                cur_batch_tok[b] = checked_greedy_token(row, VOCAB, greedy_tokens_ok);
             }
         }
 
@@ -986,17 +983,17 @@ int main() {
 
     free_shard(m0);
 
-    bool passed = mp_all_gpus_synced && (prefill_logits_digest != 0) &&
+    bool passed = greedy_tokens_ok && mp_all_gpus_synced && (prefill_logits_digest != 0) &&
                   (decode_logits_digest != 0) && (kv_cache_digest != 0) &&
                   (device_count < 2 || (mp_allreduce_digest != 0 && mp_p2p_links_enabled == tp_gpus * (tp_gpus - 1)));
 
     /* Emit clean single-line JSON */
     printf("{\"passed\": %s, \"workload\": \"nvcc_llama_4layer_llm_engine_parity\", "
            "\"device_count\": %d, \"tp_gpus\": %d, \"mp_p2p_links_enabled\": %d, "
-           "\"mp_all_gpus_synced\": %s, \"generated_tokens\": [",
+           "\"mp_all_gpus_synced\": %s, \"greedy_tokens_ok\": %s, \"generated_tokens\": [",
            passed ? "true" : "false",
            device_count, tp_gpus, mp_p2p_links_enabled,
-           mp_all_gpus_synced ? "true" : "false");
+           mp_all_gpus_synced ? "true" : "false", greedy_tokens_ok ? "true" : "false");
     for (int s = 0; s < DECODE_LEN; ++s) {
         printf("%s%d", s ? ", " : "", generated_tokens[s]);
     }

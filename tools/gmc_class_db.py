@@ -11,23 +11,41 @@ the compiler computes. What the RM later removes from the database is decided at
 (`nv_rs_core::gpu::class_list_gmc`).
 """
 import argparse
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests/offline"))
+from _process_group import run_process_group  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gmc_facts import checkout  # noqa: E402
 
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _run_bounded(cmd: list[str], *, timeout: int, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return run_process_group(cmd, timeout=timeout, check=check, capture_output=True, text=True)
+
 ROOT = Path(__file__).resolve().parents[1]
-# chip name -> PMC_BOOT_42 architecture | implementation
-CHIPS = {"AD102": 0x192, "AD103": 0x193, "AD104": 0x194, "AD106": 0x196, "AD107": 0x197}
+# chip name -> PMC_BOOT_42 architecture | implementation: the known identities, which a class database recorded
+# without `chip_ids` relies on
+CHIPS = {
+    "AD102": 0x192, "AD103": 0x193, "AD104": 0x194, "AD106": 0x196, "AD107": 0x197,
+    "GB202": 0x1b2, "GB203": 0x1b3, "GB205": 0x1b5, "GB206": 0x1b6, "GB207": 0x1b7,
+}
+# the chips every extraction covers; any other is added per profile (`--chip`, or the selection a profile recorded)
+DEFAULT_CHIPS = ("AD102", "AD103", "AD104", "AD106", "AD107")
 # engine descriptor kinds -> Rust `Eng` variants (an unknown kind fails the extraction)
 KINDS = {
     "ENG_GPU": "Gpu", "ENG_KERNEL_FIFO": "KernelFifo", "ENG_DMA": "Dma", "ENG_BUS": "Bus", "ENG_SW": "Sw",
-    "ENG_HDACODEC": "HdaCodec", "ENG_KERNEL_MEMORY_SYSTEM": "KernelMemorySystem",
+    "ENG_HDACODEC": "HdaCodec", "ENG_SEC2": "Sec2", "ENG_KERNEL_MEMORY_SYSTEM": "KernelMemorySystem",
     "ENG_KERNEL_DISPLAY": "KernelDisplay", "ENG_CONF_COMPUTE": "ConfCompute", "ENG_GR": "Gr", "ENG_CE": "Ce",
     "ENG_NVDEC": "Nvdec", "ENG_NVENC": "Nvenc", "ENG_NVJPEG": "Nvjpeg", "ENG_OFA": "Ofa",
 }
@@ -35,7 +53,70 @@ KINDS = {
 TYPE_NAMES = {"Gr": "GR", "Ce": "COPY", "Nvdec": "NVDEC", "Nvenc": "NVENC", "Nvjpeg": "NVJPEG", "Ofa": "OFA"}
 
 
-def extract(tree: Path):
+HAL_FILE = "src/nvidia/generated/g_hal_archimpl.h"
+REF_FILE = "src/common/inc/swref/published/nv_ref.h"
+CLASS_FILE = "src/nvidia/generated/g_gpu_class_list.c"
+
+
+def discovered_chips(tree):
+    """Exact discrete identities from the release's generated HAL and ref headers.
+
+    No naming arithmetic. Disabled and SoC rows are not discrete candidates.
+    Unknown/ambiguous identities require an extractor update, not a fallback.
+    """
+    ref = (tree / REF_FILE).read_text()
+    values = {}
+    for name, value in re.findall(
+        r"^#define\s+(NV_PMC_BOOT_42_(?:ARCHITECTURE|IMPLEMENTATION)_[A-Z0-9]+)\s+(0x[0-9a-fA-F]+)\s*(?:/\*[^\n]*\*/)?\s*$",
+        ref, re.M
+    ):
+        number = int(value, 16)
+        if name in values and values[name] != number:
+            raise ValueError(f"ambiguous BOOT42 definition: {name}")
+        values[name] = number
+    hal = (tree / HAL_FILE).read_text()
+    identities = {}
+    for a, i, chip in re.findall(
+        r"^\s*\{\s*(NV_PMC_BOOT_42_ARCHITECTURE_[A-Z0-9]+),\s*(NV_PMC_BOOT_42_IMPLEMENTATION_[A-Z0-9]+),\s*0x0\s*\}\s*,\s*//\s*([A-Z][A-Z0-9]+)\s*$",
+        hal, re.M
+    ):
+        if a not in values or i not in values or not 0 < values[a] <= 0x3f or not 0 <= values[i] <= 0xf:
+            raise ValueError(f"unresolved BOOT42 tuple: {chip}")
+        cid = values[a] << 4 | values[i]
+        if chip in identities or cid in identities.values():
+            raise ValueError(f"ambiguous discrete identity: {chip}")
+        identities[chip] = cid
+    if not identities:
+        raise ValueError("no discrete HAL identities found; review source layout")
+    return identities
+
+
+def chip_ids(data):
+    """Historical profiles keep their original mapping; extended profiles carry exact IDs."""
+    chips = data["chips"]
+    ids = data.get("chip_ids")
+    if ids is None:
+        return {chip: CHIPS[chip] for chip in chips}
+    if set(ids) != set(chips) or len(set(ids.values())) != len(ids):
+        raise ValueError("class database identity coverage or uniqueness mismatch")
+    for chip, cid in ids.items():
+        if (not re.fullmatch(r"[A-Z][A-Z0-9]+", chip)
+                or type(cid) is not int or not 0x10 <= cid <= 0x3ff
+                or (chip in CHIPS and cid != CHIPS[chip])):
+            raise ValueError(f"invalid or changed chip identity: {chip}")
+    return ids
+
+
+def extract(tree: Path, extra_chips=(), review_only=False):
+    mapping = {chip: CHIPS[chip] for chip in DEFAULT_CHIPS}
+    if extra_chips:
+        discovered = discovered_chips(tree)
+        for chip in extra_chips:
+            if chip not in discovered:
+                raise ValueError(f"{chip}: no unique source-defined discrete identity")
+            mapping[chip] = discovered[chip]
+        chip_ids({"chips": mapping, "chip_ids": mapping})
+
     rm = tree / "src/nvidia"
     # comments go first: a name or an initializer inside one is not the code's
     text = re.sub(r"/\*.*?\*/|//[^\n]*", "", (rm / "generated/g_gpu_class_list.c").read_text(), flags=re.S)
@@ -75,7 +156,7 @@ def extract(tree: Path):
     def descriptors(name):
         rows = []
         for i in items(name):
-            m = re.fullmatch(r"\{\s*([A-Z0-9_]+)\s*,\s*([A-Z_]+)\s*(?:\(\s*(\d+)\s*\))?\s*\}", i)
+            m = re.fullmatch(r"\{\s*([A-Z0-9_]+)\s*,\s*([A-Z][A-Z0-9_]*)\s*(?:\(\s*(\d+)\s*\))?\s*\}", i)
             if not m:
                 sys.exit(f"{name}: entry not understood: {i}")
             rows.append(m.groups())
@@ -83,7 +164,7 @@ def extract(tree: Path):
 
     generic = names("genericClassDescriptorList[]")
     chips = {}
-    for chip in CHIPS:
+    for chip in mapping:
         noeng = names(f"gpuGetNoEngClassList_{chip}(")
         eng = descriptors(f"gpuGetEngClassDescriptorList_{chip}(")
         rows = [(c, "ENG_GPU", None) for c in generic + noeng] + [(c, k, i) for c, k, i in eng]
@@ -99,26 +180,39 @@ def extract(tree: Path):
     with tempfile.TemporaryDirectory() as d:
         c, exe = Path(d) / "db.c", Path(d) / "db"
         c.write_text("\n".join(src) + "\n")
-        r = subprocess.run(["gcc", "-w", "-DNVCPU_X86_64", *inc, str(c), "-o", str(exe)], capture_output=True, text=True)
+        r = _run_bounded(["gcc", "-w", "-DNVCPU_X86_64", *inc, str(c), "-o", str(exe)], timeout=COMPILE_TIMEOUT)
         if r.returncode:
             sys.exit(r.stderr[-3000:])
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        out = _run_bounded([str(exe)], timeout=PROBE_TIMEOUT, check=True).stdout
     values = {k: int(v) for t, k, v in (line.split() for line in out.splitlines())}
     db = {}
+    unknown = set()
     for chip, rows in chips.items():
         entries = []
         for cls, kind, index in rows:
             if kind not in KINDS and kind != "ENG_INVALID":
-                sys.exit(f"{chip}: unknown engine kind {kind}")
+                if not review_only:
+                    sys.exit(f"{chip}: unknown engine kind {kind}; inspect with --review-only")
+                unknown.add((chip, kind))
             entries.append([cls, values[cls], kind, int(index) if index else None])
         db[chip] = entries
     engine_types = {k: v for k, v in values.items() if k.startswith("NV2080_ENGINE_TYPE_")}
     version = re.search(r"^NVIDIA_VERSION\s*=\s*(\S+)", (tree / "version.mk").read_text(), re.M).group(1)
-    return {"source_version": version, "chips": db, "engine_types": engine_types}
+    result = {"source_version": version, "chips": db, "engine_types": engine_types}
+    if extra_chips:
+        result["chip_ids"] = mapping
+        result["identity_sources"] = {path: hashlib.sha256((tree / path).read_bytes()).hexdigest()
+                                      for path in (HAL_FILE, REF_FILE, CLASS_FILE)}
+    if review_only:
+        result["review_only"] = True
+        result["unknown_engine_kinds"] = [list(x) for x in sorted(unknown)]
+    return result
 
 
 def rows(data, chip):
     """(class, Rust `Eng` expression, comment) of `chip`, in database order."""
+    if data.get("review_only"):
+        raise ValueError("review-only class database cannot be rendered")
     types = data["engine_types"]
     out = []
     for name, value, kind, index in data["chips"][chip]:
@@ -138,8 +232,12 @@ def rows(data, chip):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", required=True)
+    ap.add_argument("--discover", action="store_true", help="list source-defined discrete identities; not support")
+    ap.add_argument("--chip", action="append", default=[], help="extract an additional exact discrete chip")
+    ap.add_argument("--review-only", action="store_true", help="retain unknown engine kinds for offline review; never render")
     args = ap.parse_args()
-    print(json.dumps(extract(checkout(args.root)), indent=1))
+    tree = checkout(args.root)
+    print(json.dumps(discovered_chips(tree) if args.discover else extract(tree, args.chip, args.review_only), indent=1))
     return 0
 
 

@@ -102,8 +102,7 @@ const MISSING_FIRMWARE: u32 = 1;
 /// could not be computed by `lsfm_nvdec_bit`; `NOTE_LSFM_REFUSAL` says why.
 const MISSING_LSFM_198: u32 = 2;
 // 3 was `Io::vbios_slot_270`, now `constructed::GV100_VBIOS_SLOT_270`.
-/// `Io::fuse_register_67c`: the function at +168 of the GPU+1e78 object.
-const MISSING_FUSE_168: u32 = 4;
+// 4 was `Io::fuse_register_67c`, now `lsfm::FUSE_BLOCK + 0x67c` (`_nv029047rm`).
 /// `Io::gpu_slot_3b8`: the GPU function _nv030210rm.
 const MISSING_GPU_3B8: u32 = 5;
 const MISSING_REGISTRY: u32 = 6;
@@ -212,6 +211,16 @@ impl Notes {
     pub(crate) fn note(&self, code: u32, value: u32) {
         unsafe { nv_rs_bringup_note(self.0, code, value) };
     }
+    /// Diagnostic only: the value of each register of `list` that reads,
+    /// noted under `code` plus its index in the list.
+    #[inline(never)]
+    pub(crate) fn registers(&self, guard: &mut impl RegisterIo, list: &[u32], code: u32) {
+        for (index, &offset) in list.iter().enumerate() {
+            if let Ok(value) = RegisterIo::read32(guard, offset) {
+                self.note(code + index as u32, value);
+            }
+        }
+    }
 }
 impl providers::Diagnostics for Notes {
     fn log(&mut self, _module: u32, location: u32) -> Result<(), NvStatus> {
@@ -238,17 +247,13 @@ pub(crate) struct Registry<'a, 'p, 'n> {
 }
 impl Registry<'_, '_, '_> {
     pub(crate) fn dword(&mut self, key: &str) -> Result<Option<u32>, NvStatus> {
-        // Byte by byte through opaque values: the compiler's fill and copy
-        // routines cannot be called from this module.
-        let mut bytes: [u8; 64] = core::array::from_fn(|_| black_box(0));
         let name = key.as_bytes();
+        let mut bytes = [0u8; 64];
         if name.len() >= bytes.len() {
             return Err(NvStatus(0x40));
         }
-        for (destination, source) in bytes.iter_mut().zip(name) {
-            *destination = black_box(*source);
-        }
-        let name = core::ffi::CStr::from_bytes_until_nul(&bytes).map_err(|_| NvStatus(0x40))?;
+        nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
+        let name = crate::registry::cstr_prefix(&bytes).ok_or(NvStatus(0x40))?;
         let read = self.complete.read(name)?;
         Ok((read.status == NvStatus::OK).then_some(read.value))
     }
@@ -321,6 +326,8 @@ pub(crate) fn software(
     mask_values: &mut MaskValues,
 ) -> Result<Software, i32> {
     let pci = guard.pci_token();
+    // SAFETY: caller holds `guard` (the GPU operation mutex) and the callback only reads
+    // retained software/registry views without re-acquiring the GPU operation mutex.
     unsafe {
         device_software::with(lease, guard, |mut view| {
             let default_us = view
@@ -330,9 +337,7 @@ pub(crate) fn software(
             // The GPU object as the PF constructor and the legacy HAL binding
             // (GPU+de0 from the BOOT0 register) left it.
             let mut software = view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]])
-                };
+                let dword = |at: usize| nv_rs_core::le::idx::u32(image, at);
                 Software {
                     default_us,
                     gpu,
@@ -346,7 +351,7 @@ pub(crate) fn software(
                     gpu_90e: image[0x90e] != 0,
                     gpu_914: image[0x914] != 0,
                     gpu_91f: image[0x91f] != 0,
-                    gpu_4de4: u16::from_le_bytes([image[0x4de4], image[0x4de5]]),
+                    gpu_4de4: nv_rs_core::le::idx::u16(image, 0x4de4),
                     gpu_cac: dword(0xcac),
                     gpu_de0: dword(0xde0),
                     overrides: Err(NvStatus::NOT_SUPPORTED),
@@ -354,16 +359,13 @@ pub(crate) fn software(
                 }
             })?;
             view.parent.with_image(|image| {
-                let dword = |at: usize| {
-                    image
-                        .get(at..at + 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-                };
                 mask_values.gpu_92b = image[0x92b] != 0;
-                mask_values.chip.architecture_d00 = dword(0xd00).unwrap_or(0);
-                mask_values.chip.implementation_d04 = dword(0xd04).unwrap_or(0);
-                mask_values.chip.selector_9e8 = dword(0x9e8).unwrap_or(0);
-                mask_values.gpu_5308 = dword(0x5308);
+                mask_values.chip.architecture_d00 =
+                    nv_rs_core::le::get::u32(image, 0xd00).unwrap_or(0);
+                mask_values.chip.implementation_d04 =
+                    nv_rs_core::le::get::u32(image, 0xd04).unwrap_or(0);
+                mask_values.chip.selector_9e8 = nv_rs_core::le::get::u32(image, 0x9e8).unwrap_or(0);
+                mask_values.gpu_5308 = nv_rs_core::le::get::u32(image, 0x5308);
             })?;
             let mut nbsi = InitialNbsi(view.platform);
             let mut registry = Registry {
@@ -848,8 +850,10 @@ impl hs::Io for NvdecIo<'_> {
     fn vbios_slot_270(&mut self) -> Result<bool, NvStatus> {
         Ok(constructed::GV100_VBIOS_SLOT_270)
     }
+    /// OBJFUSE+0x168 (`_nv029047rm` bound for GV100 HAL 0x23 by `_nv005974rm`):
+    /// `0x21000 + (0x67c & 0xfff) = 0x2167c`.
     fn fuse_register_67c(&mut self) -> Result<u32, NvStatus> {
-        self.unavailable(MISSING_FUSE_168)
+        Ok(lsfm::FUSE_BLOCK + 0x67c)
     }
     fn gpu_slot_3b8(&mut self) -> Result<bool, NvStatus> {
         self.unavailable(MISSING_GPU_3B8)
@@ -913,17 +917,6 @@ impl Missing<'_> {
     }
 }
 
-/// Diagnostic only: read-only values of the registers the run would read
-/// first. Not part of the original sequence.
-#[inline(never)]
-fn snapshot(guard: &mut LockedGpuRegisters, notes: &Notes) {
-    for (index, &offset) in SNAPSHOT.iter().enumerate() {
-        if let Ok(value) = guard.read(offset) {
-            notes.note(NOTE_SNAPSHOT + index as u32, value);
-        }
-    }
-}
-
 #[inline(never)]
 fn log_run(notes: &Notes, observed: &Observed, falcon: &hs::Falcon) {
     for (index, value) in observed.first.iter().enumerate() {
@@ -954,18 +947,15 @@ fn log_run(notes: &Notes, observed: &Observed, falcon: &hs::Falcon) {
 
 /// Level 5. `firmware` is the container requested before the register lock
 /// was taken.
+/// Report whether NVDEC exists after a successful bring-up or skip.
 pub(crate) fn run(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
     firmware: &Result<LoadedPack, firmware_pack::Error>,
-) -> Result<(), i32> {
+) -> Result<bool, i32> {
     let notes = Notes(guard.pci_token());
     let entry = guard.read(hs::PMC_ENABLE)?;
     notes.note(NOTE_PMC_ENTRY, entry);
-    if entry & NVDEC_PMC_BIT == 0 {
-        notes.note(NOTE_STAGE, STAGE_PMC_BIT_CLEAR);
-        return Err(-95);
-    }
     let mut missing = Missing {
         notes: &notes,
         count: 0,
@@ -1011,6 +1001,19 @@ pub(crate) fn run(
             &[]
         }
     };
+    // Only a complete topology can establish that there is nothing to boot.
+    if published.is_some()
+        && !records
+            .iter()
+            .any(|record| record.descriptor() == hs::NVDEC_ENGINE)
+    {
+        notes.note(NOTE_STAGE, STAGE_NOT_RUN);
+        return Ok(false);
+    }
+    if entry & NVDEC_PMC_BIT == 0 {
+        notes.note(NOTE_STAGE, STAGE_PMC_BIT_CLEAR);
+        return Err(-95);
+    }
     if published.is_some() {
         let index = constructed::kernel_fifo_slot_1b8(records, 0, 0, hs::NVDEC_ENGINE, 8);
         let bit = match index {
@@ -1067,7 +1070,9 @@ pub(crate) fn run(
     let (Some(pack), Ok(overrides), Some(lsfm_198_bit), 0) =
         (pack, software.overrides, lsfm_198_bit, missing.count)
     else {
-        snapshot(guard, &notes);
+        // Diagnostic only: read-only values of the registers the run would read
+        // first. Not part of the original sequence.
+        notes.registers(guard, &SNAPSHOT, NOTE_SNAPSHOT);
         notes.note(NOTE_STAGE, STAGE_REFUSED);
         return Err(-95);
     };
@@ -1140,7 +1145,7 @@ pub(crate) fn run(
         // MemorySystem+c68 then returns zero without the run.
         log_run(&notes, &io.observed, &falcon);
         notes.note(NOTE_STAGE, STAGE_NOT_RUN);
-        return Ok(());
+        return Ok(true);
     }
 
     // MemorySystem+c78 with the wait at +c80. MemorySystem+8cc5 is clear
@@ -1222,7 +1227,7 @@ pub(crate) fn run(
     match (outcome, cleanup) {
         (Ok(NvStatus::OK), Ok(_)) => {
             notes.note(NOTE_STAGE, STAGE_COMPLETED);
-            Ok(())
+            Ok(true)
         }
         (Err(hs::Error::Provider(NvStatus::NOT_SUPPORTED)), _)
         | (Err(hs::Error::Unsupported), _) => {

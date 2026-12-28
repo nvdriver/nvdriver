@@ -129,10 +129,7 @@ fn capture_machine(node: &mut ControlNode<16, 512>) {
                     board_id: gpu_id,
                     numa_id: client::INVALID_ID,
                     sli_status: 0x2000_0000,
-                    flags: IdFlags {
-                        bit4: true,
-                        ..IdFlags::default()
-                    },
+                    flags: IdFlags::default(),
                 }),
                 // PMC_BOOT_0 of a V100 and the PCI identity of the capture machine's
                 // GPUs (sysfs: device 0x1db5, subsystem 10de:1249, revision 0xa1).
@@ -152,6 +149,8 @@ fn v100_facts() -> GpuFacts {
     let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
     facts.swept = true;
+    // `gpuFlags` bit 4 of the captured replies comes from this brand.
+    facts.brand_caps = super::brand_caps::QUADRO;
     // The range the original's physical memory allocator manages on this board model: the
     // first framebuffer region of the memory oracle's world (the registers of
     // `0000:b3:00.0`; the eight boards are the same model with 32 GiB).
@@ -220,7 +219,9 @@ impl OsMemory for CaptureOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         NvStatus(0)
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        Ok(())
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Ok(self.address)
     }
@@ -341,6 +342,7 @@ fn replay(path: &str, tally: &mut Tally) {
                     scatter_id: 0,
                 },
                 p2p: 0,
+                device_read_only: false,
                 duped: false,
             })
             .unwrap();
@@ -674,7 +676,7 @@ fn replay(path: &str, tally: &mut Tally) {
                     "record {number}: capture holds {} of {len} bytes",
                     params.len()
                 );
-                node.execute_full(
+                node.execute_test_ioctl(
                     &mut os,
                     &mut engine,
                     &call,
@@ -815,4 +817,104 @@ fn captured_client_level_requests() {
         std::println!("rmapi replay skipped: {count} x {label}");
     }
     assert!(replayed >= 100);
+}
+
+/// One escape on a test node: (node, file owner, escape, escape block, parameters) -> return value.
+type RunEscape<'a> =
+    dyn FnMut(&mut ControlNode<16, 512>, u64, u32, &mut [u8], &mut [u8]) -> i32 + 'a;
+
+/// IN_USE of the GPU id info follows `gpuIsInUse`: a file with the GPU attached (`NV_ESC_ATTACH_GPUS_TO_FD` ->
+/// `nvidia_dev_get` -> `externalKernelClientCount`) holds it until that file is closed, before any device exists
+/// (libcuda asks for the id info right after attaching; the stock 615 capture shows IN_USE set there).
+#[test]
+fn id_info_in_use_follows_attached_files() {
+    let mut node = std::boxed::Box::new(ControlNode::<16, 512>::new());
+    capture_machine(&mut node);
+    let mut os = CaptureOs::default();
+    let mut engine = RecordingEngine::default();
+    let caller = |owner| Caller {
+        owner,
+        pid: 0,
+        admin: false,
+        gpu_access: 0xff,
+        pinned: false,
+    };
+    let mut run = |node: &mut ControlNode<16, 512>,
+                   owner: u64,
+                   escape_number: u32,
+                   top: &mut [u8],
+                   params: &mut [u8]| {
+        let call = Call {
+            caller: caller(owner),
+            escape: escape_number,
+            control_node: true,
+        };
+        let mut writes = UserWrites::default();
+        let mut nested = Vec::new();
+        match node.prepare(&call, top) {
+            Step::Finish(result) => result,
+            Step::Copy { len, .. } => node.execute_full(
+                &mut os,
+                &mut engine,
+                &call,
+                top,
+                &mut params[..len],
+                &mut nested,
+                &mut writes,
+            ),
+        }
+    };
+    // a client of file 1
+    let mut alloc = [0u8; 48];
+    assert_eq!(run(&mut node, 1, escape::RM_ALLOC, &mut alloc, &mut []), 0);
+    assert_eq!(word(&alloc, 40), 0);
+    let client_handle = word(&alloc, 8);
+    let id_info = |node: &mut ControlNode<16, 512>, run: &mut RunEscape<'_>, gpu_id: u32| {
+        let mut params = [0u8; 32];
+        set_word(&mut params, 0, gpu_id);
+        let mut top = [0u8; 32];
+        set_word(&mut top, 0, client_handle);
+        set_word(&mut top, 4, client_handle);
+        set_word(&mut top, 8, client::CMD_ID_INFO_V2);
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        set_word(&mut top, 24, 32);
+        assert_eq!(run(node, 1, escape::RM_CONTROL, &mut top, &mut params), 0);
+        assert_eq!(word(&top, 28), 0);
+        word(&params, 4) & 1
+    };
+    assert_eq!(id_info(&mut node, &mut run, 0x1b00), 0);
+    // file 2 attaches the second GPU (0x1b00, instance 1)
+    let mut attach = [0u8; 32 * 4];
+    set_word(&mut attach, 0, 0x1b00);
+    assert_eq!(
+        run(
+            &mut node,
+            2,
+            system::ESC_ATTACH_GPUS_TO_FD,
+            &mut attach,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(id_info(&mut node, &mut run, 0x1b00), 1);
+    assert_eq!(id_info(&mut node, &mut run, 0x1a00), 0);
+    // closing file 2 lets the GPU go
+    node.close(2);
+    assert_eq!(id_info(&mut node, &mut run, 0x1b00), 0);
+    // a removed GPU leaves the files that attached it: a GPU added later under its id is not held by them
+    let mut attach = [0u8; 32 * 4];
+    set_word(&mut attach, 0, 0x1b00);
+    assert_eq!(
+        run(
+            &mut node,
+            3,
+            system::ESC_ATTACH_GPUS_TO_FD,
+            &mut attach,
+            &mut []
+        ),
+        0
+    );
+    assert_eq!(id_info(&mut node, &mut run, 0x1b00), 1);
+    node.forget_attachments(0x1b00);
+    assert_eq!(id_info(&mut node, &mut run, 0x1b00), 0);
 }
