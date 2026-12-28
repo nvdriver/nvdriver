@@ -32,11 +32,15 @@ class IdleSample(unittest.TestCase):
         self.cu.side_effect = self.cuda_call
         self.cu.context.return_value = MagicMock()
         self.cu.get.return_value = 1
+        self.ptr = 1 << 40
+        self.cu.alloc.return_value = self.ptr
+        self.cu.own.side_effect = lambda stack, release, value: value
         self.cu.fill.side_effect = lambda *args: self.advance(0.125)
         self.verify = replace(probe, "verify_device_bytes")
         self.bus = "0000:01:00.0"
         self.gpu = "tu102"
         self.count = 1
+        self.pci_bus = 1
         self.now = 0
         self.stop_field = None
         self.temp = 40
@@ -53,7 +57,7 @@ class IdleSample(unittest.TestCase):
         elif name == "nvmlDeviceGetPciInfo_v3":
             pci = args[1]._obj
             pci.busId = b"00000000:01:00.0"
-            pci.bus = 1
+            pci.bus = self.pci_bus
             pci.pciDeviceId = probe.PRODUCTS[self.gpu]
         elif name == "nvmlSystemGetDriverVersion":
             args[0].value = probe.RELEASE.encode()
@@ -88,7 +92,9 @@ class IdleSample(unittest.TestCase):
         self.assertTrue(all(r["verified"] for r in rows[4:10]))
         self.assertEqual(rows[0]["fields"]["clock_reasons"], [0, 1 << 34])
         self.assertTrue(all(len(row["fields"]) == 8 for row in rows))
-        self.assertEqual([call.args[3] for call in self.verify.call_args_list], [0x5a, 0xa5] * 3)
+        self.assertEqual([c.args[2] for c in self.cu.fill.call_args_list], [0x5a, 0xa5] * 6)
+        self.assertEqual(self.verify.call_args_list,
+                         [call(self.cu.raw, self.ptr, 32 * 1024 * 1024, 0xa5, "fill")] * 6)
         self.cu.alloc.assert_called_once_with(32 * 1024 * 1024)
         self.assertEqual(result["context_released_ms"], 3100)
         self.assertEqual(rows[-1]["ms"], 7100)
@@ -101,6 +107,7 @@ class IdleSample(unittest.TestCase):
             result = self.run_capture()
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.cu.fill.call_count, 18)
+        self.assertEqual([c.args[3] for c in self.verify.call_args_list], [0x5a, 0xa5] * 3)
 
     def energy_readings(self, values):
         readings = iter(values)
@@ -134,11 +141,17 @@ class IdleSample(unittest.TestCase):
         self.cu_factory.assert_not_called()
         self.nv.shutdown.assert_called_once()
 
+    def test_idle_energy_zero_baseline(self):
+        self.energy_readings([0, 0, 500, 500, 1000])
+        result = probe.capture(self.gpu, self.bus, energy_only=True)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([row.get("delta_mj") for row in result["samples"]],
+                         [None, 0, 500, 0, 500])
+
     def test_idle_energy_errors_stop_without_retry_or_workload(self):
         self.gpu = "ad102"
         for values, expected, error in [
             ([None], [3, None], "energy_mj NVML status 3"),
-            ([0], [0, 0], "invalid energy counter"),
             ([20, 19], [0, 19], "energy counter decreased"),
             ([(1 << 64) - 1], [0, (1 << 64) - 1], "invalid energy counter"),
         ]:
@@ -160,6 +173,11 @@ class IdleSample(unittest.TestCase):
         self.health.return_value = {"code": "blocked_driver_task"}
         self.assertFalse(self.run_capture()["ok"])
         probe.Nvml.assert_not_called()
+        self.cu_factory.assert_not_called()
+
+    def test_nvml_slot_mismatch_refused_before_cuda(self):
+        self.pci_bus = 2
+        self.assertIn("bad PCI info", self.run_capture()["error"])
         self.cu_factory.assert_not_called()
 
     def test_wrong_device_or_firmware_refused_before_context(self):

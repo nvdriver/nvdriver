@@ -25,7 +25,7 @@ import time
 import cuda_driver_bench as cuda
 import driver_bench
 from cuda_transfer_bench import verify_device_bytes
-from vm.ga10x_core_parity import Nvml, NvmlPci
+from vm.ga10x_core_parity import Nvml, NvmlPci, nvml_bus_id
 
 RELEASE = "580.178.04"
 PRODUCTS = {"tu102": 0x1E3010DE, "ad102": 0x268410DE}
@@ -62,9 +62,7 @@ def check_nvml(nv, gpu, target):
         raise RuntimeError("expected one NVML device")
     pci = NvmlPci()
     nv.call("nvmlDeviceGetPciInfo_v3", nv.h, C.byref(pci))
-    slot = f"{pci.domain:04x}:{pci.bus:02x}:{pci.device:02x}"
-    if (bdf(pci.busId.decode()) != target or slot != target[:-2]
-            or pci.pciDeviceId != PRODUCTS[gpu]):
+    if nvml_bus_id(pci).lower()[-12:] != target or pci.pciDeviceId != PRODUCTS[gpu]:
         raise RuntimeError("unexpected NVML device")
     version = C.create_string_buffer(80)
     nv.call("nvmlSystemGetDriverVersion", version, len(version))
@@ -86,7 +84,7 @@ def sample(nv, report, start, phase, queries=FIELDS, **work):
         fields[key] = [rc, None if rc else value.value]
         if rc:
             raise RuntimeError(f"{key} NVML status {rc}")
-        if key == "energy_mj" and value.value in (0, 0xffffffffffffffff):
+        if key == "energy_mj" and value.value == 0xffffffffffffffff:
             raise RuntimeError("invalid energy counter")
         if key == "temp_c" and not 0 < value.value < report["stop_c"]:
             raise RuntimeError("temperature guard")
@@ -110,11 +108,12 @@ def traffic(nv, report, start, target):
     cu.entry("cuMemcpyDtoH_v2")  # bind the full-width device pointer for verification
     with cu.context() as stack:
         ptr = cu.own(stack, "cuMemFree_v2", cu.alloc(BYTES))
-        for slot in range(6):
-            pattern = 0x5a if slot % 2 == 0 else 0xa5
+        pattern = 0xa5
+        for _ in range(6):
             begun = time.monotonic()
             fills = 0
             while fills < MAX_FILLS and time.monotonic() - begun < SLOT_SECONDS:
+                pattern ^= 0xff
                 cu.fill(ptr, BYTES, pattern, stack)
                 fills += 1
             if not fills:
