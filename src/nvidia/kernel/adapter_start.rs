@@ -3709,7 +3709,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
                     crate::gp102_events::start(pci, &mut |op| {
                         // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                        unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
+                        crate::rmapi_node::with_rmapi_node_lock_from_api(op);
                     });
                     gp102_events_started = true;
                 }
@@ -3790,7 +3790,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let abandoned = nv_rs_pci_is_removed(pci);
                 crate::gp102_events::stop(pci, abandoned, &mut |op| {
                     // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                    unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
+                    crate::rmapi_node::with_rmapi_node_lock_from_api(op);
                 })
                 .err()
             } else {

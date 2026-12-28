@@ -7549,8 +7549,9 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
     if *field!(io, power_floor_logged) != held {
         *field!(io, power_floor_logged) = held;
         let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
+        let input_limits_unknown = *field!(io, input_limits_unknown);
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held, *field!(io, input_limits_unknown)) };
+        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held, input_limits_unknown) };
     }
 }
 
