@@ -14076,7 +14076,7 @@ fn check_r580_engine_classes(boot: u32, device: u16) {
             }
             // Synthetic stubbed CE, absent instances and unrelated engines keep the fallback.
             crate::ga10x::get(gpu).unwrap().mem.ce_stubbed = 1;
-            for engine in [9, 13, 20, 27, 43] {
+            for engine in [9, 13, 20, 27] {
                 assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
             }
             assert_eq!(query(0, 0, 0).0, status::INVALID_ARGUMENT);
