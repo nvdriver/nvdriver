@@ -18979,14 +18979,14 @@ unsafe fn execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            // Lazily sync current process Linux nice on RM_ALLOC (`0x2b`) and interleave
-            // RM_CONTROL (`0x2a` cmds `0xa06c_0107` / `0xa06f_0109`). Other hot-path `0x2a`
-            // RM_CONTROL ioctls skip 6x task/RCU/task_lock FFI queries here; external `renice`
-            // is polled every 250 ms outside `nv_rs_rmapi_lock` by `nv_rs_gpu_nice_work_fn`.
-            let is_interleave_ctrl = escape == nv_rs_core::rmapi::escape::RM_CONTROL
+            // Apply renice before allocation, channel scheduling or interleave changes.
+            let sync_control = escape == nv_rs_core::rmapi::escape::RM_CONTROL
                 && top.len() >= 12
-                && matches!(nv_rs_core::le::idx::u32(top, 8), 0xa06c_0107 | 0xa06f_0109);
-            if escape == 0x2b || is_interleave_ctrl {
+                && matches!(
+                    nv_rs_core::le::idx::u32(top, 8),
+                    0xa06f_0103 | 0xa06c_0107 | 0xa06f_0109
+                );
+            if escape == 0x2b || sync_control {
                 let pid = nv_rs_current_tgid();
                 let start_time = nv_rs_current_start_time();
                 let uid = nv_rs_current_uid();

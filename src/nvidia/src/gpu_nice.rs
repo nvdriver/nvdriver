@@ -3460,15 +3460,14 @@ impl GpuNiceTable {
             if t.active && (t.needs_sync || t.preempt_backoff > 0 || t.free_pending) {
                 return true;
             }
-            i += 1;
-        }
-        let mut c = 0usize;
-        while c < MAX_TRACKED_CHANNELS {
-            let ch = &self.channels[c];
-            if ch.active && (ch.preempt_needs_sync || ch.gfx_unknown || ch.compute_unknown) {
-                return true;
+            if t.active {
+                if let Some(policy) = t.applied_policy {
+                    if self.tsg_has_pending_channel_preempt(i, policy) {
+                        return true;
+                    }
+                }
             }
-            c += 1;
+            i += 1;
         }
         false
     }
@@ -7205,10 +7204,14 @@ mod tests {
             Some(ChannelModeWriteResult::Unknown),
             None,
         );
-        assert!(
-            tbl.has_pending_work(),
-            "gfx_unknown must keep poller active until reconciled"
-        );
+        // Isolate channel work from the dirty bit set by the unknown reply.
+        let tsg = tbl.tsgs.iter_mut().find(|t| t.active).unwrap();
+        tsg.needs_sync = false;
+        assert!(tbl.has_pending_work());
+
+        tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x10, false);
+        assert!(tbl.channel_preempt_state(0xc1d0_4001, 0x100).unwrap().gfx_unknown);
+        assert!(!tbl.has_pending_work());
     }
 
     #[test]
