@@ -106,6 +106,8 @@ unsafe extern "C" {
     );
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_set_gcx_support(gpu_id: u32, gc6: bool, gcoff: bool);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gpu_nice_invalidate_snapshot();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
@@ -298,6 +300,10 @@ unsafe extern "C" {
     );
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn nv_rs_test_rom_acpi_reset();
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_gpu_nice_snapshot_invalidations() -> u32;
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    fn nv_rs_test_gpu_nice_snapshot_invalidations_reset();
 }
 
 pub(crate) struct VersionLockGuard {
@@ -3569,6 +3575,13 @@ pub(crate) unsafe fn on_gsp_client_free(client: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn invalidate_gpu_nice_snapshot() {
+    // SAFETY: `nv_rs_gpu_nice_invalidate_snapshot` performs a single lock-free atomic
+    // generation increment on `nv_rs_gpu_nice_gen` in `rmapi_node.c`.
+    unsafe { nv_rs_gpu_nice_invalidate_snapshot() };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
     // SAFETY: the caller holds the node lock throughout GPU and retained client teardown.
     unsafe {
@@ -3587,6 +3600,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
             if dma_quiesced {
                 reconcile_gsp_clients(node, RETAINED_GSP_CLOSE_OWNER);
             }
+            nv_rs_gpu_nice_invalidate_snapshot();
         }
     }
 }
@@ -24490,5 +24504,62 @@ mod live_ecc_tests {
         );
         // SAFETY: serialized under `_pool` in host unit test.
         unsafe { release_live_ecc_slot(reprobe_gpu) };
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn on_gsp_gpu_teardown_invalidates_gpu_nice_snapshot() {
+    let _pool = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let gpu_id = add_test_gpu(node.node, 0x79, 0x2204, 0x1720_00a1);
+    // SAFETY: serialized under `_pool`; `node.node` stays alive until `node` drops.
+    let prev_ptr = unsafe {
+        let prev = RMAPI_NODE_PTR;
+        RMAPI_NODE_PTR = node.node;
+        nv_rs_test_gpu_nice_snapshot_invalidations_reset();
+        prev
+    };
+    struct RestoreNodePtr(*mut Node);
+    impl Drop for RestoreNodePtr {
+        fn drop(&mut self) {
+            // SAFETY: restores global test pointer even on panic.
+            unsafe { RMAPI_NODE_PTR = self.0 };
+        }
+    }
+    let _restore = RestoreNodePtr(prev_ptr);
+
+    // SAFETY: `node.node` is initialized and owned exclusively under `_pool`.
+    unsafe {
+        let tbl = &mut (*node.node).gpu_nice;
+        assert!(tbl
+            .register_tsg(
+                4242,
+                9001,
+                1000,
+                b"game-vk",
+                false,
+                0,
+                gpu_id,
+                0xc1d0_0001,
+                0x100,
+                0x200,
+                1,
+            )
+            .is_some());
+        assert!(nv_rs_gpu_nice_has_tracked(node.node));
+        assert_eq!(nv_rs_test_gpu_nice_snapshot_invalidations(), 0);
+
+        on_gsp_gpu_teardown(gpu_id, true);
+
+        assert!(
+            !nv_rs_gpu_nice_has_tracked(node.node),
+            "temporary GSP teardown must clear the PID's last tracked TSG"
+        );
+        assert_eq!(
+            nv_rs_test_gpu_nice_snapshot_invalidations(),
+            1,
+            "on_gsp_gpu_teardown must invalidate the C gpu_nice polling snapshot"
+        );
     }
 }

@@ -42,9 +42,9 @@ typedef struct { s64 v; } atomic64_t;
 #define ATOMIC_INIT(x) { (x) }
 #define ATOMIC64_INIT(x) { (x) }
 static inline int atomic_read(const atomic_t *a) { return a->v; }
-static inline void atomic_set(atomic_t *a, int v) { a->v = v; }
 static inline s64 atomic64_read(const atomic64_t *a) { return a->v; }
 static inline s64 atomic64_inc_return(atomic64_t *a) { return ++a->v; }
+void nv_rs_gpu_nice_invalidate_snapshot(void);
 
 typedef struct { bool locked; } spinlock_t;
 #define DEFINE_SPINLOCK(name) spinlock_t name = { false }
@@ -343,6 +343,19 @@ int main(void)
     nv_rs_gpu_nice_snap_reset();
     run_tick();
     CHECK(g_rmapi_lock_acquires == 16);
+
+    /* 12. Temporary GSP teardown invalidates snapshot via nv_rs_gpu_nice_invalidate_snapshot()
+     * so the next tick enters the slow path, observes has_tracked == false, and stops polling
+     * even when the cached PID's metadata is unchanged. */
+    run_tick();
+    CHECK(g_rmapi_lock_acquires == 16); /* steady-state lockless fast path */
+    CHECK(nv_rs_gpu_nice_work.pending);
+    g_proc_count = 0;
+    g_has_tracked = false;
+    nv_rs_gpu_nice_invalidate_snapshot();
+    run_tick();
+    CHECK(g_rmapi_lock_acquires == 17);
+    CHECK(!nv_rs_gpu_nice_work.pending);
 
     printf("{\"gpu_nice_snapshot_checks\":%u}\n", checks);
     return 0;

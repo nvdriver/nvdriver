@@ -7214,12 +7214,16 @@ mod tests {
     #[test]
     fn lockless_poller_snapshot_exports_and_fast_path_wiring() {
         let rmapi_c = include_str!("../../../kernel-open/nvidia/rmapi_node.c");
+        let rmapi_h = include_str!("../../../kernel-open/nvidia/rmapi_node.h");
         let rmapi_rs = include_str!("../kernel/rmapi_node.rs");
         let makefile = include_str!("../Makefile");
         let guest_sh = include_str!("../../../tools/vm/build_guest_test.sh");
 
         assert!(rmapi_rs.contains("fn nv_rs_gpu_nice_has_pending_work("));
         assert!(rmapi_c.contains("extern bool nv_rs_gpu_nice_has_pending_work(void *node);"));
+        assert!(rmapi_h.contains("void nv_rs_gpu_nice_invalidate_snapshot(void);"));
+        assert!(rmapi_c.contains("void nv_rs_gpu_nice_invalidate_snapshot(void)"));
+        assert!(rmapi_rs.contains("nv_rs_gpu_nice_invalidate_snapshot();"));
         assert!(makefile.contains("gpu_nice_has_pending_work"));
         assert!(guest_sh.contains("-u nv_rs_gpu_nice_has_pending_work"));
 

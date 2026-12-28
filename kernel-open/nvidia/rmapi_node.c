@@ -643,6 +643,11 @@ static inline void nv_rs_gpu_nice_bump_gen(void)
     (void)atomic64_inc_return(&nv_rs_gpu_nice_gen);
 }
 
+void nv_rs_gpu_nice_invalidate_snapshot(void)
+{
+    nv_rs_gpu_nice_bump_gen();
+}
+
 static void nv_rs_gpu_nice_snap_reset(void)
 {
     unsigned long flags;

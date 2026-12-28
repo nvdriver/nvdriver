@@ -161,6 +161,7 @@ void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32
                                        bool rollback_owned);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
+void nv_rs_gpu_nice_invalidate_snapshot(void);
 void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);

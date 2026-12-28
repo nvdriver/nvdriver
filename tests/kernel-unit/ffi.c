@@ -2453,3 +2453,13 @@ void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
     (void)pci;
     (void)progress;
 }
+static unsigned int test_gpu_nice_snapshot_invalidations;
+void nv_rs_gpu_nice_invalidate_snapshot(void) { test_gpu_nice_snapshot_invalidations++; }
+unsigned int nv_rs_test_gpu_nice_snapshot_invalidations(void)
+{
+    return test_gpu_nice_snapshot_invalidations;
+}
+void nv_rs_test_gpu_nice_snapshot_invalidations_reset(void)
+{
+    test_gpu_nice_snapshot_invalidations = 0;
+}

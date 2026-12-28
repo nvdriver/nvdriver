@@ -2316,7 +2316,10 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     }
     clear_nonstall_actions(|a| a.gpu == gpu);
     match gpu_nice {
-        Some(tbl) => tbl.clear_gpu_scheduling(gpu),
+        Some(tbl) => {
+            tbl.clear_gpu_scheduling(gpu);
+            crate::rmapi_node::invalidate_gpu_nice_snapshot();
+        }
         None => unsafe {
             crate::rmapi_node::on_gsp_gpu_teardown(gpu, !crate::gsp_bringup::dma_quarantined(gpu));
         },
