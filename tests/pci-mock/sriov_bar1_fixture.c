@@ -58,6 +58,7 @@ static void reset_mocks(struct pci_dev *p, int reveal_target)
     rebar_pci_cmd = PCI_COMMAND_MEMORY;
     rebar_cmd_writes = rebar_releases = rebar_resize_calls = 0;
     rebar_enospc_above_size = rebar_resize_error_size = -1;
+    rebar_cmd_write_fail_at = 0;
     pf_assign_count = 0;
     mock_total_vfs = 48;
     mock_num_vfs = 0;
@@ -82,6 +83,7 @@ static void expect_open(struct pci_dev *p, int bar1, resource_size_t bar1_len, b
 int main(void)
 {
     struct pci_dev p;
+    struct nv_rs_pci *lease = NULL;
 
     /* GB202 (64-bit BAR0), firmware left the VF BARs unassigned: BAR1 stays at 128 GiB. */
     p = pf(true, 128ULL << 30, false);
@@ -115,6 +117,25 @@ int main(void)
     reset_mocks(&p, 1);
     mock_num_vfs = 1;
     expect_open(&p, 1, 16ULL << 30, false);
+
+    /* The opted-in shrink finds no space: both PF BARs are placed again at their old size. */
+    p = pf(false, 16ULL << 30, false);
+    reset_mocks(&p, 1);
+    rebar_enospc_above_size = 7;
+    CHECK(!nv_rs_pci_open(&p, &lease));
+    CHECK(rebar_resize_calls == 1 && rebar_releases == 2);
+    CHECK(pci_resource_len(&p, 1) == (16ULL << 30));
+    CHECK(nv_rs_pci_bar_is_assigned(&p, 1) && nv_rs_pci_bar_is_assigned(&p, 3));
+    CHECK(rebar_pci_cmd == PCI_COMMAND_MEMORY && dev_errs == 0);
+    nv_rs_pci_put(lease);
+
+    /* PCI_COMMAND cannot be written back after the shrink: the probe fails. */
+    p = pf(false, 16ULL << 30, false);
+    reset_mocks(&p, 1);
+    rebar_cmd_write_fail_at = 2;
+    lease = NULL;
+    CHECK(nv_rs_pci_open(&p, &lease) == -EIO);
+    CHECK(lease == NULL && rebar_cmd_writes == 2 && dev_errs == 1);
 
     CHECK(allocations == 0 && warnings == 0);
     printf("{\"production_sriov_bar1_checks\":%u,\"physical_device_access\":false}\n", checks);
