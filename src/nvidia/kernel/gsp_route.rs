@@ -4383,7 +4383,7 @@ pub(crate) fn pre_for_file(
         // NV2080_CTRL_CMD_GR_GET_CTX_BUFFER_SIZE: the sum of the channel's context buffers
         0x2080_1218 if params.len() >= 16 => {
             let (mut ids, mut pa, mut size) = ([0u32; 12], [0u64; 12], [0u64; 12]);
-            if let Some((_, _, n)) =
+            if let Some((_, Some(_), n)) =
                 objs::channel_info(g, client, rd(params, 0), &mut ids, &mut pa, &mut size)
             {
                 let total: u64 = size[..n].iter().sum();
@@ -14670,8 +14670,10 @@ pub(crate) fn ga10x_retain_into(
     // `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` -> `kchannelNotifyWorkSubmitToken`
     // so the channel's work-submit token is written to its error notifier (`hObjectError`
     // slot `notif_index`, default 1) before `UVM_REGISTER_CHANNEL` returns.
-    if let Err(st) = objs::work_submit_token(g, client, object) {
-        return Some(st);
+    match objs::work_submit_token(g, client, object) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Some(ST_INVALID_STATE),
+        Err(st) => return Some(st),
     }
     out.token = (u64::from(client) << 32) | u64::from(object);
     out.runlist_id = runlist;
@@ -30002,9 +30004,8 @@ mod tests {
         assert_eq!(bad_ret, Some(ST_INVALID_STATE));
         assert_eq!(bad_info.token, 0);
 
-        assert_eq!(no_db_ret, Some(0));
-        assert_eq!(no_db_info.runlist_id, 5);
-        assert_eq!(no_db_info.tsg, None);
+        assert_eq!(no_db_ret, Some(ST_INVALID_STATE));
+        assert_eq!(no_db_info.token, 0);
         assert_eq!(&no_db_words[..16], &[0; 16]);
     }
 }

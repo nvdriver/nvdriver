@@ -8397,8 +8397,8 @@ pub(crate) mod tests {
                     assert_eq!(gr_entry.tsg_max_subctx, 64);
                     assert_eq!(gr_entry.chid, 18);
 
-                    // Fault lookup resolves the standalone CE fault directly to its VA space
-                    // without aliasing TSG 0's subcontext channels.
+                    // Share the lookup key with TSG slot 0 to isolate the subcontext flag.
+                    ce_entry.runlist = gr_entry.runlist;
                     ce_entry.va_space = 0xaa00_0000;
                     gr_entry.va_space = 0xbb00_0000;
                     let ce_fault = Fault {
@@ -8412,6 +8412,21 @@ pub(crate) mod tests {
                     assert_eq!(
                         rf::lookup(&[ce_entry, gr_entry], &ce_fault),
                         Lookup::VaSpace(0xaa00_0000)
+                    );
+
+                    let gr_fault = Fault {
+                        inst_ptr: gr_entry.inst_ptr,
+                        client_type: ClientType::Gpc,
+                        ve_id: 0,
+                        ..ce_fault
+                    };
+                    assert_eq!(
+                        rf::lookup(&[ce_entry, gr_entry], &gr_fault),
+                        Lookup::NoSubcontextVaSpace
+                    );
+                    assert_eq!(
+                        rf::lookup(&[ce_entry, gr_entry], &Fault { ve_id: 3, ..gr_fault }),
+                        Lookup::VaSpace(gr_entry.va_space)
                     );
 
                     // 3) Orphaned TSG channel (`c.tsg != 0` but TSG absent) still returns None.
