@@ -3045,13 +3045,17 @@ impl Gv100 {
     fn mask_hw(&self) {
         self.on.store(false, Ordering::Release);
         let pci = self.pci.load(Ordering::Relaxed);
-        wr(
-            pci,
-            PMC_INTR_EN_CLEAR_NONSTALL,
+        Self::mask_mmio(
             self.mask.load(Ordering::Relaxed) | self.stuck.load(Ordering::Relaxed),
+            |reg, value| wr(pci, reg, value),
+            |reg| rd(pci, reg),
         );
+    }
+
+    fn mask_mmio(mask: u32, write: impl FnOnce(u32, u32), read: impl FnOnce(u32) -> u32) {
+        write(PMC_INTR_EN_CLEAR_NONSTALL, mask);
         // Flush posted BAR0 mask write before teardown proceeds.
-        let _ = rd(pci, PMC_INTR_EN_CLEAR_NONSTALL);
+        let _ = read(PMC_INTR_EN_CLEAR_NONSTALL);
     }
 
     fn unmask_hw(&self, owner_arm: bool) -> i32 {
@@ -4425,6 +4429,26 @@ mod tests {
         assert_eq!(unsafe { ga10x_unmask((e as *mut Events).cast()) }, 0);
         assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
         assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn gv100_mask_flushes_nonstall_clear_after_write() {
+        let ops = RefCell::new(std::vec::Vec::new());
+        Gv100::mask_mmio(
+            0x12,
+            |reg, value| ops.borrow_mut().push(('W', reg, value)),
+            |reg| {
+                ops.borrow_mut().push(('R', reg, 0));
+                0
+            },
+        );
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ('W', PMC_INTR_EN_CLEAR_NONSTALL, 0x12),
+                ('R', PMC_INTR_EN_CLEAR_NONSTALL, 0),
+            ]
+        );
     }
 
     #[test]

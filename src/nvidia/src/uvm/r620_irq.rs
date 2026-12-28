@@ -676,6 +676,7 @@ impl FaultIrqState {
         (Self::write_get_two_step(regs, cached_get), true)
     }
 
+    /// R620 IRQ model only. The live R620 replayable fault path polls in `kernel/uvm_r620.rs`.
     /// Top-half-only retrigger (`intr_tu102.c:1167-1234`, `kernel_bif_gm107.c:134-149`,
     /// `unix_intr.c:509`): `TOP_EN_CLEAR` -> `wmb()` -> `TOP_EN_SET`, plus a BAR0 PRI
     /// readback flush before `0x0008_8704 = 0` when single `MSI` is active on AD102 so

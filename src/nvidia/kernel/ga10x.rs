@@ -363,6 +363,7 @@ struct Slot {
     dma_leaked: AtomicBool,
     retirement_pending: AtomicBool,
     irq_leaked: AtomicBool,
+    rearm_after_irq: AtomicBool,
     pending_hbm_baseline: AtomicU32,
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
@@ -384,6 +385,7 @@ const EMPTY: Slot = Slot {
     dma_leaked: AtomicBool::new(false),
     retirement_pending: AtomicBool::new(false),
     irq_leaked: AtomicBool::new(false),
+    rearm_after_irq: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
     vid_pte_clears: AtomicU64::new(0),
@@ -894,6 +896,7 @@ impl Slot {
         self.dma_leaked.store(dma_leaked, Ordering::Relaxed);
         self.retirement_pending.store(false, Ordering::Release);
         self.irq_leaked.store(irq_leaked, Ordering::Relaxed);
+        self.rearm_after_irq.store(irq_leaked, Ordering::Relaxed);
         self.pending_hbm_baseline
             .store(pending_hbm, Ordering::Relaxed);
         let state = if quarantine { QUARANTINED } else { FREE };
@@ -944,10 +947,11 @@ impl Slot {
     }
 
     /// Releases a clean quarantine back to `FREE`, re-arming the GMC boot latch from the
-    /// slot's stored `(gpu_id, dsn)` before `finish_teardown` clears `dsn` whenever `rearm_gmc`
-    /// is true and neither a DMA leak nor a live IRQ remains.
+    /// slot's stored `(gpu_id, dsn)` only after a retained IRQ has closed and all cleanup
+    /// succeeded for the same device.
     fn release_clean_quarantine(&self, rearm_gmc: bool) {
         if rearm_gmc
+            && self.rearm_after_irq.load(Ordering::Relaxed)
             && !self.dma_leaked.load(Ordering::Relaxed)
             && !self.irq_leaked.load(Ordering::Relaxed)
             && !self.has_retained_live_irq()
@@ -963,6 +967,7 @@ impl Slot {
     /// Clears `irq_leaked` once the IRQ owner closes, and releases the slot to `FREE` when
     /// neither a DMA leak nor a pending HBM baseline restore keeps it quarantined.
     fn retry_retained_cleanup(&self) -> bool {
+        let had_irq = self.irq_leaked.load(Ordering::Relaxed);
         self.retire_gpu(self.gpu.load(Ordering::Relaxed));
         let gpu_ptr = self.gpu.load(Ordering::Relaxed);
         let still_live_irq = self.has_retained_live_irq();
@@ -971,7 +976,7 @@ impl Slot {
             && !self.dma_leaked.load(Ordering::Relaxed)
             && self.pending_hbm_baseline.load(Ordering::Relaxed) == 0
         {
-            self.release_clean_quarantine(true);
+            self.release_clean_quarantine(had_irq);
         }
         gpu_ptr.is_null()
     }
@@ -8413,6 +8418,16 @@ pub(crate) fn dma_quarantined(gpu_id: u32) -> bool {
     quarantine_state(gpu_id) != crate::gsp_quarantine::PM_QUARANTINE_NONE
 }
 
+/// Under the node lock after end(), distinguish retained IRQ ownership from unsafe DMA.
+pub(crate) fn dma_stopped_after_end(gpu_id: u32) -> bool {
+    SLOTS.iter().all(|s| {
+        let state = s.state.load(Ordering::Acquire);
+        state == FREE
+            || s.gpu_id.load(Ordering::Relaxed) != gpu_id
+            || (state == QUARANTINED && !s.dma_leaked.load(Ordering::Relaxed))
+    })
+}
+
 /// Caller holds the RM API node lock.
 pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
     let mut drained = true;
@@ -8615,6 +8630,7 @@ pub(crate) fn reset_slots_for_test() {
         s.dsn.store(0, Ordering::Relaxed);
         s.dma_leaked.store(false, Ordering::Relaxed);
         s.irq_leaked.store(false, Ordering::Relaxed);
+        s.rearm_after_irq.store(false, Ordering::Relaxed);
         s.pending_hbm_baseline.store(0, Ordering::Relaxed);
         s.irq_readers.store(0, Ordering::Relaxed);
         s.state.store(FREE, Ordering::Release);
@@ -9922,70 +9938,82 @@ mod tests {
         reset_slots_for_test();
     }
 
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_gsp_regs_of(pci: *mut c_void);
+        fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
+        fn fixture_gp102_irq_close_rc_set(close_rc: i32);
+        fn fixture_gp102_irq_counts(prepares: *mut u32, arms: *mut u32, closes: *mut u32);
+    }
+
+    struct IrqFixture {
+        pci: *mut c_void,
+        gpu_id: u32,
+        dsn: u64,
+    }
+
+    impl Drop for IrqFixture {
+        fn drop(&mut self) {
+            gmc_rearm(self.gpu_id, self.dsn);
+            reset_slots_for_test();
+            reset_native_quarantine_for_test();
+            // SAFETY: The test holds the fixture lock and owns this PCI handle.
+            unsafe {
+                fixture_gp102_irq_mock(false, 0, 0, 0);
+                fixture_gsp_regs(false);
+                let _ = fixture_pci_close(self.pci);
+            }
+        }
+    }
+
+    impl IrqFixture {
+        fn new(gpu_id: u32, dsn: u64) -> Self {
+            reset_native_quarantine_for_test();
+            reset_slots_for_test();
+            gmc_rearm(gpu_id, dsn);
+            // SAFETY: The caller holds test_quarantine_lock throughout the fixture lifetime.
+            let pci = unsafe {
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_gp102_irq_mock(true, 0, 0, EIO);
+                pci
+            };
+            Self { pci, gpu_id, dsn }
+        }
+
+        fn install(&self) -> *mut Ga10xGpu {
+            // SAFETY: Zero initializes a GPU with closed DMA and no GSP session.
+            let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+            // SAFETY: Zero initializes Events with no registered IRQ.
+            let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
+            let gpu = device.get();
+            gpu.gpu_id = self.gpu_id;
+            gpu.pci = self.pci;
+            gpu.ev = ev.into_raw();
+            assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu), 0);
+            assert!(gpu.has_live_irq());
+            let raw = device.into_raw();
+            SLOTS[0].gpu.store(raw, Ordering::Relaxed);
+            SLOTS[0].gpu_id.store(self.gpu_id, Ordering::Relaxed);
+            raw
+        }
+    }
+
     #[test]
     fn failed_irq_close_retains_ga10x_owner_for_retry_even_when_dma_closed() {
         use crate::gsp_bringup::nv_rs_gpu_pm_retry_retained_cleanup;
 
-        unsafe extern "C" {
-            fn fixture_pci_create() -> *mut c_void;
-            fn fixture_pci_close(pci: *mut c_void) -> i32;
-            fn fixture_gsp_regs(on: bool);
-            fn fixture_gsp_regs_of(pci: *mut c_void);
-            fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
-            fn fixture_gp102_irq_close_rc_set(close_rc: i32);
-            fn fixture_gp102_irq_counts(prepares: *mut u32, arms: *mut u32, closes: *mut u32);
-        }
-
-        struct IrqRetryGuard {
-            pci: *mut c_void,
-        }
-        impl Drop for IrqRetryGuard {
-            fn drop(&mut self) {
-                reset_slots_for_test();
-                reset_native_quarantine_for_test();
-                // SAFETY: Restores global kernel-unit test fixtures even on panic.
-                unsafe {
-                    fixture_gp102_irq_mock(false, 0, 0, 0);
-                    fixture_gsp_regs(false);
-                    if !self.pci.is_null() {
-                        let _ = fixture_pci_close(self.pci);
-                    }
-                }
-            }
-        }
-
         let _guard = test_quarantine_lock();
-        reset_native_quarantine_for_test();
-        reset_slots_for_test();
-
-        // SAFETY: Single-threaded kernel-unit fixture setup under `test_quarantine_lock()`.
-        let pci = unsafe {
-            let pci = fixture_pci_create();
-            assert!(!pci.is_null());
-            fixture_gsp_regs(true);
-            fixture_gsp_regs_of(pci);
-            fixture_gp102_irq_mock(true, 0, 0, EIO);
-            pci
-        };
-        let _cleanup = IrqRetryGuard { pci };
-
         let gpu_id = 0x0003_0077u32;
-        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero; `gsp` is null and `sys` is
-        // already closed, modeling clean GSP + SysPool shutdown with a still-live IRQ owner.
-        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
-        let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
-        let ev_raw = ev.into_raw();
-        let gpu = device.get();
-        gpu.gpu_id = gpu_id;
-        gpu.pci = pci;
-        gpu.ev = ev_raw;
-        assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu), 0);
-        assert!(gpu.has_live_irq());
-
-        let gpu_raw = device.into_raw();
-        SLOTS[0].ev.store(ev_raw, Ordering::Relaxed);
-        SLOTS[0].gpu.store(gpu_raw, Ordering::Relaxed);
-        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        let fixture = IrqFixture::new(gpu_id, 0);
+        let gpu_raw = fixture.install();
+        // SAFETY: The fixture installed this live GPU under the quarantine lock.
+        let ev = unsafe { (*gpu_raw).ev };
+        SLOTS[0].ev.store(ev, Ordering::Relaxed);
         SLOTS[0].state.store(ACTIVE, Ordering::Release);
 
         // 1. Initial `end()`: `stop()` fails with EIO -> `teardown()` leaves `dma_leaked == false`
@@ -9997,6 +10025,7 @@ mod tests {
         assert!(SLOTS[0].irq_leaked.load(Ordering::Acquire));
         assert_eq!(SLOTS[0].gpu.load(Ordering::Relaxed), gpu_raw);
         assert!(!dma_quarantined(gpu_id));
+        assert!(dma_stopped_after_end(gpu_id));
         let (mut prepares, mut arms, mut closes_after_end) = (0u32, 0u32, 0u32);
         // SAFETY: Output pointers are valid stack locals.
         unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes_after_end) };
@@ -10012,12 +10041,14 @@ mod tests {
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), EIO);
         assert_eq!(end(gpu_id, false), Err(EIO));
         let mut closes_while_failing = 0u32;
+        // SAFETY: The fixture lock is held and all outputs are live stack locals.
         unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes_while_failing) };
         assert_eq!(closes_while_failing, closes_after_end + 3);
 
         // 3. Once `nv_rs_irq_close` succeeds, `retry_retained_dma()` closes the live IRQ,
         //    `abandon_dma()` returns `true`, `retire_gpu()` frees `Ga10xGpu` + `Heap<Events>`,
         //    and the slot returns cleanly to `FREE`.
+        // SAFETY: The fixture lock protects the mock.
         unsafe { fixture_gp102_irq_close_rc_set(0) };
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), 0);
         assert!(SLOTS[0].gpu.load(Ordering::Relaxed).is_null());
@@ -10025,6 +10056,7 @@ mod tests {
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
         assert_eq!(end(gpu_id, false), Ok(()));
         let mut closes_final = 0u32;
+        // SAFETY: The fixture lock is held and all outputs are live stack locals.
         unsafe { fixture_gp102_irq_counts(&mut prepares, &mut arms, &mut closes_final) };
         assert_eq!(closes_final, closes_while_failing + 1);
     }
@@ -10033,73 +10065,16 @@ mod tests {
     fn retry_retained_cleanup_rearms_gmc_latch_when_irq_closes() {
         use crate::gsp_bringup::nv_rs_gpu_pm_retry_retained_cleanup;
 
-        unsafe extern "C" {
-            fn fixture_pci_create() -> *mut c_void;
-            fn fixture_pci_close(pci: *mut c_void) -> i32;
-            fn fixture_gsp_regs(on: bool);
-            fn fixture_gsp_regs_of(pci: *mut c_void);
-            fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
-            fn fixture_gp102_irq_close_rc_set(close_rc: i32);
-        }
-
-        struct GmcIrqRetryGuard {
-            pci: *mut c_void,
-            gpu_id: u32,
-            dsn: u64,
-        }
-        impl Drop for GmcIrqRetryGuard {
-            fn drop(&mut self) {
-                gmc_rearm(self.gpu_id, self.dsn);
-                reset_slots_for_test();
-                reset_native_quarantine_for_test();
-                // SAFETY: Restores global kernel-unit test fixtures even on panic.
-                unsafe {
-                    fixture_gp102_irq_mock(false, 0, 0, 0);
-                    fixture_gsp_regs(false);
-                    if !self.pci.is_null() {
-                        let _ = fixture_pci_close(self.pci);
-                    }
-                }
-            }
-        }
-
         let _guard = test_quarantine_lock();
-        reset_native_quarantine_for_test();
-        reset_slots_for_test();
-
         let gpu_id = 0x0003_0078u32;
         let dsn = 0xfeed_face_cafe_beefu64;
-        gmc_rearm(gpu_id, dsn);
-
-        // SAFETY: Single-threaded kernel-unit fixture setup under `test_quarantine_lock()`.
-        let pci = unsafe {
-            let pci = fixture_pci_create();
-            assert!(!pci.is_null());
-            fixture_gsp_regs(true);
-            fixture_gsp_regs_of(pci);
-            fixture_gp102_irq_mock(true, 0, 0, EIO);
-            pci
-        };
-        let _cleanup = GmcIrqRetryGuard { pci, gpu_id, dsn };
-
+        let fixture = IrqFixture::new(gpu_id, dsn);
+        let pci = fixture.pci;
         // Model a failed GMC boot whose GSP-RM + DMA stopped cleanly, leaving only the IRQ live.
         assert!(!gmc_tried_before(gpu_id, dsn));
         assert!(gmc_tried_before(gpu_id, dsn));
 
-        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
-        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
-        let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
-        let ev_raw = ev.into_raw();
-        let gpu = device.get();
-        gpu.gpu_id = gpu_id;
-        gpu.pci = pci;
-        gpu.ev = ev_raw;
-        assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu), 0);
-        assert!(gpu.has_live_irq());
-
-        let gpu_raw = device.into_raw();
-        SLOTS[0].gpu.store(gpu_raw, Ordering::Relaxed);
-        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        fixture.install();
         SLOTS[0].finish_teardown(pci as usize, dsn, false, true, 0);
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
         assert_eq!(SLOTS[0].dsn.load(Ordering::Relaxed), dsn);
@@ -10112,6 +10087,7 @@ mod tests {
 
         // Negative control: with `dma_leaked == true`, closing the IRQ must NOT re-arm the latch.
         SLOTS[0].dma_leaked.store(true, Ordering::Relaxed);
+        assert!(!dma_stopped_after_end(gpu_id));
         // SAFETY: Test fixture control under `test_quarantine_lock()`.
         unsafe { fixture_gp102_irq_close_rc_set(0) };
         assert_eq!(nv_rs_gpu_pm_retry_retained_cleanup(gpu_id), EIO);
@@ -10124,16 +10100,7 @@ mod tests {
         // retained IRQ returns the slot to `FREE` and re-arms the GMC boot latch for `(gpu_id, dsn)`.
         // SAFETY: Test fixture control under `test_quarantine_lock()`.
         unsafe { fixture_gp102_irq_close_rc_set(EIO) };
-        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
-        let mut device2 = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
-        let ev2 = unsafe { Heap::<Events>::zeroed() }.unwrap();
-        let ev2_raw = ev2.into_raw();
-        let gpu2 = device2.get();
-        gpu2.gpu_id = gpu_id;
-        gpu2.pci = pci;
-        gpu2.ev = ev2_raw;
-        assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu2), 0);
-        SLOTS[0].gpu.store(device2.into_raw(), Ordering::Relaxed);
+        fixture.install();
         SLOTS[0].finish_teardown(pci as usize, dsn, false, true, 0);
 
         // SAFETY: Test fixture control under `test_quarantine_lock()`.
@@ -10149,59 +10116,15 @@ mod tests {
     }
 
     #[test]
-    fn try_pending_hbm_rearms_gmc_latch_on_hbm_only_and_irq_first_recovery() {
+    fn try_pending_hbm_rearms_gmc_latch_only_after_irq_recovery() {
         use crate::gsp_bringup::nv_rs_gpu_pm_retry_retained_cleanup;
 
-        unsafe extern "C" {
-            fn fixture_pci_create() -> *mut c_void;
-            fn fixture_pci_close(pci: *mut c_void) -> i32;
-            fn fixture_gsp_regs(on: bool);
-            fn fixture_gsp_regs_of(pci: *mut c_void);
-            fn fixture_gp102_irq_mock(enable: bool, prepare_rc: i32, arm_rc: i32, close_rc: i32);
-            fn fixture_gp102_irq_close_rc_set(close_rc: i32);
-        }
-
-        struct GmcHbmRetryGuard {
-            pci: *mut c_void,
-            gpu_id: u32,
-            dsn: u64,
-        }
-        impl Drop for GmcHbmRetryGuard {
-            fn drop(&mut self) {
-                gmc_rearm(self.gpu_id, self.dsn);
-                reset_slots_for_test();
-                reset_native_quarantine_for_test();
-                // SAFETY: Restores global kernel-unit test fixtures even on panic.
-                unsafe {
-                    fixture_gp102_irq_mock(false, 0, 0, 0);
-                    fixture_gsp_regs(false);
-                    if !self.pci.is_null() {
-                        let _ = fixture_pci_close(self.pci);
-                    }
-                }
-            }
-        }
-
         let _guard = test_quarantine_lock();
-        reset_native_quarantine_for_test();
-        reset_slots_for_test();
-
         let gpu_id = 0x0003_0079u32;
         let dsn = 0x1122_3344_5566_7788u64;
         let baseline = 0x0001_003cu32;
-        gmc_rearm(gpu_id, dsn);
-
-        // SAFETY: Single-threaded kernel-unit fixture setup under `test_quarantine_lock()`.
-        let pci = unsafe {
-            let pci = fixture_pci_create();
-            assert!(!pci.is_null());
-            fixture_gsp_regs(true);
-            fixture_gsp_regs_of(pci);
-            fixture_gp102_irq_mock(true, 0, 0, EIO);
-            pci
-        };
-        let _cleanup = GmcHbmRetryGuard { pci, gpu_id, dsn };
-
+        let fixture = IrqFixture::new(gpu_id, dsn);
+        let pci = fixture.pci;
         // Path 1: HBM-only recovery via `end_with_restore` (which passes `dsn = 0` to
         // `try_pending_hbm`, exercising the slot's stored `dsn` lookup before `finish_teardown`).
         assert!(!gmc_tried_before(gpu_id, dsn));
@@ -10216,7 +10139,7 @@ mod tests {
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
         assert!(gmc_tried_before(gpu_id, dsn));
 
-        // Successful HBM restore releases the slot and re-arms the GMC latch.
+        // Successful HBM restore releases the slot and preserves the GMC latch.
         assert_eq!(
             end_with_restore(gpu_id, false, |p, v| p == pci && v == baseline),
             Ok(())
@@ -10224,22 +10147,13 @@ mod tests {
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
         assert_eq!(SLOTS[0].dsn.load(Ordering::Relaxed), 0);
         assert!(
-            !gmc_tried_before(gpu_id, dsn),
-            "HBM-only recovery must re-arm the GMC latch using the slot's stored DSN"
+            gmc_tried_before(gpu_id, dsn),
+            "HBM-only recovery must preserve the GMC latch"
         );
 
         // Path 2: IRQ-first, then HBM recovery (failed GMC boot left both IRQ live and pending HBM).
         assert!(gmc_tried_before(gpu_id, dsn));
-        // SAFETY: `Ga10xGpu` and `Events` are valid all-zero.
-        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
-        let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
-        let gpu = device.get();
-        gpu.gpu_id = gpu_id;
-        gpu.pci = pci;
-        gpu.ev = ev.into_raw();
-        assert_eq!(crate::ga10x_events::prepare_irq_for_test(gpu), 0);
-        SLOTS[0].gpu.store(device.into_raw(), Ordering::Relaxed);
-        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        fixture.install();
         SLOTS[0].finish_teardown(pci as usize, dsn, false, true, baseline);
 
         // Closing the IRQ while HBM baseline is still pending clears `irq_leaked` but keeps

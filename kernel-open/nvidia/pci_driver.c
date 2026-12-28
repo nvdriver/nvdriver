@@ -62,6 +62,7 @@ extern int nv_rs_ga10x_sleep_restore(u32 gpu_id, bool powered);
 extern void nv_rs_ga10x_sleep_discard(u32 gpu_id);
 extern bool nv_rs_ga10x_asleep(u32 gpu_id);
 extern int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing);
+extern int nv_rs_gpu_remove_cleanup(u32 gpu_id, bool *dma_stopped);
 extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
@@ -468,7 +469,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
     {
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
-        int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        bool dma_stopped;
+        int clean_err = nv_rs_gpu_remove_cleanup(gpu_id, &dma_stopped);
         nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
@@ -481,7 +483,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         /* A teardown that failed may have left the firmware able to keep writing through the
          * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
          * the allocator, including by the drain that runs when this module unloads. */
-        (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
+        (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, dma_stopped);
     }
 #ifndef NV_RS_PCI_TEST_EDU
     {
