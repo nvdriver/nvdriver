@@ -2839,6 +2839,19 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
+### SD-3841: with `modeset=0` nvidia-drm still opens the KMS device, and goes on without it when that fails
+- **Stock:** with `modeset=0`, `nv_drm_dev_load` returns before it allocates the NVKMS device (580.178.04
+  `nvidia-drm-drv.c:684`), so the render node depends on no NVKMS state.
+- **nvdriver:** opens the KMS device in both modes. If that fails with `modeset=0`, the DRM device is registered without
+  one, provided that the GPU is bound and its removal has not begun.
+- **Why:** the open came first and other code of the module uses the device. The failure path gives stock's result.
+- **Stock's likely reason:** guess: without modesetting nothing in nvidia-drm needs NVKMS.
+- **Suspect it when:** with `modeset=0` nvidia-drm loading starts the GPU or its display channels, or a dumb buffer fails
+  with `-ENODEV`. dmesg after a failed open: `no KMS device for gpu_id=0x..`.
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_register_gpu`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_bound_gpu`).
+- **Status:** open.
+
 ## RM API objects
 
 ### SD-244: VGPU_GET_VGPU_VERSION knows two releases, and its user range is always the host's

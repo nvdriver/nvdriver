@@ -2020,6 +2020,21 @@ static u32 kms_enumerate_gpus(u32 *gpu_ids, u32 max_gpus)
 	return out_n;
 }
 
+/* The core lists a GPU until its removal is done, so the start of the removal is checked first. A removal that starts
+ * after that check calls the DRM gpu_remove callback later (nv_rs_ms_cb_remove). */
+static int kms_query_bound_gpu(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps)
+{
+	bool removing;
+
+	mutex_lock(&nv_rs_kms_lock);
+	removing = kms_gpu_removing_locked(gpu_id);
+	mutex_unlock(&nv_rs_kms_lock);
+	if (removing || nv_rs_modeset_query_gpu_caps(gpu_id, out_caps) != 0 ||
+	    !out_caps->os_device_ptr)
+		return -ENODEV;
+	return 0;
+}
+
 static int kms_set_drm_callbacks(const struct nv_rs_kms_drm_callbacks *cb)
 {
 	/* Write-lock waits for any in-flight lifecycle (probe/remove/suspend/resume)
@@ -10026,6 +10041,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	out_ops->prepare_scanout         = kms_prepare_scanout;
 	out_ops->set_drm_master          = kms_set_drm_master;
+	out_ops->query_bound_gpu         = kms_query_bound_gpu;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);
