@@ -4618,9 +4618,8 @@ impl GpuFacts {
         )
     }
 
-    /// For these TU102 descriptors the architecture-mapped records agree in
-    /// order with R580 GET_ENGINE_CLASSLIST on a Quadro RTX 6000. The live
-    /// topology decides which indexed engines survived bring-up.
+    /// Limit the observed R580 class order to the captured Quadro RTX 6000 identity.
+    /// The live topology decides which indexed engines survived bring-up.
     pub(super) fn tu102_class_engine(
         &self,
         engine: u32,
@@ -4628,7 +4627,9 @@ impl GpuFacts {
     ) -> bool {
         use crate::gpu::class_list_gmc::Eng;
         use crate::rmapi::abi::{self, Abi};
-        if !matches!(self.arch(), [0x160, 2, _])
+        if self.boot0 != 0x1620_00a1
+            || self.pci_device_id != 0x1e30_10de
+            || self.pci_subsystem_id != 0x12ba_10de
             || self.props.is_virtual
             || abi::current() != Abi::R580
         {

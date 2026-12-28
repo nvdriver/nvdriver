@@ -59,7 +59,8 @@ impl Eng {
     /// GR0 and SW have unconditional rows. Other engine queries keep their fallback.
     pub fn r580_class_query_instance(self) -> Option<u32> {
         match self {
-            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Ofa(t) => Some(t),
+            Self::Ce(t) | Self::Nvdec(t) | Self::Nvenc(t) | Self::Nvjpeg(t) | Self::Ofa(t) => Some(t),
+            Self::Sec2 => Some(SEC2),
             _ => None,
         }
     }

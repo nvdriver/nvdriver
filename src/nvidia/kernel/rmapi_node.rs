@@ -13967,17 +13967,31 @@ unsafe fn test_client(node: *mut Node, gpu: u32, owner: u64, root: u32, sub: u32
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn ada_r580_engine_classes_follow_the_target_gpu() {
+    check_r580_engine_classes(0x1920_00a1, 0x2684);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn quadro_r580_engine_classes_follow_the_target_gpu() {
+    check_r580_engine_classes(0x1620_00a1, 0x1e30);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn check_r580_engine_classes(boot: u32, device: u16) {
     use nv_rs_core::gpu::chip_arch::BootId;
     use nv_rs_core::le::idx::u32 as rd;
     use nv_rs_core::rmapi::{ctrl_ext3::CMD_GPU_0124, escape, memory::NoOs, status};
 
-    const BOOT: u32 = 0x1920_00a1;
     const OWNER: u64 = 0xdead_0124;
     const SUB: u32 = 0x2080_0124;
     const LIST: u32 = 0x2000;
     let _lock = lock_test_engine_pool();
     let test = test_rmapi_node();
-    let gpu = add_test_gpu(test.node, 7, 0x2684, BOOT);
+    let gpu = add_test_gpu(test.node, 7, device, boot);
+    if device == 0x1e30 {
+        // SAFETY: the fixture owns the node before opening the client.
+        unsafe { (*test.node).gpus.facts_mut(gpu).unwrap().pci_subsystem_id = 0x12ba_10de };
+    }
     // SAFETY: this test owns the node and holds the engine pool lock.
     let client = unsafe { test_client(test.node, 0, OWNER, 0, SUB) };
     let query = |engine: u32, capacity: u32, pointer: u32| {
@@ -14008,10 +14022,20 @@ fn ada_r580_engine_classes_follow_the_target_gpu() {
     };
     assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
     crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
-        gsp.boot_id = BootId::from_pmc_boot(BOOT, BOOT);
+        gsp.boot_id = BootId::from_pmc_boot(boot, boot);
         crate::ga10x::with_test_control_gpu(gpu, gsp, || {
             let g = crate::ga10x::get(gpu).unwrap();
             g.mem.ce_class_db = true;
+            if device == 0x1e30 {
+                g.mem.info.engine_caps = [1 << 9, 0, 0];
+                assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+                crate::ga10x::get(gpu).unwrap().test_report_engine(9);
+                assert_eq!(query(9, 0, 0), (status::OK, 1, std::vec![]));
+                assert_eq!(query(9, 1, LIST), (status::OK, 1, std::vec![0xc5b5]));
+                crate::ga10x::get(gpu).unwrap().mem.ce_stubbed = 1;
+                assert_eq!(query(9, 0, 0).0, status::INVALID_POINTER);
+                return;
+            }
             g.mem.info.engine_caps = [
                 1 << 1 | 0xf << 9 | 1 << 19 | 1 << 28 | 1 << 29,
                 1 << (34 - 32) | 1 << (51 - 32),
@@ -14029,6 +14053,16 @@ fn ada_r580_engine_classes_follow_the_target_gpu() {
             ] {
                 assert_eq!(query(engine, 0, 0), (status::OK, 1, std::vec![]));
                 assert_eq!(query(engine, 1, LIST), (status::OK, 1, std::vec![class]));
+            }
+            for engine in [0x26, 0x2b, 0x2c, 0x2d, 0x2e] {
+                assert_eq!(query(engine, 0, 0).0, status::INVALID_POINTER);
+            }
+            let g = crate::ga10x::get(gpu).unwrap();
+            g.mem.sec2_class = true;
+            g.mem.info.engine_caps[1] |= 1 << (0x26 - 32) | 0xf << (0x2b - 32);
+            assert_eq!(query(0x26, 2, LIST), (status::OK, 2, std::vec![0xb6b9, 0x95a1]));
+            for engine in 0x2b..=0x2e {
+                assert_eq!(query(engine, 1, LIST), (status::OK, 1, std::vec![0xc9d1]));
             }
             let sw = [0x9072, 0x9074, 0xc076, 0x40, 0x7d, 0x5080];
             assert_eq!(query(34, 0, 0), (status::OK, 6, std::vec![]));

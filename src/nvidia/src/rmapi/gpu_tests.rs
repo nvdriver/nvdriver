@@ -4718,6 +4718,8 @@ fn tu102_class_queries_match_advertised_quadro_engines() {
     assert!(!gpu.tu102_class_engine(1, seen));
     let other = GpuFacts::new(0x1640_00a1, 0x1e87_10de, 0, 0xa1);
     assert!(!other.tu102_class_engine(1, seen));
+    let other_board = GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0, 0xa1);
+    assert!(!other_board.tu102_class_engine(1, seen));
 }
 
 /// Stock 580.178.04 `_nv057795rm`, its list functions executed offline on a GM107 and a GP102
