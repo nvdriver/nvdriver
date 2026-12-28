@@ -82,6 +82,10 @@ pub fn matches_profile_filter(
         .any(|g| g.id == prof.id && matches_gpu_filter(g, Some(target)))
 }
 
+fn triggers_vf_rollback(event: &FaultEvent) -> bool {
+    matches!(event.kind, FaultKind::SmFault { .. } | FaultKind::HbmEccXid { .. })
+}
+
 /// Injectable system/hardware backend so every calibration & ratchet path is 100% unit-testable.
 pub trait TuneBackend {
     fn discover_gpus(&self) -> Vec<DiscoveredGpu>;
@@ -108,8 +112,7 @@ pub trait TuneBackend {
         let events = self.drain_kmsg_events();
         let devices = self.discover_gpus();
         let found = events.iter().any(|ev| {
-            matches!(ev.kind, FaultKind::SmFault { .. } | FaultKind::HbmEccXid { .. })
-                && resolve_fault_gpu(&devices, ev) == Some(gpu)
+            triggers_vf_rollback(ev) && resolve_fault_gpu(&devices, ev) == Some(gpu)
         });
         self.requeue_kmsg_events(events);
         found
@@ -1569,17 +1572,13 @@ pub fn reset_profiles<B: TuneBackend>(
     filter: Option<&str>,
 ) -> io::Result<usize> {
     let discovered = backend.discover_gpus();
+    let mut vf_error = None;
     for gpu in &discovered {
         if gpu.family == GpuFamily::Tu102 && matches_gpu_filter(gpu, filter) {
-            turing::manage(backend, store, state_path, gpu, VfAction::Reset)?;
+            if let Err(e) = turing::manage(backend, store, state_path, gpu, VfAction::Reset) {
+                vf_error.get_or_insert(e);
+            }
         }
-    }
-    if state_path.is_some()
-        && store.profiles.values().any(|p| {
-            p.vf.is_some() && matches_profile_filter(p, &discovered, filter)
-        })
-    {
-        return Err(io::Error::other("VF reset incomplete: stock not verified"));
     }
     let mut removed_bdfs: Vec<PendingReset> = Vec::new();
     let mut reset_gpu_ids: Vec<String> = Vec::new();
@@ -1596,7 +1595,7 @@ pub fn reset_profiles<B: TuneBackend>(
     let before = store.profiles.len();
     if let Some(target) = filter {
         store.profiles.retain(|id, p| {
-            let matches = matches_profile_filter(p, &discovered, Some(target));
+            let matches = p.vf.is_none() && matches_profile_filter(p, &discovered, Some(target));
             if matches {
                 push_reset_id(id);
                 // Canonicalize historical BDFs BEFORE checking successor occupancy so a
@@ -1639,7 +1638,7 @@ pub fn reset_profiles<B: TuneBackend>(
         for g in &discovered {
             push_unique(g.family, &g.bdf, Some(g.id.as_str()));
         }
-        store.profiles.clear();
+        store.profiles.retain(|_, p| p.vf.is_some());
     }
     let cleared = before.saturating_sub(store.profiles.len());
 
@@ -1758,6 +1757,16 @@ pub fn reset_profiles<B: TuneBackend>(
         }
     }
 
+    if let Some(e) = vf_error {
+        return Err(e);
+    }
+    if state_path.is_some()
+        && store.profiles.values().any(|p| {
+            p.vf.is_some() && matches_profile_filter(p, &discovered, filter)
+        })
+    {
+        return Err(io::Error::other("VF reset incomplete: stock not verified"));
+    }
     Ok(cleared)
 }
 
@@ -2583,10 +2592,7 @@ fn handle_fault_event_detailed_bound<B: TuneBackend>(
         return Ok(FaultApplyOutcome::Unchanged);
     }
     if gpu.family == GpuFamily::Tu102 {
-        if !matches!(
-            event.kind,
-            FaultKind::SmFault { .. } | FaultKind::HbmEccXid { .. }
-        ) {
+        if !triggers_vf_rollback(event) {
             return Ok(FaultApplyOutcome::Unchanged);
         }
         return turing::manage(backend, store, state_path, gpu, VfAction::Fault).map(|changed| {
@@ -2959,6 +2965,8 @@ mod tests {
         fail_memory: Cell<bool>,
         external_memory: Cell<bool>,
         fault_on_settle: Cell<bool>,
+        faulted: Cell<bool>,
+        half_memory_probed: Cell<bool>,
         no_gain: Cell<bool>,
         unsupported: Cell<bool>,
     }
@@ -2993,6 +3001,7 @@ mod tests {
 
     struct MockBackend {
         vf: Rc<MockVf>,
+        other_vf: Rc<MockVf>,
         blocked_vf: Option<String>,
         limits: [u16; 2],
         gpus: Vec<DiscoveredGpu>,
@@ -3032,6 +3041,7 @@ mod tests {
             max_good_gpc.insert(bdf.to_string(), max_gpc);
             Self {
                 vf: Rc::default(),
+                other_vf: Rc::default(),
                 blocked_vf: None,
                 limits: [0; 2],
                 gpus: vec![DiscoveredGpu {
@@ -3068,8 +3078,13 @@ mod tests {
         fn watching(&self) -> bool {
             self.blocked_vf.is_some()
         }
+        fn settle_vf(&self, _gpu: &DiscoveredGpu) {
+            if self.vf.fault_on_settle.get() && self.vf.half_memory_probed.get() {
+                self.vf.faulted.set(true);
+            }
+        }
         fn vf_fault(&mut self, _gpu: &DiscoveredGpu) -> bool {
-            self.vf.fault_on_settle.get()
+            self.vf.faulted.get()
         }
         fn vf_limits(&self) -> [u16; 2] {
             self.limits
@@ -3079,7 +3094,12 @@ mod tests {
             if self.blocked_vf.as_ref() == Some(&gpu.id) {
                 return None;
             }
-            Some(Box::new(self.vf.clone()))
+            let vf = if gpu.id == self.gpus[0].id {
+                &self.vf
+            } else {
+                &self.other_vf
+            };
+            Some(Box::new(vf.clone()))
         }
         fn probe_vf(
             &mut self,
@@ -3089,6 +3109,9 @@ mod tests {
         ) -> ProbeOutcome {
             let i = usize::from(domain == ClockDomain::Hbm);
             let delta = self.vf.live.get()[i];
+            if i == 1 && delta == 50 {
+                self.vf.half_memory_probed.set(true);
+            }
             if delta > 0 && self.yield_on_hbm {
                 return ProbeOutcome::YieldedBusy;
             }
@@ -3355,6 +3378,7 @@ mod tests {
             profile.status = ProfileStatus::Calibrated;
             s.profiles.insert(other.id.clone(), profile);
             b.gpus.push(other);
+            b.other_vf.live.set(b.vf.live.get());
             b.blocked_vf = Some(id.to_owned());
             b.kmsg = b.gpus.iter().map(|g| FaultEvent {
                 bdf: Some(g.bdf.clone()),
@@ -3367,8 +3391,24 @@ mod tests {
             process_retry_events(b, s, Some(path), &mut queue, &mut false, None);
             assert!(s.profiles[id].vf.as_ref().unwrap().pending);
             assert!(s.profiles[&b.gpus[1].id].vf.is_none());
-            assert_eq!(b.vf.live.get(), [0, 0]);
+            assert_eq!(b.vf.live.get(), [40, 100]);
+            assert_eq!(b.other_vf.live.get(), [0, 0]);
             calibrate_gpus(b, s, Some(path), None, false).unwrap();
+        });
+    }
+
+    #[test]
+    fn tu102_restart_preserves_unconfirmed_memory_intent() {
+        with_tu102(|b, s, path, id| {
+            calibrate_gpus(b, s, Some(path), None, false).unwrap();
+            let vf = s.profiles.get_mut(id).unwrap().vf.as_mut().unwrap();
+            vf.pending = true;
+            vf.uncertain = Some(1);
+            s.save_atomic(path).unwrap();
+            *s = ProfileStore::load(path).unwrap();
+            assert!(reconcile_and_apply(b, s, Some(path)).is_err());
+            assert_eq!(b.vf.live.get(), [0, 100]);
+            assert!(s.profiles[id].vf.as_ref().unwrap().pending);
         });
     }
 
@@ -3387,10 +3427,24 @@ mod tests {
     }
 
     #[test]
+    fn tu102_no_core_gain_still_requires_half_memory_probe() {
+        with_tu102(|b, s, path, _| {
+            b.vf.no_gain.set(true);
+            b.yield_on_hbm = true;
+            calibrate_gpus(b, s, Some(path), None, false).unwrap();
+            assert!(b.vf.half_memory_probed.get());
+            assert_eq!(b.vf.writes.get(), 4);
+            assert_eq!(b.vf.live.get(), [0, 0]);
+        });
+    }
+
+    #[test]
     fn tu102_fault_before_commit_blocks_calibration() {
         with_tu102(|b, s, path, id| {
             b.vf.fault_on_settle.set(true);
             assert!(calibrate_gpus(b, s, Some(path), None, false).is_err());
+            assert!(b.vf.faulted.get());
+            assert_eq!(b.vf.writes.get(), 4);
             assert_eq!(b.vf.live.get(), [0, 0]);
             assert_eq!(ProfileStore::load(path).unwrap().profiles[id].status, ProfileStatus::Failed);
         });

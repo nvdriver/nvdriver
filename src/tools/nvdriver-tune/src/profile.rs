@@ -156,6 +156,8 @@ pub struct VfProfile {
     pub vbios: String,
     pub mhz: [u16; 2],
     pub pending: bool,
+    /// A journaled setter whose invocation is unconfirmed after restart.
+    pub uncertain: Option<usize>,
 }
 
 impl GpuProfile {
@@ -923,7 +925,7 @@ impl ProfileStore {
             match key {
                 "tu102_vf_mhz" => {
                     let fields: Vec<_> = val.split_whitespace().collect();
-                    let [vbios, core, memory, pending] = fields.as_slice() else {
+                    let [vbios, core, memory, pending, extra @ ..] = fields.as_slice() else {
                         return Err(parse_err(line_no, "invalid TU102 VF record"));
                     };
                     if prof.vf.is_some()
@@ -939,6 +941,12 @@ impl ProfileStore {
                         vbios: vbios.to_string(),
                         mhz: [mhz(core)?, mhz(memory)?],
                         pending: parse_bool_field(pending, line_no, key)?,
+                        uncertain: match extra {
+                            [] => None,
+                            ["core"] => Some(0),
+                            ["memory"] => Some(1),
+                            _ => return Err(parse_err(line_no, "invalid VF intent")),
+                        },
                     });
                 }
                 "family" => {
@@ -1103,6 +1111,7 @@ impl ProfileStore {
                 prof.family != GpuFamily::Tu102
                     || prof.pci_device != 0x1e30
                     || vf.mhz == [0, 0]
+                    || vf.uncertain.is_some_and(|i| !vf.pending || vf.mhz[i] == 0)
                     || prof.uuid.is_none()
                     || (!vf.pending && prof.status != ProfileStatus::Calibrated)
             }) || (prof.family == GpuFamily::Tu102
@@ -1222,8 +1231,12 @@ impl ProfileStore {
             out.push_str(&format!("status = {}\n", status.as_str()));
             if let Some(vf) = &p.vf {
                 out.push_str(&format!(
-                    "tu102_vf_mhz = {} {} {} {}\n",
-                    vf.vbios, vf.mhz[0], vf.mhz[1], vf.pending
+                    "tu102_vf_mhz = {} {} {} {}{}\n",
+                    vf.vbios,
+                    vf.mhz[0],
+                    vf.mhz[1],
+                    vf.pending,
+                    vf.uncertain.map_or("", |i| [" core", " memory"][i])
                 ));
             }
             out.push_str(&format!("hbm_ndiv = {}\n", p.hbm_ndiv));

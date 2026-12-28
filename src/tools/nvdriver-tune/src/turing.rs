@@ -138,7 +138,7 @@ fn measure<B: TuneBackend>(
 }
 
 fn raise<B: TuneBackend>(
-    backend: &B,
+    backend: &mut B,
     gpu: &DiscoveredGpu,
     dev: &dyn VfControl,
     target: [u16; 2],
@@ -164,31 +164,27 @@ fn raise<B: TuneBackend>(
         // Journal only the next setter and previously attempted domains.
         let mut intent = *attempted;
         intent[i] = value;
-        persist(
-            store,
-            path,
-            gpu,
-            Some(VfProfile {
+        let journal = |mhz, uncertain| {
+            (mhz != STOCK).then(|| VfProfile {
                 vbios: dev.vbios().to_owned(),
-                mhz: intent,
+                mhz,
                 pending: true,
-            }),
-            ProfileStatus::Failed,
-        )?;
+                uncertain,
+            })
+        };
+        persist(store, path, gpu, journal(intent, Some(i)), ProfileStatus::Failed)?;
         let live = readback(dev, i);
-        if !matches!(live, Ok(0)) {
-            // Withdraw the unattempted domain before any rollback can fail.
-            let previous = (*attempted != STOCK).then(|| VfProfile {
-                vbios: dev.vbios().to_owned(),
-                mhz: *attempted,
-                pending: true,
-            });
-            persist(store, path, gpu, previous, ProfileStatus::Failed)?;
+        let fault = backend.vf_fault(gpu);
+        if fault || !matches!(live, Ok(0)) || !idle(backend, gpu) {
+            persist(store, path, gpu, journal(*attempted, None), ProfileStatus::Failed)?;
             live?;
-            return Err(io::Error::other("VF offset changed before setter"));
+            return Err(io::Error::other("GPU, fault state or VF offset changed before setter"));
         }
         *attempted = intent;
-        set_verified(dev, i, value)?;
+        let result = set_verified(dev, i, value);
+        // Even a failed setter can have changed the hardware.
+        persist(store, path, gpu, journal(intent, None), ProfileStatus::Failed)?;
+        result?;
     }
     check_pair(dev, target)
 }
@@ -210,6 +206,7 @@ fn verify_pair<B: TuneBackend>(
     baseline: &[(u32, f32); 2],
 ) -> io::Result<Option<f32>> {
     let mut score = 0.0;
+    let mut improved = true;
     for (i, domain) in DOMAINS.into_iter().enumerate() {
         if target[i] == 0 {
             continue;
@@ -218,12 +215,13 @@ fn verify_pair<B: TuneBackend>(
             return Ok(None);
         };
         if peak <= baseline[i].0 || metric <= baseline[i].1 {
-            return Ok(Some(0.0));
+            improved = false;
+        } else {
+            score += metric / baseline[i].1 - 1.0;
         }
-        score += metric / baseline[i].1 - 1.0;
     }
     check_pair(dev, target)?;
-    Ok(idle(backend, gpu).then_some(score))
+    Ok(idle(backend, gpu).then_some(if improved { score } else { 0.0 }))
 }
 
 pub(crate) fn manage<B: TuneBackend>(
@@ -234,20 +232,10 @@ pub(crate) fn manage<B: TuneBackend>(
     action: VfAction,
 ) -> io::Result<bool> {
     match manage_board(backend, store, path, gpu, action) {
-        Err(e) if backend.watching() && action != VfAction::Reset => {
+        Err(e)
+            if backend.watching() && matches!(action, VfAction::Apply | VfAction::Calibrate { .. }) =>
+        {
             eprintln!("nvdriver-tune: {} VF recovery deferred: {e}", gpu.bdf);
-            if action == VfAction::Fault {
-                // A failed journal write still needs the original event.
-                if !store
-                    .profiles
-                    .get(&gpu.id)
-                    .and_then(|p| p.vf.as_ref())
-                    .is_some_and(|v| v.pending)
-                {
-                    return Err(e);
-                }
-                return Ok(true);
-            }
             Ok(false)
         }
         result => result,
@@ -270,7 +258,7 @@ fn manage_board<B: TuneBackend>(
     };
     let cleanup = matches!(action, VfAction::Reset | VfAction::Fault);
     if cleanup {
-        if let Some(mut pending) = profile.vf.clone().filter(|v| !v.pending) {
+        if let Some(mut pending) = profile.vf.clone() {
             pending.pending = true;
             persist(store, path, gpu, Some(pending), ProfileStatus::Failed)?;
         }
@@ -376,7 +364,22 @@ fn manage_board<B: TuneBackend>(
                     ProfileStatus::Failed,
                 )?;
             }
-            restore(dev, vf.mhz)?;
+            if recovering && !cleanup {
+                // A previous rename may have failed directory sync.
+                store.save_atomic(path)?;
+            }
+            let mut owned = vf.mhz;
+            if let Some(i) = vf.uncertain {
+                owned[i] = 0;
+            }
+            restore(dev, owned)?;
+            if let Some(i) = vf.uncertain {
+                if readback(dev, i)? != 0 {
+                    return Err(io::Error::other(
+                        "unconfirmed VF setter requires manual reset",
+                    ));
+                }
+            }
             let status = if cleanup || recovering {
                 ProfileStatus::Demoted
             } else {
@@ -434,6 +437,7 @@ fn manage_board<B: TuneBackend>(
             vbios: dev.vbios().to_owned(),
             mhz,
             pending,
+            uncertain: None,
         })
     };
     if calibrating && check_pair(dev, STOCK).is_err() {

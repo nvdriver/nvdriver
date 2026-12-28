@@ -665,11 +665,11 @@ impl VfDevice {
         // SAFETY: Signatures follow nvml.h's legacy VF API. All symbols and the device
         // remain valid until the owning NvmlApi is dropped.
         unsafe {
-            let uuid = string(lib.load_sym(b"nvmlDeviceGetUUID\0")?)?;
+            let uuid = string(lib.load_sym(c"nvmlDeviceGetUUID")?)?;
             if !uuid.eq_ignore_ascii_case(gpu.uuid.as_deref()?) || uuid.len() != 40 {
                 return None;
             }
-            let vbios = string(lib.load_sym(b"nvmlDeviceGetVbiosVersion\0")?)?;
+            let vbios = string(lib.load_sym(c"nvmlDeviceGetVbiosVersion")?)?;
             if vbios.is_empty() || !vbios.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.') {
                 return None;
             }
@@ -677,16 +677,16 @@ impl VfDevice {
                 dev,
                 vbios,
                 get: [
-                    lib.load_sym(b"nvmlDeviceGetGpcClkVfOffset\0")?,
-                    lib.load_sym(b"nvmlDeviceGetMemClkVfOffset\0")?,
+                    lib.load_sym(c"nvmlDeviceGetGpcClkVfOffset")?,
+                    lib.load_sym(c"nvmlDeviceGetMemClkVfOffset")?,
                 ],
                 set: [
-                    lib.load_sym(b"nvmlDeviceSetGpcClkVfOffset\0")?,
-                    lib.load_sym(b"nvmlDeviceSetMemClkVfOffset\0")?,
+                    lib.load_sym(c"nvmlDeviceSetGpcClkVfOffset")?,
+                    lib.load_sym(c"nvmlDeviceSetMemClkVfOffset")?,
                 ],
                 range: [
-                    lib.load_sym(b"nvmlDeviceGetGpcClkMinMaxVfOffset\0")?,
-                    lib.load_sym(b"nvmlDeviceGetMemClkMinMaxVfOffset\0")?,
+                    lib.load_sym(c"nvmlDeviceGetGpcClkMinMaxVfOffset")?,
+                    lib.load_sym(c"nvmlDeviceGetMemClkMinMaxVfOffset")?,
                 ],
                 _api: api,
             })
