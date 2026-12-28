@@ -639,6 +639,31 @@ fn reassemble_object_from_first<F: FnMut(u64) -> Option<u32>>(
     Some(obj_len)
 }
 
+/// Returns `Some(true)` only if every current block carrying `tag` has valid payload length
+/// and passes `prom.read_block` (so a corrupt newer chunk can never silently fall back to an
+/// older block when proving absence). Returns `None` on PROM read failure.
+fn all_current_tag_blocks_intact<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    tag: &[u8; 3],
+) -> Option<bool> {
+    let mut block = base + BLOCK;
+    while block < base + size {
+        let h = prom.header(block)?;
+        if h.current()
+            && same_bytes(&h.tag, tag)
+            && (h.len == 0
+                || u32::from(h.len) > BLOCK - BLOCK_HEADER
+                || !prom.read_block(block, h.words)?)
+        {
+            return Some(false);
+        }
+        block += BLOCK;
+    }
+    Some(true)
+}
+
 /// Verifies via the JFFS `"ROM"` directory object that `tag` is intentionally absent from this
 /// InfoROM (rather than listed in `"ROM"` with all of its data blocks erased or unreadable).
 #[inline(never)]
@@ -650,6 +675,9 @@ fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
     buf: &mut [u8],
 ) -> bool {
     if same_bytes(tag, b"ROM") {
+        return false;
+    }
+    if all_current_tag_blocks_intact(prom, base, size, b"ROM") != Some(true) {
         return false;
     }
     let Some(Some(first_rom)) = pick_chunk_covering(prom, base, size, b"ROM", 0) else {
@@ -1797,6 +1825,18 @@ mod tests {
         im_v3.bytes[0x4_0004..0x4_0008].copy_from_slice(&3u32.to_le_bytes());
         assert_eq!(
             read_pbl_checked(|addr| im_v3.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+
+        // 9. Older intact ROM (no PBL) + newer corrupt current ROM (lists PBL) -> Error
+        //    (never fall back to the older ROM copy to prove absence).
+        let mut im_corrupt_newer_rom = Image::new(0x4_0000);
+        im_corrupt_newer_rom.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
+        let newer_rom_at = im_corrupt_newer_rom.block(0x02, b"ROM", 0, 2, &rom_with_pbl);
+        im_corrupt_newer_rom.bytes[newer_rom_at + 20] ^= 0xff; // corrupt seq-2 checksum
+        im_corrupt_newer_rom.block(0x02, b"IMG", 0, 1, &img);
+        assert_eq!(
+            read_pbl_checked(|addr| im_corrupt_newer_rom.dword(addr), &mut buf),
             BlockFsObjectRead::Error
         );
     }

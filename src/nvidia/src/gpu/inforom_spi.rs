@@ -590,6 +590,11 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     if dir_walk_complete
         && all_reads_ok
         && !saw_pbl_entry
+        && crate::gpu::vbios_devinit::inforom_directory_lists_tag(
+            &scratch.dir_buf[..dir_sz],
+            b"PBL",
+            true,
+        ) == Ok(false)
         && regs
             .read32((NV_PROM_DATA_BASE + base) as u32)
             .is_ok_and(|w| (w & 0x00ff_ffff) == 0x004d_4f52)
@@ -965,22 +970,39 @@ mod tests {
         assert!(!scratch.pbl.confirmed_absent);
         assert!(!scratch.pbl.is_carve_verified());
 
-        // Valid ROM directory without a PBL entry -> confirmed absent.
+        // Valid 0x40-byte ROM directory without a PBL entry -> confirmed absent.
         let mut dir_no_pbl = MockProm {
             rom: [0xff; 4096],
             fail_at: None,
             flip_sig_on_second_zero: false,
             zero_reads: 0,
         };
-        let mut dir = [0u8; 0x20];
+        let mut dir = [0u8; 0x40];
         dir[0x0e..0x11].copy_from_slice(b"IMG");
         dir[0x11..0x13].copy_from_slice(&0x40u16.to_le_bytes());
         finish_obj(&mut dir, b"ROM", 1, 0);
-        dir_no_pbl.rom[0x100..0x120].copy_from_slice(&dir);
+        dir_no_pbl.rom[0x100..0x140].copy_from_slice(&dir);
         scan_inforom_from_prom_with_scratch(&mut dir_no_pbl, &mut scratch);
         assert!(scratch.info.valid);
         assert!(scratch.pbl.confirmed_absent);
         assert!(scratch.pbl.is_carve_verified());
+
+        // Checksum-valid but truncated 0x20-byte ROM directory -> fail closed (not 0x40/0x70).
+        let mut short_dir_prom = MockProm {
+            rom: [0xff; 4096],
+            fail_at: None,
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        short_dir_prom.rom[0] = 0x55;
+        short_dir_prom.rom[1] = 0xaa;
+        let mut short_dir = [0u8; 0x20];
+        finish_obj(&mut short_dir, b"ROM", 1, 0);
+        short_dir_prom.rom[0x100..0x120].copy_from_slice(&short_dir);
+        scan_inforom_from_prom_with_scratch(&mut short_dir_prom, &mut scratch);
+        assert!(scratch.info.valid);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
 
         // Corrupt ROM directory (bad checksum) inside a live 0x55 0xaa PROM -> fail closed.
         let mut corrupt_dir = MockProm {
@@ -993,7 +1015,7 @@ mod tests {
         corrupt_dir.rom[1] = 0xaa;
         let mut bad_dir = dir;
         bad_dir[7] ^= 0xff;
-        corrupt_dir.rom[0x100..0x120].copy_from_slice(&bad_dir);
+        corrupt_dir.rom[0x100..0x140].copy_from_slice(&bad_dir);
         scan_inforom_from_prom_with_scratch(&mut corrupt_dir, &mut scratch);
         assert!(!scratch.info.valid);
         assert!(!scratch.pbl.confirmed_absent);
@@ -1024,7 +1046,7 @@ mod tests {
             flip_sig_on_second_zero: false,
             zero_reads: 0,
         };
-        obj_read_fail.rom[0x100..0x120].copy_from_slice(&dir);
+        obj_read_fail.rom[0x100..0x140].copy_from_slice(&dir);
         scan_inforom_from_prom_with_scratch(&mut obj_read_fail, &mut scratch);
         assert!(scratch.info.valid);
         assert!(!scratch.pbl.confirmed_absent);
