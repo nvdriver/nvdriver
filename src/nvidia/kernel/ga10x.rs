@@ -1135,8 +1135,7 @@ pub(crate) struct Ga10xGpu {
     hwmon_pwr_policy_idx: u8,
     hwmon_temp_max_mc: i32,
     hwmon_temp_crit_mc: i32,
-    hwmon_volt_rail_mask: u32,
-    hwmon_volt_rail_idx: u8,
+    hwmon_volt_rails: nv_rs_core::gpu::hwmon_telemetry::VoltRailMap,
     hwmon_pwr_rails: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
     hwmon_i2c_state: u8,
     hwmon_i2c_port: u8,
@@ -3510,10 +3509,8 @@ impl Ga10xGpu {
                 |_| {},
             ) {
                 Ok(rsp) => {
-                    if let Some((mask, idx)) = ht::parse_volt_rails_info(rsp) {
-                        self.hwmon_volt_rail_mask = mask;
-                        self.hwmon_volt_rail_idx = idx;
-                        self.hwmon_disc.volt_rail_state = ht::PROBE_READY;
+                    if let Some(rails) = ht::VoltRailMap::from_info(rsp) {
+                        self.record_hwmon_volt_rail(rails);
                     } else {
                         self.hwmon_disc.volt_rail_state = ht::PROBE_UNSUPPORTED;
                     }
@@ -3634,19 +3631,26 @@ impl Ga10xGpu {
         }
     }
 
-    /// Records the primary GPU voltage rail mask and logic rail index discovered from `0x2080_b201`.
-    pub(crate) fn record_hwmon_volt_rail(&mut self, mask: u32, idx: u8) {
-        if mask != 0 && idx < 32 {
-            self.hwmon_volt_rail_mask = mask;
-            self.hwmon_volt_rail_idx = idx;
-            self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
+    /// Keep the confirmed LOGIC rail and its poll mask together when a
+    /// subsequent GET_INFO supplies only a fallback for `in0_input`.
+    pub(crate) fn record_hwmon_volt_rail(&mut self, rails: nv_rs_core::gpu::hwmon_telemetry::VoltRailMap) {
+        if !nv_rs_core::gpu::gv100_pmu_tables::e32_contains(rails.mask, rails.primary)
+            || (self.hwmon_volt_rails.is_logic && !rails.is_logic)
+        {
+            return;
         }
+        self.hwmon_volt_rails = rails;
+        self.hwmon_disc.volt_rail_state = nv_rs_core::gpu::hwmon_telemetry::PROBE_READY;
     }
 
-    /// Returns the discovered primary GPU logic voltage rail index, if known.
-    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+    /// The poll mask and primary index come from the same discovery reply.
+    pub(crate) fn hwmon_volt_rails(&self) -> Option<nv_rs_core::gpu::hwmon_telemetry::VoltRailMap> {
         (self.hwmon_disc.volt_rail_state == nv_rs_core::gpu::hwmon_telemetry::PROBE_READY)
-            .then_some(self.hwmon_volt_rail_idx)
+            .then_some(self.hwmon_volt_rails)
+    }
+
+    pub(crate) fn primary_hwmon_volt_rail(&self) -> Option<u8> {
+        self.hwmon_volt_rails().map(|rails| rails.primary)
     }
 
     /// Records PMGR electrical rail channel indices discovered from `0x2080_a612`.
@@ -4163,19 +4167,16 @@ impl Ga10xGpu {
                 Err(SubdevCtrlErr::Transport) => break 'post_pmgr,
                 Err(_) => {}
             }
-            if self.hwmon_disc.volt_rail_state == ht::PROBE_READY && self.hwmon_volt_rail_mask != 0
-            {
-                let mask = self.hwmon_volt_rail_mask;
-                let idx = self.hwmon_volt_rail_idx;
+            if let Some(rails) = self.hwmon_volt_rails() {
                 match self.scratch_subdev_control_status(
                     ht::CMD_VOLT_RAILS_GET_STATUS,
                     ht::LEN_VOLT_RAILS_GET_STATUS,
                     |buf| {
-                        let _ = ht::encode_volt_rails_status_req(buf, mask);
+                        let _ = ht::encode_volt_rails_status_req(buf, rails.mask);
                     },
                 ) {
                     Ok(rsp) => {
-                        if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(idx)) {
+                        if let Some(mv) = ht::decode_volt_rails_status_mv(rsp, Some(rails.primary)) {
                             s.volt_mv = mv;
                             s.valid_mask |= ht::VALID_VOLT;
                         }

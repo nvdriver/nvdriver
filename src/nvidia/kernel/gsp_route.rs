@@ -5370,8 +5370,8 @@ pub(crate) fn pre_for_file(
                 g.record_hwmon_therm_map(map);
             }
         } else if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
-            if let Some((mask, idx)) = ht::parse_volt_rails_info(params) {
-                g.record_hwmon_volt_rail(mask, idx);
+            if let Some(rails) = ht::VoltRailMap::from_info(params) {
+                g.record_hwmon_volt_rail(rails);
             }
         } else if cmd == ht::CMD_PMGR_PWR_MONITOR_GET_INFO {
             let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(params);
@@ -24394,6 +24394,52 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    #[test]
+    fn hwmon_logic_rail_survives_unlabelled_rediscovery() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let cmd = ht::CMD_VOLT_RAILS_GET_INFO;
+        // Synthetic full-length replies. Discover a fallback, upgrade to LOGIC,
+        // then see only the other rail. A later explicit label still wins.
+        // (reply mask, LOGIC index, expected poll mask and primary)
+        let cases = [
+            (1, None, (1, 0)),
+            (3, Some(1), (3, 1)),
+            (1, None, (3, 1)),
+            (3, Some(0), (3, 0)),
+            (2, None, (3, 0)),
+        ];
+        let replies = cases.map(|(mask, logic, _)| {
+            let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
+            wr(&mut info, 4, mask);
+            if let Some(idx) = logic {
+                info[0x3f + idx * 0x44] = ht::VOLT_RAIL_DOMAIN_LOGIC;
+            }
+            control_reply(cmd, 0, &info)
+        });
+        let rpcs = replies.each_ref().map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        let (gpu, owner, client, subdev) = (0x0007_0a03, 0x7793, 0xc1e0_0f04, 0x2080_0f04);
+        crate::ga10x_gsp::with_test_rm_replies(&rpcs, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (object, parent, class) in [(client, 0, CLASS_ROOT), (subdev, client, 0x2080)] {
+                    assert!(add(Mirror { gpu, owner, client, object, parent, class, ..EMPTY }));
+                }
+                let mut node = Node::new();
+                for (mask, logic, expected) in cases {
+                    let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
+                    let result = control_through_pre(&mut node, (client, owner), subdev, cmd, &mut info, &mut []);
+                    assert_eq!(result, (Some(0), 0));
+                    assert_eq!(rd(&info, 4), mask);
+                    let g = ga10x::get(gpu).unwrap();
+                    let rails = g.hwmon_volt_rails().unwrap();
+                    assert_eq!((rails.mask, rails.primary), expected, "mask {mask}, logic {logic:?}");
+                    assert_eq!(g.primary_hwmon_volt_rail(), Some(expected.1));
+                }
+                drop_client(gpu, client);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), cases.len() as u32);
+        });
     }
 
     /// `ga10x_nvlink=status` with NVLink discovered on a GA102 (580 GSP-RM, no bridge): CAPS is answered without

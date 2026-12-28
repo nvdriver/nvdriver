@@ -909,24 +909,41 @@ pub fn sample_from_rusd(
     s
 }
 
-/// Extracts `(rail_mask, primary_rail_idx)` from a `0x2080_b201` (`VOLT_RAILS_GET_INFO`) reply.
-///
-/// Prefers the first rail whose `voltDomain` (`+0x3f + idx * 0x44`) equals
-/// [`VOLT_RAIL_DOMAIN_LOGIC`], falling back to the lowest set bit in `railMask` (`+0x04`).
-pub fn parse_volt_rails_info(buf: &[u8]) -> Option<(u32, u8)> {
-    if buf.len() < LEN_VOLT_RAILS_GET_INFO {
-        return None;
-    }
-    let mask = rd32(buf, 0x04)?;
-    if mask == 0 {
-        return None;
-    }
-    for idx in 0..32usize {
-        if (mask & (1u32 << idx)) != 0 && buf[0x3f + idx * 0x44] == VOLT_RAIL_DOMAIN_LOGIC {
-            return Some((mask, idx as u8));
+/// Static voltage discovery. The lowest rail may itself be labelled LOGIC,
+/// so its index alone cannot distinguish a confirmed selection from a fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VoltRailMap {
+    pub mask: u32,
+    pub primary: u8,
+    pub is_logic: bool,
+}
+
+impl VoltRailMap {
+    /// Prefer the first selected LOGIC `voltDomain` in a `0x2080_b201` reply.
+    /// Otherwise use the lowest set bit in `railMask`.
+    pub fn from_info(buf: &[u8]) -> Option<Self> {
+        if buf.len() < LEN_VOLT_RAILS_GET_INFO {
+            return None;
         }
+        let mask = rd32(buf, 0x04)?;
+        if mask == 0 {
+            return None;
+        }
+        let logic = (0..32u8).find(|&idx| {
+            super::gv100_pmu_tables::e32_contains(mask, idx)
+                && buf[0x3f + usize::from(idx) * 0x44] == VOLT_RAIL_DOMAIN_LOGIC
+        });
+        Some(Self {
+            mask,
+            primary: logic.unwrap_or_else(|| mask.trailing_zeros() as u8),
+            is_logic: logic.is_some(),
+        })
     }
-    Some((mask, mask.trailing_zeros() as u8))
+}
+
+/// Extracts `(rail_mask, primary_rail_idx)` from one `VOLT_RAILS_GET_INFO` reply.
+pub fn parse_volt_rails_info(buf: &[u8]) -> Option<(u32, u8)> {
+    VoltRailMap::from_info(buf).map(|rails| (rails.mask, rails.primary))
 }
 
 /// Encodes a `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) request for `rail_mask`.
