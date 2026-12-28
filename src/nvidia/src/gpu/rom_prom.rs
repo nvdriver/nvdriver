@@ -5,8 +5,9 @@ use super::{
     registers::RegisterIo,
     rom::{PromSelection, PROM_BASE},
     rom_descriptors::{self, Descriptor, Descriptors},
-    rom_validate::SafetyError,
+    rom_validate::{self, SafetyError},
 };
+use crate::le;
 use nv_rs_abi::NvStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -29,10 +30,14 @@ impl From<SafetyError> for Error {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DescriptorAudit {
     /// Bit `i` is set iff entry `i` passed full 8-bit image checksum validation (`code_type != 3`,
-    /// NPDE bit 2 clear, non-overlapped, `blocks > 0 && blocks == next_blocks`).
+    /// NPDE bit 2 clear, non-overlapped, `blocks > 0 && blocks == next_blocks`), carries an
+    /// accepted expansion-image signature (`55 AA`, `56 4E`, `77 BB`), and its discovery control
+    /// metadata (`relative`, PCI header, `NPDE`, `last`, `extension_offset`) matched the exact
+    /// checksum-verified bytes.
     pub checksummed_mask: u64,
     /// Bit `i` is set iff entry `i`'s PCI header (`PCIR`/`NPDS`/`RGIS`, length >= 0x18) and any
-    /// active `NPDE` extension lie completely within `[offset, offset + next_blocks * 512)`.
+    /// active `NPDE` extension (`length >= 0xa`) lie completely within
+    /// `[offset, offset + next_blocks * 512)`.
     pub metadata_in_extent_mask: u64,
 }
 
@@ -98,19 +103,23 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
     pub fn copy_base(&mut self) -> Result<Option<u32>, Error> {
         Ok(rom_descriptors::signed_base(true, &mut self.accessor())?.ok())
     }
-    fn npde(
-        &mut self,
-        header: u32,
-        blocks: u32,
-        mut last: u8,
-    ) -> Result<(u32, u8, u8, u32, Option<u32>), Error> {
+    fn npde(&mut self, header: u32, blocks: u32, mut last: u8) -> Result<NpdeInfo, Error> {
         let pcir_len = self.read(add(header, 0xa)?, 2)?;
         let extension = add(add(header, pcir_len)?, 0xf)? & !0xf;
         let pcir_end = header.checked_add(pcir_len);
         if self.read(extension, 4)? != 0x4544504e
             || ![0x100, 0x101].contains(&self.read(add(extension, 4)?, 2)?)
         {
-            return Ok((blocks, last, 0, pcir_len, pcir_end));
+            return Ok(NpdeInfo {
+                next_blocks: blocks,
+                last,
+                flags: 0,
+                pcir_len,
+                extension,
+                present: false,
+                length: 0,
+                meta_end: pcir_end,
+            });
         }
         let length = self.read(add(extension, 6)?, 2)?;
         let next = self.read(add(extension, 8)?, 2)?;
@@ -132,7 +141,16 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 .zip(extension.checked_add(length))
                 .map(|(pe, ne)| pe.max(ne))
         };
-        Ok((next, last, flags, pcir_len, meta_end))
+        Ok(NpdeInfo {
+            next_blocks: next,
+            last,
+            flags,
+            pcir_len,
+            extension,
+            present: true,
+            length,
+            meta_end,
+        })
     }
     /// Fresh list only. Caller must implement existing-list/GPU921 bypass
     /// before calling. Selected VBIOS168=060195 is false on this binding.
@@ -179,19 +197,24 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
         let mut checksummed_end = 0;
         let mut relative = self.read(add(offset, 0x18)?, 2)?;
         let mut header = add(offset, relative)?;
-        if ![0x52494350, 0x5344504e, 0x53494752].contains(&self.read(header, 4)?) {
+        let mut header_sig = self.read(header, 4)?;
+        if !rom_validate::is_header_signature(header_sig) {
             self.read(add(header, 0x10)?, 2)?;
             return Err(Error::InvalidData(0x26));
         }
         self.read(add(header, 0x10)?, 2)?; // initial image size, even though168=false
         loop {
             let blocks = self.read(add(header, 0x10)?, 2)?;
-            let last = (self.read(add(header, 0x15)?, 1)? >> 7) as u8;
-            let (next_blocks, last, npde_flags, pcir_len, meta_end) =
-                self.npde(header, blocks, last)?;
+            let pcir_last = (self.read(add(header, 0x15)?, 1)? >> 7) as u8;
+            let npde = self.npde(header, blocks, pcir_last)?;
             let code_type = self.read(add(header, 0x14)?, 1)? as u8;
             let mut entry_checksummed = false;
-            if code_type != 3 && npde_flags & 4 == 0 && checksummed_end <= offset {
+            let mut csum_img_sig = 0u32;
+            let mut csum_fallback = 0u32;
+            let mut csum_relative = 0u32;
+            let mut pcir_bytes = [0u8; 22];
+            let mut npde_bytes = [0u8; 12];
+            if code_type != 3 && npde.flags & 4 == 0 && checksummed_end <= offset {
                 let end = add(offset, blocks * 512)?;
                 let mut at = offset;
                 let mut sum = 0u8;
@@ -202,13 +225,24 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                         .wrapping_add((word >> 8) as u8)
                         .wrapping_add((word >> 16) as u8)
                         .wrapping_add((word >> 24) as u8);
+                    if audit.is_some() {
+                        if at == offset {
+                            csum_img_sig = word & 0xffff;
+                        } else if at == offset + 0x14 {
+                            csum_fallback = (word >> 16) & 0xffff;
+                        } else if at == offset + 0x18 {
+                            csum_relative = word & 0xffff;
+                        }
+                        capture_window(at, word, header, &mut pcir_bytes);
+                        capture_window(at, word, npde.extension, &mut npde_bytes);
+                    }
                     at = add(at, 4)?;
                 }
                 if sum != 0 {
                     return Err(Error::InvalidData(0x27));
                 }
                 checksummed_end = end;
-                entry_checksummed = blocks > 0 && blocks == next_blocks;
+                entry_checksummed = blocks > 0 && blocks == npde.next_blocks;
             }
             if result.count == N {
                 return Err(Error::Capacity);
@@ -225,7 +259,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             }
             result.entries[result.count] = Descriptor {
                 relative_offset: offset - base,
-                bytes: next_blocks * 512,
+                bytes: npde.next_blocks * 512,
                 extension_offset: extension,
                 code_type,
             };
@@ -233,37 +267,150 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                 && let Some(a) = audit.as_deref_mut()
             {
                 let bit = 1u64 << result.count;
-                if entry_checksummed {
-                    a.checksummed_mask |= bit;
-                }
-                let img_end = next_blocks
+                let img_end = npde
+                    .next_blocks
                     .checked_mul(512)
                     .and_then(|bytes| offset.checked_add(bytes));
                 let meta_ok = relative >= 0x1a
-                    && pcir_len >= 0x18
+                    && npde.pcir_len >= 0x18
                     && blocks > 0
-                    && next_blocks > 0
+                    && npde.next_blocks > 0
                     && header >= offset
-                    && meta_end.zip(img_end).is_some_and(|(m, e)| m <= e);
+                    && npde.meta_end.zip(img_end).is_some_and(|(m, e)| m <= e);
                 if meta_ok {
                     a.metadata_in_extent_mask |= bit;
                 }
+                if entry_checksummed
+                    && meta_ok
+                    && (offset & 3) == 0
+                    && let Some(end) = img_end
+                    && checksum_bytes_match_metadata(
+                        end,
+                        csum_img_sig,
+                        csum_fallback,
+                        csum_relative,
+                        relative,
+                        header_sig,
+                        blocks,
+                        pcir_last,
+                        code_type,
+                        extension,
+                        &npde,
+                        &pcir_bytes,
+                        &npde_bytes,
+                    )
+                {
+                    a.checksummed_mask |= bit;
+                }
             }
             result.count += 1;
-            if last != 0 {
+            if npde.last != 0 {
                 return Ok(());
             }
-            let next = add(offset, next_blocks * 512)?;
+            let next = add(offset, npde.next_blocks * 512)?;
             if next <= offset {
                 return Err(Error::NonProgressing);
             }
             offset = next;
             relative = self.read(add(offset, 0x18)?, 2)?;
             header = add(offset, relative)?;
-            if ![0x52494350, 0x5344504e, 0x53494752].contains(&self.read(header, 4)?) {
+            header_sig = self.read(header, 4)?;
+            if !rom_validate::is_header_signature(header_sig) {
                 return Err(Error::InvalidData(0x26));
             }
         }
+    }
+}
+struct NpdeInfo {
+    next_blocks: u32,
+    last: u8,
+    flags: u8,
+    pcir_len: u32,
+    extension: u32,
+    present: bool,
+    length: u32,
+    meta_end: Option<u32>,
+}
+fn capture_window(at: u32, word: u32, base: u32, dst: &mut [u8]) {
+    let Some(end) = base.checked_add(dst.len() as u32) else {
+        return;
+    };
+    if at + 4 <= base || at >= end {
+        return;
+    }
+    let mut b = 0u32;
+    while b < 4 {
+        let pos = at + b;
+        if pos >= base && pos < end {
+            dst[(pos - base) as usize] = (word >> (b * 8)) as u8;
+        }
+        b += 1;
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn checksum_bytes_match_metadata(
+    end: u32,
+    csum_img_sig: u32,
+    csum_fallback: u32,
+    csum_relative: u32,
+    relative: u32,
+    header_sig: u32,
+    blocks: u32,
+    pcir_last: u8,
+    code_type: u8,
+    extension: u32,
+    npde: &NpdeInfo,
+    pcir_bytes: &[u8; 22],
+    npde_bytes: &[u8; 12],
+) -> bool {
+    if !rom_validate::is_image_signature(csum_img_sig)
+        || csum_relative != relative
+        || le::idx::u32(pcir_bytes, 0) != header_sig
+        || u32::from(le::idx::u16(pcir_bytes, 0x0a)) != npde.pcir_len
+        || u32::from(le::idx::u16(pcir_bytes, 0x10)) != blocks
+        || pcir_bytes[0x14] != code_type
+        || (pcir_bytes[0x15] >> 7) != pcir_last
+    {
+        return false;
+    }
+    let ext_default = relative.wrapping_add(npde.pcir_len);
+    let ext_ok = if code_type == 0x70 {
+        extension == ext_default || extension == csum_fallback
+    } else {
+        extension == ext_default
+    };
+    if !ext_ok {
+        return false;
+    }
+    let csum_has_npde = npde.extension.checked_add(6).is_some_and(|e| e <= end)
+        && le::idx::u32(npde_bytes, 0) == 0x4544_504e
+        && [0x100, 0x101].contains(&u32::from(le::idx::u16(npde_bytes, 4)));
+    if npde.present {
+        let len_ok = npde.length >= 0xa
+            && npde
+                .extension
+                .checked_add(npde.length)
+                .is_some_and(|e| e <= end)
+            && u32::from(le::idx::u16(npde_bytes, 6)) == npde.length
+            && u32::from(le::idx::u16(npde_bytes, 8)) == npde.next_blocks;
+        let last_flags_ok = if npde.length < 0xb {
+            let expected_last = if npde.next_blocks < blocks {
+                0
+            } else {
+                pcir_last
+            };
+            npde.last == expected_last && npde.flags == 0
+        } else {
+            (npde_bytes[0x0a] >> 7) == npde.last
+                && if npde.length == 0xb {
+                    npde.flags == 0
+                } else {
+                    npde_bytes[0x0b] == npde.flags
+                }
+        };
+        csum_has_npde && len_ok && last_flags_ok
+    } else {
+        !csum_has_npde
     }
 }
 fn add(a: u32, b: u32) -> Result<u32, Error> {
@@ -423,5 +570,106 @@ mod tests {
         assert_eq!(reader.read(0x3fffe, 4), Err(Error::Bounds));
         assert_eq!(reader.read(0x40000, 1), Err(Error::Bounds));
         assert_eq!(io.reads, [0x3fffc]);
+    }
+
+    #[test]
+    fn descriptor_audit_rejects_transient_terminal_bit_and_bad_secondary_signature() {
+        struct SliceIo {
+            rom: Vec<u8>,
+            glitch_off: Option<u32>,
+            glitch_or: u32,
+            glitched: bool,
+        }
+        impl RegisterIo for SliceIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let rel = (offset - PROM_BASE) as usize;
+                let mut w = if rel + 4 <= self.rom.len() {
+                    u32::from_le_bytes([
+                        self.rom[rel],
+                        self.rom[rel + 1],
+                        self.rom[rel + 2],
+                        self.rom[rel + 3],
+                    ])
+                } else {
+                    u32::MAX
+                };
+                if self.glitch_off == Some(rel as u32) && !self.glitched {
+                    self.glitched = true;
+                    w |= self.glitch_or;
+                }
+                Ok(w)
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("no writes")
+            }
+        }
+        let make_two_img = |sig1: [u8; 2]| -> Vec<u8> {
+            let mut rom = std::vec![0u8; 0x1000];
+            for (at, sig, last) in [(0usize, [0x55, 0xaa], 0u8), (0x800usize, sig1, 0x80u8)] {
+                rom[at..at + 2].copy_from_slice(&sig);
+                rom[at + 0x18..at + 0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+                let h = at + 0x40;
+                rom[h..h + 4].copy_from_slice(b"PCIR");
+                rom[h + 0x0a..h + 0x0c].copy_from_slice(&0x18u16.to_le_bytes());
+                rom[h + 0x10..h + 0x12].copy_from_slice(&4u16.to_le_bytes());
+                rom[h + 0x14] = 0x00;
+                rom[h + 0x15] = last;
+                let sum = rom[at..at + 0x7ff]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                rom[at + 0x7ff] = 0u8.wrapping_sub(sum);
+            }
+            rom
+        };
+
+        // 1. Clean 2-image chain with accepted signatures passes both audit masks.
+        let mut clean_io = SliceIo {
+            rom: make_two_img([0x55, 0xaa]),
+            glitch_off: None,
+            glitch_or: 0,
+            glitched: false,
+        };
+        let mut desc = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit = DescriptorAudit::default();
+        Reader::new(gm107(), &mut clean_io)
+            .descriptors_into_with_audit(&mut desc, Some(&mut audit))
+            .unwrap();
+        assert_eq!(desc.count, 2);
+        assert!(audit.entry_checksummed(0) && audit.metadata_in_extent(0));
+        assert!(audit.entry_checksummed(1) && audit.metadata_in_extent(1));
+
+        // 2. Transient terminal bit on ONLY the first discovery read at 0x54 (`header + 0x15`
+        //    is byte 1 of dword 0x54) truncates discovery to 1 image, but mismatches the
+        //    checksum-pass bytes so entry 0 fails audit.entry_checksummed(0).
+        let mut glitch_io = SliceIo {
+            rom: make_two_img([0x55, 0xaa]),
+            glitch_off: Some(0x54),
+            glitch_or: 0x0000_8000,
+            glitched: false,
+        };
+        let mut desc2 = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit2 = DescriptorAudit::default();
+        Reader::new(gm107(), &mut glitch_io)
+            .descriptors_into_with_audit(&mut desc2, Some(&mut audit2))
+            .unwrap();
+        assert_eq!(desc2.count, 1);
+        assert!(!audit2.entry_checksummed(0));
+
+        // 3. Invalid secondary image signature (`0x1234`) with valid PCIR and valid checksum
+        //    is still accepted by stock discovery (`count == 2`) but refused by audit.
+        let mut bad_sig_io = SliceIo {
+            rom: make_two_img([0x34, 0x12]),
+            glitch_off: None,
+            glitch_or: 0,
+            glitched: false,
+        };
+        let mut desc3 = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit3 = DescriptorAudit::default();
+        Reader::new(gm107(), &mut bad_sig_io)
+            .descriptors_into_with_audit(&mut desc3, Some(&mut audit3))
+            .unwrap();
+        assert_eq!(desc3.count, 2);
+        assert!(audit3.entry_checksummed(0));
+        assert!(!audit3.entry_checksummed(1));
     }
 }

@@ -400,14 +400,15 @@ pub(super) enum PascalRiLocate {
     /// A `0x70` `"ISBN"`/`"RI"` InfoROM partition was located.
     Found(nv_rs_core::gpu::inforom_locate::Location),
     /// The GPU passed `admits_mount` before and after the walk, every descriptor in the
-    /// zero-based PCI Expansion ROM / `NPDE` chain had nonzero 512-byte-aligned non-overlapping
-    /// in-bounds extents, in-extent PCI/NPDE metadata, and verified full 8-bit checksums, and
-    /// two full `locate` passes plus direct `"ISBN"` + partition-tag reads confirmed no `'R' 'I'`
-    /// InfoROM partition exists.
+    /// zero-based PCI Expansion ROM / `NPDE` chain had an accepted image signature, nonzero
+    /// 512-byte-aligned non-overlapping in-bounds extents, in-extent PCI/NPDE metadata bound to
+    /// verified full 8-bit checksums, and two full `locate` passes plus direct `"ISBN"` +
+    /// partition-tag reads confirmed no `'R' 'I'` InfoROM partition exists.
     ConfirmedAbsent,
-    /// Non-Pascal, lost/faulted GPU identity, unreadable/unmapped PROM, bad or skipped image
-    /// checksum, out-of-extent PCI/NPDE metadata, zero-length/malformed descriptor chain,
-    /// non-zero-based `NVGI` view, failed DCB gate (when requested), or unstable `0x70` record.
+    /// Non-Pascal, lost/faulted GPU identity, unreadable/unmapped PROM, invalid secondary image
+    /// signature, bad/skipped checksum or discovery-vs-checksum metadata mismatch, out-of-extent
+    /// PCI/NPDE metadata, zero-length/malformed descriptor chain, non-zero-based `NVGI` view,
+    /// failed DCB gate (when requested), or unstable `0x70` record.
     Refused,
 }
 

@@ -5141,11 +5141,14 @@ unsafe fn apply_live_inforom_retired_pages(
         }
     }
     // The first list with pages stays in force until the GPU is removed; one without pages gives way
-    // only to another list, not to a failed read (stock divergence SD-111).
+    // only to another list, not to a failed read (stock divergence SD-111). If the retained list
+    // was installed via fallback (`carve_unverified`) and a later clean scan verifies the exact
+    // same exclusions, clear `carve_unverified` without dropping or modifying retired pages.
     if node.gpus.pbl_status(gpu_id) == nv_rs_abi::NvStatus::OK
         && (node.gpus.pbl_entries(gpu_id).is_some()
             || scratch.pbl.status != nv_rs_abi::NvStatus::OK)
     {
+        node.gpus.revalidate_pbl_carve(gpu_id, &scratch.pbl);
         return Ok(());
     }
     let count = scratch
@@ -9026,6 +9029,11 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         put_pci_img(&mut uefi_code3_rom, 0x800, 4, 0x03, true); // EFI image: checksum skipped
         assert!(!run_scan(node, &uefi_code3_rom));
 
+        let mut bad_sig2_rom = gp106_rom.clone();
+        bad_sig2_rom[0x800..0x802].copy_from_slice(&[0x34, 0x12]);
+        finish_img_checksum(&mut bad_sig2_rom, 0x800, 0x800);
+        assert!(!run_scan(node, &bad_sig2_rom));
+
         // 9b3. GPU loss (`NV_PMC_BOOT_0` -> all-ones) or unmapped PROM AFTER `locate_pascal_ri_inforom`
         //      succeeded still fails closed in `apply_live_inforom_retired_pages`.
         fixture_prom_set(gp106_rom.as_ptr(), gp106_rom.len());
@@ -9095,6 +9103,52 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         assert!(!run_scan(node, &fallback_jffs));
         assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
+        assert!(
+            node.classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_id, 0x0012_3400u64 << 12))
+        );
+
+        // 9b5. Same-registration reactivation after fallback: a clean scan with a DIFFERENT
+        //      retired-page list keeps `carve_unverified == true` (never treats a different list
+        //      as equivalent), while a clean scan verifying the EXACT SAME exclusions clears
+        //      `carve_unverified` and restores PMU I2C carve eligibility without dropping pages.
+        let mut clean_diff_jffs = std::vec![0xffu8; 0x4_2000];
+        clean_diff_jffs[..gp106_rom.len()].copy_from_slice(&gp106_rom);
+        clean_diff_jffs[area..area + 4].copy_from_slice(b"JFFS");
+        clean_diff_jffs[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
+        clean_diff_jffs[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+        let mut diff_pbl = fb_pbl;
+        diff_pbl[11..15].copy_from_slice(&0x0012_3500u32.to_le_bytes());
+        diff_pbl[171..175].copy_from_slice(&((1u32 << 29) | 0x0012_3500u32).to_le_bytes());
+        for (idx, chunk) in diff_pbl.chunks(112).enumerate() {
+            let at = area + (idx + 1) * 0x80;
+            clean_diff_jffs[at..at + 0x80].fill(0);
+            clean_diff_jffs[at] = 0x02;
+            clean_diff_jffs[at + 1..at + 4].copy_from_slice(b"PBL");
+            clean_diff_jffs[at + 4..at + 6].copy_from_slice(&((idx * 112) as u16).to_le_bytes());
+            clean_diff_jffs[at + 6] = chunk.len() as u8;
+            clean_diff_jffs[at + 7] = 1;
+            clean_diff_jffs[at + 16..at + 16 + chunk.len()].copy_from_slice(chunk);
+            let sum = clean_diff_jffs[at..at + 0x80]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            clean_diff_jffs[at + 8] = 0u8.wrapping_sub(sum);
+        }
+        assert!(!run_scan(node, &clean_diff_jffs));
+        assert!(!node.gpus.pbl_carve_verified(gpu_id));
+        assert!(
+            node.classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_id, 0x0012_3400u64 << 12))
+        );
+
+        let mut clean_same_jffs = fallback_jffs.clone();
+        clean_same_jffs[bad_seq2..bad_seq2 + 0x80].fill(0xff); // remove corrupt seq-2 block
+        assert!(run_scan(node, &clean_same_jffs));
+        assert!(node.gpus.pbl_carve_verified(gpu_id));
         assert!(
             node.classes
                 .memory

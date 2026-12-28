@@ -1510,6 +1510,21 @@ impl PblEntries {
         (!self.carve_unverified && self.status.0 == NvStatus::OK.0)
             || (self.status.0 == Self::NOT_READ.0 && self.count == 0 && self.confirmed_absent)
     }
+    /// True when `self` and `other` hold the exact same retired-page arrays (`count`,
+    /// `ecc_on[..count]`, and `ecc_off[..count]`), using an indexed loop to avoid `memcmp`.
+    pub fn same_retired_pages(&self, other: &Self) -> bool {
+        if self.count != other.count || self.count > INFOROM_PBL_MAX_ENTRIES {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < self.count {
+            if self.ecc_on[i] != other.ecc_on[i] || self.ecc_off[i] != other.ecc_off[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
 }
 
 impl Default for PblEntries {
