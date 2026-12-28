@@ -4110,9 +4110,53 @@ fn startup_and_voltage_only_rollback_require_four_safe_clocks() {
 }
 
 #[test]
+fn split_rail_limits_startup_and_rollback_clocks() {
+    // PWM rounds to 700 mV. GPC limits are 154 there, 149 at 695 mV and 148 at the rollback floor.
+    for ndiv in [149, 154] {
+        runtime_case(695_000, |io| {
+            io.registers.set_boot_clocks();
+            assert_eq!(io.registers.rail_uv(), 700_000);
+            io.registers.clocks.insert(GPC_REQUEST, ndiv << 4);
+            let (_, raised, _) = start_up_to(io, 800_000);
+            assert!(!raised && io.set_rpcs.is_empty());
+            assert!(io.registers.retained_gv100_pmu_volt().is_none());
+
+            io.registers.retain_gv100_pmu_volt(gpu::PendingPmuVoltRestore {
+                cur_uv: 800_000,
+                target_uv: 700_000,
+            });
+            teardown_gv100_p0_and_volt(io, None, None, false, None, true);
+            assert!(io.registers.retained_gv100_pmu_volt().is_some());
+            assert!(io.set_rpcs.is_empty());
+
+            let saved = gv100_p0_boost::snapshot_gv100_p0_baseline(&mut io.registers).unwrap();
+            teardown_gv100_p0_and_volt(io, Some(&saved), None, false, None, true);
+            assert_eq!(io.registers.gpc_ndiv(), ndiv.min(149));
+            assert_eq!(io.registers.retained_gv100_p0(), (ndiv > 149).then_some(saved));
+            assert_eq!(io.registers.retained_gv100_pmu_volt().is_some(), ndiv > 149);
+        });
+    }
+}
+
+#[test]
+fn failed_voltage_only_close_retains_the_original_snapshot() {
+    runtime_case(700_000, |io| {
+        io.registers.set_boot_clocks();
+        let (st, raised, _) = start_up_to(io, 800_000);
+        assert!(raised && !st.touched && st.restore.is_none());
+        io.registers.fail_read = Some(gv100_p0_boost::PMC_BOOT_0);
+        teardown_gv100_p0_and_volt(
+            io, st.baseline.as_ref(), None, false, st.pending_pmu_volt.as_ref(), st.pmu_volt_loaded,
+        );
+        assert_eq!(io.registers.retained_gv100_p0(), st.baseline);
+        assert!(io.registers.retained_gv100_pmu_volt().is_some());
+    });
+}
+
+#[test]
 fn inherited_rollback_uses_the_measured_rail_and_preserves_an_unsafe_baseline() {
     for (live, saved_ndiv, final_ndiv, boot_fault) in
-        [(650_000, 90, 90, false), (825_000, 193, 154, false), (825_000, 193, 193, true)]
+        [(650_000, 90, 90, false), (825_000, 193, 148, false), (825_000, 193, 193, true)]
     {
         runtime_case(live, |io| {
             io.registers.set_boot_clocks();

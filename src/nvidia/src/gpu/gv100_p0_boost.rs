@@ -1724,6 +1724,12 @@ pub fn lower_gv100_p0_clocks_to_baseline<R: RegisterIo, D: FnMut(u32)>(
     (cur, failed)
 }
 
+/// Lowest voltage accepted by the standard GV100 rollback's strict one-step check.
+pub fn pmu_rollback_floor_uv(target_uv: u32) -> u32 {
+    let target = pmu_volt::clamp_safe_volt_uv(target_uv);
+    pmu_volt::clamp_safe_volt_uv(target - (pmu_volt::VOLT_STEP_UV - 1))
+}
+
 fn pmu_rollback_clock_limits(uv: u32) -> [u16; 4] {
     let targets = BoardClockCal::P0_FABRIC.clock_targets(MAX_SAFE_GPC_NDIV, Some(uv));
     targets.map_or([0; 4], |limits| {

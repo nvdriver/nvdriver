@@ -6288,14 +6288,14 @@ fn teardown_gv100_p0_and_volt(
     pending_pmu_volt: Option<&crate::gpu::PendingPmuVoltRestore>,
     pmu_volt_loaded: bool,
 ) {
+    let pending_volt = pending_pmu_volt
+        .copied()
+        .or_else(|| io.registers.retained_gv100_pmu_volt());
     let saved_p0 = io
         .registers
         .retained_gv100_p0()
         .or_else(|| p0_restore.copied())
-        .or_else(|| p0_baseline.copied().filter(|_| p0_touched));
-    let pending_volt = pending_pmu_volt
-        .copied()
-        .or_else(|| io.registers.retained_gv100_pmu_volt());
+        .or_else(|| p0_baseline.copied().filter(|_| p0_touched || pending_volt.is_some()));
     let restored = if let Some(pending) = pending_volt {
         teardown_gv100_pmu_volt(io, pending, pmu_volt_loaded, saved_p0)
     } else {
@@ -6351,11 +6351,12 @@ fn teardown_gv100_pmu_volt(
     pmu_volt_loaded: bool,
     saved_p0: Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>,
 ) -> bool {
-    use nv_rs_core::gpu::gv100_p0_boost::prepare_gv100_pmu_rollback;
+    use nv_rs_core::gpu::gv100_p0_boost::{pmu_rollback_floor_uv, prepare_gv100_pmu_rollback};
     // SAFETY: the delay takes a scalar and has no memory-safety preconditions.
     let mut delay = |us| unsafe { nv_rs_os_busy_us(us) };
     let original = saved_p0.map(|saved| saved.orig_ndiv);
-    let target = pmu_volt::clamp_safe_volt_uv(pending.target_uv);
+    // stock divergence SD-47: cap clocks for the entire accepted rollback interval.
+    let target = pmu_rollback_floor_uv(pending.target_uv);
     let ready = prepare_gv100_pmu_rollback(io.registers, original, target, &mut delay) || {
         delay(1_000);
         prepare_gv100_pmu_rollback(io.registers, original, target, &mut delay)
@@ -6369,7 +6370,11 @@ fn teardown_gv100_pmu_volt(
         io.registers.retain_gv100_p0(saved);
     }
     match restored.and_then(|rail| {
-        saved_p0.is_none_or(|saved| teardown_gv100_p0(io.registers, saved, Some(rail)))
+        let clocks_ok = match saved_p0 {
+            Some(saved) => teardown_gv100_p0(io.registers, saved, Some(rail)),
+            None => prepare_gv100_pmu_rollback(io.registers, None, rail.lower_uv(), &mut delay),
+        };
+        clocks_ok
             .then_some(())
             .ok_or_else(|| rail.upper_uv())
     }) {
@@ -9724,7 +9729,10 @@ fn runtime_pmu_volt_init_and_scale(
     let boot_can_raise = boot_rail.is_some_and(|br| {
         target_uv > br.lower_uv() && !pmu_volt_interval_strictly_straddles(br, target_uv)
             && fresh_baseline.is_none_or(|saved| {
-                saved_target_uv.is_some_and(|uv| saved.clocks_fit_pmu_rollback(uv.min(br.lower_uv())))
+                saved_target_uv.is_some_and(|uv| {
+                    let floor = nv_rs_core::gpu::gv100_p0_boost::pmu_rollback_floor_uv(uv);
+                    saved.clocks_fit_pmu_rollback(floor.min(br.lower_uv()))
+                })
             })
     });
     if volt_loaded && boot_can_raise {
