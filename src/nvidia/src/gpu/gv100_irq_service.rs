@@ -1239,6 +1239,7 @@ pub struct ServiceOutcome {
     /// A drain stopped before observing zero or acknowledged an unhandled trap.
     pub pgraph_incomplete: bool,
     pub pgraph_exception_failed: bool,
+    pub pgraph_clear_owed: bool, // Retained until the PGRAPH drain observes zero.
     pub pgraph_pri_fault: bool,
     pub pgraph_exception: u32,
     pub pgraph_exception_detail: u32,
@@ -1255,6 +1256,10 @@ pub struct ServiceOutcome {
 }
 
 impl ServiceOutcome {
+    fn complete_pgraph_drain(&mut self, incomplete: bool) -> (bool, bool, bool) {
+        (self.pgraph_clear_owed, self.pgraph_incomplete) = (false, incomplete);
+        (true, false, false)
+    }
     /// Keep the bringup note for abnormal or mixed interrupts. A completed
     /// software method alone is routine and would log at info level on every IRQ.
     pub fn should_note_irq_serviced(&self, succeeded: bool) -> bool {
@@ -1894,13 +1899,11 @@ impl StormGuardedServicer {
         while *budget != 0 {
             let Some(gr_intr) = read_non_pri_fault(io, PGRAPH_INTR)? else {
                 *budget -= 1; // stock divergence SD-80
-                outcome.pgraph_pri_fault = true;
-                last_serviced_real_exception = false;
+                (outcome.pgraph_pri_fault, last_serviced_real_exception) = (true, false);
                 continue;
             };
             if gr_intr == 0 {
-                outcome.pgraph_incomplete = incomplete;
-                return Ok((true, false, false));
+                return Ok(outcome.complete_pgraph_drain(incomplete));
             }
             if (gr_intr & PGRAPH_INTR_EXCEPTION) != 0 && !sink.can_accept() {
                 return Ok((false, true, false));
@@ -1997,7 +2000,9 @@ impl StormGuardedServicer {
                     }
                     sink.record(summary, xid);
                 }
-                clear_res.inspect_err(|_| outcome.pgraph_exception_failed = true)?;
+                outcome.pgraph_exception_failed = clear_res.is_err();
+                outcome.pgraph_clear_owed |= outcome.pgraph_exception_failed;
+                clear_res?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
             if other != 0 {
@@ -2009,8 +2014,7 @@ impl StormGuardedServicer {
         let tail = read_non_pri_fault(io, PGRAPH_INTR)?;
         outcome.pgraph_pri_fault |= tail.is_none();
         if tail == Some(0) {
-            outcome.pgraph_incomplete = incomplete;
-            return Ok((true, false, false));
+            return Ok(outcome.complete_pgraph_drain(incomplete));
         }
         let last_real_ex =
             Self::is_pure_pgraph_exception_or_sw(last_gr_intr) && last_serviced_real_exception;
@@ -2384,6 +2388,9 @@ impl StormGuardedServicer {
         }
         if let Some(e) = recheck_pfifo_err {
             return Err(e);
+        }
+        if !reenable && outcome.pgraph_clear_owed {
+            remaining |= self.active_mask & PMC_BIT_PGRAPH;
         }
         if remaining != 0 {
             self.active_mask &= !remaining;

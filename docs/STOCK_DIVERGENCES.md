@@ -3913,21 +3913,18 @@ Existing entries keep their original numbers.
   `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
   writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
   accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
-  Unreadable `PGRAPH_INTR` uses a 64-pass slot without ACK (`_nv032696rm:0x65c86a–0x65c89c` reads `0x400100`, ACKs
-  bit 6), including rechecks; quiet PMC stays eligible. Initial/refresh drains mask stall until locked arm enables
-  healthy bits (deferring PGRAPH retry on live/probe PRI quarantine or 6 failed clears; verified clear keeps events).
+  A checked initial drain and a later poll rearm use the remaining active mask, so quarantining PFIFO preserves PGRAPH.
+  A failed PGRAPH clear keeps PGRAPH masked at capacity. Unreadable `PGRAPH_INTR` is skipped (`_nv032696rm:0x65c86a–0x65c89c` reads `0x400100` and ACKs bit 6).
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
   read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
   would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
 - **Stock's likely reason:** guess: stock never expects this register read to fail.
 - **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit,
   more than 16 PBDMAs exist and units above 15 are not cleared, or a persistently unreadable PFIFO status register
-  is quarantined by the storm breaker instead of written back, or PGRAPH is left quarantined (PFIFO-only active mask)
-  while a deferred rebuild retries after `PGRAPH_INTR` read a PRI fault.
+  is quarantined by the storm breaker instead of written back.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`), `src/nvidia/src/gpu/gv100_irq_service.rs`
   (`read_non_pri_fault`, `StormGuardedServicer::thread_service_into_with_sink`) and
-  `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`, `LiveIrqContext::thread_service`, `arm_pgraph_irq_capturing`,
-  `refresh_pgraph_irq_servicer`), `ga10x_events::gv100_unmask_mode`, and `rmapi_node::finish_quiesced_irq_rearm`.
+  `src/nvidia/kernel/rmapi_engine.rs` (`live_irq_unmask`).
 - **Status:** open.
 
 ### SD-3462: unread faults of a stopped channel are dropped when the channel starts again
