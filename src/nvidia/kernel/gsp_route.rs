@@ -14670,10 +14670,19 @@ pub(crate) fn ga10x_retain_into(
     // `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` -> `kchannelNotifyWorkSubmitToken`
     // so the channel's work-submit token is written to its error notifier (`hObjectError`
     // slot `notif_index`, default 1) before `UVM_REGISTER_CHANNEL` returns.
-    match objs::work_submit_token(g, client, object) {
-        Ok(None) if tsg.is_none() => return Some(ST_INVALID_STATE),
-        Ok(_) => {}
-        Err(st) => return Some(st),
+    let token = objs::work_submit_token(g, client, object);
+    // Grouped retention has always allowed registration without a notifier update.
+    if tsg.is_none() {
+        match token {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let st = status(g.rm_control(client, object, 0xc36f_0108, &mut [0; 4]));
+                if st != 0 {
+                    return Some(st);
+                }
+            }
+            Err(st) => return Some(st),
+        }
     }
     out.token = (u64::from(client) << 32) | u64::from(object);
     out.runlist_id = runlist;
@@ -29807,6 +29816,19 @@ mod tests {
                             &mut gr_info,
                         );
 
+                        let g = ga10x::get(gpu).unwrap();
+                        g.runlist[1] = 0;
+                        g.runlist_valid[1] = true;
+                        g.objs.test_seed_chan_err_vram(1, 1, 0x2000_0000, 64);
+                        assert_eq!(objs::work_submit_token(g, client, gr_chan), Err(ST_INVALID_STATE));
+                        let mut grouped = test_empty_channel_info();
+                        assert_eq!(
+                            ga10x_retain_into(client, gr_chan, Some((gpu, space_id)), &mut grouped),
+                            Some(0)
+                        );
+                        assert_eq!(grouped.tsg, Some(0));
+                        assert_eq!(grouped.resource_count, 3);
+
                         drop_client(gpu, client);
                         (ce_ret, ce_info, ce_bind, ce_stop, gr_ret, gr_info)
                     })
@@ -29850,8 +29872,14 @@ mod tests {
         // One 4 KiB coherent test page backing `hObjectError` (first four 16-byte slots checked).
         let mut notif_words = [0u32; 1024];
         let mut no_db_words = [0u32; 1024];
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as CH;
+        let mut reply = [0u8; CH + 4];
+        wr(&mut reply, 8, 0xc36f_0108);
+        wr(&mut reply, 16, 4);
+        wr(&mut reply, CH, (5 << 16) | 19);
+        let replies = [(fw::function::GSP_RM_CONTROL, &reply[..])];
         let (ce_ret, ce_info, bad_ret, bad_info, no_db_ret, no_db_info) =
-            crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     let g = ga10x::get(gpu).unwrap();
                     g.mem.test_set_ram_backing(
@@ -29923,6 +29951,9 @@ mod tests {
                     );
 
                     drop_client(gpu, client);
+                    let request = gsp.test_cmdq_payload(0, CH);
+                    assert_eq!(rd(&request, 4), no_db_chan);
+                    assert_eq!(rd(&request, 8), 0xc36f_0108);
                     (ce_ret, ce_info, bad_ret, bad_info, no_db_ret, no_db_info)
                 })
             });
@@ -29943,8 +29974,9 @@ mod tests {
         assert_eq!(bad_ret, Some(ST_INVALID_STATE));
         assert_eq!(bad_info.token, 0);
 
-        assert_eq!(no_db_ret, Some(ST_INVALID_STATE));
-        assert_eq!(no_db_info.token, 0);
+        assert_eq!(no_db_ret, Some(0));
+        assert_eq!(no_db_info.token, (u64::from(client) << 32) | u64::from(no_db_chan));
+        assert_eq!(no_db_info.tsg, None);
         assert_eq!(&no_db_words[..16], &[0; 16]);
     }
 }
