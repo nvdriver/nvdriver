@@ -5204,18 +5204,21 @@ pub(crate) fn pre_for_file(
         let event = thermal_event;
         if event == 0x15 || event == 0x16 {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
-            if let Some(tc_mc) = g.thermal_shutdown_mc(&mut sample) {
+            let shutdown = g.thermal_shutdown_mc(&mut sample);
+            // Passive hwmon needs the fresh slowdown limit even if shutdown is unavailable.
+            #[cfg(not(test))]
+            if sample.valid_mask != 0 {
+                // SAFETY: the adapter copies the live sample synchronously.
+                unsafe {
+                    nv_rs_hwmon_update_sample(m.gpu, &sample);
+                }
+            }
+            if let Some(tc_mc) = shutdown {
                 if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
                     params,
                     event,
                     (tc_mc / 1000) as u32,
                 ) {
-                    // Passive hwmon has no poll cycle to publish the discovered limits.
-                    #[cfg(not(test))]
-                    // SAFETY: the adapter copies the live sample synchronously.
-                    unsafe {
-                        nv_rs_hwmon_update_sample(m.gpu, &sample);
-                    }
                     wr(top, 28, 0);
                     return Some(0);
                 }

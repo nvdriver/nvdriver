@@ -3623,10 +3623,11 @@ impl Ga10xGpu {
         if pending && self.hwmon_disc.should_probe() {
             self.probe_hwmon_static();
         }
+        // A successful slowdown probe is not repeated if shutdown fails.
+        self.sample_thermal_limits(sample, !had_slowdown);
         if self.hwmon_disc.temp_crit_state == ht::PROBE_READY
             && (30_000..=150_000).contains(&self.hwmon_temp_crit_mc)
         {
-            self.sample_thermal_limits(sample, !had_slowdown);
             Some(self.hwmon_temp_crit_mc)
         } else {
             None
@@ -8380,6 +8381,59 @@ mod tests {
         PM_QUARANTINE_PERMANENT,
     };
 
+    fn pending_thermal_limits() -> nv_rs_core::gpu::hwmon_telemetry::HwmonDiscovery {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        ht::HwmonDiscovery {
+            therm_ch_state: ht::PROBE_UNSUPPORTED,
+            pwr_mon_state: ht::PROBE_UNSUPPORTED,
+            pwr_pol_info_state: ht::PROBE_UNSUPPORTED,
+            pwr_pol_limit_state: ht::PROBE_UNSUPPORTED,
+            volt_rail_state: ht::PROBE_UNSUPPORTED,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn shutdown_fallback_publishes_slowdown_before_shutdown_retry() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let mut slow = [0u8; RM_CONTROL_HEADER_BYTES + ht::LEN_THERMAL_EVENT_TEMP];
+        fw::wr32(&mut slow, RM_CONTROL_HEADER_BYTES + 4, 89 * 256 + 128).unwrap();
+        let mut shutdown = slow;
+        fw::wr32(&mut shutdown, RM_CONTROL_HEADER_BYTES + 4, 99 << 8).unwrap();
+        let mut transient = [0u8; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut transient, 12, 0x40).unwrap();
+        let rpc = function::GSP_RM_CONTROL;
+        let replies: [(u32, &[u8]); 4] = [
+            (rpc, &slow),
+            (rpc, &transient),
+            (rpc, &transient),
+            (rpc, &shutdown),
+        ];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let id = 0x0007_0a02;
+            with_test_control_gpu(id, gsp, || {
+                let g = get(id).unwrap();
+                g.hwmon_disc = pending_thermal_limits();
+                let mut first = ht::HwmonSample::default();
+                assert_eq!(g.thermal_shutdown_mc(&mut first), None);
+                assert_eq!(first.valid_mask, ht::VALID_TEMP_MAX);
+                assert_eq!(first.temp_max_mc, 89_500);
+
+                // One more transient result, then two calls skipped by discovery backoff.
+                for _ in 0..3 {
+                    let mut sample = ht::HwmonSample::default();
+                    assert_eq!(g.thermal_shutdown_mc(&mut sample), None);
+                    assert_eq!(sample.valid_mask, 0);
+                }
+                let mut retry = ht::HwmonSample::default();
+                assert_eq!(g.thermal_shutdown_mc(&mut retry), Some(99_000));
+                assert_eq!(retry.valid_mask, ht::VALID_TEMP_CRIT);
+                assert_eq!(retry.temp_crit_mc, 99_000);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 4);
+        });
+    }
+
     #[test]
     fn shutdown_fallback_mirrors_slowdown_only_when_discovered_together() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
@@ -8404,15 +8458,7 @@ mod tests {
             let id = 0x0007_0a02;
             with_test_control_gpu(id, gsp, || {
                 let g = get(id).unwrap();
-                // Leave just the thermal event and policy probes pending.
-                g.hwmon_disc = ht::HwmonDiscovery {
-                    therm_ch_state: ht::PROBE_UNSUPPORTED,
-                    pwr_mon_state: ht::PROBE_UNSUPPORTED,
-                    pwr_pol_info_state: ht::PROBE_UNSUPPORTED,
-                    pwr_pol_limit_state: ht::PROBE_UNSUPPORTED,
-                    volt_rail_state: ht::PROBE_UNSUPPORTED,
-                    ..Default::default()
-                };
+                g.hwmon_disc = pending_thermal_limits();
                 let mut first = ht::HwmonSample::default();
                 assert_eq!(g.thermal_shutdown_mc(&mut first), Some(99_000));
                 assert_eq!(first.valid_mask, ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT);
