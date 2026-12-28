@@ -3533,14 +3533,12 @@ fn pending_boot_and_volt_reads_retry_three_times_at_100_us() {
             let start = clock::NS.get();
             io.registers.pending_pwm_reads = pending;
             let (pwm0, pwm1) = read_vid0_pwm_with_retry(&mut io.registers);
-            let expected_cap = if pending <= 3 { 172 } else { 74 };
-            assert_eq!(gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1), expected_cap);
+            assert_eq!(gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1), if pending <= 3 { 172 } else { 74 });
             assert_eq!(clock::NS.get() - start, pending.min(3) as u64 * 100_000);
             assert_eq!(io.registers.pwm_reads, [VID0_PWM_0, VID0_PWM_1].repeat(1 + pending.min(3)));
 
             io.registers.pending_pwm_reads = pending;
-            let sample = pmu_read_vid_pwm(io, false);
-            assert_eq!(sample, (pending <= 3).then_some((160, 718_750)));
+            assert_eq!(pmu_read_vid_pwm(io, false), (pending <= 3).then_some((160, 718_750)));
         });
     }
 }
@@ -3600,8 +3598,7 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
                     *io.state.volt_groups_loaded.borrow_mut() = previous;
                     *io.state.volt_standard_loaded.borrow_mut() = !live;
                     assert_without_bar2_or_posts(io, load, (0x80, 0x80), 1);
-                    assert_eq!((*io.state.volt_groups_loaded.borrow(), *io.state.volt_standard_loaded.borrow()),
-                               (previous, !live));
+                    assert_eq!((*io.state.volt_groups_loaded.borrow(), *io.state.volt_standard_loaded.borrow()), (previous, !live));
                 } else {
                     let before = (io.posts.len(), io.interrupt_passes);
                     assert_eq!(load(io), (0, 0));
@@ -3630,8 +3627,14 @@ fn voltage_load_validates_pwm_before_service_and_after_retirement() {
 
                 if duty == 0 && live {
                     io.registers.pwm1.set(0x43);
+                    io.registers.pending_pwm_reads = 4;
+                    assert_without_bar2_or_posts(io, load, (0x80, 0x80), 0);
                     runtime_pmu_volt_load_for_power(io);
                     assert_eq!(*io.state.volt_groups_loaded.borrow(), Some(true));
+                    *io.state.clk_groups_loaded.borrow_mut() = true;
+                    runtime_pmu_perf_load(io, true);
+                    let loads = [[0x0e, 3, 0, 0], PERF_LOAD];
+                    assert!(loads.into_iter().all(|cmd| io.posts.iter().any(|p| p.command == cmd)));
                 } else if duty != 0 {
                     io.registers.pwm_reads.clear();
                     let passes = io.interrupt_passes;

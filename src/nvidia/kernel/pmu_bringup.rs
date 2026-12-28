@@ -9392,8 +9392,6 @@ fn runtime_pmu_volt_ask(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> (u32, u32) {
-    let previous_load = core::mem::replace(&mut *field!(io, volt_groups_loaded), Some(false));
-    let previous_standard = core::mem::replace(&mut *field!(io, volt_standard_loaded), false);
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let restoring = floor_boot_uv.is_some();
@@ -9401,6 +9399,8 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         return (0x80, 0x80);
     };
 
+    let previous_load = core::mem::replace(&mut *field!(io, volt_groups_loaded), Some(false));
+    let previous_standard = core::mem::replace(&mut *field!(io, volt_standard_loaded), false);
     let Some(volt_bounds) = *field!(io, vbios_volt_bounds) else { return (pmu_fbq::INVALID_STATE.0, (pmu_fbq::INVALID_STATE.0 & 0xff) << 8); };
     let first_rail_err = |st: u32| (st != 0).then_some((st, (st & 0xff) << 8));
     // stock divergence SD-46, SD-47: after pure VID0_PWM validation (preserving
