@@ -94,11 +94,13 @@ impl State {
                 || self.resources.instance
             {
                 control::retire_resources(io, &mut self.resources)?;
+                self.completion = Some(NvStatus::OK);
                 self.restore_irq(io)?;
                 return Ok(NvStatus::OK);
             }
             if self.saved_irq.is_some() && !self.irq_restored {
                 self.restore_irq(io)?;
+                self.completion = Some(NvStatus::OK);
                 return Ok(NvStatus::OK);
             }
             return Err(Error::State);
@@ -166,7 +168,7 @@ pub fn run<I: Services>(
         || state.resources.pinned
         || state.resources.space
         || state.resources.instance
-        || u32::from_le_bytes(descriptor[0x20..0x24].try_into().unwrap()) != 1
+        || crate::le::idx::u32(descriptor, 0x20) != 1
     {
         return Err(Error::State);
     }

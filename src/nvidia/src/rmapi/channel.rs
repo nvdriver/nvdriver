@@ -35,7 +35,7 @@ use crate::rmapi::memory::{self, Backing, OsMemory, OsToken};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::vaspace::VaSpace;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const CLASS_GROUP: u32 = 0xa06c;
@@ -55,10 +55,14 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+/// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
+pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
+pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
 pub const CLASS_NVDEC_GP104: u32 = 0xc2b0;
 pub const CLASS_NVDEC: u32 = 0xc3b0;
+pub const CLASS_NVENC_GP100: u32 = 0xc1b7;
 pub const CLASS_NVENC_GP104: u32 = 0xc2b7;
 pub const CLASS_NVENC: u32 = 0xc3b7;
 
@@ -87,7 +91,7 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD
+    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
 }
 
 #[inline]
@@ -147,6 +151,8 @@ pub const SHARE_ASYNC_PREFER_LOWER: u32 = 3;
 /// captured ASYNC allocation returned 0x3f) and in legacy mode.
 pub const MAX_SUBCONTEXTS: u32 = 64;
 pub const LEGACY_SUBCONTEXTS: u32 = 2;
+/// The ids of the two legacy shares.
+const LEGACY_IDS: u64 = (1 << LEGACY_SUBCONTEXTS) - 1;
 
 /// Pick a free VEID in the heap order of kctxshareInitCommon_IMPL (channel REA Q4.3).
 pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Result<u32, NvStatus> {
@@ -321,6 +327,10 @@ pub struct ContextBuffer {
 ///
 /// Unless a method says otherwise a failure status is returned to the client as it is.
 pub trait Engine {
+    fn eviction_engine(&mut self, _gpu: u32) -> Option<&mut dyn super::gpu::EvictionEngine> {
+        None
+    }
+
     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
@@ -601,6 +611,12 @@ pub trait Engine {
         timeout_us: Option<u32>,
     ) -> NvStatus;
 
+    /// The waited [`Self::preempt_group`] of the recovery after a GPU fault of `group`. The recovery
+    /// clears the fault only after this wait, so an engine may give it a shorter limit.
+    fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        self.preempt_group(gpu, group, true, None)
+    }
+
     /// Whether a waited [`Self::preempt_group`] on this runlist shows that the group left the GPU.
     /// `false` where the hardware preempt is not used: its OK is then no confirmation.
     fn confirms_preempt(&mut self, _gpu: u32, _runlist: u32) -> bool {
@@ -640,6 +656,11 @@ pub trait Engine {
     fn start_sm_errors(&mut self, _gpu: u32, _instance: u64) -> u64 {
         0
     }
+
+    /// The group of the channel that has this instance block starts again after a confirmed stop of the
+    /// channel. Each MMU fault of it that still waits for its recovery is from before the stop: it stops no
+    /// channel, and has a report or a line in the log.
+    fn end_mmu_faults(&mut self, _gpu: u32, _instance: u64) {}
 
     /// Hands out the errors that the interrupt found on the shader processors (SM) for the channel
     /// that has this instance block since `start_sm_errors` returned `since`, and forgets them.
@@ -941,11 +962,35 @@ pub trait Engine {
     /// `0x139064 = 0x7ffff` (`_nv018452rm`) when the refcount reaches 0.
     fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32) {}
 
+    /// The peer id that `local` uses for `remote`, `None` while the two have no P2P link (0x12b).
+    fn p2p_peer_id(&self, _local: u32, _remote: u32) -> Option<u8> {
+        None
+    }
+
     /// Returns (lazily allocating) the GV100 MMU v2 root page directory (`PDE3`) for the
     /// GPU's RM-managed default VA space. Defaults to `self.dummy_page(gpu)` for offline mocks.
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
         self.dummy_page(gpu)
     }
+
+    /// Root page directory for one explicitly owned native VA space on a pre-GSP GPU
+    /// (`LiveEngine::ensure_native_space_pdb`): stock keeps one directory per space, so two
+    /// clients of one process cannot collide at the same VA in the shared default root.
+    /// `Ok(None)` means the engine has no per-space native root (use the shared default root);
+    /// `Err` means private-root creation failed and must not fall back to the shared root.
+    fn native_space_pdb(&mut self, _gpu: u32, _space_id: u64) -> Result<Option<u64>, NvStatus> {
+        Ok(None)
+    }
+
+    /// Returns the cached native root page directory of `space_id` without allocating
+    /// one. Default `None` when the engine keeps no per-space native root.
+    fn native_space_pdb_cached(&self, _gpu: u32, _space_id: u64) -> Option<u64> {
+        None
+    }
+
+    /// Releases the cached native root of `space_id` once its last alias and hardware
+    /// reference retired (pre-GSP per-space roots only; default no-op).
+    fn release_native_space_pdb(&mut self, _gpu: u32, _space_id: u64) {}
 
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
@@ -1171,6 +1216,11 @@ pub trait Engine {
         None
     }
 
+    /// The number of the interrupt that the kernel has for `gpu` now. `None` without an active engine for it.
+    fn irq_line(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `0x20801816` `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` on `gpu`: the PEX lane error
     /// status and the four lane error counters, read from BAR0 into `params`.
     /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine is
@@ -1354,21 +1404,10 @@ pub fn zero_client_heap<A: RmAlloc>(
     }
     let mut from = heap.base;
     let queued = loop {
-        let gap = match memory.free_video_gap(gpu, heap, from) {
-            Ok(Some(gap)) => gap,
+        let run = match next_free_run(memory, gpu, heap, from) {
+            Ok(Some(run)) => run,
             Ok(None) => break true,
             Err(_) => break false,
-        };
-        // A frame a dynamic BAR1 translation still reaches is left for its own release.
-        let run = match memory.clip_pinned(gpu, gap) {
-            Some(run) => run,
-            None => match gap.last.checked_add(1) {
-                Some(next) if gap.last < heap.last => {
-                    from = next;
-                    continue;
-                }
-                _ => break true,
-            },
         };
         let len = run.last - run.base + 1;
         if !submit(run.base, len, &mut |base, len, seq| {
@@ -1386,6 +1425,26 @@ pub fn zero_client_heap<A: RmAlloc>(
     }
     memory.disarm_scrub(gpu);
     false
+}
+
+/// The first free run of `heap` at or above `from`. A frame a dynamic BAR1 translation still reaches is not free: it is
+/// left for its own release.
+fn next_free_run<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    gpu: u32,
+    heap: memory::VideoRegion,
+    mut from: u64,
+) -> Result<Option<memory::Extent>, NvStatus> {
+    while let Some(gap) = memory.free_video_gap(gpu, heap, from)? {
+        if let Some(run) = memory.clip_pinned(gpu, gap) {
+            return Ok(Some(run));
+        }
+        match gap.last.checked_add(1) {
+            Some(next) if gap.last < heap.last => from = next,
+            _ => break,
+        }
+    }
+    Ok(None)
 }
 
 /// What [`settle_scrub_fault`] did with a stopped scrubber.
@@ -1563,6 +1622,24 @@ fn note_blocked_free<A: RmAlloc>(
     }
 }
 
+/// Frees the places of the scrubs that have ended. Without a grant or a free, nothing else does. False: the gpu's video
+/// memory is held.
+pub(super) fn collect_ended_scrubs<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> bool {
+    // Settle before collect. A free during a hold is parked, not named by the
+    // live semaphore. Collecting first would drop a span this free did not submit.
+    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        return false;
+    }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
+    }
+    true
+}
+
 /// Scrub-on-free for every physical piece of a freed video backing.
 #[inline(never)]
 pub fn scrub_freed_video<A: RmAlloc>(
@@ -1576,14 +1653,9 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
-    // Settle before collect. A free during a hold is parked, not named by the
-    // live semaphore. Collecting first would drop a span this free did not submit.
-    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+    if !collect_ended_scrubs(memory, engine, gpu) {
         note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
         return;
-    }
-    if let Some(done) = engine.video_scrub_sample(gpu) {
-        memory.collect_scrubbed(gpu, done);
     }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
     let Ok(n) = staged else {
@@ -1899,6 +1971,9 @@ pub struct SpaceInfo {
     /// The 0x90f1 object; 0 for the default space of the device.
     pub handle: u32,
     pub space: VaSpace,
+    /// Monotonic `SpaceEntry::space_id` of the space (device `default_space_id` for handle 0),
+    /// used to key a per-space native root PDB.
+    pub space_id: u64,
     pub directory: Option<PageDir>,
 }
 
@@ -1948,6 +2023,10 @@ pub trait Resolver {
 pub struct Group {
     pub client: u32,
     pub handle: u32,
+    /// The handle, in the same client, of the group this record is another reference to
+    /// (`RM_DUP_OBJECT`). Such a record has its own notifier, internal children and legacy shares;
+    /// everything else that can change is only valid in the record named here.
+    pub copy_of: Option<u32>,
     pub gpu: u32,
     /// `hVASpace` of the request, resolved: `Some` when the group has an address space.
     pub space: Option<u32>,
@@ -1974,8 +2053,9 @@ pub struct Group {
     pub context: u32,
     pub graphics_context: u32,
     /// The two context shares `kchangrpapiSetLegacyMode_IMPL` made (SYNC, ASYNC), internal
-    /// 0x9067 children of the group; 0 outside legacy mode.
-    pub legacy_shares: [u32; 2],
+    /// 0x9067 children of the group; 0 for a share that the client freed. `None`: no channel without
+    /// a context share was made under this handle.
+    pub legacy_shares: Option<[u32; 2]>,
     /// The group state word's "in use" bit (`*(group+0x1b0)[sd]` bit 1): set by the enable
     /// path of a schedule. A channel that joins such a group is scheduled at once.
     pub in_use: bool,
@@ -2089,6 +2169,14 @@ pub struct Channel {
     pub(super) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
+    /// A recovery turned the channel off and confirmed that its whole group left the hardware, and
+    /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
+    /// it first.
+    pub stop_confirmed: bool,
+    /// That stop came with the Xid 31 of this channel. Another one is of the same run.
+    pub stopped_by_mmu_fault: bool,
+    /// Number of the last start after a confirmed stop, of [`restarts`]. 0: no such start.
+    pub restart: u64,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -2110,8 +2198,8 @@ pub struct Channel {
     pub sm_errors_since: u64,
     pub gpfifo: u64,
     pub entries: u32,
-    /// Handle of the physical channel (class 0xc572), which holds the hardware state; 0
-    /// once it was destroyed.
+    /// Handle of the physical channel (class 0xc572, an internal child of the channel), which
+    /// holds the hardware state; 0 once it was destroyed.
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
@@ -2161,13 +2249,39 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    /// Queued fault-stop recovery Xid for this channel's instance (`None` when idle).
+    pub fault_rc_queued: Option<u32>,
+}
+
+static RESTARTS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the starts of channels after a confirmed stop, of all GPUs. An interrupt reads it without the
+/// RMAPI lock, after it has read the registers of an error and before it queues the error. A recovery
+/// waits for that interrupt to end before it stops a channel, so an error from before the stop always
+/// has a lower number than the [`Channel::restart`] after it, and an error of the new run never has.
+pub fn restarts() -> u64 {
+    RESTARTS.load(Ordering::Acquire)
 }
 
 impl Channel {
     /// Records that the channel was switched on or off. Either way no enable is owed any more.
-    fn set_enabled(&mut self, enabled: bool) {
+    /// A confirmed stop of the time before a start says nothing about the channel after it.
+    pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
+        self.stop_confirmed &= !enabled;
+        self.stopped_by_mmu_fault &= !enabled;
+    }
+
+    /// Before the channel is switched on: after a confirmed stop this start gets its number. The channel can
+    /// run, and fail, before the call that switches it on returns, also if that call returns an error. So the
+    /// stop ends here: only the number tells an error of the old run from one of the new run.
+    pub fn number_start(&mut self) {
+        if self.stop_confirmed {
+            self.restart = RESTARTS.fetch_add(1, Ordering::AcqRel) + 1;
+        }
+        self.stop_confirmed = false;
+        self.stopped_by_mmu_fault = false;
     }
 }
 
@@ -2354,13 +2468,13 @@ fn schedule_param_values(params: &[u8]) -> Option<(bool, bool, bool)> {
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(params, offset)
 }
 fn quad(params: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(params[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(params, offset)
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 
 /// The RAMFC services of `fifo::initialize_ramfc` for a channel that is being built: the
@@ -2478,9 +2592,20 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    fn drop_sm_errors(&mut self, group: (u32, u32)) {
+    /// `_nv056711rm`: forgets the MMU fault of the group `session`, and the errors of the SMs below
+    /// `sms` in the group `target`. Both are (client, handle).
+    pub fn clear_errors(&mut self, session: (u32, u32), target: (u32, u32), sms: u32) {
+        let mut groups = self.groups.iter_mut().flatten();
+        if let Some(group) = groups.find(|group| (group.client, group.handle) == session) {
+            group.mmu_fault = None;
+        }
+        self.drop_sm_errors(target, sms);
+    }
+
+    fn drop_sm_errors(&mut self, group: (u32, u32), sms: u32) {
         for i in 0..self.sm_errors.len() {
-            if self.sm_errors[i].is_some_and(|error| error.group == group) {
+            let gone = |kept: SmErrorState| kept.group == group && kept.error.sm < sms;
+            if self.sm_errors[i].is_some_and(gone) {
                 self.sm_errors.clear_slot(i);
             }
         }
@@ -2592,6 +2717,20 @@ impl<A: RmAlloc> Table<A> {
             .find(|group| group.client == client && group.handle == handle)
             .copied()
     }
+    /// The handle of the record with the state of the group `handle`, which can be a copy.
+    pub fn group_key(&self, client: u32, handle: u32) -> u32 {
+        let copy = self.group(client, handle).and_then(|group| group.copy_of);
+        copy.unwrap_or(handle)
+    }
+    /// Of a handle of a group: its [`Self::group_key`], its own notifier and legacy shares. Not a
+    /// second [`Group`] in the frame of `channel_alloc`.
+    #[inline(never)]
+    fn group_own(&self, client: u32, handle: u32) -> Option<(u32, u32, Option<[u32; 2]>)> {
+        let mut groups = self.groups.iter().flatten();
+        let own = groups.find(|group| (group.client, group.handle) == (client, handle))?;
+        let key = own.copy_of.unwrap_or(handle);
+        Some((key, own.error_notifier, own.legacy_shares))
+    }
     fn group_mut(&mut self, client: u32, handle: u32) -> Option<&mut Group> {
         self.groups
             .iter_mut()
@@ -2659,7 +2798,7 @@ impl<A: RmAlloc> Table<A> {
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
         self.channel_ref(client, handle).copied()
     }
-    fn channel_ref(&self, client: u32, handle: u32) -> Option<&Channel> {
+    pub(crate) fn channel_ref(&self, client: u32, handle: u32) -> Option<&Channel> {
         self.channels.iter().flatten().find(|channel| {
             !channel.retire_pending && channel.client == client && channel.handle == handle
         })
@@ -2743,7 +2882,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .filter(|group| group.gpu == gpu)
+            .filter(|group| group.gpu == gpu && group.copy_of.is_none())
             .count() as u32;
         // A retired channel keeps the id of its freed group; count each such id once.
         for (index, ch) in self.channels.iter().flatten().filter(retired).enumerate() {
@@ -2857,6 +2996,7 @@ impl<A: RmAlloc> Table<A> {
         self.groups[slot_idx] = Some(Group {
             client: request.client,
             handle: request.handle,
+            copy_of: None,
             gpu: request.gpu,
             space,
             error_notifier: word(params, 0),
@@ -2872,7 +3012,7 @@ impl<A: RmAlloc> Table<A> {
             method_buffers,
             context,
             graphics_context,
-            legacy_shares: [0; 2],
+            legacy_shares: None,
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -2880,15 +3020,18 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
-    /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`.
-    pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) {
-        let Some(slot) = self.groups.iter_mut().find(|slot| {
+    /// `kchangrpapiDestruct_IMPL` after its channels are gone: `kchangrpDestroy`. Returns the handle that has the
+    /// state of the group if another handle still refers to it, `None` if the group has ended.
+    pub fn group_free(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> Option<u32> {
+        let slot = self.groups.iter_mut().find(|slot| {
             slot.is_some_and(|group| group.client == client && group.handle == handle)
-        }) else {
-            return;
-        };
+        })?;
         let group = slot.take().expect("slot is live");
-        self.drop_sm_errors((client, handle));
+        if let Some(key) = group.copy_of.or_else(|| self.hand_over(group)) {
+            self.update_ids(client, key);
+            return Some(key);
+        }
+        self.drop_sm_errors((client, handle), u32::MAX);
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.
@@ -2901,6 +3044,43 @@ impl<A: RmAlloc> Table<A> {
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
+        None
+    }
+
+    /// The handle of the group `gone` was freed, and before it its channels and shares. If another
+    /// handle still refers to the group, its record takes the state over (the reference count of
+    /// `kchangrpapiDestruct_IMPL`). Returns that handle.
+    fn hand_over(&mut self, gone: Group) -> Option<u32> {
+        let old = (gone.client, gone.handle);
+        let mut groups = self.groups.iter().flatten();
+        let heir = groups.find(|group| (group.client, group.copy_of) == (old.0, Some(old.1)))?;
+        let new = heir.handle;
+        for group in self.groups.iter_mut().flatten() {
+            if (group.client, group.copy_of) == (old.0, Some(old.1)) {
+                group.copy_of = Some(new);
+            }
+        }
+        let heir = self.group_mut(old.0, new).expect("found above");
+        *heir = Group {
+            handle: heir.handle,
+            copy_of: None,
+            error_notifier: heir.error_notifier,
+            context: heir.context,
+            graphics_context: heir.graphics_context,
+            legacy_shares: heir.legacy_shares,
+            ..gone
+        };
+        for channel in self.channels.iter_mut().flatten() {
+            if (channel.client, channel.group) == old {
+                channel.group = new;
+            }
+        }
+        for kept in self.sm_errors.iter_mut().flatten() {
+            if kept.group == old {
+                kept.group.1 = new;
+            }
+        }
+        Some(new)
     }
 
     /// `kctxshareInitCommon_IMPL`: the subcontext id of a share with these flags.
@@ -2927,7 +3107,8 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_ARGUMENT;
         }
         // CliGetChannelGroup.
-        let Some(group) = self.group(request.client, request.parent) else {
+        let key = self.group_key(request.client, request.parent);
+        let Some(group) = self.group(request.client, key) else {
             return status::INVALID_OBJECT_HANDLE;
         };
         let (space_handle, flags, requested) = (
@@ -2959,20 +3140,18 @@ impl<A: RmAlloc> Table<A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         let veid = {
-            let group = self
-                .group_mut(request.client, request.parent)
-                .expect("found above");
+            let group = self.group_mut(request.client, key).expect("found above");
             match Self::allocate_veid(group, flags, requested) {
                 Ok(veid) => veid,
                 Err(status) => return status,
             }
         };
-        if self.member_count(request.client, request.parent) != 0 {
+        if self.member_count(request.client, key) != 0 {
             // kctxshareInit_HAL `_nv040058rm` for a group that already has channels: the
             // group is taken off the hardware and every channel's instance block gets the
             // new subcontext entry (REA notes Q4.4, step 3b; pseudocode only). Not
             // implemented; the workload makes its context share before its channels.
-            if let Some(group) = self.group_mut(request.client, request.parent) {
+            if let Some(group) = self.group_mut(request.client, key) {
                 group.subcontexts &= !(1 << veid);
             }
             return status::NOT_SUPPORTED;
@@ -3005,8 +3184,28 @@ impl<A: RmAlloc> Table<A> {
             return;
         };
         let share = slot.take().expect("slot is live");
-        if let Some(group) = self.group_mut(client, share.group) {
-            group.subcontexts &= !(1 << share.veid);
+        let key = self.group_key(client, share.group);
+        self.update_ids(client, key);
+    }
+
+    /// Sets which subcontext ids of the group `key` are taken: the ones of its shares under every handle, and
+    /// in a legacy group both while a handle has not made its own two shares: stock made those with the copy.
+    pub fn update_ids(&mut self, client: u32, key: u32) {
+        // A copy's own record does not say that the group is a legacy one.
+        let legacy = self.group(client, key).is_some_and(|group| group.legacy);
+        let mut groups = self.groups.iter().flatten();
+        let owed = legacy
+            && groups.any(|group| {
+                let same = group.client == client && group.copy_of.unwrap_or(group.handle) == key;
+                same && group.legacy_shares.is_none()
+            });
+        let owed = if owed { LEGACY_IDS } else { 0 };
+        let shares = self.shares.iter().flatten();
+        let shares = shares
+            .filter(|share| share.client == client && self.group_key(client, share.group) == key);
+        let used = shares.fold(owed, |used, share| used | 1 << share.veid);
+        if let Some(group) = self.group_mut(client, key) {
+            group.subcontexts = used;
         }
     }
 
@@ -3152,7 +3351,7 @@ impl<A: RmAlloc> Table<A> {
         let cleanup_rm_group = |table: &mut Self, engine: &mut dyn Engine| {
             if rm_group != 0 {
                 if let Some(g) = table.group(request.client, rm_group) {
-                    for s in g.legacy_shares {
+                    for s in g.legacy_shares.into_iter().flatten() {
                         if s != 0 {
                             table.share_free(request.client, s);
                         }
@@ -3161,6 +3360,10 @@ impl<A: RmAlloc> Table<A> {
                 table.group_free(engine, request.client, rm_group);
             }
         };
+        // `parent` has its own notifier and legacy shares, `group_handle` the state of the group.
+        let parent = group_handle;
+        let own = self.group_own(request.client, parent);
+        let (group_handle, own_notifier, own_shares) = own.unwrap_or((0, 0, None));
         let Some(group) = self.group(request.client, group_handle) else {
             cleanup_rm_group(self, engine);
             return status::INVALID_STATE;
@@ -3169,11 +3372,7 @@ impl<A: RmAlloc> Table<A> {
             resolver,
             request.client,
             request.gpu,
-            if error != 0 {
-                error
-            } else {
-                group.error_notifier
-            },
+            if error != 0 { error } else { own_notifier },
         ) {
             Ok(notifier) => notifier,
             Err(st) => {
@@ -3183,12 +3382,13 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
-        // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
-            63
-        } else {
-            MAX_GROUP_CHANNELS
+        // The runlist entry's TSG length is checked before allocating a CHID
+        // or modifying any channel/runlist state: Pascal's has six bits, and
+        // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
+        let max_members = match request.class {
+            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_PASCAL => 63,
+            _ => MAX_GROUP_CHANNELS,
         };
         if members >= max_members {
             cleanup_rm_group(self, engine);
@@ -3212,7 +3412,7 @@ impl<A: RmAlloc> Table<A> {
                     status::OBJECT_NOT_FOUND
                 };
             };
-            if share.group != group_handle {
+            if share.group != parent {
                 cleanup_rm_group(self, engine);
                 return status::INVALID_OBJECT_PARENT;
             }
@@ -3225,32 +3425,33 @@ impl<A: RmAlloc> Table<A> {
             let space = group
                 .space
                 .and_then(|handle| resolver.space(request.client, handle).ok());
-            let legacy_shares = if group.legacy {
-                group.legacy_shares
+            let legacy_shares = if let Some(own_shares) = own_shares {
+                own_shares
             } else {
                 // kchangrpapiSetLegacyMode: needs an empty subcontext heap; it allocates
                 // the SYNC and the ASYNC share in the group's space as internal children
                 // of the group, and the group stays in legacy mode whatever happens to
-                // this channel afterwards.
-                if group.subcontexts != 0 {
+                // this channel afterwards. Another handle of a legacy group gets its own references
+                // to the two shares (stock divergence SD-3312: here with its first channel).
+                if group.subcontexts != 0 && !group.legacy {
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 }
                 let Some(space) = space else {
                     // kchangrpapiSetLegacyMode calls pRmApi->Alloc(0x9067) for the sync
                     // share before kctxshareapiConstruct discovers there is no space.
-                    let _ = (request.internal)(group_handle, CLASS_SHARE);
+                    let _ = (request.internal)(parent, CLASS_SHARE);
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 };
                 if space.space.externally_owned && space.directory.is_none() {
-                    let _ = (request.internal)(group_handle, CLASS_SHARE);
+                    let _ = (request.internal)(parent, CLASS_SHARE);
                     cleanup_rm_group(self, engine);
                     return status::INVALID_STATE;
                 }
                 let (Some(sync), Some(asynchronous)) = (
-                    (request.internal)(group_handle, CLASS_SHARE),
-                    (request.internal)(group_handle, CLASS_SHARE),
+                    (request.internal)(parent, CLASS_SHARE),
+                    (request.internal)(parent, CLASS_SHARE),
                 ) else {
                     cleanup_rm_group(self, engine);
                     return status::INSUFFICIENT_RESOURCES;
@@ -3261,7 +3462,7 @@ impl<A: RmAlloc> Table<A> {
                         .insert(Share {
                             client: request.client,
                             handle,
-                            group: group_handle,
+                            group: parent,
                             space: space.handle,
                             veid,
                             flags: veid,
@@ -3277,8 +3478,9 @@ impl<A: RmAlloc> Table<A> {
                     .group_mut(request.client, group_handle)
                     .expect("found above");
                 group.legacy = true;
-                group.subcontexts = (1 << LEGACY_SUBCONTEXTS) - 1;
-                group.legacy_shares = [sync, asynchronous];
+                group.subcontexts = LEGACY_IDS;
+                let own = self.group_mut(request.client, parent);
+                own.expect("found above").legacy_shares = Some([sync, asynchronous]);
                 [sync, asynchronous]
             };
             let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
@@ -3304,7 +3506,20 @@ impl<A: RmAlloc> Table<A> {
         let directory = if let Some(dir) = space.directory {
             dir
         } else if !space.space.externally_owned {
-            let Some(pdb) = engine.default_page_dir(request.gpu) else {
+            let native_pdb = if space.space.native_default_root {
+                match engine.native_space_pdb(request.gpu, space.space_id) {
+                    Ok(pdb) => pdb,
+                    Err(st) => {
+                        cleanup_rm_group(self, engine);
+                        return st;
+                    }
+                }
+            } else {
+                None
+            };
+            // Only an engine without per-space native roots may use the shared default
+            // root; a failed private-root creation was returned above, never substituted.
+            let Some(pdb) = native_pdb.or_else(|| engine.default_page_dir(request.gpu)) else {
                 cleanup_rm_group(self, engine);
                 return status::NOT_SUPPORTED;
             };
@@ -3475,9 +3690,10 @@ impl<A: RmAlloc> Table<A> {
         let gpfifo = quad(request.params, 8);
         let entries = word(request.params, 0x10);
         // The physical channel (class 0xc572, `_nv019338rm` -> `_nv019368rm`): an internal
-        // child of the channel's parent (the group or device) with a generated handle,
-        // and a dependant of this channel.
-        let Some(physical) = (request.internal)(request.parent, CLASS_PHYSICAL_CHANNEL) else {
+        // child of this channel with a generated handle (`_nv039910rm` allocates it with
+        // hParent = the channel), so the resource server frees it with the channel, after
+        // the engine objects and before the channel itself.
+        let Some(physical) = (request.internal)(request.handle, CLASS_PHYSICAL_CHANNEL) else {
             engine.instance_free(request.gpu, id, instance);
             cleanup_rm_group(self, engine);
             return status::INSUFFICIENT_RESOURCES;
@@ -3548,6 +3764,9 @@ impl<A: RmAlloc> Table<A> {
             roots,
             notifier,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -3576,6 +3795,7 @@ impl<A: RmAlloc> Table<A> {
             rm_group,
             group_id: group.id,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -3632,8 +3852,11 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::INVALID_STATE;
         };
+        // As before the start of a group: an MMU fault from before this start must not stop the channel.
+        engine.end_mmu_faults(channel.gpu, channel.instance.address);
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.flag_3b0 = false;
+            channel.number_start();
         }
         let result = engine.bind(channel.gpu, channel.id, word);
         if result != status::OK {
@@ -3687,6 +3910,48 @@ impl<A: RmAlloc> Table<A> {
         let shares = &self.shares;
         let group = physical.group;
         let dummy = engine.dummy_page(gpu);
+        // Resolve per-space native roots for other context shares before the closures below
+        // borrow `engine` for `apply`: `space_of` cannot call `engine.native_space_pdb`.
+        let mut native_dirs: DynVec<(u32, PageDir)> = DynVec::new();
+        for share in shares.iter().flatten() {
+            if share.client != physical.client
+                || self.group_key(share.client, share.group) != group.handle
+                || share.veid == physical.veid
+            {
+                continue;
+            }
+            let Ok(info) = resolver.space(physical.client, share.space) else {
+                continue;
+            };
+            if info.directory.is_some()
+                || !info.space.native_default_root
+                || info.space.externally_owned
+            {
+                continue;
+            }
+            let directory = if share.space == physical.space.handle {
+                physical.directory
+            } else {
+                match engine.native_space_pdb(gpu, info.space_id) {
+                    Ok(Some(pdb)) => PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    },
+                    Ok(None) => continue,
+                    Err(st) => {
+                        engine.instance_end(gpu, instance, Phase::Directory);
+                        return Err(st);
+                    }
+                }
+            };
+            if !native_dirs.iter().any(|&(veid, _)| veid == share.veid)
+                && !native_dirs.try_push((share.veid, directory))
+            {
+                engine.instance_end(gpu, instance, Phase::Directory);
+                return Err(status::NO_MEMORY);
+            }
+        }
         let mut space_of = |veid: u32| {
             if physical.legacy {
                 return Ok((veid < LEGACY_SUBCONTEXTS).then_some(base));
@@ -3701,23 +3966,38 @@ impl<A: RmAlloc> Table<A> {
             }
             // Another context share of the group, in its own address space. (Not in
             // the executed cases.)
-            let space = shares
+            let Some((share_space, info)) = shares
                 .iter()
                 .flatten()
                 .find(|share| {
                     share.client == physical.client
-                        && share.group == group.handle
+                        && self.group_key(share.client, share.group) == group.handle
                         && share.veid == veid
                 })
-                .and_then(|share| resolver.space(physical.client, share.space).ok());
-            let Some(SpaceInfo {
-                directory: Some(directory),
-                space,
-                ..
-            }) = space
+                .and_then(|share| {
+                    resolver
+                        .space(physical.client, share.space)
+                        .ok()
+                        .map(|info| (share.space, info))
+                })
             else {
                 return Ok(None);
             };
+            let directory = if let Some(directory) = info.directory {
+                directory
+            } else if info.space.native_default_root && !info.space.externally_owned {
+                if share_space == physical.space.handle {
+                    physical.directory
+                } else if let Some(&(_, directory)) = native_dirs.iter().find(|&&(v, _)| v == veid)
+                {
+                    directory
+                } else {
+                    return Ok(None);
+                }
+            } else {
+                return Ok(None);
+            };
+            let space = info.space;
             let root = (directory.address, directory.sysmem);
             if !roots.contains(&root) && !roots.try_push(root) {
                 return Err(status::NO_MEMORY);
@@ -3957,7 +4237,7 @@ impl<A: RmAlloc> Table<A> {
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
-            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
+            CLASS_NVDEC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3968,7 +4248,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 (ENGDESC_NVDEC | instance, ENGINE_NVDEC0 + instance)
             }
-            CLASS_NVENC_GM107 | CLASS_NVENC_GP104 | CLASS_NVENC => {
+            CLASS_NVENC_GM107 | CLASS_NVENC_GP100 | CLASS_NVENC_GP104 | CLASS_NVENC => {
                 let instance = if request.params.len() >= 12 {
                     word(request.params, 8)
                 } else {
@@ -3984,10 +4264,15 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and GP10x advertise these classes, but have no supported video constructor.
+        // GM107 and the Pascal chips advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
-            CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104
+            CLASS_NVDEC_GM107
+                | CLASS_NVENC_GM107
+                | CLASS_NVDEC_GP100
+                | CLASS_NVENC_GP100
+                | CLASS_NVDEC_GP104
+                | CLASS_NVENC_GP104
         ) {
             return status::NOT_SUPPORTED;
         }
@@ -4732,6 +5017,10 @@ impl<A: RmAlloc> Table<A> {
             // does not set it again.
             channel.flag_3b0 = false;
         }
+        // Also for a member that does not start here: its MMU fault would stop the ones that do.
+        for channel in self.members(client, handle).filter(|ch| ch.stop_confirmed) {
+            engine.end_mmu_faults(channel.gpu, channel.instance.address);
+        }
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for
         // the whole group. On a retry after `schedule_pending`, already-staged members keep
@@ -4799,6 +5088,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
+                    channel.number_start();
                     let result = engine.enable(channel.gpu, channel.id);
                     if result != status::OK {
                         touched += 1;
@@ -5435,6 +5725,45 @@ impl<A: RmAlloc> Table<A> {
         self.live_instance_tsg(gpu, instance_address).is_some()
     }
 
+    /// Visits one enabled live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
+    pub fn each_running_group(&mut self, gpu: u32, xid: u32, visit: &mut dyn FnMut(u64) -> bool) {
+        let live = |c: &Channel| Self::is_live_rc_channel(c, gpu, c.instance.address);
+        for idx in 0..self.channels.len() {
+            let Some((cl, gr, inst)) = self.channels.as_slice()[idx]
+                .as_ref()
+                .filter(|c| c.enabled && live(c))
+                .map(|c| (c.client, c.group, c.instance.address))
+            else {
+                continue;
+            };
+            let covered = self.channels.iter().enumerate().any(|(i, s)| {
+                s.as_ref().is_some_and(|o| {
+                    live(o)
+                        && (o.client, o.group) == (cl, gr)
+                        && (o.fault_rc_queued.is_some() || (o.enabled && i < idx))
+                })
+            });
+            if !covered
+                && visit(inst)
+                && let Some(ch) = self.channels.as_mut_slice()[idx].as_mut()
+            {
+                ch.fault_rc_queued = Some(xid);
+            }
+        }
+    }
+
+    /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.
+    pub fn clear_fault_rc_queued(&mut self, gpu: u32, instance_address: u64, xid: u32) -> bool {
+        let mut live = self.channels.iter_mut().flatten();
+        let Some(ch) = live.find(|c| {
+            Self::is_live_rc_channel(c, gpu, instance_address) && c.fault_rc_queued == Some(xid)
+        }) else {
+            return false;
+        };
+        ch.fault_rc_queued = None;
+        true
+    }
+
     /// Hardware id of the TSG that [`Self::has_live_instance`] found.
     pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
         self.channels.iter().flatten().find_map(|ch| {
@@ -5459,6 +5788,55 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         !self.has_other_active_group_on_runlist(gpu, 0, None)
+    }
+
+    /// Keeps `info`, the `NV_PFIFO_INTR_MMU_FAULT_INFO` of an MMU fault, in the group of the live channel
+    /// with this instance block.
+    pub fn keep_mmu_fault(&mut self, gpu: u32, instance_address: u64, info: u32) {
+        let mut live = self.channels.iter().flatten();
+        if let Some((client, group)) = live
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .map(|ch| (ch.client, ch.group))
+            && let Some(group) = self.group_mut(client, group)
+        {
+            group.mmu_fault = Some(info);
+        }
+    }
+
+    /// [`Channel::stop_confirmed`] of the live channel with this instance block.
+    pub fn stop_confirmed(&self, gpu: u32, instance_address: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
+    }
+
+    /// The live channel with this instance block started again after a confirmed stop, and after
+    /// [`restarts`] gave `restarts`.
+    pub fn restarted_since(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.restart > restarts)
+    }
+
+    /// An error of the live channel with this instance block, with the number that [`restarts`] gave, is from
+    /// before a confirmed stop and must not stop the group: a start of the channel has a later number, also one
+    /// that failed, or the channel does not run since the stop and its group runs now.
+    pub fn error_of_ended_run(&self, gpu: u32, instance_address: u64, restarts: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .is_some_and(|ch| {
+                ch.restart > restarts
+                    || (ch.stop_confirmed
+                        && self
+                            .members(ch.client, ch.group)
+                            .any(|member| member.enabled))
+            })
+    }
+
+    /// The live channel with this instance block does not run since the confirmed stop that its own Xid 31
+    /// gave: another MMU fault of it is of the same run and gets no Xid 31.
+    pub fn stopped_by_mmu_fault(&self, gpu: u32, instance_address: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address))
+            .is_some_and(|ch| ch.stopped_by_mmu_fault)
     }
 
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
@@ -5520,6 +5898,7 @@ impl<A: RmAlloc> Table<A> {
                 {
                     let chid = ch.id;
                     ch.enable_staged = false;
+                    ch.fault_rc_queued = None;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
                         needs_runlist_removal = true;
@@ -5542,7 +5921,7 @@ impl<A: RmAlloc> Table<A> {
         }
 
         // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
-        let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
+        let mut preempt_confirmed = engine.preempt_faulted_group(gpu, group_id) == status::OK;
         if !preempt_confirmed {
             let recovered = engine.rc_recover_preempt_timeout_for_context(
                 gpu,
@@ -5551,7 +5930,7 @@ impl<A: RmAlloc> Table<A> {
                 &|inst| self.group_owns_instance(gpu, client, group_handle, instance_address, inst),
             );
             preempt_confirmed =
-                recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                recovered && engine.preempt_faulted_group(gpu, group_id) == status::OK;
         }
         engine.bus_flush(gpu);
 
@@ -5640,11 +6019,6 @@ impl<A: RmAlloc> Table<A> {
                 group.in_use = false;
             }
             group.schedule_pending = SchedulePending::None;
-            if xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
-                // `_nv040797rm`: valid(bit 31) | client_type=GPC(bit 20) | access_type=WRITE(2<<16)
-                // | replayable(bit 7) | fault_type=PDE(0).
-                group.mmu_fault = Some(0x8012_0080);
-            }
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
@@ -5654,10 +6028,17 @@ impl<A: RmAlloc> Table<A> {
             engine_type,
         };
         let mut notified = 0u32;
+        let stop_confirmed = self
+            .group(client, group_handle)
+            .is_some_and(|group| !self.recovery_unconfirmed(&group));
         for ch in self.channels.iter_mut().flatten() {
             if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
+            ch.stop_confirmed |= stop_confirmed;
+            ch.stopped_by_mmu_fault |= stop_confirmed
+                && ch.id == fault_chid
+                && xid_code == crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT;
             let Some(notifier) = ch.notifier else {
                 continue;
             };
@@ -5803,7 +6184,7 @@ impl<A: RmAlloc> Table<A> {
             // embedded_param_copy.c: rmapiParamsAcquire on paramCopies[0]
             // (pChannelHandleList) zeroes the pointer before returning INVALID_ARGUMENT.
             if params.len() >= 16 {
-                params[8..16].copy_from_slice(&[0; 8]);
+                crate::le::idx::put_u64(params, 8, 0);
             }
             return status::INVALID_ARGUMENT;
         }
@@ -5859,7 +6240,7 @@ impl<A: RmAlloc> Table<A> {
             Err(status) => return status,
         };
         let total = image::context_buffer_total(&buffers[..count]);
-        params[8..16].copy_from_slice(&total.to_le_bytes());
+        crate::le::idx::put_u64(params, 8, total);
         status::OK
     }
 
@@ -5875,7 +6256,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let entry_count = word(params, 40) as usize;
         if entry_count == 0 || entry_count > PROMOTE_MAX_ENTRIES {
             return status::INVALID_ARGUMENT;
@@ -5966,7 +6347,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             client
         };
-        let handle = word(params, 16);
+        let handle = self.group_key(target_client, word(params, 16));
         let ch_index = if let Some(idx) = self
             .channels
             .iter()
@@ -6110,7 +6491,7 @@ impl<A: RmAlloc> Table<A> {
             .groups
             .iter()
             .flatten()
-            .find(|group| group.gpu == gpu && group.id == group_id)
+            .find(|group| group.gpu == gpu && group.id == group_id && group.copy_of.is_none())
             .map(|group| (group.client, group.handle));
         let members = || {
             owner
@@ -6572,7 +6953,7 @@ impl<A: RmAlloc> Table<A> {
             if group.graphics_context == handle {
                 group.graphics_context = 0;
             }
-            for share in group.legacy_shares.iter_mut() {
+            for share in group.legacy_shares.iter_mut().flatten() {
                 if *share == handle {
                     *share = 0;
                 }
@@ -6697,8 +7078,7 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// The physical channel of a channel: a dependant of the channel, destroyed before
-    /// it.
+    /// The physical channel of a channel: a child of the channel, destroyed before it.
     pub fn physical_of(&self, client: u32, channel: u32) -> Option<u32> {
         self.channel(client, channel)
             .map(|channel| channel.physical)
@@ -7096,6 +7476,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: shared_group_handle,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -7111,7 +7492,7 @@ mod unit_tests {
                 method_buffers: [0x2000, 0x3000],
                 context: 0,
                 graphics_context: 0,
-                legacy_shares: [0; 2],
+                legacy_shares: None,
                 in_use: false,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -7149,6 +7530,9 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                stop_confirmed: false,
+                stopped_by_mmu_fault: false,
+                restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -7163,6 +7547,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                fault_rc_queued: None,
             });
         }
 
@@ -7433,6 +7818,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -7448,7 +7834,7 @@ mod unit_tests {
             method_buffers: [0x2000, 0x3000],
             context: 0,
             graphics_context: 0,
-            legacy_shares: [0; 2],
+            legacy_shares: None,
             in_use: false,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -7486,6 +7872,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -7500,6 +7889,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
     }
 
@@ -7736,6 +8126,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -7750,6 +8143,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         eng2.fail_submit = None;
@@ -7922,6 +8316,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -7937,7 +8332,7 @@ mod unit_tests {
                 method_buffers: [0x2000, 0x3000],
                 context: 0,
                 graphics_context: 0,
-                legacy_shares: [0; 2],
+                legacy_shares: None,
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -7975,6 +8370,9 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                stop_confirmed: false,
+                stopped_by_mmu_fault: false,
+                restart: 0,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -7989,6 +8387,7 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                fault_rc_queued: None,
             });
         }
 
@@ -8173,6 +8572,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8188,7 +8588,7 @@ mod unit_tests {
             method_buffers: [0x2000, 0x3000],
             context: 0,
             graphics_context: 0,
-            legacy_shares: [0; 2],
+            legacy_shares: None,
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -8226,6 +8626,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8240,6 +8643,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -8309,6 +8713,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8323,6 +8730,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -8407,7 +8815,9 @@ mod unit_tests {
             fn reserve_page_tables(&mut self, g: u32, b: u64, s: u64) -> NvStatus {
                 NoOs.reserve_page_tables(g, b, s)
             }
-            fn flush_gpu_cache(&mut self, _: u32) {}
+            fn flush_gpu_cache(&mut self, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
             fn map_video(&mut self, g: u32, o: u64, l: u64, d: i32) -> Result<u64, NvStatus> {
                 NoOs.map_video(g, o, l, d)
             }
@@ -8565,6 +8975,7 @@ mod unit_tests {
         table.groups[g_slot] = Some(Group {
             client,
             handle: group,
+            copy_of: None,
             gpu: 0,
             space: None,
             error_notifier: 0,
@@ -8580,7 +8991,7 @@ mod unit_tests {
             method_buffers: [0x2000, 0x3000],
             context: 0,
             graphics_context: 0,
-            legacy_shares: [0; 2],
+            legacy_shares: None,
             in_use: true,
             schedule_pending: SchedulePending::None,
             mmu_fault: None,
@@ -8662,6 +9073,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8676,6 +9090,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -8710,6 +9125,9 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            stop_confirmed: false,
+            stopped_by_mmu_fault: false,
+            restart: 0,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8724,6 +9142,7 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            fault_rc_queued: None,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -8784,6 +9203,7 @@ mod unit_tests {
             table.groups[g_slot] = Some(Group {
                 client,
                 handle: group,
+                copy_of: None,
                 gpu: 0,
                 space: None,
                 error_notifier: 0,
@@ -8799,7 +9219,7 @@ mod unit_tests {
                 method_buffers: [0x2000, 0x3000],
                 context: 0,
                 graphics_context: 0,
-                legacy_shares: [0; 2],
+                legacy_shares: None,
                 in_use: true,
                 schedule_pending: SchedulePending::None,
                 mmu_fault: None,
@@ -8837,6 +9257,9 @@ mod unit_tests {
                     entries: 16,
                     notifier: None,
                     pending_xid: None,
+                    stop_confirmed: false,
+                    stopped_by_mmu_fault: false,
+                    restart: 0,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,
                     bound: true,
@@ -8851,6 +9274,7 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
+                    fault_rc_queued: None,
                     roots: None,
                 });
             }
@@ -9162,5 +9586,43 @@ mod unit_tests {
             table.channels.iter().flatten().any(|ch| ch.id == 6),
         ];
         assert_eq!(remaining, [true, false]);
+    }
+
+    #[test]
+    fn each_running_group_visits_one_enabled_channel_per_group_on_gpu() {
+        let mut t = Table::new();
+        let rows = [
+            (0x10, 0x11, 0x1000, 0, true, false),
+            (0x10, 0x12, 0x2000, 0, true, false),
+            (0x20, 0x21, 0x3000, 0, true, false),
+            (0x30, 0x31, 0x4000, 0, false, false),
+            (0x40, 0x41, 0x5000, 0, true, true),
+            (0x50, 0x51, 0x6000, 1, true, false),
+        ];
+        for (g, c, inst, gpu, en, ret) in rows {
+            seed_group_and_channel(&mut t, 1, g, c);
+            let ch = t.channel_mut(1, c).unwrap();
+            (ch.instance.address, ch.gpu, ch.enabled, ch.retire_pending) = (inst, gpu, en, ret);
+        }
+        let run = |t: &mut Table, ok| {
+            let (mut seen, mut n) = ([0u64; 4], 0);
+            t.each_running_group(0, 62, &mut |a| {
+                (seen[n], n) = (a, n + 1);
+                ok
+            });
+            (seen, n)
+        };
+        assert_eq!(run(&mut t, false), ([0x1000, 0x3000, 0, 0], 2));
+        assert_eq!(
+            (run(&mut t, true), run(&mut t, true).1),
+            (([0x1000, 0x3000, 0, 0], 2), 0)
+        );
+        t.mark_stopped(1, 0x11);
+        assert!(!t.clear_fault_rc_queued(0, 0x1000, 13) && run(&mut t, true).1 == 0);
+        assert!(t.clear_fault_rc_queued(0, 0x1000, 62));
+        assert_eq!(
+            (run(&mut t, true), run(&mut t, true).1),
+            (([0x2000, 0, 0, 0], 1), 0)
+        );
     }
 }

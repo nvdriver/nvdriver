@@ -515,13 +515,17 @@ pub fn encode_thermal_policy_control_req(buf: &mut [u8], mask: u32) -> bool {
 /// it (`T.Limit = max_op - T`), so the absolute threshold is `max_op - offset`. The offsets are
 /// not labelled in the header, so the lower threshold is slowdown and the higher is shutdown.
 pub fn decode_thermal_policy_limits(buf: &[u8], gpu_max_idx: u8) -> Option<(i32, i32)> {
-    let max_mc = fxp24_8_to_millic_i64(rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32);
-    if !(30_000..=150_000).contains(&max_mc) {
+    let max_raw = rd32(buf, 0x24 + 88 * usize::from(gpu_max_idx))? as i32;
+    if !(30_000..=150_000).contains(&fxp24_8_to_millic_i64(max_raw)) {
         return None;
     }
     let abs = |off: usize| -> Option<i64> {
         let raw = rd32(buf, off)? as i32;
-        (raw != 0xff00).then_some(max_mc - fxp24_8_to_millic_i64(raw))
+        if raw == 0xff00 {
+            return None;
+        }
+        // Subtract in S24.8 so rounding the offset cannot add a millidegree.
+        Some(fxp24_8_to_millic_i64(max_raw.checked_sub(raw)?))
     };
     let (a, b) = (abs(0x18)?, abs(0x1c)?);
     let (lo, hi) = (a.min(b), a.max(b));
@@ -1238,6 +1242,16 @@ mod tests {
             decode_thermal_policy_limits(&rsp, 1),
             Some((89_000, 99_000))
         );
+        // Synthetic fractional offsets on the same layout. One S24.8 step
+        // above a whole degree adds 3.90625 mC, truncated to 3 mC.
+        wr32(&mut rsp, 0x18, (-12i32 * 256 - 1) as u32);
+        wr32(&mut rsp, 0x1c, 2 * 256 - 1);
+        assert_eq!(
+            decode_thermal_policy_limits(&rsp, 1),
+            Some((85_003, 99_003))
+        );
+        wr32(&mut rsp, 0x1c, i32::MIN as u32);
+        assert_eq!(decode_thermal_policy_limits(&rsp, 1), None);
         wr32(&mut rsp, 0x1c, 0xff00); // unset offset
         assert_eq!(decode_thermal_policy_limits(&rsp, 1), None);
         assert_eq!(decode_thermal_policy_limits(&rsp, 0), None); // max op 0
@@ -1837,7 +1851,7 @@ mod tests {
         // GP100 has GPU_AVG=0, GPU_MAX=1, no memory channel.
         let mut gp100_info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
         assert_eq!(
-            crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(&mut gp100_info),
+            crate::rmapi::nvml_ctrl::thermal_channel_info_gp100(None, &mut gp100_info),
             nv_rs_abi::NvStatus::OK
         );
         let gp_map = parse_thermal_channels(&gp100_info);

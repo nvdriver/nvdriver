@@ -43,7 +43,7 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 | **Ada Lovelace** (AD102–AD107: RTX 4060–4090, L4, L40) | GSP-RM | Live silicon verified on RTX 4060; Stage 2 desktop, video and HDMI audio on RTX 4060 |
 | **Ampere** (GA100, GA102–GA107) | GSP-RM | Community-verified on silicon (RTX A4500, RTX 3080 Ti desktop) |
 | **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2060, GTX 1650; RTX 2070 on stacked integration branches, not bare `master`) |
-| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage |
+| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage: boot, `nvidia-smi` and CUDA community-verified on `master` (RTX 5090, RTX 5080, RTX 5070 Ti, RTX 5060 Ti, RTX 5060); Vulkan and display in bring-up |
 | **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
 | **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
 | **Hopper, Blackwell 1, Rubin** | GSP-RM | Wired and verified offline; no silicon yet |
@@ -177,6 +177,7 @@ The project milestones group this by architecture: [docs/MILESTONES.md](docs/MIL
 - [docs/GPU_SUPPORT_MATRIX.md](docs/GPU_SUPPORT_MATRIX.md): support per GPU and feature, results from open PRs, subsystem coverage
 - [docs/PARITY_AND_UNLOCKS.md](docs/PARITY_AND_UNLOCKS.md): verification status per architecture, workload digests, unlocked restrictions
 - [docs/PERFORMANCE.md](docs/PERFORMANCE.md): benchmarks against the proprietary driver, benchmark tools
+- [Driver benchmark](docs/DRIVER_BENCHMARK.md): paired CUDA measurements on the same GPU and [community results](benchmarks/results/SUMMARY.md). Optional `--llm` tests download about 2 GB on the first run.
 - [docs/FIELD_REPORTS.md](docs/FIELD_REPORTS.md): independent installs on real hardware
 - [docs/FEATURES.md](docs/FEATURES.md): goals and the full feature and unlock list
 - [docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md): module options, hwmon telemetry, live clock tuning

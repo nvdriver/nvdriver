@@ -69,21 +69,23 @@ pub struct LoadPlan<'a> {
 }
 
 impl LoadPlan<'_> {
+    // Borrowed regions: iterating an array of eleven by value moves it with a `memcpy` call when
+    // the iterator is not inlined, and the module gate refuses that call.
     pub fn source_end(&self) -> usize {
         [
-            self.pmu_table,
-            self.pre_os.descriptor,
-            self.pre_os.boot,
-            self.pre_os.code,
-            self.pre_os.data,
-            self.devinit.descriptor,
-            self.devinit.boot,
-            self.devinit.code,
-            self.devinit.data,
-            self.tables_upload,
-            self.scripts_upload,
+            &self.pmu_table,
+            &self.pre_os.descriptor,
+            &self.pre_os.boot,
+            &self.pre_os.code,
+            &self.pre_os.data,
+            &self.devinit.descriptor,
+            &self.devinit.boot,
+            &self.devinit.code,
+            &self.devinit.data,
+            &self.tables_upload,
+            &self.scripts_upload,
         ]
-        .into_iter()
+        .iter()
         .map(|region| region.physical + region.bytes.len())
         .max()
         .unwrap_or(0)
@@ -98,12 +100,12 @@ fn slice(bytes: &[u8], at: usize, len: usize) -> Result<&[u8], Error> {
 
 fn u16_at(bytes: &[u8], at: usize) -> Result<u16, Error> {
     let b = slice(bytes, at, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
+    Ok(crate::le::idx::u16(b, 0))
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> Result<u32, Error> {
     let b = slice(bytes, at, 4)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    Ok(crate::le::idx::u32(b, 0))
 }
 
 #[derive(Clone, Copy)]
@@ -121,13 +123,15 @@ impl<'a> Map<'a> {
         let mut efi = 0usize;
         let mut count = 0usize;
         loop {
-            if slice(rom, at, 2)? != b"\x55\xaa" {
+            if !crate::le::idx::eq(slice(rom, at, 2)?, b"\x55\xaa") {
                 return Err(Error::BadPcir);
             }
             let pcir = at
                 .checked_add(usize::from(u16_at(rom, at + 0x18)?))
                 .ok_or(Error::Truncated)?;
-            if slice(rom, pcir, 4)? != b"PCIR" || u16_at(rom, pcir + 4)? != 0x10de {
+            if !crate::le::idx::eq(slice(rom, pcir, 4)?, b"PCIR")
+                || u16_at(rom, pcir + 4)? != 0x10de
+            {
                 return Err(Error::BadPcir);
             }
             let device = u16_at(rom, pcir + 6)?;
@@ -298,7 +302,7 @@ pub fn parse_into<'a>(rom: &'a [u8], out: &mut LoadPlan<'a>) -> Result<(), Error
     let legacy = slice(rom, 0, map.legacy)?;
     let mut bit = None;
     for at in 0..legacy.len().saturating_sub(5) {
-        if &legacy[at..at + 6] == b"\xff\xb8BIT\x00" {
+        if crate::le::idx::eq(&legacy[at..at + 6], b"\xff\xb8BIT\x00") {
             if bit.replace(at).is_some() {
                 return Err(Error::BadBit);
             }
@@ -476,6 +480,39 @@ mod tests {
         );
         assert_eq!((p.tables.physical, p.scripts.physical), (0x900, 0x908));
     }
+    /// Each of the eleven regions decides the result once, so none can drop out of the array unseen.
+    #[test]
+    fn source_end_covers_every_region() {
+        type Pick = for<'p, 'a> fn(&'p mut LoadPlan<'a>) -> &'p mut Region<'a>;
+        let picks: [Pick; 11] = [
+            |p| &mut p.pmu_table,
+            |p| &mut p.pre_os.descriptor,
+            |p| &mut p.pre_os.boot,
+            |p| &mut p.pre_os.code,
+            |p| &mut p.pre_os.data,
+            |p| &mut p.devinit.descriptor,
+            |p| &mut p.devinit.boot,
+            |p| &mut p.devinit.code,
+            |p| &mut p.devinit.data,
+            |p| &mut p.tables_upload,
+            |p| &mut p.scripts_upload,
+        ];
+        let b = fixture();
+        let plan = parse(&b).unwrap();
+        assert_eq!(plan.source_end(), 0x910);
+        let long = [0u8; 0x100];
+        for (i, pick) in picks.iter().enumerate() {
+            let mut p = plan;
+            // Starts before the end of the others, so that its length decides.
+            *pick(&mut p) = Region {
+                logical: 0,
+                physical: 0x880 + i,
+                bytes: &long,
+            };
+            assert_eq!(p.source_end(), 0x980 + i, "region {i}");
+        }
+    }
+
     #[test]
     fn rejects_gp104_identity_in_legacy_pcir() {
         let mut b = fixture();
