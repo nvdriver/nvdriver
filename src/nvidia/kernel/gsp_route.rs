@@ -65,11 +65,6 @@ unsafe extern "C" {
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
     #[cfg(not(test))]
-    fn nv_rs_hwmon_update_sample(
-        gpu_id: u32,
-        sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
-    );
-    #[cfg(not(test))]
     fn nv_rs_unlock_nvenc_sessions() -> bool;
     #[cfg(not(test))]
     fn nv_rs_disable_cuda_p2() -> bool;
@@ -5206,12 +5201,8 @@ pub(crate) fn pre_for_file(
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
             let shutdown = g.thermal_shutdown_mc(&mut sample);
             // Passive hwmon needs the fresh slowdown limit even if shutdown is unavailable.
-            #[cfg(not(test))]
             if sample.valid_mask != 0 {
-                // SAFETY: the adapter copies the live sample synchronously.
-                unsafe {
-                    nv_rs_hwmon_update_sample(m.gpu, &sample);
-                }
+                crate::rmapi_node::publish_hwmon_sample(m.gpu, &sample);
             }
             if let Some(tc_mc) = shutdown {
                 if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
@@ -5386,11 +5377,7 @@ pub(crate) fn pre_for_file(
             g.hwmon_pwr_rails_for_mirror(),
             &mut sample,
         ) {
-            #[cfg(not(test))]
-            unsafe {
-                nv_rs_hwmon_update_sample(m.gpu, &sample);
-            }
-            let _ = (m.gpu, sample);
+            crate::rmapi_node::publish_hwmon_sample(m.gpu, &sample);
         }
     }
     if copied_back {
@@ -5638,15 +5625,7 @@ fn forward_r620_resized_gsp(
                     mirror_pwr_rails.as_ref(),
                     &mut sample,
                 ) {
-                    #[cfg(not(test))]
-                    // SAFETY: `gpu_id` is `m.gpu` of the caller's checked control slot
-                    // (`ga10x::get(m.gpu)` succeeded and the client belongs to the caller);
-                    // `sample` is a live stack `HwmonSample` matching the FFI `*const`
-                    // parameter for the duration of the call, and the C shim only reads it.
-                    unsafe {
-                        nv_rs_hwmon_update_sample(gpu_id, &sample);
-                    }
-                    let _ = (gpu_id, sample);
+                    crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
                 }
             }
             st
@@ -6215,9 +6194,9 @@ fn mirror_thermal_event(params: &[u8], sample: &mut nv_rs_core::gpu::hwmon_telem
 }
 
 /// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`
-/// and Linux `/sys/class/hwmon` without issuing extra RPCs. Publishes ONLY the fields decoded
-/// from the current reply via a field-masked `HwmonSample` so partial replies (such as clocks)
-/// never republish stale cached fields or touch unrelated hwmon sensors.
+/// and Linux `/sys/class/hwmon` without issuing extra RPCs. For board power, clocks and
+/// utilization, only cache the NVML facts here. Both routes pass the same R580 reply to
+/// `mirror_control_reply_with_rails` for a single publication including any selected shunts.
 #[inline(never)]
 fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u8]) {
     use nv_rs_core::gpu::hwmon_telemetry as ht;
@@ -6242,64 +6221,40 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
                 }
             }
         }
-        0x2080_a613 => {
+        ht::CMD_PMGR_PWR_MONITOR_GET_STATUS => {
             if let Some(mw) = nvml_ctrl::parse_pmgr_pwr_monitor_mw(params) {
                 if let Some(f) = node.gpus.facts_mut(gpu_id) {
                     f.live_power_mw = mw;
                 }
-                if mw > 0 {
-                    sample.power_uw = u64::from(mw) * 1000;
-                    sample.valid_mask |= ht::VALID_POWER;
-                }
             }
         }
-        0x2080_9004 => {
-            let (gpc, mclk) = nvml_ctrl::parse_clk_info_v2_khz(params);
-            if let Some(khz) = gpc {
-                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        ht::CMD_CLK_GET_INFO_V2 => {
+            if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                let (gpc, mclk) = nvml_ctrl::parse_clk_info_v2_khz(params);
+                if let Some(khz) = gpc {
                     f.live_gpc_khz = khz;
                 }
-                if khz >= 1000 {
-                    sample.gpc_mhz = khz / 1000;
-                    sample.valid_mask |= ht::VALID_GPC_CLK;
-                }
-            }
-            if let Some(khz) = mclk {
-                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                if let Some(khz) = mclk {
                     f.live_mclk_khz = khz;
                     f.live_mclk_observed = true;
                 }
-                if khz >= 1000 {
-                    sample.mem_mhz = khz / 1000;
-                    sample.valid_mask |= ht::VALID_MEM_CLK;
-                }
             }
         }
-        0x2080_a097 => {
-            let (gpu_pct, mem_pct) = nvml_ctrl::parse_perf_util_v2_pct(params);
-            if let Some(pct) = gpu_pct {
-                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        ht::CMD_PERF_GET_UTILIZATION_V2 => {
+            if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                let (gpu_pct, mem_pct) = nvml_ctrl::parse_perf_util_v2_pct(params);
+                if let Some(pct) = gpu_pct {
                     f.live_gpu_util_pct = pct;
                 }
-                sample.gpu_util_pct = pct.min(100);
-                sample.valid_mask |= ht::VALID_GPU_UTIL;
-            }
-            if let Some(pct) = mem_pct {
-                if let Some(f) = node.gpus.facts_mut(gpu_id) {
+                if let Some(pct) = mem_pct {
                     f.live_mem_util_pct = pct;
                 }
-                sample.mem_util_pct = pct.min(100);
-                sample.valid_mask |= ht::VALID_MEM_UTIL;
             }
         }
         _ => {}
     }
     if sample.valid_mask != 0 {
-        #[cfg(not(test))]
-        unsafe {
-            nv_rs_hwmon_update_sample(gpu_id, &sample);
-        }
-        let _ = (gpu_id, sample);
+        crate::rmapi_node::publish_hwmon_sample(gpu_id, &sample);
     }
 }
 
@@ -16095,6 +16050,108 @@ mod tests {
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
 
+    fn add_test_device_tree(gpu: u32, owner: u64, client: u32, dev: u32, sub: u32) {
+        for (parent, object, class) in [(0, client, CLASS_ROOT), (client, dev, 0x80), (dev, sub, 0x2080)] {
+            assert!(add(Mirror {
+                gpu,
+                owner,
+                client,
+                parent,
+                object,
+                class,
+                ..EMPTY
+            }));
+        }
+    }
+
+    #[cfg(feature = "host")]
+    fn hwmon_sample_calls() -> u32 {
+        // SAFETY: The serial kernel fixture owns the sample counter for this test.
+        unsafe { crate::rmapi_node::fixture_hwmon_update_sample_calls() }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn mirrored_telemetry_publishes_once() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::rmapi::r620_translate::SIZE_610_PMGR_PWR_MONITOR_GET_STATUS;
+
+        let (owner, client, subdev) = (0x7796, 0xc1e0_0f07, 0x2080_0f07);
+        let mut power = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        let mut clocks = std::vec![0; ht::LEN_CLK_GET_INFO_V2];
+        let mut util = std::vec![0; ht::LEN_PERF_GET_UTILIZATION_V2];
+        assert!(ht::encode_clk_get_info_v2_req(&mut clocks));
+        wr(&mut clocks, 16, 1_530_500);
+        wr(&mut clocks, 64, 7_000_000);
+        assert!(ht::encode_perf_util_v2_req(&mut util));
+        wr(&mut util, 8, 42);
+        wr(&mut util, 24, 23);
+        wr(&mut util, 0x488, 167_000);
+
+        // TU102 and AD102 R580 board totals and masks, synthetic clocks and utilization.
+        for (device, boot, mask, mw) in [
+            (0x1e30, 0x1620_00a1, 0x81fff, 7_280),
+            (0x2684, 0x1920_00a1, 0xc163b, 65_278),
+        ] {
+            assert!(ht::encode_pwr_monitor_status_req(&mut power, mask));
+            wr(&mut power, 8, mw);
+            let pmgr = ht::CMD_PMGR_PWR_MONITOR_GET_STATUS;
+            let mut node = Node::new();
+            let gpu = crate::rmapi_node::add_test_gpu(&mut node, 7, device, boot);
+            let ask = |node: &mut Node, cmd, data: &[u8], size| {
+                let reply = control_reply(cmd, 0, data);
+                let replies = [(fw::function::GSP_RM_CONTROL, reply.as_slice())];
+                crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                        add_test_device_tree(gpu, owner, client, 0x0080_0f07, subdev);
+                        let before = hwmon_sample_calls();
+                        let mut params = std::vec![0; size];
+                        if cmd == pmgr {
+                            wr(&mut params, 4, mask);
+                        }
+                        let result = control_through_pre(
+                            node,
+                            (client, owner),
+                            subdev,
+                            cmd,
+                            &mut params,
+                            &mut [],
+                        );
+                        drop_client(gpu, client);
+                        assert_eq!(result, (Some(0), 0));
+                        if size == data.len() {
+                            assert_eq!(params, data);
+                        } else {
+                            assert_eq!(rd(&params, 0x24), mw);
+                        }
+                        assert_eq!(hwmon_sample_calls() - before, 1, "{cmd:#x} size {size}");
+                    });
+                });
+            };
+            for size in [power.len(), SIZE_610_PMGR_PWR_MONITOR_GET_STATUS] {
+                node.gpus.facts_mut(gpu).unwrap().live_power_mw = 0;
+                ask(&mut node, pmgr, &power, size);
+                assert_eq!(node.gpus.facts(gpu).unwrap().live_power_mw, mw);
+            }
+            // A synthetic 99 mW is valid for hwmon alone. Keep the last NVML total.
+            wr(&mut power, 8, 99);
+            ask(&mut node, pmgr, &power, power.len());
+            ask(&mut node, ht::CMD_CLK_GET_INFO_V2, &clocks, clocks.len());
+            ask(
+                &mut node,
+                ht::CMD_PERF_GET_UTILIZATION_V2,
+                &util,
+                util.len(),
+            );
+            let facts = node.gpus.facts(gpu).unwrap();
+            assert_eq!(facts.live_power_mw, mw);
+            assert_eq!(facts.live_gpc_khz, 1_530_500);
+            assert_eq!(facts.live_mclk_khz, 7_000_000);
+            assert!(facts.live_mclk_observed);
+            assert_eq!((facts.live_gpu_util_pct, facts.live_mem_util_pct), (42, 23));
+        }
+    }
+
     #[test]
     fn mirrored_thermal_events_keep_millidegrees_and_validate_limits() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
@@ -19982,17 +20039,7 @@ mod tests {
         crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 drop_client(gpu, client);
-                for (parent, object, class) in [(0, client, CLASS_ROOT), (client, dev, 0x80), (dev, sub, 0x2080)] {
-                    assert!(add(Mirror {
-                        gpu,
-                        owner,
-                        client,
-                        parent,
-                        object,
-                        class,
-                        ..EMPTY
-                    }));
-                }
+                add_test_device_tree(gpu, owner, client, dev, sub);
                 let ask = |node: &mut Node, object: u32, cmd: u32, params: &mut [u8]| {
                     let mut top = [0u8; 32];
                     wr(&mut top, 0, client);
