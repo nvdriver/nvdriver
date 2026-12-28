@@ -45,7 +45,9 @@ BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity basel
 GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
 GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
-PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
+# `PASS name detail`, or `PASS: name` as cuda_dmabuf_uvm_export_test.c prints it. `FAIL: ...` stays with the
+# unparsed failures: its text is often an expression, not a check name.
+PARITY_LINE_RE = re.compile(r"^\s*(PASS|FAIL|SKIP)(?:(?<!FAIL):)?\s+([A-Za-z0-9_.:-]+)(?:\s+(.*))?$")
 
 # driver_version / cuda_version are NOT here: both arms run the same host userspace (580.178.04), so any difference is real.
 VOLATILE_SMI_FIELDS = {

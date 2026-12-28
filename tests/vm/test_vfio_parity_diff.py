@@ -2052,6 +2052,21 @@ class LastRoundTests(unittest.TestCase):
             self.assertFalse(self._cmp(log, log)["passed"], line)
         self.assertEqual(vdiff.parse_workload_summary("FAILED to open\n")["counts"]["fail"], 0)  # not a result line
 
+    def test_pass_and_skip_lines_with_a_colon_are_checks(self) -> None:
+        log = "PASS: export - 1 MiB\nSKIP: import no peer\nFAIL: cuInit(0) -> CUresult=1\n"
+        self.assertEqual(vdiff.parse_workload_summary(log)["checks"], {
+            "export": {"status": "PASS", "detail": "- 1 MiB"},
+            "import": {"status": "SKIP", "detail": "no peer"},
+            "FAIL_UNPARSED": {"status": "FAIL", "detail": "FAIL: cuInit(0) -> CUresult=1"},
+        })
+        tele = _smi_block("1 MHz")
+        stock = "PASS a\nPASS: export\n" + tele
+        self.assertTrue(self._cmp(stock, stock)["passed"])
+        for rust_line, status in (("SKIP: export", "SKIP"), ("", None)):  # skipped or missing in the rust arm
+            res = self._cmp(stock, f"PASS a\n{rust_line}\n" + tele)
+            self.assertFalse(res["passed"], rust_line)
+            self.assertEqual(res["check_regressions"], [{"check": "export", "stock": "PASS", "rust": status}])
+
     def test_the_smi_gpu_attribute_is_not_overwritten_by_a_child_of_that_name(self) -> None:
         xml = '<nvidia_smi_log><gpu id="{}"><gpu_id>same</gpu_id><x>1</x></gpu></nvidia_smi_log>'
         ids = [vdiff.parse_nvidia_smi_xml(xml.format(i))["gpus"][0]["gpu_id"] for i in ("00:04.0", "00:05.0")]
