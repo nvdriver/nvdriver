@@ -4142,14 +4142,22 @@ fn split_rail_limits_startup_and_rollback_clocks() {
 fn failed_voltage_only_close_retains_the_original_snapshot() {
     runtime_case(700_000, |io| {
         io.registers.set_boot_clocks();
+        io.registers.fan_source = 0; // This fixture has no fan tables.
         let (st, raised, _) = start_up_to(io, 800_000);
         assert!(raised && !st.touched && st.restore.is_none());
+        assert!(st.baseline.is_some() && st.pending_pmu_volt.is_some());
+        assert!(io.registers.retained_gv100_p0().is_none());
         io.registers.fail_read = Some(gv100_p0_boost::PMC_BOOT_0);
         teardown_gv100_p0_and_volt(
-            io, st.baseline.as_ref(), None, false, st.pending_pmu_volt.as_ref(), st.pmu_volt_loaded,
+            io,
+            st.restore.as_ref(),
+            st.baseline.as_ref(),
+            st.touched,
+            st.pending_pmu_volt.as_ref(),
+            st.pmu_volt_loaded,
         );
         assert_eq!(io.registers.retained_gv100_p0(), st.baseline);
-        assert!(io.registers.retained_gv100_pmu_volt().is_some());
+        assert_eq!(io.registers.retained_gv100_pmu_volt(), st.pending_pmu_volt);
     });
 }
 
