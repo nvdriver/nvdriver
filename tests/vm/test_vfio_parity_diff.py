@@ -2052,6 +2052,13 @@ class LastRoundTests(unittest.TestCase):
             self.assertFalse(self._cmp(log, log)["passed"], line)
         self.assertEqual(vdiff.parse_workload_summary("FAILED to open\n")["counts"]["fail"], 0)  # not a result line
 
+    def test_colon_names_preserve_smoke_failures_and_occurrences(self) -> None:
+        log = "PASS: FAIL x\nSKIP: FAIL y\nPASS x\nFAIL x\nPASS: x#2\nPASS: x%232"
+        checks = vdiff.parse_workload_summary(log)["checks"]
+        self.assertEqual(len(checks), 6)
+        for key in ("PASS", "SKIP", "x#2"):
+            self.assertEqual(checks[key]["status"], "FAIL")
+
     def test_colon_lines_keep_the_whole_check_name(self) -> None:
         # Names and details as tools/cuda_dmabuf_uvm_export_test.c prints them.
         lines = ["PASS: export whole allocation - fd=9 status=0x0 errno=0",

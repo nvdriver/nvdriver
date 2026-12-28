@@ -191,8 +191,10 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     occurrences: dict[str, int] = {}
     for raw_line in rvg.serial_lines(log_text):
         s = raw_line.strip()
-        m = PARITY_LINE_RE.match(s) or COLON_LINE_RE.match(s)
+        m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)
+        if not (m or sm):
+            m = COLON_LINE_RE.match(s)
         if sm:
             name = sm.group(1) or sm.group(3) or sm.group(4)
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
@@ -210,7 +212,9 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
             n = occurrences[name] = occurrences.get(name, 0) + 1
-            key = name if n == 1 else f"{name}#{n}"
+            # Reserve # for occurrence suffixes, including in literal colon-form names.
+            escaped = name.replace("%", "%25").replace("#", "%23")
+            key = escaped if n == 1 else f"{escaped}#{n}"
             checks[key] = {"status": status, "detail": detail}
     gsp_match = GSP_INIT_RE.search(log_text)
     # Older logs used "up" even on failure. Require both the success label
