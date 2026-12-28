@@ -36,7 +36,11 @@ CUDA verification probes. A candidate must improve active clock and verified
 throughput in each tuned domain. This is not an inference performance guarantee.
 Unsupported controls or missing telemetry never count as successful calibration.
 
-Before changing offsets it journals the pair in `tu102_vf_mhz`. Unfinished
+Before each setter the tuner journals that domain and earlier attempts in
+`tu102_vf_mhz`. Give the tuner exclusive control of VF offsets through recovery.
+Stop other tuning tools and avoid manual NVML writes while a record exists.
+The state lock serializes tuner commands. NVML provides no ownership marker
+to distinguish an independent write of the same value after a crash. Unfinished
 trials and attributed Xid faults require verified rollback to zero, not
 automatic replay. A changed board or VBIOS cannot inherit a cached overclock.
 To return to stock, stop the watcher, set both limits to zero and run
