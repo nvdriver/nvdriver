@@ -8526,6 +8526,11 @@ impl<A: RmAlloc> Table<A> {
             self.p2p_client_index.remove(entry.client, 0, slot);
             self.p2p_clients.clear_slot(slot);
             self.p2p_clients.trim_end();
+            // A failed index can contain stale links. Once the slab drains we
+            // can retry on the next insert without rebuilding under the RM lock.
+            if self.p2p_clients.is_empty() && !self.p2p_client_index.is_active() {
+                self.p2p_client_index = HandleIndex::new();
+            }
         }
     }
 
@@ -11440,6 +11445,51 @@ mod tests {
                 );
             }
             assert!(table.p2p_clients.is_empty());
+        }
+    }
+
+    #[test]
+    fn p2p_client_index_recovers_after_the_last_client_leaves() {
+        use crate::rmapi::slab::fail;
+        let page = Extent {
+            base: 0,
+            last: PAGE_64K - 1,
+        };
+        // Fail the initial buckets or the links for a second client.
+        for failed_slot in 0..2 {
+            let (mut table, a, b) = tracked_eviction_pair();
+            for (slot, obj) in [a, b].into_iter().enumerate() {
+                let deny = slot == failed_slot;
+                fail::set(deny.then_some("Vec<u32>"));
+                let result = table.register_p2p_range(obj.client, 7, obj.handle, page);
+                let hits = fail::hits();
+                fail::set(None);
+                assert_eq!(result, status::OK);
+                if deny {
+                    assert_ne!(hits, 0);
+                    assert!(!table.p2p_client_index.is_active());
+                }
+            }
+            // Reuse a hole with a live client that the failed index never linked.
+            table.end_p2p_registrations(a.client, 7);
+            assert_eq!(
+                table.register_p2p_range(a.client, 7, a.handle, page),
+                status::OK
+            );
+            for obj in [b, a] {
+                assert_eq!(
+                    table.unregister_p2p_range(obj.client, 7, obj.handle),
+                    status::OK
+                );
+            }
+            assert!(table.p2p_clients.is_empty());
+            assert_eq!(
+                table.register_p2p_range(b.client, 7, b.handle, page),
+                status::OK
+            );
+            assert!(table.p2p_client_index.is_active());
+            assert_eq!(table.p2p_client_slot(b.client), Some(0));
+            assert_eq!(table.p2p_client_slot(a.client), None);
         }
     }
 
