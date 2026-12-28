@@ -314,16 +314,15 @@ fn valid_therm_ch(ch: u8, mask: u32) -> Option<u8> {
 fn find_therm_ch_by_type(
     buf: &[u8],
     mask: u32,
-    skip_a: Option<u8>,
-    skip_b: Option<u8>,
-    accepts: impl Fn(Option<u8>) -> bool,
+    wanted: Option<u8>,
+    skip: &[Option<u8>],
 ) -> Option<u8> {
     let mut i = 0u8;
     while i < 32 {
-        if (mask & (1u32 << i)) != 0 && Some(i) != skip_a && Some(i) != skip_b {
+        if (mask & (1u32 << i)) != 0 && !skip.contains(&Some(i)) {
             let off = THERM_INFO_CHANNELS_OFF + usize::from(i) * THERM_INFO_CHANNEL_STRIDE;
             let kind = (off + 2 <= buf.len() && buf[off] != 0).then(|| buf[off + 1]);
-            if accepts(kind) {
+            if kind == wanted {
                 return Some(i);
             }
         }
@@ -334,8 +333,8 @@ fn find_therm_ch_by_type(
 
 /// Parses GPU edge, GPU hotspot, and VRAM junction channel indices from a `0x2080_853a` reply.
 ///
-/// Reads `priChIdx[]` at `+0x24` (`GPU_AVG`), `+0x25` (`GPU_MAX`), `+0x26` (`BOARD`) and `+0x27` (`MEMORY`),
-/// falling back to the per-channel table at `+0x30 + i * 0x2c` when a primary index is
+/// Reads `priChIdx[]` at `+0x24` (`GPU_AVG`), `+0x25` (`GPU_MAX`), `+0x26` (`BOARD`), `+0x27` (`MEMORY`)
+/// and, when present, `+0x28` (`PWR_SUPPLY`). Falls back to the table at `+0x30 + i * 0x2c` when a primary index is
 /// absent (`0xff`). `gpu_hotspot` is populated only when distinct from `gpu_edge`, and
 /// `vram_junc` is populated only when distinct from both GPU channels.
 pub fn parse_thermal_channels(buf: &[u8]) -> ThermalChannelMap {
@@ -347,26 +346,24 @@ pub fn parse_thermal_channels(buf: &[u8]) -> ThermalChannelMap {
     let pri_max = valid_therm_ch(buf[0x25], mask);
     let pri_board = valid_therm_ch(buf[0x26], mask);
     let pri_mem = valid_therm_ch(buf[0x27], mask);
-    let find = |kind, a, b| find_therm_ch_by_type(buf, mask, a, b, |ty| ty == Some(kind));
+    let pri_power = buf.get(0x28).and_then(|&ch| valid_therm_ch(ch, mask));
+    let non_gpu = [pri_board, pri_mem, pri_power];
+    let find = |kind, skip: &[Option<u8>]| find_therm_ch_by_type(buf, mask, kind, skip);
 
     let gpu_edge = pri_avg
         .or(pri_max)
-        .or_else(|| find(THERM_CH_TYPE_GPU_AVG, None, None))
-        .or_else(|| {
-            // Keep the lowest-bit fallback for unlabelled sensors, but never
-            // present a known board or memory temperature as the GPU edge.
-            find_therm_ch_by_type(buf, mask, pri_board, pri_mem, |ty| {
-                matches!(ty, None | Some(THERM_CH_TYPE_GPU_MAX))
-            })
-        });
+        .or_else(|| find(Some(THERM_CH_TYPE_GPU_AVG), &[]))
+        .or_else(|| find(Some(THERM_CH_TYPE_GPU_MAX), &non_gpu))
+        // Only fall back to an unlabelled sensor after trying both GPU types.
+        .or_else(|| find(None, &non_gpu));
 
     let gpu_hotspot = pri_max
         .filter(|&c| Some(c) != gpu_edge)
-        .or_else(|| find(THERM_CH_TYPE_GPU_MAX, gpu_edge, None));
+        .or_else(|| find(Some(THERM_CH_TYPE_GPU_MAX), &[gpu_edge]));
 
     let vram_junc = pri_mem
         .filter(|&c| Some(c) != gpu_edge && Some(c) != gpu_hotspot)
-        .or_else(|| find(THERM_CH_TYPE_MEMORY, gpu_edge, gpu_hotspot));
+        .or_else(|| find(Some(THERM_CH_TYPE_MEMORY), &[gpu_edge, gpu_hotspot]));
 
     ThermalChannelMap {
         gpu_edge,
@@ -1896,6 +1893,39 @@ mod tests {
         // Keep the mask-only fallback for a different, unlabelled channel.
         wr32(&mut info, 4, (1 << 2) | (1 << 4));
         assert_eq!(parse_thermal_channel_info(&info), Some(4));
+    }
+
+    #[test]
+    fn thermal_edge_prefers_gpu_max_over_a_lower_unlabelled_channel() {
+        let mut info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        info[0x24..=0x28].fill(0xff);
+        wr32(&mut info, 4, (1 << 2) | (1 << 4));
+        let off = THERM_INFO_CHANNELS_OFF + 4 * THERM_INFO_CHANNEL_STRIDE;
+        info[off] = 1;
+        info[off + 1] = THERM_CH_TYPE_GPU_MAX;
+        let map = parse_thermal_channels(&info);
+        assert_eq!(map.gpu_edge, Some(4));
+        assert_eq!(map.gpu_hotspot, None);
+        assert_eq!(map.poll_mask(), 1 << 4);
+    }
+
+    #[test]
+    fn thermal_edge_skips_the_fifth_primary_when_present() {
+        use crate::rmapi::nvml_ctrl::{thermal_channel_info_with_tables, VbiosThermalChannel};
+
+        let mut channels = VbiosThermalChannel::EMPTY;
+        channels.channel_mask = 1 << 2;
+        channels.pri_ch_idx[4] = 2;
+        let mut info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        assert_eq!(
+            thermal_channel_info_with_tables(Some(&channels), None, None, &mut info),
+            nv_rs_abi::NvStatus::OK
+        );
+        // Without the fifth index the existing short-header fallback still applies.
+        assert_eq!(parse_thermal_channel_info(&info[..0x28]), Some(2));
+        assert!(parse_thermal_channels(&info[..0x29]).is_empty());
+        wr32(&mut info, 4, (1 << 2) | (1 << 4));
+        assert_eq!(parse_thermal_channel_info(&info[..0x29]), Some(4));
     }
 
     #[test]
