@@ -38,8 +38,11 @@ unsafe extern "C" {
         d: u64,
     );
     fn nv_rs_ga10x_route_trace() -> bool;
+    fn nv_rs_hwmon_mirror_fan_rpm(gpu_id: u32, rpm: u32, request_ns: u64);
     #[cfg(test)]
     fn fixture_hwmon_fan_rpm(gpu_id: u32) -> u32;
+    #[cfg(test)]
+    fn fixture_hwmon_fan_request_ns() -> u64;
     fn nv_rs_os_capable_admin() -> bool;
     fn nv_rs_os_capable_nice() -> bool;
     fn nv_rs_current_uid() -> u32;
@@ -6202,7 +6205,8 @@ fn get_pid_info(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
 /// bytes even on success. Check the request before copyback overwrites its mask.
 enum FanQuery {
     Info,
-    Status,
+    // Date the RPM before submission so copyback cannot renew an old observation.
+    Status(u64),
 }
 
 impl FanQuery {
@@ -6227,7 +6231,7 @@ impl FanQuery {
                 // with zero RPM would be indistinguishable from a stopped fan.
                 if rd(params, 4) & 1 != 0 && rd(params, 12) == 0 && !Self::is_tach_status(params) =>
             {
-                Some(Self::Status)
+                Some(Self::Status(crate::ga10x_gsp::now_ns()))
             }
             _ => None,
         }
@@ -6248,15 +6252,16 @@ impl FanQuery {
                 }
                 g.hwmon_fan1_tach = supported;
             }
-            Self::Status if g.hwmon_fan1_tach && slot_zero => {
+            Self::Status(request_ns) if g.hwmon_fan1_tach && slot_zero => {
                 // rpmCurr is already an integer RPM. Never substitute rpmTarget,
                 // rpmLast, a normalized level or the speed of another slot.
                 let rpm = rd(params, 12);
                 if Self::is_tach_status(params) && rpm <= i32::MAX as u32 {
-                    crate::pmu_bringup::publish_hwmon_fan(g.gpu_id, None, Some(rpm));
+                    // SAFETY: Only scalars cross the FFI. The adapter locks the registered slot.
+                    unsafe { nv_rs_hwmon_mirror_fan_rpm(g.gpu_id, rpm, request_ns) };
                 }
             }
-            Self::Status => {}
+            Self::Status(_) => {}
         }
     }
 }
@@ -25330,6 +25335,7 @@ mod tests {
                         wr(&mut params, 8, 0xabab_abab);
                     }
                     let who = (client, KERNEL_MODESET_OWNER);
+                    let started = crate::ga10x_gsp::now_ns();
                     let r = control_through_pre(&mut node, who, subdev, cmd, &mut params, &mut []);
                     assert_eq!(r, (Some(0), st), "case {i}");
                     if st == 0 {
@@ -25338,6 +25344,11 @@ mod tests {
                     // SAFETY: the fixture reads its thread-local sample for this GPU.
                     let rpm = unsafe { fixture_hwmon_fan_rpm(gpu) };
                     assert_eq!(rpm, expected, "case {i}");
+                    if cmd == STATUS && expected != NONE && expected == rd(&reply, 12) {
+                        // SAFETY: This thread owns the fixture's last fan publication.
+                        let request_ns = unsafe { fixture_hwmon_fan_request_ns() };
+                        assert!((started..=crate::ga10x_gsp::now_ns()).contains(&request_ns), "case {i}");
+                    }
                 }
                 drop_client(gpu, client);
             });

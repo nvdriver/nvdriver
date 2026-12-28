@@ -1793,6 +1793,28 @@ static void test_fan_pwm_and_rpm_channels(void)
     CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
           "stale fan1_input returns -ENODATA at MIRROR_MAX_AGE_MS");
 
+    /* A delayed native R580 reply still expires two seconds after the
+     * request, including when the boundary falls inside a tick. */
+    mock_jiffies = 1500;
+    nv_rs_hwmon_mirror_fan_rpm(65, 0, 1);
+    mock_jiffies = 2000;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 0,
+          "stopped fan remains valid just before the request deadline");
+    mock_jiffies = 2001;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
+          "copyback does not renew an R580 RPM reading");
+
+    /* The reply expires while waiting for sample_lock. It must not clear
+     * PWM or overwrite a newer tachometer reading. */
+    mock_jiffies = 3000;
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 76, 1320);
+    mock_before_spin_lock = delay_poll_handoff;
+    nv_rs_hwmon_mirror_fan_rpm(65, 963, 2000 * NSEC_PER_MSEC);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == 0 && val == 76,
+          "expired mirror leaves PWM intact");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 1320,
+          "expired mirror leaves RPM intact");
+
     /* Clamping and partial clear */
     nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 76, 1320);
     nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM, 300, 0);

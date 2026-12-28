@@ -8500,7 +8500,7 @@ fn show_fan_in_hwmon(gpu_id: u32, cooler: Option<gv100_pmu_tables::Gv100FanCoole
     publish_hwmon_fan(gpu_id, pwm, cooler.map(|c| c.rpm));
 }
 
-/// Replace the fan sample. The GSP-RM tachometer path supplies RPM alone.
+/// Replace the direct fan sample or clear it on loss of tachometer support.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn publish_hwmon_fan(gpu_id: u32, pwm: Option<u32>, rpm: Option<u32>) {
     // NV_RS_HWMON_FAN_VALID_PWM and _RPM of hwmon_adapter.h.

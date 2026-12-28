@@ -189,12 +189,13 @@ struct nv_rs_hwmon_slot {
     atomic_t gpu_util_pct;
     atomic_t mem_util_pct;
     atomic_t pstate;
-    /* Live fan channels updated via nv_rs_hwmon_update_fan() (outside 128-byte HwmonSample). */
+    /* Direct and mirrored fan channels live outside the 128-byte HwmonSample. */
     atomic_t fan_valid_mask;
     atomic_t fan_pwm;
     atomic_t fan_rpm;
     unsigned long fan_pwm_stamp;
     unsigned long fan_rpm_stamp;
+    u64 fan_rpm_deadline_ns; /* R580 request deadline, zero for direct PMU samples */
     /* The provider measures the limits at every poll
      * (NV_RS_HWMON_VALID_LIMITS_LIVE, the RUSD one). Static limit
      * providers leave this false. */
@@ -500,13 +501,18 @@ static u32 nv_rs_hwmon_session(const struct nv_rs_hwmon_slot *slot)
     return slot->poll_fn ? 0 : nv_rs_ga10x_hwmon_session(slot->gpu_id);
 }
 
+static bool nv_rs_hwmon_before_deadline(u64 deadline_ns)
+{
+    return !deadline_ns || ktime_get_ns() < deadline_ns;
+}
+
 static bool nv_rs_hwmon_age_fresh(unsigned long stamp, u64 src_deadline_ns)
 {
     unsigned long ttl = nv_rs_hwmon_live_ttl_jiffies(READ_ONCE(hwmon_poll_ms));
 
     if ((unsigned long)(jiffies - stamp) >= ttl)
         return false;
-    return !src_deadline_ns || ktime_get_ns() < src_deadline_ns;
+    return nv_rs_hwmon_before_deadline(src_deadline_ns);
 }
 
 /* The longest measurement age a stamp is dated back by: older values are
@@ -1084,10 +1090,10 @@ static int nv_rs_hwmon_read_fan(struct nv_rs_hwmon_slot *slot,
         stamp = slot->fan_rpm_stamp;
         value = atomic_read(&slot->fan_rpm);
     }
-    /* Fan channels arrive only via the direct publisher nv_rs_hwmon_update_fan()
-     * (never via active read-time polling), so always bound freshness by the
-     * mirror TTL rather than the hwmon_poll_ms-derived active-poll window. */
+    /* Fan channels never use the active polling interval. A mirrored
+     * tachometer also expires at its original request deadline. */
     if (!(mask & bit) ||
+        (bit == NV_RS_HWMON_FAN_VALID_RPM && !nv_rs_hwmon_before_deadline(slot->fan_rpm_deadline_ns)) ||
         (unsigned long)(jiffies - stamp) >= msecs_to_jiffies(NV_RS_HWMON_MIRROR_MAX_AGE_MS)) {
         if (mask & bit)
             atomic_andnot(bit, &slot->fan_valid_mask);
@@ -1454,6 +1460,7 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
         atomic_set(&slot->fan_rpm, 0);
         slot->fan_pwm_stamp = 0;
         slot->fan_rpm_stamp = 0;
+        slot->fan_rpm_deadline_ns = 0;
         slot->limits_live = false;
         slot->limits_live_bits = 0;
         slot->limits_stamp = 0;
@@ -1637,7 +1644,8 @@ static void nv_rs_hwmon_update_fan_channel(struct nv_rs_hwmon_slot *slot,
     }
 }
 
-void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)
+static void nv_rs_hwmon_update_fan_until(u32 gpu_id, u32 fan_mask, u32 pwm_0_255,
+                                          u32 rpm, u64 rpm_deadline_ns)
 {
     /* Snapshot the registration cutoff at function entry so preemption
      * before lock acquisition cannot write or clear a newer same-ID
@@ -1653,6 +1661,13 @@ void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)
     slot = nv_rs_hwmon_lock_slot_at(gpu_id, max_reg_seq, &flags);
     if (!slot)
         return;
+    /* A delayed RPM-only reply must not clear PWM or replace a fresh
+     * reading if its lifetime ran out waiting for the slot. */
+    if (!nv_rs_hwmon_before_deadline(rpm_deadline_ns)) {
+        spin_unlock_irqrestore(&slot->sample_lock, flags);
+        return;
+    }
+    slot->fan_rpm_deadline_ns = rpm_deadline_ns;
     now = jiffies;
     nv_rs_hwmon_update_fan_channel(slot, fan_mask, NV_RS_HWMON_FAN_VALID_PWM,
                                    pwm_0_255, 255u, &slot->fan_pwm,
@@ -1661,6 +1676,18 @@ void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)
                                    rpm, (u32)INT_MAX, &slot->fan_rpm,
                                    &slot->fan_rpm_stamp, now);
     spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
+void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)
+{
+    nv_rs_hwmon_update_fan_until(gpu_id, fan_mask, pwm_0_255, rpm, 0);
+}
+
+void nv_rs_hwmon_mirror_fan_rpm(u32 gpu_id, u32 rpm, u64 request_ns)
+{
+    u64 deadline_ns = request_ns + NV_RS_HWMON_MIRROR_MAX_AGE_MS * NSEC_PER_MSEC;
+
+    nv_rs_hwmon_update_fan_until(gpu_id, NV_RS_HWMON_FAN_VALID_RPM, 0, rpm, deadline_ns);
 }
 
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample)
@@ -1823,6 +1850,11 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id)
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id)
 {
     (void)gpu_id;
+}
+
+void nv_rs_hwmon_mirror_fan_rpm(u32 gpu_id, u32 rpm, u64 request_ns)
+{
+    (void)gpu_id; (void)rpm; (void)request_ns;
 }
 
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm)

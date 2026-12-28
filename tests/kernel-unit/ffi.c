@@ -674,10 +674,21 @@ void nv_rs_test_rom_acpi_stats(u32 *calls, u32 *last_offset, u32 *last_bytes, vo
 
 static _Thread_local u32 fan_gpu_id;
 static _Thread_local u32 fan_rpm;
+static _Thread_local u64 fan_request_ns;
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 mask, u32 pwm, u32 rpm)
 {
+    fan_request_ns = 0;
     fan_gpu_id = gpu_id;
     fan_rpm = mask == 2 && !pwm ? rpm : UINT32_MAX;
+}
+void nv_rs_hwmon_mirror_fan_rpm(u32 gpu_id, u32 rpm, u64 request_ns)
+{
+    nv_rs_hwmon_update_fan(gpu_id, 2, 0, rpm);
+    fan_request_ns = request_ns;
+}
+u64 fixture_hwmon_fan_request_ns(void)
+{
+    return fan_request_ns;
 }
 u32 fixture_hwmon_fan_rpm(u32 gpu_id)
 {
