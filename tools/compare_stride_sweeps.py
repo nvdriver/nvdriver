@@ -237,11 +237,18 @@ def main(argv=None):
                     out.writerow([key[0], key[1], key[0] // key[1], ma[key], mb[key],
                                   ratios[key], sa[key], sb[key]])
             os.replace(tmp_path, csv_path)
+            tmp_path = None
         except OSError as err:
-            if tmp_path is not None and os.path.exists(tmp_path):
-                os.unlink(tmp_path)
             print(f"error: cannot write --csv {args.csv}: {err}", file=sys.stderr)
             return 2
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as err:
+                    print(f"warning: cannot remove temporary CSV {tmp_path}: {err}", file=sys.stderr)
 
     failed = []
     if (args.expect_min_ratio is not None or expect_within) and "0" in (ha.get("complete"), hb.get("complete")):
