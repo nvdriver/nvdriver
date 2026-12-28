@@ -154,7 +154,7 @@ def main(argv=None):
     try:
         tolerances = [float(t) for t in args.within.split(",")]
         expect_within = None
-        if args.expect_within:
+        if args.expect_within is not None:
             pct, count = args.expect_within.split(":")
             expect_within = (float(pct), int(count))
     except ValueError:
