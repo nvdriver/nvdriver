@@ -10,6 +10,7 @@
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/power_supply.h>
+#include <linux/random.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
@@ -161,6 +162,21 @@ static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
     }
     return false;
 }
+/* SD-271: exact PCI addresses only. The general pci_target wildcard must
+ * never opt a new GPU into HBM trials. Each owner gets its own session. */
+static char gv100_hbm_trial_bdf[4 * 13];
+module_param_string(gv100_hbm_trial_bdf, gv100_hbm_trial_bdf, sizeof(gv100_hbm_trial_bdf), 0444);
+MODULE_PARM_DESC(gv100_hbm_trial_bdf, "Native PMGR HBM trials: 1-4 comma-separated full SXM2 PCI addresses");
+u64 nv_rs_sxm2_trial_nonce(struct nv_rs_pci *pci)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev || !nv_rs_gv100_sxm2_rail() || strchr(gv100_hbm_trial_bdf, '*') ||
+        !nv_rs_pci_target_matches(gv100_hbm_trial_bdf, dev_name(dev)))
+        return 0;
+    return get_random_u64() | BIT_ULL(63);
+}
+
 /* Register reads for the RM API device node: the locked BAR0 read of the PCI lease. The
  * node only reads (rmapi_node.h); the lease reference taken at probe is dropped by it. */
 static int nv_rs_pci_rmapi_read32(void *cookie, u64 offset, u32 *value)

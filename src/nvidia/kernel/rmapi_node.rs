@@ -126,6 +126,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_trylock() -> i32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_sxm2_io_idle() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
@@ -9202,6 +9204,17 @@ pub(crate) unsafe fn uvm_hw_finish_unbind_ce_channel(
 pub(crate) struct RmapiNodeLockGuard(());
 
 impl RmapiNodeLockGuard {
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn trial_idle(&self, gpu: u32, retired: bool) -> bool {
+        // SAFETY: this guard excludes RM open/close and engine mutations.
+        unsafe {
+            RMAPI_NODE_PTR.as_ref().is_some_and(|node| {
+                node.gpus.minor_of(gpu).is_some() && node.gpus.all_clients_closed()
+            }) && (*ptr::addr_of!(LIVE_ENGINES)).sxm2_bar1_idle(gpu, retired)
+                && nv_rs_sxm2_io_idle()
+        }
+    }
+
     /// # Safety
     /// The caller can sleep, observes RM lock order, and releases the guard on the same task.
     #[inline(always)]
@@ -10400,6 +10413,8 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
+    /// Exact factory coefficient retained through PLL and scheduler cleanup.
+    sxm2_factory: AtomicU32,
     /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
     /// SD-3224); nothing sets or clears the hold at runtime yet.
     sched_fault_mask: AtomicU32,
@@ -10407,6 +10422,11 @@ struct HbmInstabilitySlot {
 }
 
 impl HbmInstabilitySlot {
+    fn clear_instability(&self) {
+        self.epoch.store(0, Ordering::Relaxed);
+        self.reason_mask.store(0, Ordering::Relaxed);
+    }
+
     const fn empty() -> Self {
         Self {
             key: AtomicU32::new(0),
@@ -10414,6 +10434,7 @@ impl HbmInstabilitySlot {
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
+            sxm2_factory: AtomicU32::new(0),
             sched_fault_mask: AtomicU32::new(0),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
@@ -10424,6 +10445,32 @@ const HBM_INSTABILITY_SLOTS: usize = 16;
 static HBM_INSTABILITY_EPOCHS: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
     [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
 static HBM_SLOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+// SD-271: each die owns a single permit and mailbox for the module lifetime.
+// Only its PCI attachment is temporary. Never evict history to admit a new die.
+struct Sxm2Die {
+    uuid: [core::sync::atomic::AtomicU64; 2],
+    key: AtomicU32,
+    boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot,
+    trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox,
+}
+
+impl Sxm2Die {
+    fn matches_die(&self, lo: u64, hi: u64) -> bool {
+        self.uuid[0].load(Ordering::Relaxed) == lo && self.uuid[1].load(Ordering::Relaxed) == hi
+    }
+}
+
+static SXM2_DIES: [Sxm2Die; 32] = [const { Sxm2Die {
+    uuid: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
+    key: AtomicU32::new(0),
+    boot: nv_rs_core::gpu::hbm_clock::Sxm2Boot::new(),
+    trials: nv_rs_core::gpu::gv100_sxm2::trial::Mailbox::new(),
+} }; 32];
+
+fn sxm2_die_by_key(_guard: &HbmSlotGuard, key: u32) -> Option<&'static Sxm2Die> {
+    SXM2_DIES.iter().find(|die| die.key.load(Ordering::Relaxed) == key)
+}
 
 struct HbmSlotGuard;
 
@@ -10449,13 +10496,15 @@ fn hbm_instability_key(gpu_id: u32) -> Option<u32> {
     gpu_id.checked_add(1)
 }
 
+fn hbm_slot_locked(_guard: &HbmSlotGuard, key: u32) -> Option<&'static HbmInstabilitySlot> {
+    HBM_INSTABILITY_EPOCHS.iter().find(|s| s.key.load(Ordering::Acquire) == key)
+}
+
 fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
     let key = hbm_instability_key(gpu_id)?;
-    let _guard = lock_hbm_slots();
-    for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot.key.load(Ordering::Acquire) == key {
-            return Some(slot);
-        }
+    let guard = lock_hbm_slots();
+    if let Some(slot) = hbm_slot_locked(&guard, key) {
+        return Some(slot);
     }
     if !allocate {
         return None;
@@ -10469,35 +10518,46 @@ fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInsta
     None
 }
 
-fn reset_hbm_instability_slot(gpu_id: u32) {
-    let Some(key) = hbm_instability_key(gpu_id) else {
-        return;
-    };
-    let _guard = lock_hbm_slots();
-    for slot in &HBM_INSTABILITY_EPOCHS {
-        if slot.key.load(Ordering::Acquire) == key {
-            // Preserve the slot whenever teardown left the HBM clock unverified or
-            // PFIFO scheduler bits unrestored: without a verified restore or hardware
-            // reset between removal and re-probe, the next probe must inherit these
-            // guards and resurvey/restore before permitting workloads or reclocking.
-            if slot.clock_unknown.load(Ordering::Acquire)
-                || slot.sched_pause_mask.load(Ordering::Acquire) != 0
-                || slot.sched_guard_mask.load(Ordering::Acquire) != 0
-                || slot.sched_fault_mask.load(Ordering::Acquire) != 0
-            {
-                slot.epoch.store(0, Ordering::Relaxed);
-                slot.reason_mask.store(0, Ordering::Relaxed);
-                return;
-            }
-            slot.epoch.store(0, Ordering::Relaxed);
-            slot.reason_mask.store(0, Ordering::Relaxed);
-            slot.sched_pause_mask.store(0, Ordering::Relaxed);
-            slot.sched_guard_mask.store(0, Ordering::Relaxed);
-            slot.clock_unknown.store(false, Ordering::Relaxed);
-            slot.key.store(0, Ordering::Release);
+fn release_hbm_slot_locked(_guard: &HbmSlotGuard, slot: &HbmInstabilitySlot, die: Option<&Sxm2Die>) {
+    if let Some(die) = die {
+        die.key.store(0, Ordering::Relaxed);
+    }
+    slot.sched_pause_mask.store(0, Ordering::Release);
+    slot.sched_guard_mask.store(0, Ordering::Release);
+    slot.clock_unknown.store(false, Ordering::Release);
+    slot.key.store(0, Ordering::Release);
+}
+
+fn reset_hbm_instability_slot(gpu_id: u32, report_only: bool) {
+    let Some(key) = hbm_instability_key(gpu_id) else { return };
+    let guard = lock_hbm_slots();
+    let Some(slot) = hbm_slot_locked(&guard, key) else { return };
+    let die = sxm2_die_by_key(&guard, key);
+    if report_only {
+        // stock divergence SD-271: the PCI worker has joined. A cancelled
+        // trial with no hardware obligations owes only a new boot PERF.
+        // The mailbox may already be closed if a subsequent LOAD failed.
+        // Neither case lets a new occupant inherit the permit or report.
+        if !die.is_some_and(|d| d.boot.spent() && (d.trials.awaiting_recovery() || d.trials.status() == 0)) {
             return;
         }
+    } else {
+        slot.clear_instability();
+        if die.is_some_and(|d| d.trials.status() != 0) { return; }
     }
+    // Both phases preserve unfinished restoration and fault holds.
+    if slot.clock_unknown.load(Ordering::Acquire)
+        || slot.sxm2_factory.load(Ordering::Acquire) != 0
+        || slot.sched_pause_mask.load(Ordering::Acquire) != 0
+        || slot.sched_guard_mask.load(Ordering::Acquire) != 0
+        || slot.sched_fault_mask.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+    if report_only {
+        slot.clear_instability();
+    }
+    release_hbm_slot_locked(&guard, slot, die);
 }
 
 /// Holds per-GPU back-off and restore state before a startup override or PFIFO pause.
@@ -10505,6 +10565,95 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, true).is_some()
+}
+
+/// Bind only after reserving the UUID-qualified GV100 recovery record.
+/// The slot lock serializes both UUID halves, attach, reclaim and submission.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sxm2_boot(gpu_id: u32, uuid: &[u8; 16]) -> Option<&'static nv_rs_core::gpu::hbm_clock::Sxm2Boot> {
+    use nv_rs_core::le::idx;
+    let key = hbm_instability_key(gpu_id)?;
+    let (lo, hi) = (idx::u64(uuid, 0), idx::u64(uuid, 8));
+    let guard = lock_hbm_slots();
+    if lo | hi == 0 || hbm_slot_locked(&guard, key).is_none() {
+        return None;
+    }
+    if let Some(die) = sxm2_die_by_key(&guard, key) {
+        return die.matches_die(lo, hi).then_some(&die.boot);
+    }
+    let die = if let Some(die) = SXM2_DIES.iter().find(|d| d.matches_die(lo, hi)) {
+        if die.key.load(Ordering::Relaxed) != 0 { return None; }
+        die
+    } else {
+        let fresh = SXM2_DIES.iter().find(|d| d.uuid.iter().all(|w| w.load(Ordering::Relaxed) == 0))?;
+        fresh.uuid[0].store(lo, Ordering::Relaxed);
+        fresh.uuid[1].store(hi, Ordering::Relaxed);
+        fresh
+    };
+    die.key.store(key, Ordering::Relaxed);
+    Some(&die.boot)
+}
+
+/// SD-271: the PCI retention owner verified a cold reset of this exact die.
+/// Forget only its pre-reset HBM obligations, never another owner's fault
+/// hold, the spent permit, or a cancelled trial awaiting the new boot PERF.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retire_sxm2_guards(gpu: u32, uuid: &[u8; 16], factory: u32) -> bool {
+    use nv_rs_core::le::idx;
+    let Some(key) = hbm_instability_key(gpu) else { return false };
+    let guard = lock_hbm_slots();
+    let Some(die) = sxm2_die_by_key(&guard, key) else { return false };
+    let Some(slot) = hbm_slot_locked(&guard, key) else { return false };
+    if !die.matches_die(idx::u64(uuid, 0), idx::u64(uuid, 8)) || !die.boot.spent()
+        || factory == 0 || slot.sched_fault_mask.load(Ordering::Acquire) != 0
+        || slot.sxm2_factory.compare_exchange(factory, 0, Ordering::AcqRel, Ordering::Acquire).is_err()
+    {
+        return false;
+    }
+    slot.clear_instability();
+    release_hbm_slot_locked(&guard, slot, Some(die));
+    true
+}
+
+pub(crate) fn trial_slot(gpu: u32) -> Option<&'static nv_rs_core::gpu::gv100_sxm2::trial::Mailbox> {
+    let key = hbm_instability_key(gpu)?;
+    Some(&sxm2_die_by_key(&lock_hbm_slots(), key)?.trials)
+}
+
+/// Called with the trial mutex held. Invalidate accepted peer work before
+/// publishing recovery, under the same slot lock that admits NEXT. No I/O
+/// or waiting for the worker here. Even a quick rollback cannot revive it.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retain_trial_recovery(trial: &nv_rs_core::gpu::gv100_sxm2::trial::Lease<'_>, current: u8) {
+    let _guard = lock_hbm_slots();
+    for die in &SXM2_DIES {
+        die.trials.revoke_uncommitted();
+    }
+    trial.retain_recovery(current);
+}
+
+/// Zero reads status. Writes compare session and previously observed divider.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_sxm2_trial(gpu: u32, word: u64) -> u64 {
+    let Some(key) = hbm_instability_key(gpu) else { return 0 };
+    // SD-271: serialize admission even across independent userspace namespaces.
+    // A worker can retire a request concurrently but cannot start one here.
+    let now = crate::clock::LinuxClock.monotonic_ns();
+    let guard = lock_hbm_slots();
+    let Some(die) = sxm2_die_by_key(&guard, key) else { return 0 };
+    if word == 0 { return die.trials.status(); }
+    let other_pending = SXM2_DIES.iter().any(|s| {
+        !core::ptr::eq(s, die) && s.trials.pending()
+    });
+    u64::from(die.trials.submit_exclusive(word, now, other_pending))
+}
+
+/// Only the owning GPU's locked worker can arm or discharge the obligation.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sxm2_factory_guard(gpu_id: u32, from: u32, to: u32) -> bool {
+    hbm_instability_slot(gpu_id, false).is_some_and(|s| {
+        s.sxm2_factory.compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    })
 }
 
 #[inline]
@@ -13092,22 +13241,23 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
     }
 }
 
-/// Reclaims a removed GPU's retained HBM instability/PFIFO-pause slot ONLY AFTER
-/// `nv_rs_gpu_owner_runtime_stop` has completed cleanly AND teardown verified both
-/// the HBM clock and PFIFO scheduler restoration (`clock_unknown == false` and
-/// `sched_pause_mask == 0 && sched_guard_mask == 0`). If either remains unverified,
-/// the slot is preserved for the next probe of the same GPU.
+/// Ordinary reclaim requires a successful runtime stop. The final PCI join
+/// also permits detaching an otherwise clean, cancelled SXM2 trial whose
+/// PERF acknowledgement is still owed by the original die. Neither path
+/// may discard hardware recovery state or another owner's scheduler hold.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and `node` is either null or the live RMAPI node.
+/// `report_only` is reserved for PCI removal after the final worker join.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(node: *mut Node, gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_rmapi_hbm_slot_reclaim(node: *mut Node, gpu_id: u32, report_only: bool) {
+    if report_only && !valid(node) { return; }
     // SAFETY: the caller holds the node lock and valid() guards the node access.
     unsafe {
         if valid(node) && (&*node).gpus.facts(gpu_id).is_some() {
             return;
         }
-        reset_hbm_instability_slot(gpu_id);
+        reset_hbm_instability_slot(gpu_id, report_only);
     }
 }
 

@@ -25,6 +25,120 @@ Existing entries keep their original numbers.
 
 ## PMU and FBQ
 
+### SD-272: wait for the SXM2 PERF change notification to retire
+
+- **Stock [A/O]:** `_nv015019rm` posts `13/0a` without a caller callback.
+  `_nv052433rm` copies only a private header on this path. All 24 captured
+  retirements on the four boards had flags 3 and a nonzero final timing word.
+- **nvdriver:** `pmu_fbq::Transport` requires matching private retirement
+  before committing a governor vote. Stop on ambiguous completion.
+- **Why:** the posted status byte alone cannot establish completion.
+- **Stock's likely reason:** guess: the caller needs no synchronous result.
+- **Suspect it when:** a controller stays held despite correct readback.
+- **Code:** `src/nvidia/src/gpu/pmu_fbq.rs`, `notify_sxm2_perf`.
+- **Status:** intentional, opt-in SXM2 path only.
+
+### SD-274: fixed-rail clock transactions on GV100 SXM2
+
+- **Stock [A/O]:** the captured sequence brackets changes with `0d/0a`,
+  reason 4 (`_nv020700rm`), checks voltage, orders `0e/02` and `0d/0b`
+  according to direction and posts `11/02` for both channels before release.
+  `_nv052383rm` consults per-channel state before posting.
+- **nvdriver:** `gv100_sxm2::transition` admits only plans covered by the
+  observed rail, never requests voltage changes and does not synthesize
+  channel state. Unit 11 traffic excludes this owner. Check two divider
+  samples before PERF and one after. A PERF event (`_nv050826rm` /
+  `_nv015017rm`) before publication invalidates the plan; a later one
+  informs the next decision. Verify the same rail, memory, VF generation,
+  thermal tier and host requests. Only this owner may submit while active.
+  Recheck generation around a copy of the needed prefix of the 0x50110-byte
+  window (`_nv020035rm`, SD-107), limiting periodic BAR2 traffic.
+- **Why:** do not assume successful voltage sequencing. At 100 W a two-step
+  recovery skipped an intermediate frequency. After crossing the limit,
+  approach the last over-budget divider from below; require 32 accepted
+  adjacent votes before retry and two more before further increases. A
+  budget change clears this history. These are host policy constants.
+- **Stock's likely reason:** guess: full sequencing coordinates voltage and clocks.
+- **Suspect it when:** recovery pauses, a second owner is refused or a
+  valid-looking VF copy is rejected after a generation change.
+- **Code:** `gpu/gv100_sxm2/{transition,rpc,owner}.rs`, `kernel/gv100_rail.rs`.
+- **Status:** experimental. Captures do not establish that omitting stock
+  channel commands is equivalent to stock behavior.
+
+### SD-279: match the PG503 power policy to the board tables
+
+- **Stock [A/O]:** `_nv013040rm` and PMGR constructors handle multiple
+  topologies. Both PG503-0201 captures place TGP ROM row 2 in slot 16 with
+  FE/FD. PG503-0203 uses slot 4. All four class 0x28 poll masks at +0x1c
+  include channel 1 (class 0x27 slot 6, BA1XHW type 9), giving 0x83.
+- **nvdriver:** `gv100_pmu_tables::Sxm2Groups` checks source tables and
+  TGP bounds before using measured slot, monitor, VPSTATE and I2C defaults.
+  CRCs identify revisions only. See SD-74 for generic polling behavior.
+- **Why:** reusing a generic layout can target a different policy.
+- **Stock's likely reason:** guess: the full board constructors resolve these links.
+- **Suspect it when:** a new ROM is refused or a TGP client is missing.
+- **Code:** `gpu/gv100_pmu_tables.rs`, `gpu/gv100_pmu_tables/sxm2_setup.rs` (SD-215 bounds).
+- **Status:** restricted to the two observed layouts.
+
+### SD-3157: additional P0 MCLK points on PG503
+
+- **Stock [A/O]:** `_nv020035rm` configures CLK VF windows. Four captures
+  show a single MCLK point (program 3, equation 0x29, 877 MHz), then DISP.
+- **nvdriver:** `pmu_clk_groups` may extend only P0's MCLK maximum, keep
+  slot 128 for factory and add one manual point or the SD-271 trial points under program 3. Shift the three
+  display ranges and require a matching PMU status layout and rail floor.
+  Both supported layouts use the GV100 memory ceiling. The TGP policy slot
+  selects a power row, not an HBM bin. SD-271 honors per-device fault history.
+- **Why:** preserve a distinct factory point and avoid identifying a point
+  by frequency alone. See SD-192 and SD-134 for the transition guards.
+- **Stock's likely reason:** guess: stock stays within qualified memory timings.
+- **Suspect it when:** VF snapshots are rejected, clocks differ or ECC rises.
+- **Code:** `gpu/pmu_clk_groups.rs`, `gpu/gv100_sxm2/owner.rs`, `gpu/gv100_pmu_tables.rs`.
+- **Status:** experimental host policy. The extra point is absent from stock.
+
+### SD-271: bounded HBM calibration by the native PG503 owner
+
+- **Stock [A/O]:** the captured 580.178.04 CLK tables contain a single factory
+  MCLK (SD-3157). `_nv060973rm` checks voltage and `_nv015019rm` reports PERF.
+  The captures provide no evidence for a userspace OC ladder.
+- **nvdriver:** each explicitly selected BDF may use its first survey permit
+  for one ascending sequence. Trials run serially. The driver owns the PLL and reports a trial
+  only after VF, power, idle, ECC, PLL and PERF checks. `nvdriver-tune` uses
+  its HBM streaming verifier and never writes an HBM map on this route.
+  Promotion and trial confirmation require a GPU below 70 C and all four
+  HBM readings with no thermal reduction. Warm GPU readings still reach the
+  governor, including its 75 C reduction. Cancelled trials block peers during
+  rollback, scheduler cleanup and PERF retirement, including on worker exit.
+  After an interrupted step the successor must survey factory, the last
+  verified step or the attempted step on all PLLs. Only factory may be written.
+  A verified cold reset of the same die can retire the retained checkpoint
+  and matching HBM guards together. A waiting record requires a newer probe
+  generation and its module pin; a claimed record requires the current owner.
+  A stale generation, a mismatched factory guard or a scheduler fault hold
+  prevents retirement. The checkpoint and module pin then remain in place.
+  If only the factory PERF report remains, the final PCI worker join can
+  release the old attachment. The cancelled mailbox still follows the die's
+  UUID and blocks new trials on peers. The next start of that die still needs
+  precharge admission, a complete factory survey and boot PERF retirement.
+  The matching PERF retirement closes the mailbox before the following
+  PMGR LOAD. A rollback also cancels uncommitted peer steps, including
+  accepted NEXT requests. The final raise check and write are serialized
+  with this cancellation; the factory return does not need peer approval.
+  If the original die never returns, leave trials disabled until a planned
+  clean boot. Removal and lease expiry cannot confirm a missing PERF report.
+  Neither path renews the promotion permit.
+- **Why:** provide a trial bound to a particular worker and divider, with a
+  deadline independent of the CUDA process and a retained factory obligation.
+- **Stock's likely reason:** guess: validated timing and voltage are board-specific.
+- **Suspect it when:** a multi-point VF image is rejected, a transition stalls
+  at factory or the owner requests rollback after the probe disappears.
+- **Code:** `gpu/gv100_sxm2/{trial,owner}.rs`, `gpu/hbm_clock.rs`,
+  `kernel/gv100_rail.rs`, `hwmon_adapter.c`, `nvdriver-tune/src/calibrate/trial.rs`.
+- **Status:** experimental. Host replay simulates additional VF rows and PMU
+  responses. The pre-port build in #3095 passed short trials up to NDIV 82 on
+  both 1db1 and 1db5. Corrected ECC was observed above 74 on individual 1db1
+  cards in earlier, longer workloads. Short trials do not establish stability.
+
 ### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
 
 - **Stock:** 580.178.04 reports Xid 62 for a halted power management unit (`_nv052650rm`, `0xa1875a`). It has no such
@@ -186,6 +300,38 @@ Existing entries keep their original numbers.
 
 ---
 
+### SD-134: isolated FB idle observation during an SXM2 memory transition
+
+- **Stock [A/O]:** `_nv050960rm` reads a 31-bit count and resets it with bit 31.
+  The GV100 capture has an FB-only mask (`0x80`) at `0x10a544`. Stock stays
+  within its qualified memory timings; this is not evidence of stock overclocking.
+- **nvdriver:** before creating a session the caller must supply this GPU's
+  current `runtime_hbm_precharge` result (SD-193). A refusal blocks both
+  promotion and rollback for that start, regardless of PLL or ECC readings.
+  The caller retains one `Sxm2Boot` and mailbox per verified silicon UUID
+  for the lifetime of the loaded driver. A clean removal releases the PCI
+  binding, not the history. Unfinished hardware recovery blocks address reuse.
+  If only factory PERF reporting remains, the final PCI join can release
+  the address while the cancelled mailbox stays with the die (SD-271).
+  The 32-entry history never evicts a die; exhaustion refuses a new identity.
+  Its first valid survey takes the only promotion
+  permit (one boot raise or one SD-271 sequence). Re-survey never renews it. Under RM admission with
+  every runlist paused, `Sxm2IdleWindow` in `pmu_pmgr.rs` borrows slot 4 only
+  if clear. Each write guard requires 100 new reference cycles, intact masks and
+  zero GR/CE, PGRAPH and FB activity. Slot 2 retains upstream's FB-only mask. The
+  owner must reserve slot 4 across retries and check `cleanup_due` separately
+  from factory restoration. Only a matching interrupted stage may resume.
+- **Why:** keep an independent short observation during the final survey.
+  With the former PCIe-inclusive mask on four
+  V100-SXM2 boards adjacent reads added about 32 cycles. On one 16 GiB board
+  slot 4 was quiet for 48/48 adjacent pairs and detected 10/10 host/device
+  copies of 16 MiB. This does not establish coverage of every DMA source.
+- **Stock's likely reason:** Guess: count framebuffer use separately from host traffic.
+- **Suspect it when:** a busy window defers rollback or leaves memory at factory.
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`Sxm2Memory`, `Sxm2Boot`),
+  `src/nvidia/src/gpu/pmu_pmgr.rs` (`Sxm2IdleWindow`, `IdleLease`).
+- **Status:** experimental primitive; no change to the generic idle requirement.
+
 ### SD-67: the GV100 memory idle counter also counts PCIe activity
 
 - **Stock:** the memory counter has mask `0x80` (FB) in a V100 trace of stock (`0x10a544`).
@@ -227,6 +373,8 @@ Existing entries keep their original numbers.
   back. Afterwards it writes the whole saved word (`_nv028122rm`).
 - **nvdriver:** sets the bit of every runlist in the card's device table and goes on only if all of them read back as
   set. Afterwards it clears only the bits that it set itself.
+  A PGRAPH read error, all-ones result or PRI fault defers the immediate restore. The PG503 owner also requires an
+  exact `0x1fff` mask and readback and retains the pause for recovery by a successor on loss of contact.
 - **Why:** the memory PLL is written next, and no runlist may start work on a clock that is changing. Other parts of
   the driver hold bits in the same register.
 - **Stock's likely reason:** guess: after a fault it only has to keep the faulted channel from running again.
@@ -384,6 +532,9 @@ Existing entries keep their original numbers.
   reserves ten for every script (`_nv056273rm`). When the precharge time is not confirmed (the PMU answers with an
   error or not in time, or the time does not read back), nvdriver leaves the memory clock alone until the next start:
   `v100_hbm_ndiv` is ignored, an ECC error lowers nothing, and the teardown writes no clock. The kernel log says so.
+  An SXM2 successor with a retained checkpoint checks the existing timing before it can restore a clock. It does
+  not run the script over an unresolved transaction. If a board requiring RP 20 does not already report it,
+  the checkpoint stays pending and this start fails before any PLL or scheduler write.
 - **Why:** nothing else can start before the script is through, so there is no use for a callback. The start of a GV100
   has no display object. The PMU answers only after the script has ended, and its stop waits for the memory without a
   limit. An error in a script halts the PMU, and nothing on that path lets the traffic go on. So after a missing answer
@@ -423,7 +574,7 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_ask_vfe_vars`, `log_card_rail`), comment `stock divergence
   SD-211`. **Status:** open.
 
-### SD-213: the PMU gets its sample rings on GV100, but nothing fills or reads them
+### SD-213: GV100 sample rings have no client reader
 
 - **Stock:** RM tells the PMU once per start where its two sample rings are (unit 0x04, function 0, `_nv052316rm`).
   The power policies write to ring 0 after PMGR LOAD. The performance monitor writes to ring 1. RM sets it up with
@@ -433,14 +584,15 @@ Existing entries keep their original numbers.
 - **nvdriver:** sends the same command, but only after the PMU has accepted all board-object groups for its power
   readings. Without those groups, after a refused one, or when the PMU refuses the command, the rings stay closed.
   When the answer does not come in time, their state is unknown: the PMU may still open them. Until it answers there
-  are no power readings either, as after any other request without an answer (SD-211). The driver sends neither PMGR
-  LOAD nor the commands of unit 0x11, so both rings stay empty, and no control reads them.
+  are no power readings either, as after any other request without an answer (SD-211). The generic path sends neither PMGR
+  LOAD nor the commands of unit 0x11. The opt-in PG503 owner (SD-274) checks the unique live mapping and the
+  write-position reply before PMGR LOAD, so ring 0 can receive samples. No control reads the rings.
 - **Why:** without the groups the PMU has no power policy that could write. No control of this driver
   takes a value from the rings.
 - **Stock's likely reason:** guess: the rings give clients a history of samples without a request to the PMU for each.
 - **Suspect it when:** a client gets no history of GPU load or power samples. Or the PMU halts at `0x2a03c` of its
   code after PMGR LOAD: then the rings were not open. Stage 26 of the power log has the status and the answer. A start
-  without a stage 26 did not send the command.
+  without a stage 26 did not send the command on the generic path.
 - **Code:** `src/nvidia/src/gpu/pmu_sample_rings.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`pmu_open_sample_rings`),
   comment `stock divergence SD-213`.
 - **Status:** open.
@@ -3490,7 +3642,7 @@ Existing entries keep their original numbers.
 
 - **Stock:** 580.178.04 returns `0x2080a60b` from a 120-record PMU ring (`_nv058571rm` at `0x94e630`, `_nv052318rm`, `_nv052317rm`). Each record has a PTIMER timestamp, a validity word and power in milliwatts. The Falcon power policy code writes it after an evaluation.
 - **nvdriver:** records the valid board-power measurements of the GV100 and legacy Maxwell/Pascal runtime tick using its existing PTIMER reading. GV100 returns an empty ring before a usable reading; non-GV100 physical boards return `NOT_SUPPORTED` (`0x56`) until a valid board-power sample is recorded (matching `_nv058571rm` when no power monitor is initialized, though before the first tick completes an initialized legacy board returns `NOT_SUPPORTED` rather than stock's empty `OK` reply). The driver adds no reading if board power or PTIMER could not be read.
-- **Why:** we do not send PMGR LOAD (SD-213), so stock's PMU ring is not populated. The available data is the board-power reading used in our telemetry.
+- **Why:** the generic path does not send PMGR LOAD, so the PMU does not populate the power ring. The opt-in fixed-rail PG503 owner (SD-274) sends LOAD after CLK and PERF with verified PROM tables and a private FBQ. Ring 0 can then receive samples, but no client control reads it (SD-213). Both paths use the runtime board-power measurement for this reply.
 - **Stock's likely reason:** guess: recording each firmware evaluation keeps the times and the power-policy samples together.
 - **Suspect it when:** the sample rate differs from stock or a card with no valid measurement returns an empty history.
 - **Code:** `src/nvidia/src/rmapi/power_log.rs`, `src/nvidia/src/rmapi/gpu.rs` (`CMD_PMGR_A60B`, comment `stock divergence SD-282`).
@@ -3704,7 +3856,9 @@ Existing entries keep their original numbers.
   On a Quadro GV100 that includes the balance row: it moves the duty of a PWM (`0xe118`) to shift load between the
   power inputs (`0x143a1`). A Tesla V100 PCIe has no such row. The policies change no clock themselves: the PMU sends
   a message, and the RM sets its clock limits from it (`_nv050826rm` `0x8680f0`).
-- **nvdriver:** does not send LOAD. If it reads the power through the PMU, it uploads the tables of these policies,
+- **nvdriver:** the generic path does not send LOAD. Only the opt-in fixed-rail PG503 owner
+  (`gv100_sxm2/owner.rs`, SD-274) sends it after CLK and PERF, with verified PROM tables and a private FBQ.
+  This does not resolve input balancing on Quadro. If the generic path reads the power through the PMU, it uploads the tables of these policies,
   because the readings need them. The clock governor keeps the limits (SD-186). Nothing balances the inputs, and the
   PWM pin stays low.
 - **Why not LOAD alone:** its first evaluation looks for the GPC clock domain in the clock groups, which nvdriver
@@ -3735,7 +3889,10 @@ Existing entries keep their original numbers.
   downstep), takes no mutex and can be interrupted between them. When a stack does not answer there is no reading
   until the next tick. A stack without an enabled partition is left out. Without a reading the reply of `0x2080853b`
   leaves the memory channel out of its mask, and NVML reports the temperature as not supported.
-- **Why:** nvdriver sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
+- **Why:** the ordinary path sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
+  The opt-in PG503 path loads HBM devices 11..15. Only its PMU drives the ports: the owner asks for THERM
+  channel status 24..27 and publishes the maximum of four valid readings. `_nv058901rm` gives the status
+  window and strides. All 22 recorded GETs selected the same four channels and read each temperature at +12.
 - **Stock's likely reason:** guess: the PMU's thermal and fan policies can use the value too.
 - **Suspect it when:** the memory temperature jumps or disappears after the PMU has been given a thermal device for the
   HBM2 (class `0x10` to `0x13`): then both would use the port, and the worker's reading has to go.
@@ -3757,7 +3914,12 @@ Existing entries keep their original numbers.
   (normally 200 ms, and 50 ms during a power downstep) through `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP`
   `0x4`). The GPU die keeps its fixed thermal steps. The enforced limit query reports the user or board-default limit.
   The memory cap is applied inside the governor.
-- **Why:** nvdriver sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
+  The opt-in PG503 owner also applies `ThermalPowerLimit::tick` once per fresh board power sample,
+  using PMU stack readings (SD-230). Missing readings retain the row's vote. The lower of this vote and
+  the independently confirmed PMU limit governs the clocks; only an operator change requests a policy
+  reload. Neither a thermal vote nor its release changes the operator request or the fixed LOGIC rail.
+- **Why:** the ordinary path sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
+  The PG503 path sends both, but the fixed-rail clock governor still needs a host ceiling on every fresh sample.
 - **Stock's likely reason:** guess: the PMU keeps regulating even if the host CPU is busy or stalled.
 - **Suspect it when:** hot memory recovers slowly or stays above its limit on copy loads that need GPC below 555 MHz.
 - **Code:** `ThermalPowerLimit`, `runtime_hbm_temp_and_limit` and `publish_vbios_limits_and_vf`. **Status:** open.
