@@ -2254,15 +2254,30 @@ static void nv_rs_dmabuf_rt_restore_work_fn(struct work_struct *work)
     spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
     pdev = slot->pdev;
     rt_gen = slot->pm_gen;
-    slot->pdev = NULL;
-    slot->pm_gen = 0;
-    slot->queued = false;
+    if (!pdev) {
+        slot->pm_gen = 0;
+        slot->queued = false;
+        spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
+        return;
+    }
     spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
 
-    if (!pdev)
-        return;
-
-    (void)nv_rs_dmabuf_restore_runtime_gen_impl(pdev, rt_gen, false, 0, true);
+    /* Keep the slot bound to `pdev` until restore completes so another GPU
+     * cannot enqueue onto this still-running work item and stall behind it. */
+    for (;;) {
+        (void)nv_rs_dmabuf_restore_runtime_gen_impl(pdev, rt_gen, false, 0, true);
+        spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
+        if (slot->pm_gen > rt_gen) {
+            rt_gen = slot->pm_gen;
+            spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
+            continue;
+        }
+        slot->pdev = NULL;
+        slot->pm_gen = 0;
+        slot->queued = false;
+        spin_unlock_irqrestore(&nv_rs_dmabuf_block_lock, flags);
+        break;
+    }
     pci_dev_put(pdev);
 }
 
