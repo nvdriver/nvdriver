@@ -136,13 +136,20 @@ class IdleSample(unittest.TestCase):
 
     def test_idle_energy_errors_stop_without_retry_or_workload(self):
         self.gpu = "ad102"
-        for values, expected in [([None], [3, None]), ([0], [0, 0]), ([20, 19], [0, 19]),
-                                 ([(1 << 64) - 1], [0, (1 << 64) - 1])]:
+        for values, expected, error in [
+            ([None], [3, None], "energy_mj NVML status 3"),
+            ([0], [0, 0], "invalid energy counter"),
+            ([20, 19], [0, 19], "energy counter decreased"),
+            ([(1 << 64) - 1], [0, (1 << 64) - 1], "invalid energy counter"),
+        ]:
             with self.subTest(values=values):
                 self.nv.reset_mock()
                 self.energy_readings(values)
                 result = probe.capture(self.gpu, self.bus, energy_only=True)
                 self.assertFalse(result["ok"])
+                self.assertEqual(result["error"], error)
+                self.assertEqual(sum(c.args[0] == "nvmlDeviceGetTotalEnergyConsumption"
+                                     for c in self.nv.raw.call_args_list), len(values))
                 self.assertEqual(len(result["samples"]), len(values))
                 self.assertEqual(result["samples"][-1]["fields"]["energy_mj"], expected)
                 self.assertNotIn("delta_mj", result["samples"][-1])
