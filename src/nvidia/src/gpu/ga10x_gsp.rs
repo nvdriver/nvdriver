@@ -1369,7 +1369,7 @@ impl Bar1Invalidate {
             Some(ArchFamily::Turing) => Self::Turing,
             // GA100 (implementation 0) keeps the generic invalidate. GA10x and AD10x do not.
             Some(ArchFamily::Ampere) if chip.implementation != 0 => Self::Ampere,
-            // stock divergence SD-324: rebind + per-PDB invalidate on bare-metal Ada too
+            // stock divergence SD-3357: rebind + per-PDB invalidate on bare-metal Ada too
             Some(ArchFamily::Ada) => Self::Ampere,
             _ => Self::AllPdbs,
         }

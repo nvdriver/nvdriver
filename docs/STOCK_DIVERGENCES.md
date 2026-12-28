@@ -1068,7 +1068,7 @@ Existing entries keep their original numbers.
   (`heap_info`), comments `stock divergence SD-177`.
 - **Status:** open.
 
-### SD-324: bare-metal Ada rebinds the BAR1 instance block via `0xb80f40` and uses the GA10x per-PDB invalidate
+### SD-3357: bare-metal Ada rebinds the BAR1 instance block via `0xb80f40` and uses the GA10x per-PDB invalidate
 
 - **Stock:** in 620.85.02 (`g_kern_bus_nvoc.c`, `kern_bus_tu102.c:275-325`), AD102..AD107 wire
   `kbusBar1InstBlkBind_TU102` as VF-only while `g_kern_gmmu_nvoc.c` dispatches `kgmmuCommitTlbInvalidate_TU102` +
@@ -1084,7 +1084,7 @@ Existing entries keep their original numbers.
 - **Suspect it when:** an AD10x GPU fails BAR1 bring-up or rollback on `0xb80f40`/`0xb80f50` (for example on a SKU
   or vGPU configuration where the VF BAR1 bind register behaves differently from GA10x), or hits VF MMU faults
   during BAR1 root updates.
-- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`Bar1Invalidate::from_boot`, comment `stock divergence SD-324`).
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`Bar1Invalidate::from_boot`, comment `stock divergence SD-3357`).
 - **Status:** open.
 
 ## UVM
