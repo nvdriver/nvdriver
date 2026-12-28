@@ -1212,9 +1212,13 @@ pub fn parse_inforom_header(raw: &[u8]) -> Result<InfoRomObjectHeader, NvStatus>
     parse_inforom_header_with_checksum(raw, true)
 }
 
-/// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
-pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus> {
-    let header = parse_inforom_header(raw)?;
+/// Validates an InfoROM `ROM`/`RFR`/`ROX` root directory header (`_nv013760rm`) and returns
+/// `(header, max_slots)` without copying the 19-entry table by value.
+fn validate_inforom_directory_header(
+    raw: &[u8],
+    verify_checksum: bool,
+) -> Result<(InfoRomObjectHeader, usize), NvStatus> {
+    let header = parse_inforom_header_with_checksum(raw, verify_checksum)?;
     if !crate::le::idx::eq(&header.object_type, b"ROM")
         && !crate::le::idx::eq(&header.object_type, b"RFR")
         && !crate::le::idx::eq(&header.object_type, b"ROX")
@@ -1226,6 +1230,29 @@ pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus>
         0x70 => 19usize,
         _ => return Err(NvStatus(0x25)),
     };
+    Ok((header, max_slots))
+}
+
+/// Checks whether a valid InfoROM `ROM`/`RFR`/`ROX` directory object lists `tag`, avoiding
+/// by-value return of [`InfoRomDirectory`] in kernel-object callers (`no memcpy` gate).
+pub fn inforom_directory_lists_tag(
+    raw: &[u8],
+    tag: &[u8; 3],
+    verify_checksum: bool,
+) -> Result<bool, NvStatus> {
+    let (_, max_slots) = validate_inforom_directory_header(raw, verify_checksum)?;
+    for slot in 0..max_slots {
+        let off = 0xe + slot * 5;
+        if crate::le::idx::eq(&raw[off..off + 3], tag) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Parses an InfoROM `ROM` / `RFR` / `ROX` root directory object (`_nv013760rm`).
+pub fn parse_inforom_directory(raw: &[u8]) -> Result<InfoRomDirectory, NvStatus> {
+    let (header, max_slots) = validate_inforom_directory_header(raw, true)?;
     let mut entries = [InfoRomDirEntry {
         object_type: [0; 3],
         offset: 0,

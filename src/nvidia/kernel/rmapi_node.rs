@@ -5061,7 +5061,7 @@ unsafe fn apply_live_inforom_retired_pages(
 ) -> Result<(), i32> {
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
     if scratch.pbl.count == 0 && try_gp100_block_fs {
-        let flat_pbl_clean = scratch.pbl.is_carve_verified();
+        let flat_pbl_absent = scratch.pbl.confirmed_absent;
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
             use nv_rs_core::gpu::registers::RegisterIo;
@@ -5085,7 +5085,7 @@ unsafe fn apply_live_inforom_retired_pages(
                 }
                 nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Absent => {
                     // Both flat PROM and JFFS block-FS scans cleanly confirmed no PBL exists.
-                    scratch.pbl.confirmed_absent = flat_pbl_clean;
+                    scratch.pbl.confirmed_absent = flat_pbl_absent;
                 }
                 nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Error => {}
             }

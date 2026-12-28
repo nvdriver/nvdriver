@@ -315,9 +315,9 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
     }
 
     /// Validates one area header starting from an already-read first dword.
-    /// Returns `None` on PROM read failure, `Some(Ok(size))` on a valid header,
-    /// `Some(Err(true))` when `"JFFS"` v2 matched with invalid bounds/size, and
-    /// `Some(Err(false))` when the block does not start a `"JFFS"` v2 header.
+    /// Returns `None` on PROM read failure, `Some(Ok(size))` on a valid `"JFFS"` v2 header,
+    /// `Some(Err(true))` when `"JFFS"` magic matched with an unsupported version or invalid
+    /// bounds/size, and `Some(Err(false))` when the block does not start with `"JFFS"`.
     fn area_header_from_first(
         &mut self,
         base: u32,
@@ -327,8 +327,11 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         if expected_size.is_some_and(|size| !area_bounds_valid(base, size)) {
             return Some(Err(false));
         }
-        if w0 != MAGIC || self.word(base + 4)? != 2 {
+        if w0 != MAGIC {
             return Some(Err(false));
+        }
+        if self.word(base + 4)? != 2 {
+            return Some(Err(true));
         }
         let size = self.word(base + 8)?;
         if !area_bounds_valid(base, size) || expected_size.is_some_and(|expected| expected != size)
@@ -339,7 +342,7 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
     }
 
     /// Looks for the area header on a block boundary, also returning the initial dword at offset 0
-    /// and whether a malformed `"JFFS"` v2 candidate header was observed during scanning.
+    /// and whether a malformed `"JFFS"` candidate header (bad version or bounds) was observed.
     /// `None` means a PROM read failed; `Some((first_w0, None, false))` means a clean scan found no area.
     fn find_area_checked(&mut self) -> Option<(u32, Option<(u32, u32)>, bool)> {
         let first_w0 = self.word(0)?;
@@ -594,6 +597,74 @@ fn has_any_current_tag_chunk<F: FnMut(u64) -> Option<u32>>(
     Some(false)
 }
 
+/// Reassembles one complete JFFS object starting from an already-selected offset-0 chunk.
+fn reassemble_object_from_first<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    tag: &[u8; 3],
+    first_chunk: Chunk,
+    buf: &mut [u8],
+) -> Option<usize> {
+    let mut pos = 0usize;
+    let copy_chunk =
+        |prom: &mut Prom<F>, buf: &mut [u8], chunk: Chunk, pos: &mut usize| -> Option<()> {
+            let start = usize::from(chunk.offset);
+            let end = start.saturating_add(usize::from(chunk.len));
+            if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
+                return None;
+            }
+            copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
+            *pos = end;
+            Some(())
+        };
+    copy_chunk(prom, buf, first_chunk, &mut pos)?;
+    let fill_up_to =
+        |prom: &mut Prom<F>, buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
+            while *pos < limit {
+                let chunk = pick_chunk_covering(prom, base, size, tag, *pos as u16)??;
+                copy_chunk(prom, buf, chunk, pos)?;
+            }
+            Some(())
+        };
+    fill_up_to(prom, buf, &mut pos, 8)?;
+    // A size of 0 is refused here, as in stock's version lookup (`_nv037095rm`). The upper limit is
+    // that of `buf`; stock's is 32,768 (stock divergence SD-104). A wrong tag or any other wrong size
+    // is for the parser, which gives it another status.
+    let obj_len = usize::from(crate::le::idx::u16(buf, 5));
+    if obj_len == 0 || obj_len > buf.len() {
+        return None;
+    }
+    fill_up_to(prom, buf, &mut pos, obj_len)?;
+    Some(obj_len)
+}
+
+/// Verifies via the JFFS `"ROM"` directory object that `tag` is intentionally absent from this
+/// InfoROM (rather than listed in `"ROM"` with all of its data blocks erased or unreadable).
+#[inline(never)]
+fn jffs_rom_confirms_tag_absent<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> bool {
+    if same_bytes(tag, b"ROM") {
+        return false;
+    }
+    let Some(Some(first_rom)) = pick_chunk_covering(prom, base, size, b"ROM", 0) else {
+        return false;
+    };
+    let Some(rom_len) = reassemble_object_from_first(prom, base, size, b"ROM", first_rom, buf)
+    else {
+        return false;
+    };
+    match crate::gpu::vbios_devinit::inforom_directory_lists_tag(&buf[..rom_len], tag, false) {
+        Ok(false) => prom.word(base) == Some(MAGIC),
+        _ => false,
+    }
+}
+
 /// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
 /// into caller-supplied scratch `buf`, distinguishing a cleanly confirmed absent object from a
 /// PROM read error or corrupt/incomplete object chunks.
@@ -620,51 +691,20 @@ pub fn read_object_checked(
         Some(Some(chunk)) => chunk,
         Some(None) => {
             return match has_any_current_tag_chunk(&mut prom, base, size, tag) {
-                Some(false) if prom.word(base) == Some(MAGIC) => BlockFsObjectRead::Absent,
+                Some(false) if jffs_rom_confirms_tag_absent(&mut prom, base, size, tag, buf) => {
+                    BlockFsObjectRead::Absent
+                }
                 _ => BlockFsObjectRead::Error,
             };
         }
     };
-    let mut pos = 0usize;
-    let copy_chunk =
-        |prom: &mut Prom<_>, buf: &mut [u8], chunk: Chunk, pos: &mut usize| -> Option<()> {
-            let start = usize::from(chunk.offset);
-            let end = start.saturating_add(usize::from(chunk.len));
-            if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
-                return None;
-            }
-            copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
-            *pos = end;
-            Some(())
-        };
-    if copy_chunk(&mut prom, buf, first_chunk, &mut pos).is_none() {
-        return BlockFsObjectRead::Error;
-    }
-    let fill_up_to =
-        |prom: &mut Prom<_>, buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
-            while *pos < limit {
-                let chunk = pick_chunk_covering(prom, base, size, tag, *pos as u16)??;
-                copy_chunk(prom, buf, chunk, pos)?;
-            }
-            Some(())
-        };
-    if fill_up_to(&mut prom, buf, &mut pos, 8).is_none() {
-        return BlockFsObjectRead::Error;
-    }
-    // A size of 0 is refused here, as in stock's version lookup (`_nv037095rm`). The upper limit is
-    // that of `buf`; stock's is 32,768 (stock divergence SD-104). A wrong tag or any other wrong size
-    // is for the parser, which gives it another status.
-    let obj_len = usize::from(crate::le::idx::u16(buf, 5));
-    if obj_len == 0 || obj_len > buf.len() {
-        return BlockFsObjectRead::Error;
-    }
-    if fill_up_to(&mut prom, buf, &mut pos, obj_len).is_none() {
-        return BlockFsObjectRead::Error;
-    }
     // Block-FS protects every 128-byte block with its own checksum (`prom.read_block`;
     // not with state bit 3) and does not maintain the inner InfoROM object checksum byte,
     // so callers must skip `inforom_verify_checksum`.
-    BlockFsObjectRead::Found(obj_len)
+    match reassemble_object_from_first(&mut prom, base, size, tag, first_chunk, buf) {
+        Some(obj_len) => BlockFsObjectRead::Found(obj_len),
+        None => BlockFsObjectRead::Error,
+    }
 }
 
 /// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
@@ -1708,8 +1748,11 @@ mod tests {
             BlockFsObjectRead::Error
         );
 
-        // 4. Valid JFFS area with IMG only (no PBL blocks) -> Absent.
+        // 4. Valid JFFS area with intact ROM directory listing only IMG (no PBL) -> Absent.
         let mut im_no_pbl = Image::new(0x4_0000);
+        let mut rom_no_pbl = object(b"ROM", 1, 0, 0x40);
+        rom_no_pbl[14..17].copy_from_slice(b"IMG");
+        im_no_pbl.block(0x02, b"ROM", 0, 1, &rom_no_pbl);
         let img = object(b"IMG", 1, 0, 64);
         im_no_pbl.block(0x02, b"IMG", 0, 1, &img);
         assert_eq!(
@@ -1717,13 +1760,43 @@ mod tests {
             BlockFsObjectRead::Absent
         );
 
-        // 5. Valid JFFS area with a corrupt-checksum current PBL block -> Error (never Absent).
+        // 5. Valid JFFS area missing its ROM directory -> Error (cannot prove PBL is absent).
+        let mut im_missing_rom = Image::new(0x4_0000);
+        im_missing_rom.block(0x02, b"IMG", 0, 1, &img);
+        assert_eq!(
+            read_pbl_checked(|addr| im_missing_rom.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+
+        // 6. Valid JFFS area whose ROM directory lists PBL, but all PBL blocks were lost -> Error.
+        let mut im_lost_pbl = Image::new(0x4_0000);
+        let mut rom_with_pbl = object(b"ROM", 1, 0, 0x40);
+        rom_with_pbl[14..17].copy_from_slice(b"IMG");
+        rom_with_pbl[19..22].copy_from_slice(b"PBL");
+        im_lost_pbl.block(0x02, b"ROM", 0, 1, &rom_with_pbl);
+        im_lost_pbl.block(0x02, b"IMG", 0, 1, &img);
+        assert_eq!(
+            read_pbl_checked(|addr| im_lost_pbl.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+
+        // 7. Valid JFFS area with a corrupt-checksum current PBL block -> Error (never Absent).
         let mut im_corrupt_pbl = Image::new(0x4_0000);
         let pbl = object(b"PBL", 2, 1, 336);
         let corrupt_at = im_corrupt_pbl.block(0x02, b"PBL", 0, 1, &pbl[..112]);
         im_corrupt_pbl.bytes[corrupt_at + 20] ^= 0xff; // break block checksum
         assert_eq!(
             read_pbl_checked(|addr| im_corrupt_pbl.dword(addr), &mut buf),
+            BlockFsObjectRead::Error
+        );
+
+        // 8. Live 0x55 0xaa ROM containing an unsupported JFFS v3 header -> Error (never Absent).
+        let mut im_v3 = Image::new(0x4_0000);
+        im_v3.bytes[0] = 0x55;
+        im_v3.bytes[1] = 0xaa;
+        im_v3.bytes[0x4_0004..0x4_0008].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            read_pbl_checked(|addr| im_v3.dword(addr), &mut buf),
             BlockFsObjectRead::Error
         );
     }

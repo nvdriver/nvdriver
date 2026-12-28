@@ -371,6 +371,7 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
         return PromDirScan::Error;
     };
     let saw_pci_rom = has_pci_rom_signature(first_w0);
+    let mut saw_corrupt_dir = false;
     let mut off = 0usize;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
         let w0 = if off == 0 {
@@ -394,10 +395,13 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
                     return PromDirScan::Found(off, sz);
                 }
             }
+            // A `ROM` candidate with invalid size or checksum could be a corrupt InfoROM
+            // directory containing a PBL; never classify this PROM as cleanly absent.
+            saw_corrupt_dir = true;
         }
         off += 256;
     }
-    if !saw_pci_rom {
+    if !saw_pci_rom || saw_corrupt_dir {
         return PromDirScan::Error;
     }
     match regs.read32(NV_PROM_DATA_BASE as u32) {
@@ -417,17 +421,20 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
     info: &mut LiveInfoRom,
     mut pbl_out: Option<&mut crate::gpu::vbios_devinit::PblEntries>,
     ecc_v41_out: Option<(&mut bool, &mut [[u32; 8]; 16])>,
-) {
+) -> bool {
     let mut hdr = [0u8; 8];
-    if !read_prom_bytes(regs, obj_off, &mut hdr) || !crate::le::idx::eq(&hdr[0..3], tag) {
-        return;
+    if !read_prom_bytes(regs, obj_off, &mut hdr) {
+        return false;
+    }
+    if !crate::le::idx::eq(&hdr[0..3], tag) {
+        return true;
     }
     let obj_sz = crate::le::idx::u16(&hdr, 5) as usize;
-    if obj_sz < 8
-        || obj_sz > obj_buf.len()
-        || !read_prom_bytes(regs, obj_off, &mut obj_buf[..obj_sz])
-    {
-        return;
+    if obj_sz < 8 || obj_sz > obj_buf.len() {
+        return true;
+    }
+    if !read_prom_bytes(regs, obj_off, &mut obj_buf[..obj_sz]) {
+        return false;
     }
     let slice = &obj_buf[..obj_sz];
     match decode_inforom_tag(tag) {
@@ -503,6 +510,7 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
         }
         _ => {}
     }
+    true
 }
 
 /// Scans live BAR0 `NV_PROM_DATA` (`0x300000..0x3fffff`) for the InfoROM `ROM` directory
@@ -537,6 +545,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     let mut count = 0u8;
     let mut saw_pbl_entry = false;
     let mut dir_walk_complete = true;
+    let mut all_reads_ok = true;
     let mut pos = 14usize;
     while pos + 5 <= dir_sz {
         let tag = [
@@ -545,7 +554,9 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
             scratch.dir_buf[pos + 2],
         ];
         if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
-            break;
+            // Skip unused slots and inspect later slots (matching `parse_inforom_directory`).
+            pos += 5;
+            continue;
         }
         if (count as usize) >= 19 {
             // Directory has more entries than the 19-entry scan cap; cannot prove PBL absent.
@@ -563,7 +574,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         } else {
             scratch.obj_buf.len()
         };
-        parse_prom_object_with_buf(
+        all_reads_ok &= parse_prom_object_with_buf(
             regs,
             obj_off,
             &tag,
@@ -577,6 +588,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     }
     scratch.info.object_count = count;
     if dir_walk_complete
+        && all_reads_ok
         && !saw_pbl_entry
         && regs
             .read32((NV_PROM_DATA_BASE + base) as u32)
@@ -615,7 +627,7 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
         }
         let rel_off = crate::le::idx::u16(&dir_buf, pos + 3);
         let obj_off = base.saturating_add(rel_off as usize);
-        parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info, None, None);
+        let _ = parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info, None, None);
         count += 1;
         pos += 5;
     }
@@ -969,5 +981,53 @@ mod tests {
         assert!(scratch.info.valid);
         assert!(scratch.pbl.confirmed_absent);
         assert!(scratch.pbl.is_carve_verified());
+
+        // Corrupt ROM directory (bad checksum) inside a live 0x55 0xaa PROM -> fail closed.
+        let mut corrupt_dir = MockProm {
+            rom: [0xff; 4096],
+            fail_at: None,
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        corrupt_dir.rom[0] = 0x55;
+        corrupt_dir.rom[1] = 0xaa;
+        let mut bad_dir = dir;
+        bad_dir[7] ^= 0xff;
+        corrupt_dir.rom[0x100..0x120].copy_from_slice(&bad_dir);
+        scan_inforom_from_prom_with_scratch(&mut corrupt_dir, &mut scratch);
+        assert!(!scratch.info.valid);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
+
+        // Valid ROM directory with an unused first slot followed by a PBL entry -> NOT absent.
+        let mut sparse_pbl = MockProm {
+            rom: [0xff; 4096],
+            fail_at: None,
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        let mut sdir = [0u8; 0x40];
+        // Slot 0 left zeroed (unused); slot 1 names PBL pointing to unreadable/corrupt data.
+        sdir[0x13..0x16].copy_from_slice(b"PBL");
+        sdir[0x16..0x18].copy_from_slice(&0x80u16.to_le_bytes());
+        finish_obj(&mut sdir, b"ROM", 1, 0);
+        sparse_pbl.rom[0x100..0x140].copy_from_slice(&sdir);
+        scan_inforom_from_prom_with_scratch(&mut sparse_pbl, &mut scratch);
+        assert!(scratch.info.valid);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
+
+        // Valid ROM directory without PBL, but an object read fails -> fail closed.
+        let mut obj_read_fail = MockProm {
+            rom: [0xff; 4096],
+            fail_at: Some(0x140),
+            flip_sig_on_second_zero: false,
+            zero_reads: 0,
+        };
+        obj_read_fail.rom[0x100..0x120].copy_from_slice(&dir);
+        scan_inforom_from_prom_with_scratch(&mut obj_read_fail, &mut scratch);
+        assert!(scratch.info.valid);
+        assert!(!scratch.pbl.confirmed_absent);
+        assert!(!scratch.pbl.is_carve_verified());
     }
 }
