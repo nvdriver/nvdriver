@@ -192,6 +192,25 @@ impl HwmonSample {
         s
     }
 
+    /// Add a decoded limit in millidegrees. Zero denotes an unavailable
+    /// boot reading and must not replace a limit learned from a later reply.
+    pub fn set_thermal_limit_mc(&mut self, event: u8, mc: i32) {
+        if mc <= 0 {
+            return;
+        }
+        match event {
+            THERMAL_EVENT_SLOWDOWN => {
+                self.temp_max_mc = mc;
+                self.valid_mask |= VALID_TEMP_MAX;
+            }
+            THERMAL_EVENT_SHUTDOWN => {
+                self.temp_crit_mc = mc;
+                self.valid_mask |= VALID_TEMP_CRIT;
+            }
+            _ => {}
+        }
+    }
+
     /// Populates `temp_mc` and `VALID_TEMP` in-place when `c` is in `1..=150` °C.
     pub fn set_temp_c(&mut self, c: u32) {
         if c > 0 && c <= 150 {

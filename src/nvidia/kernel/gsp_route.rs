@@ -6201,17 +6201,7 @@ fn mirror_thermal_event(params: &[u8], sample: &mut nv_rs_core::gpu::hwmon_telem
     let Some(mc) = ht::decode_thermal_event_temp(params) else {
         return;
     };
-    match params[0] {
-        ht::THERMAL_EVENT_SLOWDOWN => {
-            sample.temp_max_mc = mc;
-            sample.valid_mask |= ht::VALID_TEMP_MAX;
-        }
-        ht::THERMAL_EVENT_SHUTDOWN => {
-            sample.temp_crit_mc = mc;
-            sample.valid_mask |= ht::VALID_TEMP_CRIT;
-        }
-        _ => {}
-    }
+    sample.set_thermal_limit_mc(params[0], mc);
 }
 
 /// Mirrors live GSP-RM thermal, power, clock, utilization, and limit replies into `GpuFacts`

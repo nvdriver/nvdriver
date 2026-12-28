@@ -89,6 +89,8 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
+    #[cfg(all(test, feature = "host"))]
+    fn fixture_hwmon_sample_limits(max_mc: *mut i32, crit_mc: *mut i32) -> u32;
     fn nv_rs_acpi_sync_initial(pci: *mut c_void);
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
@@ -1155,8 +1157,8 @@ pub(crate) struct Ga10xGpu {
     pub pwr_tgp_policy_idx: u8,
     pub pwr_tgp_valid: bool,
     /// Boot-discovered thermal limits (`0x2080_8546`: slowdown `0x0d`, shutdown `0x16`).
-    pub hwmon_temp_max_c: u32,
-    pub hwmon_temp_crit_c: u32,
+    hwmon_boot_max_mc: i32,
+    hwmon_boot_crit_mc: i32,
     /// GSP-RM 615 accepted the RUSD buffer (`NV2080_CTRL_CMD_INTERNAL_INIT_USER_SHARED_DATA`, `gsp_route::rusd_link`):
     /// unlinked again before GSP-RM unloads.
     pub rusd_linked: bool,
@@ -3586,16 +3588,11 @@ impl Ga10xGpu {
         include_slowdown: bool,
     ) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        if include_slowdown
-            && self.hwmon_disc.temp_max_state == ht::PROBE_READY
-            && self.hwmon_temp_max_mc > 0
-        {
-            sample.temp_max_mc = self.hwmon_temp_max_mc;
-            sample.valid_mask |= ht::VALID_TEMP_MAX;
+        if include_slowdown && self.hwmon_disc.temp_max_state == ht::PROBE_READY {
+            sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SLOWDOWN, self.hwmon_temp_max_mc);
         }
-        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY && self.hwmon_temp_crit_mc > 0 {
-            sample.temp_crit_mc = self.hwmon_temp_crit_mc;
-            sample.valid_mask |= ht::VALID_TEMP_CRIT;
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY {
+            sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SHUTDOWN, self.hwmon_temp_crit_mc);
         }
     }
 
@@ -5326,7 +5323,10 @@ impl Ga10xGpu {
     /// limits on GSP-RM's internal subdevice so hwmon has accurate hardware limits right at boot.
     #[inline(never)]
     fn init_telemetry(&mut self) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
         use nv_rs_core::rmapi::nvml_ctrl;
+        self.hwmon_boot_max_mc = 0;
+        self.hwmon_boot_crit_mc = 0;
         let Ok(mut p) = crate::ga10x_mem::params(16916) else {
             return;
         };
@@ -5358,18 +5358,19 @@ impl Ga10xGpu {
                 Err(_) => return,
             }
         }
-        // 0x2080_8546 thermal slowdown (0x0d) and shutdown (0x16) limits (24 bytes).
-        for ev in [0x0du8, 0x16u8] {
-            let b = &mut p.get()[..24];
+        // Keep the same S24.8 precision as the lazy probe. The whole-degree
+        // NVML parser discards half-degree thresholds before hwmon sees them.
+        for ev in [ht::THERMAL_EVENT_SLOWDOWN, ht::THERMAL_EVENT_SHUTDOWN] {
+            let b = &mut p.get()[..ht::LEN_THERMAL_EVENT_TEMP];
             fw::zero(b);
-            b[0] = ev;
-            match self.rm_control(c, s, 0x2080_8546, b) {
-                Ok(0) => {
-                    if let Some((id, temp_c)) = nvml_ctrl::parse_thermal_event_temp_c(b) {
-                        if id == 0x0d {
-                            self.hwmon_temp_max_c = temp_c;
-                        } else if id == 0x16 {
-                            self.hwmon_temp_crit_c = temp_c;
+            let _ = ht::encode_thermal_event_temp_req(b, ev);
+            match self.rm_control_with_copyback(c, s, ht::CMD_THERMAL_EVENT_TEMP, b) {
+                Ok((0, true)) if b[0] == ev => {
+                    if let Some(mc) = ht::decode_thermal_event_temp(b) {
+                        if ev == ht::THERMAL_EVENT_SLOWDOWN {
+                            self.hwmon_boot_max_mc = mc;
+                        } else {
+                            self.hwmon_boot_crit_mc = mc;
                         }
                     }
                 }
@@ -5486,8 +5487,8 @@ impl Ga10xGpu {
             }
         }
 
-        let (temp_max_c, temp_crit_c) = if include_thermal_limits {
-            (self.hwmon_temp_max_c, self.hwmon_temp_crit_c)
+        let (temp_max_mc, temp_crit_mc) = if include_thermal_limits {
+            (self.hwmon_boot_max_mc, self.hwmon_boot_crit_mc)
         } else {
             (0, 0)
         };
@@ -5502,8 +5503,8 @@ impl Ga10xGpu {
                 gpu_util,
                 mem_util,
                 power_cap_mw,
-                temp_max_c,
-                temp_crit_c,
+                temp_max_mc,
+                temp_crit_mc,
             );
         }
     }
@@ -8566,6 +8567,68 @@ mod tests {
                         confirmed,
                         "boot42 {boot42:#x}, bIsMigSupported {mig_supported}"
                     );
+                });
+            });
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn boot_hwmon_preserves_fractional_thermal_limits() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let h = RM_CONTROL_HEADER_BYTES;
+        let mut policy = [0; RM_CONTROL_HEADER_BYTES + 8];
+        fw::wr32(&mut policy, h + 4, 260_000).unwrap();
+        let mut refused = [0; RM_CONTROL_HEADER_BYTES];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let mut power = std::vec![0; h + ht::LEN_PMGR_PWR_MONITOR_GET_STATUS];
+        fw::wr32(&mut power, h + 8, 8_000).unwrap();
+        let event = |id, raw| {
+            let mut reply = [0; RM_CONTROL_HEADER_BYTES + ht::LEN_THERMAL_EVENT_TEMP];
+            reply[h] = id;
+            fw::wr32(&mut reply, h + 4, raw).unwrap();
+            reply
+        };
+        // R580 TU102 replies carry a half degree in both thresholds.
+        let slow = event(ht::THERMAL_EVENT_SLOWDOWN, 0x5b80);
+        let stop = event(ht::THERMAL_EVENT_SHUTDOWN, 0x5e80);
+        let invalid = event(ht::THERMAL_EVENT_SHUTDOWN, u32::MAX);
+        let whole = event(ht::THERMAL_EVENT_SLOWDOWN, 99 << 8);
+        let read_limits = || {
+            let (mut max, mut crit) = (0, 0);
+            // SAFETY: the fixture stores two integers through live, distinct pointers.
+            let valid = unsafe { fixture_hwmon_sample_limits(&mut max, &mut crit) };
+            (valid, max, crit)
+        };
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let _node = crate::rmapi_node::test_rmapi_node();
+        for (a, b, bits, max, crit) in [
+            (&slow[..], &stop[..], ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT, 91_500, 94_500),
+            (&refused[..], &stop[..], ht::VALID_TEMP_CRIT, 0, 94_500),
+            (&whole[..], &invalid[..], ht::VALID_TEMP_MAX, 99_000, 0),
+            (&slow[..h + 8], &slow[..], 0, 0, 0), // short reply and wrong event
+        ] {
+            // One successful TGP index and no PMGR mask. Only board power
+            // answers in the first live poll and the following refresh.
+            let poll: [&[u8]; 5] = [&refused, &refused, &refused, &power, &refused];
+            let replies: std::vec::Vec<_> = [&policy[..], &refused[..], a, b]
+                .into_iter()
+                .chain(poll)
+                .chain(poll)
+                .map(|r| (function::GSP_RM_CONTROL, r))
+                .collect();
+            ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                let gpu = 0x0007_0a02;
+                with_test_control_gpu(gpu, gsp, || {
+                    let g = get(gpu).unwrap();
+                    g.init_telemetry();
+                    // SAFETY: this serial host test holds no node lock and can sleep.
+                    let _guard = unsafe { crate::rmapi_node::RmapiNodeLockGuard::acquire() };
+                    g.poll_telemetry_locked(true);
+                    assert_eq!(read_limits(), (ht::VALID_POWER | bits, max, crit));
+                    // A later refresh cannot overwrite newer passive limits.
+                    g.poll_telemetry_locked(false);
+                    assert_eq!(read_limits(), (ht::VALID_POWER, 0, 0));
                 });
             });
         }

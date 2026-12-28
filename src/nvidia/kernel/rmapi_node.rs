@@ -998,19 +998,20 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     gpu_util_pct: Option<u32>,
     mem_util_pct: Option<u32>,
     power_cap_mw: u32,
-    temp_max_c: u32,
-    temp_crit_c: u32,
+    temp_max_mc: i32,
+    temp_crit_mc: i32,
 ) {
+    use nv_rs_core::gpu::hwmon_telemetry as ht;
     if power_cap_mw != 0 {
         publish_gsp_power_cap_mw(gpu_id, power_cap_mw);
     }
-    // GSP telemetry updates live samples; GSP memory-clock validity stays Unread.
+    // SAFETY: The caller holds the node lock. The adapters copy all readings synchronously.
     unsafe {
-        if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
-            #[cfg(not(test))]
-            nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, temp_max_c, temp_crit_c);
+        // Only the power cap uses the adapter that takes whole degrees.
+        if power_cap_mw != 0 {
+            nv_rs_hwmon_set_limits(gpu_id, power_cap_mw, 0, 0);
         }
-        let sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
+        let mut sample = ht::HwmonSample::from_optional_readings(
             temp_c,
             power_mw,
             gpc_khz,
@@ -1018,8 +1019,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
             gpu_util_pct,
             mem_util_pct,
         );
+        sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SLOWDOWN, temp_max_mc);
+        sample.set_thermal_limit_mc(ht::THERMAL_EVENT_SHUTDOWN, temp_crit_mc);
         if sample.valid_mask != 0 {
-            #[cfg(not(test))]
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
         #[cfg(not(test))]
