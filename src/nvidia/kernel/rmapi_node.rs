@@ -10999,6 +10999,10 @@ pub(crate) mod test_locks {
         if TRYLOCK_BUSY.replace(false) {
             return 0;
         }
+        if DEPTH.get() != 0 {
+            return 0;
+        }
+        DEPTH.set(1);
         if let Some(hook) = AFTER_TRYLOCK.take() {
             hook();
         }

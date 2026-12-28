@@ -312,6 +312,9 @@ pub(crate) struct Events {
     /// Serialized ring of deferred `0x78`/`0x7e` kernel event callbacks (producer: `nv_rs_gpu_events`
     /// under `nv_rs_rmapi_lock`; consumer: `ga10x_thread` / deferred retry outside all RM locks).
     kcb: KcbQueue<KERNEL_CB_RING>,
+    pub(crate) awaken_handoff: AtomicBool,
+    pub(crate) awaken_deferred: AtomicBool,
+    pub(crate) awaken_draining: AtomicBool,
     irqs: AtomicU64,
     seen: [AtomicU64; SLOTS],
     posts: AtomicU64,
@@ -1299,10 +1302,10 @@ impl<const N: usize> KcbQueue<N> {
     /// entries whose `gpu` is in `authorized`, preventing cross-owner cancellation on client-ID reuse.
     #[inline(never)]
     pub(crate) fn cancel_scoped(&self, client: u32, h_event: u32, gpus: Option<&[u32]>) {
-        let _ = self.remove_and_sync_scoped(client, h_event, gpus);
+        let _ = self.remove_and_sync_scoped(client, h_event, gpus, false);
     }
 
-    /// Extracts any queued callback for `(gpu, client, h_event)` (zeroing its ring slot(s) so
+    /// Extracts the oldest queued callback for `(gpu, client, h_event)` (zeroing its ring slot so
     /// [`Self::dispatch`] will not also invoke it) and waits until any currently executing
     /// matching callback returns.
     #[inline(never)]
@@ -1315,7 +1318,7 @@ impl<const N: usize> KcbQueue<N> {
         if h_event == 0 {
             return None;
         }
-        self.remove_and_sync_scoped(client, h_event, Some(&[gpu]))
+        self.remove_and_sync_scoped(client, h_event, Some(&[gpu]), true)
     }
 
     #[inline(never)]
@@ -1324,6 +1327,7 @@ impl<const N: usize> KcbQueue<N> {
         client: u32,
         h_event: u32,
         gpus: Option<&[u32]>,
+        extracting: bool,
     ) -> Option<PendingKernelCb> {
         let gpu_matches = |gpu: u32| -> bool {
             match gpus {
@@ -1345,8 +1349,11 @@ impl<const N: usize> KcbQueue<N> {
             {
                 if entry.callback_fn != 0 {
                     taken = Some(*entry);
+                    entry.callback_fn = 0;
+                    if extracting {
+                        break;
+                    }
                 }
-                entry.callback_fn = 0;
             }
             idx = idx.wrapping_add(1);
         }
@@ -1562,7 +1569,7 @@ impl Events {
         self.kcb.cancel(client, h_event);
     }
 
-    /// Extracts any queued `0x78`/`0x7e` callback for `(gpu, client, h_event)` and waits for any
+    /// Extracts the oldest queued `0x78`/`0x7e` callback for `(gpu, client, h_event)` and waits for any
     /// currently executing invocation to return.
     pub(crate) fn take_kernel_cb_and_sync(
         &self,
@@ -1571,6 +1578,34 @@ impl Events {
         h_event: u32,
     ) -> Option<PendingKernelCb> {
         self.kcb.take_and_sync(gpu, client, h_event)
+    }
+
+    /// Reserve the same consumer as ring dispatch. The caller holds the fast lock
+    /// across the matching-entry check and the AWAKEN claim.
+    pub(crate) fn begin_fast_awaken(&self, matches: impl Fn(&PendingKernelCb) -> bool) -> bool {
+        if self.kcb.draining.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let guard = self.kcb.lock_kcb();
+        let mut idx = self.kcb.head.load(Ordering::Relaxed);
+        let tail = self.kcb.tail.load(Ordering::Relaxed);
+        while idx != tail {
+            // SAFETY: the ring lock protects all live slots between head and tail.
+            let cb = unsafe { &*self.kcb.ring[idx as usize % KERNEL_CB_RING].get() };
+            if cb.callback_fn != 0 && matches(cb) {
+                self.kcb.draining.store(false, Ordering::Release);
+                return false;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        drop(guard);
+        self.awaken_draining.store(true, Ordering::Release);
+        true
+    }
+
+    pub(crate) fn end_fast_awaken(&self) {
+        self.awaken_draining.store(false, Ordering::Release);
+        self.kcb.draining.store(false, Ordering::Release);
     }
 
     pub(crate) fn has_pending_kcb(&self) -> bool {
@@ -2610,6 +2645,9 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     hotplug_plug_pending: AtomicU32::new(0),
     hotplug_unplug_pending: AtomicU32::new(0),
     kcb: KcbQueue::new(),
+    awaken_handoff: AtomicBool::new(false),
+    awaken_deferred: AtomicBool::new(false),
+    awaken_draining: AtomicBool::new(false),
     irqs: AtomicU64::new(0),
     seen: [const { AtomicU64::new(0) }; SLOTS],
     posts: AtomicU64::new(0),
@@ -4758,8 +4796,11 @@ mod tests {
         // 1. Queued entry is extracted cleanly and zeroed in ring so dispatch() skips it.
         assert!(q.queue(mk(0xe001)));
         assert!(q.queue(mk(0xe002)));
+        assert!(q.queue(PendingKernelCb { data: 7, ..mk(0xe001) }));
         let taken = q.take_and_sync(0x42, 0xc1d0, 0xe001).expect("queued cb taken");
         assert_eq!(taken.h_event, 0xe001);
+        assert_eq!(taken.data, 0);
+        assert_eq!(q.take_and_sync(0x42, 0xc1d0, 0xe001).unwrap().data, 7);
         assert!(q.take_and_sync(0x42, 0xc1d0, 0xe001).is_none());
 
         // 2. While dispatch() executes 0xe002, take_and_sync waits until execution returns.
