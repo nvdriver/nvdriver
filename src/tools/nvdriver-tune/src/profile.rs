@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +13,22 @@ use crate::gpu::{normalize_bdf, DiscoveredGpu, GpuFamily};
 use crate::sys;
 
 pub const DEFAULT_STATE_PATH: &str = "/var/lib/nvdriver/profiles.conf";
+pub const SXM2_STATE_PATH: &str = "/var/lib/nvdriver/profiles-sxm2.conf";
 pub const SCHEMA_VERSION: u32 = 2;
+// Only Rail-specific recovery state needs the incompatible keys.
+const RAIL_WATCH_SCHEMA: u32 = 3;
+const RAIL_TRIAL_SCHEMA: u32 = 4;
+
+/// A lost watch cannot authorize automatic boost. This selection is
+/// independent of calibration status and of the sysfs delivery markers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RailP0 {
+    #[default]
+    Unset,
+    Required,
+    /// Standalone apply confirmed an empty PCI slot, not a live delivery.
+    Deferred,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProfileStatus {
@@ -121,6 +138,9 @@ pub struct GpuProfile {
     /// Crash breadcrumb written before probing a candidate rung; cleared once the rung finishes.
     pub testing_domain: ClockDomain,
     pub testing_ndiv: u16,
+    /// Driver session (bits 63:16) of an unfinished SD-271 trial. Older
+    /// breadcrumbs lack it and need a baseline before proving a new lease.
+    pub rail_hbm_nonce: Option<u64>,
     /// Pending HBM map restoration after an interrupted probe or failed restore write.
     pub pending_restore_hbm: Option<RestoreTarget>,
     /// Pending GPC map restoration after an interrupted probe or failed restore write.
@@ -140,6 +160,9 @@ pub struct GpuProfile {
     pub pending_confirm_hbm_boot_id: Option<String>,
     /// True when a GPC demotion was persisted durably before sysfs application succeeded.
     pub pending_sync_gpc: bool,
+    /// Rail watch may have consumed an SM record not yet committed to disk.
+    pub rail_watch_open: bool,
+    pub rail_p0: RailP0,
     /// Old PCI BDFs whose kernel map entries must be retired after this card moved slots;
     /// each entry is retained until both HBM and GPC map retirements succeed.
     pub pending_retire_bdfs: Vec<String>,
@@ -165,6 +188,7 @@ impl GpuProfile {
             sm_gflops: 0.0,
             testing_domain: ClockDomain::None,
             testing_ndiv: 0,
+            rail_hbm_nonce: None,
             pending_restore_hbm: None,
             pending_restore_gpc: None,
             pending_sync_hbm: false,
@@ -172,6 +196,8 @@ impl GpuProfile {
             pending_confirm_hbm_baseline: 0,
             pending_confirm_hbm_boot_id: None,
             pending_sync_gpc: false,
+            rail_watch_open: false,
+            rail_p0: RailP0::Unset,
             pending_retire_bdfs: Vec::new(),
             demotions: 0,
             updated_epoch: now_epoch(),
@@ -182,6 +208,27 @@ impl GpuProfile {
     /// than a slot-only `bdf:` fallback.
     pub fn has_stable_identity(&self) -> bool {
         !self.id.starts_with("bdf:")
+    }
+
+    pub(crate) fn matches_rail_gpu(&self, gpu: &DiscoveredGpu) -> bool {
+        self.id == gpu.id
+            && self.last_bdf == gpu.bdf
+            && self.family == gpu.family
+            && self.pci_device == gpu.pci_device
+            && (self.uuid.is_none() || self.uuid == gpu.uuid)
+    }
+
+    pub fn pending_rail_p0(&self) -> bool {
+        self.family == GpuFamily::Gv100
+            && self.pending_sync_gpc
+            && self.pending_restore_gpc == Some(RestoreTarget::Set(0))
+            && self.gpc_ndiv == 0
+    }
+
+    pub fn resume_rail_p0(&mut self) {
+        if self.rail_p0 == RailP0::Deferred {
+            self.rail_p0 = RailP0::Required;
+        }
     }
 
     pub fn touch_metadata(&mut self, gpu: &DiscoveredGpu) {
@@ -258,7 +305,14 @@ impl GpuProfile {
     /// (`0`), schedules removal of any per-BDF sysfs entry, and marks the profile `Failed` so the
     /// failed floor is never re-applied or re-probed automatically.
     pub fn reconcile_crash_breadcrumb(&mut self, pmu_volt_enabled: bool) -> bool {
-        if self.testing_domain == ClockDomain::None || self.testing_ndiv == 0 {
+        self.reconcile_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled))
+    }
+
+    pub(crate) fn reconcile_with_gpc_ladder(&mut self, ladder: &[u16]) -> bool {
+        if self.testing_domain == ClockDomain::None
+            || self.testing_ndiv == 0
+            || self.rail_hbm_nonce.is_some()
+        {
             return false;
         }
         let bad = self.testing_ndiv;
@@ -290,7 +344,7 @@ impl GpuProfile {
             ClockDomain::Gpc => {
                 self.record_bad_gpc(bad);
                 if self.gpc_ndiv == 0 || self.gpc_ndiv >= bad {
-                    match self.family.next_lower_gpc(bad, pmu_volt_enabled) {
+                    match GpuFamily::next_lower(ladder, bad) {
                         Some(next) if self.is_gpc_allowed(next) => {
                             self.gpc_ndiv = next;
                             self.pending_sync_gpc = true;
@@ -392,28 +446,24 @@ impl GpuProfile {
     /// Returns `Some(new_ndiv)` if the stored ceiling changed (`Some(0)` means no allowed rung
     /// remains and any per-BDF override should be removed).
     pub fn demote_gpc(&mut self, pmu_volt_enabled: bool) -> Option<u16> {
-        let floor = self.family.safe_gpc_ndiv();
-        if floor == 0 {
-            return None;
-        }
+        self.demote_with_gpc_ladder(self.family.gpc_ladder(pmu_volt_enabled), false)
+    }
+
+    pub(crate) fn demote_with_gpc_ladder(&mut self, ladder: &[u16], rail: bool) -> Option<u16> {
+        let floor = *ladder.last()?;
         let current = if self.gpc_ndiv != 0 {
             self.gpc_ndiv
         } else {
-            // If unprofiled/defaulted and faulted, try capping at safe floor (if allowed).
-            floor
+            self.family.safe_gpc_ndiv()
         };
-        if current > floor {
+        if current > floor || rail {
             self.record_bad_gpc(current);
         }
-        let candidate = self
-            .family
-            .next_lower_gpc(current, pmu_volt_enabled)
-            .unwrap_or(floor);
+        let candidate = GpuFamily::next_lower(ladder, current).unwrap_or(floor);
         let allowed_next = if self.is_gpc_allowed(candidate) {
             Some(candidate)
         } else {
-            self.family
-                .gpc_ladder(pmu_volt_enabled)
+            ladder
                 .iter()
                 .copied()
                 .find(|&n| n <= candidate && self.is_gpc_allowed(n))
@@ -436,7 +486,11 @@ impl GpuProfile {
                     return None;
                 }
                 self.gpc_ndiv = 0;
-                self.pending_restore_gpc = Some(RestoreTarget::Remove);
+                self.pending_restore_gpc = Some(if rail {
+                    RestoreTarget::Set(0)
+                } else {
+                    RestoreTarget::Remove
+                });
                 self.status = ProfileStatus::Failed;
                 self.demotions = self.demotions.saturating_add(1);
                 self.updated_epoch = now_epoch();
@@ -730,6 +784,7 @@ impl ProfileStore {
                         sm_gflops: 0.0,
                         testing_domain: ClockDomain::None,
                         testing_ndiv: 0,
+                        rail_hbm_nonce: None,
                         pending_restore_hbm: None,
                         pending_restore_gpc: None,
                         pending_sync_hbm: false,
@@ -737,6 +792,8 @@ impl ProfileStore {
                         pending_confirm_hbm_baseline: 0,
                         pending_confirm_hbm_boot_id: None,
                         pending_sync_gpc: false,
+                        rail_watch_open: false,
+                        rail_p0: RailP0::Unset,
                         pending_retire_bdfs: Vec::new(),
                         demotions: 0,
                         updated_epoch: 0,
@@ -754,11 +811,11 @@ impl ProfileStore {
                     let ver = val.parse::<u32>().map_err(|_| {
                         parse_err(line_no, format!("invalid schema_version: {val:?}"))
                     })?;
-                    if ver != 1 && ver != SCHEMA_VERSION {
+                    if !(1..=RAIL_TRIAL_SCHEMA).contains(&ver) {
                         return Err(parse_err(
                             line_no,
                             format!(
-                                "unsupported schema_version {ver} (supported: 1..={SCHEMA_VERSION})"
+                                "unsupported schema_version {ver} (supported: 1..={RAIL_TRIAL_SCHEMA})"
                             ),
                         ));
                     }
@@ -982,6 +1039,16 @@ impl ProfileStore {
                         parse_err(line_no, format!("invalid testing_ndiv: {val:?}"))
                     })?;
                 }
+                "rail_hbm_nonce" => {
+                    let nonce = val
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n != 0 && n < 1 << 48)
+                        .ok_or_else(|| parse_err(line_no, "invalid Rail HBM nonce"))?;
+                    if prof.rail_hbm_nonce.replace(nonce).is_some() {
+                        return Err(parse_err(line_no, "duplicate Rail HBM nonce"));
+                    }
+                }
                 "pending_restore_hbm" => {
                     prof.pending_restore_hbm =
                         parse_restore_target(val, line_no, "pending_restore_hbm")?;
@@ -1020,6 +1087,16 @@ impl ProfileStore {
                 "pending_sync_gpc" => {
                     prof.pending_sync_gpc = parse_bool_field(val, line_no, "pending_sync_gpc")?;
                 }
+                "rail_watch_open" => {
+                    prof.rail_watch_open = parse_bool_field(val, line_no, key)?;
+                }
+                "rail_p0" => {
+                    prof.rail_p0 = match val {
+                        "required" => RailP0::Required,
+                        "deferred" => RailP0::Deferred,
+                        _ => return Err(parse_err(line_no, format!("invalid rail_p0: {val:?}"))),
+                    };
+                }
                 "pending_retire_bdf" | "pending_retire_bdfs" => {
                     for part in val.split(',') {
                         let b = part.trim();
@@ -1057,6 +1134,26 @@ impl ProfileStore {
         // legacy schema-1 `status=probing` records with empty breadcrumbs to `Unprofiled` so
         // rewriting the store as schema 2 never emits an unparseable file.
         for prof in store.profiles.values_mut() {
+            if prof.rail_hbm_nonce.is_some()
+                && (store.schema_version != RAIL_TRIAL_SCHEMA
+                    || prof.family != GpuFamily::Gv100
+                    || prof.testing_domain != ClockDomain::Hbm)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Rail HBM nonce requires a schema 4 GV100 HBM breadcrumb",
+                ));
+            }
+            if prof.rail_p0 == RailP0::Deferred
+                && (prof.rail_watch_open
+                    || !prof.pending_rail_p0()
+                    || prof.testing_domain == ClockDomain::Gpc)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("profiles.conf [{}]: inconsistent deferred Rail P0", prof.id),
+                ));
+            }
             let has_domain = prof.testing_domain != ClockDomain::None;
             let has_ndiv = prof.testing_ndiv != 0;
             if has_domain != has_ndiv {
@@ -1089,7 +1186,18 @@ impl ProfileStore {
     pub fn serialize(&self) -> String {
         let mut out = String::new();
         out.push_str("# Managed by nvdriver-tune (per-GPU silicon capability store)\n");
-        out.push_str(&format!("schema_version = {}\n", SCHEMA_VERSION));
+        let version = if self.profiles.values().any(|p| p.rail_hbm_nonce.is_some()) {
+            RAIL_TRIAL_SCHEMA
+        } else if self
+            .profiles
+            .values()
+            .any(|p| p.rail_watch_open || p.rail_p0 != RailP0::Unset)
+        {
+            RAIL_WATCH_SCHEMA
+        } else {
+            SCHEMA_VERSION
+        };
+        out.push_str(&format!("schema_version = {version}\n"));
         if self.reset_gen > 0 {
             out.push_str(&format!("reset_gen = {}\n", self.reset_gen));
         }
@@ -1174,6 +1282,9 @@ impl ProfileStore {
             out.push_str(&format!("sm_gflops = {:.1}\n", p.sm_gflops));
             out.push_str(&format!("testing_domain = {}\n", p.testing_domain.as_str()));
             out.push_str(&format!("testing_ndiv = {}\n", p.testing_ndiv));
+            if let Some(nonce) = p.rail_hbm_nonce {
+                out.push_str(&format!("rail_hbm_nonce = {nonce}\n"));
+            }
             if let Some(v) = p.pending_restore_hbm {
                 out.push_str(&format!("pending_restore_hbm = {}\n", v.format()));
             }
@@ -1202,6 +1313,14 @@ impl ProfileStore {
             if p.pending_sync_gpc {
                 out.push_str("pending_sync_gpc = true\n");
             }
+            if p.rail_watch_open {
+                out.push_str("rail_watch_open = true\n");
+            }
+            match p.rail_p0 {
+                RailP0::Unset => {}
+                RailP0::Required => out.push_str("rail_p0 = required\n"),
+                RailP0::Deferred => out.push_str("rail_p0 = deferred\n"),
+            }
             if !p.pending_retire_bdfs.is_empty() {
                 out.push_str(&format!(
                     "pending_retire_bdfs = {}\n",
@@ -1217,6 +1336,16 @@ impl ProfileStore {
     /// Writes `profiles.conf` durably, classifying whether any failure occurred BEFORE or AFTER
     /// the atomic `rename` so fault-demotion callers never replay an already-committed decision.
     pub fn save_atomic_classified(&self, path: &Path) -> Result<(), SaveAtomicError> {
+        self.save_atomic_checked(path, || Ok(()))
+    }
+
+    /// Revalidate live evidence after the potentially slow data sync, just
+    /// before making a recovery acknowledgement visible.
+    pub(crate) fn save_atomic_checked(
+        &self,
+        path: &Path,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(), SaveAtomicError> {
         let pre = |io_error| SaveAtomicError {
             committed_rename: false,
             io_error,
@@ -1243,6 +1372,7 @@ impl ProfileStore {
             f.write_all(self.serialize().as_bytes()).map_err(pre)?;
             f.sync_all().map_err(pre)?;
         }
+        check().map_err(pre)?;
         fs::rename(&tmp, path).map_err(pre)?;
         cleanup.armed = false;
         dir.sync_all().map_err(|io_error| SaveAtomicError {
@@ -1289,6 +1419,103 @@ pub struct StateLock {
 }
 
 impl StateLock {
+    /// Rail clocks are host-local even when a profile is on network storage.
+    pub(crate) fn rail_owner() -> io::Result<Self> {
+        Self::owner_in(Path::new("/run/nvdriver-tune"))
+    }
+
+    pub(crate) fn owner_in(dir: &Path) -> io::Result<Self> {
+        Self::private_lock(dir, "owner.lock", sys::LOCK_EX)
+    }
+
+    /// Held across watch sleeps. A competing apply must not replay a
+    /// ceiling or treat an active watcher's crash marker as stale.
+    pub fn rail_session() -> io::Result<Self> {
+        Self::private_lock(
+            Path::new("/run/nvdriver-tune"),
+            "session.lock",
+            sys::LOCK_EX | sys::LOCK_NB,
+        )
+    }
+
+    /// The kernel map outlives a watcher. Pin the recovery path for this
+    /// boot in the private, host-local lock, not in the selectable store.
+    pub(crate) fn bind_rail_store<T>(
+        &self,
+        path: &Path,
+        validate: impl FnOnce(&ProfileStore) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid Rail profile path"))?;
+        let canonical = parent.canonicalize()?.join(name);
+        match fs::symlink_metadata(&canonical) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::other("Rail profile must be a regular file"))
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut key = canonical.as_os_str().as_bytes().to_vec();
+        // A torn prefix must never match another, shorter path.
+        key.push(0);
+        let mut file = &self.file;
+        let mut saved = Vec::new();
+        file.take(8192).read_to_end(&mut saved)?;
+        // No clock operation can start until the full NUL-terminated key
+        // has been synced. Resume a short initial write at the read offset.
+        // A complete key cannot prefix a different Unix path.
+        if !key.starts_with(&saved) {
+            return Err(io::Error::other(
+                "Rail recovery belongs to another state file; use the original path for this boot",
+            ));
+        }
+        let admission = validate(&ProfileStore::load(&canonical)?)?;
+        if saved.len() < key.len() {
+            file.write_all(&key[saved.len()..])?;
+        }
+        file.sync_all()?;
+        Ok(admission)
+    }
+
+    fn private_lock(dir: &Path, name: &str, flags: i32) -> io::Result<Self> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir)?;
+        let uid = fs::metadata("/proc/self")?.uid();
+        let parent = fs::symlink_metadata(dir)?;
+        if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o022 != 0 {
+            return Err(io::Error::other("unsafe Rail state directory"));
+        }
+        let path = dir.join(".rail-owner");
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::other("unsafe Rail owner lock"));
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(0x20000) // Linux O_NOFOLLOW
+            .open(path.join(name))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.nlink() != 1 {
+            return Err(io::Error::other("unsafe Rail lock file"));
+        }
+        Self::lock(file, flags)
+    }
+
     pub fn acquire(state_path: &Path) -> io::Result<Self> {
         let parent = match state_path.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
@@ -1299,11 +1526,17 @@ impl StateLock {
         lock_os.push(".lock");
         let file = OpenOptions::new()
             .create(true)
+            .mode(0o600)
             .read(true)
             .write(true)
             .truncate(false)
             .open(PathBuf::from(lock_os))?;
-        let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX) };
+        Self::lock(file, sys::LOCK_EX)
+    }
+
+    fn lock(file: File, flags: i32) -> io::Result<Self> {
+        // SAFETY: the owned file keeps this descriptor live until unlock.
+        let rc = unsafe { sys::flock(file.as_raw_fd(), flags) };
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1313,6 +1546,7 @@ impl StateLock {
 
 impl Drop for StateLock {
     fn drop(&mut self) {
+        // SAFETY: the lock file is still owned until this guard is dropped.
         unsafe {
             let _ = sys::flock(self.file.as_raw_fd(), sys::LOCK_UN);
         }
@@ -1329,6 +1563,62 @@ pub fn now_epoch() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rail_recovery_path_survives_owner_exit() {
+        let dir = std::env::temp_dir().join(format!("rail-store-{}", sys::current_pid()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let bind = |p: &Path| {
+            StateLock::owner_in(&dir)
+                .unwrap()
+                .bind_rail_store(p, |_| Ok(()))
+        };
+        assert!(bind(&dir).is_err());
+        fs::write(dir.join("bad"), "schema_version = 999\n").unwrap();
+        assert!(bind(&dir.join("bad")).is_err());
+        assert!(StateLock::owner_in(&dir)
+            .unwrap()
+            .bind_rail_store::<()>(&dir.join("other"), |_| Err(io::Error::other("invalid map")))
+            .is_err());
+        let interrupted = StateLock::owner_in(&dir).unwrap();
+        let first = dir.canonicalize().unwrap().join("first");
+        (&interrupted.file)
+            .write_all(first.as_os_str().as_bytes())
+            .unwrap();
+        drop(interrupted);
+        assert!(bind(&dir.join("other")).is_err());
+        bind(&dir.join("first")).unwrap();
+        assert!(bind(&dir.join("first-more")).is_err());
+        assert!(bind(&dir.join("second")).is_err());
+        bind(&dir.join("./first")).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_profile_files_share_the_rail_owner_lock() {
+        let dir = std::env::temp_dir().join(format!("rail-lock-{}", sys::current_pid()));
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let owner = StateLock::owner_in(&dir).unwrap();
+        let session = || StateLock::private_lock(&dir, "session.lock", sys::LOCK_EX | sys::LOCK_NB);
+        let live = session().unwrap();
+        assert_eq!(session().err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(live);
+        drop(session().unwrap());
+        let first = StateLock::acquire(&dir.join("first")).unwrap();
+        let second = StateLock::acquire(&dir.join("second")).unwrap();
+        let contender = File::open(dir.join(".rail-owner/owner.lock")).unwrap();
+        assert_eq!(contender.metadata().unwrap().mode() & 0o077, 0);
+        assert!(contender.try_lock().is_err());
+        drop((first, second));
+        assert!(contender.try_lock().is_err());
+        drop(owner);
+        contender.try_lock().unwrap();
+        drop(contender);
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.join(".rail-owner"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(StateLock::owner_in(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn sample_gpu() -> DiscoveredGpu {
         DiscoveredGpu {
@@ -1431,6 +1721,24 @@ mod tests {
 
     #[test]
     fn parse_rejects_malformed_recovery_fields_and_incomplete_breadcrumbs() {
+        let marker = "schema_version = 4\n[dsn:1]\nfamily = gv100\ntesting_domain = hbm\ntesting_ndiv = 70\nrail_hbm_nonce = 1\n";
+        for invalid in [
+            marker.replace("nonce = 1", "nonce = 0"),
+            marker.replace("nonce = 1", "nonce = 281474976710656"),
+            marker.replace("hbm\n", "gpc\n"),
+            marker.replace("version = 4", "version = 3"),
+            format!("{marker}rail_hbm_nonce = 2\n"),
+        ] {
+            assert!(ProfileStore::parse(&invalid).is_err());
+        }
+        assert!(ProfileStore::parse(marker).is_ok());
+        for value in ["unknown", "deferred"] {
+            let bad_p0 = format!("schema_version = 3\n[dsn:1]\nrail_p0 = {value}\n");
+            assert_eq!(
+                ProfileStore::parse(&bad_p0).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
         let bad_testing = "schema_version = 1\n[dsn:1]\ntesting_ndiv = 82x\n";
         assert_eq!(
             ProfileStore::parse(bad_testing).unwrap_err().kind(),
