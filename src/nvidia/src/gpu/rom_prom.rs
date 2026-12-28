@@ -32,13 +32,19 @@ pub struct DescriptorAudit {
     /// Bit `i` is set iff entry `i` passed full 8-bit image checksum validation (`code_type != 3`,
     /// NPDE bit 2 clear, non-overlapped, `blocks > 0 && blocks == next_blocks`), carries an
     /// accepted expansion-image signature (`55 AA`, `56 4E`, `77 BB`), and its discovery control
-    /// metadata (`relative`, PCI header, `NPDE`, `last`, `extension_offset`) matched the exact
-    /// checksum-verified bytes.
+    /// metadata (`relative`, PCI header, `NPDE`, `last`, `extension_offset`, and for `0x70`
+    /// images the 12-byte `"ISBN"` header + partition tag) matched the exact checksum-verified
+    /// bytes.
     pub checksummed_mask: u64,
     /// Bit `i` is set iff entry `i`'s PCI header (`PCIR`/`NPDS`/`RGIS`, length >= 0x18) and any
     /// active `NPDE` extension (`length >= 0xa`) lie completely within
     /// `[offset, offset + next_blocks * 512)`.
     pub metadata_in_extent_mask: u64,
+    /// Bit `i` (`i < 8`) is set iff entry `i` (`code_type == 0x70`) had its 12-byte `"ISBN"`
+    /// record and 16-bit partition kind captured directly from checksum-verified bytes.
+    pub isbn_kind_mask: u8,
+    /// Checksum-verified 16-bit `"ISBN"` partition kind (`rec + 10`) for `0x70` entries `0..8`.
+    pub isbn_kinds: [u16; 8],
 }
 
 impl DescriptorAudit {
@@ -48,6 +54,14 @@ impl DescriptorAudit {
 
     pub const fn metadata_in_extent(self, index: usize) -> bool {
         index < 64 && (self.metadata_in_extent_mask & (1u64 << index)) != 0
+    }
+
+    pub const fn isbn_kind(self, index: usize) -> Option<u16> {
+        if index < 8 && (self.isbn_kind_mask & (1u8 << index)) != 0 {
+            Some(self.isbn_kinds[index])
+        } else {
+            None
+        }
     }
 }
 
@@ -214,7 +228,8 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             let mut csum_relative = 0u32;
             let mut pcir_bytes = [0u8; 22];
             let mut npde_bytes = [0u8; 12];
-            let mut ext_default_sig = [0u8; 4];
+            let mut ext_default_rec = [0u8; 12];
+            let mut ext_fallback_rec = [0u8; 12];
             if code_type != 3 && npde.flags & 4 == 0 && checksummed_end <= offset {
                 let end = add(offset, blocks * 512)?;
                 let mut at = offset;
@@ -236,10 +251,16 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                         }
                         capture_window(at, word, header, &mut pcir_bytes);
                         capture_window(at, word, npde.extension, &mut npde_bytes);
-                        if code_type == 0x70
-                            && let Some(ext_abs) = header.checked_add(npde.pcir_len)
-                        {
-                            capture_window(at, word, ext_abs, &mut ext_default_sig);
+                        if code_type == 0x70 {
+                            if let Some(ext_abs) = header.checked_add(npde.pcir_len) {
+                                capture_window(at, word, ext_abs, &mut ext_default_rec);
+                            }
+                            if at >= offset + 0x18
+                                && csum_fallback >= 0x1a
+                                && let Some(fb_abs) = offset.checked_add(csum_fallback)
+                            {
+                                capture_window(at, word, fb_abs, &mut ext_fallback_rec);
+                            }
                         }
                     }
                     at = add(at, 4)?;
@@ -290,7 +311,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                     && meta_ok
                     && (offset & 3) == 0
                     && let Some(end) = img_end
-                    && checksum_bytes_match_metadata(
+                    && let Some(isbn_kind) = checksum_bytes_match_metadata(
                         offset,
                         end,
                         csum_img_sig,
@@ -305,10 +326,17 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                         &npde,
                         &pcir_bytes,
                         &npde_bytes,
-                        &ext_default_sig,
+                        &ext_default_rec,
+                        &ext_fallback_rec,
                     )
                 {
                     a.checksummed_mask |= bit;
+                    if let Some(kind) = isbn_kind
+                        && result.count < 8
+                    {
+                        a.isbn_kind_mask |= 1u8 << result.count;
+                        a.isbn_kinds[result.count] = kind;
+                    }
                 }
             }
             result.count += 1;
@@ -355,6 +383,8 @@ fn capture_window(at: u32, word: u32, base: u32, dst: &mut [u8]) {
         b += 1;
     }
 }
+/// Returns `Some(Some(kind))` for a verified `0x70` image (binding `kind` to the checksummed
+/// 12-byte `"ISBN"` record), `Some(None)` for a verified non-`0x70` image, or `None` on mismatch.
 #[allow(clippy::too_many_arguments)]
 fn checksum_bytes_match_metadata(
     offset: u32,
@@ -371,8 +401,9 @@ fn checksum_bytes_match_metadata(
     npde: &NpdeInfo,
     pcir_bytes: &[u8; 22],
     npde_bytes: &[u8; 12],
-    ext_default_sig: &[u8; 4],
-) -> bool {
+    ext_default_rec: &[u8; 12],
+    ext_fallback_rec: &[u8; 12],
+) -> Option<Option<u16>> {
     if !rom_validate::is_image_signature(csum_img_sig)
         || csum_relative != relative
         || le::idx::u32(pcir_bytes, 0) != header_sig
@@ -381,30 +412,43 @@ fn checksum_bytes_match_metadata(
         || pcir_bytes[0x14] != code_type
         || (pcir_bytes[0x15] >> 7) != pcir_last
     {
-        return false;
+        return None;
     }
     let ext_default = relative.wrapping_add(npde.pcir_len);
-    let ext_ok = if code_type == 0x70 {
+    let isbn_kind = if code_type == 0x70 {
         let csum_default_is_isbn = ext_default
             .checked_add(4)
             .and_then(|e| offset.checked_add(e))
             .is_some_and(|e| e <= end)
-            && le::idx::u32(ext_default_sig, 0) == 0x4e42_5349;
-        if csum_default_is_isbn {
-            extension == ext_default
+            && le::idx::u32(ext_default_rec, 0) == 0x4e42_5349;
+        let (expected_ext, rec_bytes) = if csum_default_is_isbn {
+            (ext_default, ext_default_rec)
         } else {
-            extension == csum_fallback
+            if csum_fallback < 0x1a {
+                return None;
+            }
+            (csum_fallback, ext_fallback_rec)
+        };
+        if extension != expected_ext
+            || expected_ext
+                .checked_add(12)
+                .and_then(|e| offset.checked_add(e))
+                .is_none_or(|e| e > end)
+            || le::idx::u32(rec_bytes, 0) != 0x4e42_5349
+        {
+            return None;
         }
+        Some(le::idx::u16(rec_bytes, 10))
     } else {
-        extension == ext_default
+        if extension != ext_default {
+            return None;
+        }
+        None
     };
-    if !ext_ok {
-        return false;
-    }
     let csum_has_npde = npde.extension.checked_add(6).is_some_and(|e| e <= end)
         && le::idx::u32(npde_bytes, 0) == 0x4544_504e
         && [0x100, 0x101].contains(&u32::from(le::idx::u16(npde_bytes, 4)));
-    if npde.present {
+    let npde_ok = if npde.present {
         let len_ok = npde.length >= 0xa
             && npde
                 .extension
@@ -430,7 +474,8 @@ fn checksum_bytes_match_metadata(
         csum_has_npde && len_ok && last_flags_ok
     } else {
         !csum_has_npde
-    }
+    };
+    npde_ok.then_some(isbn_kind)
 }
 fn add(a: u32, b: u32) -> Result<u32, Error> {
     a.checked_add(b).ok_or(Error::Bounds)
@@ -759,9 +804,9 @@ mod tests {
         assert_eq!(desc4.entries[0].extension_offset, 0x80);
         assert!(!audit4.entry_checksummed(0));
 
-        // Without the glitch, discovery picks default 0x58 and audit accepts.
+        // Without the glitch, discovery picks default 0x58 and audit binds `"RI"` (`0x4952`).
         let mut ok70 = NthGlitchIo {
-            rom: rom70,
+            rom: rom70.clone(),
             target: 0x58,
             hits: 0,
             glitch_hit: usize::MAX,
@@ -773,5 +818,28 @@ mod tests {
             .unwrap();
         assert_eq!(desc5.entries[0].extension_offset, 0x58);
         assert!(audit5.entry_checksummed(0));
+        assert_eq!(audit5.isbn_kind(0), Some(u16::from_le_bytes(*b"RI")));
+
+        // 5. Fallback-only 0x70 image (non-ISBN bytes at 0x58, valid ISBN/BV at 0x80) binds `"BV"`.
+        let mut fb_only = rom70;
+        fb_only[0x58..0x5c].copy_from_slice(&[0u8; 4]);
+        let sum_fb = fb_only[..0x7ff]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        fb_only[0x7ff] = 0u8.wrapping_sub(sum_fb);
+        let mut fb_io = NthGlitchIo {
+            rom: fb_only,
+            target: 0x58,
+            hits: 0,
+            glitch_hit: usize::MAX,
+        };
+        let mut desc6 = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit6 = DescriptorAudit::default();
+        Reader::new(gm107(), &mut fb_io)
+            .descriptors_into_with_audit(&mut desc6, Some(&mut audit6))
+            .unwrap();
+        assert_eq!(desc6.entries[0].extension_offset, 0x80);
+        assert!(audit6.entry_checksummed(0));
+        assert_eq!(audit6.isbn_kind(0), Some(u16::from_le_bytes(*b"BV")));
     }
 }

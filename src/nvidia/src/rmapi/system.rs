@@ -541,17 +541,20 @@ impl GpuTable {
     /// dropping or altering retired pages (`SD-111`):
     /// - a clean `OK` scan verifying the exact same retired-page exclusions clears
     ///   `carve_unverified`;
-    /// - a fallback `OK` scan (`latest.carve_unverified`) or an `OK` scan with a conflicting
-    ///   retired-page list sets `carve_unverified = true` (revoking carve eligibility).
+    /// - a failed reactivation scan (`latest.status != NvStatus::OK`), a fallback `OK` scan
+    ///   (`latest.carve_unverified`), or a conflicting `OK` retired-page list sets
+    ///   `carve_unverified = true` (revoking carve eligibility).
     pub fn reconcile_retained_pbl_carve(&mut self, gpu_id: u32, latest: &PblEntries) {
         let Some(slot) = self.slot_of_gpu(gpu_id) else {
             return;
         };
         let dst = &mut self.pbl_entries[slot];
-        if dst.status != NvStatus::OK || latest.status != NvStatus::OK {
+        if dst.status != NvStatus::OK {
             return;
         }
-        dst.carve_unverified = latest.carve_unverified || !dst.same_retired_pages(latest);
+        dst.carve_unverified = latest.status != NvStatus::OK
+            || latest.carve_unverified
+            || !dst.same_retired_pages(latest);
     }
     pub fn clock_log(&self, gpu_id: u32) -> Option<&ClockLog> {
         Some(&self.clock_logs[self.slot_of_gpu(gpu_id)?])

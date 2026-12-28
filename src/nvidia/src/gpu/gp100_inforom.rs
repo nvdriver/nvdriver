@@ -581,38 +581,44 @@ fn collect_versions<F: FnMut(u64) -> Option<u32>>(
 /// Picks the newest current chunk of `tag` that covers byte offset `pos` and that `read_block`
 /// accepts. Of blocks at different offsets stock takes the first in flash (stock divergence SD-104).
 /// Returns `None` on PROM read failure, `Some(None)` if no such chunk covers `pos`.
+/// When `skipped_corrupt` is `Some`, sets it to `true` if any current `tag` block had an invalid
+/// payload length or failed `read_block` during selection (preserving fallback provenance even if
+/// a later validation read succeeds).
 fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
     base: u32,
     size: u32,
     tag: &[u8; 3],
     pos: u16,
+    mut skipped_corrupt: Option<&mut bool>,
 ) -> Option<Option<Chunk>> {
     let mut best: Option<Chunk> = None;
     let mut block = base + BLOCK;
     while block < base + size {
         let h = prom.header(block)?;
-        if h.current()
-            && h.tag[0] == tag[0]
-            && h.tag[1] == tag[1]
-            && h.tag[2] == tag[2]
-            && u32::from(h.len) <= BLOCK - BLOCK_HEADER
-            && h.len > 0
-            && h.offset <= pos
-            && pos < h.offset.saturating_add(u16::from(h.len))
-        {
-            let replace = match best {
-                Some(old) => newer(h.seq, old.seq),
-                None => true,
-            };
-            if replace && prom.read_block(block, h.words)? {
-                best = Some(Chunk {
-                    offset: h.offset,
-                    len: h.len,
-                    seq: h.seq,
-                    block,
-                    words: h.words,
-                });
+        if h.current() && h.tag[0] == tag[0] && h.tag[1] == tag[1] && h.tag[2] == tag[2] {
+            if h.len == 0 || u32::from(h.len) > BLOCK - BLOCK_HEADER {
+                if let Some(flag) = skipped_corrupt.as_deref_mut() {
+                    *flag = true;
+                }
+            } else if h.offset <= pos && pos < h.offset.saturating_add(u16::from(h.len)) {
+                let replace = match best {
+                    Some(old) => newer(h.seq, old.seq),
+                    None => true,
+                };
+                if replace {
+                    if prom.read_block(block, h.words)? {
+                        best = Some(Chunk {
+                            offset: h.offset,
+                            len: h.len,
+                            seq: h.seq,
+                            block,
+                            words: h.words,
+                        });
+                    } else if let Some(flag) = skipped_corrupt.as_deref_mut() {
+                        *flag = true;
+                    }
+                }
             }
         }
         block += BLOCK;
@@ -627,10 +633,18 @@ fn read_object_in_area<F: FnMut(u64) -> Option<u32>>(
     size: u32,
     tag: &[u8; 3],
     buf: &mut [u8],
+    mut skipped_corrupt: Option<&mut bool>,
 ) -> Option<usize> {
     let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
-            let chunk = pick_chunk_covering(prom, base, size, tag, *pos as u16)??;
+            let chunk = pick_chunk_covering(
+                prom,
+                base,
+                size,
+                tag,
+                *pos as u16,
+                skipped_corrupt.as_deref_mut(),
+            )??;
             let start = usize::from(chunk.offset);
             let end = start.saturating_add(usize::from(chunk.len));
             if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
@@ -669,7 +683,7 @@ pub fn read_object_into(
 ) -> Option<usize> {
     let mut prom = Prom::new(rd32);
     let (base, size) = prom.find_area()?;
-    read_object_in_area(&mut prom, base, size, tag, buf)
+    read_object_in_area(&mut prom, base, size, tag, buf, None)
 }
 
 /// Verifies that every current `PBL` block in `(base, size)` has valid payload length and passes
@@ -713,8 +727,18 @@ pub fn read_pbl_checked_presence(
         AreaLookup::NotPresent => BlockFsPblRead::NotPresent,
         AreaLookup::Failed => BlockFsPblRead::Failed,
         AreaLookup::Found(base, size) => {
-            match read_object_in_area(&mut prom, base, size, b"PBL", buf) {
-                Some(len) if pbl_current_blocks_intact(&mut prom, base, size) => {
+            let mut skipped_corrupt = false;
+            match read_object_in_area(
+                &mut prom,
+                base,
+                size,
+                b"PBL",
+                buf,
+                Some(&mut skipped_corrupt),
+            ) {
+                Some(len)
+                    if !skipped_corrupt && pbl_current_blocks_intact(&mut prom, base, size) =>
+                {
                     BlockFsPblRead::FoundClean(len)
                 }
                 Some(len) => BlockFsPblRead::FoundFallback(len),
@@ -1749,6 +1773,30 @@ mod tests {
         assert_eq!(
             read_pbl_into(|addr| im_fallback.dword(addr), &mut buf),
             Some(336)
+        );
+
+        // Transient checksum glitch on seq-2 ONLY during reassembly (subsequent integrity pass
+        // reads clean bytes) must still report FoundFallback(336).
+        let mut im_transient = Image::new(0x4_0000);
+        im_transient.block(0x02, b"PBL", 0, 1, &pbl[..112]);
+        im_transient.block(0x02, b"PBL", 112, 1, &pbl[112..224]);
+        im_transient.block(0x02, b"PBL", 224, 1, &pbl[224..336]);
+        let seq2_at = im_transient.block(0x02, b"PBL", 0, 2, &pbl[..112]);
+        let glitch_addr = PROM_BASE + u64::from(seq2_at as u32 + 20);
+        let mut glitched = false;
+        assert_eq!(
+            read_pbl_checked_presence(
+                |addr| {
+                    let mut w = im_transient.dword(addr)?;
+                    if addr == glitch_addr && !glitched {
+                        glitched = true;
+                        w ^= 0xff;
+                    }
+                    Some(w)
+                },
+                &mut buf
+            ),
+            BlockFsPblRead::FoundFallback(336)
         );
     }
 }

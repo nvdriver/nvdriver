@@ -532,6 +532,10 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
                 }
                 prev_end = end;
                 if d.code_type == 0x70 {
+                    let Some(csum_kind) = audit.isbn_kind(i) else {
+                        valid_chain = false;
+                        break;
+                    };
                     let Some(rec) = d.relative_offset.checked_add(d.extension_offset) else {
                         valid_chain = false;
                         break;
@@ -548,12 +552,17 @@ pub(super) unsafe fn locate_pascal_ri_inforom(
                         valid_chain = false;
                         break;
                     };
-                    // Reject `"RI"` (`0x4952`) or bus-loss/erased `0xffff` partition tags.
-                    if magic != 0x4e42_5349 || kind == 0x4952 || kind == 0xffff {
+                    // Reject `"RI"` (`0x4952`), bus-loss/erased `0xffff`, or any TOCTOU mismatch
+                    // between the checksum-verified `ISBN` partition tag and live PROM reads.
+                    if magic != 0x4e42_5349
+                        || csum_kind == 0x4952
+                        || csum_kind == 0xffff
+                        || kind != u32::from(csum_kind)
+                    {
                         valid_chain = false;
                         break;
                     }
-                    kinds[i] = kind as u16;
+                    kinds[i] = csum_kind;
                 }
             }
             if valid_chain

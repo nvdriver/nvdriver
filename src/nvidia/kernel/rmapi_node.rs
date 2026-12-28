@@ -5142,8 +5142,8 @@ unsafe fn apply_live_inforom_retired_pages(
     }
     // The first list with pages stays in force until the GPU is removed; one without pages gives way
     // only to another list, not to a failed read (stock divergence SD-111). On reactivation, a clean
-    // `OK` scan with identical exclusions clears `carve_unverified`, whereas a fallback or
-    // conflicting `OK` list sets `carve_unverified = true` while keeping retained pages excluded.
+    // `OK` scan with identical exclusions clears `carve_unverified`, whereas a failed, fallback, or
+    // conflicting scan sets `carve_unverified = true` while keeping retained pages excluded.
     if node.gpus.pbl_status(gpu_id) == nv_rs_abi::NvStatus::OK
         && (node.gpus.pbl_entries(gpu_id).is_some()
             || scratch.pbl.status != nv_rs_abi::NvStatus::OK)
@@ -9153,6 +9153,20 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
                 .retired_pages()
                 .contains(&(gpu_id, 0x0012_3400u64 << 12))
         );
+        // Clean same-list restores carve, then failed reactivation (unmapped PROM -> status != OK)
+        // revokes carve eligibility while preserving retained `OK` status and retired page.
+        assert!(run_scan(node, &clean_same_jffs));
+        assert!(node.gpus.pbl_carve_verified(gpu_id));
+        assert!(!run_scan(node, &unmapped_rom));
+        assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
+        assert!(!node.gpus.pbl_carve_verified(gpu_id));
+        assert!(
+            node.classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_id, 0x0012_3400u64 << 12))
+        );
+
         // Clean same-list restores carve, then conflicting list revokes carve again.
         assert!(run_scan(node, &clean_same_jffs));
         assert!(node.gpus.pbl_carve_verified(gpu_id));
