@@ -69,10 +69,10 @@ struct nv_rs_hwmon_sample {
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
     /* PMGR sets pin_time_valid and supplies the low 32 bits of the
-     * CLOCK_MONOTONIC request time in ms. Other providers give an age
+     * CLOCK_MONOTONIC request time in ns. Other providers give an age
      * relative to adapter receipt (zero for a fresh measurement). */
     union {
-        u32 pin_time_ms;
+        u32 pin_time_ns;
         u32 pin_acq_age_ms;
     };
     /* With NV_RS_HWMON_VALID_SOURCE_AGE, on CLOCK_MONOTONIC (ktime_get_ns) in

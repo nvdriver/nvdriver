@@ -241,7 +241,7 @@ struct nv_rs_hwmon_slot {
     u8 pin_source;
     u8 pin_guard_flags;
     u8 pin_time_mask;
-    u32 pin_times_ms[NV_RS_HWMON_PIN_COUNT];
+    u32 pin_times_ns[NV_RS_HWMON_PIN_COUNT];
     unsigned long pin_stamps[NV_RS_HWMON_PIN_COUNT];
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
@@ -475,7 +475,7 @@ static void nv_rs_hwmon_apply_pin_sample(struct nv_rs_hwmon_slot *slot,
             slot->in_pin_mv[p] = s->in_pin_mv[p];
             slot->pin_stamps[p] = pin_stamp;
             if (s->pin_time_valid) {
-                slot->pin_times_ms[p] = s->pin_time_ms;
+                slot->pin_times_ns[p] = s->pin_time_ns;
                 slot->pin_time_mask |= bit;
             } else {
                 slot->pin_time_mask &= (u8)~bit;
@@ -703,11 +703,13 @@ static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sa
 
     if (sample->pin_time_valid) {
         /* Sample both clocks here. Backdating the earlier receipt stamp
-         * would count the wait for sample_lock twice. Round now up and
-         * subtract modulo 2^32, including across a millisecond wrap. */
+         * would count the wait for sample_lock twice. Subtract before
+         * rounding, including across a low-word wrap. */
+        u32 elapsed_ns;
+
         received = jiffies;
-        age_ms = (u32)div_u64(ktime_get_ns() + NSEC_PER_MSEC - 1, NSEC_PER_MSEC)
-                 - sample->pin_time_ms;
+        elapsed_ns = (u32)ktime_get_ns() - sample->pin_time_ns;
+        age_ms = div_u64((u64)elapsed_ns + NSEC_PER_MSEC - 1, NSEC_PER_MSEC);
     } else {
         age_ms = sample->pin_acq_age_ms;
     }
@@ -718,14 +720,14 @@ static bool nv_rs_hwmon_pin_stamp_for_sample(const struct nv_rs_hwmon_sample *sa
 }
 
 /* Rounding each age up to ticks can tie or even reverse two request
- * times. Both readings are fresh, so their millisecond difference fits
+ * times. Both readings are fresh, so their nanosecond difference fits
  * in s32 across a low-word wrap. Keep tick ordering for relative ages. */
 static bool nv_rs_hwmon_pin_older(const struct nv_rs_hwmon_slot *slot,
                                   const struct nv_rs_hwmon_sample *sample,
                                   unsigned int p, unsigned long stamp)
 {
     if (sample->pin_time_valid && (slot->pin_time_mask & (1u << p)))
-        return (s32)(sample->pin_time_ms - slot->pin_times_ms[p]) < 0;
+        return (s32)(sample->pin_time_ns - slot->pin_times_ns[p]) < 0;
     return time_after(slot->pin_stamps[p], stamp);
 }
 

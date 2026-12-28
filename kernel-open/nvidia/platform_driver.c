@@ -1046,7 +1046,7 @@ struct nv_rs_hwmon_sample {
     u8 pin_time_valid;
     u32 curr_pin_ma[6];
     u32 in_pin_mv[6];
-    u32 pin_time_ms;
+    u32 pin_time_ns;
     u32 source_time_ms;
     u32 source_deadline_ms;
 };

@@ -5745,13 +5745,17 @@ pub(crate) fn pre_for_file(
     } else {
         0
     };
-    let shunts = PmgrShuntMirror::capture(cmd, || {
+    let mut shunts = PmgrShuntMirror::capture(cmd, || {
         if g.gmc() {
             None
         } else {
             g.hwmon_pwr_rails_for_mirror().copied()
         }
     });
+    #[cfg(test)]
+    if shunts.0.is_some() && tests::RESUME_POLLING.replace(false) {
+        g.test_mirror_poll_ms = 500;
+    }
     if cmd == nv_rs_core::rmapi::gpu::CMD_THERMAL_SYSTEM_EXECUTE_V2 && m.class == 0x2080 {
         nv_rs_core::rmapi::nvml_ctrl::thermal_system_execute_v2_clear_executed(params);
     }
@@ -6033,6 +6037,10 @@ pub(crate) fn pre_for_file(
             }
         }
         let mut sample = ht::HwmonSample::default();
+        // Polling may have resumed while GET_STATUS was outstanding.
+        if shunts.0.is_some() && g.hwmon_pwr_rails_for_mirror().is_none() {
+            shunts.0 = None;
+        }
         if shunts.decode_sample(
             cmd,
             params,
@@ -25203,6 +25211,7 @@ mod tests {
     }
 
     std::thread_local! {
+        pub(super) static RESUME_POLLING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(super) static TEST_PMGR_SAMPLE: std::cell::Cell<Option<nv_rs_core::gpu::hwmon_telemetry::HwmonSample>> =
             const { std::cell::Cell::new(None) };
         static POSTED_FILES: std::cell::RefCell<std::vec::Vec<u64>> =
@@ -29650,12 +29659,16 @@ mod tests {
         let reply = control_reply(cmd, 0, &power);
         let replies = [&discovery, &reply].map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
         for size in [power.len(), r620::SIZE_610_PMGR_PWR_MONITOR_GET_STATUS] {
-            for (delay, fresh) in [
-                (1_500_000_001, true),
-                (1_999_000_000, true),
-                (1_999_000_001, false),
-                (2_000_000_000, false),
+            for (delay, fresh, resume) in [
+                (1_500_000_001, true, false),
+                (1_999_000_000, true, false),
+                (1_999_000_001, false, false),
+                (2_000_000_000, false, false),
+                (1_000_000, false, true),
             ] {
+                if resume && size != power.len() {
+                    continue;
+                }
                 crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
                         for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
@@ -29682,11 +29695,18 @@ mod tests {
                         assert_eq!(found, (Some(0), 0));
                         let mut params = std::vec![0; size];
                         wr(&mut params, 4, mask);
+                        if resume {
+                            let g = ga10x::get(gpu).unwrap();
+                            g.test_mirror_pin_mode = 2;
+                            g.hwmon_i2c_state = ht::PROBE_PENDING;
+                            assert!(g.hwmon_pwr_rails_for_mirror().is_some());
+                            RESUME_POLLING.set(true);
+                        }
                         TEST_PMGR_SAMPLE.set(None);
                         let _delay = DoorbellDelay;
                         // SAFETY: The serial fixture owns the mock doorbell and clock.
                         unsafe { fixture_gsp_delay_ns(delay) };
-                        let started = ht::monotonic_ms(crate::ga10x_gsp::now_ns());
+                        let started = crate::ga10x_gsp::now_ns() as u32;
                         let result = control_through_pre(
                             &mut node,
                             (client, owner),
@@ -29704,7 +29724,7 @@ mod tests {
                         let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
                         assert_eq!(pins, fresh, "size {size}");
                         assert_eq!(sample.pin_time_valid, u8::from(fresh));
-                        assert_eq!(sample.pin_time_ms, if fresh { started } else { 0 });
+                        assert_eq!(sample.pin_time_ns, if fresh { started } else { 0 });
                         assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
                     });
                 });

@@ -125,8 +125,8 @@ pub struct HwmonSample {
     pub curr_pin_ma: [u32; super::hwmon_12vhpwr::PIN_COUNT],
     pub in_pin_mv: [u32; super::hwmon_12vhpwr::PIN_COUNT],
     /// With `pin_time_valid`, the low 32 bits of the PMGR request time in
-    /// monotonic milliseconds. Otherwise an age relative to adapter receipt.
-    pub pin_time_ms: u32,
+    /// monotonic nanoseconds. Otherwise an age in ms relative to adapter receipt.
+    pub pin_time_ns: u32,
     /// With [`VALID_SOURCE_AGE`]: earliest possible live measurement (`CLOCK_MONOTONIC`, ms, the low
     /// 32 bits: [`monotonic_ms`]).
     pub source_time_ms: u32,
@@ -158,7 +158,7 @@ impl HwmonSample {
         if now_ns.saturating_sub(request_ns).div_ceil(1_000_000) >= 2_000 {
             return false;
         }
-        self.pin_time_ms = monotonic_ms(request_ns);
+        self.pin_time_ns = request_ns as u32;
         self.pin_time_valid = 1;
         true
     }

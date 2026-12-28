@@ -1328,7 +1328,9 @@ pub(crate) struct Ga10xGpu {
     hwmon_pwr_rails: nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap,
     #[cfg(test)]
     pub(crate) test_mirror_pin_mode: u32,
-    hwmon_i2c_state: u8,
+    #[cfg(test)]
+    pub(crate) test_mirror_poll_ms: u32,
+    pub(crate) hwmon_i2c_state: u8,
     hwmon_i2c_port: u8,
     hwmon_i2c_addr_7bit: u8,
     hwmon_i2c_reg_base: u8,
@@ -3976,13 +3978,17 @@ impl Ga10xGpu {
     fn hwmon_pin_channels_reserved_for_i2c(&self, mode: u32) -> bool {
         use nv_rs_core::gpu::hwmon_12vhpwr as p12;
         use nv_rs_core::gpu::hwmon_telemetry as ht;
+        #[cfg(test)]
+        let poll_ms = self.test_mirror_poll_ms;
+        #[cfg(not(test))]
+        let poll_ms = hwmon_poll_ms_val();
         match hwmon_bound_pin_source(self.gpu_id) {
             p12::PIN_SOURCE_PMGR_RAIL => false,
             p12::PIN_SOURCE_12VHPWR_PIN => true,
             _ => {
                 self.hwmon_i2c_state == ht::PROBE_READY
                     || (self.hwmon_i2c_state == ht::PROBE_PENDING
-                        && hwmon_poll_ms_val() != 0
+                        && poll_ms != 0
                         && self.hwmon_i2c_probe_eligible(mode))
             }
         }
@@ -9174,7 +9180,7 @@ mod tests {
                     let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
                     assert_eq!(pins, fresh);
                     assert_eq!(sample.pin_time_valid, u8::from(fresh));
-                    assert_eq!(sample.pin_time_ms, if fresh { 1000 } else { 0 });
+                    assert_eq!(sample.pin_time_ns, if fresh { 1_000_000_000 } else { 0 });
                     assert_eq!(sample.pin_valid_mask, if pins { 3 } else { 0 });
                 });
             });
