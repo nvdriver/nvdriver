@@ -106,6 +106,8 @@ def qualify(matrix, directory):
                 reasons.append("parity/lifecycle/identity gate failed")
             comparison = compare(perf)
             verify_artifacts(perf, root)
+            if comparison["comparison"] == "unlocked":
+                reasons.append("unlocked comparison cannot qualify stock-matched performance")
             contents_checked += int(perf["schema"] == 2)
             if not comparison["passes_declared_checks"]:
                 reasons.extend(comparison["blockers"])
