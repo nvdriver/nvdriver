@@ -1470,12 +1470,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // 0x0080_1c01 NV0080_CTRL_CMD_NVDEC_GET_CAPS (`_nv012973rm`, 24 B):
         // { u32 capsTblSize @ 0, u32 pad @ 4, NvP64 capsTbl @ 8, u32 instanceId @ 16 }.
         if cmd == 0x80_1c01 && params.len() == 24 {
-            let len = word(params, 0);
+            let len = crate::rmapi::providers::nvdec_caps::TABLE_BYTES;
             let ptr = quad(params, 8);
-            return (len == 8 && ptr != 0).then_some(Nested {
+            return (word(params, 0) as usize == len && ptr != 0).then_some(Nested {
                 input: ptr,
                 output: ptr,
-                len: len as usize,
+                len,
             });
         }
         // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole, except
@@ -5761,11 +5761,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) {
             self.handle_pid_control(os, caller, request, params)
         } else {
-            // the only object control whose answer follows the caller's release (`gpu::compute_policy_config`)
-            let userspace_major = if request.cmd == crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY {
-                self.negotiated_major(file_owner)
-            } else {
-                None
+            // The native NVDEC converter follows the same issuing file as the GSP route.
+            let userspace_major = match request.cmd {
+                crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY => self.negotiated_major(file_owner),
+                0x80_1c01 => self.negotiated_major_for(file_owner, caller.owner),
+                _ => None,
             };
             let mut bound = Bound {
                 classes: &mut self.classes,

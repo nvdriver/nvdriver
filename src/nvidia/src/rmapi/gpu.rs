@@ -5642,6 +5642,24 @@ fn legacy_caps_table<'a>(params: &[u8], nested: &'a mut [u8], size: usize) -> Op
     nested.get_mut(..size)
 }
 
+/// NVDEC_GET_CAPS has the legacy table header followed by the instance ID.
+/// R580 TU102 and AD102 reject a table larger than V2's inline field before
+/// checking its pointer or decoder. Only the staged eight bytes are writable.
+pub fn nvdec_caps_v1_table<'a>(
+    params: &[u8],
+    nested: &'a mut [u8],
+    r580_gsp_user: bool,
+) -> Result<&'a mut [u8], NvStatus> {
+    use crate::rmapi::providers::nvdec_caps::TABLE_BYTES;
+    if params.len() != 24 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if r580_gsp_user && get(params, 0) as usize > TABLE_BYTES {
+        return Err(status::OUT_OF_RANGE);
+    }
+    legacy_caps_table(&params[..16], nested, TABLE_BYTES).ok_or(status::INVALID_ARGUMENT)
+}
+
 /// 0x20801802 `NV2080_CTRL_CMD_BUS_GET_INFO` (v1 converter, 16-byte top params +
 /// `count * 8` nested list of `(index, data)` pairs).
 #[inline(never)]
@@ -8504,7 +8522,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub rusd: rusd::Table<A>,
     /// The release of the userspace issuing the control being served (the issuing file's negotiated version, else the
     /// driver's), loaded by the control node only for the controls whose answer depends on it
-    /// ([`compute_policy_config`]); `None` otherwise.
+    /// ([`compute_policy_config`] and [`nvdec_caps_v1_table`]).
     pub control_userspace_major: Option<u32>,
     /// Handles in the order the server destroyed them (the oracle comparison reads it).
     #[cfg(test)]
@@ -18750,22 +18768,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             0x80_1c01 => {
                 use crate::rmapi::providers::nvdec_caps;
-                // `_nv012973rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS`, 24 B): requires
-                // `capsTblSize == NV0080_CTRL_NVDEC_CAPS_TBL_SIZE (8)` and non-null `capsTbl`,
-                // then forwards to `0x80_1c02` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`).
-                if params.len() < 24 || get(params, 0) != 8 || quad(params, 8) == 0 {
-                    return status::INVALID_ARGUMENT;
-                }
+                let r580_gsp_user = gpu.uses_gsp_rm()
+                    && !caller.is_kernel()
+                    && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
+                    && self.classes.control_userspace_major.is_none_or(|v| v == 580);
+                let out = match nvdec_caps_v1_table(params, self.nested, r580_gsp_user) {
+                    Ok(out) => out,
+                    Err(st) => return st,
+                };
                 let read = |register| self.engine.read_bar0(entry.gpu_id, register);
                 match nvdec_caps::table(gpu, get(params, 16), read) {
                     Ok(table) => {
-                        clear(self.nested);
-                        if self.nested.len() >= nvdec_caps::TABLE_BYTES {
-                            crate::le::idx::copy(
-                                &mut self.nested[..nvdec_caps::TABLE_BYTES],
-                                &table,
-                            );
-                        }
+                        crate::le::idx::copy(out, &table);
                         status::OK
                     }
                     Err(status) => status,

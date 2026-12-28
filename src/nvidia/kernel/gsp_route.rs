@@ -5723,18 +5723,13 @@ fn prepare_nvdec_caps_r580(
     g: &Ga10xGpu,
     top: &[u8],
     params: &mut [u8],
-    nested: &[u8],
+    nested: &mut [u8],
 ) -> Result<(), u32> {
     use nv_rs_core::rmapi::channel::ENGINE_NVDEC0;
-    use nv_rs_core::rmapi::providers::nvdec_caps::{decoder_instance, TABLE_BYTES};
+    use nv_rs_core::rmapi::providers::nvdec_caps::decoder_instance;
     let v1 = rd(top, 8) == 0x0080_1c01;
     let requested = if v1 {
-        if rd(params, 0) > TABLE_BYTES as u32 {
-            return Err(nv_rs_core::rmapi::status::OUT_OF_RANGE.0);
-        }
-        if Node::nested_plan(top, params).is_none_or(|plan| nested.len() < plan.len) {
-            return Err(ST_INVALID_ARGUMENT);
-        }
+        nv_rs_core::rmapi::gpu::nvdec_caps_v1_table(params, nested, true).map_err(|st| st.0)?;
         rd(params, 16)
     } else {
         rd(params, 8)

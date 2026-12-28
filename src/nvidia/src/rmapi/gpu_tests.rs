@@ -177,6 +177,26 @@ fn capability_control(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> u32 {
+    capability_control_for_file(
+        node,
+        engine,
+        (call, call.caller.owner),
+        handles,
+        cmd,
+        params,
+        nested,
+    )
+}
+
+fn capability_control_for_file(
+    node: &mut Node,
+    engine: &mut impl super::channel::Engine,
+    (call, file_owner): (&Call, u64),
+    handles: [u32; 2],
+    cmd: u32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> u32 {
     let mut top = [0; 32];
     top[0..4].copy_from_slice(&handles[0].to_le_bytes());
     top[4..8].copy_from_slice(&handles[1].to_le_bytes());
@@ -184,14 +204,16 @@ fn capability_control(
     top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
     assert_eq!(
-        node.execute_full(
+        node.execute_full_with_file_owner(
             &mut super::memory::NoOs,
             engine,
             call,
+            file_owner,
             &mut top,
             params,
             nested,
             &mut UserWrites::default(),
+            None,
         ),
         0
     );
@@ -38010,6 +38032,82 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
         control_node: true,
     };
     (node, call, owner, device, subdevice)
+}
+
+/// Exercise the native converter directly, without the live GSP pre-dispatch check.
+/// Stock R580 TU102/AD102 wrote eight bytes and left the header and tail intact.
+#[test]
+fn nvdec_caps_v1_native_size_order_and_copy_extent_follow_the_issuing_file() {
+    use super::channel::NoEngine;
+    const PTR: u64 = 0x1234_5678_9000;
+    for (boot, pci) in [(0x1620_00a1, 0x1e30_10de), (0x1920_00a1, 0x2684_10de)] {
+        let (mut node, call, client, device, _) = pre_gsp_caps_node(boot, pci);
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let ctl580 = call.caller.owner;
+        let reg580 = ctl580 + 1;
+        let file620 = ctl580 + 2;
+        for (file, version) in [(ctl580, &b"580.178.04"[..]), (file620, b"620.85.02")] {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(file, &mut request), 0);
+        }
+
+        let mut ask = |file, size: u32, ptr: u64, id: u32, staged, expected| {
+            let mut params = [0x5a; 24];
+            params[..4].copy_from_slice(&size.to_le_bytes());
+            params[8..16].copy_from_slice(&ptr.to_le_bytes());
+            params[16..20].copy_from_slice(&id.to_le_bytes());
+            let header = params;
+            let mut out = [0xa5; 12];
+            let st = capability_control_for_file(
+                &mut node,
+                &mut NoEngine,
+                (&call, file),
+                [client, device],
+                0x80_1c01,
+                &mut params,
+                &mut out[..staged],
+            );
+            assert_eq!(st, expected, "file {file} size {size} id {id}");
+            assert_eq!(params, header);
+            let mut want = [0xa5; 12];
+            if expected == 0 {
+                want[..8].copy_from_slice(&[1, 0, 0, 0, 0x16, 0, 0, 0]);
+            }
+            assert_eq!(out, want);
+            assert_eq!(node.classes.control_userspace_major, None);
+        };
+        for id in [0, 8, 255] {
+            ask(ctl580, 8, PTR, id, 12, 0);
+        }
+        ask(ctl580, 8, PTR, 0, 8, 0);
+        // A registered file without a version inherits its control file's R580.
+        for (id, ptr) in [(0, PTR), (0, 0), (1, PTR)] {
+            ask(reg580, 9, ptr, id, 0, status::OUT_OF_RANGE.0);
+        }
+        for (size, ptr, staged) in [(0, PTR, 0), (7, PTR, 0), (8, 0, 0), (8, PTR, 7)] {
+            ask(ctl580, size, ptr, 0, staged, status::INVALID_ARGUMENT.0);
+        }
+        ask(file620, 9, PTR, 0, 0, status::INVALID_ARGUMENT.0);
+        ask(file620, 8, PTR, 0, 8, 0);
+    }
+    // Pre-GSP keeps the original size refusal even on R580.
+    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+    node.configure_version_for_test(false, false, b"580.178.04");
+    let mut params = [0; 24];
+    params[0] = 9;
+    assert_eq!(
+        capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [client, device],
+            0x80_1c01,
+            &mut params,
+            &mut [],
+        ),
+        status::INVALID_ARGUMENT.0
+    );
 }
 
 /// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
