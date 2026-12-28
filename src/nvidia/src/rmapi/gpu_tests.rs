@@ -38046,6 +38046,8 @@ fn nvdec_caps_v1_native_size_order_and_copy_extent_follow_the_issuing_file() {
         let ctl580 = call.caller.owner;
         let reg580 = ctl580 + 1;
         let file620 = ctl580 + 2;
+        let hinted620 = ctl580 + 3;
+        assert_eq!(node.hint_caller_build_version(hinted620, 1, b"620.85.02"), 0);
         for (file, version) in [(ctl580, &b"580.178.04"[..]), (file620, b"620.85.02")] {
             let mut request = [0u8; 72];
             request[8..8 + version.len()].copy_from_slice(version);
@@ -38090,24 +38092,34 @@ fn nvdec_caps_v1_native_size_order_and_copy_extent_follow_the_issuing_file() {
         }
         ask(file620, 9, PTR, 0, 0, status::INVALID_ARGUMENT.0);
         ask(file620, 8, PTR, 0, 8, 0);
+        ask(hinted620, 9, PTR, 0, 0, status::INVALID_ARGUMENT.0);
     }
-    // Pre-GSP keeps the original size refusal even on R580.
-    let (mut node, call, client, device, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
-    node.configure_version_for_test(false, false, b"580.178.04");
-    let mut params = [0; 24];
-    params[0] = 9;
-    assert_eq!(
-        capability_control(
-            &mut node,
-            &mut NoEngine,
-            &call,
-            [client, device],
-            0x80_1c01,
-            &mut params,
-            &mut [],
-        ),
-        status::INVALID_ARGUMENT.0
-    );
+    // Without a file record, the advertised R620 release must not bypass the
+    // R580 GSP size check. Pre-GSP keeps its original refusal on R580.
+    let r620 = &b"620.85.02"[..];
+    let r580 = &b"580.178.04"[..];
+    for (boot, pci, advertised, expected) in [
+        (0x1620_00a1, 0x1e30_10de, r620, status::OUT_OF_RANGE),
+        (0x1920_00a1, 0x2684_10de, r620, status::OUT_OF_RANGE),
+        (0x1400_00a1, 0x1db5_10de, r580, status::INVALID_ARGUMENT),
+    ] {
+        let (mut node, call, client, device, _) = pre_gsp_caps_node(boot, pci);
+        node.configure_version_for_test(false, false, advertised);
+        let mut params = [0; 24];
+        params[0] = 9;
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [client, device],
+                0x80_1c01,
+                &mut params,
+                &mut [],
+            ),
+            expected.0
+        );
+    }
 }
 
 /// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100

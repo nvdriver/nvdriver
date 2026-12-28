@@ -3931,7 +3931,7 @@ pub(crate) fn pre_for_file(
         && !g.gmc()
         && owner != KERNEL_MODESET_OWNER
         && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
-        && node.negotiated_major_for(file_owner, owner).is_none_or(|major| major == 580)
+        && node.explicit_major_for(file_owner, owner).is_none_or(|major| major == 580)
         && let Err(st) = prepare_nvdec_caps_r580(g, top, params, nested)
     {
         wr(top, 28, st);
@@ -24971,6 +24971,9 @@ mod tests {
     fn nvdec_caps_r580_checks_table_size_and_reported_decoder_before_fallback() {
         use nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_BSP_1C02 as V2;
         const V1: u32 = 0x0080_1c01;
+        // R580 firmware still serves legacy controls before the first negotiation.
+        #[cfg(not(nv_rs_edu_guest))]
+        let _version = crate::rmapi_node::version_lock_tests::auto_version_for_test(b"620.85.02");
         let (gpu, owner, client, dev) = (0x0007_1c01, 0x771c, 0xc1e0_1c01, 0x0080_1c01);
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -24995,6 +24998,8 @@ mod tests {
                     g.rm_ctrl_cache.note_answer(0x80, V2, key, 0, Some(&mut reply));
                 }
                 let mut node = Node::new();
+                #[cfg(not(nv_rs_edu_guest))]
+                assert_eq!(node.negotiated_major(owner), Some(620));
                 let legacy = |node: &mut Node, id, size, ptr| {
                     let mut p = [0u8; 24];
                     wr(&mut p, 0, size);

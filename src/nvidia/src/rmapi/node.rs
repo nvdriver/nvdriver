@@ -961,6 +961,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .is_some_and(|major| major >= 620)
     }
 
+    /// The issuing file's negotiated or hinted release, then its registered
+    /// target's. Without either record, return `None` even if the host
+    /// advertises a newer release.
+    pub fn explicit_major_for(&self, file_owner: u64, caller_owner: u64) -> Option<u32> {
+        self.caller_negotiated_major(file_owner, caller_owner, 0, None)
+    }
+
     pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
         self.userspace_from_r620_for_caller(file_owner, caller_owner, 0, None)
     }
@@ -5764,7 +5771,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // The native NVDEC converter follows the same issuing file as the GSP route.
             let userspace_major = match request.cmd {
                 crate::rmapi::gpu::CMD_GPU_COMPUTE_POLICY => self.negotiated_major(file_owner),
-                0x80_1c01 => self.negotiated_major_for(file_owner, caller.owner),
+                0x80_1c01 => self.explicit_major_for(file_owner, caller.owner),
                 _ => None,
             };
             let mut bound = Bound {
