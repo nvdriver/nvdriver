@@ -41818,6 +41818,24 @@ fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
             &mut [],
         );
         assert_eq!(params[5..], [0xee; 7]);
+        if boot0 < 0x1600_0000 {
+            // R580 converts MSENC_GET_CAPS to the same first-engine V2 request.
+            let mut legacy = [0u8; 16];
+            legacy[0] = 5;
+            legacy[8] = 1;
+            let mut table = [0xee; 5];
+            let st = capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, device],
+                0x0080_1b01,
+                &mut legacy,
+                &mut table,
+            );
+            assert_eq!(st, rc);
+            assert_eq!(table, params[..5]);
+        }
         (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
     };
     let ask = |fuse, strap, flags| ask_chip(0x1400_00a1, 0x1db5_10de, fuse, strap, flags);

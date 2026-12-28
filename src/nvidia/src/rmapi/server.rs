@@ -3421,7 +3421,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
                 && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
                 && request.params_size == 28)
-            || (request.cmd == 0x80_1b01
+            || (request.cmd == crate::rmapi::gpu::CMD_MSENC_GET_CAPS
                 && object.class == crate::rmapi::gpu::CLASS_DEVICE
                 && request.params_size == 16)
             || (request.cmd == 0x80_1c01
