@@ -8436,6 +8436,15 @@ mod tests {
 
     #[test]
     fn shutdown_fallback_mirrors_slowdown_only_when_discovered_together() {
+        check_shutdown_policy_mask(2, true);
+    }
+
+    #[test]
+    fn shutdown_fallback_rejects_unselected_policy() {
+        check_shutdown_policy_mask(1, false);
+    }
+
+    fn check_shutdown_policy_mask(control_mask: u32, selected: bool) {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let h = RM_CONTROL_HEADER_BYTES;
         let mut refused = [0u8; RM_CONTROL_HEADER_BYTES];
@@ -8444,6 +8453,8 @@ mod tests {
         fw::wr32(&mut info, h + 8, 3).unwrap();
         info[h + 0x13] = 1;
         let mut control = std::vec![0u8; h + ht::LEN_THERMAL_POLICY_GET_CONTROL];
+        fw::wr32(&mut control, h + 4, control_mask).unwrap();
+        fw::wr32(&mut control, h + 8, control_mask).unwrap();
         fw::wr32(&mut control, h + 0x24 + 88, 87 << 8).unwrap();
         fw::wr32(&mut control, h + 0x18, (-12i32 * 256) as u32).unwrap();
         fw::wr32(&mut control, h + 0x1c, (-2i32 * 256) as u32).unwrap();
@@ -8460,7 +8471,15 @@ mod tests {
                 let g = get(id).unwrap();
                 g.hwmon_disc = pending_thermal_limits();
                 let mut first = ht::HwmonSample::default();
-                assert_eq!(g.thermal_shutdown_mc(&mut first), Some(99_000));
+                let shutdown = g.thermal_shutdown_mc(&mut first);
+                if !selected {
+                    assert_eq!(shutdown, None);
+                    assert_eq!(first.valid_mask, 0);
+                    assert_eq!(g.hwmon_disc.temp_max_state, ht::PROBE_UNSUPPORTED);
+                    assert_eq!(g.hwmon_disc.temp_crit_state, ht::PROBE_UNSUPPORTED);
+                    return;
+                }
+                assert_eq!(shutdown, Some(99_000));
                 assert_eq!(first.valid_mask, ht::VALID_TEMP_MAX | ht::VALID_TEMP_CRIT);
                 assert_eq!((first.temp_max_mc, first.temp_crit_mc), (89_000, 99_000));
                 // A later shutdown request must leave any newer mirrored slowdown alone.
@@ -8470,6 +8489,12 @@ mod tests {
                 assert_eq!(again.temp_crit_mc, 99_000);
             });
             assert_eq!(gsp.test_cmdq_writes(), 4);
+            let req = gsp.test_cmdq_payload(3, h + 12);
+            assert_eq!(
+                fw::rd32(&req, 8).unwrap(),
+                ht::CMD_THERMAL_POLICY_GET_CONTROL
+            );
+            assert_eq!(fw::rd32(&req, h + 8).unwrap(), 3);
         });
     }
 
