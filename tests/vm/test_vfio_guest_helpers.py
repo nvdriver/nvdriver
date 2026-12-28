@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import gzip
 import hashlib
 import io
@@ -785,7 +786,10 @@ class BuildQemuCmdTests(unittest.TestCase):
             ko = root / "nvidia_rs.ko"
             ko.write_bytes(b"KO")
             with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
-                    mock.patch.object(vfio, "_host_guest_kernel", return_value=None), \
+                    mock.patch.object(vfio, "stage_guest_kernel", functools.partial(
+                        vfio.stage_guest_kernel, boot_dir=root / "boot",
+                        usr_modules=root / "u", lib_modules=root / "l"
+                    )), \
                     mock.patch.object(vfio, "stage_busybox"), \
                     mock.patch.object(vfio.shutil, "copy2"), \
                     mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
