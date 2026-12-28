@@ -12855,6 +12855,11 @@ static TEST_RM_ENGINE_EVENTS_KICKS: core::sync::atomic::AtomicU32 =
 static TEST_QUEUED_KCBS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
 #[cfg(test)]
+std::thread_local! {
+    /// Acquisitions of `FAST_SEMSURF_LOCK` on this test thread.
+    static TEST_FAST_SEMSURF_LOCKS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+#[cfg(test)]
 static TEST_FORCE_KCB_FULL: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 static mut FAST_SEMSURFS: [FastSemSurf; MAX_FAST_SEMSURFS] =
@@ -12884,6 +12889,8 @@ impl FastSemSurfLockGuard {
             {
                 core::hint::spin_loop();
             }
+            #[cfg(test)]
+            TEST_FAST_SEMSURF_LOCKS.with(|n| n.set(n.get() + 1));
         }
         Self
     }
@@ -13778,6 +13785,32 @@ fn clear_fast_semsurf_threshold_pending(slot: usize, slot_order: u64) {
     }
 }
 
+/// Under `FAST_SEMSURF_LOCK`, find the next matching non-firing slot or the table size.
+/// Report skipped matching firing waiters so threshold re-arm can request a retry.
+fn next_fast_semsurf_waiter(
+    waiters: &[FastSemWaiter; MAX_FAST_SEMSURF_WAITERS],
+    from: usize,
+    gpu_filter: Option<u32>,
+    sid_filter: Option<u32>,
+) -> (usize, bool) {
+    let mut i = from;
+    let mut saw_firing = false;
+    while i < MAX_FAST_SEMSURF_WAITERS {
+        let w = &waiters[i];
+        if w.active
+            && gpu_filter.is_none_or(|g| g == w.gpu)
+            && sid_filter.is_none_or(|sid| sid == w.semsurf_id)
+        {
+            if !w.firing {
+                break;
+            }
+            saw_firing = true;
+        }
+        i += 1;
+    }
+    (i, saw_firing)
+}
+
 /// Re-lowers monitored-fence thresholds for active fast waiters after RM's own
 /// `update_semsurf_threshold` may have raised a slot to `u64::MAX`.
 ///
@@ -13796,14 +13829,15 @@ fn rearm_fast_semsurf_thresholds(gpu_filter: Option<u32>, os: &mut dyn FastSemSu
     while i < MAX_FAST_SEMSURF_WAITERS {
         let (pin, slot_order, was_thresh_pend) = {
             let _guard = FastSemSurfLockGuard::acquire();
-            // SAFETY: `FAST_SEMSURF_WAITERS` is synchronized by `FastSemSurfLockGuard` and `i < MAX_FAST_SEMSURF_WAITERS`.
-            let w = unsafe { &(*core::ptr::addr_of!(FAST_SEMSURF_WAITERS))[i] };
-            if !w.active || gpu_filter.is_some_and(|g| g != w.gpu) {
-                (None, 0, false)
-            } else if w.firing {
-                needs_retry = true;
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, so no one mutates the table during this borrow.
+            let waiters = unsafe { &*core::ptr::addr_of!(FAST_SEMSURF_WAITERS) };
+            let (next, firing) = next_fast_semsurf_waiter(waiters, i, gpu_filter, None);
+            i = next;
+            needs_retry |= firing;
+            if i == MAX_FAST_SEMSURF_WAITERS {
                 (None, 0, false)
             } else {
+                let w = &waiters[i];
                 if w.satisfied {
                     needs_retry = true;
                 }
@@ -14139,15 +14173,13 @@ fn pump_fast_semsurf_waiters_with_retry(
         while i < MAX_FAST_SEMSURF_WAITERS {
             let cand = {
                 let _guard = FastSemSurfLockGuard::acquire();
+                // SAFETY: the guard gives this thread exclusive access to the waiter table.
                 let waiters = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
-                let w = &mut waiters[i];
-                if !w.active
-                    || w.firing
-                    || gpu_filter.is_some_and(|g| g != w.gpu)
-                    || sid_filter.is_some_and(|sid| sid != w.semsurf_id)
-                {
+                i = next_fast_semsurf_waiter(waiters, i, gpu_filter, sid_filter).0;
+                if i == MAX_FAST_SEMSURF_WAITERS {
                     None
                 } else {
+                    let w = &mut waiters[i];
                     let s_idx = w.surf_slot as usize;
                     let surfs = unsafe { &*core::ptr::addr_of!(FAST_SEMSURFS) };
                     if s_idx < MAX_FAST_SEMSURFS
@@ -23854,6 +23886,116 @@ mod tests {
             None
         );
         assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), MAX_FAST_SEMSURF_WAITERS as u32);
+    }
+
+    #[test]
+    fn fast_semsurf_scans_skip_empty_slots_under_one_lock_hold() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        static FIRED: AtomicU64 = AtomicU64::new(0);
+        extern "C" fn record_cb(
+            arg: *mut core::ffi::c_void,
+            _ev: *mut core::ffi::c_void,
+            _h: u32,
+            _d: u32,
+            _st: u32,
+        ) {
+            FIRED.store(
+                FIRED.load(Ordering::Acquire) * 10 + arg as u64,
+                Ordering::Release,
+            );
+        }
+        let mut os = MockSemOs::new();
+        assert!(publish_fast_semsurf_entry(&FastSemSurf {
+            active: true,
+            is_64bit: true,
+            monitored_fence: true,
+            client: 0xc1d6_0001,
+            handle: 0x000b_0601,
+            gpu: 0x206,
+            semsurf_id: 906,
+            sem_pages: 0x1001,
+            sem_size: 256,
+            slots: 4,
+            ..FastSemSurf::EMPTY
+        }));
+        // (slot, gpu, already firing, callback argument, index, value waited for)
+        let seeds = [
+            (0usize, 0x206u32, false, 1u64, 0u64, 10u64),
+            (63, 0x207, false, 2, 1, 5),
+            (64, 0x206, false, 3, 1, 20),
+            (300, 0x206, true, 4, 2, 5),
+            (511, 0x206, false, 5, 3, 30),
+        ];
+        {
+            let _guard = FastSemSurfLockGuard::acquire();
+            // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, which gives this thread the table alone.
+            let table = unsafe { &mut *core::ptr::addr_of_mut!(FAST_SEMSURF_WAITERS) };
+            for (slot, gpu, firing, arg, index, wait_val) in seeds {
+                table[slot] = FastSemWaiter {
+                    active: true,
+                    firing,
+                    direct_cb: true,
+                    semsurf_id: 906,
+                    gpu,
+                    client: 0xc1d6_0001,
+                    index,
+                    wait_val,
+                    callback_fn: record_cb as *const () as usize as u64,
+                    callback_arg: arg,
+                    order: 10 - arg,
+                    ..FastSemWaiter::EMPTY
+                };
+                FAST_SEMSURF_WAITER_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
+            let next = |from, gpu, sid| next_fast_semsurf_waiter(table, from, gpu, sid);
+            assert_eq!(next(0, Some(0x207), None), (63, false));
+            assert_eq!(next(65, None, Some(906)), (511, true));
+            assert_eq!(next(0, None, Some(907)), (MAX_FAST_SEMSURF_WAITERS, false));
+        }
+
+        let at = |index: usize| index * FAST_SEMSURF_STRIDE as usize;
+        let fence = |index: usize| at(index) + FAST_SEMSURF_MONITORED_FENCE_OFF as usize;
+        for index in 0..4 {
+            os.wr64(0x1001, fence(index), u64::MAX);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!rearm_fast_semsurf_thresholds(Some(0x208), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+        // Only the matching firing waiter at 300 requires a retry.
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        let armed = [0, 1, 2, 3].map(|index| os.rd64(0x1001, fence(index)));
+        assert_eq!(armed, [10, 20, u64::MAX, 30]);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 16);
+
+        for (index, value) in [(0, 10), (1, 20), (3, 30)] {
+            os.wr64(0x1001, at(index), value);
+        }
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(pump_fast_semsurf_waiters_inner(
+            Some(0x206),
+            None,
+            true,
+            true,
+            &mut os
+        ));
+        // Slot order, the last slot included, without the other GPU's and the firing waiter.
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert!(TEST_FAST_SEMSURF_LOCKS.get() <= 32);
+
+        // A firing waiter still requests a retry when the scan reaches the end without a candidate.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(rearm_fast_semsurf_thresholds(Some(0x206), &mut os));
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
+
+        // The other GPU's waiter is due, but not on the surface asked for: one scan, nothing fires.
+        TEST_FAST_SEMSURF_LOCKS.set(0);
+        assert!(!pump_fast_semsurf_waiters_inner(Some(0x207), Some(907), true, true, &mut os));
+        assert_eq!(FIRED.load(Ordering::Acquire), 135);
+        assert_eq!(FAST_SEMSURF_WAITER_COUNT.load(Ordering::Acquire), 2);
+        assert_eq!(TEST_FAST_SEMSURF_LOCKS.get(), 1);
     }
 
     #[test]
