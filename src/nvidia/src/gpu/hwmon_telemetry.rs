@@ -315,12 +315,11 @@ fn find_therm_ch_by_type(
     buf: &[u8],
     mask: u32,
     wanted: Option<u8>,
-    skip: &[Option<u8>],
     require_local: bool,
 ) -> Option<u8> {
     let mut i = 0u8;
     while i < 32 {
-        if (mask & (1u32 << i)) != 0 && !skip.contains(&Some(i)) {
+        if (mask & (1u32 << i)) != 0 {
             let off = THERM_INFO_CHANNELS_OFF + usize::from(i) * THERM_INFO_CHANNEL_STRIDE;
             let kind = (off + 2 <= buf.len() && buf[off] != 0).then(|| buf[off + 1]);
             if kind == wanted && (!require_local || buf.get(off + 2) == Some(&0)) {
@@ -348,32 +347,37 @@ pub fn parse_thermal_channels(buf: &[u8]) -> ThermalChannelMap {
     let pri_board = valid_therm_ch(buf[0x26], mask);
     let pri_mem = valid_therm_ch(buf[0x27], mask);
     let pri_power = buf.get(0x28).and_then(|&ch| valid_therm_ch(ch, mask));
-    let reserved = [pri_max, pri_board, pri_mem, pri_power];
-    let find = |kind, skip: &[Option<u8>]| find_therm_ch_by_type(buf, mask, kind, skip, false);
+    // A descriptor can fill a missing role, but cannot reassign a primary
+    // channel (including BOARD and PWR_SUPPLY) or a previous fallback.
+    let mut available = mask;
+    for ch in [pri_avg, pri_max, pri_board, pri_mem, pri_power]
+        .into_iter()
+        .flatten()
+    {
+        available &= !(1u32 << ch);
+    }
+    let mut take = |kind, require_local| {
+        let ch = find_therm_ch_by_type(buf, available, kind, require_local)?;
+        available &= !(1u32 << ch);
+        Some(ch)
+    };
 
     // Only a distinct local AVG (tgtGpu at descriptor +2) can displace a
     // primary MAX from the edge reading and leave it available as hotspot.
     let gpu_edge = pri_avg
-        .or_else(|| {
-            let avg = Some(THERM_CH_TYPE_GPU_AVG);
-            if pri_max.is_some() {
-                find_therm_ch_by_type(buf, mask, avg, &reserved, true)
-            } else {
-                find(avg, &[])
-            }
-        })
+        .or_else(|| take(Some(THERM_CH_TYPE_GPU_AVG), pri_max.is_some()))
         .or(pri_max)
-        .or_else(|| find(Some(THERM_CH_TYPE_GPU_MAX), &reserved))
+        .or_else(|| take(Some(THERM_CH_TYPE_GPU_MAX), false))
         // Only fall back to an unlabelled sensor after trying both GPU types.
-        .or_else(|| find(None, &reserved));
+        .or_else(|| take(None, false));
 
     let gpu_hotspot = pri_max
         .filter(|&c| Some(c) != gpu_edge)
-        .or_else(|| find(Some(THERM_CH_TYPE_GPU_MAX), &[gpu_edge]));
+        .or_else(|| take(Some(THERM_CH_TYPE_GPU_MAX), false));
 
     let vram_junc = pri_mem
         .filter(|&c| Some(c) != gpu_edge && Some(c) != gpu_hotspot)
-        .or_else(|| find(Some(THERM_CH_TYPE_MEMORY), &[gpu_edge, gpu_hotspot]));
+        .or_else(|| take(Some(THERM_CH_TYPE_MEMORY), false));
 
     ThermalChannelMap {
         gpu_edge,
@@ -1966,6 +1970,33 @@ mod tests {
     }
 
     #[test]
+    fn thermal_descriptors_skip_primary_channels() {
+        // Synthetic GET_INFO with a stale descriptor on a board or supply sensor.
+        for primary in [0x26, 0x28] {
+            for kind in [
+                THERM_CH_TYPE_GPU_AVG,
+                THERM_CH_TYPE_GPU_MAX,
+                THERM_CH_TYPE_MEMORY,
+            ] {
+                let mut info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+                info[0x24..=0x28].fill(0xff);
+                info[primary] = 2;
+                for ch in [2, 7] {
+                    let off = THERM_INFO_CHANNELS_OFF + ch * THERM_INFO_CHANNEL_STRIDE;
+                    info[off] = 1;
+                    info[off + 1] = kind;
+                }
+                wr32(&mut info, 4, 1 << 2);
+                assert!(parse_thermal_channels(&info).is_empty());
+
+                // Keep searching past the reserved slot for a selected descriptor.
+                wr32(&mut info, 4, (1 << 2) | (1 << 7));
+                assert_eq!(parse_thermal_channels(&info).poll_mask(), 1 << 7);
+            }
+        }
+    }
+
+    #[test]
     fn thermal_edge_prefers_gpu_max_over_a_lower_unlabelled_channel() {
         let mut info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
         info[0x24..=0x28].fill(0xff);
@@ -2066,6 +2097,12 @@ mod tests {
                 vram_junc: Some(9),
             }
         );
+
+        // A stale MAX descriptor cannot displace an explicit memory primary.
+        fallback[0x27] = 4;
+        let reserved = parse_thermal_channels(&fallback);
+        assert_eq!(reserved.gpu_hotspot, None);
+        assert_eq!(reserved.vram_junc, Some(4));
 
         // Encode all three channels in one 0x2080_853b request and decode + mirror the reply.
         let mut req = [0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
