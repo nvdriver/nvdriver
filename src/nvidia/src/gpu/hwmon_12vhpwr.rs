@@ -246,7 +246,9 @@ pub fn decode_pwr_monitor_rail_status(buf: &[u8], map: &PwrRailChannelMap) -> Pi
     let mut i = 0usize;
     while i < n {
         let ch = map.channels[i];
-        if ch < 32 && (reply_mask == 0 || (reply_mask & (1u32 << ch)) != 0) {
+        // The header can supply board power without selecting any rail.
+        // Only refresh a shunt from its selected status record.
+        if super::gv100_pmu_tables::e32_contains(reply_mask, ch) {
             let base =
                 PWR_MON_STATUS_CHANNELS_OFF + usize::from(ch) * PWR_MON_STATUS_CHANNEL_STRIDE;
             if let (Some(curr_ma), Some(volt_uv)) = (
@@ -603,6 +605,8 @@ mod tests {
 
     #[test]
     fn parses_captured_580_pmgr_rails_and_decodes_current_voltage() {
+        use crate::gpu::hwmon_telemetry as ht;
+
         let mut info = [0u8; 11_680];
         assert_eq!(nvml_ctrl::pmgr_pwr_monitor_info(&mut info), NvStatus(0));
         let map = parse_pwr_monitor_rail_channels(&info);
@@ -628,6 +632,33 @@ mod tests {
         assert_eq!(snap.volt_mv[0], 12_288);
         assert_eq!(snap.curr_ma[1], 49_096);
         assert_eq!(snap.volt_mv[1], 750);
+
+        // Vary only the reply mask, leaving both shunts populated. A partial
+        // reply keeps the selected rail in its original hwmon slot.
+        set::u32(&mut status, 4, 0x02);
+        let partial = decode_pwr_monitor_rail_status(&status, &map);
+        assert_eq!(partial.valid_mask, 0b10);
+        assert_eq!(&partial.curr_ma[..2], &[0, 49_096]);
+        assert_eq!(&partial.volt_mv[..2], &[0, 750]);
+
+        // Neither the summation channel alone nor an empty selection supplies
+        // a rail sample. The independent board total remains available.
+        for mask in [0x80, 0] {
+            set::u32(&mut status, 4, mask);
+            let mut sample = ht::HwmonSample::default();
+            assert!(ht::mirror_control_reply_with_rails(
+                ht::CMD_PMGR_PWR_MONITOR_GET_STATUS,
+                &status,
+                ht::ThermalChannelMap::default(),
+                None,
+                Some(&map),
+                &mut sample,
+            ));
+            assert_eq!(sample.valid_mask, ht::VALID_POWER, "mask {mask:#x}");
+            assert_eq!(sample.power_uw, 39_500_000);
+            assert_eq!(sample.pin_source, PIN_SOURCE_NONE);
+            assert_eq!(sample.pin_valid_mask, 0);
+        }
     }
 
     #[test]

@@ -10196,6 +10196,12 @@ struct nv_rs_kms_device_slot {
 	struct nv_rs_kms_connector_info conns[NV_RS_KMS_MAX_CONNECTORS];
 };
 
+/* One worker notification can cover several displays. Keep it in one slot until the last ID is read. */
+struct nv_rs_kms_dpy_change {
+	u32 device_handle;
+	u32 dpy_mask;
+};
+
 /* struct NvKmsEvent of 580 and 615 (32 bytes): its union starts at +8. */
 struct nv_rs_kms_event_item {
 	u32 type;
@@ -10230,7 +10236,7 @@ struct nv_rs_modeset_file {
 	bool unicast_event_pending;
 	u32 ev_head;
 	u32 ev_tail;
-	struct nv_rs_kms_event_item events[NV_RS_KMS_EVENT_QUEUE_CAP];
+	struct nv_rs_kms_dpy_change events[NV_RS_KMS_EVENT_QUEUE_CAP];
 	struct nv_rs_kms_device_slot devices[NV_RS_KMS_MAX_DEVICES_PER_FILE];
 	struct list_head vblank_sems;	/* nv_rs_kms_vblank_sem.file_link */
 };
@@ -10279,20 +10285,18 @@ static DEFINE_SPINLOCK(nv_rs_modeset_files_lock);
 static DEFINE_MUTEX(nv_rs_modeset_files_mutex);
 static LIST_HEAD(nv_rs_modeset_open_files);
 
-/* Queues NVKMS_EVENT_TYPE_DPY_CHANGED (type 0) for one device of `f`; dropped when the queue is full. The caller holds
- * nv_rs_modeset_files_lock. */
+/* Producers hold nv_rs_modeset_files_lock. The bounded ring drops a whole mask when full
+ * (stock divergence SD-3438). Pair the head load with the reader releasing its slot. */
 static void nv_rs_modeset_queue_dpy_changed(struct nv_rs_modeset_file *f, u32 device_handle, u32 dpy_mask)
 {
 	u32 tail = f->ev_tail;
 	u32 next_tail = (tail + 1u) % NV_RS_KMS_EVENT_QUEUE_CAP;
-	struct nv_rs_kms_event_item *ev = &f->events[tail];
+	struct nv_rs_kms_dpy_change *change = &f->events[tail];
 
-	if (next_tail == READ_ONCE(f->ev_head))
+	if (next_tail == smp_load_acquire(&f->ev_head))
 		return;
-	memset(ev, 0, sizeof(*ev));
-	ev->device_handle = device_handle;
-	ev->disp_handle = 1u;
-	ev->dpy_id = dpy_mask;
+	change->device_handle = device_handle;
+	change->dpy_mask = dpy_mask;
 	smp_store_release(&f->ev_tail, next_tail);
 	wake_up_interruptible(&f->event_wq);
 }
@@ -11337,7 +11341,7 @@ static long nv_rs_modeset_get_next_event(struct nv_rs_modeset_file *f,
 					 const struct nv_rs_kms_ioctl_params *p)
 {
 	u8 reply[NV_RS_KMS_GET_NEXT_EVENT_REPLY_SIZE];
-	struct nv_rs_kms_event_item ev;
+	struct nv_rs_kms_event_item ev = { 0 };
 	bool has_ev = false;
 	int rc = nv_rs_nvkms_validate_get_next_event(p->address, p->size);
 
@@ -11347,8 +11351,16 @@ static long nv_rs_modeset_get_next_event(struct nv_rs_modeset_file *f,
 	memset(reply, 0, sizeof(reply));
 	mutex_lock(&f->lock);
 	if (f->ev_head != smp_load_acquire(&f->ev_tail)) {
-		ev = f->events[f->ev_head];
-		WRITE_ONCE(f->ev_head, (f->ev_head + 1u) % NV_RS_KMS_EVENT_QUEUE_CAP);
+		struct nv_rs_kms_dpy_change *change = &f->events[f->ev_head];
+
+		/* DPY_CHANGED takes one NVDpyId. Return the lowest pending bit in the order of
+		 * nvNextDpyIdInDpyIdListUnsorted. A zero mask still reports one unplug (SD-3438). */
+		ev.device_handle = change->device_handle;
+		ev.disp_handle = 1u;
+		ev.dpy_id = change->dpy_mask & -change->dpy_mask;
+		change->dpy_mask ^= ev.dpy_id;
+		if (!change->dpy_mask)
+			smp_store_release(&f->ev_head, (f->ev_head + 1u) % NV_RS_KMS_EVENT_QUEUE_CAP);
 		has_ev = true;
 	}
 	mutex_unlock(&f->lock);
@@ -15189,7 +15201,7 @@ static __poll_t nv_rs_modeset_poll(struct file *file, poll_table *wait)
 		return EPOLLERR;
 	poll_wait(file, &f->event_wq, wait);
 	mutex_lock(&f->lock);
-	if (f->ev_head != f->ev_tail || f->unicast_event_pending)
+	if (f->ev_head != smp_load_acquire(&f->ev_tail) || f->unicast_event_pending)
 		mask = EPOLLIN | EPOLLRDNORM;
 	mutex_unlock(&f->lock);
 	return mask;

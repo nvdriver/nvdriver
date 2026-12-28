@@ -1406,8 +1406,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 8 * count as usize,
             });
         }
-        if cmd == 0x2080_0123 && params.len() == 16 {
-            // NV2080_CTRL_CMD_GPU_GET_ENGINES: { u32 engineCount; u32 pad; NvP64 engineList; }
+        if matches!(cmd, 0x80_0201 | 0x2080_0123) && params.len() == 16 {
+            // GET_CLASSLIST and GET_ENGINES: { u32 count; u32 pad; NvP64 list; }.
+            // Only GET_CLASSLIST_V2 has a fixed array of 200 classes.
+            // Serialized GET_CLASSLIST has no embedded list to stage before admission.
+            if cmd == 0x80_0201
+                && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED != 0
+            {
+                return None;
+            }
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
             // The whole list, as stock: a list with a part that is not mapped is refused.
@@ -1449,15 +1456,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 input: list_ptr,
                 output: list_ptr,
                 len: 8 * count as usize,
-            });
-        }
-        if cmd == 0x80_0201 && params.len() == 16 {
-            let count = word(params, 0);
-            let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 200 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 4 * count as usize,
             });
         }
         if cmd == 0x80_1b01 && params.len() == 16 {
@@ -5817,8 +5815,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(q) => q,
                     Err(st) => return st,
                 };
-                let mut count = 0usize;
-                // In the order of the entries, not of the clients (stock divergence SD-253).
                 for entry in self.classes.entries() {
                     if entry.gpu_id != gpu {
                         continue;
@@ -5839,17 +5835,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         pi::PidQuery::Nothing => false,
                     };
                     if holds {
-                        // Stock lists a process in the caller's PID namespace only, by
-                        // its PID there (`_gpuConvertPid`); 0 (not visible) is skipped.
-                        let pid =
-                            os.caller_ns_pid(self.server.client_pid(entry.client).unwrap_or(0));
-                        count = pi::pids_add(params, count, pid);
-                        if count == pi::GET_PIDS_MAX {
-                            break;
-                        }
+                        self.server.mark_pid_client(entry.client, None);
                     }
                 }
-                pi::pids_finish(params, count);
+                self.server
+                    .finish_pid_query(params, |pid| os.caller_ns_pid(pid));
                 status::OK
             }
             pi::CMD_GET_PID_INFO => {
