@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Capture NVML before, between and after bounded CUDA fills in a single-GPU guest.
+"""Capture NVML at idle or around bounded CUDA fills in a single-GPU guest.
 
 Example after the usual health checks in an isolated R580.178.04 guest:
   timeout -k 2 25 python3 tools/r580_idle_sample.py --run --gpu tu102 --pci-bdf 0000:01:00.0
+
+Use --idle-energy in place of --run for five half-second-spaced samples of
+total energy, temperature and power, without initializing CUDA. Compare
+energy counter deltas over the recorded intervals, since the two drivers
+may have different starting totals. A flat counter is recorded as such.
 
 Use identical userspace, cooling, power settings and other clients in each arm.
 One NVML handle stays open. The before and after windows have no CUDA context
@@ -39,6 +44,9 @@ FIELDS = (
     ("power_mw", "nvmlDeviceGetPowerUsage", ()),
     ("limit_mw", "nvmlDeviceGetEnforcedPowerLimit", ()),
 )
+ENERGY_FIELDS = (("energy_mj", "nvmlDeviceGetTotalEnergyConsumption", ()),) + tuple(
+    field for field in FIELDS if field[0] in ("temp_c", "power_mw")
+)
 
 
 def bdf(text):
@@ -68,16 +76,18 @@ def check_nvml(nv, gpu, target):
     return min(82, slowdown - 2)
 
 
-def sample(nv, report, start, phase, **work):
+def sample(nv, report, start, phase, queries=FIELDS, **work):
     fields = {}
     report["samples"].append(dict(phase=phase, ms=round((time.monotonic() - start) * 1000),
                                   fields=fields, **work))
-    for key, name, args in FIELDS:
-        value = C.c_ulonglong() if key == "clock_reasons" else C.c_uint()
+    for key, name, args in queries:
+        value = C.c_ulonglong() if key in ("clock_reasons", "energy_mj") else C.c_uint()
         rc = nv.raw(name, nv.h, *args, C.byref(value))
         fields[key] = [rc, None if rc else value.value]
         if rc:
             raise RuntimeError(f"{key} NVML status {rc}")
+        if key == "energy_mj" and value.value in (0, 0xffffffffffffffff):
+            raise RuntimeError("invalid energy counter")
         if key == "temp_c" and not 0 < value.value < report["stop_c"]:
             raise RuntimeError("temperature guard")
         if key == "clock_reasons" and value.value & STOP_REASONS:
@@ -117,8 +127,25 @@ def traffic(nv, report, start, target):
     report["context_released_ms"] = round((time.monotonic() - start) * 1000)
 
 
-def capture(gpu, target):
-    report = dict(ok=False, gpu=gpu, expected_release=RELEASE, bytes_per_fill=BYTES, samples=[])
+def idle_energy(nv, report, start):
+    previous = None
+    for _ in range(5):
+        if previous is not None:
+            time.sleep(0.5)
+        sample(nv, report, start, "idle_energy", ENERGY_FIELDS)
+        row = report["samples"][-1]
+        total = row["fields"]["energy_mj"][1]
+        if previous is not None:
+            if total < previous:
+                raise RuntimeError("energy counter decreased")
+            row["delta_mj"] = total - previous
+        previous = total
+
+
+def capture(gpu, target, *, energy_only=False):
+    report = dict(ok=False, gpu=gpu, expected_release=RELEASE, samples=[])
+    if not energy_only:
+        report["bytes_per_fill"] = BYTES
     try:
         if problem := driver_bench.check_health():
             raise RuntimeError(f"health check failed: {problem}")
@@ -128,13 +155,16 @@ def capture(gpu, target):
             report["stop_c"] = check_nvml(nv, gpu, target)
             report["pci_device_id"] = f"10de:{PRODUCTS[gpu] >> 16:04x}"
             start = time.monotonic()
-            for _ in range(4):
-                time.sleep(0.4)
-                sample(nv, report, start, "before")
-            traffic(nv, report, start, target)
-            for _ in range(8):
-                time.sleep(0.5)
-                sample(nv, report, start, "after")
+            if energy_only:
+                idle_energy(nv, report, start)
+            else:
+                for _ in range(4):
+                    time.sleep(0.4)
+                    sample(nv, report, start, "before")
+                traffic(nv, report, start, target)
+                for _ in range(8):
+                    time.sleep(0.5)
+                    sample(nv, report, start, "after")
         finally:
             nv.shutdown()
         if problem := driver_bench.check_health():
@@ -147,7 +177,9 @@ def capture(gpu, target):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", action="store_true", required=True, help="run the CUDA workload")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--run", action="store_true", help="run the CUDA workload")
+    mode.add_argument("--idle-energy", action="store_true", help="read the idle energy counter without CUDA")
     parser.add_argument("--gpu", choices=PRODUCTS, required=True)
     parser.add_argument("--pci-bdf", type=bdf, required=True)
     args = parser.parse_args(argv)
@@ -155,7 +187,7 @@ def main(argv=None):
     # in uninterruptible kernel sleep cannot be terminated by a signal.
     signal.alarm(20)
     try:
-        result = capture(args.gpu, args.pci_bdf)
+        result = capture(args.gpu, args.pci_bdf, energy_only=args.idle_energy)
         print(json.dumps(result, allow_nan=False))
         return 0 if result["ok"] else 1
     finally:

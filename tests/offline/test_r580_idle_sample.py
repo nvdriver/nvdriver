@@ -102,6 +102,53 @@ class IdleSample(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.cu.fill.call_count, 18)
 
+    def energy_readings(self, values):
+        readings = iter(values)
+
+        def read(name, handle, *args):
+            if name != "nvmlDeviceGetTotalEnergyConsumption":
+                return self.read(name, handle, *args)
+            result = next(readings)
+            if result is None:
+                return 3  # NVML_ERROR_NOT_SUPPORTED
+            args[-1]._obj.value = result
+            return 0
+
+        self.nv.raw.side_effect = read
+
+    def test_idle_energy_preserves_full_counter_and_flat_intervals_without_cuda(self):
+        start = (1 << 32) - 1
+        self.energy_readings([start + delta for delta in (0, 5000, 5000, 15000, 20000)])
+        with patch.object(probe.signal, "alarm") as alarm, redirect_stdout(io.StringIO()) as out:
+            status = probe.main(["--idle-energy", "--gpu", self.gpu, "--pci-bdf", self.bus])
+        self.assertEqual(status, 0)
+        self.assertEqual(alarm.call_args_list, [call(20), call(0)])
+        result = json.loads(out.getvalue())
+        self.assertNotIn("bytes_per_fill", result)
+        rows = result["samples"]
+        self.assertEqual([row["ms"] for row in rows], [0, 500, 1000, 1500, 2000])
+        self.assertEqual([row.get("delta_mj") for row in rows], [None, 5000, 0, 10000, 5000])
+        self.assertEqual(rows[-1]["fields"], {
+            "energy_mj": [0, start + 20000], "power_mw": [0, 300], "temp_c": [0, 40],
+        })
+        self.cu_factory.assert_not_called()
+        self.nv.shutdown.assert_called_once()
+
+    def test_idle_energy_errors_stop_without_retry_or_workload(self):
+        self.gpu = "ad102"
+        for values, expected in [([None], [3, None]), ([0], [0, 0]), ([20, 19], [0, 19]),
+                                 ([(1 << 64) - 1], [0, (1 << 64) - 1])]:
+            with self.subTest(values=values):
+                self.nv.reset_mock()
+                self.energy_readings(values)
+                result = probe.capture(self.gpu, self.bus, energy_only=True)
+                self.assertFalse(result["ok"])
+                self.assertEqual(len(result["samples"]), len(values))
+                self.assertEqual(result["samples"][-1]["fields"]["energy_mj"], expected)
+                self.assertNotIn("delta_mj", result["samples"][-1])
+                self.cu_factory.assert_not_called()
+                self.nv.shutdown.assert_called_once()
+
     def test_failed_health_check_never_opens_driver(self):
         self.health.return_value = {"code": "blocked_driver_task"}
         self.assertFalse(self.run_capture()["ok"])
@@ -173,6 +220,7 @@ class IdleSample(unittest.TestCase):
 
     def test_requires_opt_in_and_valid_address(self):
         for args in (["--gpu", "tu102", "--pci-bdf", self.bus],
+                     ["--run", "--idle-energy", "--gpu", "tu102", "--pci-bdf", self.bus],
                      ["--run", "--gpu", "tu102", "--pci-bdf", "12340000:01:00.0"]):
             with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 probe.main(args)
