@@ -1054,12 +1054,13 @@ impl LiveIrqContext {
         let base_servicer = self.load_servicer();
         let mut retry_servicer = base_servicer;
         let mut final_servicer = base_servicer;
+        let mut fifo_restore_pending = base_servicer.pgraph_fifo_restore_pending;
         for attempt in 0..4u32 {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(50) };
             }
             let mut servicer = retry_servicer;
-            servicer.pgraph_fifo_restore_pending = final_servicer.pgraph_fifo_restore_pending;
+            servicer.pgraph_fifo_restore_pending = fifo_restore_pending;
             servicer.pgraph_clear_owed = final_servicer.pgraph_clear_owed;
             match servicer.thread_service_into_with_sink(&mut io, &mut outcome, batch) {
                 Ok(()) => {
@@ -1068,7 +1069,8 @@ impl LiveIrqContext {
                     break;
                 }
                 Err(err) => {
-                    final_servicer = servicer;
+                    fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
+                    final_servicer.pgraph_clear_owed = servicer.pgraph_clear_owed;
                     last_err = err;
                     // Carry forward any HUB capacity pause, bit quarantine, or confirmed
                     // stuck-fault identity whose hardware side effects or sink records may
@@ -1178,7 +1180,7 @@ impl LiveIrqContext {
             self.hub_paused_for_capacity
                 .store(preserve_hub_pause, Ordering::Release);
             self.pgraph_fifo_restore_pending
-                .store(final_servicer.pgraph_fifo_restore_pending, Ordering::Release);
+                .store(fifo_restore_pending, Ordering::Release);
             self.pgraph_clear_owed.store(final_servicer.pgraph_clear_owed, Ordering::Release);
             let _ = self.mask_stall_under_top_lock(pci, base_servicer.active_mask);
             self.armed.store(false, Ordering::SeqCst);
@@ -1386,7 +1388,7 @@ pub(crate) fn reset_irq_refresh_retries(gpu_id: u32) {
 /// recover automatically without hot-spinning.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
-    if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) {
+    if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) || irq_refresh_owed(gpu_id) {
         return;
     }
     mark_irq_rearm_after_gr_reset(gpu_id, pci);
@@ -1407,11 +1409,6 @@ pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
         // PGRAPH RC queue and queues delayed work on `NV_RS_SYSTEM_DFL_WQ`.
         unsafe { nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id, delay_ms) };
     }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn defer_irq_arm_retry(gpu_id: u32, pci: *mut c_void) {
-    if !irq_refresh_owed(gpu_id) { defer_irq_refresh_retry(gpu_id, pci); }
 }
 
 fn clear_gr_reset_deferred(gpu_id: u32) {
@@ -1542,7 +1539,18 @@ pub(crate) unsafe fn rearm_irq_handle(handle: *mut c_void) -> i32 {
     if rc == 0 || rc == IRQ_ARM_PARTIAL {
         set_irq_handle_quiesced(handle, false);
     }
-    if rc == IRQ_ARM_PARTIAL { STALL_ARM_REFUSED } else { rc }
+    if rc == IRQ_ARM_PARTIAL { defer_partial_stall_arm(handle); }
+    rc
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn defer_partial_stall_arm(handle: *mut c_void) {
+    if let Some(irq) = LIVE_IRQ_CONTEXTS.iter().find(|irq| irq.irq_owner.load(Ordering::Acquire) == handle) {
+        let pci = irq.pci.load(Ordering::Acquire);
+        // SAFETY: The live IRQ binding retains its PCI lease through the arm.
+        unsafe { note_irq_rearm_failure(pci, STALL_ARM_REFUSED) };
+        defer_irq_refresh_retry(irq.gpu_id.load(Ordering::Acquire), pci);
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1645,13 +1653,14 @@ pub(crate) unsafe fn finish_quiesced_irq_rearm(
 ) {
     // SAFETY: Caller holds `nv_rs_rmapi_lock` and `irq_handle` is a live quiesced handle.
     let rearm_err = unsafe { rearm_irq_handle(irq_handle) };
+    if rearm_err == IRQ_ARM_PARTIAL { return; }
     if rearm_err != 0 {
         // SAFETY: Caller guarantees `pci` is the GPU's live PCI handle or null.
         unsafe { note_irq_rearm_failure(pci, rearm_err) };
         if rearm_err != STALL_ARM_REFUSED {
             let _ = mask_all_after_rearm_failure_pci(pci, irq_handle);
         }
-        defer_irq_arm_retry(gpu_id, pci);
+        defer_irq_refresh_retry(gpu_id, pci);
         return;
     }
     reset_irq_refresh_retries(gpu_id);
@@ -3357,7 +3366,7 @@ impl LiveEngine {
         let _ = follow_up;
         #[cfg(not(nv_rs_edu_guest))]
         if !ok {
-            defer_irq_arm_retry(self.gpu_id, self.pci);
+            defer_irq_refresh_retry(self.gpu_id, self.pci);
         }
         ok
     }
@@ -3456,7 +3465,7 @@ impl LiveEngine {
         }
         #[cfg(not(nv_rs_edu_guest))]
         if drained && servicer.pgraph_clear_owed {
-            defer_irq_arm_retry(self.gpu_id, self.pci);
+            defer_irq_refresh_retry(self.gpu_id, self.pci);
         }
         self.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
         self.quarantined_hub_fault
@@ -3599,12 +3608,6 @@ impl LiveEngine {
                     // C keeps the owner armed even when only non-stall events are live.
                     // irq_ctx.armed tracks stall delivery and can change on a later rearm.
                     self.irq_armed = true;
-                    #[cfg(not(nv_rs_edu_guest))]
-                    if arm_err == IRQ_ARM_PARTIAL {
-                        // SAFETY: The engine pins its PCI handle.
-                        unsafe { note_irq_rearm_failure(self.pci, STALL_ARM_REFUSED) };
-                        defer_irq_arm_retry(self.gpu_id, self.pci);
-                    }
                 }
             } else {
                 if !already_bound {
@@ -36992,6 +36995,7 @@ mod tests {
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
             for _ in 0..MAX_IRQ_REFRESH_RETRIES {
                 defer_irq_refresh_retry(eng.gpu_id, eng.pci);
+                assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
             }
             DELAYED_POLL_CALLS.with(|v| {
                 assert_eq!(v.borrow().len(), MAX_IRQ_REFRESH_RETRIES as usize);
@@ -37146,8 +37150,8 @@ mod tests {
             reset_irq_refresh_retries(eng.gpu_id);
             for _ in 0..MAX_IRQ_REFRESH_RETRIES {
                 defer_irq_refresh_retry(eng.gpu_id, pci);
+                assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
             }
-            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
             DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
             // SAFETY: latch both PFIFO and PGRAPH in `0x100` so `thread_service` quarantines
             // all sources (`active_mask == 0`), skip 1st `0x144` read (initial mask), and

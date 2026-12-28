@@ -3318,7 +3318,12 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             return rc;
         }
         match e.unmask_hw(owner_arm) {
-            0 if refused => crate::rmapi_engine::IRQ_ARM_PARTIAL,
+            0 if refused => {
+                // Default arm and quiesce rollback run outside the top lock.
+                #[cfg(not(nv_rs_edu_guest))]
+                if owner_arm { crate::rmapi_engine::defer_partial_stall_arm(e.owner); }
+                crate::rmapi_engine::IRQ_ARM_PARTIAL
+            }
             rc => rc,
         }
     }

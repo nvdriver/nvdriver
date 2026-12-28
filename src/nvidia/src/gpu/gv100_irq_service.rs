@@ -1693,7 +1693,8 @@ pub fn service_pbdma_intr_with_sink(
 
 // stock divergence SD-80: retry once on a PRI fault word, then refuse persistent fault words.
 fn read_non_pri_fault(io: &mut impl RegisterIo, reg: u32) -> Result<Option<u32>, NvStatus> {
-    read_pri_retry(io, reg, &mut false).map(|word| (!is_pri_fault_word(word)).then_some(word))
+    let word = read_pri_retry(io, reg, &mut false)?;
+    Ok((!crate::gpu::bar0_poll::is_pri_fault_word(word)).then_some(word))
 }
 
 fn read_pri_retry(io: &mut impl RegisterIo, reg: u32, faulted: &mut bool) -> Result<u32, NvStatus> {
@@ -1968,20 +1969,10 @@ impl StormGuardedServicer {
         }
         let mut last_gr_intr = 0u32;
         let mut last_serviced_real_exception = false;
-        loop {
+        let tail = loop {
             let gr_intr = read_pri_retry(io, PGRAPH_INTR, &mut outcome.pgraph_pri_fault)?;
-            if gr_intr == 0 {
-                self.pgraph_clear_owed = false;
-                outcome.pgraph_incomplete = incomplete;
-                return Ok((true, false, false));
-            }
-            if *budget == 0 {
-                if is_pri_fault_word(gr_intr) {
-                    outcome.error_source_mask |= PMC_BIT_PGRAPH;
-                }
-                self.pgraph_clear_owed |=
-                    outcome.pgraph_pri_fault || Self::pgraph_fault_waits_for_sink(gr_intr, sink);
-                break;
+            if gr_intr == 0 || *budget == 0 {
+                break gr_intr;
             }
             if is_pri_fault_word(gr_intr) {
                 *budget -= 1;
@@ -2084,15 +2075,15 @@ impl StormGuardedServicer {
                     }
                     sink.record(summary, xid);
                 }
-                if let Err(err) = clear_res {
+                if clear_res.is_err() {
                     outcome.pgraph_clear_failed = true;
                     outcome.error_source_mask |= PMC_BIT_PGRAPH;
                     self.pgraph_clear_owed = true;
-                    if self.active_mask == PMC_BIT_PGRAPH {
-                        return Err(err);
+                    if self.active_mask != PMC_BIT_PGRAPH {
+                        return Ok((false, true, false));
                     }
-                    return Ok((false, true, false));
                 }
+                clear_res?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
             if other != 0 {
@@ -2100,7 +2091,17 @@ impl StormGuardedServicer {
                 io.write32(PGRAPH_INTR, other)?;
             }
             self.restore_pgraph_fifo(io)?;
+        };
+        if is_pri_fault_word(tail) {
+            outcome.error_source_mask |= PMC_BIT_PGRAPH;
         }
+        if tail == 0 {
+            self.pgraph_clear_owed = false;
+            outcome.pgraph_incomplete = incomplete;
+            return Ok((true, false, false));
+        }
+        self.pgraph_clear_owed |=
+            outcome.pgraph_pri_fault || Self::pgraph_fault_waits_for_sink(tail, sink);
         let last_real_ex =
             Self::is_pure_pgraph_exception_or_sw(last_gr_intr) && last_serviced_real_exception;
         Ok((false, false, last_real_ex))
@@ -2587,13 +2588,11 @@ impl StormGuardedServicer {
                 if pgraph_deferred_for_batch {
                     remaining &= !PMC_BIT_PGRAPH;
                 } else {
-                    let fresh_gr = Self::tag_err(
-                        read_pri_retry(io, PGRAPH_INTR, &mut outcome.pgraph_pri_fault),
-                        outcome,
-                        PMC_BIT_PGRAPH,
-                    )?;
+                    let read = read_pri_retry(io, PGRAPH_INTR, &mut outcome.pgraph_pri_fault);
+                    let fresh_gr = Self::tag_err(read, outcome, PMC_BIT_PGRAPH)?;
                     if is_pri_fault_word(fresh_gr) {
                         if pgraph_budget == 0 {
+                            outcome.error_source_mask |= PMC_BIT_PGRAPH;
                             break;
                         }
                         pgraph_budget -= 1;
@@ -5856,12 +5855,17 @@ mod tests {
             Some(0)
         );
 
-        // An unreadable PGRAPH_INTR is quarantined without acknowledgement.
+        // Cold GR-off PRI fault word on PGRAPH_INTR quarantines the source
+        // without corrupting pgraph_serviced or acknowledging PGRAPH_INTR.
         let mut cold = FakeGpu::new();
         cold.set(PMC_INTR_EN_0, 0);
         cold.set(PGRAPH_INTR, 0xbadf_1200);
         let mut srv = StormGuardedServicer::new(PMC_BIT_PGRAPH);
-        let out = srv.thread_service(&mut cold).unwrap();
+        let mut out = ServiceOutcome::default();
+        assert_eq!(
+            srv.thread_service_masked_into_with_sink(&mut cold, &mut out, &mut ()),
+            Ok(())
+        );
         assert_eq!(out.error_source_mask, PMC_BIT_PGRAPH);
         assert_eq!(out.pgraph_serviced, 0);
         assert_eq!(cold.get(PGRAPH_INTR), 0xbadf_1200);
