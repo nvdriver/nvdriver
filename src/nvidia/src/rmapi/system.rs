@@ -280,20 +280,21 @@ impl GpuTable {
         }
         Some(handle)
     }
+    fn translating_iommu_flag(&self, gpu_id: u32) -> Option<bool> {
+        self.slot_of_gpu(gpu_id)
+            .map(|slot| self.translating_iommu[slot])
+    }
     pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
-        self.gpus
-            .iter()
-            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
-            .is_some_and(|slot| self.translating_iommu[slot])
+        self.translating_iommu_flag(gpu_id).unwrap_or(false)
     }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled, both chips have the mailbox it goes through, and neither
-    /// GPU sits behind a translating IOMMU).
+    /// `gpu_b` (`force_p2p` enabled, both GPUs registered, both chips have the mailbox it
+    /// goes through, and neither GPU sits behind a translating IOMMU).
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && self.translating_iommu_flag(gpu_a) == Some(false)
+            && self.translating_iommu_flag(gpu_b) == Some(false)
             && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
-            && !self.has_translating_iommu(gpu_a)
-            && !self.has_translating_iommu(gpu_b)
     }
 }
 
@@ -835,6 +836,22 @@ impl SystemView for GpuTable {
     fn force_p2p(&self) -> u32 {
         self.force_p2p
     }
+    /// Whether every probed GPU is of a family the open kernel module drives (`ArchFamily::uses_gsp_rm`); a GPU
+    /// without facts, or an empty table, does not count.
+    fn open_kernel_rm(&self) -> bool {
+        let mut any = false;
+        for gpu in self.gpus.iter().flatten() {
+            let family = gpu
+                .facts
+                .as_ref()
+                .and_then(|facts| ArchFamily::from_boot0_arch(facts.arch()[0]));
+            if !family.is_some_and(ArchFamily::uses_gsp_rm) {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
     /// Whether `gpu_id`'s chip is known to have no PCIe P2P mailbox. A GPU without facts, which
     /// no probed GPU is, does not count as one.
     fn lacks_p2p_mailbox(&self, gpu_id: u32) -> bool {
@@ -1199,6 +1216,40 @@ mod tests {
         assert_eq!(table.last_open_gpu(0), Some(0xb300));
         assert_eq!(table.release(0), Some(0xb300));
         assert_eq!(table.last_open_gpu(0), None);
+    }
+
+    /// The open kernel module drives Turing and later only: a table of such GPUs stands in for it, one with a GV100
+    /// (which only the closed driver runs), a GPU without facts or no GPU at all does not.
+    #[test]
+    fn open_kernel_rm_needs_every_probed_gpu_to_be_one_the_open_module_drives() {
+        use crate::rmapi::client::SystemView;
+        let gpu = |bus: u8, facts: Option<GpuFacts>| Gpu {
+            card: card(bus, bus as u32),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts,
+            opens: 0,
+        };
+        let ga102 = || Some(GpuFacts::new(0x1720_00a1, 0x2204_10de, 0x1454_10de, 0xa1));
+        let mut table = GpuTable::new();
+        assert!(!table.open_kernel_rm());
+        assert_eq!(table.add(gpu(0x52, ga102())), Ok(0));
+        assert!(table.open_kernel_rm());
+        assert_eq!(table.add(gpu(0x53, ga102())), Ok(1));
+        assert!(table.open_kernel_rm());
+        assert_eq!(
+            table.add(gpu(
+                0xb3,
+                Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1))
+            )),
+            Ok(2)
+        );
+        assert!(!table.open_kernel_rm());
+        let mut table = GpuTable::new();
+        assert_eq!(table.add(gpu(0x52, ga102())), Ok(0));
+        assert_eq!(table.add(gpu(0x53, None)), Ok(1));
+        assert!(!table.open_kernel_rm());
     }
 
     /// Stock 580.178.04 on a Tesla P100 PCIe (10de:15f8): `sliStatus` 0x40 (GPU not

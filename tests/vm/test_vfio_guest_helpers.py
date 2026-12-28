@@ -125,6 +125,27 @@ class TestVfioGuestHelpers(unittest.TestCase):
         )
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
 
+    def test_quarantine_overrides_module_removal(self) -> None:
+        # AD102 can report these before the final 120 lines of dmesg.
+        init = render_init(self, "rust")
+        capture = next(line for line in init.splitlines() if line.startswith("dmesg | grep ") and "4752001a" in line)
+        for message in (
+            "ga10x: booter-unload: failed (mbox0, mbox1, WPR2 lo, hi) 88 ff 5f28000 5ff2e00",
+            "ga10x: booter-unload: transport failed (errno, WPR2 lo, hi)",
+            "ga10x: booter-unload: WPR2 still up after unload (lo, hi)",
+            "nvidia_rs: quarantined DMA context retaining 13 allocations",
+            "ga10x: GSP-RM slot quarantined after unconfirmed stop",
+            "ga10x: GSP-RM slot quarantined after skipped or failed teardown",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(vfio.check_clean_unload(message + "\nNV_RS_VFIO_RMMOD_OK\n", "rust"))
+                # Replay only the generated grep against the fixture, never host dmesg.
+                command = shlex.split(capture.split("|", 1)[1].split(" ||", 1)[0])
+                self.assertEqual(command[0], "grep")
+                result = subprocess.run(command, input=message + "\n", capture_output=True, text=True,
+                                        check=False, timeout=10)
+                self.assertEqual(result.stdout, message + "\n")
+
     def test_check_no_active_gpu_clients_blocks_held_node_and_allows_free_node(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -4043,6 +4064,111 @@ class SignalPolicyTests(unittest.TestCase):
                     vfio.run_qemu_streaming(cmd, p / "l.log", 0.3, on_start=ready)
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
             self.assertEqual(cm.exception.pid, started[0])
+
+    def _wait_ready(self, ready: Path, pids: list | None = None):
+        """on_start callback: record the child's PID, then wait until the child has created `ready`."""
+        def wait(pid):
+            if pids is not None:
+                pids.append(pid)
+            for _ in range(200):
+                if ready.exists():
+                    return
+                time.sleep(0.02)
+            self.fail("child never installed SIGTERM handler")
+        return wait
+
+    class _LogFileProxy:
+        def __init__(self, f):
+            self._f = f
+
+        def fileno(self):
+            return self._f.fileno()
+
+        def __enter__(self):
+            self._f.__enter__()
+            return self
+
+        def __exit__(self, *a):
+            return self._f.__exit__(*a)
+
+    def test_late_log_write_failure_keeps_returned_output_matching_log_file(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            log_path = p / "serial.log"
+            ready = p / "ready"
+            script = (
+                "import pathlib, signal, sys, time\n"
+                "def on_term(_s, _f):\n"
+                "    print('NV_RS_VFIO_RUN_END rc=0', flush=True)\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                "print('NV_RS_VFIO_BOOT_OK', flush=True)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ok')\n"
+                "time.sleep(60)\n"
+            )
+            real_fdopen = vfio.os.fdopen
+            real_monotonic = vfio.time.monotonic
+            clock_bump = [0.0]
+
+            class EnospcOnLate(self._LogFileProxy):
+                def __init__(self, f):
+                    super().__init__(f)
+                    self._writes = 0
+
+                def write(self, data):
+                    self._writes += 1
+                    if self._writes >= 2:
+                        raise OSError(28, "No space left on device")
+                    written = self._f.write(data)
+                    clock_bump[0] = 20.0  # expire the timeout only after the first write is persisted
+                    return written
+
+            digest = hashlib.sha256()
+            with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: EnospcOnLate(real_fdopen(fd, *a, **k))), \
+                 mock.patch.object(vfio.time, "monotonic", lambda: real_monotonic() + clock_bump[0]):
+                out, _rc, timed_out = vfio.run_qemu_streaming(
+                    [sys.executable, "-c", script], log_path, 10.0, digest=digest, on_start=self._wait_ready(ready),
+                )
+            self.assertTrue(timed_out)
+            persisted = log_path.read_bytes()
+            self.assertIn(b"NV_RS_VFIO_BOOT_OK", persisted)
+            self.assertNotIn(b"NV_RS_VFIO_RUN_END", persisted)
+            self.assertEqual(out, persisted.decode(errors="replace"))
+            self.assertEqual(digest.hexdigest(), hashlib.sha256(persisted).hexdigest())
+
+    def test_surviving_qemu_skips_blocking_late_log_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ready = p / "ready"
+            script = (
+                "import pathlib, signal, time\n"
+                "def on_term(_s, _f):\n"
+                "    print('LATE_AFTER_TERM', flush=True)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ok')\n"
+                "time.sleep(60)\n"
+            )
+            started = []
+            self.addCleanup(lambda: [self._reap(x) for x in started])
+            real_fdopen = vfio.os.fdopen
+            late_writes = []
+
+            class SpyFile(self._LogFileProxy):
+                def write(self, data):
+                    late_writes.append(bytes(data))
+                    return self._f.write(data)
+
+            with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.25), \
+                    mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.1), \
+                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
+                    mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: SpyFile(real_fdopen(fd, *a, **k))):
+                with self.assertRaises(vfio.QemuStillRunning):
+                    vfio.run_qemu_streaming(
+                        [sys.executable, "-c", script], p / "l.log", 0.2,
+                        on_start=self._wait_ready(ready, started),
+                    )
+            self.assertEqual(late_writes, [])
 
     @staticmethod
     def _reap_proc(proc: subprocess.Popen, real_kill) -> None:
