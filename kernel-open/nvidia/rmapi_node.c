@@ -15226,23 +15226,26 @@ void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
             msleep(1);
             continue;
         }
-        if (!nv_rs_modeset_bar1_revoke_fn ||
-            nv_rs_rmapi_runtime_bar1_seq(gpu_id) != expected_seq) {
+        if (nv_rs_rmapi_runtime_bar1_seq(gpu_id) != expected_seq) {
             up_read(&nv_rs_modeset_bar1_revoke_rwsem);
             if (slot >= 0)
                 mutex_unlock(&nv_rs_bar1_op_locks[slot]);
             return;
         }
-        err = nv_rs_modeset_bar1_revoke_fn(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME,
-                                           true, deadline);
+        if (nv_rs_modeset_bar1_revoke_fn)
+            err = nv_rs_modeset_bar1_revoke_fn(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME,
+                                               true, deadline);
         up_read(&nv_rs_modeset_bar1_revoke_rwsem);
-        if (slot >= 0)
-            mutex_unlock(&nv_rs_bar1_op_locks[slot]);
-        if (err != -EBUSY || nv_rs_rmapi_runtime_bar1_seq(gpu_id) != expected_seq) {
-            if (err == 0 && nv_rs_rmapi_runtime_bar1_seq(gpu_id) == expected_seq)
-                nv_rs_rmapi_restore_native_dmabufs_seq(gpu_id, expected_seq);
+        if (err == 0 && nv_rs_rmapi_runtime_bar1_seq(gpu_id) == expected_seq) {
+            nv_rs_rmapi_restore_native_dmabufs_seq(gpu_id, expected_seq);
+            if (slot >= 0)
+                mutex_unlock(&nv_rs_bar1_op_locks[slot]);
             return;
         }
+        if (slot >= 0)
+            mutex_unlock(&nv_rs_bar1_op_locks[slot]);
+        if (err != -EBUSY || nv_rs_rmapi_runtime_bar1_seq(gpu_id) != expected_seq)
+            return;
         msleep(1);
     }
 }

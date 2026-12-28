@@ -157,8 +157,9 @@ def parse_nvidia_smi_xml(xml_text: str) -> dict[str, Any]:
     }
 
 
-def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
-    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest."""
+def parse_hwmon_block(block: str, duplicates: list[str] | None = None) -> dict[str, dict[str, str]]:
+    """Parse `hwmon_name[@gpu_id]:channel=value` lines emitted inside the guest. The probe prints each channel
+    of a device once; the first reading is kept and every repeated `device:channel` is added to `duplicates`."""
     devices: dict[str, dict[str, str]] = {}
     for raw_line in block.splitlines():
         line = raw_line.strip()
@@ -168,7 +169,12 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
         if ":" not in lhs:
             continue
         dev_key, chan = lhs.rsplit(":", 1)
-        devices.setdefault(dev_key.strip(), {})[chan.strip()] = val.strip()
+        dev_key, chan = dev_key.strip(), chan.strip()
+        channels = devices.setdefault(dev_key, {})
+        if chan not in channels:
+            channels[chan] = val.strip()
+        elif duplicates is not None:
+            duplicates.append(f"{dev_key}:{chan}")
     return devices
 
 
@@ -711,8 +717,9 @@ def compare_artifacts(
             return ""
     stock_smi = parse_nvidia_smi_xml(block("stock", stock_log, "smi", SMI_XML_START, SMI_XML_END))
     rust_smi = parse_nvidia_smi_xml(block("rust", rust_log, "smi", SMI_XML_START, SMI_XML_END))
-    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True))
-    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True))
+    hwmon_dups: dict[str, list[str]] = {"stock": [], "rust": []}
+    stock_hwmon = parse_hwmon_block(block("stock", stock_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["stock"])
+    rust_hwmon = parse_hwmon_block(block("rust", rust_log, "hwmon", HWMON_START, HWMON_END, True), hwmon_dups["rust"])
     for arm, log in (("stock", stock_log), ("rust", rust_log)):
         for field, marker, regex, label, nonzero_fmt in (
             ("hwmon.timeouts", HWMON_END, HWMON_TO_RE, "NV_PARITY_HWMON_TIMEOUTS",
@@ -836,6 +843,12 @@ def compare_artifacts(
     odd = sorted(c for c in set(s_vals) & set(r_vals) if _value_class(s_vals[c]) != _value_class(r_vals[c]))
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
+
+    for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
+        repeated = sorted({d for d in hwmon_dups[arm] if d.rsplit(":", 1)[0] in gh})  # only the GPU's readings are compared
+        if repeated:  # which reading is the sensor's is unknown: neither may stand for it
+            hwmon_strict.append({"field": f"hwmon.duplicate.{arm}", "channels": repeated,
+                                 "problem": "a GPU hwmon channel is recorded more than once in the probe block"})
 
     if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: every reading must carry a PCI BDF tag (not bare or @hwmon0)
         bdf_re = _rvg()._BDF_RE

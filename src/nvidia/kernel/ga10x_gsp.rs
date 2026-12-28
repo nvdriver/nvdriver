@@ -29,6 +29,7 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
+use nv_rs_core::gpu::timer::init as timer_init;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
 unsafe extern "C" {
@@ -142,6 +143,16 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo<'_> {
         if self.write(offset, value) != 0 {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
+        Ok(())
+    }
+}
+
+impl timer_init::Io for PciRegIo<'_> {
+    fn system_time(&mut self) -> Result<timer_init::SystemTime, nv_rs_abi::NvStatus> {
+        Ok(crate::clock::LinuxClock.system_time())
+    }
+    /// The status says the same, and the caller logs it.
+    fn diagnostic(&mut self, _: timer_init::Diagnostic) -> Result<(), nv_rs_abi::NvStatus> {
         Ok(())
     }
 }
@@ -4892,17 +4903,44 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
-    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    /// What stock does before it starts GSP-RM on a GPU without FSP, at a boot (`kgspInitRm_IMPL`) and at a resume
+    /// (`gpuPowerManagementResume`): it waits until the GPU's own boot is over (`kgspWaitForGfwBootOk_TU102`) and then
+    /// sets the GPU's clock, which GSP-RM reads, to the system's time (`tmrSetCurrentTime_GV100`).
     #[inline(never)]
-    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
-        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+    fn wait_gfw_boot_and_set_time(&mut self) -> Result<(), i32> {
+        const TIMEOUT_US: u64 = 2_050_000; // `GPU_GFW_BOOT_COMPLETION_TIMEOUT_US`
+        let Some(regs) = fw::gsp_after_reset_regs(self.fw_family) else {
             return Ok(());
+        };
+        let t0 = now_ns();
+        let mut seen = [0u32; 5];
+        let done = poll_sleep(TIMEOUT_US, || {
+            for (value, reg) in seen.iter_mut().zip(regs) {
+                *value = self.rd(reg);
+            }
+            fw::gsp_after_reset(self.fw_family, seen) != fw::GspAfterReset::Booting
+        });
+        let [cpuctl, plm, progress, ..] = seen.map(u64::from);
+        if !done {
+            self.error(b"GFW boot did not complete (GSP CPUCTL, mask, progress)\0", cpuctl, plm, progress, 0);
+            return Err(ETIMEDOUT);
         }
-        let mut io = PciRegIo(self.pci, None);
-        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
-        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
+        // as in stock, a clock that may not be written does not stop the boot
+        let set = timer_init::program_time(&mut PciRegIo(self.pci, None)).map_or_else(|e| e.0, |s| s.status().0);
+        self.note(
+            b"GFW boot complete, GPU clock set (ms, status, GSP CPUCTL, progress)\0",
+            (now_ns() - t0) / 1_000_000,
+            u64::from(set),
+            cpuctl,
+            progress,
+        );
+        Ok(())
+    }
+
+    /// Loads the scrubber's image into slot 3 (`frts`), which is free except during a boot. Nothing if it is there.
+    #[inline(never)]
+    fn scrubber_load(&mut self) -> Result<(), i32> {
+        if self.fw_family != GspFirmwareChipFamily::Ad10x || self.frts.buf.live {
             return Ok(());
         }
         let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
@@ -4923,11 +4961,31 @@ impl Ga10xGsp {
                 return Err(e);
             }
         };
+        // SAFETY: the firmware's `size` bytes at `data` stay until its release below.
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
-        // Reuse slot 3 (`frts`) before `fwsec_frts()` builds into it.
-        let build_res = self.booter_build_from_blob(3, blob, true);
+        let built = self.booter_build_from_blob(3, blob, true);
+        // SAFETY: `handle` came from the request above, and `blob` is not used any more.
         unsafe { nv_rs_firmware_release(handle) };
-        build_res?;
+        if built.is_err() {
+            self.frts.buf.free(&mut self.dma);
+        }
+        built
+    }
+
+    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
+    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    #[inline(never)]
+    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
+        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+            return Ok(());
+        }
+        let mut io = PciRegIo(self.pci, None);
+        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
+        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
+            return Ok(());
+        }
+        self.scrubber_load()?;
         if let Err(e) = self.run_prepare(3) {
             self.frts.buf.free(&mut self.dma);
             return Err(e);
@@ -5394,6 +5452,7 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             self.fwr(GSP, 0x080, 0);
         } else {
+            self.wait_gfw_boot_and_set_time()?;
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
             self.launch_reached = true;

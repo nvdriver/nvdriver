@@ -2158,6 +2158,39 @@ class LastRoundTests(unittest.TestCase):
         res = vdiff.compare_artifacts(dict(rep), log + tagged, dict(rep), log + tagged)
         self.assertTrue(res["passed"], res["strict_diffs"])
 
+    def test_a_repeated_gpu_hwmon_channel_is_refused_and_keeps_the_first_reading(self) -> None:
+        base = "PASS a ok\n" + _smi_block("1 MHz")
+
+        def log(*lines: str) -> str:
+            return base + "\n".join((vdiff.HWMON_START, *lines, vdiff.HWMON_END, "NV_PARITY_HWMON_TIMEOUTS=0")) + "\n"
+
+        dev = "nvdriver@0000:01:00.0"
+        good = log(f"{dev}:temp1_input=41000", f"{dev}:temp2_input=42000")
+        self.assertTrue(self._cmp(good, good)["passed"])
+        # The first reading (N/A) differs in class from the other arm's; a later line must not repair it.
+        for later in ("41000", "N/A"):  # an identical repeat is a malformed record too
+            bad = log(f"{dev}:temp1_input=N/A", f"{dev}:temp2_input=42000", f"{dev}:temp1_input={later}")
+            for arm, res in (("stock", self._cmp(bad, good)), ("rust", self._cmp(good, bad))):
+                with self.subTest(arm=arm, later=later):
+                    self.assertFalse(res["passed"])
+                    dup = [d for d in res["strict_diffs"] if d["field"].startswith("hwmon.duplicate.")]
+                    self.assertEqual([(d["field"], d["channels"]) for d in dup], [(f"hwmon.duplicate.{arm}", [f"{dev}:temp1_input"])])
+                    self.assertIn("hwmon.value_class", [d["field"] for d in res["strict_diffs"]])
+                    self.assertEqual(res[arm]["metrics"]["hwmon_values"]["0000:01:00.0/temp1_input"], "N/A")
+        both = log(f"{dev}:temp1_input=1", f"{dev}:temp1_input=2")
+        self.assertFalse(self._cmp(both, both)["passed"])  # the same repeat in both arms is not agreement
+
+    def test_same_channel_of_another_gpu_or_a_repeat_outside_the_gpu_is_no_duplicate(self) -> None:
+        lines = ("nvdriver@0000:01:00.0:temp1_input=1", "nvdriver@0000:02:00.0:temp1_input=2")
+        duplicates: list[str] = []
+        parsed = vdiff.parse_hwmon_block("\n".join(lines), duplicates)
+        self.assertEqual((len(parsed), duplicates), (2, []))
+        # CPU or NVMe readings are not compared, so a repeat there does not decide the verdict.
+        log = ("PASS a ok\n" + _smi_block("1 MHz") + f"{vdiff.HWMON_START}\nnvme@nvme0:temp1_input=1\nnvme@nvme0:temp1_input=2\n"
+               f"{lines[0]}\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
+        res = self._cmp(log, log)
+        self.assertTrue(res["passed"], res["strict_diffs"])
+
     def test_a_missing_or_garbled_probe_record_is_a_problem_not_zero(self) -> None:
         log = "PASS a ok\n" + _smi_block("1 MHz") + _HW
         self.assertTrue(self._cmp(log, log)["passed"])

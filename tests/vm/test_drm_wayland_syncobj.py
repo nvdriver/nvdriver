@@ -89,8 +89,8 @@ struct completion { bool done; };
 #define pr_err_ratelimited(...) ((void)0)
 #define usleep_range(lo, hi) ((void)(lo), (void)(hi))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
-#define READ_ONCE(x) (x)
-#define WRITE_ONCE(x, v) ((x) = (v))
+#define READ_ONCE(x) (__atomic_load_n(&(x), __ATOMIC_RELAXED))
+#define WRITE_ONCE(x, v) (__atomic_store_n(&(x), (v), __ATOMIC_RELAXED))
 #define lockdep_assert_held(m) ((void)(m))
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
@@ -506,8 +506,8 @@ struct completion { bool done; };
 #define pr_err_ratelimited(...) ((void)0)
 #define usleep_range(lo, hi) ((void)(lo), (void)(hi))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
-#define READ_ONCE(x) (x)
-#define WRITE_ONCE(x, v) ((x) = (v))
+#define READ_ONCE(x) (__atomic_load_n(&(x), __ATOMIC_RELAXED))
+#define WRITE_ONCE(x, v) (__atomic_store_n(&(x), (v), __ATOMIC_RELAXED))
 #define __iomem
 #define __force
 #define readl(p) (*(const volatile u32 *)(p))
@@ -2887,6 +2887,7 @@ int run_tests(void) {
         funcs = "\n".join(
             [
                 extract_function(source, "static bool nv_rs_fbdev_vmap_is_idle("),
+                extract_function(source, "static bool nv_rs_fbdev_vmap_is_idle_nowait("),
                 extract_function(source, "static int nv_rs_fbdev_unmap_bar1_until("),
                 extract_function(source, "static void nv_rs_fbdev_unmap_bar1("),
                 extract_function(source, "static int nv_rs_fbdev_revoke_bar1("),
@@ -2931,7 +2932,8 @@ typedef unsigned int pgprot_t;
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define DRM_FBDEV_TTM_DRIVER_OPS 1
 #define NV_RS_HAVE_DRM_IOSYS_MAP 1
-#define READ_ONCE(x) (x)
+#define READ_ONCE(x) (__atomic_load_n(&(x), __ATOMIC_RELAXED))
+#define WRITE_ONCE(x, v) (__atomic_store_n(&(x), (v), __ATOMIC_RELAXED))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define ERR_PTR(err) ((void *)(intptr_t)(err))
 #define ERR_CAST(ptr) ((void *)(ptr))

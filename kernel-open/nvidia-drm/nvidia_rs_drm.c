@@ -928,7 +928,9 @@ static int nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
 	if (permanent) {
 		if (nv_rs_gem_zap_mappings_bounded(&nv_gem->base, deadline))
 			return -EBUSY;
-		nv_rs_gem_unmap_bar1_wc(nv_gem);
+		ret = nv_rs_gem_unmap_bar1_wc_until(nv_gem, true, deadline);
+		if (ret)
+			return ret;
 	}
 
 	for (;;) {
@@ -989,8 +991,11 @@ static int nv_rs_gem_commit_bar1(struct nv_rs_kms_bar1_revoker *rev,
 	} else {
 		nv_rs_gem_zap_mappings(&nv_gem->base);
 	}
-	if (permanent)
-		nv_rs_gem_unmap_bar1_wc(nv_gem);
+	if (permanent) {
+		ret = nv_rs_gem_unmap_bar1_wc_until(nv_gem, has_deadline, deadline);
+		if (ret)
+			return ret;
+	}
 
 	pass = (u64)atomic64_inc_return(&nv_rs_vidmem_revoke_pass);
 
@@ -1148,6 +1153,11 @@ static bool nv_rs_fbdev_vmap_is_idle(struct nv_rs_gem_object *nv_gem)
 	return idle;
 }
 
+static bool nv_rs_fbdev_vmap_is_idle_nowait(struct nv_rs_gem_object *nv_gem)
+{
+	return READ_ONCE(nv_gem->fbdev_vmap_active) == 0;
+}
+
 static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 					bool permanent, bool has_deadline,
 					unsigned long deadline)
@@ -1164,9 +1174,9 @@ static int nv_rs_fbdev_unmap_bar1_until(struct nv_rs_gem_object *nv_gem,
 
 	if (has_deadline) {
 		long rem = (long)(deadline - jiffies);
-		bool idle = (rem <= 0) ? nv_rs_fbdev_vmap_is_idle(nv_gem)
+		bool idle = (rem <= 0) ? nv_rs_fbdev_vmap_is_idle_nowait(nv_gem)
 				       : wait_event_timeout(nv_rs_fbdev_vmap_wq,
-							    nv_rs_fbdev_vmap_is_idle(nv_gem),
+							    nv_rs_fbdev_vmap_is_idle_nowait(nv_gem),
 							    (unsigned long)rem) > 0;
 
 		if (!idle) {
@@ -1613,7 +1623,7 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 				nv_gem->fbdev_bar1_io = io;
 			}
 			mutex_unlock(&mem->bar1_lock);
-			nv_gem->fbdev_vmap_active++;
+			WRITE_ONCE(nv_gem->fbdev_vmap_active, nv_gem->fbdev_vmap_active + 1U);
 			iosys_map_set_vaddr_iomem(map, nv_gem->fbdev_bar1_io);
 			mutex_unlock(&nv_gem->fbdev_vmap_lock);
 			return 0;
@@ -1638,8 +1648,10 @@ static void nv_rs_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
 
 		mutex_lock(&nv_gem->fbdev_vmap_lock);
 		if (nv_gem->fbdev_vmap_active > 0) {
-			nv_gem->fbdev_vmap_active--;
-			wake = (nv_gem->fbdev_vmap_active == 0);
+			unsigned int next = nv_gem->fbdev_vmap_active - 1U;
+
+			WRITE_ONCE(nv_gem->fbdev_vmap_active, next);
+			wake = (next == 0);
 		}
 		mutex_unlock(&nv_gem->fbdev_vmap_lock);
 		if (wake)

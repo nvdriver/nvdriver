@@ -46,7 +46,10 @@ const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 // for want of an entry while its channels are live
 const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_ENTRIES);
 const MAX_SHARE: usize = 1024;
-const MAX_VAS: usize = 256;
+/// VA spaces of a GPU, the duplicates included. A Vulkan client holds three or so (its own and those its device
+/// duplicates); with 256, 96 concurrent clients on one GPU ran out and DUP_OBJECT answered `NO_MEMORY`, where stock
+/// has no such table. As many as channel-group shares.
+const MAX_VAS: usize = MAX_SHARE;
 const CHID_MIN: usize = 8;
 /// Where `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` of `bytes` bytes has `internalFlags`: the last word of the struct of
 /// 615 (28 bytes) and of 620 and later (32 bytes, `reserved2` before it). 580's 20 bytes have none. The length is the
@@ -1337,7 +1340,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
         return Ok((0, v.gsp_handle));
     }
     // Reconcile any retained failed default-VA child associated with this `device` before
-    // reserving another slot so repeated failures cannot accumulate in the shared 256-entry
+    // reserving another slot so repeated failures cannot accumulate in the shared `MAX_VAS`-entry
     // table.
     reconcile_retained_vas_inner(g, client, device, true)?;
     let slot = g.objs.free_vas_slot().ok_or(ENOSPC)?;

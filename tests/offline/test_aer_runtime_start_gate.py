@@ -66,6 +66,8 @@ struct nv_rs_gpu_owner {
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
+    wait_queue_head_t runtime_bar1_restore_wq;
+    atomic_t runtime_bar1_restoring;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
     bool runtime_started;
@@ -89,7 +91,17 @@ struct nv_rs_gpu_owner {
 #define smp_mb__after_atomic() do {} while (0)
 #define atomic_inc(p) (++(*(p)))
 #define atomic_dec(p) (--(*(p)))
+#define atomic_dec_and_test(p) (--(*(p)) == 0)
+#define atomic_read(p) (*(p))
 #define atomic_set(p, v) (*(p) = (v))
+#define wait_event(wq, cond) do { \
+    (void)(wq); \
+    wait_restore_calls++; \
+    if (clear_restoring_on_wait && aer_hook_owner) \
+        aer_hook_owner->runtime_bar1_restoring = 0; \
+    assert(cond); \
+} while (0)
+#define wake_up_all(wq) do { (void)(wq); wake_restore_calls++; } while (0)
 #define IS_ERR(p) ((p) == NULL)
 #define PTR_ERR(p) (-ENOMEM)
 
@@ -105,6 +117,9 @@ static int power_get_calls;
 static int power_put_calls;
 static int kthread_create_calls;
 static int restore_calls;
+static int wait_restore_calls;
+static int wake_restore_calls;
+static bool clear_restoring_on_wait;
 static int userd_ready_pm_gen_calls;
 static u64 test_pm_bar1_gen;
 static bool bump_pm_gen_on_verify;
@@ -384,6 +399,19 @@ int main(void)
     assert(restore_last_seq == 7u);
     assert(!restore_saw_lock_held);
     assert(restore_saw_started);
+    assert(owner.runtime_bar1_restoring == 0);
+    assert(wake_restore_calls == 1);
+
+    /* 5b. Concurrent starter seeing runtime_bar1_restoring > 0 waits outside
+     *     runtime_lock until restoration completes before returning success. */
+    wait_restore_calls = 0;
+    clear_restoring_on_wait = true;
+    owner.runtime_bar1_restoring = 1;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == 0);
+    assert(wait_restore_calls == 1);
+    assert(owner.runtime_bar1_restoring == 0);
+    assert(!owner.runtime_lock.locked);
+    clear_restoring_on_wait = false;
 
     /* 7. If AER begins while startup waits for runtime_ready, startup still
      *    publishes runtime_started and unlocks runtime_lock so AER can retire

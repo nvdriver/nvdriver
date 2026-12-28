@@ -71,6 +71,9 @@ struct nv_rs_gpu_owner {
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
     wait_queue_head_t runtime_wq;
+    wait_queue_head_t runtime_bar1_restore_wq;
+    atomic_t runtime_bar1_restoring;
+    atomic_t pm_modeset_resume_pending;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
     bool runtime_started;
@@ -1957,6 +1960,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+retry_runtime_start:
     if (smp_load_acquire(&owner->aer_recovering)) {
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
@@ -2014,6 +2018,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
                 nv_rs_pci_put(pci);
                 return err ? err : -EBUSY;
             }
+        } else if (!err && atomic_read(&owner->runtime_bar1_restoring) > 0) {
+            mutex_unlock(&owner->runtime_lock);
+            wait_event(owner->runtime_bar1_restore_wq,
+                       atomic_read(&owner->runtime_bar1_restoring) == 0);
+            mutex_lock(&owner->runtime_lock);
+            goto retry_runtime_start;
         } else {
             mutex_unlock(&owner->runtime_lock);
             nv_rs_pci_power_put(pci);
@@ -2128,14 +2138,19 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         restore_gpu_id = nv_rs_pci_gpu_id(pci);
         restore_seq = nv_rs_rmapi_runtime_bar1_seq(restore_gpu_id);
         do_bar1_restore = !smp_load_acquire(&owner->aer_recovering);
+        if (do_bar1_restore)
+            atomic_inc(&owner->runtime_bar1_restoring);
         smp_store_release(&owner->runtime_started, true);
     }
     if (nv_rs_pci_is_pm_resuming_current(pci))
         nv_rs_pci_pm_resume_set_rt_task(pci, NULL);
     atomic_dec(&owner->runtime_starting);
     mutex_unlock(&owner->runtime_lock);
-    if (do_bar1_restore)
+    if (do_bar1_restore) {
         nv_rs_rmapi_restore_runtime_bar1_seq(restore_gpu_id, restore_seq);
+        if (atomic_dec_and_test(&owner->runtime_bar1_restoring))
+            wake_up_all(&owner->runtime_bar1_restore_wq);
+    }
     nv_rs_pci_power_put(pci);
     nv_rs_pci_put(pci);
     return err;
@@ -2272,6 +2287,20 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     smp_store_release(&owner->aer_recovering, recovering);
+}
+
+void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return;
+    atomic_set(&owner->pm_modeset_resume_pending, 1);
+}
+
+bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *owner)
+{
+    if (!owner)
+        return false;
+    return atomic_xchg(&owner->pm_modeset_resume_pending, 0) != 0;
 }
 void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok)
 {
@@ -2475,6 +2504,9 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     spin_lock_init(&owner->runtime_gr_reset_spin);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     init_completion(&owner->runtime_stopped);
+    init_waitqueue_head(&owner->runtime_bar1_restore_wq);
+    atomic_set(&owner->runtime_bar1_restoring, 0);
+    atomic_set(&owner->pm_modeset_resume_pending, 0);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);

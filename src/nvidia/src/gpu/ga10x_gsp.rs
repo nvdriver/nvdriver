@@ -9651,7 +9651,8 @@ mod tests {
         );
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
         let tail = &body[at[4]..];
-        assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
+        assert!(tail.contains("scrubber_off(gpu_id, g)"));
+        assert!(glue_fn(src, "fn scrubber_off(").contains("ga10x_disarm_scrub(gpu_id)"));
     }
 
     /// The body after `open` (`"fn name("`) in `src`, up to the first top-level `}`.

@@ -27,6 +27,7 @@ FIXTURE = r"""
 #include <assert.h>
 #include <errno.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef uint32_t u32;
@@ -43,6 +44,8 @@ static struct rw_semaphore nv_rs_modeset_bar1_revoke_rwsem;
 static int test_slot = 0;
 static u64 test_seq = 5;
 static int calls;
+static int native_restore_calls;
+static bool native_restore_saw_op_lock;
 static int sleeps;
 static int busy_before_ok;
 static int op_lock_timeouts;
@@ -55,7 +58,13 @@ static int deadline_checks;
 static unsigned long msecs_to_jiffies(unsigned int ms) { return ms / 10; }
 static int nv_rs_bar1_gpu_slot(u32 gpu_id) { (void)gpu_id; return test_slot; }
 static u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return test_seq; }
-static void nv_rs_rmapi_restore_native_dmabufs_seq(u32 gpu_id, u64 expected_seq) { (void)gpu_id; (void)expected_seq; }
+static void nv_rs_rmapi_restore_native_dmabufs_seq(u32 gpu_id, u64 expected_seq)
+{
+    (void)gpu_id;
+    (void)expected_seq;
+    native_restore_calls++;
+    native_restore_saw_op_lock = nv_rs_bar1_op_locks[0].locked;
+}
 
 static void check_fresh_deadline(unsigned long deadline)
 {
@@ -167,6 +176,23 @@ int main(void)
     nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 5u);
     assert(calls == 0 && sleeps == 1 && deadline_checks == 2);
     assert(!saw_bad_flags);
+    assert(!nv_rs_bar1_op_locks[0].locked);
+    assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
+
+    /* 5. NULL modeset callback still restores native dma-bufs under op-lock on matching seq. */
+    nv_rs_modeset_bar1_revoke_fn = NULL;
+    jiffies = 400; calls = 0; native_restore_calls = 0; native_restore_saw_op_lock = false;
+    sleeps = 0; deadline_checks = 0; last_deadline = 0;
+    test_seq = 9;
+    nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 9u);
+    assert(calls == 0 && native_restore_calls == 1 && native_restore_saw_op_lock);
+    assert(!nv_rs_bar1_op_locks[0].locked);
+    assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
+
+    /* 6. Stale sequence skips native dma-buf restore even when modeset callback is NULL. */
+    native_restore_calls = 0; test_seq = 10;
+    nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 9u);
+    assert(native_restore_calls == 0);
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
     return 0;

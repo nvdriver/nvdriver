@@ -863,6 +863,31 @@ pub(crate) unsafe fn ga10x_zero_client_heap(
     }
 }
 
+/// `memory::Table::used_video_backings`.
+///
+/// # Safety
+/// The caller holds the RM API node's lock, and no exclusive reference to the node.
+#[cfg(not(any(test, nv_rs_edu_guest)))]
+pub(crate) unsafe fn ga10x_used_video_backings() -> usize {
+    // SAFETY: the node stays while the lock is held, and the caller has no exclusive reference to it.
+    unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.memory.used_video_backings())
+}
+
+/// The used video memory of a GPU (`memory::Table::visit_used_video`): it allocates nothing. False: no node, or the
+/// walk ended early.
+///
+/// # Safety
+/// The caller holds the RM API node's lock, and no exclusive reference to the node.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn ga10x_visit_used_video(
+    gpu_id: u32,
+    seen: &mut nv_rs_core::rmapi::backing_set::BackingSet<'_>,
+    visit: &mut dyn FnMut(nv_rs_core::rmapi::memory::Extent) -> bool,
+) -> bool {
+    // SAFETY: the node stays while the lock is held, and the caller has no exclusive reference to it.
+    unsafe { RMAPI_NODE_PTR.as_ref() }.is_some_and(|node| node.classes.memory.visit_used_video(gpu_id, seen, visit))
+}
+
 /// The caller holds the RM API node's lock. False when the node is missing or the hold list is full.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn ga10x_hold_video(gpu_id: u32) -> bool {
@@ -1877,6 +1902,7 @@ pub(crate) unsafe fn revoke_runtime_bar1(gpu_id: u32, pm_lost: bool) -> i32 {
             }
         }
         with_uvm_backing(|engines, _| engines.mark_retirement_pending(gpu_id));
+        crate::ga10x::mark_retirement_pending(gpu_id);
         return err;
     }
     unsafe {
@@ -9600,6 +9626,7 @@ pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(gpu_id: u32) -> bool {
     RETIREMENT_PENDING_SLOT_GPU
         .iter()
         .any(|slot| slot.load(core::sync::atomic::Ordering::Acquire) == gpu_id)
+        || crate::ga10x::retirement_pending(gpu_id)
 }
 
 #[cfg(nv_rs_edu_guest)]
