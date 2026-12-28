@@ -4904,7 +4904,12 @@ Existing entries keep their original numbers.
   `bar1AvailSize` are the aperture less stock's idle 2688 KiB less what the dynamic window maps (`0x1f` also less
   64 KiB and the window's free space outside its largest block); RUSD's `bar1Size` is the aperture
   (`gpu::bar1_stats`). Before, `0x1d` was the window's free space, so the prefix counted as used. The 2688 KiB is
-  stock's Turing value; GA102's own idle value has not been recorded. The kernel side writes both RUSD sections:
+  stock's Turing value. GA102's own idle value has not been recorded. On a Quadro RTX 6000 (TU102) the
+  580.178.04 open kernel module [O] reported 259456 KiB available at idle, 256640 KiB with a CUDA context,
+  and 258688 KiB after destroying it. A 64 MiB device allocation in that context left BAR1 availability
+  unchanged. R580 Turing now counts live dynamic window reservations and falls back to idle figures only
+  without window statistics. Which context mappings use the permanent prefix and whether the same reservations
+  persist after context destruction remain unverified. The kernel side writes both RUSD sections:
   `bar1MemoryInfo` at the link and after every dynamic-window map, unmap and retried unmap, as stock does, and
   `pmaMemoryInfo` (from `HEAP_SIZE` and `HEAP_FREE`) at the link with what is already free (stock writes
   free = total first), then at the end of each escape, close or GPU release that changed video memory, and of each
