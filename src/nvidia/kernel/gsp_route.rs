@@ -2833,6 +2833,15 @@ fn class_list_v2(g: &mut Ga10xGpu, client: u32, object: u32, v2: &mut [u8]) -> R
     r
 }
 
+#[inline(never)]
+fn project_580_classes(g: &Ga10xGpu, node: &Node, file_owner: u64, owner: u64, top: &[u8]) -> bool {
+    !g.gmc()
+        && !g.class_list_580
+        && owner != KERNEL_MODESET_OWNER
+        && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+        && node.negotiated_major_for(file_owner, owner) == Some(580)
+}
+
 /// R580 on AD102 [O]: both device class-list controls omit GSP and OBJVMMU
 /// classes. Project only those unconditional CPU-RM removals, after storing
 /// the firmware reply in the shared cache (SD-60). No class is synthesized.
@@ -3937,13 +3946,6 @@ pub(crate) fn pre_for_file(
             return Some(0);
         }
     }
-    let project_classes = matches!(cmd, 0x0080_0201 | 0x0080_0292)
-        && m.is_device()
-        && !g.gmc()
-        && !g.class_list_580
-        && owner != KERNEL_MODESET_OWNER
-        && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
-        && node.negotiated_major_for(file_owner, owner) == Some(580);
     // Deprecated v1 NV2080_CTRL_CMD_FB_GET_INFO (0x2080_1301): not in NVOC_EXPORTED_METHOD_DEF;
     // translate its nested { index, data } list through GSP-RM 0x2080_1303 (FB_GET_INFO_V2)
     // and patch client-VRAM heap accounting identically to V2.
@@ -3966,7 +3968,8 @@ pub(crate) fn pre_for_file(
             wr(top, 28, ST_INVALID_ARGUMENT);
             return Some(0);
         }
-        return class_list_v1_gsp(g, client, object, top, params, nested, project_classes);
+        let project = project_580_classes(g, node, file_owner, owner, top);
+        return class_list_v1_gsp(g, top, params, nested, project);
     }
     // Deprecated v1 GET_CAPS pointer controls on Device (0x80): NEVER forward raw user pointers
     // into GSP-RM (which would panic GSP RISC-V); translate through their inline V2 counterparts.
@@ -5060,10 +5063,7 @@ pub(crate) fn pre_for_file(
         return Some(0);
     }
     let Some(cache_key_before) = answer_from_cache(&g.rm_ctrl_cache, m.class, cmd, top, params) else {
-        if project_classes && rd(top, 28) == 0 {
-            project_ad102_class_list(g, params);
-        }
-        r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
+        finish_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
         return Some(0);
     };
     if try_get_info_cached(g, m.class, cmd, params) {
@@ -5448,9 +5448,6 @@ pub(crate) fn pre_for_file(
         answer_cpu_rm_device_dma(node, m_slot, cmd, params);
         g.rm_ctrl_cache
             .note_answer(m.class, cmd, cache_key_before, 0, Some(params));
-        if project_classes {
-            project_ad102_class_list(g, params);
-        }
         if cmd == 0x2080_019f && m.class == 0x2080 {
             skyline_cache_put(m.gpu, params);
         }
@@ -5485,17 +5482,16 @@ pub(crate) fn pre_for_file(
         }
     }
     wr(top, 28, 0);
-    r620_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
+    finish_reply_on_580(node, file_owner, owner, g, m.class, cmd, top, params);
     Some(0)
 }
 
-/// A reply of 580 GSP-RM (cached or fresh, cache entries keep the 580 answer) to a control whose
-/// answer 620 GSP-RM computes differently, rewritten for a caller that negotiated R620 or later.
-/// Only `0x9096_0106` (`r620_translate::zbc_table_size_reply_r620`, stock divergence SD-127); a failed control is
-/// left alone. The version is the issuing file's explicit negotiation (`file_owner` first, then a registered
-/// target `owner`), never the driver's advertised one, so an unnegotiated caller keeps the 580 answer.
+/// Apply the issuing file's negotiated view to successful cached or fresh R580
+/// GSP replies. Keep the cache independent of the caller. AD102 class lists use
+/// the R580 CPU exclusions. R620 ZBC table sizes follow SD-127.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn r620_reply_on_580(
+fn finish_reply_on_580(
     node: &Node,
     file_owner: u64,
     owner: u64,
@@ -5505,11 +5501,18 @@ fn r620_reply_on_580(
     top: &[u8],
     params: &mut [u8],
 ) {
+    // Both cached and fresh V2 replies arrive here after the raw cache update.
+    if class == 0x80 && cmd == 0x0080_0292 && rd(top, 28) == 0 {
+        if project_580_classes(g, node, file_owner, owner, top) {
+            project_ad102_class_list(g, params);
+        }
+        return;
+    }
     let r620_caller = || node.userspace_from_r620_for(file_owner, owner);
     rewrite_r620_reply_on_580(r620_caller, g.gmc(), class, cmd, top, params);
 }
 
-/// [`r620_reply_on_580`] with the caller's version asked only for a control it rewrites.
+/// [`finish_reply_on_580`] with the caller's version asked only for a control it rewrites.
 fn rewrite_r620_reply_on_580(
     r620_caller: impl FnOnce() -> bool,
     gmc: bool,
@@ -5913,15 +5916,13 @@ fn bif_get_data_r620_on_580(userspace_major: impl FnOnce() -> Option<u32>, param
 #[inline(never)]
 fn class_list_v1_gsp(
     g: &mut Ga10xGpu,
-    client: u32,
-    object: u32,
     top: &mut [u8],
     params: &mut [u8],
     nested: &mut [u8],
     project_classes: bool,
 ) -> Option<i32> {
     let v2 = scratch(804);
-    let r = class_list_v2(g, client, object, v2);
+    let r = class_list_v2(g, rd(top, 0), rd(top, 4), v2);
     if r != Ok(0) {
         return None;
     }
