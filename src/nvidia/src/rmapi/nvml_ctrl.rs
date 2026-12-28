@@ -1256,13 +1256,10 @@ pub fn with_factory_oc(
 }
 
 fn prom_pstate50_clock(rd: &mut impl FnMut(u64) -> u32, at: u32) -> [u16; 3] {
-    let nominal = prom_u16(rd, at) & 0x3fff;
+    let nominal = prom_u16(rd, at);
     let range = prom_u32(rd, at + 2);
-    [
-        (range & 0x3fff) as u16,
-        ((range >> 14) & 0x3fff) as u16,
-        nominal,
-    ]
+    let clocks = crate::gpu::gp100_perf_tables::ClockBounds::from_pstate_words(nominal, range);
+    [clocks.min_mhz, clocks.max_mhz, clocks.nominal_mhz]
 }
 
 /// Reads per-board `(base_gpc_khz, boost_gpc_khz, p0_mclk_khz)` from PROM VBIOS tables

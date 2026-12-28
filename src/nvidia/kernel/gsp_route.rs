@@ -3966,7 +3966,7 @@ pub(crate) fn pre_for_file(
     // into GSP-RM (which would panic GSP RISC-V); translate through their inline V2 counterparts.
     if m.is_device()
         && params.len() == 16
-        && matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701 | 0x0080_1b01)
+        && matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701 | nv_rs_core::rmapi::gpu::CMD_MSENC_GET_CAPS)
     {
         return dev_get_caps_v1_gsp(g, client, object, cmd, top, params, nested);
     }
@@ -4474,7 +4474,7 @@ pub(crate) fn pre_for_file(
                 return Some(0);
             }
         }
-        // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 B: ceEngineType at +0, capsTbl[4] at +4):
+        // NV2080_CTRL_CMD_CE_GET_CAPS_V2 (0x20802a03, 8 B: ceEngineType at +0, capsTbl[2] at +4):
         // GSP-RM serves CE_GET_ALL_CAPS (0x20802a0a, 136 B); translate through it + objs::kernel_view
         // so exposed CEs report exact 580.178.04 `subdeviceCtrlCmdCeGetCapsV2_IMPL` caps.
         0x2080_2a03 if m.class == 0x2080 && params.len() >= 6 => {
@@ -5777,9 +5777,8 @@ fn userd_location_r620_on_580(
 }
 
 /// Translates `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (`0x2080_2a03`, 8 B: `ceEngineType` at `+0`,
-/// `capsTbl[4]` at `+4`) via GSP-RM `0x2080_2a0a` (`CE_GET_ALL_CAPS`, 136 B) + `objs::kernel_view`.
-/// Verified against 580.178.04 `_nv057482rm`/`_nv057483rm`: COPY0..COPY9 (`9..19`) check the
-/// `present` bitmask at `+0x80`; absent or out-of-range engines zero `capsTbl` and return `ST_NOT_SUPPORTED`.
+/// `capsTbl[2]` at `+4`) via GSP-RM `0x2080_2a0a` (`CE_GET_ALL_CAPS`, 136 B) + `objs::kernel_view`.
+/// R580 accepts both names for a copy engine and preserves the trailing padding.
 #[inline(never)]
 fn ce_get_caps_v2_gsp(
     g: &mut Ga10xGpu,
@@ -5789,38 +5788,37 @@ fn ce_get_caps_v2_gsp(
     params: &mut [u8],
 ) -> Option<i32> {
     let eng = rd(params, 0);
-    let caps_end = params.len().min(8);
-    if !(9..19).contains(&eng) {
-        for b in &mut params[4..caps_end] {
-            unsafe { core::ptr::write_volatile(b, 0) };
+    let gmc = g.gmc();
+    let supported = if gmc {
+        (9..19).contains(&eng)
+    } else {
+        nv_rs_core::rmapi::gpu::ce_caps_v2_index(eng).is_some()
+    };
+    let st = if supported {
+        let all = scratch(0x88);
+        if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_2a0a, all) {
+            let r = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_2a0a, all));
+            if r != Ok(0) {
+                wr(top, 28, status(r));
+                return Some(0);
+            }
+            objs::kernel_view(g, 0x2080_2a0a, all);
+            g.rm_ctrl_cache
+                .note_answer(0x2080, 0x2080_2a0a, None, 0, Some(all));
         }
-        wr(top, 28, ST_NOT_SUPPORTED);
+        nv_rs_core::rmapi::gpu::ce_caps_v2(all, params).0
+    } else {
+        ST_NOT_SUPPORTED
+    };
+    if gmc {
+        // Preserve the existing GMC padding and refusal behavior.
+        let start = if st == 0 { 6 } else { 4 };
+        let end = params.len().min(8);
+        nv_rs_core::le::idx::zero(&mut params[start..end]);
+    }
+    if st != 0 {
+        wr(top, 28, st);
         return Some(0);
-    }
-    let idx = (eng - 9) as usize;
-    let all = scratch(0x88);
-    if !g.rm_ctrl_cache.try_get(0x2080, 0x2080_2a0a, all) {
-        let r = require_copyback(g.rm_control_with_copyback(client, object, 0x2080_2a0a, all));
-        if r != Ok(0) {
-            wr(top, 28, status(r));
-            return Some(0);
-        }
-        objs::kernel_view(g, 0x2080_2a0a, all);
-        g.rm_ctrl_cache
-            .note_answer(0x2080, 0x2080_2a0a, None, 0, Some(all));
-    }
-    let present = u64::from(rd(all, 0x80)) | (u64::from(rd(all, 0x84)) << 32);
-    if present & (1u64 << idx) == 0 {
-        for b in &mut params[4..caps_end] {
-            unsafe { core::ptr::write_volatile(b, 0) };
-        }
-        wr(top, 28, ST_NOT_SUPPORTED);
-        return Some(0);
-    }
-    params[4] = all[2 * idx];
-    params[5] = all[2 * idx + 1];
-    for b in &mut params[6..caps_end] {
-        unsafe { core::ptr::write_volatile(b, 0) };
     }
     wr(top, 28, 0);
     trace(
@@ -6002,7 +6000,7 @@ fn patch_device_caps_gsp(v2_cmd: u32, caps: &mut [u8]) {
     }
 }
 
-/// Translates v1 `NV0080_CTRL_CMD_{GR,FB,FIFO,HOST}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
+/// Translates v1 `NV0080_CTRL_CMD_{GR,FB,FIFO,MSENC}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
 /// `0x0080_1701`, `0x0080_1b01`, 16 B + nested `u8[capsTblSize]`) through their inline GSP-RM
 /// V2 counterparts (`0x0080_1109` 48 B, `0x0080_1307` 3 B, `0x0080_1713` 2 B, `0x0080_1b02` 12 B).
 #[inline(never)]
@@ -6015,23 +6013,41 @@ fn dev_get_caps_v1_gsp(
     params: &[u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    use nv_rs_core::rmapi::gpu::{msenc_caps_v1_table, CMD_MSENC_GET_CAPS, MSENC_CAPS_TBL_SIZE};
+
+    let msenc_580 = cmd == CMD_MSENC_GET_CAPS && !g.gmc()
+        && nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::R580;
     let (v2_cmd, v2_len, tbl_len) = match cmd {
         0x0080_1102 => (0x0080_1109u32, 48usize, 23usize),
         0x0080_1301 => (0x0080_1307u32, 3usize, 3usize),
         0x0080_1701 => (0x0080_1713u32, 2usize, 2usize),
-        0x0080_1b01 => (0x0080_1b02u32, 12usize, 8usize),
+        CMD_MSENC_GET_CAPS => (
+            nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_GR1B_1B02,
+            12usize,
+            if msenc_580 { MSENC_CAPS_TBL_SIZE } else { 8 },
+        ),
         _ => return None,
     };
     let req_len = rd(params, 0) as usize;
-    let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-    // The stock v1 converters (`ctrlparamAcquire` / `legacy_caps_table`) require the exact
-    // caps table size for GR (23), FB (3) and FIFO (2) GET_CAPS before touching the pointer.
-    let exact_table = matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701) && req_len != tbl_len;
-    if ptr == 0 || req_len == 0 || nested.len() < req_len || exact_table {
-        wr(top, 28, ST_INVALID_ARGUMENT);
-        return Some(0);
-    }
     let v2 = scratch(v2_len);
+    if msenc_580 {
+        // CONVERT_TO_V2_EX copies the five input bytes and sets instanceId (+8) to zero.
+        // scratch() has already cleared the entire V2 request.
+        match msenc_caps_v1_table(params, nested) {
+            Ok(table) => fw::copy(&mut v2[..tbl_len], table),
+            Err(st) => {
+                wr(top, 28, st.0);
+                return Some(0);
+            }
+        }
+    } else {
+        let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
+        let exact_table = cmd != CMD_MSENC_GET_CAPS && req_len != tbl_len;
+        if ptr == 0 || req_len == 0 || nested.len() < req_len || exact_table {
+            wr(top, 28, ST_INVALID_ARGUMENT);
+            return Some(0);
+        }
+    }
     finish_dev_caps_v1(g, (client, object), cmd, v2_cmd, top, v2, &mut nested[..req_len], tbl_len)
 }
 
@@ -6305,7 +6321,9 @@ fn get_pid_info(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
 /// Mirror the same S24.8 limit as polling, without rounding it down to whole degrees.
 fn mirror_thermal_event(params: &[u8], sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
     use nv_rs_core::gpu::hwmon_telemetry as ht;
-    if params.len() < ht::LEN_THERMAL_EVENT_TEMP {
+    // Polling leaves applyOffset (+8) clear. R580 echoes that selector in
+    // the reply. NVML's adjusted limits must not replace the polled limits.
+    if params.len() < ht::LEN_THERMAL_EVENT_TEMP || params[8] != 0 {
         return;
     }
     let Some(mc) = ht::decode_thermal_event_temp(params) else {
@@ -6615,19 +6633,17 @@ fn static_bar1(g: &Ga10xGpu) -> bool {
 
 /// What stock's BAR1 VA heap would report for a GA10x GPU: with a static BAR1 ([`static_bar1`]) the aperture less
 /// the `fb_in_use` bytes of video memory (`gpu::static_bar1_stats`; `None` where the caller has no such number);
-/// otherwise `gpu::bar1_stats`: on the 580 Turing path (`turing_580_total` and non-GMC) the stock aperture-based
-/// value; with an active dynamic BAR1 window, the aperture less what that window has mapped (stock divergence
-/// SD-161: the 1:1 static prefix below the window is not counted). `None` without any of them, where GSP-RM's own
-/// `FB_GET_INFO` answer stands and RUSD's `bar1MemoryInfo` is not written.
+/// otherwise `gpu::bar1_stats` accounts for reservations and fragmentation in the active dynamic window,
+/// excluding the permanent 1:1 prefix (stock divergence SD-161). Without a window, R580 Turing keeps its idle
+/// aperture figures. Elsewhere `None` leaves GSP-RM's `FB_GET_INFO` answer and RUSD's `bar1MemoryInfo` alone.
 fn bar1_stats(g: &Ga10xGpu, fb_in_use: Option<u64>) -> Option<nv_rs_core::rmapi::gpu::Bar1Stats> {
     use nv_rs_core::rmapi::gpu::{bar1_stats as stats, static_bar1_stats};
     if static_bar1(g) {
         return fb_in_use.map(|used| static_bar1_stats(g.mem.bar1_size, g.mem.bar1_mapped, used));
     }
-    if g.mem.turing_580_total && !g.gmc() {
-        return Some(stats(g.mem.bar1_size, 0, 0));
-    }
-    let (free, max_contig) = g.dyn_bar1.stats()?;
+    let Some((free, max_contig)) = g.dyn_bar1.stats() else {
+        return (g.mem.turing_580_total && !g.gmc()).then(|| stats(g.mem.bar1_size, 0, 0));
+    };
     let window = g.dyn_bar1.va_end().saturating_sub(g.dyn_bar1.va_start());
     Some(stats(
         g.mem.bar1_size,
@@ -16270,6 +16286,27 @@ mod tests {
     }
 
     #[test]
+    fn mirrored_thermal_events_exclude_offset_adjusted_limits() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        // AD102 R580 NVML asks for both forms of the slowdown threshold.
+        // Its adjusted shutdown reply likewise must not replace the polled limit.
+        for (event, raw, offset, expected) in [
+            (0x0d, 99 << 8, 0, (ht::VALID_TEMP_MAX, 99_000, 0)),
+            (0x0d, 112 << 8, 1, (0, 0, 0)),
+            (0x16, 117 << 8, 1, (0, 0, 0)),
+        ] {
+            let mut reply = [0u8; ht::LEN_THERMAL_EVENT_TEMP];
+            reply[0] = event;
+            wr(&mut reply, 4, raw);
+            reply[8] = offset;
+            let mut sample = ht::HwmonSample::default();
+            mirror_thermal_event(&reply, &mut sample);
+            let measured = (sample.valid_mask, sample.temp_max_mc, sample.temp_crit_mc);
+            assert_eq!(measured, expected);
+        }
+    }
+
+    #[test]
     fn mirrored_thermal_events_keep_millidegrees_and_validate_limits() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let mirror = |event, raw, len| {
@@ -16551,40 +16588,56 @@ mod tests {
         });
     }
 
-    #[test]
-    fn fb_info_v2_turing_580_bar1_avail_matches_stock_not_dynamic_window() {
+    /// A GSP-RM reply showing the full 256 MiB aperture as available.
+    fn bar1_info_v2_reply() -> [u8; 4 + 3 * 8] {
         let mut params = [0u8; 4 + 3 * 8];
         wr(&mut params, 0, 3);
-        wr(&mut params, 4, 0x05);
-        wr(&mut params, 12, 0x1d);
-        wr(&mut params, 20, 0x1f);
-        // A GSP-RM reply reporting the full aperture as available, as nvidia-smi's query does.
-        wr(&mut params, 8, 262_144);
-        wr(&mut params, 16, 262_144);
-        wr(&mut params, 24, 262_144);
-        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-            gsp.gmc = false;
-            ga10x::with_test_control_gpu(1, gsp, || {
-                let g = ga10x::get(1).expect("test gpu");
-                g.mem.turing_580_total = true;
-                g.mem.bar1_size = 256u64 << 20;
-                // An active dynamic BAR1 window on the 256 MiB aperture: its own free
-                // range is 106,432 KiB, which must not replace the stock BAR1 availability.
-                g.dyn_bar1
-                    .init_range(1, 1, 0x0980_0000, 256u64 << 20, true)
-                    .expect("dynamic BAR1 active");
-                assert_eq!(
-                    g.dyn_bar1.stats().map(|(avail, _)| avail >> 10),
-                    Some(106_432)
-                );
-                let mut node = Node::new();
-                patch_fb_info_v2_heap(g, &mut node, 1, &mut params).expect("patch");
-                assert_eq!(rd(&params, 8), 262_144); // BAR1_SIZE unchanged
-                assert_eq!(rd(&params, 16), 259_456); // BAR1_AVAIL_SIZE, stock exact
-                assert_eq!(rd(&params, 24), 259_392); // BAR1_MAX_CONTIGUOUS_AVAIL, stock exact
-            })
+        for (i, idx) in [0x05, 0x1d, 0x1f].into_iter().enumerate() {
+            wr(&mut params, 4 + i * 8, idx);
+            wr(&mut params, 8 + i * 8, 262_144);
+        }
+        params
+    }
+
+    #[test]
+    fn turing_580_bar1_tracks_live_reservations_and_fragmentation() {
+        use rusd::ShadowIo;
+        let mut buf = std::vec![0u64; 0x1000 / 8];
+        with_rusd_test_gpu(&mut buf, |g, node| {
+            g.mem.turing_580_total = true;
+            let mut check = |g: &Ga10xGpu, avail: u32, largest: u32| {
+                rusd_write_bar1(g);
+                let mut params = bar1_info_v2_reply();
+                patch_fb_info_v2_heap(g, node, 1, &mut params).expect("patch");
+                assert_eq!([8, 16, 24].map(|at| rd(&params, at)), [262_144, avail, largest]);
+                let info = RusdPages::of(g).unwrap().load(rusd::BAR1_MEMORY_INFO + 8);
+                assert_eq!(info, 262_144 | (u64::from(avail) << 32));
+            };
+            // The 152 MiB prefix is permanent. Use only changes within the window.
+            assert_eq!(g.dyn_bar1.stats().map(|(free, _)| free >> 10), Some(106_432));
+            check(g, 259_456, 259_392);
+            let first = reserve_dyn_bar1(g, 0x1000_0000, 2 << 20);
+            let second = reserve_dyn_bar1(g, 0x1100_0000, 4 << 20);
+            check(g, 259_456 - 6144, 259_392 - 6144);
+
+            // Pending unmaps still occupy VA. Only retirement returns the first 2 MiB,
+            // leaving a hole outside the largest block until the second span is released.
+            let mut ops = nv_rs_core::rmapi::slab::DynVec::new();
+            assert_eq!(g.dyn_bar1.alloc.begin_unmap(first, &mut ops), Ok(true));
+            check(g, 259_456 - 6144, 259_392 - 6144);
+            g.dyn_bar1.alloc.finish_unmap_va(ops.as_slice());
+            check(g, 259_456 - 4096, 259_392 - 6144);
+            assert_eq!(g.dyn_bar1.alloc.begin_unmap(second, &mut ops), Ok(true));
+            g.dyn_bar1.alloc.finish_unmap_va(ops.as_slice());
+            ops.clear_and_free();
+            check(g, 259_456, 259_392);
+
+            // Without a working window only R580 Turing keeps the aperture fallback.
+            g.dyn_bar1.clear_and_free();
+            check(g, 259_456, 259_392);
+            g.mem.turing_580_total = false;
+            assert!(bar1_stats(g, None).is_none());
         });
-        let _ = result;
     }
 
     /// A GA10x GPU on the 580 route with a 256 MiB BAR1 whose dynamic window starts above a 152 MiB static prefix,
@@ -16656,15 +16709,16 @@ mod tests {
     }
 
     /// Maps `bytes` of VRAM through the GPU's dynamic window (VA only, as the PTE writes have no hardware here).
-    fn reserve_dyn_bar1(g: &mut Ga10xGpu, vram: u64, bytes: u64) {
+    fn reserve_dyn_bar1(g: &mut Ga10xGpu, vram: u64, bytes: u64) -> u64 {
         let mut chunks = nv_rs_core::rmapi::slab::DynVec::new();
         let mut spans = nv_rs_core::rmapi::slab::DynVec::new();
-        g.dyn_bar1
+        let cookie = g.dyn_bar1
             .alloc
             .reserve(&[(vram, bytes)], false, false, &mut chunks, &mut spans)
             .expect("window space");
         chunks.clear_and_free();
         spans.clear_and_free();
+        cookie
     }
 
     fn video_object(handle: u32, offset: u64, bytes: u64) -> nv_rs_core::rmapi::memory::Object {
@@ -16691,14 +16745,7 @@ mod tests {
     #[test]
     fn fb_info_v2_ga10x_bar1_avail_is_stock_less_the_mapped_window() {
         with_dyn_bar1_test_gpu(|g, node| {
-            let mut params = [0u8; 4 + 3 * 8];
-            wr(&mut params, 0, 3);
-            wr(&mut params, 4, 0x05);
-            wr(&mut params, 12, 0x1d);
-            wr(&mut params, 20, 0x1f);
-            for at in [8, 16, 24] {
-                wr(&mut params, at, 262_144);
-            }
+            let mut params = bar1_info_v2_reply();
             patch_fb_info_v2_heap(g, node, 1, &mut params).expect("patch");
             assert_eq!(rd(&params, 8), 262_144); // BAR1_SIZE: GSP-RM's
             assert_eq!(rd(&params, 16), 259_456);
@@ -26371,6 +26418,60 @@ mod tests {
     }
 
     #[test]
+    fn ce_caps_v2_r580_aliases_keep_the_aggregate_word_and_padding() {
+        // R580 stock TU102 and AD102 CE_GET_ALL_CAPS words. Supply an already
+        // shaped aggregate to isolate the per-engine query from CE assignment.
+        let tu102 = [0x03e3u16, 0x03e3, 0x03e4, 0x03ea, 0x03f2];
+        let ad102 = [0x03e3u16, 0x03e3, 0x03e2, 0x03e2];
+        for (gmc, words) in [(false, &tu102[..]), (false, &ad102[..]), (true, &ad102[..])] {
+            let mut all = [0u8; 0x88];
+            for (i, word) in words.iter().enumerate() {
+                all[2 * i..2 * i + 2].copy_from_slice(&word.to_le_bytes());
+            }
+            wr(&mut all, 0x80, (1 << words.len()) - 1);
+            let reply = control_reply(0x2080_2a0a, 0, &all);
+            let replies = [(fw::function::GSP_RM_CONTROL, reply.as_slice())];
+            // The mock queue speaks R580. Start the GMC case with a cache hit.
+            let queued = if gmc { &replies[..0] } else { &replies[..] };
+            crate::ga10x_gsp::with_test_rm_replies(queued, |gsp| {
+                let gpu = 0x0007_2a03;
+                gsp.gmc = gmc;
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    if gmc {
+                        g.rm_ctrl_cache.note_answer(0x2080, 0x2080_2a0a, None, 0, Some(&mut all));
+                    }
+                    let mut query = |engine| {
+                        let mut top = [0u8; 32];
+                        let mut params = [0, 0, 0, 0, 0xef, 0xbe, 0xa5, 0x5a];
+                        wr(&mut params, 0, engine);
+                        let rc = ce_get_caps_v2_gsp(g, 1, 2, &mut top, &mut params);
+                        assert_eq!(rc, Some(0));
+                        assert_eq!(rd(&params, 0), engine);
+                        (rd(&top, 28), rd(&params, 4))
+                    };
+                    // A non-copy type is refused even if that number could
+                    // otherwise index a word in the aggregate.
+                    let pad = if gmc { 0 } else { 0x5aa5_0000 };
+                    let refused = (ST_NOT_SUPPORTED, if gmc { 0 } else { 0x5aa5_beef });
+                    assert_eq!(query(0x13), refused);
+                    for (i, &word) in words.iter().enumerate() {
+                        let expected = (0, u32::from(word) | pad);
+                        let alias = if gmc { refused } else { expected };
+                        assert_eq!(query(0x40 + i as u32), alias);
+                        assert_eq!(query(9 + i as u32), expected);
+                    }
+                    // Absent in the supplied report, with either name.
+                    for engine in [9 + words.len() as u32, 0x40 + words.len() as u32] {
+                        assert_eq!(query(engine), refused);
+                    }
+                });
+                assert_eq!(gsp.test_cmdq_writes(), u32::from(!gmc));
+            });
+        }
+    }
+
+    #[test]
     fn gsp_not_supported_for_a_ce_pce_mask_is_final() {
         // stock returns GSP-RM's NOT_SUPPORTED for an unexposed copy engine; no GV100 table answer
         assert!(gsp_not_supported_is_final(0x2080, 0x2080_2a02));
@@ -28734,6 +28835,46 @@ mod tests {
             assert_eq!(rd(&top, 28), 0, "{cmd:#x} canonical size status");
             assert_eq!(&nested[..], expected, "{cmd:#x} caps table");
         }
+    }
+
+    #[test]
+    fn msenc_caps_v1_checks_size_before_posting_and_passes_five_bytes_to_v2() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        const CMD: u32 = 0x0080_1b01;
+        const V2: u32 = 0x0080_1b02;
+        let reply = gsp_control_reply(V2, &[0, 1, 0, 1, 1, 0xcc, 0xcc, 0xcc, 0, 0, 0, 0]);
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &reply)], |gsp| {
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).unwrap();
+                let mut top = [0u8; 32];
+                wr(&mut top, 8, CMD);
+                wr(&mut top, 24, 16);
+                for (size, ptr, status) in [
+                    (0, 0, 0x1f), (1, 0x1000, 0x1f), (4, 0x1000, 0x1f), (5, 0, 0x1f),
+                    (6, 0, 0x5b), (8, 0x1000, 0x5b), (65, 0x1000, 0x5b), (5, 0x1000, 0),
+                ] {
+                    let mut params = [0u8; 16];
+                    wr(&mut params, 0, size);
+                    wr(&mut params, 8, ptr);
+                    let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+                    assert_eq!(len, if ptr != 0 && size <= 5 { size as usize } else { 0 });
+                    let mut nested = std::vec![0xa5u8; len];
+                    let result = dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested);
+                    assert_eq!((result, rd(&top, 28)), (Some(0), status), "size {size}, ptr {ptr}");
+                    if status == 0 {
+                        assert_eq!(nested, [0, 1, 0, 1, 1]);
+                    } else {
+                        assert_eq!(nested, std::vec![0xa5u8; len]);
+                    }
+                }
+            });
+            // Only the last request reached GSP-RM. The converter supplied instance zero.
+            assert_eq!(gsp.test_cmdq_writes(), 1);
+            let sent = gsp.test_cmdq_payload(0, H + 12);
+            assert_eq!((rd(&sent, 8), rd(&sent, 16)), (V2, 12));
+            assert_eq!(&sent[H..H + 5], &[0xa5; 5]);
+            assert_eq!(rd(&sent, H + 8), 0);
+        });
     }
 
     /// The kernel side's FB and FIFO caps (`memmgrGetDeviceCaps`, `kfifoGetDeviceCaps_IMPL`) replace GSP-RM's
