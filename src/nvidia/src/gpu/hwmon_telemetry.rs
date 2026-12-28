@@ -314,15 +314,16 @@ fn valid_therm_ch(ch: u8, mask: u32) -> Option<u8> {
 fn find_therm_ch_by_type(
     buf: &[u8],
     mask: u32,
-    ch_type: u8,
     skip_a: Option<u8>,
     skip_b: Option<u8>,
+    accepts: impl Fn(Option<u8>) -> bool,
 ) -> Option<u8> {
     let mut i = 0u8;
     while i < 32 {
         if (mask & (1u32 << i)) != 0 && Some(i) != skip_a && Some(i) != skip_b {
             let off = THERM_INFO_CHANNELS_OFF + usize::from(i) * THERM_INFO_CHANNEL_STRIDE;
-            if off + 2 <= buf.len() && buf[off] != 0 && buf[off + 1] == ch_type {
+            let kind = (off + 2 <= buf.len() && buf[off] != 0).then(|| buf[off + 1]);
+            if accepts(kind) {
                 return Some(i);
             }
         }
@@ -333,7 +334,7 @@ fn find_therm_ch_by_type(
 
 /// Parses GPU edge, GPU hotspot, and VRAM junction channel indices from a `0x2080_853a` reply.
 ///
-/// Reads `priChIdx[]` at `+0x24` (`GPU_AVG`), `+0x25` (`GPU_MAX`), and `+0x27` (`MEMORY`),
+/// Reads `priChIdx[]` at `+0x24` (`GPU_AVG`), `+0x25` (`GPU_MAX`), `+0x26` (`BOARD`) and `+0x27` (`MEMORY`),
 /// falling back to the per-channel table at `+0x30 + i * 0x2c` when a primary index is
 /// absent (`0xff`). `gpu_hotspot` is populated only when distinct from `gpu_edge`, and
 /// `vram_junc` is populated only when distinct from both GPU channels.
@@ -344,20 +345,28 @@ pub fn parse_thermal_channels(buf: &[u8]) -> ThermalChannelMap {
     let mask = rd32(buf, 0x04).unwrap_or(0);
     let pri_avg = valid_therm_ch(buf[0x24], mask);
     let pri_max = valid_therm_ch(buf[0x25], mask);
+    let pri_board = valid_therm_ch(buf[0x26], mask);
     let pri_mem = valid_therm_ch(buf[0x27], mask);
+    let find = |kind, a, b| find_therm_ch_by_type(buf, mask, a, b, |ty| ty == Some(kind));
 
     let gpu_edge = pri_avg
         .or(pri_max)
-        .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_GPU_AVG, None, None))
-        .or_else(|| (mask != 0).then(|| mask.trailing_zeros() as u8));
+        .or_else(|| find(THERM_CH_TYPE_GPU_AVG, None, None))
+        .or_else(|| {
+            // Keep the lowest-bit fallback for unlabelled sensors, but never
+            // present a known board or memory temperature as the GPU edge.
+            find_therm_ch_by_type(buf, mask, pri_board, pri_mem, |ty| {
+                matches!(ty, None | Some(THERM_CH_TYPE_GPU_MAX))
+            })
+        });
 
     let gpu_hotspot = pri_max
         .filter(|&c| Some(c) != gpu_edge)
-        .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_GPU_MAX, gpu_edge, None));
+        .or_else(|| find(THERM_CH_TYPE_GPU_MAX, gpu_edge, None));
 
     let vram_junc = pri_mem
         .filter(|&c| Some(c) != gpu_edge && Some(c) != gpu_hotspot)
-        .or_else(|| find_therm_ch_by_type(buf, mask, THERM_CH_TYPE_MEMORY, gpu_edge, gpu_hotspot));
+        .or_else(|| find(THERM_CH_TYPE_MEMORY, gpu_edge, gpu_hotspot));
 
     ThermalChannelMap {
         gpu_edge,
@@ -1837,6 +1846,56 @@ mod tests {
         let p15 = HwmonSample::default().with_pstate(15);
         assert_eq!(p15.valid_mask, VALID_PSTATE);
         assert_eq!(p15.pstate, 15);
+    }
+
+    #[test]
+    fn thermal_edge_fallback_never_relabels_memory_or_board_sensors() {
+        use crate::rmapi::nvml_ctrl::{thermal_channel_info_with_tables, VbiosThermalChannel};
+
+        let mut channels = VbiosThermalChannel::EMPTY;
+        channels.channel_mask = 1 << 9;
+        channels.pri_ch_idx[3] = 9;
+        channels.entries[9].ch_type = 1;
+        channels.entries[9].rel_loc = THERM_CH_TYPE_MEMORY;
+        let mut info = [0u8; LEN_THERMAL_CHANNEL_GET_INFO];
+        assert_eq!(
+            thermal_channel_info_with_tables(Some(&channels), None, None, &mut info),
+            nv_rs_abi::NvStatus::OK
+        );
+        let mut status = [0u8; LEN_THERMAL_CHANNEL_GET_STATUS];
+        assert!(encode_thermal_channel_status_req(&mut status, 9));
+        wr32(&mut status, 0x28 + 9 * 0x38 + 4, 86 << 8);
+
+        // Identify memory from the primary index alone, then from its descriptor alone.
+        for primary_only in [true, false] {
+            let map = if primary_only {
+                parse_thermal_channels(&info[..0x28])
+            } else {
+                info[0x27] = 0xff;
+                parse_thermal_channels(&info)
+            };
+            assert_eq!(map.gpu_edge, None);
+            assert_eq!(map.vram_junc, Some(9));
+            assert_eq!(map.poll_mask(), 1 << 9);
+            let mut sample = HwmonSample::default();
+            assert!(mirror_control_reply_with_channels(
+                CMD_THERMAL_CHANNEL_GET_STATUS,
+                &status,
+                map,
+                None,
+                &mut sample,
+            ));
+            assert_eq!(sample.valid_mask, VALID_TEMP_MEM);
+            assert_eq!(sample.temp_mem_mc, 86_000);
+        }
+
+        // An explicitly identified board channel cannot be the GPU fallback either.
+        info[0x26] = 2;
+        wr32(&mut info, 4, 1 << 2);
+        assert!(parse_thermal_channels(&info).is_empty());
+        // Keep the mask-only fallback for a different, unlabelled channel.
+        wr32(&mut info, 4, (1 << 2) | (1 << 4));
+        assert_eq!(parse_thermal_channel_info(&info), Some(4));
     }
 
     #[test]
