@@ -530,6 +530,44 @@ impl Gp10xTelemetryTable {
         None
     }
 
+    /// Acquire exclusive writer ownership of `slot` only while it still belongs to `gpu_id`.
+    /// Serializes all publishers against `clear()` and slot reclaim via the odd bit of `slot_gen`:
+    /// a stale writer paused across `clear(A)` + reclaim by B observes `slot.gpu_id != gpu_id`
+    /// after acquiring the write bit and aborts without touching B's fields.
+    fn with_locked_slot(
+        slot: &Gp10xTelemetrySlot,
+        gpu_id: u32,
+        write: impl FnOnce(&Gp10xTelemetrySlot),
+    ) -> bool {
+        let locked_gen = loop {
+            let g = slot.slot_gen.load(Ordering::Acquire);
+            if (g & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            if slot.gpu_id.load(Ordering::Acquire) != gpu_id {
+                return false;
+            }
+            if slot
+                .slot_gen
+                .compare_exchange_weak(g, g.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break g.wrapping_add(1);
+            }
+        };
+        if slot.gpu_id.load(Ordering::Acquire) != gpu_id {
+            slot.slot_gen
+                .store(locked_gen.wrapping_add(1), Ordering::Release);
+            return false;
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        write(slot);
+        slot.slot_gen
+            .store(locked_gen.wrapping_add(1), Ordering::Release);
+        true
+    }
+
     pub fn publish_vid_calibration(
         &self,
         gpu_id: u32,
@@ -551,17 +589,18 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
         };
-        // Odd `vid_seq` brackets the calibration update so concurrent readers reject
-        // torn base/scale pairs even when `period` is unchanged across publications.
-        let seq = slot.vid_seq.load(Ordering::Relaxed);
-        slot.vid_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        slot.vid_period.store(period, Ordering::Relaxed);
-        slot.vid_base_uv.store(base_uv, Ordering::Relaxed);
-        between(slot);
-        slot.vid_scale_uv.store(scale_uv, Ordering::Relaxed);
-        slot.vid_seq.store(seq.wrapping_add(2), Ordering::Release);
-        true
+        Self::with_locked_slot(slot, gpu_id, |slot| {
+            // Odd `vid_seq` brackets the calibration update so concurrent readers reject
+            // torn base/scale pairs even when `period` is unchanged across publications.
+            let seq = slot.vid_seq.load(Ordering::Relaxed);
+            slot.vid_seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            slot.vid_period.store(period, Ordering::Relaxed);
+            slot.vid_base_uv.store(base_uv, Ordering::Relaxed);
+            between(slot);
+            slot.vid_scale_uv.store(scale_uv, Ordering::Relaxed);
+            slot.vid_seq.store(seq.wrapping_add(2), Ordering::Release);
+        })
     }
 
     fn read_vid(slot: &Gp10xTelemetrySlot) -> (u32, u32, u32) {
@@ -593,9 +632,10 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
         };
-        Self::commit_power(slot, power_mw, now_ns, |_| {});
-        Self::store_rail(slot, volt_uv, power_cap_mw);
-        true
+        Self::with_locked_slot(slot, gpu_id, |slot| {
+            Self::commit_power(slot, power_mw, now_ns, |_| {});
+            Self::store_rail(slot, volt_uv, power_cap_mw);
+        })
     }
 
     /// Clock/voltage publication after a transition. The board-power sample was
@@ -604,8 +644,9 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
         };
-        Self::store_rail(slot, volt_uv, power_cap_mw);
-        true
+        Self::with_locked_slot(slot, gpu_id, |slot| {
+            Self::store_rail(slot, volt_uv, power_cap_mw);
+        })
     }
 
     /// Host model of a publication whose stores are split around `between`.
@@ -622,11 +663,33 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
         };
-        Self::commit_power(slot, power_mw, now_ns, |gap| {
-            between(Self::read_power(gap, now_ns));
-        });
-        Self::store_rail(slot, volt_uv, power_cap_mw);
-        true
+        Self::with_locked_slot(slot, gpu_id, |slot| {
+            Self::commit_power(slot, power_mw, now_ns, |gap| {
+                between(Self::read_power(gap, now_ns));
+            });
+            Self::store_rail(slot, volt_uv, power_cap_mw);
+        })
+    }
+
+    /// Host model of a writer paused between slot lookup and lock acquisition.
+    #[cfg(test)]
+    fn publish_power_volt_after_lookup(
+        &self,
+        gpu_id: u32,
+        volt_uv: u32,
+        power_mw: u32,
+        power_cap_mw: u32,
+        now_ns: u64,
+        after_lookup: impl FnOnce(),
+    ) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        after_lookup();
+        Self::with_locked_slot(slot, gpu_id, |slot| {
+            Self::commit_power(slot, power_mw, now_ns, |_| {});
+            Self::store_rail(slot, volt_uv, power_cap_mw);
+        })
     }
 
     /// Updates rail voltage and records whether Boost 3.0 has been activated for this session.
@@ -681,18 +744,16 @@ impl Gp10xTelemetryTable {
         let Some(slot) = self.find(gpu_id) else {
             return;
         };
-        let prev_gen = slot.slot_gen.fetch_add(1, Ordering::AcqRel);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        slot.vid_period.store(0, Ordering::Release);
-        slot.vid_base_uv.store(0, Ordering::Relaxed);
-        slot.vid_scale_uv.store(0, Ordering::Relaxed);
-        slot.power_mw.store(0, Ordering::Relaxed);
-        slot.power_ns.store(0, Ordering::Relaxed);
-        slot.volt_uv.store(0, Ordering::Relaxed);
-        slot.boost3_active.store(false, Ordering::Release);
-        slot.gpu_id.store(u32::MAX, Ordering::Release);
-        slot.slot_gen
-            .store(prev_gen.wrapping_add(2), Ordering::Release);
+        let _ = Self::with_locked_slot(slot, gpu_id, |slot| {
+            slot.vid_period.store(0, Ordering::Release);
+            slot.vid_base_uv.store(0, Ordering::Relaxed);
+            slot.vid_scale_uv.store(0, Ordering::Relaxed);
+            slot.power_mw.store(0, Ordering::Relaxed);
+            slot.power_ns.store(0, Ordering::Relaxed);
+            slot.volt_uv.store(0, Ordering::Relaxed);
+            slot.boost3_active.store(false, Ordering::Release);
+            slot.gpu_id.store(u32::MAX, Ordering::Release);
+        });
     }
 
     /// `now_ns` ages the power sample: one older than `POWER_SAMPLE_MAX_AGE_NS` reads as 0
@@ -1196,13 +1257,7 @@ impl Boost3Governor {
         self.reset_at(0);
     }
 
-    pub fn reset_at(&mut self, rated_idx: usize) {
-        self.current_idx = rated_idx;
-        self.consecutive_failures = 0;
-        self.session_failures = 0;
-        self.good_since_failure = 0;
-        self.in_recovery = false;
-        self.latched_rated = false;
+    fn clear_damping_and_unmet(&mut self) {
         self.floor_over_limit_ticks = 0;
         self.power_limit_unmet = false;
         self.cap_holdoff_ticks = 0;
@@ -1210,21 +1265,58 @@ impl Boost3Governor {
         self.ema_power_mw = 0;
     }
 
+    fn record_fault_state(&mut self, safe_idx: usize, force_latch: bool) -> bool {
+        self.current_idx = safe_idx;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.session_failures = self.session_failures.saturating_add(1);
+        self.good_since_failure = 0;
+        self.in_recovery = true;
+        self.clear_damping_and_unmet();
+        let newly_latched = !self.latched_rated
+            && (force_latch
+                || self.consecutive_failures >= BOOST3_MAX_CONSECUTIVE_FAILURES
+                || self.session_failures >= BOOST3_MAX_SESSION_FAILURES);
+        if force_latch || newly_latched {
+            self.latched_rated = true;
+        }
+        newly_latched
+    }
+
+    fn update_power_limit_unmet(&mut self, at_floor_over_limit: bool) -> (bool, bool) {
+        if at_floor_over_limit {
+            self.floor_over_limit_ticks = self.floor_over_limit_ticks.saturating_add(1);
+            let unmet = self.floor_over_limit_ticks >= BOOST3_FLOOR_LIMIT_UNMET_TICKS;
+            let entered = unmet && !self.power_limit_unmet;
+            self.power_limit_unmet = unmet;
+            (unmet, entered)
+        } else {
+            self.floor_over_limit_ticks = 0;
+            self.power_limit_unmet = false;
+            (false, false)
+        }
+    }
+
+    pub fn reset_at(&mut self, rated_idx: usize) {
+        self.current_idx = rated_idx;
+        self.consecutive_failures = 0;
+        self.session_failures = 0;
+        self.good_since_failure = 0;
+        self.in_recovery = false;
+        self.latched_rated = false;
+        self.clear_damping_and_unmet();
+    }
+
     /// Update the governor when hardware raises to the rated point (`rated_idx`).
     ///
-    /// Returns `true` when the fast governor tick should be enabled (fresh unlatched session).
-    /// When the governor is already latched for the active CUDA reference (for example, a
-    /// demand tick re-raising after `FailClosedOutcome::RestoredToBaseline` while the
-    /// permanent CUDA reference is still held), keeps the latch and fault history intact,
-    /// aligns `current_idx` with `rated_idx`, and returns `false` so the fast tick stays off
-    /// until the explicit release boundary (`reset_at`).
+    /// Aligns `current_idx` with `rated_idx` and resets transient EMA/holdoff state while
+    /// preserving session fault and recovery history until the explicit release boundary
+    /// (`reset_at`), so repeated re-raises cannot evade the session latch. Returns `true`
+    /// when the fast governor tick should be enabled (unlatched session), or `false` when
+    /// already latched.
     pub fn on_raise_at(&mut self, rated_idx: usize) -> bool {
-        if self.latched_rated {
-            self.current_idx = rated_idx;
-            return false;
-        }
-        self.reset_at(rated_idx);
-        true
+        self.current_idx = rated_idx;
+        self.clear_damping_and_unmet();
+        !self.latched_rated
     }
 
     /// The ladder was rebuilt: `idx` is where the running point now sits. Indices are only
@@ -1241,17 +1333,8 @@ impl Boost3Governor {
     }
 
     pub fn record_transition_failure_at(&mut self, rated_idx: usize) {
-        self.current_idx = self.current_idx.min(rated_idx);
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        self.session_failures = self.session_failures.saturating_add(1);
-        self.good_since_failure = 0;
-        self.in_recovery = true;
-        self.latched_rated = true;
-        self.floor_over_limit_ticks = 0;
-        self.power_limit_unmet = false;
-        self.cap_holdoff_ticks = 0;
-        self.ramp_up_div = 0;
-        self.ema_power_mw = 0;
+        let safe_idx = self.current_idx.min(rated_idx);
+        let _ = self.record_fault_state(safe_idx, true);
     }
 
     /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
@@ -1289,22 +1372,8 @@ impl Boost3Governor {
         }
         let has_fault = fault != Boost3FaultKind::None || temp_c.is_none() || power_mw.is_none();
         if has_fault {
-            self.current_idx = safe_idx;
-            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-            self.session_failures = self.session_failures.saturating_add(1);
-            self.good_since_failure = 0;
-            self.in_recovery = true;
-            self.floor_over_limit_ticks = 0;
-            self.power_limit_unmet = false;
-            self.cap_holdoff_ticks = 0;
-            self.ramp_up_div = 0;
-            self.ema_power_mw = 0;
-            let newly_latched = self.consecutive_failures >= BOOST3_MAX_CONSECUTIVE_FAILURES
-                || self.session_failures >= BOOST3_MAX_SESSION_FAILURES
-                || fault == Boost3FaultKind::TransitionError;
-            if newly_latched {
-                self.latched_rated = true;
-            }
+            let newly_latched =
+                self.record_fault_state(safe_idx, fault == Boost3FaultKind::TransitionError);
             return Boost3StepOutcome {
                 target_idx: safe_idx,
                 fail_closed: true,
@@ -1322,19 +1391,21 @@ impl Boost3Governor {
         if ladder_len <= 1 || thermal_denied {
             self.consecutive_failures = 0;
             self.current_idx = safe_idx;
-            self.floor_over_limit_ticks = 0;
-            self.power_limit_unmet = false;
             self.cap_holdoff_ticks = 0;
             self.ramp_up_div = 0;
             self.ema_power_mw = 0;
+            let over_on_single_point =
+                !thermal_denied && ladder_len == 1 && power_mw.is_some_and(|p| p > power_limit_mw);
+            let (power_limit_unmet, power_limit_unmet_entered) =
+                self.update_power_limit_unmet(over_on_single_point);
             return Boost3StepOutcome {
                 target_idx: safe_idx,
                 fail_closed: thermal_denied,
                 latched: self.latched_rated,
                 newly_latched: false,
                 recovered: false,
-                power_limit_unmet: false,
-                power_limit_unmet_entered: false,
+                power_limit_unmet,
+                power_limit_unmet_entered,
             };
         }
 
@@ -1451,18 +1522,8 @@ impl Boost3Governor {
             cur
         };
 
-        let (power_limit_unmet, power_limit_unmet_entered) =
-            if cur == floor && next == floor && power_mw > power_limit_mw {
-                self.floor_over_limit_ticks = self.floor_over_limit_ticks.saturating_add(1);
-                let unmet = self.floor_over_limit_ticks >= BOOST3_FLOOR_LIMIT_UNMET_TICKS;
-                let entered = unmet && !self.power_limit_unmet;
-                self.power_limit_unmet = unmet;
-                (unmet, entered)
-            } else {
-                self.floor_over_limit_ticks = 0;
-                self.power_limit_unmet = false;
-                (false, false)
-            };
+        let (power_limit_unmet, power_limit_unmet_entered) = self
+            .update_power_limit_unmet(cur == floor && next == floor && power_mw > power_limit_mw);
 
         self.current_idx = next;
         Boost3StepOutcome {
@@ -1996,21 +2057,30 @@ mod tests {
         // Zero power + zero voltage -> None.
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
 
-        // Valid bus voltage (12 V) but 0 W total -> None (below 5 W floor).
-        status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        // Initialize all 3 enabled channels to valid 12 V so power-bound assertions test the
+        // 5..=500 W bounds independently of bus-voltage validation.
+        for ch in 0..3 {
+            let base = 0x10 + ch * 0x60;
+            status[base + 0x14..base + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        }
+        // Valid bus voltages (12 V on all rails) but 0 W total -> None (below 5 W floor).
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
 
-        // Implausibly high power (600 W) -> None.
+        // Implausibly high power (600 W) with valid 12 V on all rails -> None.
         status[0x10 + 0x0c..0x10 + 0x10].copy_from_slice(&600_000u32.to_le_bytes());
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
 
-        // Plausible power (150 W) but bogus bus voltage (3 V) -> None.
+        // Plausible power (150 W) but bogus bus voltage (3 V on ch0) -> None.
         status[0x10 + 0x0c..0x10 + 0x10].copy_from_slice(&150_000u32.to_le_bytes());
         status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&3_000_000u32.to_le_bytes());
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
 
         // Only 1 of 3 enabled channels reporting 12 V (other two zeroed) -> None (incomplete telemetry).
         status[0x10 + 0x14..0x10 + 0x18].copy_from_slice(&12_000_000u32.to_le_bytes());
+        for ch in 1..3 {
+            let base = 0x10 + ch * 0x60;
+            status[base + 0x14..base + 0x18].copy_from_slice(&0u32.to_le_bytes());
+        }
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), None);
 
         // All 3 enabled channels reporting valid 12 V bus voltage + plausible total power -> Some(150_000).
@@ -3348,5 +3418,91 @@ mod tests {
         );
         assert!(f.fail_closed);
         assert_eq!(gov.ema_power_mw(), 0);
+    }
+
+    #[test]
+    fn stale_writer_after_clear_and_reclaim_cannot_overwrite_new_gpu() {
+        let table = Gp10xTelemetryTable::new();
+        assert!(table.publish_power_volt(0x01, 950_000, 120_000, 250_000, 100));
+
+        let wrote =
+            table.publish_power_volt_after_lookup(0x01, 800_000, 99_000, 250_000, 300, || {
+                table.clear(0x01);
+                assert!(table.publish_power_volt(0x02, 1_050_000, 240_000, 250_000, 250));
+            });
+        assert!(!wrote);
+        let b = table.snapshot(0x02, 300);
+        assert_eq!(b.power_mw, 240_000);
+        assert_eq!(b.volt_uv, 1_050_000);
+    }
+
+    #[test]
+    fn on_raise_unlatched_preserves_session_failures_and_recovery() {
+        let mut gov = Boost3Governor::new();
+        for _ in 0..4 {
+            let f = gov.step_checked(
+                Some(60),
+                None,
+                Boost3FaultKind::PowerRpcError,
+                19,
+                18,
+                250_000,
+                84,
+                false,
+            );
+            assert!(!f.latched);
+            let _ = gov.step_checked(
+                Some(60),
+                Some(120_000),
+                Boost3FaultKind::None,
+                19,
+                18,
+                250_000,
+                84,
+                false,
+            );
+        }
+        assert_eq!(gov.session_failures(), 4);
+        assert!(!gov.is_latched());
+
+        assert!(gov.on_raise_at(0));
+        assert_eq!(gov.session_failures(), 4);
+        let fifth = gov.step_checked(
+            Some(60),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            19,
+            18,
+            250_000,
+            84,
+            false,
+        );
+        assert!(fifth.latched);
+        assert!(fifth.newly_latched);
+    }
+
+    #[test]
+    fn single_point_ladder_reports_power_limit_unmet_after_five_ticks() {
+        let mut gov = Boost3Governor::new();
+        for tick in 1..=BOOST3_FLOOR_LIMIT_UNMET_TICKS {
+            let o = gov.step_with_floor(
+                Some(60),
+                Some(155_000),
+                Boost3FaultKind::None,
+                1,
+                0,
+                0,
+                0,
+                125_000,
+                84,
+                false,
+            );
+            assert_eq!(o.target_idx, 0);
+            assert!(!o.fail_closed);
+            let expected = tick == BOOST3_FLOOR_LIMIT_UNMET_TICKS;
+            assert_eq!(o.power_limit_unmet, expected);
+            assert_eq!(o.power_limit_unmet_entered, expected);
+        }
+        assert!(gov.is_power_limit_unmet());
     }
 }
