@@ -2218,6 +2218,16 @@ static void test_pin_publication_delay(void)
           "shunt expired at the lock cannot bind a mirror source");
     CHECK(read_power() == 28000000, "expired shunt leaves the board total available");
 
+    mock_set_hwmon_poll_ms(2000);
+    mock_on_poll = delay_after_poll;
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == -ENODATA,
+          "active shunt reaches 2000 ms while waiting for sample_lock");
+    mock_on_poll = NULL;
+    CHECK(mock_poll_calls == 1, "polled the unbound shunt slot");
+    CHECK(nv_rs_hwmon_bound_pin_source(32) == NV_RS_HWMON_PIN_SRC_NONE,
+          "shunt expired at the lock cannot bind a polled source");
+    mock_set_hwmon_poll_ms(0);
+
     /* A pins-only mirror must not replace a fresher pair or renew power. */
     mock_sample.valid_mask = NV_RS_HWMON_VALID_PIN_TELEMETRY;
     mock_sample.pin_acq_age_ms = 0;
