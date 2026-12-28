@@ -7124,13 +7124,19 @@ fn gpu_pte_kind(g: &Ga10xGpu, kind: u8) -> u8 {
     }
 }
 
+/// A peer already owns the layout. Reject a depth/stencil kind that the mapping GPU
+/// would have replaced at allocation time. Relabeling it could change how the bytes are read (SD-52).
+pub(crate) fn uvm_peer_kind_supported(target: u32, kind: u8) -> bool {
+    ga10x::get(target).is_none_or(|g| gpu_pte_kind(g, kind) == kind)
+}
+
 /// The PTE kind for mapping on `target` a memory object of `owner` whose allocation recorded `kind`: what
 /// `memdescSetPteKind` for the owner and then `memdescGetPteKindForGpu` for the mapping GPU make of it. Only the default
 /// kind is translated between GPUs (`RM_DEFAULT_PTE_KIND`): PITCH before Turing (580.178.04 `_nv043961rm`,
 /// `_nv043922rm`), GENERIC_MEMORY from Turing on (`memmgrGetHwPteKindFromSwPteKind_TU102`). As in stock every other kind
-/// passes unchanged, also one the mapping GPU does not have (a depth kind of a Turing on a GB20x), which faults on
-/// access. For a kind above 0xf (most depth kinds from before Turing) integrated UVM writes an empty entry on MMU
-/// version 3: the map call returns OK and access faults as unmapped (stock divergence SD-52).
+/// passes unchanged, including a Turing depth kind on GB20x. Integrated UVM checks peer video mappings separately
+/// for GB20x depth/stencil kinds and kinds too wide for MMU version 3. Other external mappings with an oversized
+/// kind still get an empty entry and fault as unmapped (stock divergence SD-52).
 /// `target` 0: the mapping GPU is not known, the owner's kind.
 pub(crate) fn uvm_memory_kind(owner: u32, target: u32, kind: u8) -> u8 {
     // Not `ga10x_gpu`: with an active GSP-RM session it is true for GPU id 0 whatever GPU that is.

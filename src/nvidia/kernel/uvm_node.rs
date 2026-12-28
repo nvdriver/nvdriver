@@ -2535,6 +2535,27 @@ impl SysmemPageTree {
         self.convert_leaf_pte(mmu_v2::make_pte_4k_kind(0, false, prot, cached, kind))
     }
 
+    /// A peer mapping can use either BAR1 or a peer aperture. Both convert the same
+    /// kind. Test a valid, zero-address leaf so only the translated kind can make
+    /// it empty (SD-52), before replacing any mapping or detaching page tables.
+    fn external_leaf_kind(
+        &self,
+        backing: &rmapi_node::ExternalMemory,
+        format_type: u32,
+    ) -> Result<u64, NvStatus> {
+        let kind = backing.external_pte_kind(self.gpu_id, format_type);
+        if self.v3 && backing.is_video && is_peer_vram(self.gpu_id, backing.gpu) {
+            if self.sysmem_pte_template(Protection::ReadWrite, false, kind) == 0 {
+                return Err(status::NOT_SUPPORTED);
+            }
+            #[cfg(not(nv_rs_edu_guest))]
+            if !crate::gsp_route::uvm_peer_kind_supported(self.gpu_id, kind as u8) {
+                return Err(status::NOT_SUPPORTED);
+            }
+        }
+        Ok(kind)
+    }
+
     fn map_page_4k_kind(
         &mut self,
         va: u64,
@@ -4581,7 +4602,7 @@ fn map_external_sysmem_runs(
 }
 
 /// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
-/// uncached, without atomics (PCIe), UVM's default kind whatever the object recorded (stock divergence SD-52); 2 MiB
+/// uncached, without atomics (PCIe), with the same kind as the native peer aperture. Use 2 MiB
 /// PTEs where the VA, the bus address and the length allow (as nvdriver's own video-memory path and NVIDIA's UVM for
 /// external memory), 4 KiB at the edges. With 4 KiB tables for 20 GiB of peer memory the V100's stores into it ran at a
 /// quarter of the speed.
@@ -4596,6 +4617,7 @@ fn map_peer_bar1(
     bus: u64,
     length: u64,
     prot: Protection,
+    kind: u64,
 ) -> Result<(), (u64, NvStatus)> {
     let p = if matches!(prot, Protection::ReadWriteAtomic) {
         Protection::ReadWrite
@@ -4616,7 +4638,7 @@ fn map_peer_bar1(
                     bus + cur + w * PAGE_2M,
                     p,
                     false,
-                    mmu_v2::PTE_KIND_PITCH,
+                    kind,
                 )
             }) {
                 Ok(mapped) if mapped > 0 => {
@@ -4627,8 +4649,7 @@ fn map_peer_bar1(
                 Err(mapped) => return Err((cur + mapped * PAGE_2M, status::NO_MEMORY)),
             }
         }
-        let pte =
-            mmu_v2::make_pte_sys_non_coherent_4k_kind(bus + cur, p, false, mmu_v2::PTE_KIND_PITCH);
+        let pte = mmu_v2::make_pte_sys_non_coherent_4k_kind(bus + cur, p, false, kind);
         if !tree.write_pte_4k(base + cur, pte) {
             return Err((cur, status::NO_MEMORY));
         }
@@ -5116,6 +5137,10 @@ pub struct ExternalMapDiagnostic {
     mapped_bytes: u64,
 }
 
+fn is_peer_vram(mapping_gpu: u32, owner: u32) -> bool {
+    mapping_gpu != 0 && owner != mapping_gpu
+}
+
 /// Ownership and backing bounds for one external allocation. `map_external` and the
 /// preflight before an overlapping map is removed both use this, so a rejected
 /// object cannot drop the mapping that already covers the VA.
@@ -5414,7 +5439,7 @@ impl KernelUvmBackend {
                 let Ok(cursor) = cursor.as_mut() else {
                     return false;
                 };
-                let is_peer_vram = tree_gpu_id != 0 && mem_gpu_id != tree_gpu_id;
+                let is_peer_vram = is_peer_vram(tree_gpu_id, mem_gpu_id);
                 let mut single_aligned_2m = false;
                 let mut seg_count = 0u32;
                 let visit_res = unsafe {
@@ -5695,29 +5720,32 @@ impl Backend for KernelUvmBackend {
         })
     }
 
-    fn external_alloc_access(
-        &mut self,
-        _gpu_va_space: u64,
+    fn external_layout_supported(
+        &self,
+        gpu_va_space: u64,
         memory: &RmUserObject,
         length: u64,
         offset: u64,
         attributes: &MappingAttributes,
-    ) -> Result<NvStatus, Unavailable> {
-        let backing = match external_object_bounds(memory, length, offset) {
-            Ok(info) => info,
-            Err(st) => return Ok(st),
-        };
-        Ok(
-            match mmu_v2::external_mapping_attributes(
-                attributes.mapping_type,
-                attributes.caching_type,
-                backing.device_read_only,
-                backing.gpu_cacheable,
-            ) {
-                Ok(_) => status::OK,
-                Err(st) => st,
-            },
-        )
+    ) -> Result<bool, NvStatus> {
+        let backing = external_object_bounds(memory, length, offset)?;
+        mmu_v2::external_mapping_attributes(
+            attributes.mapping_type,
+            attributes.caching_type,
+            backing.device_read_only,
+            backing.gpu_cacheable,
+        )?;
+        if backing.is_video
+            && let Some(tree) = find_tree(gpu_va_space)
+            && tree.v3
+        {
+            return match tree.external_leaf_kind(&backing, attributes.format_type) {
+                Ok(_) => Ok(true),
+                Err(status::NOT_SUPPORTED) => Ok(false),
+                Err(st) => Err(st),
+            };
+        }
+        Ok(true)
     }
 
     fn map_external(
@@ -5745,7 +5773,7 @@ impl Backend for KernelUvmBackend {
         if has_pending_unmap_overlap_in_tree(tree_idx, tree, base, length) {
             return Ok(status::BUSY_RETRY);
         }
-        let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
+        let is_peer_vram = is_video && is_peer_vram(tree.gpu_id, mem_gpu_id);
         let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
             attributes.mapping_type,
             attributes.caching_type,
@@ -5753,6 +5781,10 @@ impl Backend for KernelUvmBackend {
             backing.gpu_cacheable && !is_peer_vram,
         ) {
             Ok(attrs) => attrs,
+            Err(st) => return Ok(st),
+        };
+        let kind = match tree.external_leaf_kind(&backing, attributes.format_type) {
+            Ok(kind) => kind,
             Err(st) => return Ok(st),
         };
         if is_peer_vram {
@@ -5768,14 +5800,6 @@ impl Backend for KernelUvmBackend {
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
         self.last_map_cached_sysmem = cached && !is_video;
-        let kind = if is_peer_vram {
-            // UVM's default kind, whatever the object recorded (stock divergence SD-52)
-            mmu_v2::PTE_KIND_PITCH
-        } else if attributes.format_type == 1 {
-            mmu_v2::PTE_KIND_GENERIC_16BX2
-        } else {
-            u64::from(backing.pte_kind_on(tree.gpu_id))
-        };
         if is_video {
             if (base & (PAGE_4K - 1)) != 0
                 || (offset & (PAGE_4K - 1)) != 0
@@ -5854,7 +5878,7 @@ impl Backend for KernelUvmBackend {
                                 seg_phys,
                                 seg_len,
                             ) {
-                                match map_peer_bar1(tree, base + cur, bus, seg_len, prot) {
+                                match map_peer_bar1(tree, base + cur, bus, seg_len, prot, kind) {
                                     Ok(()) => {
                                         mapped_bytes = mapped_bytes.saturating_add(seg_len);
                                         return Ok(());
@@ -14988,7 +15012,7 @@ mod tests {
         };
         // Normal 4 KiB BAR1 mapping works and returns Ok(()), leaving flush to checked rollback helper.
         assert_eq!(
-            map_peer_bar1(&mut tree, 0, 0x10_0000, PAGE_4K, Protection::ReadWrite),
+            map_peer_bar1(&mut tree, 0, 0x10_0000, PAGE_4K, Protection::ReadWrite, mmu_v2::PTE_KIND_PITCH),
             Ok(())
         );
         assert_ne!(read_pte(&tree, 0), 0);
@@ -15003,7 +15027,7 @@ mod tests {
         // Inactive tree fails write_pte_4k on first page and returns (0, NO_MEMORY).
         tree.active = false;
         assert_eq!(
-            map_peer_bar1(&mut tree, 0, 0x10_0000, PAGE_4K, Protection::ReadWrite),
+            map_peer_bar1(&mut tree, 0, 0x10_0000, PAGE_4K, Protection::ReadWrite, mmu_v2::PTE_KIND_PITCH),
             Err((0, status::NO_MEMORY))
         );
 
@@ -16317,8 +16341,8 @@ mod tests {
             assert!(tree.map_page_4k(page(0), 0x10_0000, false, RWA, false));
             assert!(tree.map_page_4k(page(1), 0x10_1000, true, RWA, true));
             assert!(tree.map_page_4k_in(page(2), 0x10_2000, RWA, false, SplitTlb::Unavailable));
-            assert_eq!(map_peer_bar1(&mut tree, page(3), 0x10_3000, PAGE_4K, RWA), Ok(()));
             let pitch = mmu_v2::PTE_KIND_PITCH;
+            assert_eq!(map_peer_bar1(&mut tree, page(3), 0x10_3000, PAGE_4K, RWA, pitch), Ok(()));
             assert_eq!(map_vram_4k_run(&mut tree, page(4), 0x10_4000, 1, true, 2, RWA, false, pitch), Ok(1));
             for i in 0..5 {
                 assert_eq!(kind(read_pte(&tree, page(i))), default, "leaf={leaf} v3={v3} page {i}");
@@ -16331,11 +16355,18 @@ mod tests {
             assert_eq!(read_pte(&tree, page(0)), 0);
 
             assert_eq!(tree.write_pte_2m(2 * PAGE_2M, pte_2m(PAGE_2M)), HugeMapResult::Mapped);
-            assert_eq!(map_peer_bar1(&mut tree, 3 * PAGE_2M, PAGE_2M, PAGE_2M, RWA), Ok(()));
+            assert_eq!(map_peer_bar1(&mut tree, 3 * PAGE_2M, PAGE_2M, PAGE_2M, RWA, pitch), Ok(()));
             for va in [2 * PAGE_2M, 3 * PAGE_2M] {
                 let (p0, i0) = tree.pde0_of(va).unwrap();
                 assert_eq!(kind(tree.pde0_low(p0, i0).unwrap()), default, "leaf={leaf} v3={v3} {va:#x}");
             }
+
+            // BAR1 preserves a non-default layout on both sides of a 2 MiB boundary.
+            let va = 4 * PAGE_2M;
+            assert_eq!(map_peer_bar1(&mut tree, va, PAGE_2M, PAGE_2M + PAGE_4K, RWA, 1), Ok(()));
+            let (p0, i0) = tree.pde0_of(va).unwrap();
+            assert_eq!(kind(tree.pde0_low(p0, i0).unwrap()), 1);
+            assert_eq!(kind(read_pte(&tree, va + PAGE_2M)), 1);
 
             let mut pools = SemaphorePoolTable::new();
             tree.destroy(&mut pools);
@@ -16366,7 +16397,8 @@ mod tests {
         unsafe { nv_rs_test_page_dma_batch(true) };
         // the leaf writers make 0xfe 6, and leave the entry empty for a kind that MMU version 3 has no bits for
         // (stock divergence SD-52)
-        rmapi_node::check_uvm_kinds(GPU, 6, None, |client, object| {
+        rmapi_node::check_uvm_kinds(GPU, 6, None, |client, object, format_type| {
+            let attrs = MappingAttributes { format_type, ..attrs };
             let token = 0x1_0000 + u64::from(object);
             let mut tree = SysmemPageTree::new();
             tree.active = true;
@@ -16393,6 +16425,101 @@ mod tests {
         });
         // SAFETY: as above.
         unsafe { nv_rs_test_page_dma_batch(false) };
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn v3_peer_kind_is_checked_before_replacing_a_leaf() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        const GPU: u32 = 0x100;
+        const PEER: u32 = 0x200;
+        const BASE: u64 = 0x2_0000_0000;
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let rm_node = rmapi_node::test_rmapi_node();
+        let page_trees = PageTreesTestGuard::lock();
+        let mut backend = KernelUvmBackend::default();
+        let mut tree = tree_with_root(GPU);
+        tree.ga10x_leaf = true;
+        tree.v3 = true;
+        let token = tree.token;
+        assert!(tree.map_page_4k(BASE, PAGE_4K, true, Protection::ReadWrite, false));
+        let old = read_pte(&tree, BASE);
+        assert_ne!(old & 1, 0);
+        page_trees.push(tree);
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1,
+            caching_type: 1,
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        let pin = |handle, gpu, pte_kind| {
+            let object = Object {
+                client: 0,
+                handle,
+                gpu,
+                size: PAGE_4K,
+                backing: Backing::Video {
+                    offset: PAGE_2M,
+                    bytes: PAGE_4K,
+                    page: PAGE_4K,
+                    pte_kind,
+                    scatter_id: 0,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            // SAFETY: rm_node owns the node under _rm_lock. The borrow ends before the lookup.
+            unsafe { (*rm_node.node).classes.memory.insert(object) }.unwrap();
+            RmUserObject { control_fd: -1, client: 0, object: handle, kernel_pin: true }
+        };
+        let block = MappingAttributes { format_type: 1, element_bits: 1, ..attrs };
+        // Model kernel pins from the peer and the mapping GPU. 0x11 cannot fit a V3
+        // leaf. The leaf writer translates 0xfe and 0xca before checking its width.
+        for (handle, gpu, pte_kind, expected) in [
+            (1, PEER, 0x11, status::NOT_SUPPORTED),
+            (2, PEER, 0xfe, status::OK),
+            (3, PEER, 0xca, status::OK),
+            (4, PEER, 1, status::OK),
+            (5, GPU, 0x11, status::OK),
+        ] {
+            let mem = pin(handle, gpu, pte_kind);
+            assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(expected));
+            if expected == status::NOT_SUPPORTED {
+                assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, &attrs), Ok(expected));
+                assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &block), Ok(status::OK));
+                let mut v2 = tree_with_root(GPU);
+                v2.token = token + 1;
+                v2.ga10x_leaf = true;
+                page_trees.push(v2);
+                assert_eq!(backend.external_alloc_access(token + 1, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+            }
+            assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
+        }
+
+        // GB202 uses V3 but lacks the peer's depth/stencil kinds, even those that fit four bits.
+        crate::gsp_bringup::with_test_session(PEER, || {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0x1b20_00a1, 0x1b20_00a1);
+                crate::ga10x::with_test_control_gpu(GPU, gsp, || {
+                    crate::ga10x::get(GPU).unwrap().mem.v3 = true;
+                    for kind in (1..=5).chain(0xa..=0xe) {
+                        let mem = pin(0x100 + u32::from(kind), PEER, kind);
+                        let denied = Ok(status::NOT_SUPPORTED);
+                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), denied);
+                        assert_eq!(backend.map_external(token, &mem, BASE, PAGE_4K, 0, &attrs), denied);
+                        assert_eq!(read_pte(find_tree(token).unwrap(), BASE), old);
+                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &block), Ok(status::OK));
+                    }
+                    for (handle, owner, kind) in [(6, GPU, 1), (7, PEER, 6), (8, PEER, 8), (9, PEER, 9)] {
+                        let mem = pin(handle, owner, kind);
+                        assert_eq!(backend.external_alloc_access(token, &mem, PAGE_4K, 0, &attrs), Ok(status::OK));
+                    }
+                });
+            });
+        });
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -16451,10 +16578,11 @@ mod tests {
         let phys_old = 0x4_0000_0000u64;
         let phys_aligned = 0x6_0000_0000u64;
         let phys_unaligned = 0x7_0000_1000u64;
-        for (handle, gpu, phys) in [
-            (H_ALIGNED, 0, phys_aligned),
-            (H_UNALIGNED, 0, phys_unaligned),
-            (H_PEER, PEER_GPU, phys_aligned),
+        const PEER_KIND: u64 = mmu_v2::PTE_KIND_GENERIC_16BX2;
+        for (handle, gpu, phys, kind) in [
+            (H_ALIGNED, 0, phys_aligned, mmu_v2::PTE_KIND_PITCH),
+            (H_UNALIGNED, 0, phys_unaligned, mmu_v2::PTE_KIND_PITCH),
+            (H_PEER, PEER_GPU, phys_aligned, PEER_KIND),
         ] {
             assert_eq!(
                 // SAFETY: `rm_node` owns the node, and nothing else refers to it here.
@@ -16466,7 +16594,7 @@ mod tests {
                         gpu,
                         phys,
                         PAGE_2M,
-                        mmu_v2::PTE_KIND_PITCH as u8,
+                        kind as u8,
                     )
                 },
                 status::OK
@@ -16629,7 +16757,7 @@ mod tests {
             PEER_ID,
             Protection::ReadWrite,
             false,
-            mmu_v2::PTE_KIND_PITCH,
+            PEER_KIND,
         );
         for (token, mem, leaf) in [
             (TOKEN, &aligned_mem, expected_new_2m),
@@ -23311,7 +23439,7 @@ mod tests {
                     let length = 3 * PAGE_2M;
                     let bus = PHYS - HEAD * PAGE_4K;
                     let (mapped, st) =
-                        locked(|| map_peer_bar1(&mut tree, base, bus, length, Protection::ReadWrite))
+                        locked(|| map_peer_bar1(&mut tree, base, bus, length, Protection::ReadWrite, mmu_v2::PTE_KIND_PITCH))
                             .unwrap_err();
                     assert_eq!(st, status::NO_MEMORY, "{case}");
                     mapped
@@ -23718,6 +23846,7 @@ mod tests {
                 peer_bus,
                 20 * PAGE_2M,
                 Protection::ReadWriteAtomic,
+                mmu_v2::PTE_KIND_PITCH,
             )
             .unwrap();
         });
@@ -24887,7 +25016,7 @@ mod tests {
                     let mut tree = tree_with_root(GPU);
                     let map = |tree: &mut SysmemPageTree| match writer {
                         "peer BAR1" => locked(|| {
-                            map_peer_bar1(tree, VA, PHYS, WINDOWS * PAGE_2M, Protection::ReadWrite)
+                            map_peer_bar1(tree, VA, PHYS, WINDOWS * PAGE_2M, Protection::ReadWrite, mmu_v2::PTE_KIND_PITCH)
                         })
                         .map_err(|(mapped, st)| (mapped, st)),
                         "video memory" => locked(|| {

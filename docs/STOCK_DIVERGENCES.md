@@ -750,9 +750,6 @@ Existing entries keep their original numbers.
   bits: `nvFieldSet32` does not mask the value (`field_desc.h:275`), and the address written later
   (`nv_gpu_ops.c:4012`, then `:4227`) replaces the bits above the field. This is read from the source, not observed.
 - **nvdriver**:
-  - External mappings of a peer GPU's video memory ignore the kind of the object. Integrated UVM writes the default of
-    the mapping GPU (0 before Turing, 6 from Turing on); the bridge for the stock `nvidia-uvm.ko` writes 0 on every
-    GPU.
   - Integrated UVM writes 6 for channel resources from Turing on. The bridge writes 0 on every GPU, as stock probably
     does.
   - NVOS32 function 27 now records the uncompressed depth/stencil kind for pinned user pages on Turing,
@@ -760,23 +757,36 @@ Existing entries keep their original numbers.
     architectures and requests with compression. NVOS02 imports and PRIME DMA-BUFs have no explicit layout.
   - Integrated UVM turns the 0xfe of a block linear object of a GPU before Turing into 6 when a Turing or later GPU
     maps it. Stock, and the bridge for the stock `nvidia-uvm.ko`, leave 0xfe.
-  - Integrated UVM writes an empty entry for a kind above 0xf (most depth/stencil kinds from before Turing, such as
-    0x11) when a GPU with MMU version 3 maps the object. The map call still returns OK, and access faults as unmapped.
+  - On MMU version 3, integrated UVM rejects a peer video mapping with `NV_ERR_NOT_SUPPORTED` (0x56) before
+    removing an overlapping mapping if the translated kind exceeds 0xf. A GB20x mapping GPU also rejects peer
+    depth/stencil kinds 1–5 and 0xa–0xe. For system and local video memory a kind above 0xf still produces an
+    empty entry and a successful map call, and access faults as unmapped.
+  - On a first multi-GPU external map, integrated UVM checks later targets for those layout refusals before
+    publishing the first mapping. Other validation failures keep the ordered map and rollback behavior of
+    R580 `uvm_map_external_allocation`. An early layout refusal can precede a failure that would only surface
+    while pinning the memory or installing the first mapping.
 - **No longer different**: integrated UVM's own entries (managed memory, semaphore pools) had kind 0 also from Turing
-  on. `ga10x_kind` now writes 6 there, in MMU versions 2 and 3.
-- **Why**: peer mappings predate the change that made external mappings use the object's kind. Imported pages
-  only use the uncompressed Turing selector where the layout is known. The leaf writers translate kind 0 and Volta's kinds
-  for all entries. `from_v2_pte` drops an entry whose kind does not fit, so access faults instead of using another kind
-  (0x11 would become 1, Z16).
+  on. `ga10x_kind` now writes 6 there, in MMU versions 2 and 3. External peer mappings now use the same kind selection
+  as local mappings, including BAR1 at 4 KiB and 2 MiB. Both UVM paths resolve an explicit generic block-linear
+  request on the mapping GPU (0xfe before Turing, 6 from Turing on).
+- **Why**: imported pages use the uncompressed Turing selector where the layout is known. The remaining
+  differences in integrated UVM come from the leaf writers, which translate kind 0 and Volta's kinds for all
+  entries. `from_v2_pte` drops an entry whose kind does not fit to avoid selecting another layout (0x11 would
+  become 1, Z16). Peer video mappings check this conversion before writing either a BAR1 or a peer aperture leaf.
+  GB20x uses generic kinds for its own depth/stencil allocations (`memmgrChooseKindZ_GB202`,
+  `memmgrGetUncompressedKind_GB202`, `memmgrGetCompressedKind_GB202`). The peer has already chosen its layout,
+  so the mapping GPU refuses an unsupported kind instead of reinterpreting those bytes. Checking later targets
+  before publication avoids quarantining an earlier GPU VA space if a rollback cannot be confirmed.
 - **Stock's likely reason**: "NV_MMU_PTE_KIND_PITCH no longer exists" from Turing on (comment in `uvm_turing_mmu.c`).
 - **Suspect it when**: a kind violation (Xid 13 "2D KIND Violation") or wrong contents show up for block linear or
   depth access to peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a Turing
-  or later GPU maps, for peer memory or for channel resources; or a Hopper or later GPU faults on depth/stencil memory
-  of a GPU before Turing although the map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external`, `map_peer_bar1`),
+  or later GPU maps or for channel resources. A Hopper or later GPU can reject a peer depth/stencil mapping from
+  a GPU before Turing or fault on a system memory mapping of that layout despite a successful call.
+- **Code**: `src/nvidia/src/uvm/va_space.rs` (`map_external_allocation`, `external_alloc_access`),
+  `src/nvidia/kernel/uvm_node.rs` (`external_layout_supported`, `external_leaf_kind`, `map_external`, `map_peer_bar1`),
   `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`,
-  `nv_rs_uvm_iface_get_channel_resource_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
-  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+  `nv_rs_uvm_iface_get_channel_resource_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`,
+  `ExternalMemory::external_pte_kind`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
 ### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings

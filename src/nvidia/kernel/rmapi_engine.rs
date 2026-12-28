@@ -26327,7 +26327,7 @@ mod tests {
         let fixture = UvmFfiFixture::new();
         let (vas, dev, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
         // 0xfe stays, as in stock; so does a depth kind on the GB20x, whose entries are written in the version 2 format
-        crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle| {
+        crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle, format_type| {
             let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
             let (mut written, mut remaining) = (0, 0);
             // SAFETY: every pointer is null, which these functions skip, or a live local of the size they write.
@@ -26341,15 +26341,18 @@ mod tests {
                 );
                 assert_eq!(
                     nv_rs_uvm_iface_get_external_alloc_ptes(
-                        vas, duped, 0, 0x1000, 0, 0, 0, 0x1000, &mut pte, 8, &mut written, &mut remaining,
+                        vas, duped, 0, 0x1000, 0, 0, format_type, 0x1000, &mut pte, 8, &mut written, &mut remaining,
                     ),
                     status::OK.0
                 );
                 assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, duped), status::OK.0);
             }
             assert_eq!((written, pte & 1), (1, 1));
-            assert_eq!(kind, (pte >> 56) as u32, "the reply of dup_memory and the PTE");
-            Some(kind as u8)
+            let mapped_kind = (pte >> 56) as u8;
+            if format_type == 0 {
+                assert_eq!(kind, u32::from(mapped_kind), "the reply of dup_memory and the PTE");
+            }
+            Some(mapped_kind)
         });
     }
 

@@ -2683,6 +2683,19 @@ pub(crate) struct ExternalMemory {
 }
 
 impl ExternalMemory {
+    /// R580 nvGpuOpsBuildExternalAllocPtes chooses the layout before the aperture.
+    /// Explicit block-linear format uses the mapping GPU's generic block-linear kind.
+    pub fn external_pte_kind(&self, gpu: u32, format_type: u32) -> u64 {
+        if format_type != 1 {
+            return u64::from(self.pte_kind_on(gpu));
+        }
+        let block = nv_rs_core::uvm::mmu_v2::PTE_KIND_GENERIC_16BX2;
+        #[cfg(not(nv_rs_edu_guest))]
+        return u64::from(crate::gsp_route::uvm_memory_kind(gpu, gpu, block as u8));
+        #[cfg(nv_rs_edu_guest)]
+        block
+    }
+
     /// The PTE kind of the memory when `gpu` maps it (`memdescGetPteKindForGpu`). The bridge returns it as it is;
     /// integrated UVM's leaf writers then turn Volta's 0xfe into 6 from Turing on ([`crate::gsp_route::ga10x_kind`]).
     pub fn pte_kind_on(&self, gpu: u32) -> u8 {
@@ -11970,7 +11983,7 @@ impl Drop for TestRmapiNode {
     }
 }
 
-/// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle)` maps the object there and returns the
+/// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle, format_type)` maps the object there and returns the
 /// PTE kind it wrote, `None` for an empty entry. `target` is in turn a GB20x, a TU104 and a GPU before Turing; the
 /// memory is its own, a TU104's or that of a Volta with GPU id 0. What the path makes of the Volta's kinds:
 /// `block_linear` of 0xfe on the TU104, `depth` of 0x11 (S8Z24) on the GB20x.
@@ -11979,7 +11992,7 @@ pub(crate) fn check_uvm_kinds(
     target: u32,
     block_linear: u8,
     depth: Option<u8>,
-    mut kind_on: impl FnMut(u32, u32) -> Option<u8>,
+    mut kind_on: impl FnMut(u32, u32, u32) -> Option<u8>,
 ) {
     use nv_rs_core::{
         gpu::chip_arch::BootId,
@@ -12054,7 +12067,7 @@ pub(crate) fn check_uvm_kinds(
     }
     let client = root.new;
     let mut handle = 0x3000;
-    let mut check = |cases: &[(u32, Backing, Option<u8>)]| {
+    let mut check = |cases: &[(u32, Backing, Option<u8>)], format_type| {
         for &(gpu, backing, expected) in cases {
             handle += 1;
             {
@@ -12071,7 +12084,7 @@ pub(crate) fn check_uvm_kinds(
                     .unwrap();
             }
             assert_eq!(
-                kind_on(client, handle),
+                kind_on(client, handle, format_type),
                 expected,
                 "{backing:x?} of GPU {gpu:#x}"
             );
@@ -12108,11 +12121,13 @@ pub(crate) fn check_uvm_kinds(
                 crate::ga10x::with_test_control_gpu(target, gsp, || {
                     let gpu = crate::ga10x::get(target).unwrap();
                     gpu.mem.v3 = gpu.gmk_only_kinds();
-                    check(cases);
+                    check(cases, 0);
+                    check(&[(VOLTA, system(1), Some(6))], 1);
                 });
             });
         }
-        check(&before_turing);
+        check(&before_turing, 0);
+        check(&[(TURING, system(1), Some(0xfe))], 1);
     });
 }
 
