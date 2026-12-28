@@ -58,7 +58,10 @@ def legacy_caps(control, cmd, instance, size, null, inline):
         request += struct.pack("<II", instance, 0)
     status, reply = control(cmd, len(request), request)
     canonical = size == WIDTH[cmd] and not null
-    if reply != request or status not in (0, 0x1F, NOT_SUPPORTED, 0x5B) or (not status and not canonical):
+    short_msenc = cmd == MSENC and size == 4 and not null
+    if reply != request or status not in (0, 0x1F, NOT_SUPPORTED, 0x5B) or (
+        not status and not (canonical or short_msenc)
+    ):
         raise RuntimeError(f"invalid V1 reply for {cmd:#x} instance {instance} size {size}, status {status:#x}")
     written = 0 if status else size
     if table.raw[written:] != GUARD[written:] or GUARD[0] in table.raw[:written]:

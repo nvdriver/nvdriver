@@ -41,7 +41,7 @@ class VideoCapsTests(unittest.TestCase):
         self.calls.append((cmd, instance, n, not ptr))
         if n > len(caps):
             status = 0x5B
-        elif not ptr or n < len(caps):
+        elif not ptr or n == 0 or (decoder and n < len(caps)):
             status = 0x1F
         else:
             status = 0x56 if instance in (1, 7) else 0
@@ -49,7 +49,7 @@ class VideoCapsTests(unittest.TestCase):
             table = (ctypes.c_ubyte * 16).from_address(ptr)
             self.assertEqual(bytes(table), b"\xa5" * 16)
             if not status:
-                table[:n] = caps
+                table[:n] = caps[:n]
                 if self.fault == "mismatch":
                     table[0] ^= 1
                 if self.fault == "short":
@@ -76,11 +76,12 @@ class VideoCapsTests(unittest.TestCase):
         primary, absent = result["nvdec"]
         for item, sizes, statuses in [
             (primary, [8, 7, 9, 0], [0, 31, 91, 31]),
-            (result["msenc"], [5, 4, 6, 8, 0], [0, 31, 91, 91, 31]),
+            (result["msenc"], [5, 4, 6, 8, 0], [0, 0, 91, 91, 31]),
         ]:
             self.assertEqual([r["size"] for r in item["v1"]], sizes)
             self.assertEqual([r["status"] for r in item["v1"]], statuses)
-            self.assertTrue(all(r["caps"] is None and not r["null"] for r in item["v1"][1:]))
+            self.assertTrue(all(r["caps"] is None and not r["null"] for r in item["v1"] if r["status"]))
+        self.assertEqual(result["msenc"]["v1"][1], {"size": 4, "null": False, "status": 0, "caps": "00000000"})
         self.assertEqual(absent["v2"], {"instance": 1, "status": 86, "caps": None})
         self.assertTrue(absent["v1"][0]["matches_v2"])
 
