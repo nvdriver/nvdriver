@@ -4924,6 +4924,8 @@ pub(crate) fn pre_for_file(
             if is_ga10x_ambiguous_staged(reply) {
                 node.gpu_nice
                     .invalidate_tsg_timeslice_by_obj(client, object, Some(written_us));
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::rmapi_node::invalidate_gpu_nice_snapshot();
             }
             let st = direct_sched_status(reply)?;
             if st == 0 {

@@ -870,8 +870,8 @@ static bool nv_rs_gpu_nice_same_sample(const struct nv_rs_gpu_nice_pid_sample *a
 static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
 {
     u32 pids[64];
-    u32 count, i;
-    bool has_pending, has_dead = false;
+    u32 count, i, sampled;
+    bool has_pending, needs_resync = false;
     s64 gen_now;
     int cur_auto, cur_boost;
     unsigned long flags;
@@ -886,7 +886,7 @@ static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
         struct nv_rs_gpu_nice_pid_sample *s = &nv_rs_gpu_nice_sync_buf[i];
         nv_rs_gpu_nice_sample_pid(pids[i], s);
         if (!s->alive)
-            has_dead = true;
+            needs_resync = true;
         (void)nv_rs_gpu_nice_sync_pid(nv_rs_rmapi_state, s->pid, s->start_time, s->uid, s->lnice,
                                       s->alive ? s->comm : NULL,
                                       s->alive ? strnlen((const char *)s->comm, sizeof(s->comm)) : 0,
@@ -894,8 +894,17 @@ static void nv_rs_gpu_nice_sync_all_locked(bool tick_backoff)
                                       s->alive, false);
     }
     nv_rs_gpu_nice_drain(nv_rs_rmapi_state, tick_backoff);
+    /* Drain can retire the last TSG. Only reuse samples that were synced. */
+    sampled = count;
+    count = nv_rs_gpu_nice_list_pids(nv_rs_rmapi_state, pids, ARRAY_SIZE(pids));
+    for (i = 0; i < count; i++) {
+        if (i >= sampled || nv_rs_gpu_nice_sync_buf[i].pid != pids[i]) {
+            nv_rs_gpu_nice_sample_pid(pids[i], &nv_rs_gpu_nice_sync_buf[i]);
+            needs_resync = true;
+        }
+    }
     has_pending = nv_rs_gpu_nice_has_pending_work(nv_rs_rmapi_state);
-    gen_now = has_dead ? 0 : atomic64_read(&nv_rs_gpu_nice_gen);
+    gen_now = needs_resync ? 0 : atomic64_read(&nv_rs_gpu_nice_gen);
     cur_auto = READ_ONCE(gpu_nice_auto) ? 1 : 0;
     cur_boost = READ_ONCE(gpu_desktop_boost) ? 1 : 0;
     spin_lock_irqsave(&nv_rs_gpu_nice_snap_lock, flags);
@@ -915,7 +924,7 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
     bool has_tracked = false;
     u32 snap_count;
     s64 snap_gen, live_gen;
-    bool snap_pending;
+    bool snap_pending, eligible;
     int snap_auto, snap_boost, cur_auto, cur_boost;
     unsigned long flags;
     (void)work;
@@ -935,15 +944,15 @@ static void nv_rs_gpu_nice_work_fn(struct work_struct *work)
     snap_pending = nv_rs_gpu_nice_snap_has_pending;
     snap_auto = nv_rs_gpu_nice_snap_auto;
     snap_boost = nv_rs_gpu_nice_snap_boost;
-    if (snap_count && !snap_pending && snap_gen == live_gen &&
-        snap_auto == cur_auto && snap_boost == cur_boost) {
+    eligible = snap_count && !snap_pending && snap_gen == live_gen &&
+               snap_auto == cur_auto && snap_boost == cur_boost;
+    if (eligible) {
         memcpy(nv_rs_gpu_nice_work_prev, nv_rs_gpu_nice_snap,
                snap_count * sizeof(nv_rs_gpu_nice_work_prev[0]));
     }
     spin_unlock_irqrestore(&nv_rs_gpu_nice_snap_lock, flags);
 
-    if (snap_count && !snap_pending && snap_gen == live_gen &&
-        snap_auto == cur_auto && snap_boost == cur_boost) {
+    if (eligible) {
         u32 i;
         bool changed = false;
 

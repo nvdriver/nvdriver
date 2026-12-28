@@ -120,6 +120,7 @@ static struct mock_proc g_procs[8];
 static u32 g_proc_count;
 static bool g_has_pending_work;
 static bool g_has_tracked = true;
+static bool g_remove_last_on_drain;
 static unsigned int g_pid_info_calls;
 static unsigned int g_sync_pid_calls;
 static unsigned int g_drain_calls;
@@ -155,7 +156,7 @@ static u32 nv_rs_gpu_nice_list_pids(void *node, u32 *out_pids, u32 cap)
     u32 i, n = 0;
     (void)node;
     assert(nv_rs_rmapi_lock.locked);
-    for (i = 0; i < g_proc_count && n < cap; i++)
+    for (i = 0; g_has_tracked && i < g_proc_count && n < cap; i++)
         out_pids[n++] = g_procs[i].pid;
     return n;
 }
@@ -177,6 +178,8 @@ static void nv_rs_gpu_nice_drain(void *node, bool tick_backoff)
     (void)tick_backoff;
     assert(nv_rs_rmapi_lock.locked);
     g_drain_calls++;
+    if (g_remove_last_on_drain)
+        g_has_tracked = false;
 }
 
 static bool nv_rs_gpu_nice_has_pending_work(void *node)
@@ -350,11 +353,22 @@ int main(void)
     run_tick();
     CHECK(g_rmapi_lock_acquires == 16); /* steady-state lockless fast path */
     CHECK(nv_rs_gpu_nice_work.pending);
-    g_proc_count = 0;
     g_has_tracked = false;
     nv_rs_gpu_nice_invalidate_snapshot();
     run_tick();
     CHECK(g_rmapi_lock_acquires == 17);
+    CHECK(!nv_rs_gpu_nice_work.pending);
+
+    /* 13. Manual sync drains the last TSG while a tick is already queued. */
+    g_has_tracked = true;
+    run_tick();
+    CHECK(nv_rs_gpu_nice_work.pending);
+    g_remove_last_on_drain = true;
+    nv_rs_rmapi_lock_acquire();
+    nv_rs_gpu_nice_sync_all_locked(false);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    CHECK(!g_has_tracked && nv_rs_gpu_nice_snap_count == 0);
+    run_tick();
     CHECK(!nv_rs_gpu_nice_work.pending);
 
     printf("{\"gpu_nice_snapshot_checks\":%u}\n", checks);
