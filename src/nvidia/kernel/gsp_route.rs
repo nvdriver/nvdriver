@@ -14,6 +14,7 @@ use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
 use crate::ga10x_objects::{self as objs, rm_free_confirmed};
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
+use nv_rs_core::gpu::fb_heap_gmc;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::rm_ctrl_cache::{tail_route_is_default, Lookup, RmCtrlCache};
 use nv_rs_core::rmapi::channel::Engine;
@@ -818,6 +819,7 @@ fn notify_display_semaphores<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc
 
 const CLASS_ROOT: u32 = 0;
 const ST_BUSY_RETRY: u32 = 0x03;
+const ST_GENERIC: u32 = nv_rs_core::rmapi::status::GENERIC.0;
 const ST_INSUFFICIENT_RESOURCES: u32 = 0x1a;
 const ST_INSUFFICIENT_PERMISSIONS: u32 = 0x1b;
 const ST_INVALID_ARGUMENT: u32 = 0x1f;
@@ -3523,12 +3525,15 @@ fn gsp_vf_voltage_control(cmd: u32) -> bool {
 /// copies 624 bytes from its own OBJVBIOS or returns `NOT_SUPPORTED` when it has none (580
 /// `gsp_ga10x.bin` task image VA `0x1445054`, 620 `0x134ca34`). The pre-GSP zero record must not
 /// stand in for that refusal.
-/// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; a local NOT_SUPPORTED
-/// for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
+/// Also every control of `GF100_SUBDEVICE_INFOROM` (`0x90e7`): the object lives in GSP-RM ([`gsp_only`]), and the
+/// controls carry `ROUTE_TO_PHYSICAL` (flags `0x58`).
+/// The pre-GSP answers are GV100-only defaults (300 W; `INVALID_STATE`; NOT_READY for `0x90e7_0113`; a local
+/// NOT_SUPPORTED for `0x2080_e0af`; a local OK for the 12-byte `0x2080_206f`) and must not replace GSP-RM's
 /// status or copyback.
 #[inline]
 fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
     ((0x2080_a610..=0x2080_a61f).contains(&cmd) && cmd != 0x2080_a613)
+        || class == CLASS_SUBDEVICE_INFOROM
         || (class == 0x2080
             && (matches!(
                 cmd,
@@ -4241,6 +4246,13 @@ pub(crate) fn pre_for_file(
         0x2080_01b2 if m.class == 0x2080 && params.len() >= 4 => {
             wr(params, 0, g.recovery_action());
             wr(top, 28, 0);
+            return Some(0);
+        }
+        // NV2080_CTRL_CMD_FB_STATS_GET (9728 bytes, 615+, flags 0x8, no ROUTE_TO_PHYSICAL):
+        // `subdeviceCtrlCmdFbStatsGet_IMPL`. GSP-RM has no CPU-RM regions and answers GENERIC.
+        fb_heap_gmc::CMD_FB_STATS_GET if m.class == 0x2080 && g.gmc() => {
+            let st = fb_stats_get(g, params);
+            wr(top, 28, st);
             return Some(0);
         }
         // NV2080_CTRL_CMD_GPU_GET_ID (4 bytes): `subdeviceCtrlCmdGpuGetId_IMPL` returns `gpuId`.
@@ -5311,10 +5323,9 @@ pub(crate) fn pre_for_file(
     } else if copied_back
         && cmd == nv_rs_core::rmapi::ctrl_ext3::CMD_FB_1320
         && m.class == 0x2080
-        && !g.gmc()
-        && (g.is_gb20x() || g.mem.turing_580_total)
+        && (g.gmc() || g.is_gb20x() || g.mem.turing_580_total)
     {
-        // A decoded region table (615/R580 GB20x), or the 580 Turing static-info heap, which has no decoded
+        // A decoded region table (615+, or R580 GB20x), or the 580 Turing static-info heap, which has no decoded
         // `pma`: the stock CPU-RM carves its reserved memory and reserved heap off the top of the single region.
         // A VRAM limit (`vram_limit_mb`) caps the carve as it caps `HEAP_SIZE`, so both answer the same total.
         let pma = if g.mem.turing_580_total {
@@ -6304,7 +6315,7 @@ fn sync_hwmon_from_gsp_reply(node: &mut Node, gpu_id: u32, cmd: u32, params: &[u
 /// `HEAP_RECLAIMABLE` 0x44 under a driver profile: 615.71.09 and later answer it on the CPU
 /// (`kern_mem_sys_ctrl.c:507`), 580.178.04 ends at 0x3b.
 fn fb_info_host_indices(g: &Ga10xGpu) -> impl Fn(u32) -> bool + use<> {
-    let (bar1, gmc) = (bar1_stats(g).is_some(), g.gmc());
+    let (bar1, gmc) = (static_bar1(g) || bar1_stats(g, None).is_some(), g.gmc());
     move |idx| match idx {
         0x09 | 0x12 | 0x15 | 0x16 | 0x29 => true,
         0x1d | 0x1f => bar1,
@@ -6348,7 +6359,10 @@ fn patch_fb_info_v2_heap(
             idx if !host(idx) => {}
             0x09 => needs_heap = true,
             0x12 | 0x16 => needs_free = true,
-            0x1d | 0x1f => needs_bar1 = true,
+            0x1d | 0x1f => {
+                needs_bar1 = true;
+                needs_free |= static_bar1(g);
+            }
             // the stock CPU-RM's answer (`memmgrGetRsvdSizeForSr_GM107`, 580.178.04 and 620.85.02
             // `mem_mgr_gm107.c`): 512 MiB on a GSP client whatever the FB size. GSP-RM, not a GSP client itself,
             // answers 256 MiB below 31 GiB of FB.
@@ -6376,9 +6390,26 @@ fn patch_fb_info_v2_heap(
         heap.size,
         heap.free,
         heap.largest_free,
-        bar1_stats(g).map(|b| b.bytes()),
+        bar1_stats(g, needs_free.then(|| heap.in_use())).map(|b| b.bytes()),
     );
     Ok(())
+}
+
+/// `NV2080_CTRL_CMD_FB_STATS_GET` on a GSP client: the CPU side's numbers, then GSP-RM's own through the internal
+/// subdevice (`subdeviceCtrlCmdFbStatsGet_IMPL`, 615.71.09 `mem_mgr_ctrl.c`).
+#[inline(never)]
+fn fb_stats_get(g: &mut Ga10xGpu, params: &mut [u8]) -> u32 {
+    let stats = g.mem.fb_stats(g.reserved_regions());
+    if !stats.write(params) {
+        return ST_GENERIC;
+    }
+    let (client, subdevice) = (g.mem.info.client, g.mem.info.subdevice);
+    status(require_copyback(g.rm_control_with_copyback(
+        client,
+        subdevice,
+        fb_heap_gmc::CMD_GSP_FB_STATS_GET,
+        &mut params[fb_heap_gmc::FB_STATS_GSP_ENTRY..],
+    )))
 }
 
 /// `NV_CONF_COMPUTE_CTRL_CMD_GPU_GET_VIDMEM_SIZE` (`0xcb330106`, 24 bytes: `hSubDevice` +0, `protectedMemSizeInKb`
@@ -6416,6 +6447,13 @@ pub(crate) struct HeapInfo {
     pub free: u64,
     /// `LARGEST_FREE_REGION_SIZE_KB`'s bytes; 0 unless `free` is asked for.
     pub largest_free: u64,
+}
+
+impl HeapInfo {
+    /// Stock's `fbInUse`, for a heap read with `free`.
+    fn in_use(&self) -> u64 {
+        self.size.saturating_sub(self.free)
+    }
 }
 
 /// [`HeapInfo`] from the kernel-side client heap `[client_base, client_last]` and `Node`'s live video-memory
@@ -6463,13 +6501,29 @@ pub(crate) fn heap_info(
     })
 }
 
-/// What stock's BAR1 VA heap would report for a GA10x GPU (`gpu::bar1_stats`): on the 580 Turing path
-/// (`turing_580_total` and non-GMC) the stock aperture-based value; with an active dynamic BAR1 window, the
-/// aperture less what that window has mapped (stock divergence SD-161: the 1:1 static prefix below the window is
-/// not counted); `None` without either, where GSP-RM's own `FB_GET_INFO` answer stands and RUSD's
-/// `bar1MemoryInfo` is not written.
-fn bar1_stats(g: &Ga10xGpu) -> Option<nv_rs_core::rmapi::gpu::Bar1Stats> {
-    use nv_rs_core::rmapi::gpu::bar1_stats as stats;
+/// Whether BAR1 shows all client video memory through the static 1:1 mapping alone, as with a resizable BAR of the
+/// size of video memory (stock's `kbusIsStaticBar1Enabled`).
+fn static_bar1(g: &Ga10xGpu) -> bool {
+    let mem = &g.mem;
+    !g.dyn_bar1.is_active()
+        && !mem.zero_fb
+        && mem.bar1_phys != 0
+        && mem.client_base <= mem.client_last
+        && mem.bar1_mapped > mem.client_last
+        && mem.bar1_mapped <= mem.bar1_size
+}
+
+/// What stock's BAR1 VA heap would report for a GA10x GPU: with a static BAR1 ([`static_bar1`]) the aperture less
+/// the `fb_in_use` bytes of video memory (`gpu::static_bar1_stats`; `None` where the caller has no such number);
+/// otherwise `gpu::bar1_stats`: on the 580 Turing path (`turing_580_total` and non-GMC) the stock aperture-based
+/// value; with an active dynamic BAR1 window, the aperture less what that window has mapped (stock divergence
+/// SD-161: the 1:1 static prefix below the window is not counted). `None` without any of them, where GSP-RM's own
+/// `FB_GET_INFO` answer stands and RUSD's `bar1MemoryInfo` is not written.
+fn bar1_stats(g: &Ga10xGpu, fb_in_use: Option<u64>) -> Option<nv_rs_core::rmapi::gpu::Bar1Stats> {
+    use nv_rs_core::rmapi::gpu::{bar1_stats as stats, static_bar1_stats};
+    if static_bar1(g) {
+        return fb_in_use.map(|used| static_bar1_stats(g.mem.bar1_size, g.mem.bar1_mapped, used));
+    }
     if g.mem.turing_580_total && !g.gmc() {
         return Some(stats(g.mem.bar1_size, 0, 0));
     }
@@ -6609,10 +6663,10 @@ pub(crate) fn post(
         // NV_ESC_RM_ALLOC_OBJECT (NVOS05: hRoot, hParent, hNew, hClass, status at +0x10) allocates through the same
         // server path as 0x2b, without parameters. NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED take optional ones
         // (`RS_OPTIONAL` in resource_list.h), so their GSP-RM object is made here as for 0x2b, with the same rollback.
-        // NV20_SUBDEVICE_DIAG takes none at all.
+        // NV20_SUBDEVICE_DIAG and GF100_SUBDEVICE_INFOROM take none at all.
         0x28 if top.len() >= 0x14 => {
             let (client, parent, object, class) = (rd(top, 0), rd(top, 4), rd(top, 8), rd(top, 12));
-            if rd(top, 0x10) != 0 || !matches!(class, 0x2081 | 0x2082 | 0x208f) {
+            if rd(top, 0x10) != 0 || !gsp_subdevice_api(class) {
                 return;
             }
             post_alloc_or_drop(node, os, top, 0x10, (client, parent, object, class), &mut [], owner);
@@ -7262,6 +7316,7 @@ fn map_dma_ga10x(
         nv_rs_core::rmapi::memory::Backing::UserPages {
             pages,
             gpu_cacheable,
+            pte_kind,
             ..
         } => {
             let Ok((kind, read_only, volatile)) =
@@ -7271,7 +7326,7 @@ fn map_dma_ga10x(
                     kind_override,
                     true,
                     gpu_cacheable,
-                    0,
+                    pte_kind,
                     dma_pte_kind,
                 )
             else {
@@ -8626,9 +8681,21 @@ fn pre_free_virtual_sparse(
     }
 }
 
+/// `GF100_SUBDEVICE_INFOROM` (`GenericEngineApi`, `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` in the 580.178.04 and 615.71.09
+/// resource_list.h; no parameters). Its controls (`0x90e7_xxxx`) are ROUTE_TO_PHYSICAL: only GSP-RM knows whether the
+/// board's InfoROM has a black box, `NOT_SUPPORTED` on an RTX 4090.
+const CLASS_SUBDEVICE_INFOROM: u32 = 0x90e7;
+
+/// The subdevice API objects GSP-RM makes itself, which 0x2b and 0x28 both allocate: NV2081_BINAPI,
+/// NV2082_BINAPI_PRIVILEGED, NV20_SUBDEVICE_DIAG and GF100_SUBDEVICE_INFOROM.
+fn gsp_subdevice_api(class: u32) -> bool {
+    matches!(class, 0x2081 | 0x2082 | 0x208f | CLASS_SUBDEVICE_INFOROM)
+}
+
 /// The classes that live in GSP-RM on Turing–Blackwell GPUs (nvdriver keeps a placeholder for the handle).
 fn gsp_only(class: u32) -> bool {
-    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x2081 | 0x2082 | 0x208f | 0x9096)
+    matches!(class, 0xa06c | 0x9067 | 0x9072 | 0x9096)
+        || gsp_subdevice_api(class)
         || is_gsp_channel_class(class)
         || is_gsp_gr_class(class)
         || is_gsp_copy_class(class)
@@ -9096,22 +9163,21 @@ fn post_alloc(
         // NV2081_BINAPI and NV2082_BINAPI_PRIVILEGED (both `RS_FLAGS_ALLOC_RPC_TO_PHYS_RM` in the 580.178.04 and
         // 615.71.09 resource_list.h; the privileged one's administrator check, `RS_FLAGS_ALLOC_PRIVILEGED`, is done by
         // the server's class flags before this), NV20_SUBDEVICE_DIAG (0x208f, `RS_FLAGS_ALLOC_RPC_TO_ALL`; its controls
-        // are ROUTE_TO_PHYSICAL, e.g. `0x208f_1105` GPU_VERIFY_INFOROM), KEPLER_DEVICE_VGPU (0xa080, Open-IOV / VGX vGPU config),
+        // are ROUTE_TO_PHYSICAL, e.g. `0x208f_1105` GPU_VERIFY_INFOROM), GF100_SUBDEVICE_INFOROM, KEPLER_DEVICE_VGPU
+        // (0xa080, Open-IOV / VGX vGPU config),
         // Display RM classes (0x0073 DispCommon, NvDisplay *70, DispSfUser *71,
         // DispCapabilities *73, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel),
         // and ZBC (0x9096).
-        c if c == 0x2081
-            || c == 0x2082
-            || c == 0x208f
+        c if gsp_subdevice_api(c)
             || c == 0xa080
             || is_gsp_display_class(c)
             || is_gsp_sync_export_class(c) =>
         {
             let Some(par) = find_parent(node, client, parent, object, owner) else {
-                // a binary-API object whose parent GSP-RM does not have for this caller on this GPU (e.g. a
+                // a subdevice API object whose parent GSP-RM does not have for this caller on this GPU (e.g. a
                 // subdevice allocated through 0x28 without parameters): refuse it rather than leave a handle with no
                 // object, as for channels below
-                if matches!(class, 0x2081 | 0x2082) {
+                if gsp_subdevice_api(class) {
                     return node
                         .classes
                         .find(client, object)
@@ -15858,10 +15924,16 @@ impl rusd::ShadowIo for RusdPages {
 /// (`rusd::write_bar1_memory_info`). Stock calls it at the end of every BAR1 map and unmap (`kbusMapFbAperture_GM107`,
 /// `kbusUnmapFbAperture_GM107`, failed ones included) and of `kbusStatePostLoad_GM107`; here the dynamic window's
 /// map, unmap and pending-unmap retry ([`ga10x::bar1_map_dynamic`]), the link ([`rusd_link`]) and the end of
-/// every escape ([`rusd_mem_refresh`]). The kernel side is the section's only writer: GSP-RM does not write it
-/// and `rusd::refresh_shadow` does not copy it; every caller holds the RM API node's lock.
+/// every escape ([`rusd_mem_refresh`]). A static BAR1's section changes with the video memory in use, so
+/// [`rusd_write_pma`] writes it, as stock's `_memmgrPmaStatsUpdateCb` does. The kernel side is the section's only
+/// writer: GSP-RM does not write it and `rusd::refresh_shadow` does not copy it; every caller holds the RM API node's
+/// lock.
 pub(crate) fn rusd_write_bar1(g: &Ga10xGpu) {
-    let (Some(mut io), Some(b)) = (RusdPages::of(g), bar1_stats(g)) else {
+    rusd_write_bar1_stats(g, bar1_stats(g, None));
+}
+
+fn rusd_write_bar1_stats(g: &Ga10xGpu, stats: Option<nv_rs_core::rmapi::gpu::Bar1Stats>) {
+    let (Some(mut io), Some(b)) = (RusdPages::of(g), stats) else {
         return;
     };
     let info = rusd::Bar1MemoryInfo {
@@ -15886,7 +15958,7 @@ pub(crate) fn rusd_write_bar1(g: &Ga10xGpu) {
 /// allocation and free; nvdriver's heap is the RM API node's, so it is written at the end of the escape, close or
 /// release that changed it, and of each allocation and free the kernel side makes for itself outside an escape
 /// (`rmapi_node::kernel_vram_alloc`, `kernel_vram_free`: modeset scanout buffers, HMM roots) ([`rusd_mem_refresh`]),
-/// before the caller sees the result (stock divergence SD-161).
+/// before the caller sees the result (stock divergence SD-161). A static BAR1's `bar1MemoryInfo` follows it.
 fn rusd_write_pma(node: &mut Node, g: &mut Ga10xGpu, force: bool) {
     let Some(mut io) = RusdPages::of(g) else {
         return;
@@ -15911,6 +15983,9 @@ fn rusd_write_pma(node: &mut Node, g: &mut Ga10xGpu, force: bool) {
             (heap.free >> 20) as u32,
             0,
         );
+    }
+    if static_bar1(g) {
+        rusd_write_bar1_stats(g, bar1_stats(g, Some(heap.in_use())));
     }
 }
 
@@ -15967,17 +16042,173 @@ mod tests {
         }
     }
 
-    /// NV20_SUBDEVICE_DIAG lives in GSP-RM like the binary-API objects, and the InfoROM check on it is routed there.
+    /// NV20_SUBDEVICE_DIAG and GF100_SUBDEVICE_INFOROM live in GSP-RM like the binary-API objects, and the InfoROM
+    /// check and the black-box queries on them are routed there.
     #[test]
     fn subdevice_diag_objects_live_in_gsp_rm() {
         use nv_rs_core::rmapi::server::{control_info, gsp_host_side_control};
-        for class in [0x2081, 0x2082, 0x208f] {
+        for class in [0x2081, 0x2082, 0x208f, CLASS_SUBDEVICE_INFOROM] {
             assert!(gsp_only(class), "{class:#x}");
         }
         assert!(!gsp_only(0x2080));
-        assert_eq!(control_info(0x208f_1105).unwrap().flags & 0x40, 0x40);
-        assert!(!gsp_host_side_control(0x208f_1105));
-        assert!(validate(0x208f_1105, 8, false, false, None).is_ok());
+        for cmd in [0x208f_1105, 0x90e7_0113, 0x90e7_0119] {
+            let info = control_info(cmd).unwrap();
+            assert_eq!(info.flags & 0x40, 0x40, "{cmd:#x}");
+            assert!(!gsp_host_side_control(cmd), "{cmd:#x}");
+            // GSP-RM's NOT_SUPPORTED reaches the client instead of the GV100's NOT_READY for 0x90e70113
+            assert_eq!(gsp_not_supported_is_final(cmd >> 16, cmd), cmd >> 16 == CLASS_SUBDEVICE_INFOROM);
+            assert!(validate(cmd, info.param_size as usize, false, false, None).is_ok(), "{cmd:#x}");
+        }
+    }
+
+    /// The RM server's record of an object it made as `Kind::BinaryApi` (`GpuClasses::child`).
+    fn binary_api_entry(
+        gpu_id: u32,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        instance: u32,
+    ) -> nv_rs_core::rmapi::gpu::Entry {
+        nv_rs_core::rmapi::gpu::Entry {
+            client,
+            handle,
+            parent,
+            kind: nv_rs_core::rmapi::gpu::Kind::BinaryApi,
+            gpu_id,
+            instance,
+            cache_instance: None,
+            watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
+            resource_locks: [0; 3],
+            va_mode: 0,
+            va_plain: false,
+            default_va_geometry: false,
+            dma_offset: 0,
+            dma_limit: 0,
+            default_pdb: None,
+            default_space_id: 0,
+            ctxdma_flags: 0,
+            ctxdma_offset: 0,
+            ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
+            is_notifier: false,
+        }
+    }
+
+    /// NVML's InfoROM object is allocated in GSP-RM, without parameters.
+    #[test]
+    fn post_alloc_creates_the_inforom_object_in_gsp_rm() {
+        use nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES as H;
+        let (gpu, client) = (0x0007_0017u32, 0xc1e0_0017u32);
+        let (subdevice, inforom) = (0x2080_0017u32, 0x90e7_0017u32);
+        assert!(add(Mirror {
+            gpu,
+            owner: 1,
+            client,
+            parent: client,
+            object: subdevice,
+            class: 0x2080,
+            ..EMPTY
+        }));
+        let reply = [0u8; H];
+        let mut node = Node::new();
+        // the RM server records the object before `post_alloc`
+        assert!(node
+            .classes
+            .insert_entry(binary_api_entry(gpu, client, subdevice, inforom, CLASS_SUBDEVICE_INFOROM))
+            .is_ok());
+        let (st, sent) = crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_ALLOC, &reply)], |gsp| {
+            let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                post_alloc(&mut node, client, subdevice, inforom, CLASS_SUBDEVICE_INFOROM, &mut [], 1)
+            });
+            (st, gsp.test_cmdq_payload(0, H))
+        });
+        let mirrored = find_slot(client, inforom).is_some();
+        drop_client(gpu, client);
+        assert_eq!(st, Some(0));
+        assert!(mirrored); // its controls find GSP-RM's object
+        assert_eq!(
+            [rd(&sent, 0), rd(&sent, 4), rd(&sent, 8), rd(&sent, 12)],
+            [client, subdevice, inforom, CLASS_SUBDEVICE_INFOROM]
+        );
+    }
+
+    /// Without the parent in GSP-RM (a subdevice made through 0x28 has no mirror) there is no object to answer the
+    /// controls, so the allocation fails and nothing is sent.
+    #[test]
+    fn post_alloc_refuses_a_subdevice_api_object_without_a_mirrored_parent() {
+        let (gpu, client) = (0x0007_0018u32, 0xc1e0_0018u32);
+        let (subdevice, object) = (0x2080_0018u32, 0x90e7_0018u32);
+        for class in [0x2081, 0x2082, 0x208f, CLASS_SUBDEVICE_INFOROM] {
+            let mut node = Node::new();
+            assert!(node
+                .classes
+                .insert_entry(binary_api_entry(gpu, client, subdevice, object, class))
+                .is_ok());
+            let (st, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                let st = ga10x::with_test_control_gpu(gpu, gsp, || {
+                    post_alloc(&mut node, client, subdevice, object, class, &mut [], 1)
+                });
+                (st, gsp.test_cmdq_writes())
+            });
+            assert_eq!((st, writes), (Some(ST_INVALID_STATE), 0), "{class:#x}");
+            assert!(find_slot(client, object).is_none(), "{class:#x}");
+        }
+    }
+
+    /// FB_STATS_GET on an RTX 4090 with GSP-RM 615: the CPU side's numbers, and GSP-RM's entry asked for with the
+    /// internal client and subdevice. GENERIC, and nothing sent, without the regions stock looks up.
+    #[test]
+    fn fb_stats_get_joins_the_cpu_side_and_gsp_rms_entry() {
+        use fb_heap_gmc::{PmaRegions, ReservedRegions, FB_STATS_BYTES, FB_STATS_ENTRY_BYTES, FB_STATS_GSP_ENTRY};
+        const H: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let run = |regions: ReservedRegions, status: u32, replies: usize| {
+            let mut reply = std::vec![0x5au8; H + FB_STATS_ENTRY_BYTES];
+            reply[..H].fill(0);
+            wr(&mut reply, 12, status);
+            wr(&mut reply, 16, FB_STATS_ENTRY_BYTES as u32);
+            let replies = std::vec![(fw::function::GSP_RM_CONTROL, &reply[..]); replies];
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                gsp.reserved_gmc = regions;
+                let mut params = std::vec![0u8; FB_STATS_BYTES];
+                let st = ga10x::with_test_control_gpu(1, gsp, || {
+                    let g = ga10x::get(1).expect("test gpu");
+                    g.mem.info.fb_length = 0x5_ff40_0000;
+                    g.mem.info.client = 0xc1d0_0001;
+                    g.mem.info.subdevice = 0xabcd_2080;
+                    g.mem.info.pma = PmaRegions::single_region(0x65a_0000, 0x5_f242_ffff).unwrap();
+                    g.mem.access_map = 0x8_0000;
+                    g.mem.has_display = true;
+                    g.mem.int_used = 0x20_0000;
+                    fb_stats_get(g, &mut params)
+                });
+                let sent = (gsp.test_cmdq_writes() > 0).then(|| {
+                    let b = gsp.test_cmdq_payload(0, H);
+                    [rd(&b, 0), rd(&b, 4), rd(&b, 8)]
+                });
+                (st, params, sent)
+            })
+        };
+        let regions = ReservedRegions {
+            total: 0x65a_0000 + 0xcfd_0000,
+            gsp_carveout: 0x9f0_0000,
+            untagged: 0x65a_0000,
+        };
+        let asked = Some([0xc1d0_0001, 0xabcd_2080, fb_heap_gmc::CMD_GSP_FB_STATS_GET]);
+
+        let (st, params, sent) = run(regions, 0, 1);
+        assert_eq!((st, sent), (0, asked));
+        assert_eq!(fw::rd64(&params, 0), Ok(25_757_220_864));
+        assert_eq!(fw::rd64(&params, 8), Ok(25_333_661_696));
+        assert_eq!(fw::rd64(&params, 32), Ok(98_893_824));
+        assert_eq!(fw::rd64(&params, 40), Ok(98_893_824 - 0x20_0000));
+        assert!(params[FB_STATS_GSP_ENTRY..].iter().all(|&b| b == 0x5a));
+
+        let (st, _, sent) = run(regions, ST_NOT_SUPPORTED, 1);
+        assert_eq!((st, sent), (ST_NOT_SUPPORTED, asked));
+
+        let (st, params, sent) = run(ReservedRegions::default(), 0, 0);
+        assert_eq!((st, sent), (ST_GENERIC, None));
+        assert!(params.iter().all(|&b| b == 0));
     }
 
     /// The display INTERNAL controls (flags 0xc0) from user space: INVALID_ARGUMENT for a size that is not the
@@ -16321,6 +16552,52 @@ mod tests {
             assert_eq!((word(2), word(4)), (SEQ + 6, 1u64 << 30));
             // nothing past the two sections
             assert!((5..0x1000 / 8).all(|i| word(i) == 0));
+        });
+    }
+
+    /// With a static BAR1 over all client video memory, RUSD's `bar1MemoryInfo` and `FB_GET_INFO` count the video
+    /// memory in use as the BAR1 use. A static mapping that ends below the client heap's end does not count so.
+    #[test]
+    fn a_static_bar1_reports_the_video_memory_in_use() {
+        let mut buf = std::vec![0u64; 0x1000 / 8];
+        let base = buf.as_ptr();
+        // SAFETY: `buf` outlives every read; the writes under test are done when each read runs
+        let word = |i: usize| unsafe { core::ptr::read_volatile(base.add(i)) };
+        let mut node = Node::new();
+        with_dyn_bar1_test_gpu_on(&mut node, |g, node| {
+            const SIZE_KIB: u64 = 2 << 20;
+            g.dyn_bar1.clear_and_free();
+            g.mem.bar1_phys = 0x70_0000_0000;
+            g.mem.bar1_size = SIZE_KIB << 10;
+            g.mem.bar1_mapped = g.mem.client_last;
+            assert!(!static_bar1(g) && !fb_info_host_indices(g)(0x1d));
+            g.mem.bar1_mapped = 0x6000_0000;
+            assert!(static_bar1(g) && fb_info_host_indices(g)(0x1d) && fb_info_host_indices(g)(0x1f));
+            g.rusd_linked = true;
+            node.classes.rusd.add_buffer(1, 0x1234, false, true).unwrap();
+            rusd_attach_sections(node, g, buf.as_mut_ptr() as u64, rusd::SHARED_DATA_BYTES_620 as u64);
+            assert_eq!(word(1), SIZE_KIB | (SIZE_KIB << 32));
+            node.classes
+                .memory
+                .insert(video_object(0x10, 0x0600_0000, 4 << 20))
+                .unwrap();
+            rusd_mem_refresh(node);
+            assert_eq!(word(1), SIZE_KIB | ((SIZE_KIB - 4096) << 32));
+            // the BAR1 indices alone, as nvidia-smi asks for them
+            let mut params = [0u8; 4 + 2 * 8];
+            wr(&mut params, 0, 2);
+            wr(&mut params, 4, 0x1d);
+            wr(&mut params, 12, 0x1f);
+            patch_fb_info_v2_heap(g, node, 1, &mut params).expect("patch");
+            assert_eq!(u64::from(rd(&params, 8)), SIZE_KIB - 4096);
+            assert_eq!(u64::from(rd(&params, 16)), SIZE_KIB - (0x6000_0000 >> 10));
+            node.classes.memory.remove(0xc1d0_0001, 0x10).unwrap();
+            rusd_mem_refresh(node);
+            assert_eq!(word(1), SIZE_KIB | (SIZE_KIB << 32));
+            g.rusd_kaddr = 0;
+            g.rusd_linked = false;
+            g.mem.bar1_mapped = 0;
+            g.mem.bar1_phys = 0;
         });
     }
 
@@ -19378,29 +19655,7 @@ mod tests {
         let mut node = Node::new();
         assert!(node
             .classes
-            .insert_entry(nv_rs_core::rmapi::gpu::Entry {
-                client,
-                handle: vgpu_obj,
-                parent: device,
-                kind: nv_rs_core::rmapi::gpu::Kind::BinaryApi,
-                gpu_id: gpu,
-                instance: 0xa080,
-                cache_instance: None,
-                watchdog: nv_rs_core::rmapi::providers::kernel_rc::Requests::default(),
-                resource_locks: [0; 3],
-                va_mode: 0,
-                va_plain: false,
-                default_va_geometry: false,
-                dma_offset: 0,
-                dma_limit: 0,
-                default_pdb: None,
-                default_space_id: 0,
-                ctxdma_flags: 0,
-                ctxdma_offset: 0,
-                ctxdma_limit: 0,
-                ctxdma_memory_id: 0,
-                is_notifier: false,
-            })
+            .insert_entry(binary_api_entry(gpu, client, device, vgpu_obj, 0xa080))
             .is_ok());
         let mut params = [0u8; 4];
         let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {

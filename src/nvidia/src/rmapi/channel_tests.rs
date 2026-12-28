@@ -4765,12 +4765,14 @@ fn dma_map_read_only_decision() {
         pages: 1,
         writable: false,
         gpu_cacheable: false,
+        pte_kind: 0,
     };
     let rw = Backing::UserPages {
         lock: 1,
         pages: 1,
         writable: true,
         gpu_cacheable: false,
+        pte_kind: 0,
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
@@ -4815,7 +4817,7 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
     let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
     assert!(lookup_user.contains("gpu_cacheable"));
-    assert!(lookup_user.contains("(false, pages, 0, !writable, gpu_cacheable)"));
+    assert!(lookup_user.contains("(false, pages, pte_kind, !writable, gpu_cacheable)"));
 }
 
 #[test]

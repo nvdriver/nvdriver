@@ -743,7 +743,7 @@ Existing entries keep their original numbers.
   external mapping gets the kind of its memory object, also through a peer aperture (`nvGpuOpsBuildExternalAllocPtes`,
   `nv_gpu_ops.c:3934-3956`), and only the default kind is translated for the mapping GPU
   (`memmgrGetHwPteKindFromSwPteKind_TU102`, `mem_mgr_tu102.c:524-536`). Pinned user memory records the kind of its
-  layout (`os_desc_mem.c:257-270`). Channel resources (graphics context buffers) get the kind of their memory
+  layout (`os_desc_mem.c`, `memdescSetPteKind`). Channel resources (graphics context buffers) get the kind of their memory
   descriptor, only the default kind translated (`nvGpuOpsGetChannelResourcePtes`, `nv_gpu_ops.c:10818`). Nothing found
   in the source sets one for these buffers, so stock probably writes 0 there (read, not observed). An MMU version 3
   entry (Hopper and later) has four bits for the kind. For a larger one stock writes a valid entry with the low four
@@ -755,16 +755,18 @@ Existing entries keep their original numbers.
     GPU.
   - Integrated UVM writes 6 for channel resources from Turing on. The bridge writes 0 on every GPU, as stock probably
     does.
-  - Pinned user memory records no kind: a block linear (before Turing) or depth/stencil layout gets the default kind.
+  - NVOS32 function 27 now records the uncompressed depth/stencil kind for pinned user pages on Turing,
+    Ampere and Ada. The mapping GPU still supplies the default for earlier block-linear layouts, other
+    architectures and requests with compression. NVOS02 imports and PRIME DMA-BUFs have no explicit layout.
   - Integrated UVM turns the 0xfe of a block linear object of a GPU before Turing into 6 when a Turing or later GPU
     maps it. Stock, and the bridge for the stock `nvidia-uvm.ko`, leave 0xfe.
   - Integrated UVM writes an empty entry for a kind above 0xf (most depth/stencil kinds from before Turing, such as
     0x11) when a GPU with MMU version 3 maps the object. The map call still returns OK, and access faults as unmapped.
 - **No longer different**: integrated UVM's own entries (managed memory, semaphore pools) had kind 0 also from Turing
   on. `ga10x_kind` now writes 6 there, in MMU versions 2 and 3.
-- **Why**: peer mappings and pinned user memory are older than the change that made external mappings use the object's
-  kind, which left them alone. The others come from the leaf writers, which translate kind 0 and Volta's kinds for all
-  entries; `from_v2_pte` drops an entry whose kind does not fit, so that access faults instead of using another kind
+- **Why**: peer mappings predate the change that made external mappings use the object's kind. Imported pages
+  only use the uncompressed Turing selector where the layout is known. The leaf writers translate kind 0 and Volta's kinds
+  for all entries. `from_v2_pte` drops an entry whose kind does not fit, so access faults instead of using another kind
   (0x11 would become 1, Z16).
 - **Stock's likely reason**: "NV_MMU_PTE_KIND_PITCH no longer exists" from Turing on (comment in `uvm_turing_mmu.c`).
 - **Suspect it when**: a kind violation (Xid 13 "2D KIND Violation") or wrong contents show up for block linear or
@@ -1082,6 +1084,10 @@ Existing entries keep their original numbers.
   below stock's: 0x2070000 of larger carve, 0x451000 held by our clients and 0xab0000 by which stock's 620 GSP-RM heap
   less its idle PMA use is larger than our 580 GSP-RM heap. The carve is now 0x6a00000 against stock's 0x30000 +
   0x5e40000. Contexts past what the pool holds take client-heap chunks (SD-102), which then count as used.
+  `FB_STATS_GET` (`0x2080132f`, 615+) reports stock's reservations, computed as the CPU-RM computes them, not the
+  pool's larger size. The pool keeps no owner per buffer, so what it has in use is one block of the last, unknown
+  owner in `cpuFbInfo.fbBlockInfo`, where stock lists its buffers by owner, and `reservedHeapFree` is stock's reserved
+  heap less that use, 0 once the pool holds more.
 - **Why:** the area holds the kernel side's page tables, instance blocks, USERD and context buffers in one bitmap
   allocator sized before any client exists; the context headroom is a fixed number of sets (SD-102 lends client-heap
   chunks when it is not enough). The memory is really withheld from clients, so reporting stock's larger free value
@@ -1089,10 +1095,12 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** not applicable (stock sizes one reserved heap by formula and grows nothing from PMA).
 - **Suspect it when:** the Vulkan device-local budget, CUDA's free memory or `HEAP_FREE` of a GA10x GPU is more than
   about 12 MiB plus the GSP-RM heap difference below stock's at idle, nvidia-smi's "Reserved" is higher than stock's
-  by more than that, or a context-heavy workload lends chunks (SD-102) sooner than before.
+  by more than that, a context-heavy workload lends chunks (SD-102) sooner than before, or a tool reads the CPU-RM's
+  video memory by owner.
 - **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`), `src/nvidia/src/gpu/fb_heap_gmc.rs`
-  (`stock_extra_context`, `reserved_heap`), `src/nvidia/kernel/ga10x.rs` (`stock_reserved_heap`),
-  `src/nvidia/kernel/gsp_route.rs` (`heap_info`), comments `stock divergence SD-177`.
+  (`stock_extra_context`, `reserved_heap`, `FbStats`), `src/nvidia/kernel/ga10x.rs` (`stock_reserved_heap`),
+  `src/nvidia/kernel/ga10x_mem.rs` (`fb_stats`), `src/nvidia/kernel/gsp_route.rs` (`heap_info`), comments
+  `stock divergence SD-177`.
 - **Status:** open.
 
 ## UVM
@@ -2968,29 +2976,24 @@ Existing entries keep their original numbers.
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
 
-### SD-273: a ThirdPartyP2P object does not check the address range or the device of the memory registered with it
-- **Stock:** by the open source (580.178.04, `third_party_p2p_ctrl.c`, `third_party_p2p.c`), `0x503c0104` finds the
-  memory with `memGetByHandleAndDevice`: memory of another device object than the ThirdPartyP2P object's own is
-  OBJECT_NOT_FOUND. The object keeps its registrations by memory handle and in a tree of their address ranges
-  (`btreeInsert`): a range that overlaps another one is INSERT_DUPLICATE_NAME.
-- **nvdriver:** the memory object keeps the handle of the one ThirdPartyP2P object it is registered with, and no
-  address. An overlapping range and memory of another device of the client are accepted. A second ThirdPartyP2P object
-  gets NOT_SUPPORTED for memory that is registered with the first, not OBJECT_NOT_FOUND. The numbers of the request are
-  hardly checked either: a size of 0, a range that is not on 64 KiB and a virtual address that wraps when the size is
-  added are accepted (stock: INVALID_ARGUMENT). An unknown memory handle, an offset plus size that wraps or lies behind
-  the end of the memory, and a second registration with the same object get NOT_SUPPORTED (stock: OBJECT_NOT_FOUND,
-  INVALID_ARGUMENT and INSERT_DUPLICATE_NAME).
-- **Why:** nothing in nvdriver uses the virtual address: `nv_rs_p2p_get_pages` takes a BAR1 offset. The offset and the
-  size are compared with the size of the memory and not kept. One registration for each memory object is enough,
-  because stock has no second one either: a memory object has one device, and a subdevice has at most one ThirdPartyP2P
-  object, which cannot be copied.
-- **Stock's likely reason:** `nvidia_p2p_get_pages` finds the memory by its address in that tree, so an address must
-  lead to one object.
-- **Suspect it when:** a program that registers a wrong range, or memory of another GPU, gets an error with stock and
-  none here.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`p2p_video_memory`), `src/nvidia/src/rmapi/memory.rs` (`Object::p2p`,
-  comment `stock divergence SD-273`).
-- **Status:** open.
+### SD-273: ThirdPartyP2P registration used to accept overlapping ranges on different handles
+- **Stock:** 580.178.04 `third_party_p2p_ctrl.c` and `third_party_p2p.c` keep registrations by memory handle and in
+  a tree of their virtual address ranges per ThirdPartyP2P object. Siblings on the same device can register
+  the same memory handle and VA. Overlap within one owner gives INSERT_DUPLICATE_NAME
+  (`src/nvidia/src/libraries/containers/btree/btree.c:403-421`).
+- **nvdriver:** `0x503c0104` checks the device, backing, 64 KiB alignment, nonzero size, both sums and allocation
+  bounds before checking duplicates. Each memory handle links its registrations. A separate index orders them
+  by client, ThirdPartyP2P handle and inclusive last address. Unregister and owner destruction affect only that
+  owner. Memory destruction removes all its registrations before the slot can be reused.
+- **Why:** the old implementation discarded the range because `nv_rs_p2p_get_pages` takes a BAR1 offset. That
+  interface is unchanged. A sorted vector permits binary search without adding a tree allocator. Insertion and
+  removal in the middle still move the following slot numbers.
+- **Stock's likely reason (guess):** a lookup by virtual address needs to identify a unique registration.
+- **Suspect it when:** two aliases can register overlapping ranges, adjacent ranges conflict, or a sibling
+  registration hides a malformed request or prevents a valid registration.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`p2p_video_memory`), `src/nvidia/src/rmapi/memory.rs`
+  (`Table::register_p2p_range`, `Table::end_p2p_registrations`).
+- **Status:** **Closed** for per-owner handle and virtual range checks, including sibling registrations.
 
 ### SD-121: a scheduled channel stays on the runlist while its timeslice is written
 - **Stock:** `0x0080170f` disables and preempts a scheduled channel, takes it off the runlist and unbinds it. Then it
@@ -4818,9 +4821,14 @@ Existing entries keep their original numbers.
   free = total first), then at the end of each escape, close or GPU release that changed video memory, and of each
   allocation and free the kernel side makes for itself outside an escape (a modeset scanout buffer, an HMM root),
   instead of inside each allocation and free. A section already published with the same values is not written again.
-  A GPU without a dynamic window (a ReBAR GPU on 1:1 static BAR1) gets no `bar1MemoryInfo`: stock's static-BAR1
-  formula (VA free plus the static map's size less the PMA memory in use) is not modelled, the section keeps
-  timestamp 0, and 620 userspace tries its read 100,000 times before it falls back to `FB_GET_INFO`.
+  A GPU whose static BAR1 covers all client video memory (ReBAR) answers stock's static-BAR1 formula, the aperture's
+  free VA plus the static map's size less the video memory in use (`gpu::static_bar1_stats`); its `bar1MemoryInfo` is
+  written with `pmaMemoryInfo`. Stock also has mappings outside the static one (the console, buffers of another kind
+  in pages below 2 MiB) and counts them; nvdriver maps everything through the static one. On an RTX 4090 with
+  615.71.09 they came to less than 1.4 MiB in two recordings and to 4.5 to 5.6 MiB in eight others (from
+  `nvidia-smi -q`, which shows whole MiB). A static BAR1 that does not cover the client memory gets no
+  `bar1MemoryInfo`: the section keeps timestamp 0, and 620 userspace tries its read 100,000 times before it falls back
+  to `FB_GET_INFO`.
 - **Why:** 620.85.02's Vulkan budget (`libnvidia-glcore`, the function at `0xac1860`) counts `bar1Size -
   bar1AvailSize` as the BAR1 heap's usage and gives it a budget of the heap size less that usage less a reserve.
   With the prefix counted, usage started at 106 MiB, and after a second device's mappings the budget fell to the
@@ -4830,10 +4838,11 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a program maps more device-local host-visible memory than the window has room for while
   `BAR1_AVAIL_SIZE` or the Vulkan budget still shows space (the values can claim up to `static_end` - 2688 KiB more
   than the window can map; the map then fails with `NV_ERR_NO_MEMORY`, as a full BAR1 does on stock); nvidia-smi's
-  BAR1 use differs from stock on a GA10x GPU; a ReBAR GPU's BAR1 budget queries are slow.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`), `src/nvidia/src/rmapi/rusd.rs` (`write_section`),
-  `src/nvidia/kernel/gsp_route.rs` (`bar1_stats`, `rusd_write_bar1`, `rusd_write_pma`, `rusd_mem_refresh`),
-  comments `stock divergence SD-161`.
+  BAR1 use differs from stock on a GA10x GPU by more than those mappings.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bar1_stats`, `static_bar1_stats`),
+  `src/nvidia/src/rmapi/rusd.rs` (`write_section`),
+  `src/nvidia/kernel/gsp_route.rs` (`static_bar1`, `bar1_stats`, `rusd_write_bar1`, `rusd_write_pma`,
+  `rusd_mem_refresh`), comments `stock divergence SD-161`.
 
 ### SD-164: a link of a GV100 whose peer has stopped is reported as down without reading its register
 

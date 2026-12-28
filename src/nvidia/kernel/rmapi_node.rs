@@ -2753,9 +2753,9 @@ pub(crate) unsafe fn lookup_memory(client: u32, handle: u32) -> Option<ExternalM
                 pages,
                 writable,
                 gpu_cacheable,
+                pte_kind,
                 ..
-                // no kind recorded, also for a block linear or depth layout (stock divergence SD-52)
-            } => (false, pages, 0, !writable, gpu_cacheable),
+            } => (false, pages, pte_kind, !writable, gpu_cacheable),
             Backing::Video {
                 offset, pte_kind, ..
             } => (true, offset, pte_kind, false, true),
@@ -9601,6 +9601,26 @@ pub(crate) fn with_uvm_backing<T>(
     }
 }
 
+/// `run` with the RM API node lock and `nv_rs_uvm_lock` held, both taken in RM lock order and waiting for a managed
+/// mmap (`nv_rs_uvm_lock_both`, uvm_node.c): for a change the managed mappings must see whole. `run` reaches the live
+/// engines through short borrows ([`with_live_engines_locked`]), none held across a mapping, whose TLB flushes reach
+/// them too.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn with_uvm_backing_and_uvm_lock<T>(run: impl FnOnce() -> T) -> T {
+    unsafe extern "C" {
+        fn nv_rs_uvm_lock_both();
+        fn nv_rs_uvm_unlock_both();
+    }
+    // SAFETY: process context with neither lock held (callers release theirs first), which may sleep; both are held
+    // until the unlock.
+    unsafe {
+        nv_rs_uvm_lock_both();
+        let result = run();
+        nv_rs_uvm_unlock_both();
+        result
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 static RETIREMENT_PENDING_SLOT_GPU: [core::sync::atomic::AtomicU32;
     crate::rmapi_engine::MAX_LIVE_GPUS] =
@@ -9836,6 +9856,64 @@ pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(gpu_id: u32) -> bool {
 pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(_gpu_id: u32) -> bool {
     false
 }
+
+/// `nvUvmInterfaceOwnPageFaultIntr` for `gpu_id`: a take (`own`) maps the managed pages that nvidia_rs left to its own
+/// fault service (`map`, `uvm_node::map_managed_for_take`), since stock nvidia-uvm.ko cannot service those faults. It
+/// maps them once nothing else can refuse the take any more ([`LiveEnginePool::prepare_fault_intr_take`]), so a take
+/// that is refused for the ring has mapped none. A take of an interrupt that stock already owns changes nothing: each
+/// managed mmap since the first take mapped its own pages, and what that take left out stays with the fault poll
+/// worker. `map` runs with no borrow of the live engines held, since its TLB flushes reach them. Caller holds the RM
+/// API node lock and `nv_rs_uvm_lock` ([`with_uvm_backing_and_uvm_lock`]), both across the whole change.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn change_fault_intr_owner(
+    gpu_id: u32,
+    own: bool,
+    map: impl FnOnce() -> crate::uvm_node::TakeBackfill,
+) -> Result<(), NvStatus> {
+    use crate::uvm_node::TakeBackfill;
+    if !own {
+        // SAFETY: the caller holds the RM API node lock, and no other borrow of the engines is live.
+        return unsafe { with_live_engines_locked(|engines| engines.set_fault_intr_owner(gpu_id, false)) };
+    }
+    // SAFETY: as above; the borrow ends with the call, before `map` runs.
+    if !unsafe { with_live_engines_locked(|engines| engines.prepare_fault_intr_take(gpu_id)) }? {
+        return Ok(());
+    }
+    let backfill = map();
+    if backfill == TakeBackfill::Failed {
+        return Err(nv_rs_core::uvm::status::NO_MEMORY);
+    }
+    // SAFETY: as above, a new borrow after `map` returned.
+    unsafe {
+        with_live_engines_locked(|engines| {
+            engines.set_fault_intr_owner(gpu_id, true)?;
+            if backfill == TakeBackfill::Partial {
+                engines.owe_take_backfill(gpu_id);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// A fault poll pass: for each GPU whose take still owes managed pages ([`LiveEnginePool::owed_take_backfills`]),
+/// `backfill(gpu_id)` maps them and answers whether all are mapped now; those GPUs owe nothing more
+/// ([`LiveEnginePool::take_backfill_done`]). `backfill` runs with no borrow of the live engines held, since its TLB
+/// flushes reach them. Caller holds the RM API node lock and `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retry_take_backfills(mut backfill: impl FnMut(u32) -> bool) {
+    // SAFETY: the caller holds the RM API node lock, which serializes every access to `LIVE_ENGINES`; the borrow
+    // ends with the call.
+    let owed = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).owed_take_backfills() };
+    for &gpu in &owed.gpus[..owed.len] {
+        if backfill(gpu) {
+            // SAFETY: as above, a new borrow after `backfill` returned.
+            unsafe { (*ptr::addr_of_mut!(LIVE_ENGINES)).take_backfill_done(gpu) };
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn retry_take_backfills(_backfill: impl FnMut(u32) -> bool) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_replayable_faults(
@@ -11661,6 +11739,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_has_ready_cancelled() -> bool {
     }
 }
 
+/// Whether the take of any GPU still owes managed pages ([`retry_take_backfills`]): the fault worker asks before it
+/// drops that reason to run.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_node_lock`, serializing all `LIVE_ENGINES` access.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_owes_take_backfill() -> bool {
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: caller holds `nv_rs_rmapi_node_lock`, serializing `LIVE_ENGINES`.
+        unsafe { (*ptr::addr_of!(LIVE_ENGINES)).owed_take_backfills().len != 0 }
+    }
+}
+
 /// Clears `fault_rc_queued` on terminal RC worker abandonment (caller holds `nv_rs_rmapi_lock`).
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -12161,6 +12258,7 @@ pub(crate) fn check_uvm_kinds(
         pages: PAGES,
         writable: true,
         gpu_cacheable: false,
+        pte_kind: 0,
     };
     let system = |pte_kind| Backing::System {
         pages: PAGES,
@@ -19895,14 +19993,15 @@ mod dmabuf_hybrid_bar1_tests {
         const USER_PAGES: u32 = 0x100;
         let node = test_rmapi_node();
         for gpu in [GSP, VOLTA] {
-            // handle: the GPU and the recorded kind; pinned user memory records none
-            for kind in [0, 1, 6, 0x11, 0xfe, USER_PAGES] {
-                let backing = if kind == USER_PAGES {
+            // Bit 8 distinguishes pinned pages from ordinary system memory.
+            for kind in [0, 1, 6, 0x11, 0xfe, USER_PAGES, USER_PAGES | 1] {
+                let backing = if kind & USER_PAGES != 0 {
                     Backing::UserPages {
                         lock: 1,
                         pages: 1,
                         writable: true,
                         gpu_cacheable: false,
+                        pte_kind: kind as u8,
                     }
                 } else {
                     Backing::System {
@@ -19945,8 +20044,8 @@ mod dmabuf_hybrid_bar1_tests {
                     // target 0: the mapping GPU is not known, the owner's kind
                     for target in [GSP, 0] {
                         assert_eq!(
-                            [0, 1, 6, 0xfe, USER_PAGES].map(|k| on(target, GSP, k)),
-                            [6, z16, 6, 6, 6],
+                            [0, 1, 6, 0xfe, USER_PAGES, USER_PAGES | 1].map(|k| on(target, GSP, k)),
+                            [6, z16, 6, 6, 6, z16],
                             "{boot0:#x} on {target}"
                         );
                     }

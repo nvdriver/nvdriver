@@ -1099,6 +1099,9 @@ pub(crate) struct Ga10xGsp {
     gmc_rx_stalls: u8,
     /// 615: the static info from the `GSP_INIT` answer, in the form the kernel side uses.
     pub static_gmc: fw::StaticInfo,
+    /// 615: the reserved regions of that answer's region table. Not in `fw::StaticInfo`, which is moved by value and
+    /// may not grow past what the compiler copies without a `memcpy` call.
+    pub(crate) reserved_gmc: nv_rs_core::gpu::fb_heap_gmc::ReservedRegions,
     /// Channel id the CE scrubber is watching. `0` means none. An `EVENT_RC_TRIGGERED`
     /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
     pub scrub_watch_chid: u32,
@@ -6943,7 +6946,10 @@ impl Ga10xGsp {
         }
         let s = si.get();
         match gsp_gmc::static_info_for_ga10x(s) {
-            Some(v) => self.static_gmc = v,
+            Some(v) => {
+                self.static_gmc = v;
+                self.reserved_gmc = nv_rs_core::gpu::fb_heap_gmc::ReservedRegions::of(s.regions());
+            }
             None => {
                 self.error(
                     b"gmc: static info has no usable FB region (regions)\0",

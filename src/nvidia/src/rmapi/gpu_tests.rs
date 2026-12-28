@@ -10457,6 +10457,20 @@ fn bar1_stats_take_the_mapped_window_off_the_stock_idle_value() {
     assert_eq!((full.avail_kib, full.max_contig_kib), (0, 0));
 }
 
+/// With a static mapping of all client video memory, what is in use there is the BAR1 use (`HEAP_SIZE` and `HEAP_FREE`
+/// of an RTX 4090 with a 32 GiB BAR1 here).
+#[test]
+fn static_bar1_stats_count_the_video_memory_in_use() {
+    let (bar1, mapped) = (32u64 << 30, 24u64 << 30);
+    let stats = static_bar1_stats(bar1, mapped, (24_739_904 - 24_448_448) << 10);
+    assert_eq!(stats.size_kib, 33_554_432);
+    assert_eq!(stats.size_kib - stats.avail_kib, 24_739_904 - 24_448_448);
+    assert_eq!(stats.max_contig_kib, 8 << 20);
+    let idle = static_bar1_stats(bar1, mapped, 0);
+    assert_eq!(idle.avail_kib, idle.size_kib);
+    assert_eq!(static_bar1_stats(1 << 30, 1 << 30, 2 << 30).avail_kib, 0);
+}
+
 #[test]
 fn gsp_fb_info_v2_bar1_avail_matches_stock_cpu_rm_cap() {
     // Stock 580.178.04 on a Quadro RTX 6000 (10de:1e30, 256 MiB BAR1) answers BAR1_SIZE
@@ -26799,6 +26813,131 @@ mod pr10_tests {
         assert_eq!(classes.eviction_candidate(&eng, gpu, |_| false), Ok(None));
     }
 
+    #[test]
+    fn p2p_registration_validates_memory_and_range_before_duplicates() {
+        const PAGE: u64 = memory::PAGE_64K;
+        const LAST: u64 = u64::MAX - (PAGE - 1);
+        for (id, boot) in [(0x1e30, 0x1620_00a1), (0x2684, 0x1920_00a1)] {
+            let (mut node, _os, mut eng, mem, dev) = eviction_fixture(gsp_gpu(0, 0x100, id, boot));
+            let cl = mem.client;
+            let who = caller(74, false, 0b11);
+            node.gpus.add(gsp_gpu(1, 0x200, id, boot)).unwrap();
+            node.gpu_open(1).unwrap();
+            let mut block = device_block(cl);
+            block[0] = 1;
+            let (rc, other) = alloc(&mut node, &who, cl, CLASS_DEVICE, &block);
+            assert_eq!(rc, 0);
+            let mut make_p2p = |parent, instance: u32| {
+                let (rc, sub) = alloc(
+                    &mut node,
+                    &who,
+                    parent,
+                    CLASS_SUBDEVICE,
+                    &instance.to_le_bytes(),
+                );
+                assert_eq!(rc, 0);
+                let (rc, p2p) = alloc(&mut node, &who, sub, 0x503c, &1u32.to_le_bytes());
+                assert_eq!(rc, 0);
+                (sub, p2p)
+            };
+            let (sub, p2p) = make_p2p(dev, 0);
+            let (_, sibling) = make_p2p(dev, 1);
+            let (_, foreign) = make_p2p(other, 0);
+            let call = Call {
+                caller: who,
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut register =
+                |node: &mut Node, target, h: u32, va: u64, size: u64, offset: u64| {
+                    let mut params = [0u8; 32];
+                    params[..4].copy_from_slice(&h.to_le_bytes());
+                    params[8..16].copy_from_slice(&va.to_le_bytes());
+                    params[16..24].copy_from_slice(&size.to_le_bytes());
+                    params[24..].copy_from_slice(&offset.to_le_bytes());
+                    let input = params;
+                    let rc = capability_control(
+                        node,
+                        &mut eng,
+                        &call,
+                        [cl, target],
+                        memory::CMD_P2P_REGISTER_VIDMEM,
+                        &mut params,
+                        &mut [],
+                    );
+                    assert_eq!(params, input);
+                    rc
+                };
+            let h = mem.handle;
+            assert_eq!(
+                register(&mut node, foreign, h, 0, PAGE, 0),
+                status::OBJECT_NOT_FOUND.0
+            );
+            assert_eq!(
+                register(&mut node, p2p, 0xdead, 0, 0, 0),
+                status::OBJECT_NOT_FOUND.0
+            );
+            assert_eq!(
+                register(&mut node, p2p, sub, 0, 0, 0),
+                status::INVALID_OBJECT_HANDLE.0
+            );
+            // Two ThirdPartyP2P objects under one device can register the same memory
+            // at the same VA. A malformed range fails even when the sibling owns one.
+            for target in [p2p, sibling] {
+                for (va, size, offset) in [
+                    (0, 0, 0),
+                    (1, PAGE, 0),
+                    (0, PAGE - 1, 0),
+                    (0, PAGE, 1),
+                    (LAST, PAGE, 0),
+                    (0, PAGE, LAST),
+                    (0, PAGE, mem.size),
+                ] {
+                    assert_eq!(
+                        register(&mut node, target, h, va, size, offset),
+                        status::INVALID_ARGUMENT.0
+                    );
+                    assert_eq!(
+                        node.classes.memory.find(cl, h).unwrap().p2p != 0,
+                        target == sibling
+                    );
+                }
+                assert_eq!(register(&mut node, target, h, 0, PAGE, mem.size - PAGE), 0);
+                // Range validation still precedes this owner's duplicate-handle check.
+                assert_eq!(
+                    register(&mut node, target, h, PAGE, 0, 0),
+                    status::INVALID_ARGUMENT.0
+                );
+                assert_eq!(
+                    register(&mut node, target, h, PAGE, PAGE, 0),
+                    status::INSERT_DUPLICATE_NAME.0
+                );
+            }
+            // Remove the first registration while its sibling is still live.
+            for (target, expected, live) in [
+                (foreign, status::OBJECT_NOT_FOUND.0, true),
+                (p2p, 0, true),
+                (p2p, status::OBJECT_NOT_FOUND.0, true),
+                (sibling, 0, false),
+                (sibling, status::OBJECT_NOT_FOUND.0, false),
+            ] {
+                assert_eq!(
+                    capability_control(
+                        &mut node,
+                        &mut eng,
+                        &call,
+                        [cl, target],
+                        memory::CMD_P2P_UNREGISTER_VIDMEM,
+                        &mut h.to_le_bytes(),
+                        &mut []
+                    ),
+                    expected
+                );
+                assert_eq!(node.classes.memory.find(cl, h).unwrap().p2p != 0, live);
+            }
+        }
+    }
+
     /// A registration with a ThirdPartyP2P object (0x503c0104) belongs to one handle: a copy of the memory in
     /// another client, as CUDA IPC makes, starts without one. It ends with the ThirdPartyP2P object.
     #[test]
@@ -26806,6 +26945,8 @@ mod pr10_tests {
         type Rig = (Box<Node>, TestOs, TestEngine);
         const PEER_DEVICE: u32 = 0x8002;
         const SUBDEV: u32 = 0x2081;
+        const OTHER_SUBDEV: u32 = 0x2082;
+        const SIBLING: u32 = 0x5033;
         // One handle in both clients: two processes of one program make their objects in the same order.
         const P2P: u32 = 0x5031;
         const DUPLICATE: u32 = 0x4201;
@@ -26832,10 +26973,13 @@ mod pr10_tests {
             let head = [client, object, cmd, 0, 0x1000, 0, size];
             send(rig, escape::RM_CONTROL, 0x20, &head, params)
         }
-        fn register(rig: &mut Rig, client: u32, handle: u32, address: u32) -> u32 {
+        fn register_with(rig: &mut Rig, client: u32, owner: u32, handle: u32, address: u32) -> u32 {
             let cmd = memory::CMD_P2P_REGISTER_VIDMEM;
             let range = [handle, 0, address, 0, 0x2_0000, 0, 0, 0];
-            control(rig, client, P2P, cmd, &range)
+            control(rig, client, owner, cmd, &range)
+        }
+        fn register(rig: &mut Rig, client: u32, handle: u32, address: u32) -> u32 {
+            register_with(rig, client, P2P, handle, address)
         }
         fn unregister(rig: &mut Rig, client: u32, handle: u32) -> u32 {
             let cmd = memory::CMD_P2P_UNREGISTER_VIDMEM;
@@ -26863,10 +27007,22 @@ mod pr10_tests {
         assert_eq!(control(&mut rig, peer, peer, 0x3d06, &import), 0);
         let head = [peer, PEER_DEVICE, DUPLICATE, source, original];
         assert_eq!(send(&mut rig, escape::RM_DUP_OBJECT, 28, &head, &[]), 0);
-        for (copy, address) in [(DUPLICATE, 0x40_0000), (IMPORT, 0x60_0000)] {
-            assert_eq!(unregister(&mut rig, peer, copy), NOT_REGISTERED);
-            assert_eq!(register(&mut rig, peer, copy, address), 0);
+        // The same VA is independent across clients. Within one ThirdPartyP2P the two
+        // aliases may be adjacent but may not overlap, even by a single 64 KiB page.
+        assert_eq!(unregister(&mut rig, peer, DUPLICATE), NOT_REGISTERED);
+        assert_eq!(register(&mut rig, peer, DUPLICATE, 0x20_0000), 0);
+        for va in [0x1f_0000, 0x20_0000, 0x21_0000] {
+            assert_eq!(
+                register(&mut rig, peer, IMPORT, va),
+                status::INSERT_DUPLICATE_NAME.0
+            );
+            assert_eq!(unregister(&mut rig, peer, IMPORT), NOT_REGISTERED);
         }
+        assert_eq!(register(&mut rig, peer, IMPORT, 0x22_0000), 0);
+        assert_eq!(unregister(&mut rig, peer, DUPLICATE), 0);
+        assert_eq!(register(&mut rig, peer, DUPLICATE, 0x24_0000), 0);
+        assert_eq!(unregister(&mut rig, peer, IMPORT), 0);
+        assert_eq!(register(&mut rig, peer, IMPORT, 0x20_0000), 0);
 
         // The ThirdPartyP2P object itself has no copy, in no client and in no file descriptor (`resCanCopy_IMPL`).
         for client in [source, peer] {
@@ -26877,15 +27033,62 @@ mod pr10_tests {
         let export = [1, dev, 0, P2P, 11, 0];
         assert_eq!(control(&mut rig, source, source, 0x3d05, &export), REFUSED);
 
-        // The memory outlives its ThirdPartyP2P object and registers with the next one. The registrations of the
-        // other client, with an object of the same handle, stay.
-        let head = [source, SUBDEV, P2P];
-        assert_eq!(send(&mut rig, escape::RM_FREE, 16, &head, &[]), 0);
-        create(&mut rig, [source, SUBDEV, P2P, 0x503c], &[1]);
-        assert_eq!(register(&mut rig, source, original, 0x20_0000), 0);
-        for copy in [DUPLICATE, IMPORT] {
-            assert_eq!(unregister(&mut rig, peer, copy), 0);
+        // Both direct RM_FREE and destruction through the subdevice release exactly
+        // one owner. Reusing its handles and VA must leave the sibling registered.
+        create(&mut rig, [source, dev, OTHER_SUBDEV, CLASS_SUBDEVICE], &[1]);
+        create(&mut rig, [source, OTHER_SUBDEV, SIBLING, 0x503c], &[1]);
+        assert_eq!(
+            register_with(&mut rig, source, SIBLING, original, 0x20_0000),
+            0
+        );
+        for (parent, victim) in [(SUBDEV, P2P), (dev, SUBDEV)] {
+            let head = [source, parent, victim];
+            assert_eq!(send(&mut rig, escape::RM_FREE, 16, &head, &[]), 0);
+            assert_ne!(rig.0.classes.memory.find(source, original).unwrap().p2p, 0);
+            assert_eq!(
+                register_with(&mut rig, source, SIBLING, original, 0x20_0000),
+                status::INSERT_DUPLICATE_NAME.0
+            );
+            if victim == SUBDEV {
+                create(&mut rig, [source, dev, SUBDEV, CLASS_SUBDEVICE], &[0]);
+            }
+            create(&mut rig, [source, SUBDEV, P2P, 0x503c], &[1]);
+            assert_eq!(unregister(&mut rig, source, original), NOT_REGISTERED);
+            assert_eq!(register(&mut rig, source, original, 0x20_0000), 0);
         }
+        // Freeing the registered memory first releases just its range.
+        let head = [peer, PEER_DEVICE, DUPLICATE];
+        assert_eq!(send(&mut rig, escape::RM_FREE, 16, &head, &[]), 0);
+        assert_eq!(unregister(&mut rig, peer, IMPORT), 0);
+        assert_eq!(register(&mut rig, peer, IMPORT, 0x24_0000), 0);
+
+        // Destroy a client with a live registration, then reuse every handle and
+        // the same VA. The source client's registrations must still be independent.
+        assert_eq!(
+            send(&mut rig, escape::RM_FREE, 16, &[peer, 0, peer], &[]),
+            0
+        );
+        assert!(rig.0.classes.memory.find(peer, IMPORT).is_none());
+        assert_eq!(unregister(&mut rig, source, original), 0);
+        assert_eq!(
+            control(
+                &mut rig,
+                source,
+                SIBLING,
+                memory::CMD_P2P_UNREGISTER_VIDMEM,
+                &[original]
+            ),
+            0
+        );
+        assert_eq!(send(&mut rig, escape::RM_ALLOC, 0x30, &[peer], &[]), 0);
+        create(&mut rig, [peer, peer, PEER_DEVICE, CLASS_DEVICE], &device);
+        create(&mut rig, [peer, PEER_DEVICE, SUBDEV, CLASS_SUBDEVICE], &[0]);
+        create(&mut rig, [peer, SUBDEV, P2P, 0x503c], &[1]);
+        let head = [peer, PEER_DEVICE, IMPORT, source, original];
+        assert_eq!(send(&mut rig, escape::RM_DUP_OBJECT, 28, &head, &[]), 0);
+        assert_eq!(unregister(&mut rig, peer, IMPORT), NOT_REGISTERED);
+        assert_eq!(register(&mut rig, peer, IMPORT, 0x24_0000), 0);
+        assert_eq!(unregister(&mut rig, peer, IMPORT), 0);
     }
 
     #[test]
@@ -27021,10 +27224,7 @@ mod pr10_tests {
             p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
             0
         );
-        assert_eq!(
-            node.classes.memory.find(cl, obj.handle).unwrap().p2p,
-            0x4202
-        );
+        assert_ne!(node.classes.memory.find(cl, obj.handle).unwrap().p2p, 0);
         let mut unregister = [0u8; 4];
         unregister.copy_from_slice(&obj.handle.to_le_bytes());
         assert_eq!(
@@ -27045,6 +27245,14 @@ mod pr10_tests {
         assert_eq!(
             p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
             status::NOT_SUPPORTED.0
+        );
+        assert_eq!(
+            p2p_control(
+                &mut node,
+                memory::CMD_P2P_UNREGISTER_VIDMEM,
+                &mut unregister
+            ),
+            status::OBJECT_NOT_FOUND.0
         );
         node.classes
             .memory

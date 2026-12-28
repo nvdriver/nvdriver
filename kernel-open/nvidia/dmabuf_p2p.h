@@ -171,6 +171,10 @@ void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev);
 int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *pdev, unsigned long deadline);
 void nv_rs_dmabuf_restore_pdev(struct pci_dev *pdev);
 void nv_rs_dmabuf_restore_unblocked_pdev(struct pci_dev *pdev);
+u64 nv_rs_dmabuf_block_pdev_runtime(struct pci_dev *pdev, bool *was_held);
+void nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long deadline,
+                                          u64 expected_rt_gen);
+void nv_rs_dmabuf_restore_runtime_gen(struct pci_dev *pdev, u64 expected_rt_gen);
 void nv_rs_dmabuf_restore_pdev_bounded(struct pci_dev *pdev, unsigned long deadline,
                                        u64 expected_pm_gen);
 void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *pdev);

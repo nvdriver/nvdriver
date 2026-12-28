@@ -64,6 +64,9 @@ struct nv_rs_rmapi_gpu_node {
     u64 runtime_bar1_seq;
     u64 userd_rollback_seq;
     u64 dyn_bar1_rollback_seq;
+    u64 dyn_bar1_rollback_static_end;
+    u64 dyn_bar1_static_rollback_seq;
+    u64 runtime_dmabuf_gen;
 };
 
 #define NV_RS_RMAPI_MAX_GPUS 2

@@ -2615,6 +2615,15 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).gmc }
     }
 
+    /// The reserved regions of GSP-RM's region table (615+); all zero without one.
+    pub(crate) fn reserved_regions(&self) -> nv_rs_core::gpu::fb_heap_gmc::ReservedRegions {
+        if self.gsp.is_null() {
+            return Default::default();
+        }
+        // SAFETY: `gsp` is not null, and the transport lives as long as this GPU's state; the caller has the GPU
+        unsafe { (*self.gsp).reserved_gmc }
+    }
+
     pub(crate) fn turing(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).turing() }
     }

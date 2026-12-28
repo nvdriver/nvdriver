@@ -446,6 +446,27 @@ impl Ga10xMem {
         0
     }
 
+    /// The CPU side of `FB_STATS_GET` for GSP-RM's reserved `regions`, with the use of the kernel-side area
+    /// (stock divergence SD-177).
+    pub fn fb_stats(
+        &self,
+        regions: nv_rs_core::gpu::fb_heap_gmc::ReservedRegions,
+    ) -> nv_rs_core::gpu::fb_heap_gmc::FbStats {
+        let reserved = nv_rs_core::gpu::fb_heap_gmc::cpu_rm_reserved(self.has_display, self.v3);
+        nv_rs_core::gpu::fb_heap_gmc::FbStats {
+            fb_length: self.info.fb_length,
+            limit: self.vram_limit_bytes,
+            regions,
+            cut: self
+                .info
+                .pma
+                .cpu_rm_cut(self.access_map, reserved, self.pma_extra_context),
+            access_map: self.access_map,
+            extra_context: self.pma_extra_context,
+            used: self.int_used,
+        }
+    }
+
     /// Shrinks the client heap to the stock CPU-RM's total when that is smaller (580 Turing): the stock reserved heap
     /// is not client memory, so `HEAP_FREE` and the allocator's capacity match stock instead of exceeding `HEAP_SIZE`.
     pub fn cap_client_to_stock_total(&mut self) {

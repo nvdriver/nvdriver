@@ -3575,6 +3575,8 @@ pub enum Backing {
         pages: OsToken,
         writable: bool,
         gpu_cacheable: bool,
+        /// Uncompressed layout of the imported pages. Zero uses the mapping GPU's default.
+        pte_kind: u8,
     },
 }
 
@@ -3742,8 +3744,8 @@ pub struct Object {
     /// Bytes of the object (`Memory::Length`).
     pub size: u64,
     pub backing: Backing,
-    /// The ThirdPartyP2P object the video memory is registered with (0x503c0104), 0 for none. A copy of the object
-    /// starts without a registration. The registered address is not kept (stock divergence SD-273).
+    /// One-based head of this handle's ThirdPartyP2P registrations. Zero means none.
+    /// A copy of the object starts without registrations.
     pub p2p: u32,
     /// True when allocated with `NVOS32_ATTR2_PROTECTION_DEVICE_READ_ONLY`.
     pub device_read_only: bool,
@@ -3887,6 +3889,16 @@ impl DmaMapping {
 pub const OBJECTS: usize = 2560;
 pub const MAPPINGS: usize = 3072;
 
+/// One memory handle can be registered once per ThirdPartyP2P object. The slab
+/// keeps indices stable when the VA index moves. Both links are one-based.
+struct P2pRegistration {
+    memory: usize,
+    owner: u32,
+    range: Extent,
+    prev: u32,
+    next: u32,
+}
+
 /// The memory objects and CPU mappings of a node.
 pub struct Table<A: RmAlloc = DefaultAlloc> {
     pub objects: Slab<Object, 0, A>,
@@ -3897,6 +3909,10 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Count of live `objects` whose `backing_index_key` is `Some`.
     backing_objects_live: usize,
     object_ids: ObjectIdentities<A>,
+    /// Slab capacity keeps the one-based links representable even on a 64-bit host.
+    p2p_ranges: Slab<P2pRegistration, { u32::MAX as usize }, A>,
+    /// Registration slots sorted by (client, ThirdPartyP2P handle, last VA).
+    p2p_slots: DynVec<usize, A>,
     // Zero disables tracking. Only explicitly admitted local grants have nonzero stamps.
     video_clock: u64,
     video_use: DynVec<u64, A>,
@@ -4132,6 +4148,8 @@ impl<A: RmAlloc> Table<A> {
             backing_index: HandleIndex::new(),
             backing_objects_live: 0,
             object_ids: ObjectIdentities::new(),
+            p2p_ranges: Slab::new(),
+            p2p_slots: DynVec::new(),
             video_clock: 0,
             video_use: DynVec::new(),
             promotions: DynVec::new(),
@@ -8363,14 +8381,144 @@ impl<A: RmAlloc> Table<A> {
         let slot = self.obj_slot(client, handle)?;
         self.objects[slot].as_mut()
     }
-    /// Ends every registration with the ThirdPartyP2P object `p2p` of `client`, which is being freed
-    /// (`thirdpartyp2pDestruct_IMPL`, 580.178.04 `third_party_p2p.c`).
-    pub(super) fn end_p2p_registrations(&mut self, client: u32, p2p: u32) {
-        for object in self.objects.iter_mut().flatten() {
-            if object.client == client && object.p2p == p2p {
-                object.p2p = 0;
+    // Each owner has disjoint inclusive ranges, so sorting by last also sorts by base.
+    // The first range ending at or after the proposed start is the only candidate.
+    fn p2p_position(&self, client: u32, owner: u32, address: u64) -> usize {
+        self.p2p_slots.partition_point(|&idx| {
+            let reg = self.p2p_ranges[idx].as_ref().unwrap();
+            let object = self.objects[reg.memory].as_ref().unwrap();
+            (object.client, reg.owner, reg.range.last) < (client, owner, address)
+        })
+    }
+
+    // Search just the registrations of this handle. libcuda normally has one.
+    fn p2p_registration(&self, slot: usize, owner: u32) -> Option<&P2pRegistration> {
+        let mut link = self.objects[slot].as_ref()?.p2p;
+        while link != 0 {
+            let reg = self.p2p_ranges[link as usize - 1].as_ref().unwrap();
+            if reg.owner == owner {
+                return Some(reg);
+            }
+            link = reg.next;
+        }
+        None
+    }
+
+    /// Publish both indexes together after the control has validated the handle and range.
+    #[inline(never)]
+    pub(super) fn register_p2p_range(
+        &mut self,
+        client: u32,
+        p2p: u32,
+        handle: u32,
+        range: Extent,
+    ) -> NvStatus {
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        if p2p == 0 {
+            return status::OBJECT_NOT_FOUND;
+        }
+        if self.p2p_registration(slot, p2p).is_some() {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        let pos = self.p2p_position(client, p2p, range.base);
+        if let Some(&other) = self.p2p_slots.get(pos) {
+            let reg = self.p2p_ranges[other].as_ref().unwrap();
+            if reg.owner == p2p
+                && self.objects[reg.memory].as_ref().unwrap().client == client
+                && reg.range.base <= range.last
+            {
+                return status::INSERT_DUPLICATE_NAME;
             }
         }
+        let Some(idx) = self.p2p_ranges.alloc_slot() else {
+            return status::NO_MEMORY;
+        };
+        let len = self.p2p_slots.len();
+        if !self.p2p_slots.try_push(idx) {
+            self.p2p_ranges.release_empty(idx);
+            return status::NO_MEMORY;
+        }
+        crate::le::idx::copy_within(self.p2p_slots.as_mut_slice(), pos, len - pos, pos + 1);
+        self.p2p_slots[pos] = idx;
+        let head = &mut self.objects[slot].as_mut().unwrap().p2p;
+        let link = idx as u32 + 1;
+        if *head != 0 {
+            self.p2p_ranges[*head as usize - 1].as_mut().unwrap().prev = link;
+        }
+        self.p2p_ranges[idx] = Some(P2pRegistration {
+            memory: slot,
+            owner: p2p,
+            range,
+            prev: 0,
+            next: *head,
+        });
+        *head = link;
+        status::OK
+    }
+
+    fn erase_p2p_slots(&mut self, first: usize, end: usize) {
+        if first == end {
+            return;
+        }
+        for &idx in &self.p2p_slots.as_slice()[first..end] {
+            let reg = self.p2p_ranges.clear_slot(idx).unwrap();
+            if reg.prev == 0 {
+                self.objects[reg.memory].as_mut().unwrap().p2p = reg.next;
+            } else {
+                self.p2p_ranges[reg.prev as usize - 1]
+                    .as_mut()
+                    .unwrap()
+                    .next = reg.next;
+            }
+            if reg.next != 0 {
+                self.p2p_ranges[reg.next as usize - 1]
+                    .as_mut()
+                    .unwrap()
+                    .prev = reg.prev;
+            }
+        }
+        // Close the gap in one pass, including when the owner drops every registration.
+        let tail = self.p2p_slots.len() - end;
+        crate::le::idx::copy_within(self.p2p_slots.as_mut_slice(), end, tail, first);
+        for _ in first..end {
+            self.p2p_slots.pop();
+        }
+    }
+
+    fn erase_p2p_range(&mut self, client: u32, owner: u32, base: u64) {
+        let pos = self.p2p_position(client, owner, base);
+        self.erase_p2p_slots(pos, pos + 1);
+    }
+
+    fn unlink_p2p_slot(&mut self, slot: usize) {
+        while let Some(object) = self.objects[slot].as_ref() {
+            if object.p2p == 0 {
+                break;
+            }
+            let reg = self.p2p_ranges[object.p2p as usize - 1].as_ref().unwrap();
+            self.erase_p2p_range(object.client, reg.owner, reg.range.base);
+        }
+    }
+
+    pub(super) fn unregister_p2p_range(&mut self, client: u32, p2p: u32, handle: u32) -> NvStatus {
+        let Some(slot) = self.obj_slot(client, handle) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        let Some(reg) = self.p2p_registration(slot, p2p) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        self.erase_p2p_range(client, p2p, reg.range.base);
+        status::OK
+    }
+
+    /// Ends every registration with the ThirdPartyP2P object being freed (R580 thirdpartyp2pDestruct_IMPL).
+    pub(super) fn end_p2p_registrations(&mut self, client: u32, p2p: u32) {
+        let first = self.p2p_position(client, p2p, 0);
+        // Registration forbids wrapping address + size, so the inclusive last byte is below u64::MAX.
+        let end = self.p2p_position(client, p2p, u64::MAX);
+        self.erase_p2p_slots(first, end);
     }
     pub(super) fn object_id(&self, client: u32, handle: u32) -> Option<u64> {
         self.obj_slot(client, handle)
@@ -8400,7 +8548,9 @@ impl<A: RmAlloc> Table<A> {
         if slot < self.video_use.len() {
             self.video_use[slot] = 0;
         }
-        self.objects[slot] = Some(object);
+        // Pins, semaphore imports and orphans can copy a registered Object. The VA
+        // belongs to the original handle, never to a new handle on the same backing.
+        self.objects[slot] = Some(Object { p2p: 0, ..object });
         self.obj_index.insert(object.client, object.handle, slot);
         if let Some((k0, k1)) = backing_index_key(object.gpu, object.backing) {
             self.backing_index.insert(k0, k1, slot);
@@ -8512,6 +8662,7 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         let slot = obj_slot?;
+        self.unlink_p2p_slot(slot);
         let removed = self.objects.clear_slot(slot)?;
         self.forget_promotion(|i, _| i == slot);
         self.obj_index.remove(client, handle, slot);
@@ -10232,6 +10383,7 @@ mod tests {
             pages: 0x5678,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         let object = |handle| Object {
             client: 1,
@@ -10256,6 +10408,7 @@ mod tests {
                 pages: 0x5678,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -10961,16 +11114,230 @@ mod tests {
     }
 
     #[test]
+    fn p2p_range_index_orders_owners_and_survives_slot_reuse() {
+        let (mut table, original, _) = tracked_eviction_pair();
+        let span = |i: u32| {
+            let base = u64::from(i) * PAGE_64K;
+            Extent {
+                base,
+                last: base + PAGE_64K - 1,
+            }
+        };
+        assert_eq!(
+            table.register_p2p_range(1, 0, 10, span(0)),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            table.unregister_p2p_range(1, 0, 10),
+            status::OBJECT_NOT_FOUND
+        );
+        // Insert a permutation of adjacent ranges. Each handle owns exactly one page.
+        for i in 0..1024 {
+            let page = (i * 613) % 1024;
+            let handle = page + 100;
+            table
+                .insert(Object {
+                    handle,
+                    size: PAGE_64K,
+                    ..original
+                })
+                .unwrap();
+            assert_eq!(
+                table.register_p2p_range(1, 7, handle, span(page)),
+                status::OK
+            );
+        }
+        // A range covering several entries conflicts. Other owners may reuse the same VA.
+        let entire = Extent {
+            base: 0,
+            last: span(1023).last,
+        };
+        assert_eq!(
+            table.register_p2p_range(1, 7, 10, entire),
+            status::INSERT_DUPLICATE_NAME
+        );
+        assert_eq!(table.register_p2p_range(1, 6, 10, entire), status::OK);
+        assert_eq!(table.register_p2p_range(2, 7, 10, entire), status::OK);
+        for page in (0..1024).step_by(2) {
+            let handle = page + 100;
+            let old = table.remove(1, handle).unwrap();
+            assert_eq!(old.p2p, 0);
+            table.insert(old).unwrap();
+            assert_eq!(
+                table.register_p2p_range(1, 7, handle, span(page)),
+                status::OK
+            );
+        }
+        table.end_p2p_registrations(1, 7);
+        assert_eq!(table.p2p_slots.len(), 2);
+        for handle in 100..1124 {
+            assert_eq!(table.find(1, handle).unwrap().p2p, 0);
+        }
+        assert_eq!(table.unregister_p2p_range(2, 7, 10), status::OK);
+        assert_eq!(table.unregister_p2p_range(1, 6, 10), status::OK);
+        assert!(table.p2p_slots.is_empty());
+    }
+
+    #[test]
+    fn p2p_siblings_share_memory_without_sharing_registrations() {
+        let (mut table, a, _) = tracked_eviction_pair();
+        let page = Extent {
+            base: 0,
+            last: PAGE_64K - 1,
+        };
+        let next = Extent {
+            base: PAGE_64K,
+            last: 2 * PAGE_64K - 1,
+        };
+        let alias = a.handle + 1;
+        table.insert(Object { handle: alias, ..a }).unwrap();
+        for owner in [7, 8, 9] {
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, a.handle, page),
+                status::OK
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, a.handle, next),
+                status::INSERT_DUPLICATE_NAME
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, alias, page),
+                status::INSERT_DUPLICATE_NAME
+            );
+        }
+        // Drop the middle owner, then reuse its slots without touching either neighbor.
+        table.end_p2p_registrations(a.client, 8);
+        assert_eq!(
+            table.unregister_p2p_range(a.client, 8, a.handle),
+            status::OBJECT_NOT_FOUND
+        );
+        assert_eq!(
+            table.register_p2p_range(a.client, 8, alias, page),
+            status::OK
+        );
+        assert_eq!(
+            table.unregister_p2p_range(a.client, 7, a.handle),
+            status::OK
+        );
+        assert_eq!(
+            table.register_p2p_range(a.client, 7, a.handle, next),
+            status::OK
+        );
+        assert_eq!(
+            table.register_p2p_range(a.client, 9, alias, page),
+            status::INSERT_DUPLICATE_NAME
+        );
+        assert_eq!(table.remove(a.client, a.handle).unwrap().p2p, 0);
+        table.insert(a).unwrap();
+        for (owner, span) in [(7, next), (9, page)] {
+            assert_eq!(
+                table.unregister_p2p_range(a.client, owner, a.handle),
+                status::OBJECT_NOT_FOUND
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, owner, alias, span),
+                status::OK
+            );
+        }
+        for owner in [9, 8, 7] {
+            assert_eq!(
+                table.unregister_p2p_range(a.client, owner, alias),
+                status::OK
+            );
+        }
+        assert!(table.p2p_slots.is_empty());
+        assert_eq!(table.find(a.client, alias).unwrap().p2p, 0);
+    }
+
+    #[test]
+    fn failed_sibling_registration_preserves_the_first_owner() {
+        use crate::rmapi::slab::fail;
+        for denied in ["P2pRegistration", "Vec<usize>"] {
+            let (mut table, a, _) = tracked_eviction_pair();
+            let page = Extent {
+                base: 0,
+                last: PAGE_64K - 1,
+            };
+            assert_eq!(
+                table.register_p2p_range(a.client, 7, a.handle, page),
+                status::OK
+            );
+            fail::set(Some(denied));
+            let result = table.register_p2p_range(a.client, 8, a.handle, page);
+            fail::set(None);
+            assert_eq!(result, status::NO_MEMORY, "{denied}");
+            assert_eq!(
+                table.unregister_p2p_range(a.client, 8, a.handle),
+                status::OBJECT_NOT_FOUND
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, 7, a.handle, page),
+                status::INSERT_DUPLICATE_NAME
+            );
+            assert_eq!(
+                table.register_p2p_range(a.client, 8, a.handle, page),
+                status::OK
+            );
+            assert_eq!(table.p2p_ranges.len(), 2);
+            table.end_p2p_registrations(a.client, 8);
+            assert_eq!(
+                table.unregister_p2p_range(a.client, 7, a.handle),
+                status::OK
+            );
+            assert!(table.p2p_slots.is_empty());
+        }
+    }
+
+    #[test]
+    fn p2p_range_oom_leaves_the_handle_unregistered() {
+        struct NoVectors;
+        impl RmAlloc for NoVectors {
+            type Slots<T> = std::vec::Vec<Option<T>>;
+            type Vec<T> = crate::rmapi::slab::EmptyVec<T>;
+        }
+        let (_, obj, _) = tracked_eviction_pair();
+        let mut table = Table::<NoVectors>::new();
+        // Model the already allocated object without requiring an object-ID vector.
+        table.objects.insert(obj).unwrap();
+        assert_eq!(
+            table.register_p2p_range(
+                1,
+                7,
+                10,
+                Extent {
+                    base: 0,
+                    last: PAGE_64K - 1
+                }
+            ),
+            status::NO_MEMORY
+        );
+        assert_eq!(table.find(1, 10).unwrap().p2p, 0);
+        assert!(table.p2p_slots.is_empty());
+    }
+
+    #[test]
     fn a_mapped_victim_is_the_oldest_with_no_user_but_its_mappings() {
         let (mut table, a, b) = tracked_eviction_pair();
         assert_eq!(mapped_victim(&mut table), None, "nothing is mapped");
         // libcuda registers each of its allocations.
         for obj in [a, b] {
-            table.find_mut(obj.client, obj.handle).unwrap().p2p = 0x55;
+            assert_eq!(
+                table.register_p2p_range(
+                    obj.client,
+                    0x55,
+                    obj.handle,
+                    Extent {
+                        base: 0,
+                        last: obj.size - 1
+                    }
+                ),
+                status::OK
+            );
         }
-        let a = Object { p2p: 0x55, ..a };
-        let b = Object { p2p: 0x55, ..b };
+        let a = table.find(a.client, a.handle).unwrap();
+        let b = table.find(b.client, b.handle).unwrap();
         let mut of_b = std::vec![table.pin_object(b.client, b.handle).unwrap()];
+        assert_eq!(table.find(0, of_b[0]).unwrap().p2p, 0);
         assert_eq!(mapped_victim(&mut table), Some((b, of_b.clone())));
         let mut of_a: std::vec::Vec<u32> = (0..2)
             .map(|_| table.pin_object(a.client, a.handle).unwrap())
@@ -13674,6 +14041,7 @@ mod tests {
                 pages: 2,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             },
             p2p: 0,
             device_read_only: false,
@@ -13714,6 +14082,7 @@ mod tests {
                 pages: 0x5678,
                 writable: true,
                 gpu_cacheable: false,
+                pte_kind: 0,
             },
             p2p: 0,
             device_read_only: false,
@@ -13935,6 +14304,7 @@ mod tests {
             pages: 16,
             writable: true,
             gpu_cacheable: false,
+            pte_kind: 0,
         };
         let empty_vid = Backing::Video {
             offset: 0,
