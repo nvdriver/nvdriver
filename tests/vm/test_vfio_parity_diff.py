@@ -102,6 +102,23 @@ def _compare(stock_report, stock_log, rust_report, rust_log):
 
 
 class VfioParityDiffTests(unittest.TestCase):
+    def test_gsp_init_time_requires_success_on_the_first_result(self) -> None:
+        prefix = "ga10x: GSP-RM up: ms after booter-load, result "
+        failed = prefix + "1e5 40 0 0"
+        passed = prefix + "334 0 0 0"
+        for log, elapsed, status in (
+            (failed, None, 0x40),
+            (failed + "\n" + passed, None, 0x40),
+            (passed + "\n" + failed, 820, 0),
+            (prefix + "1e5\n0 0 0", None, None),
+            (prefix + "1e5 0?\n" + passed, None, None),
+            ("", None, None),
+        ):
+            with self.subTest(log=log):
+                metrics = vdiff.extract_telemetry_metrics({}, {}, {}, log)
+                self.assertEqual(metrics["gsp_init_ms"], elapsed)
+                self.assertEqual(metrics["gsp_init_status"], status)
+
     def test_compare_artifacts_ignores_volatile_fields_and_passes(self) -> None:
         stock_log = "\n".join([
             "PASS nvml_identity RTX 4060",
