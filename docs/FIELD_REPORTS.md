@@ -58,6 +58,16 @@ name includes a short digest of the scrubbed result, so keep the printed name.
 Regenerate the index with `python3 tools/benchmark_results_table.py`.
 [Contribution and privacy details](../benchmarks/results/README.md)
 
+For an inference workload outside `driver_bench.py`, share the harness's raw results after
+reviewing them for private data. Record the harness and engine versions, model hash, prompt and
+generation lengths, KV-cache format, and whether the cache was cold or warm. Report prefill and
+decode rates separately; include time to first token and peak VRAM if measured.
+
+The [GA106 Basalt-Ampere report (#2170)](https://github.com/nvdriver/nvdriver/issues/2170)
+records a successful 250,000-input-token run on an RTX 3060 12 GB. The historical stock
+run used a different model hash, so the timings do not establish a driver-only performance
+difference. For that comparison, repeat both runs with the same model hash and workload settings.
+
 ## Reports
 
 Independent installs on real hardware: environment, measurements, and the rough edges hit
