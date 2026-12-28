@@ -2839,7 +2839,9 @@ fn project_580_classes(g: &Ga10xGpu, node: &Node, file_owner: u64, owner: u64, t
         && !g.class_list_580
         && owner != KERNEL_MODESET_OWNER
         && rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
-        && node.negotiated_major_for(file_owner, owner) == Some(580)
+        // A file with no record keeps the legacy answer even on a host
+        // advertising R620. Explicit releases other than R580 stay unchanged.
+        && node.explicit_major_for(file_owner, owner).is_none_or(|major| major == 580)
 }
 
 /// R580 on AD102 [O]: both device class-list controls omit GSP and OBJVMMU
@@ -28964,6 +28966,8 @@ mod tests {
 
     #[test]
     fn ad102_device_classes_project_live_and_cached_lists_per_caller() {
+        #[cfg(not(nv_rs_edu_guest))]
+        let _version = crate::rmapi_node::version_lock_tests::auto_version_for_test(b"620.85.02");
         let gpu = 0x580c_a102;
         let dev = 0x0080_a102;
         let raw = [0x906f, 0xcbcc, 0xc58b, 0xc9b7, 0xc310, 0x95a1, 0x85b6, 0xbeef, 0x906f];
@@ -28986,19 +28990,45 @@ mod tests {
                     project_ad102_class_list(ga10x::get(gpu).unwrap(), &mut malformed);
                     assert_eq!(malformed, before);
 
-                    // One firmware answer for both userspace versions and both ABIs.
-                    for (client, owner, version) in [
-                        (0xc1e5_a102, 0xa102_0580, &b"580.178.04"[..]),
-                        (0xc1e6_a102, 0xa102_0620, &b"620.85.02"[..]),
+                    let (quiet, r580, r595, r620) =
+                        (0xa102_0001, 0xa102_0580, 0xa102_0595, 0xa102_0620);
+                    for (owner, version) in [
+                        (r580, &b"580.178.04"[..]),
+                        (r595, b"595.44.02"),
+                        (r620, b"620.85.02"),
                     ] {
                         let mut request = [0u8; 72];
                         request[8..8 + version.len()].copy_from_slice(version);
                         assert_eq!(node.check_version_str(owner, &mut request), 0);
+                    }
+                    #[cfg(not(nv_rs_edu_guest))]
+                    {
+                        assert_eq!(node.negotiated_major(quiet), Some(620));
+                        let hinted = 0xa102_0002;
+                        assert_eq!(node.hint_caller_build_version(hinted, 42, b"620.85.02"), 0);
+                        let g = ga10x::get(gpu).unwrap();
+                        let project = |file, target| {
+                            project_580_classes(g, &node, file, target, &[0; 32])
+                        };
+                        assert!(!project(quiet, KERNEL_MODESET_OWNER));
+                        assert!(project(quiet, r580));
+                        assert!(!project(quiet, r620));
+                        assert!(project(r580, hinted));
+                        assert!(!project(hinted, r580));
+                    }
+
+                    // One firmware answer for every caller and both ABIs.
+                    for (client, owner, legacy) in [
+                        (0xc1e0_a102, quiet, true),
+                        (0xc1e6_a102, r620, false),
+                        (0xc1e5_a102, r580, true),
+                        (0xc1e7_a102, r595, false),
+                    ] {
                         assert!(add(Mirror { gpu, owner, client, object: client, ..EMPTY }));
                         assert!(add(Mirror {
                             gpu, owner, client, parent: client, object: dev, class: 0x80, ..EMPTY
                         }));
-                        let expected = if boot42 == 0x1920_00a1 && owner == 0xa102_0580 {
+                        let expected = if boot42 == 0x1920_00a1 && legacy {
                             &filtered[..]
                         } else {
                             &raw[..]

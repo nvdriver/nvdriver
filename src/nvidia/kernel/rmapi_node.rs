@@ -21022,7 +21022,7 @@ mod kernel_status_tests {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
-mod version_lock_tests {
+pub(crate) mod version_lock_tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};
     use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
@@ -21222,6 +21222,14 @@ mod version_lock_tests {
                 &self.saved_override[..self.saved_override_len],
             );
         }
+    }
+
+    /// Advertise a boot-time release for mixed-client tests. Restore the
+    /// previous settings on drop, including during a panic.
+    pub(crate) fn auto_version_for_test(version: &[u8]) -> impl Drop {
+        let guard = VersionTestGuard::enter();
+        publish_driver_version_locked(&VersionLockGuard::acquire(), true, version);
+        guard
     }
 
     fn set_version_bytes(raw: &[u8]) {
