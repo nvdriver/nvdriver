@@ -5136,13 +5136,7 @@ pub(crate) fn pre_for_file(
     } else {
         0
     };
-    let shunts = PmgrShuntMirror::capture(cmd, || {
-        if g.gmc() {
-            None
-        } else {
-            g.hwmon_pwr_rails_for_mirror().copied()
-        }
-    });
+    let pmgr = PmgrMirror::capture(cmd, g);
     if cmd == nv_rs_core::rmapi::gpu::CMD_THERMAL_SYSTEM_EXECUTE_V2 && m.class == 0x2080 {
         nv_rs_core::rmapi::nvml_ctrl::thermal_system_execute_v2_clear_executed(params);
     }
@@ -5403,7 +5397,7 @@ pub(crate) fn pre_for_file(
             }
         }
         let mut sample = ht::HwmonSample::default();
-        if shunts.decode_sample(
+        if pmgr.decode_sample(
             cmd,
             params,
             g.hwmon_therm_map(),
@@ -5606,10 +5600,9 @@ fn forward_r620_resized_gsp(
     let mirror_therm_map = g.hwmon_therm_map();
     let mirror_volt_rail = g.primary_hwmon_volt_rail();
     let pwr_bindings = g.hwmon_pwr_bindings();
-    let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
     // 580 GSP-RM has no byte for it in its `0x2080_9029` answer; 620 GSP-RM sets it per chip.
     let clk_client_path = g.boot_id().clk_client_vf_offsets();
-    let shunts = PmgrShuntMirror::capture(cmd, || mirror_pwr_rails);
+    let pmgr = PmgrMirror::capture(cmd, g);
     let r = g.rm_control_in_scratch(client, object, cmd, target_len, |v580| {
         r620::encode_single_req(cmd, params, v580)?;
         Ok(())
@@ -5655,7 +5648,7 @@ fn forward_r620_resized_gsp(
                 // reply here (a translated R620 `0x2080_853b` thermal status would otherwise
                 // never reach hwmon).
                 let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
-                if shunts.decode_sample(
+                if pmgr.decode_sample(
                     cmd,
                     v580,
                     mirror_therm_map,
@@ -6200,19 +6193,23 @@ fn get_pids(node: &mut Node, gpu: u32, params: &mut [u8]) -> u32 {
     0
 }
 
-/// Snapshot the rail bindings and request time before the RPC borrows the
-/// GPU scratch buffer. Only eligible R580 PMGR status requests read the clock.
-struct PmgrShuntMirror(Option<(nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap, u64)>);
+/// Capture the R580 board measurement start even without rail discovery
+/// or when the optional pin channels are disabled.
+#[derive(Default)]
+struct PmgrMirror {
+    rails: Option<nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap>,
+    request_ns: Option<u64>,
+}
 
-impl PmgrShuntMirror {
-    fn capture(
-        cmd: u32,
-        rails: impl FnOnce() -> Option<nv_rs_core::gpu::hwmon_12vhpwr::PwrRailChannelMap>,
-    ) -> Self {
-        if cmd != nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_STATUS {
-            return Self(None);
+impl PmgrMirror {
+    fn capture(cmd: u32, g: &Ga10xGpu) -> Self {
+        if cmd != nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_STATUS || g.gmc() {
+            return Self::default();
         }
-        Self(rails().map(|map| (map, crate::ga10x_gsp::now_ns())))
+        Self {
+            rails: g.hwmon_pwr_rails_for_mirror().copied(),
+            request_ns: Some(crate::ga10x_gsp::now_ns()),
+        }
     }
 
     #[inline(never)]
@@ -6225,13 +6222,14 @@ impl PmgrShuntMirror {
         sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     ) -> bool {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        // Expired shunts must not suppress the independent board total.
-        let rails = self.0.as_ref().and_then(|(map, start)| {
-            sample
-                .date_pmgr_shunts(*start, crate::ga10x_gsp::now_ns())
-                .then_some(map)
+        let rails = self.rails.as_ref().filter(|_| {
+            self.request_ns
+                .is_some_and(|start| sample.date_pmgr_shunts(start, crate::ga10x_gsp::now_ns()))
         });
         let hit = ht::mirror_control_reply_with_rails(cmd, reply, therm, volt, rails, sample);
+        if let Some(start) = self.request_ns {
+            sample.date_r580_live(start);
+        }
         #[cfg(test)]
         if hit && cmd == ht::CMD_PMGR_PWR_MONITOR_GET_STATUS {
             tests::TEST_PMGR_SAMPLE.set(Some(*sample));
@@ -25638,11 +25636,12 @@ mod tests {
         let reply = control_reply(cmd, 0, &power);
         let replies = [&discovery, &reply].map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
         for size in [power.len(), r620::SIZE_610_PMGR_PWR_MONITOR_GET_STATUS] {
-            for (delay, fresh) in [
-                (1_500_000_001, true),
-                (1_999_000_000, true),
-                (1_999_000_001, false),
-                (2_000_000_000, false),
+            for (pin_mode, delay, fresh) in [
+                (0, 1_500_000_001, false),
+                (1, 1_500_000_001, true),
+                (1, 1_999_000_000, true),
+                (1, 1_999_000_001, false),
+                (1, 2_000_000_000, false),
             ] {
                 crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
                     ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -25657,7 +25656,7 @@ mod tests {
                                 ..EMPTY
                             }));
                         }
-                        ga10x::get(gpu).unwrap().test_mirror_pin_mode = 1;
+                        ga10x::get(gpu).unwrap().test_mirror_pin_mode = pin_mode;
                         let mut node = Node::new();
                         let found = control_through_pre(
                             &mut node,
@@ -25689,6 +25688,9 @@ mod tests {
                         let sample = TEST_PMGR_SAMPLE.take().unwrap();
                         assert_ne!(sample.valid_mask & ht::VALID_POWER, 0);
                         assert_eq!(sample.power_uw, 39_500_000);
+                        assert_ne!(sample.valid_mask & ht::VALID_SOURCE_AGE, 0);
+                        assert_eq!(sample.source_time_ms, started);
+                        assert_eq!(sample.source_deadline_ms, started.wrapping_add(2000));
                         let pins = sample.valid_mask & ht::VALID_PIN_TELEMETRY != 0;
                         assert_eq!(pins, fresh, "size {size}");
                         assert_eq!(sample.pin_time_valid, u8::from(fresh));

@@ -150,6 +150,15 @@ impl HwmonSample {
         self.source_deadline_ms = monotonic_ms(measured_ns.saturating_add(max_age_ns));
     }
 
+    /// R580 polls and mirrored replies share the adapter's two-second bound.
+    /// Static limits persist and pins carry their own acquisition time.
+    pub fn date_r580_live(&mut self, started_ns: u64) {
+        let independent = VALID_TEMP_MAX | VALID_TEMP_CRIT | VALID_POWER_CAP | VALID_PIN_TELEMETRY;
+        if self.valid_mask & !independent != 0 {
+            self.set_source_age(started_ns, 2_000_000_000);
+        }
+    }
+
     /// Exclude expired shunts before decoding or applying them. Keep the
     /// request time so the adapter can include any subsequent handoff delay.
     /// Only meaningful alongside [`VALID_PIN_TELEMETRY`].

@@ -515,7 +515,7 @@ static bool nv_rs_hwmon_age_fresh(unsigned long stamp, u64 src_deadline_ns)
  * past every served-age bound anyway. */
 #define NV_RS_HWMON_SOURCE_AGE_MAX_MS 60000u
 
-/* The stamp and source deadline of a polled sample's values: their
+/* The stamp and source deadline of a sample's live values: their
  * measurement when the provider dates them (NV_RS_HWMON_VALID_SOURCE_AGE),
  * else now. The measurement is converted to a jiffies stamp at the copy,
  * rounding its age up, so the adapter's own age bound never understates
@@ -638,6 +638,16 @@ static bool nv_rs_hwmon_pin_source_compatible(const struct nv_rs_hwmon_slot *slo
            slot->pin_source == pin_source;
 }
 
+/* Record a live channel under sample_lock. Pin pairs have their own
+ * acquisition stamp and never inherit the board measurement deadline. */
+static void nv_rs_hwmon_stamp_live(struct nv_rs_hwmon_slot *slot, int idx,
+                                   unsigned long stamp, u64 deadline_ns, u32 session)
+{
+    slot->live_stamps[idx] = stamp;
+    slot->live_src_deadline_ns[idx] = idx == NV_RS_HWMON_LIVE_PIN_TELEMETRY ? 0 : deadline_ns;
+    slot->live_session[idx] = session;
+}
+
 /* Polls the provider unless the last attempt is younger than ttl (sysfs
  * readers: the poll interval; the observer: its own period). */
 static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl)
@@ -753,7 +763,6 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
         bool pin = i == NV_RS_HWMON_LIVE_PIN_TELEMETRY;
         /* pin and rail values are dated by their own acquisition age */
         unsigned long ch_stamp = stamp;
-        u64 ch_deadline_ns = pin ? 0 : src_deadline_ns;
         bool ok = rc == 0 && (sample.valid_mask & bit);
 
         if (slot->pub_seq[i] != seq_before[i])
@@ -773,9 +782,7 @@ static void nv_rs_hwmon_refresh(struct nv_rs_hwmon_slot *slot, unsigned long ttl
                 s.valid_mask = bit;
                 nv_rs_hwmon_apply_sample(slot, &s);
             }
-            slot->live_stamps[i] = ch_stamp;
-            slot->live_src_deadline_ns[i] = ch_deadline_ns;
-            slot->live_session[i] = session;
+            nv_rs_hwmon_stamp_live(slot, i, ch_stamp, src_deadline_ns, session);
         } else {
             atomic_andnot(bit, &slot->valid_mask);
             if (pin)
@@ -1702,7 +1709,9 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     struct nv_rs_hwmon_sample eff;
     struct nv_rs_hwmon_slot *slot;
     unsigned long flags;
-    unsigned long now;
+    unsigned long now, stamp;
+    u64 src_deadline_ns = 0;
+    u32 session = 0;
     unsigned long pin_stamp = 0;
     int c;
 
@@ -1719,6 +1728,17 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
     slot = nv_rs_hwmon_lock_slot_at(gpu_id, max_reg_seq, &flags);
     if (!slot)
         return;
+    /* Drop expired live fields before they can displace a fresher poll
+     * or advance its publication sequence. Pins have a separate clock. */
+    stamp = now;
+    if (eff.valid_mask & NV_RS_HWMON_VALID_SOURCE_AGE) {
+        nv_rs_hwmon_sample_date(&eff, &stamp, &src_deadline_ns);
+        eff.valid_mask &= ~NV_RS_HWMON_VALID_SOURCE_AGE;
+        if (!nv_rs_hwmon_age_fresh(stamp, src_deadline_ns))
+            eff.valid_mask &= ~(NV_RS_HWMON_LIVE_MASK & ~NV_RS_HWMON_VALID_PIN_TELEMETRY);
+        else
+            session = nv_rs_hwmon_session(slot);
+    }
     if ((eff.valid_mask & NV_RS_HWMON_VALID_PIN_TELEMETRY) &&
         (!(eff.pin_valid_mask & 0x3fu) ||
          !nv_rs_hwmon_pin_source_compatible(slot, eff.pin_source) ||
@@ -1749,9 +1769,9 @@ void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *samp
      * temperature or an omitted PMGR rail. */
     for (c = 0; c < NV_RS_HWMON_LIVE_COUNT; c++)
         if (eff.valid_mask & nv_rs_hwmon_live_bits[c]) {
-            slot->live_stamps[c] =
-                (c == NV_RS_HWMON_LIVE_PIN_TELEMETRY) ? pin_stamp : now;
-            slot->live_src_deadline_ns[c] = 0;
+            unsigned long ch_stamp = c == NV_RS_HWMON_LIVE_PIN_TELEMETRY ? pin_stamp : stamp;
+
+            nv_rs_hwmon_stamp_live(slot, c, ch_stamp, src_deadline_ns, session);
             slot->pub_seq[c]++;
         }
     slot->mirror_seq++;

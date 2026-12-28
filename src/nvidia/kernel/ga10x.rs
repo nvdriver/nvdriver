@@ -4062,15 +4062,7 @@ impl Ga10xGpu {
         // conservatively from the first live request, after static discovery.
         let started_ns = ga10x_gsp::now_ns();
         self.poll_hwmon_live(&mut s);
-        // Static limits persist and pins carry their own acquisition age.
-        let independent = ht::VALID_TEMP_MAX
-            | ht::VALID_TEMP_CRIT
-            | ht::VALID_POWER_CAP
-            | ht::VALID_PIN_TELEMETRY;
-        if s.valid_mask & !independent != 0 {
-            // Match NV_RS_HWMON_ACTIVE_MAX_AGE_MS in hwmon_adapter.c.
-            s.set_source_age(started_ns, 2_000_000_000);
-        }
+        s.date_r580_live(started_ns);
         s
     }
 

@@ -1316,6 +1316,50 @@ static void unregister_delayed_shunt(void)
     mock_set_hwmon_poll_ms(500);
 }
 
+static void test_mirrored_board_power_age(void)
+{
+    const struct nv_rs_hwmon_slot *slot;
+    u64 seq;
+    long v;
+
+    register_delayed_shunt();
+    slot = slot_of(&mock_dev);
+    mock_session = 7;
+    mock_jiffies = (1UL << 32) + 500;
+    mock_sample.valid_mask = NV_RS_HWMON_VALID_POWER;
+    sample_source_dated(mock_jiffies - 1500, 2000);
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    mock_jiffies += 499;
+    CHECK(read_power() == 28000000, "board-only mirror stays valid across the clock wrap");
+    /* CLOCK_MONOTONIC reaches the deadline before the next tick. */
+    mock_clock_offset_ns = NSEC_PER_MSEC;
+    CHECK(read_power() == -ENODATA, "board power expires two seconds after the request");
+    mock_clock_offset_ns = 0;
+    mock_jiffies++;
+    seq = slot->mirror_seq;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(slot->mirror_seq == seq, "expired power alone is not a publication");
+
+    /* A delayed total expires waiting for the lock. Keep a newer reading
+     * and allow a rail measured independently to publish in the same call. */
+    sample_source_dated(mock_jiffies, 2000);
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    seq = slot->pub_seq[NV_RS_HWMON_LIVE_POWER];
+    mock_sample.power_uw = 39500000;
+    mock_sample.valid_mask |= NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    sample_source_dated(mock_jiffies - 1000, 2000);
+    mock_before_spin_lock = delay_poll_handoff;
+    nv_rs_hwmon_update_sample(32, &mock_sample);
+    CHECK(read_power() == 28000000 && slot->pub_seq[NV_RS_HWMON_LIVE_POWER] == seq,
+          "expired mirror preserves newer board power and its publication sequence");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_curr, hwmon_curr_input, 5, &v) == 0 && v == 19044,
+          "expired board power leaves a fresh rail available");
+    CHECK(!(atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_SOURCE_AGE),
+          "source timing metadata is not a channel");
+    mock_session = 0;
+    unregister_delayed_shunt();
+}
+
 static void test_pin_provider_delay(void)
 {
     long v;
@@ -2182,6 +2226,7 @@ int main(void)
     test_custom_poll_callback_live_gpc_clock();
     test_temp1_label_selection();
     test_hotspot_and_vram_temp_channels();
+    test_mirrored_board_power_age();
     test_pin_provider_delay();
     test_pin_request_order();
     test_12vhpwr_pin_and_pmgr_rail_channels();
