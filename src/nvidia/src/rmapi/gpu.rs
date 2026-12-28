@@ -3275,6 +3275,8 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
     pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
+    /// [`crate::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag`]; `None` on other chips too.
+    pub vbios_gm107_gpc_volt: Option<bool>,
     /// Whether stock 580.178.04 builds its VOLT 3.x rail, device and policy groups from this
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
@@ -3672,6 +3674,7 @@ impl GpuFacts {
                 830_000
             },
             vbios_volt_pwm: None,
+            vbios_gm107_gpc_volt: None,
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
@@ -3975,6 +3978,24 @@ impl GpuFacts {
             8
         } else {
             1
+        }
+    }
+
+    /// Whether this is a GM107 (`0x110:7`).
+    pub fn is_gm107(&self) -> bool {
+        matches!(self.arch(), [0x110, 7, _])
+    }
+
+    /// The voltage part of the GPC PLL for [`crate::gpu::maxwell_clock::live_core_clocks_khz`].
+    pub fn gpc_voltage_part(&self) -> crate::gpu::maxwell_clock::GpcVoltagePart {
+        use crate::gpu::maxwell_clock::GpcVoltagePart;
+        if !self.is_gm107() || self.vbios_gm107_gpc_volt == Some(false) {
+            GpcVoltagePart::Off
+        } else if self.vbios_gm107_gpc_volt == Some(true) {
+            self.vbios_volt_pwm
+                .map_or(GpcVoltagePart::Unknown, GpcVoltagePart::On)
+        } else {
+            GpcVoltagePart::Unknown
         }
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
@@ -6761,6 +6782,27 @@ fn pre_gsp_gr_caps(
         caps[18] |= 0x80;
     }
     caps
+}
+
+/// `NV0080_CTRL_CMD_MSENC_GET_CAPS` and `NV0080_CTRL_MSENC_CAPS_TBL_SIZE`
+/// (580.178.04 `ctrl0080msenc.h:59-87`).
+pub const CMD_MSENC_GET_CAPS: u32 = 0x0080_1b01;
+pub const MSENC_CAPS_TBL_SIZE: usize = 5;
+
+/// `ctrlparamAcquire` rejects a list larger than V2's inline array before the pointer
+/// copy. The MSENC converter then requires exactly five bytes (580.178.04
+/// `rmapi_deprecated_control.c:243-264,361-376,757-789`).
+pub fn msenc_caps_v1_table<'a>(
+    params: &[u8],
+    nested: &'a mut [u8],
+) -> Result<&'a mut [u8], NvStatus> {
+    if params.len() != 16 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    if get(params, 0) as usize > MSENC_CAPS_TBL_SIZE {
+        return Err(status::OUT_OF_RANGE);
+    }
+    legacy_caps_table(params, nested, MSENC_CAPS_TBL_SIZE).ok_or(status::INVALID_ARGUMENT)
 }
 
 /// The NVENC capability table `_nv046437rm` builds on Maxwell, Pascal and GV100, byte 0 to 4.
@@ -18791,9 +18833,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // the VBIOS; chips without MSENC (`GM108`/`GP108`) or with unread inputs return
             // `NOT_SUPPORTED` (stock divergence SD-194).
             ctrl_ext5::CMD_DEV_GR1B_1B02 if params.len() == 12 => msenc_get_caps_v2(gpu, params),
-            0x80_1b01 => {
-                clear(self.nested);
-                status::OK
+            CMD_MSENC_GET_CAPS => {
+                let table = match msenc_caps_v1_table(params, self.nested) {
+                    Ok(table) => table,
+                    Err(st) => return st,
+                };
+                if gpu.uses_gsp_rm() {
+                    // Preserve the local fallback when the GSP route is unavailable.
+                    clear(table);
+                    status::OK
+                } else {
+                    msenc_get_caps_v2(gpu, table)
+                }
             }
             0x2080_016c => {
                 if params.len() < 8 {

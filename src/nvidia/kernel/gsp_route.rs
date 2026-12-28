@@ -3925,7 +3925,19 @@ pub(crate) fn pre_for_file(
     // Deprecated v1 NV0080_CTRL_CMD_GPU_GET_CLASSLIST (0x0080_0201): its classList pointer
     // lives in `nested`; translate through GET_CLASSLIST_V2 (`class_list_v2`: CPU-RM's or GSP-RM's) so
     // stock nvidia-modeset.ko and userspace see real Turing–Blackwell display & 3D classes.
-    if cmd == 0x0080_0201 && m.is_device() && params.len() >= 16 {
+    if cmd == 0x0080_0201 && m.is_device() && params.len() == 16 {
+        if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+            return None;
+        }
+        if nv_rs_core::rmapi::abi::control_list_refused(
+            rd(params, 0),
+            rd64(params, 8),
+            4,
+            owner == KERNEL_MODESET_OWNER,
+        ) {
+            wr(top, 28, ST_INVALID_ARGUMENT);
+            return Some(0);
+        }
         return class_list_v1_gsp(g, client, object, top, params, nested);
     }
     // HOST stays on the CPU while GR, FB and FIFO use inline GSP controls.
@@ -3937,7 +3949,7 @@ pub(crate) fn pre_for_file(
     // into GSP-RM (which would panic GSP RISC-V); translate through their inline V2 counterparts.
     if m.is_device()
         && params.len() == 16
-        && matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701 | 0x0080_1b01)
+        && matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701 | nv_rs_core::rmapi::gpu::CMD_MSENC_GET_CAPS)
     {
         return dev_get_caps_v1_gsp(g, client, object, cmd, top, params, nested);
     }
@@ -5202,9 +5214,9 @@ pub(crate) fn pre_for_file(
             }
         }
     }
-    // R610 NVML asks `0x2080_8546` event `0x15` for GPU Shutdown Temp; R580 GSP-RM answers
-    // that event (and `0x16`) with NOT_SUPPORTED. Answer it from the thermal limits the
-    // `0x2080_852a`/`0x2080_852c` policy reply already carries (e.g. 94 C on a CMP 50HX).
+    // R610 NVML uses event 0x15 for GPU shutdown. R580 NVML also enumerates it,
+    // but stock 580.178.04 on TU102 and AD102 preserves NOT_SUPPORTED there.
+    // Substituting the GPU shutdown reading can change the AD102 slowdown T.Limit.
     if !g.gmc()
         && m.class == 0x2080
         && cmd == 0x2080_8546
@@ -5223,7 +5235,10 @@ pub(crate) fn pre_for_file(
                     nv_rs_hwmon_update_sample(m.gpu, &sample);
                 }
             }
-            if let Some(tc_mc) = shutdown {
+            // Passive hwmon still needs discovery when the caller sees the refusal.
+            let preserve_refusal =
+                event == 0x15 && node.negotiated_major_for(file_owner, owner) == Some(580);
+            if let Some(tc_mc) = shutdown.filter(|_| !preserve_refusal) {
                 if nv_rs_core::rmapi::nvml_ctrl::fill_thermal_event_temp_reply(
                     params,
                     event,
@@ -5380,12 +5395,13 @@ pub(crate) fn pre_for_file(
                 g.record_hwmon_therm_map(map);
             }
         } else if cmd == ht::CMD_VOLT_RAILS_GET_INFO {
-            if let Some((mask, idx)) = ht::parse_volt_rails_info(params) {
-                g.record_hwmon_volt_rail(mask, idx);
+            if let Some(rails) = ht::VoltRailMap::from_info(params) {
+                g.record_hwmon_volt_rail(rails);
             }
         } else if cmd == ht::CMD_PMGR_PWR_MONITOR_GET_INFO {
-            let rails = nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(params);
-            g.record_hwmon_pwr_rails(rails);
+            if let Some((mask, rails)) = g.hwmon_pwr_bindings().rediscovered(params) {
+                g.record_hwmon_pwr_rails(mask, rails);
+            }
         }
         let mut sample = ht::HwmonSample::default();
         if ht::mirror_control_reply_with_rails(
@@ -5591,6 +5607,7 @@ fn forward_r620_resized_gsp(
     // maps it needs first (a 853a/a612 map recorded by the previous call is already in place).
     let mirror_therm_map = g.hwmon_therm_map();
     let mirror_volt_rail = g.primary_hwmon_volt_rail();
+    let pwr_bindings = g.hwmon_pwr_bindings();
     let mirror_pwr_rails = g.hwmon_pwr_rails_for_mirror().copied();
     // 580 GSP-RM has no byte for it in its `0x2080_9029` answer; 620 GSP-RM sets it per chip.
     let clk_client_path = g.boot_id().clk_client_vf_offsets();
@@ -5611,8 +5628,7 @@ fn forward_r620_resized_gsp(
     let st = match fw::route_control_reply(r) {
         Some(Ok(v580)) => {
             if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_PMGR_PWR_MONITOR_GET_INFO {
-                r620_pwr_rails =
-                    Some(nv_rs_core::gpu::hwmon_12vhpwr::parse_pwr_monitor_rail_channels(v580));
+                r620_pwr_rails = pwr_bindings.rediscovered(v580);
             } else if cmd == nv_rs_core::gpu::hwmon_telemetry::CMD_THERMAL_CHANNEL_GET_INFO
                 && v580.len() == nv_rs_core::gpu::hwmon_telemetry::LEN_THERMAL_CHANNEL_GET_INFO
             {
@@ -5673,8 +5689,8 @@ fn forward_r620_resized_gsp(
             ST_NOT_SUPPORTED
         }
     };
-    if let Some(rails) = r620_pwr_rails {
-        g.record_hwmon_pwr_rails(rails);
+    if let Some((mask, rails)) = r620_pwr_rails {
+        g.record_hwmon_pwr_rails(mask, rails);
     }
     if let Some(map) = r620_therm_map {
         if !map.is_empty() {
@@ -5965,7 +5981,7 @@ fn patch_device_caps_gsp(v2_cmd: u32, caps: &mut [u8]) {
     }
 }
 
-/// Translates v1 `NV0080_CTRL_CMD_{GR,FB,FIFO,HOST}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
+/// Translates v1 `NV0080_CTRL_CMD_{GR,FB,FIFO,MSENC}_GET_CAPS` (`0x0080_1102`, `0x0080_1301`,
 /// `0x0080_1701`, `0x0080_1b01`, 16 B + nested `u8[capsTblSize]`) through their inline GSP-RM
 /// V2 counterparts (`0x0080_1109` 48 B, `0x0080_1307` 3 B, `0x0080_1713` 2 B, `0x0080_1b02` 12 B).
 #[inline(never)]
@@ -5978,23 +5994,41 @@ fn dev_get_caps_v1_gsp(
     params: &[u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    use nv_rs_core::rmapi::gpu::{msenc_caps_v1_table, CMD_MSENC_GET_CAPS, MSENC_CAPS_TBL_SIZE};
+
+    let msenc_580 = cmd == CMD_MSENC_GET_CAPS && !g.gmc()
+        && nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::R580;
     let (v2_cmd, v2_len, tbl_len) = match cmd {
         0x0080_1102 => (0x0080_1109u32, 48usize, 23usize),
         0x0080_1301 => (0x0080_1307u32, 3usize, 3usize),
         0x0080_1701 => (0x0080_1713u32, 2usize, 2usize),
-        0x0080_1b01 => (0x0080_1b02u32, 12usize, 8usize),
+        CMD_MSENC_GET_CAPS => (
+            nv_rs_core::rmapi::ctrl_ext5::CMD_DEV_GR1B_1B02,
+            12usize,
+            if msenc_580 { MSENC_CAPS_TBL_SIZE } else { 8 },
+        ),
         _ => return None,
     };
     let req_len = rd(params, 0) as usize;
-    let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-    // The stock v1 converters (`ctrlparamAcquire` / `legacy_caps_table`) require the exact
-    // caps table size for GR (23), FB (3) and FIFO (2) GET_CAPS before touching the pointer.
-    let exact_table = matches!(cmd, 0x0080_1102 | 0x0080_1301 | 0x0080_1701) && req_len != tbl_len;
-    if ptr == 0 || req_len == 0 || nested.len() < req_len || exact_table {
-        wr(top, 28, ST_INVALID_ARGUMENT);
-        return Some(0);
-    }
     let v2 = scratch(v2_len);
+    if msenc_580 {
+        // CONVERT_TO_V2_EX copies the five input bytes and sets instanceId (+8) to zero.
+        // scratch() has already cleared the entire V2 request.
+        match msenc_caps_v1_table(params, nested) {
+            Ok(table) => fw::copy(&mut v2[..tbl_len], table),
+            Err(st) => {
+                wr(top, 28, st.0);
+                return Some(0);
+            }
+        }
+    } else {
+        let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
+        let exact_table = cmd != CMD_MSENC_GET_CAPS && req_len != tbl_len;
+        if ptr == 0 || req_len == 0 || nested.len() < req_len || exact_table {
+            wr(top, 28, ST_INVALID_ARGUMENT);
+            return Some(0);
+        }
+    }
     let hit = g.rm_ctrl_cache.try_get(0x0080, v2_cmd, v2)
         || (cmd == 0x0080_1102 && g.rm_ctrl_cache.try_get(0x2080, 0x2080_1227, v2));
     if !hit {
@@ -6230,7 +6264,9 @@ fn get_pid_info(node: &Node, gpu: u32, params: &mut [u8]) -> u32 {
 /// Mirror the same S24.8 limit as polling, without rounding it down to whole degrees.
 fn mirror_thermal_event(params: &[u8], sample: &mut nv_rs_core::gpu::hwmon_telemetry::HwmonSample) {
     use nv_rs_core::gpu::hwmon_telemetry as ht;
-    if params.len() < ht::LEN_THERMAL_EVENT_TEMP {
+    // Polling leaves applyOffset (+8) clear. R580 echoes that selector in
+    // the reply. NVML's adjusted limits must not replace the polled limits.
+    if params.len() < ht::LEN_THERMAL_EVENT_TEMP || params[8] != 0 {
         return;
     }
     let Some(mc) = ht::decode_thermal_event_temp(params) else {
@@ -6540,19 +6576,17 @@ fn static_bar1(g: &Ga10xGpu) -> bool {
 
 /// What stock's BAR1 VA heap would report for a GA10x GPU: with a static BAR1 ([`static_bar1`]) the aperture less
 /// the `fb_in_use` bytes of video memory (`gpu::static_bar1_stats`; `None` where the caller has no such number);
-/// otherwise `gpu::bar1_stats`: on the 580 Turing path (`turing_580_total` and non-GMC) the stock aperture-based
-/// value; with an active dynamic BAR1 window, the aperture less what that window has mapped (stock divergence
-/// SD-161: the 1:1 static prefix below the window is not counted). `None` without any of them, where GSP-RM's own
-/// `FB_GET_INFO` answer stands and RUSD's `bar1MemoryInfo` is not written.
+/// otherwise `gpu::bar1_stats` accounts for reservations and fragmentation in the active dynamic window,
+/// excluding the permanent 1:1 prefix (stock divergence SD-161). Without a window, R580 Turing keeps its idle
+/// aperture figures. Elsewhere `None` leaves GSP-RM's `FB_GET_INFO` answer and RUSD's `bar1MemoryInfo` alone.
 fn bar1_stats(g: &Ga10xGpu, fb_in_use: Option<u64>) -> Option<nv_rs_core::rmapi::gpu::Bar1Stats> {
     use nv_rs_core::rmapi::gpu::{bar1_stats as stats, static_bar1_stats};
     if static_bar1(g) {
         return fb_in_use.map(|used| static_bar1_stats(g.mem.bar1_size, g.mem.bar1_mapped, used));
     }
-    if g.mem.turing_580_total && !g.gmc() {
-        return Some(stats(g.mem.bar1_size, 0, 0));
-    }
-    let (free, max_contig) = g.dyn_bar1.stats()?;
+    let Some((free, max_contig)) = g.dyn_bar1.stats() else {
+        return (g.mem.turing_580_total && !g.gmc()).then(|| stats(g.mem.bar1_size, 0, 0));
+    };
     let window = g.dyn_bar1.va_end().saturating_sub(g.dyn_bar1.va_start());
     Some(stats(
         g.mem.bar1_size,
@@ -16131,6 +16165,91 @@ mod tests {
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
 
     #[test]
+    fn hwmon_pmgr_mirror_revalidates_rail_identity() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::rmapi::r620_translate as r620;
+        let (gpu, owner, client, subdev) = (0x0007_0a05, 0x7795, 0xc1e0_0f06, 0x2080_0f06);
+        let cmd = ht::CMD_PMGR_PWR_MONITOR_GET_INFO;
+        // Only +8 selects channels in GET_INFO, even with a populated +4
+        // word. After an empty reply, reject a different rail at the same index.
+        let cases = [
+            (1, 0xf503, true),
+            (0, 0xf503, false),
+            (1, 0xff03, false),
+            (1, 0xf503, true),
+        ];
+        let replies = cases.map(|(mask, descriptor, _)| {
+            let mut info = std::vec![0; ht::LEN_PMGR_PWR_MONITOR_GET_INFO];
+            wr(&mut info, 4, 1);
+            wr(&mut info, 8, mask);
+            wr(&mut info, 0x1c, descriptor);
+            control_reply(cmd, 0, &info)
+        });
+        let rpcs = replies
+            .each_ref()
+            .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        for size in [
+            ht::LEN_PMGR_PWR_MONITOR_GET_INFO,
+            r620::SIZE_620_PMGR_PWR_MONITOR_INFO,
+        ] {
+            crate::ga10x_gsp::with_test_rm_replies(&rpcs, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                        assert!(add(Mirror {
+                            gpu,
+                            owner,
+                            client,
+                            parent,
+                            object,
+                            class,
+                            ..EMPTY
+                        }));
+                    }
+                    let mut node = Node::new();
+                    for (mask, descriptor, confirmed) in cases {
+                        let mut info = std::vec![0; size];
+                        let result = control_through_pre(
+                            &mut node,
+                            (client, owner),
+                            subdev,
+                            cmd,
+                            &mut info,
+                            &mut [],
+                        );
+                        assert_eq!(result, (Some(0), 0));
+                        assert_eq!((rd(&info, 8), rd(&info, 0x1c)), (mask, descriptor));
+                        let rails = ga10x::get(gpu).unwrap().hwmon_pwr_bindings();
+                        assert_eq!(!rails.is_empty(), confirmed, "size {size}, mask {mask}");
+                        assert_eq!(rails.rediscovered(&info[..0x20]), None);
+                    }
+                    drop_client(gpu, client);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn mirrored_thermal_events_exclude_offset_adjusted_limits() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        // AD102 R580 NVML asks for both forms of the slowdown threshold.
+        // Its adjusted shutdown reply likewise must not replace the polled limit.
+        for (event, raw, offset, expected) in [
+            (0x0d, 99 << 8, 0, (ht::VALID_TEMP_MAX, 99_000, 0)),
+            (0x0d, 112 << 8, 1, (0, 0, 0)),
+            (0x16, 117 << 8, 1, (0, 0, 0)),
+        ] {
+            let mut reply = [0u8; ht::LEN_THERMAL_EVENT_TEMP];
+            reply[0] = event;
+            wr(&mut reply, 4, raw);
+            reply[8] = offset;
+            let mut sample = ht::HwmonSample::default();
+            mirror_thermal_event(&reply, &mut sample);
+            let measured = (sample.valid_mask, sample.temp_max_mc, sample.temp_crit_mc);
+            assert_eq!(measured, expected);
+        }
+    }
+
+    #[test]
     fn mirrored_thermal_events_keep_millidegrees_and_validate_limits() {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         let mirror = |event, raw, len| {
@@ -16412,40 +16531,56 @@ mod tests {
         });
     }
 
-    #[test]
-    fn fb_info_v2_turing_580_bar1_avail_matches_stock_not_dynamic_window() {
+    /// A GSP-RM reply showing the full 256 MiB aperture as available.
+    fn bar1_info_v2_reply() -> [u8; 4 + 3 * 8] {
         let mut params = [0u8; 4 + 3 * 8];
         wr(&mut params, 0, 3);
-        wr(&mut params, 4, 0x05);
-        wr(&mut params, 12, 0x1d);
-        wr(&mut params, 20, 0x1f);
-        // A GSP-RM reply reporting the full aperture as available, as nvidia-smi's query does.
-        wr(&mut params, 8, 262_144);
-        wr(&mut params, 16, 262_144);
-        wr(&mut params, 24, 262_144);
-        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-            gsp.gmc = false;
-            ga10x::with_test_control_gpu(1, gsp, || {
-                let g = ga10x::get(1).expect("test gpu");
-                g.mem.turing_580_total = true;
-                g.mem.bar1_size = 256u64 << 20;
-                // An active dynamic BAR1 window on the 256 MiB aperture: its own free
-                // range is 106,432 KiB, which must not replace the stock BAR1 availability.
-                g.dyn_bar1
-                    .init_range(1, 1, 0x0980_0000, 256u64 << 20, true)
-                    .expect("dynamic BAR1 active");
-                assert_eq!(
-                    g.dyn_bar1.stats().map(|(avail, _)| avail >> 10),
-                    Some(106_432)
-                );
-                let mut node = Node::new();
-                patch_fb_info_v2_heap(g, &mut node, 1, &mut params).expect("patch");
-                assert_eq!(rd(&params, 8), 262_144); // BAR1_SIZE unchanged
-                assert_eq!(rd(&params, 16), 259_456); // BAR1_AVAIL_SIZE, stock exact
-                assert_eq!(rd(&params, 24), 259_392); // BAR1_MAX_CONTIGUOUS_AVAIL, stock exact
-            })
+        for (i, idx) in [0x05, 0x1d, 0x1f].into_iter().enumerate() {
+            wr(&mut params, 4 + i * 8, idx);
+            wr(&mut params, 8 + i * 8, 262_144);
+        }
+        params
+    }
+
+    #[test]
+    fn turing_580_bar1_tracks_live_reservations_and_fragmentation() {
+        use rusd::ShadowIo;
+        let mut buf = std::vec![0u64; 0x1000 / 8];
+        with_rusd_test_gpu(&mut buf, |g, node| {
+            g.mem.turing_580_total = true;
+            let mut check = |g: &Ga10xGpu, avail: u32, largest: u32| {
+                rusd_write_bar1(g);
+                let mut params = bar1_info_v2_reply();
+                patch_fb_info_v2_heap(g, node, 1, &mut params).expect("patch");
+                assert_eq!([8, 16, 24].map(|at| rd(&params, at)), [262_144, avail, largest]);
+                let info = RusdPages::of(g).unwrap().load(rusd::BAR1_MEMORY_INFO + 8);
+                assert_eq!(info, 262_144 | (u64::from(avail) << 32));
+            };
+            // The 152 MiB prefix is permanent. Use only changes within the window.
+            assert_eq!(g.dyn_bar1.stats().map(|(free, _)| free >> 10), Some(106_432));
+            check(g, 259_456, 259_392);
+            let first = reserve_dyn_bar1(g, 0x1000_0000, 2 << 20);
+            let second = reserve_dyn_bar1(g, 0x1100_0000, 4 << 20);
+            check(g, 259_456 - 6144, 259_392 - 6144);
+
+            // Pending unmaps still occupy VA. Only retirement returns the first 2 MiB,
+            // leaving a hole outside the largest block until the second span is released.
+            let mut ops = nv_rs_core::rmapi::slab::DynVec::new();
+            assert_eq!(g.dyn_bar1.alloc.begin_unmap(first, &mut ops), Ok(true));
+            check(g, 259_456 - 6144, 259_392 - 6144);
+            g.dyn_bar1.alloc.finish_unmap_va(ops.as_slice());
+            check(g, 259_456 - 4096, 259_392 - 6144);
+            assert_eq!(g.dyn_bar1.alloc.begin_unmap(second, &mut ops), Ok(true));
+            g.dyn_bar1.alloc.finish_unmap_va(ops.as_slice());
+            ops.clear_and_free();
+            check(g, 259_456, 259_392);
+
+            // Without a working window only R580 Turing keeps the aperture fallback.
+            g.dyn_bar1.clear_and_free();
+            check(g, 259_456, 259_392);
+            g.mem.turing_580_total = false;
+            assert!(bar1_stats(g, None).is_none());
         });
-        let _ = result;
     }
 
     /// A GA10x GPU on the 580 route with a 256 MiB BAR1 whose dynamic window starts above a 152 MiB static prefix,
@@ -16517,15 +16652,16 @@ mod tests {
     }
 
     /// Maps `bytes` of VRAM through the GPU's dynamic window (VA only, as the PTE writes have no hardware here).
-    fn reserve_dyn_bar1(g: &mut Ga10xGpu, vram: u64, bytes: u64) {
+    fn reserve_dyn_bar1(g: &mut Ga10xGpu, vram: u64, bytes: u64) -> u64 {
         let mut chunks = nv_rs_core::rmapi::slab::DynVec::new();
         let mut spans = nv_rs_core::rmapi::slab::DynVec::new();
-        g.dyn_bar1
+        let cookie = g.dyn_bar1
             .alloc
             .reserve(&[(vram, bytes)], false, false, &mut chunks, &mut spans)
             .expect("window space");
         chunks.clear_and_free();
         spans.clear_and_free();
+        cookie
     }
 
     fn video_object(handle: u32, offset: u64, bytes: u64) -> nv_rs_core::rmapi::memory::Object {
@@ -16552,14 +16688,7 @@ mod tests {
     #[test]
     fn fb_info_v2_ga10x_bar1_avail_is_stock_less_the_mapped_window() {
         with_dyn_bar1_test_gpu(|g, node| {
-            let mut params = [0u8; 4 + 3 * 8];
-            wr(&mut params, 0, 3);
-            wr(&mut params, 4, 0x05);
-            wr(&mut params, 12, 0x1d);
-            wr(&mut params, 20, 0x1f);
-            for at in [8, 16, 24] {
-                wr(&mut params, at, 262_144);
-            }
+            let mut params = bar1_info_v2_reply();
             patch_fb_info_v2_heap(g, node, 1, &mut params).expect("patch");
             assert_eq!(rd(&params, 8), 262_144); // BAR1_SIZE: GSP-RM's
             assert_eq!(rd(&params, 16), 259_456);
@@ -19036,20 +19165,20 @@ mod tests {
         assert_eq!(sent[MAX..], [boost_renewed(client); MAX]);
     }
 
-    #[test]
-    fn cuda_limit_native_fallback_syncs_mirror_on_success_and_keeps_rollback_on_failure() {
+    /// A node with GPU `gpu` open, on which `caller` allocated `client` and then each `(parent, object, class,
+    /// parameter bytes)` natively, so that a control the route leaves alone has its native object.
+    fn node_with_native_objects(
+        gpu: u32,
+        caller: &nv_rs_core::rmapi::server::Caller,
+        client: u32,
+        objects: &[(u32, u32, u32, usize)],
+    ) -> Node {
         use nv_rs_core::rmapi::channel::NoEngine;
         use nv_rs_core::rmapi::client::UserWrites;
         use nv_rs_core::rmapi::memory::NoOs;
         use nv_rs_core::rmapi::node::Call;
-        use nv_rs_core::rmapi::server::Caller;
         use nv_rs_core::rmapi::status;
         use nv_rs_core::rmapi::system::Gpu;
-
-        let gpu = 1u32;
-        let owner = 0x7788u64;
-        let client = 0xc1d0_0099u32;
-        let dev = 0x0080_0099u32;
 
         let mut node = Node::new();
         node.gpus
@@ -19087,7 +19216,175 @@ mod tests {
             .unwrap();
         node.gpu_open(0).unwrap();
 
-        // Allocate client + device natively in `node` so native `0x0080_1909` fallback executes.
+        for &(parent, object, class, len) in [(0, client, 0x41, 0)].iter().chain(objects) {
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, parent);
+            wr(&mut top, 8, object);
+            wr(&mut top, 12, class);
+            wr(&mut top, 16, if len == 0 { 0 } else { 0x1000 });
+            wr(&mut top, 24, len as u32);
+            let mut params = std::vec![0u8; len];
+            let call = Call {
+                caller: *caller,
+                escape: 0x2b,
+                control_node: true,
+            };
+            let value = node.execute_full(
+                &mut NoOs,
+                &mut NoEngine,
+                &call,
+                &mut top,
+                &mut params,
+                &mut [],
+                &mut UserWrites::default(),
+            );
+            assert_eq!((value, rd(&top, 40)), (0, status::OK.0), "{class:#x}");
+        }
+        node
+    }
+
+    /// #2355: Nsight Systems called GPU_EXEC_REG_OPS (48 bytes with the user pointer `regOps`) eleven times on its
+    /// subdevice; each call went to GSP-RM, which stopped at the last one. The route must leave every call to
+    /// nvdriver's own server, which refuses it, and send nothing. The results are checked after the fixture is down, so
+    /// that a failure leaves nothing behind for the other tests.
+    #[test]
+    fn exec_reg_ops_on_a_gsp_subdevice_is_refused_here_and_never_sent() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::status;
+
+        let (gpu, owner) = (1u32, 0x7790u64);
+        let (client, dev, sub) = (0xc1d0_009au32, 0x0080_009au32, 0x2080_009au32);
+        // The reporter's profiler ran as an ordinary user.
+        let caller = Caller {
+            owner,
+            pid: 100,
+            admin: false,
+            gpu_access: u32::MAX,
+            pinned: false,
+        };
+        let mut node = node_with_native_objects(
+            gpu,
+            &caller,
+            client,
+            &[(client, dev, 0x80, 56), (dev, sub, 0x2080, 4)],
+        );
+        let control = |cmd: u32, len: usize| {
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, client);
+            wr(&mut top, 4, sub);
+            wr(&mut top, 8, cmd);
+            wr(&mut top, 16, 0x1000);
+            wr(&mut top, 24, len as u32);
+            wr(&mut top, 28, u32::MAX);
+            top
+        };
+        let mut reg_ops = [0u8; 48];
+        wr(&mut reg_ops, 20, 1); // regOpCount
+        reg_ops[24..32].copy_from_slice(&0x7fff_0000_1000u64.to_le_bytes()); // regOps
+        let regs = RegsFixture::on();
+        // No reply is queued: a control that goes to GSP-RM counts as a write and times out.
+        let (cached, calls, sent) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            let (cached, calls) = ga10x::with_test_control_gpu(gpu, gsp, || {
+                drop_client(gpu, client);
+                for (parent, object, class) in [
+                    (0, client, CLASS_ROOT),
+                    (client, dev, 0x80),
+                    (dev, sub, 0x2080),
+                ] {
+                    assert!(add(Mirror {
+                        gpu,
+                        owner,
+                        client,
+                        parent,
+                        object,
+                        class,
+                        ..EMPTY
+                    }));
+                }
+                // The route does handle controls on this subdevice: it answers this one from its cache.
+                let mut engines = [0u8; 340];
+                ga10x::get(gpu).unwrap().rm_ctrl_cache.note_answer(
+                    0x2080,
+                    0x2080_0170,
+                    None,
+                    0,
+                    Some(&mut engines),
+                );
+                let mut top = control(0x2080_0170, engines.len());
+                let routed = pre(
+                    &mut node,
+                    &mut NoEngine,
+                    owner,
+                    true,
+                    0x2a,
+                    &mut top,
+                    &mut engines,
+                    &mut [],
+                );
+                let cached = (routed, rd(&top, 28));
+
+                let calls = [(); 11].map(|()| {
+                    let (mut top, mut params) = (control(0x2080_0122, reg_ops.len()), reg_ops);
+                    let routed = pre(
+                        &mut node,
+                        &mut NoEngine,
+                        owner,
+                        true,
+                        0x2a,
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                    );
+                    let after_route = rd(&top, 28);
+                    let value = node.execute_full(
+                        &mut NoOs,
+                        &mut NoEngine,
+                        &Call {
+                            caller,
+                            escape: 0x2a,
+                            control_node: true,
+                        },
+                        &mut top,
+                        &mut params,
+                        &mut [],
+                        &mut UserWrites::default(),
+                    );
+                    (routed, after_route, value, rd(&top, 28), params)
+                });
+                drop_client(gpu, client);
+                (cached, calls)
+            });
+            (cached, calls, gsp.test_cmdq_writes())
+        });
+        drop(regs);
+        assert_eq!(cached, (Some(0), 0));
+        assert_eq!(sent, 0, "messages sent to GSP-RM");
+        assert_eq!(
+            calls,
+            [(None, u32::MAX, 0, status::NOT_SUPPORTED.0, reg_ops); 11]
+        );
+    }
+
+    #[test]
+    fn cuda_limit_native_fallback_syncs_mirror_on_success_and_keeps_rollback_on_failure() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        use nv_rs_core::rmapi::client::UserWrites;
+        use nv_rs_core::rmapi::memory::NoOs;
+        use nv_rs_core::rmapi::node::Call;
+        use nv_rs_core::rmapi::server::Caller;
+        use nv_rs_core::rmapi::status;
+
+        let gpu = 1u32;
+        let owner = 0x7788u64;
+        let client = 0xc1d0_0099u32;
+        let dev = 0x0080_0099u32;
+
+        // The client and the device are native too, so that the native `0x0080_1909` fallback executes.
         let caller = Caller {
             owner,
             pid: 100,
@@ -19095,54 +19392,8 @@ mod tests {
             gpu_access: u32::MAX,
             pinned: false,
         };
+        let mut node = node_with_native_objects(gpu, &caller, client, &[(client, dev, 0x80, 56)]);
         let mut writes = UserWrites::default();
-        let mut root_top = [0u8; 0x30];
-        wr(&mut root_top, 0, client);
-        wr(&mut root_top, 8, client);
-        wr(&mut root_top, 12, 0x0041);
-        assert_eq!(
-            node.execute_full(
-                &mut NoOs,
-                &mut NoEngine,
-                &Call {
-                    caller,
-                    escape: 0x2b,
-                    control_node: true,
-                },
-                &mut root_top,
-                &mut [],
-                &mut [],
-                &mut writes,
-            ),
-            0
-        );
-        assert_eq!(rd(&root_top, 40), status::OK.0);
-
-        let mut dev_top = [0u8; 0x30];
-        wr(&mut dev_top, 0, client);
-        wr(&mut dev_top, 4, client);
-        wr(&mut dev_top, 8, dev);
-        wr(&mut dev_top, 12, 0x0080);
-        wr(&mut dev_top, 16, 0x1000);
-        wr(&mut dev_top, 24, 56);
-        let mut dev_params = [0u8; 56];
-        assert_eq!(
-            node.execute_full(
-                &mut NoOs,
-                &mut NoEngine,
-                &Call {
-                    caller,
-                    escape: 0x2b,
-                    control_node: true,
-                },
-                &mut dev_top,
-                &mut dev_params,
-                &mut [],
-                &mut writes,
-            ),
-            0
-        );
-        assert_eq!(rd(&dev_top, 40), status::OK.0);
 
         let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
@@ -24445,6 +24696,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn thermal_shutdown_event_respects_the_callers_release() {
+        let (gpu, owner, client, subdev) = (0x580c_a015, 0x580c_0015, 0xc1e5_8015, 0x2080_8015);
+        let cmd = 0x2080_8546;
+        let refused = control_reply(cmd, ST_NOT_SUPPORTED, &[]);
+        let limit = |event, degrees| {
+            let mut reply = [0u8; 24];
+            reply[0] = event;
+            wr(&mut reply, 4, degrees << 8);
+            control_reply(cmd, 0, &reply)
+        };
+        let slowdown = limit(0x0d, 99u32);
+        let shutdown = limit(0x16, 104u32);
+        // Discover on the first refusal and reuse the limits on the second.
+        // A refused R580 event must retain the entire request, including
+        // the offset selector and dirty output.
+        for (version, event, want) in [
+            (&b"580.178.04"[..], 0x15, ST_NOT_SUPPORTED),
+            (b"610.43.02", 0x15, 0),
+            (b"620.85.02", 0x15, 0),
+            (b"580.178.04", 0x16, 0),
+        ] {
+            let replies = [&refused, &slowdown, &shutdown, &refused]
+                .map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+            crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let mut node = Node::new();
+                    let mut request = [0u8; 72];
+                    request[8..8 + version.len()].copy_from_slice(version);
+                    assert_eq!(node.check_version_str(owner, &mut request), 0);
+                    ga10x::get(gpu).unwrap().test_pending_thermal_limits();
+                    for (parent, object, class) in [(0, client, 0), (client, subdev, 0x2080)] {
+                        assert!(add(Mirror { gpu, owner, client, parent, object, class, ..EMPTY }));
+                    }
+                    for offset in [0, 1] {
+                        let mut params = [0u8; 24];
+                        params[0] = event;
+                        params[4] = 0xa5;
+                        params[8] = offset;
+                        let before = params;
+                        let r = control_through_pre(
+                            &mut node, (client, owner), subdev, cmd, &mut params, &mut [],
+                        );
+                        assert_eq!(r, (Some(0), want), "{version:?}, event {event:#x}");
+                        if want == ST_NOT_SUPPORTED {
+                            assert_eq!(params, before);
+                        } else {
+                            assert_eq!(params[0], event);
+                            assert_eq!(rd(&params, 4), 104 << 8);
+                        }
+                    }
+                    drop_client(gpu, client);
+                });
+                assert_eq!(gsp.test_cmdq_writes(), 4);
+                let h = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                for (i, id) in (0u32..).zip([event, 0x0d, 0x16, event]) {
+                    assert_eq!(gsp.test_cmdq_payload(i, h + 24)[h], id);
+                }
+            });
+        }
+    }
+
     /// GSP-RM's reply to an RM control: `params` is what it copies back.
     fn control_reply(cmd: u32, status: u32, params: &[u8]) -> std::vec::Vec<u8> {
         let mut reply = std::vec![0u8; nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES];
@@ -24472,6 +24785,52 @@ mod tests {
         let mut engine = nv_rs_core::rmapi::channel::NoEngine;
         let handled = pre(node, &mut engine, owner, true, 0x2a, &mut top, params, nested);
         (handled, rd(&top, 28))
+    }
+
+    #[test]
+    fn hwmon_logic_rail_survives_unlabelled_rediscovery() {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let cmd = ht::CMD_VOLT_RAILS_GET_INFO;
+        // Synthetic full-length replies. Discover a fallback, upgrade to LOGIC,
+        // then see only the other rail. A later explicit label still wins.
+        // (reply mask, LOGIC index, expected poll mask and primary)
+        let cases = [
+            (1, None, (1, 0)),
+            (3, Some(1), (3, 1)),
+            (1, None, (3, 1)),
+            (3, Some(0), (3, 0)),
+            (2, None, (3, 0)),
+        ];
+        let replies = cases.map(|(mask, logic, _)| {
+            let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
+            wr(&mut info, 4, mask);
+            if let Some(idx) = logic {
+                info[0x3f + idx * 0x44] = ht::VOLT_RAIL_DOMAIN_LOGIC;
+            }
+            control_reply(cmd, 0, &info)
+        });
+        let rpcs = replies.each_ref().map(|r| (fw::function::GSP_RM_CONTROL, r.as_slice()));
+        let (gpu, owner, client, subdev) = (0x0007_0a03, 0x7793, 0xc1e0_0f04, 0x2080_0f04);
+        crate::ga10x_gsp::with_test_rm_replies(&rpcs, |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                for (object, parent, class) in [(client, 0, CLASS_ROOT), (subdev, client, 0x2080)] {
+                    assert!(add(Mirror { gpu, owner, client, object, parent, class, ..EMPTY }));
+                }
+                let mut node = Node::new();
+                for (mask, logic, expected) in cases {
+                    let mut info = std::vec![0; ht::LEN_VOLT_RAILS_GET_INFO];
+                    let result = control_through_pre(&mut node, (client, owner), subdev, cmd, &mut info, &mut []);
+                    assert_eq!(result, (Some(0), 0));
+                    assert_eq!(rd(&info, 4), mask);
+                    let g = ga10x::get(gpu).unwrap();
+                    let rails = g.hwmon_volt_rails().unwrap();
+                    assert_eq!((rails.mask, rails.primary), expected, "mask {mask}, logic {logic:?}");
+                    assert_eq!(g.primary_hwmon_volt_rail(), Some(expected.1));
+                }
+                drop_client(gpu, client);
+            });
+            assert_eq!(gsp.test_cmdq_writes(), cases.len() as u32);
+        });
     }
 
     /// `ga10x_nvlink=status` with NVLink discovered on a GA102 (580 GSP-RM, no bridge): CAPS is answered without
@@ -28336,15 +28695,14 @@ mod tests {
                         let handled = pre_for_file(
                             &mut node, &mut NoEngine, owner, fd, true, 0x2a, &mut top, &mut p, &mut [],
                         );
-                        if cmd == 0x0080_1401 {
-                            assert_eq!(handled, None);
-                            // The native HOST converter rejects this size (gpu_tests.rs).
-                            wr(&mut top, 28, ST_INVALID_ARGUMENT);
-                        } else {
-                            assert_eq!((handled, rd(&top, 28)), (Some(0), ST_INVALID_ARGUMENT));
-                        }
                         assert_eq!(&p[..8], &header[..8]);
                         assert_eq!(rd64(&p, 8), if clear { 0 } else { rd64(&header, 8) });
+                        if cmd == 0x0080_1401 {
+                            // The native dispatch test checks the final HOST reply.
+                            assert_eq!(handled, None);
+                            continue;
+                        }
+                        assert_eq!((handled, rd(&top, 28)), (Some(0), ST_INVALID_ARGUMENT));
                         assert_eq!(Node::params_copy_out_for_block(0x2a, &top, &p, true), clear);
                         assert!(!Node::params_copy_out_for_block(0x2a, &top, &p, false));
                         assert!(!Node::nested_copy_out(&top));
@@ -28529,6 +28887,46 @@ mod tests {
             assert_eq!(rd(&top, 28), 0, "{cmd:#x} canonical size status");
             assert_eq!(&nested[..], expected, "{cmd:#x} caps table");
         }
+    }
+
+    #[test]
+    fn msenc_caps_v1_checks_size_before_posting_and_passes_five_bytes_to_v2() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;
+        const CMD: u32 = 0x0080_1b01;
+        const V2: u32 = 0x0080_1b02;
+        let reply = gsp_control_reply(V2, &[0, 1, 0, 1, 1, 0xcc, 0xcc, 0xcc, 0, 0, 0, 0]);
+        crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &reply)], |gsp| {
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).unwrap();
+                let mut top = [0u8; 32];
+                wr(&mut top, 8, CMD);
+                wr(&mut top, 24, 16);
+                for (size, ptr, status) in [
+                    (0, 0, 0x1f), (1, 0x1000, 0x1f), (4, 0x1000, 0x1f), (5, 0, 0x1f),
+                    (6, 0, 0x5b), (8, 0x1000, 0x5b), (65, 0x1000, 0x5b), (5, 0x1000, 0),
+                ] {
+                    let mut params = [0u8; 16];
+                    wr(&mut params, 0, size);
+                    wr(&mut params, 8, ptr);
+                    let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+                    assert_eq!(len, if ptr != 0 && size <= 5 { size as usize } else { 0 });
+                    let mut nested = std::vec![0xa5u8; len];
+                    let result = dev_get_caps_v1_gsp(g, 2, 3, CMD, &mut top, &params, &mut nested);
+                    assert_eq!((result, rd(&top, 28)), (Some(0), status), "size {size}, ptr {ptr}");
+                    if status == 0 {
+                        assert_eq!(nested, [0, 1, 0, 1, 1]);
+                    } else {
+                        assert_eq!(nested, std::vec![0xa5u8; len]);
+                    }
+                }
+            });
+            // Only the last request reached GSP-RM. The converter supplied instance zero.
+            assert_eq!(gsp.test_cmdq_writes(), 1);
+            let sent = gsp.test_cmdq_payload(0, H + 12);
+            assert_eq!((rd(&sent, 8), rd(&sent, 16)), (V2, 12));
+            assert_eq!(&sent[H..H + 5], &[0xa5; 5]);
+            assert_eq!(rd(&sent, H + 8), 0);
+        });
     }
 
     /// The kernel side's FB and FIFO caps (`memmgrGetDeviceCaps`, `kfifoGetDeviceCaps_IMPL`) replace GSP-RM's
@@ -29070,6 +29468,15 @@ mod tests {
                 assert_eq!(gr_info(1), (0, 0x9988_7766));
                 assert_eq!(gr_info(0), (0, 0x1234_5678));
 
+                // Reject invalid embedded lists before consuming a V2 reply.
+                for (count, ptr) in [(0, 0x1000), (5, 0), (0x4_0001, 0x1000)] {
+                    let mut bad = [0u8; 16];
+                    wr(&mut bad, 0, count);
+                    wr(&mut bad, 8, ptr);
+                    let r = ask(dev, 0x0080_0201, &mut bad, &mut []);
+                    assert_eq!(r, (Some(0), ST_INVALID_ARGUMENT));
+                }
+
                 // 580 GET_CLASSLIST with room for two classes
                 let mut params_v1 = [0u8; 16];
                 wr(&mut params_v1, 0, 2);
@@ -29100,6 +29507,14 @@ mod tests {
                 let r = ask(dev, 0x0080_0201, &mut params_v1, &mut nested_v1);
                 assert_eq!(r, (Some(0), 0));
                 assert_eq!((rd(&nested_v1, 0), rd(&nested_v1, 4)), (0xc597, 0xc5c0));
+
+                let mut roomy = [0xa5u8; 804];
+                wr(&mut params_v1, 0, 201);
+                let r = ask(dev, 0x0080_0201, &mut params_v1, &mut roomy);
+                assert_eq!(r, (Some(0), 0));
+                assert_eq!(rd(&params_v1, 0), 2);
+                assert_eq!(&roomy[..8], &nested_v1);
+                assert!(roomy[8..].iter().all(|&b| b == 0xa5));
 
                 // 3. Each 0x2080_8546 query reaches GSP-RM and returns its answer (no GV100
                 // fallback), also after a refusal of the same event: refused, refused with a
