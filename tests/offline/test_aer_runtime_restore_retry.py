@@ -52,6 +52,7 @@ static int native_restore_calls;
 static bool native_restore_saw_op_lock;
 static unsigned long native_restore_deadline;
 static u64 native_restore_gen;
+static int native_restore_fail_before_ok;
 static int pci_puts;
 static int sleeps;
 static int busy_before_ok;
@@ -77,7 +78,7 @@ static struct pci_dev *nv_rs_rmapi_take_native_dmabuf_restore_target(u32 gpu_id,
         *expected_rt_gen_out = 42u;
     return &test_pdev;
 }
-static void nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long deadline,
+static bool nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long deadline,
                                                  u64 expected_rt_gen)
 {
     assert(pdev == &test_pdev);
@@ -85,6 +86,12 @@ static void nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned 
     native_restore_saw_op_lock = nv_rs_bar1_op_locks[0].locked;
     native_restore_deadline = deadline;
     native_restore_gen = expected_rt_gen;
+    if (native_restore_fail_before_ok > 0) {
+        native_restore_fail_before_ok--;
+        jiffies = deadline;
+        return false;
+    }
+    return true;
 }
 static void pci_dev_put(struct pci_dev *pdev)
 {
@@ -225,6 +232,20 @@ int main(void)
     assert(native_restore_calls == 0);
     assert(!nv_rs_bar1_op_locks[0].locked);
     assert(nv_rs_modeset_bar1_revoke_rwsem.readers == 0);
+
+    /* 7. Transient native dma-buf restore refusal retries until accepted or seq advances. */
+    jiffies = 500; calls = 0; sleeps = 0; native_restore_calls = 0;
+    native_restore_fail_before_ok = 2; bump_seq_on_sleep = false; test_seq = 11;
+    nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 11u);
+    assert(native_restore_calls == 3 && sleeps == 2 && !native_restore_saw_op_lock);
+    assert(native_restore_deadline > jiffies);
+    assert(!nv_rs_bar1_op_locks[0].locked);
+
+    jiffies = 600; calls = 0; sleeps = 0; native_restore_calls = 0;
+    native_restore_fail_before_ok = 5; bump_seq_on_sleep = true; test_seq = 12;
+    nv_rs_rmapi_restore_runtime_bar1_seq(0x101u, 12u);
+    assert(native_restore_calls == 1 && sleeps == 1 && !native_restore_saw_op_lock);
+    assert(!nv_rs_bar1_op_locks[0].locked);
     return 0;
 }
 """

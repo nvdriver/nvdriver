@@ -549,7 +549,7 @@ int nv_rs_rmapi_quiesce_runtime_bar1(u32) { return 0; }
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32, u64 *out_seq) { if (out_seq) *out_seq = 0; return 0; }
 void nv_rs_rmapi_runtime_userd_ready_seq(u32, u64) {}
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32, u64) {}
-void nv_rs_rmapi_revoke_native_dmabufs(u32) {}
+void nv_rs_rmapi_revoke_native_dmabufs(u32, bool) {}
 u64 nv_rs_rmapi_commit_runtime_bar1(u32) { return 0; }
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32) {}
 void nv_rs_rmapi_schedule_revoke_lost(u32) {}

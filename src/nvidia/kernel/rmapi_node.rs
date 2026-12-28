@@ -6010,11 +6010,11 @@ pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> 
             unsafe extern "C" {
                 fn nv_rs_rm_api_lock();
                 fn nv_rs_rm_api_unlock();
-                fn nv_rs_rmapi_revoke_native_dmabufs(gpu_id: u32);
+                fn nv_rs_rmapi_revoke_native_dmabufs(gpu_id: u32, revoke_static: bool);
             }
             unsafe {
                 nv_rs_rm_api_unlock();
-                nv_rs_rmapi_revoke_native_dmabufs(gpu_id);
+                nv_rs_rmapi_revoke_native_dmabufs(gpu_id, true);
                 nv_rs_rm_api_lock();
             }
         }
@@ -9640,10 +9640,11 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             } else if retired {
                 #[cfg(all(not(feature = "host"), not(test)))]
                 {
+                    let revoke_static = !translations_valid || nv_rs_pci_is_removed(pci);
                     unsafe extern "C" {
-                        fn nv_rs_rmapi_revoke_native_dmabufs(gpu_id: u32);
+                        fn nv_rs_rmapi_revoke_native_dmabufs(gpu_id: u32, revoke_static: bool);
                     }
-                    nv_rs_rmapi_revoke_native_dmabufs(gpu_id);
+                    nv_rs_rmapi_revoke_native_dmabufs(gpu_id, revoke_static);
                 }
             }
             nv_rs_rm_api_lock();

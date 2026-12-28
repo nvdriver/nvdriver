@@ -127,7 +127,7 @@ void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
 void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32 gpu_id);
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq);
-void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id);
+void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id, bool revoke_static);
 bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
 bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id);
 bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);

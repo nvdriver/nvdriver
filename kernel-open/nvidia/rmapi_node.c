@@ -14745,6 +14745,20 @@ static int nv_rs_notify_modeset_bar1_op(u32 gpu_id, u32 op)
     return nv_rs_notify_modeset_bar1_op_until(gpu_id, op, false, 0);
 }
 
+static void nv_rs_rmapi_rollback_native_dmabuf_retry(struct pci_dev *pdev,
+                                                     unsigned long deadline,
+                                                     u64 rt_dmabuf_gen)
+{
+    while (!nv_rs_dmabuf_rollback_runtime_bounded(pdev, deadline, rt_dmabuf_gen)) {
+        if (!time_after(deadline, jiffies)) {
+            pr_warn("nvidia_rs: dma-buf runtime rollback unowned after deadline (gen=%llu)\n",
+                    (unsigned long long)rt_dmabuf_gen);
+            break;
+        }
+        msleep(1);
+    }
+}
+
 static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
                                                bool has_deadline, unsigned long deadline,
                                                bool has_gen, int target_slot,
@@ -14835,7 +14849,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
 
             if (native_err) {
                 if (!rt_dmabuf_was_held)
-                    nv_rs_dmabuf_rollback_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
+                    nv_rs_rmapi_rollback_native_dmabuf_retry(pdev, rt_deadline, rt_dmabuf_gen);
                 pci_dev_put(pdev);
                 return native_err;
             }
@@ -14844,7 +14858,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
     if (dyn_err) {
         if (pdev) {
             if (op == NV_RS_BAR1_OP_QUIESCE_RUNTIME && !rt_dmabuf_was_held)
-                nv_rs_dmabuf_rollback_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
+                nv_rs_rmapi_rollback_native_dmabuf_retry(pdev, rt_deadline, rt_dmabuf_gen);
             pci_dev_put(pdev);
         }
         return dyn_err;
@@ -14863,7 +14877,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost, u32 op,
                                                              target_gen);
 
         if (kms_err && op == NV_RS_BAR1_OP_QUIESCE_RUNTIME && pdev && !rt_dmabuf_was_held)
-            nv_rs_dmabuf_rollback_runtime_bounded(pdev, rt_deadline, rt_dmabuf_gen);
+            nv_rs_rmapi_rollback_native_dmabuf_retry(pdev, rt_deadline, rt_dmabuf_gen);
         if (pdev)
             pci_dev_put(pdev);
         return kms_err;
@@ -15193,7 +15207,7 @@ void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id)
     (void)nv_rs_notify_modeset_bar1_op(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME);
 }
 
-void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id)
+void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id, bool revoke_static)
 {
     struct pci_dev *pdev = NULL;
     unsigned long flags;
@@ -15210,7 +15224,12 @@ void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id)
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     if (pdev) {
-        nv_rs_dmabuf_revoke_all_pdev(pdev);
+        /* Preserve surviving static exports across reversible runtime retirement;
+         * only revoke all exports when static BAR1 backing is no longer valid. */
+        if (revoke_static)
+            nv_rs_dmabuf_revoke_all_pdev(pdev);
+        else
+            nv_rs_dmabuf_revoke_dyn_bar1(pdev);
         nv_rs_dmabuf_flush_unpins();
         pci_dev_put(pdev);
     }
@@ -15289,9 +15308,13 @@ void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
             if (slot >= 0)
                 mutex_unlock(&nv_rs_bar1_op_locks[slot]);
             if (pdev) {
-                /* Bound native export restore to one slice and drop `op_lock` first
-                 * so a stalled export mutex defers without blocking ready startups. */
-                nv_rs_dmabuf_restore_runtime_bounded(pdev, jiffies + slice, expected_rt_gen);
+                /* Bound each native export restore slice and drop `op_lock` first so a
+                 * stalled export mutex defers without blocking ready startups; retry if
+                 * deferred queueing fails so the runtime hold never loses its owner. */
+                while (nv_rs_rmapi_runtime_bar1_seq(gpu_id) == expected_seq &&
+                       !nv_rs_dmabuf_restore_runtime_bounded(pdev, jiffies + slice,
+                                                             expected_rt_gen))
+                    msleep(1);
                 pci_dev_put(pdev);
             }
             return;
@@ -15393,7 +15416,10 @@ void nv_rs_rmapi_rollback_runtime_bar1_seq(u32 gpu_id, u64 expected_seq)
 
         if (!slice)
             slice = 1;
-        nv_rs_dmabuf_restore_runtime_bounded(pdev, jiffies + slice, expected_rt_gen);
+        while (nv_rs_rmapi_runtime_bar1_seq(gpu_id) == expected_seq &&
+               !nv_rs_dmabuf_restore_runtime_bounded(pdev, jiffies + slice,
+                                                     expected_rt_gen))
+            msleep(1);
         pci_dev_put(pdev);
     }
 }
