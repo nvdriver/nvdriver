@@ -214,6 +214,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
             let mut csum_relative = 0u32;
             let mut pcir_bytes = [0u8; 22];
             let mut npde_bytes = [0u8; 12];
+            let mut ext_default_sig = [0u8; 4];
             if code_type != 3 && npde.flags & 4 == 0 && checksummed_end <= offset {
                 let end = add(offset, blocks * 512)?;
                 let mut at = offset;
@@ -235,6 +236,11 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                         }
                         capture_window(at, word, header, &mut pcir_bytes);
                         capture_window(at, word, npde.extension, &mut npde_bytes);
+                        if code_type == 0x70
+                            && let Some(ext_abs) = header.checked_add(npde.pcir_len)
+                        {
+                            capture_window(at, word, ext_abs, &mut ext_default_sig);
+                        }
                     }
                     at = add(at, 4)?;
                 }
@@ -285,6 +291,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                     && (offset & 3) == 0
                     && let Some(end) = img_end
                     && checksum_bytes_match_metadata(
+                        offset,
                         end,
                         csum_img_sig,
                         csum_fallback,
@@ -298,6 +305,7 @@ impl<'a, I: RegisterIo> Reader<'a, I> {
                         &npde,
                         &pcir_bytes,
                         &npde_bytes,
+                        &ext_default_sig,
                     )
                 {
                     a.checksummed_mask |= bit;
@@ -349,6 +357,7 @@ fn capture_window(at: u32, word: u32, base: u32, dst: &mut [u8]) {
 }
 #[allow(clippy::too_many_arguments)]
 fn checksum_bytes_match_metadata(
+    offset: u32,
     end: u32,
     csum_img_sig: u32,
     csum_fallback: u32,
@@ -362,6 +371,7 @@ fn checksum_bytes_match_metadata(
     npde: &NpdeInfo,
     pcir_bytes: &[u8; 22],
     npde_bytes: &[u8; 12],
+    ext_default_sig: &[u8; 4],
 ) -> bool {
     if !rom_validate::is_image_signature(csum_img_sig)
         || csum_relative != relative
@@ -375,7 +385,16 @@ fn checksum_bytes_match_metadata(
     }
     let ext_default = relative.wrapping_add(npde.pcir_len);
     let ext_ok = if code_type == 0x70 {
-        extension == ext_default || extension == csum_fallback
+        let csum_default_is_isbn = ext_default
+            .checked_add(4)
+            .and_then(|e| offset.checked_add(e))
+            .is_some_and(|e| e <= end)
+            && le::idx::u32(ext_default_sig, 0) == 0x4e42_5349;
+        if csum_default_is_isbn {
+            extension == ext_default
+        } else {
+            extension == csum_fallback
+        }
     } else {
         extension == ext_default
     };
@@ -671,5 +690,88 @@ mod tests {
         assert_eq!(desc3.count, 2);
         assert!(audit3.entry_checksummed(0));
         assert!(!audit3.entry_checksummed(1));
+
+        // 4. 0x70 image with default ISBN/RI at 0x58 and fallback ISBN/BV at 0x80: a transient
+        //    all-ones read on the post-checksum default-ISBN check forces discovery to pick the
+        //    fallback (0x80), but audit sees ISBN at 0x58 during the checksum pass and refuses.
+        struct NthGlitchIo {
+            rom: Vec<u8>,
+            target: u32,
+            hits: usize,
+            glitch_hit: usize,
+        }
+        impl RegisterIo for NthGlitchIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let rel = (offset - PROM_BASE) as usize;
+                if rel as u32 == self.target {
+                    self.hits += 1;
+                    if self.hits == self.glitch_hit {
+                        return Ok(u32::MAX);
+                    }
+                }
+                Ok(if rel + 4 <= self.rom.len() {
+                    u32::from_le_bytes([
+                        self.rom[rel],
+                        self.rom[rel + 1],
+                        self.rom[rel + 2],
+                        self.rom[rel + 3],
+                    ])
+                } else {
+                    u32::MAX
+                })
+            }
+            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+                panic!("no writes")
+            }
+        }
+        let mut rom70 = std::vec![0u8; 0x800];
+        rom70[0..2].copy_from_slice(&[0x55, 0xaa]);
+        rom70[0x16..0x18].copy_from_slice(&0x80u16.to_le_bytes());
+        rom70[0x18..0x1a].copy_from_slice(&0x40u16.to_le_bytes());
+        rom70[0x40..0x44].copy_from_slice(b"PCIR");
+        rom70[0x4a..0x4c].copy_from_slice(&0x18u16.to_le_bytes());
+        rom70[0x50..0x52].copy_from_slice(&4u16.to_le_bytes());
+        rom70[0x54] = 0x70;
+        rom70[0x55] = 0x80;
+        rom70[0x58..0x5c].copy_from_slice(b"ISBN");
+        rom70[0x62..0x64].copy_from_slice(b"RI");
+        rom70[0x80..0x84].copy_from_slice(b"ISBN");
+        rom70[0x8a..0x8c].copy_from_slice(b"BV");
+        let sum70 = rom70[..0x7ff]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom70[0x7ff] = 0u8.wrapping_sub(sum70);
+
+        // Read #1 at 0x58 is the checksum pass; read #2 is the post-checksum ISBN selection check.
+        // Wait: npde() reads align16(0x40 + 0x18) = 0x60 (not 0x58), so hit #1 = checksum, #2 = ISBN check.
+        let mut g70 = NthGlitchIo {
+            rom: rom70.clone(),
+            target: 0x58,
+            hits: 0,
+            glitch_hit: 2,
+        };
+        let mut desc4 = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit4 = DescriptorAudit::default();
+        Reader::new(gm107(), &mut g70)
+            .descriptors_into_with_audit(&mut desc4, Some(&mut audit4))
+            .unwrap();
+        assert_eq!(desc4.count, 1);
+        assert_eq!(desc4.entries[0].extension_offset, 0x80);
+        assert!(!audit4.entry_checksummed(0));
+
+        // Without the glitch, discovery picks default 0x58 and audit accepts.
+        let mut ok70 = NthGlitchIo {
+            rom: rom70,
+            target: 0x58,
+            hits: 0,
+            glitch_hit: usize::MAX,
+        };
+        let mut desc5 = rom_descriptors::Descriptors::<8>::EMPTY;
+        let mut audit5 = DescriptorAudit::default();
+        Reader::new(gm107(), &mut ok70)
+            .descriptors_into_with_audit(&mut desc5, Some(&mut audit5))
+            .unwrap();
+        assert_eq!(desc5.entries[0].extension_offset, 0x58);
+        assert!(audit5.entry_checksummed(0));
     }
 }

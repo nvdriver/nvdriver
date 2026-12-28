@@ -5141,14 +5141,14 @@ unsafe fn apply_live_inforom_retired_pages(
         }
     }
     // The first list with pages stays in force until the GPU is removed; one without pages gives way
-    // only to another list, not to a failed read (stock divergence SD-111). If the retained list
-    // was installed via fallback (`carve_unverified`) and a later clean scan verifies the exact
-    // same exclusions, clear `carve_unverified` without dropping or modifying retired pages.
+    // only to another list, not to a failed read (stock divergence SD-111). On reactivation, a clean
+    // `OK` scan with identical exclusions clears `carve_unverified`, whereas a fallback or
+    // conflicting `OK` list sets `carve_unverified = true` while keeping retained pages excluded.
     if node.gpus.pbl_status(gpu_id) == nv_rs_abi::NvStatus::OK
         && (node.gpus.pbl_entries(gpu_id).is_some()
             || scratch.pbl.status != nv_rs_abi::NvStatus::OK)
     {
-        node.gpus.revalidate_pbl_carve(gpu_id, &scratch.pbl);
+        node.gpus.reconcile_retained_pbl_carve(gpu_id, &scratch.pbl);
         return Ok(());
     }
     let count = scratch
@@ -9062,44 +9062,53 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
         fixture_mmio_set(0x0, probe_boot0);
 
+        // Shared JFFS PBL image builder (`AGENTS.md` §4): builds a GP106 no-RI VBIOS ROM carrying
+        // a v2.01 JFFS `PBL` with one retired `pfn` and an optional corrupt seq-2 current block.
+        let build_jffs_pbl_rom = |pfn: u32, append_corrupt_seq2: bool| -> std::vec::Vec<u8> {
+            let mut img = std::vec![0xffu8; 0x4_2000];
+            img[..gp106_rom.len()].copy_from_slice(&gp106_rom);
+            img[area..area + 4].copy_from_slice(b"JFFS");
+            img[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
+            img[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
+            let mut pbl = [0u8; 336];
+            pbl[0..3].copy_from_slice(b"PBL");
+            pbl[3] = 2;
+            pbl[4] = 1;
+            pbl[5..7].copy_from_slice(&336u16.to_le_bytes());
+            pbl[8] = 16;
+            pbl[9] = 1;
+            pbl[11..15].copy_from_slice(&pfn.to_le_bytes());
+            pbl[171..175].copy_from_slice(&((1u32 << 29) | pfn).to_le_bytes());
+            for (idx, chunk) in pbl.chunks(112).enumerate() {
+                let at = area + (idx + 1) * 0x80;
+                img[at..at + 0x80].fill(0);
+                img[at] = 0x02;
+                img[at + 1..at + 4].copy_from_slice(b"PBL");
+                img[at + 4..at + 6].copy_from_slice(&((idx * 112) as u16).to_le_bytes());
+                img[at + 6] = chunk.len() as u8;
+                img[at + 7] = 1;
+                img[at + 16..at + 16 + chunk.len()].copy_from_slice(chunk);
+                let sum = img[at..at + 0x80]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                img[at + 8] = 0u8.wrapping_sub(sum);
+            }
+            if append_corrupt_seq2 {
+                let bad_seq2 = area + 4 * 0x80;
+                img[bad_seq2..bad_seq2 + 0x80].fill(0);
+                img[bad_seq2] = 0x02;
+                img[bad_seq2 + 1..bad_seq2 + 4].copy_from_slice(b"PBL");
+                img[bad_seq2 + 6] = 112;
+                img[bad_seq2 + 7] = 2;
+                img[bad_seq2 + 16..bad_seq2 + 128].copy_from_slice(&pbl[..112]);
+                img[bad_seq2 + 8] = 1; // bad checksum
+            }
+            img
+        };
+
         // 9b4. Fallback JFFS PBL recovery (intact seq-1 + corrupt seq-2 current block) installs
         //      retired page `0x0012_3400 << 12` while keeping carving fail-closed (`carve_unverified`).
-        let mut fallback_jffs = std::vec![0xffu8; 0x4_2000];
-        fallback_jffs[..gp106_rom.len()].copy_from_slice(&gp106_rom);
-        fallback_jffs[area..area + 4].copy_from_slice(b"JFFS");
-        fallback_jffs[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
-        fallback_jffs[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
-        let mut fb_pbl = [0u8; 336];
-        fb_pbl[0..3].copy_from_slice(b"PBL");
-        fb_pbl[3] = 2;
-        fb_pbl[4] = 1;
-        fb_pbl[5..7].copy_from_slice(&336u16.to_le_bytes());
-        fb_pbl[8] = 16;
-        fb_pbl[9] = 1;
-        fb_pbl[11..15].copy_from_slice(&0x0012_3400u32.to_le_bytes());
-        fb_pbl[171..175].copy_from_slice(&((1u32 << 29) | 0x0012_3400u32).to_le_bytes());
-        for (idx, chunk) in fb_pbl.chunks(112).enumerate() {
-            let at = area + (idx + 1) * 0x80;
-            fallback_jffs[at..at + 0x80].fill(0);
-            fallback_jffs[at] = 0x02;
-            fallback_jffs[at + 1..at + 4].copy_from_slice(b"PBL");
-            fallback_jffs[at + 4..at + 6].copy_from_slice(&((idx * 112) as u16).to_le_bytes());
-            fallback_jffs[at + 6] = chunk.len() as u8;
-            fallback_jffs[at + 7] = 1;
-            fallback_jffs[at + 16..at + 16 + chunk.len()].copy_from_slice(chunk);
-            let sum = fallback_jffs[at..at + 0x80]
-                .iter()
-                .fold(0u8, |acc, &b| acc.wrapping_add(b));
-            fallback_jffs[at + 8] = 0u8.wrapping_sub(sum);
-        }
-        let bad_seq2 = area + 4 * 0x80;
-        fallback_jffs[bad_seq2..bad_seq2 + 0x80].fill(0);
-        fallback_jffs[bad_seq2] = 0x02;
-        fallback_jffs[bad_seq2 + 1..bad_seq2 + 4].copy_from_slice(b"PBL");
-        fallback_jffs[bad_seq2 + 6] = 112;
-        fallback_jffs[bad_seq2 + 7] = 2;
-        fallback_jffs[bad_seq2 + 16..bad_seq2 + 128].copy_from_slice(&fb_pbl[..112]);
-        fallback_jffs[bad_seq2 + 8] = 1; // bad checksum
+        let fallback_jffs = build_jffs_pbl_rom(0x0012_3400, true);
         assert!(!run_scan(node, &fallback_jffs));
         assert_eq!(node.gpus.pbl_status(gpu_id), nv_rs_abi::NvStatus::OK);
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
@@ -9110,32 +9119,12 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
                 .contains(&(gpu_id, 0x0012_3400u64 << 12))
         );
 
-        // 9b5. Same-registration reactivation after fallback: a clean scan with a DIFFERENT
-        //      retired-page list keeps `carve_unverified == true` (never treats a different list
-        //      as equivalent), while a clean scan verifying the EXACT SAME exclusions clears
-        //      `carve_unverified` and restores PMU I2C carve eligibility without dropping pages.
-        let mut clean_diff_jffs = std::vec![0xffu8; 0x4_2000];
-        clean_diff_jffs[..gp106_rom.len()].copy_from_slice(&gp106_rom);
-        clean_diff_jffs[area..area + 4].copy_from_slice(b"JFFS");
-        clean_diff_jffs[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
-        clean_diff_jffs[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
-        let mut diff_pbl = fb_pbl;
-        diff_pbl[11..15].copy_from_slice(&0x0012_3500u32.to_le_bytes());
-        diff_pbl[171..175].copy_from_slice(&((1u32 << 29) | 0x0012_3500u32).to_le_bytes());
-        for (idx, chunk) in diff_pbl.chunks(112).enumerate() {
-            let at = area + (idx + 1) * 0x80;
-            clean_diff_jffs[at..at + 0x80].fill(0);
-            clean_diff_jffs[at] = 0x02;
-            clean_diff_jffs[at + 1..at + 4].copy_from_slice(b"PBL");
-            clean_diff_jffs[at + 4..at + 6].copy_from_slice(&((idx * 112) as u16).to_le_bytes());
-            clean_diff_jffs[at + 6] = chunk.len() as u8;
-            clean_diff_jffs[at + 7] = 1;
-            clean_diff_jffs[at + 16..at + 16 + chunk.len()].copy_from_slice(chunk);
-            let sum = clean_diff_jffs[at..at + 0x80]
-                .iter()
-                .fold(0u8, |acc, &b| acc.wrapping_add(b));
-            clean_diff_jffs[at + 8] = 0u8.wrapping_sub(sum);
-        }
+        // 9b5. Same-registration reactivation reconciliation:
+        //      - clean scan with a DIFFERENT list keeps `carve_unverified == true`;
+        //      - clean scan with the EXACT SAME exclusions clears `carve_unverified`;
+        //      - subsequent fallback OR conflicting list revokes `carve_unverified = true`
+        //        while preserving the retained retired page `0x0012_3400 << 12`.
+        let clean_diff_jffs = build_jffs_pbl_rom(0x0012_3500, false);
         assert!(!run_scan(node, &clean_diff_jffs));
         assert!(!node.gpus.pbl_carve_verified(gpu_id));
         assert!(
@@ -9145,10 +9134,30 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
                 .contains(&(gpu_id, 0x0012_3400u64 << 12))
         );
 
-        let mut clean_same_jffs = fallback_jffs.clone();
-        clean_same_jffs[bad_seq2..bad_seq2 + 0x80].fill(0xff); // remove corrupt seq-2 block
+        let clean_same_jffs = build_jffs_pbl_rom(0x0012_3400, false);
         assert!(run_scan(node, &clean_same_jffs));
         assert!(node.gpus.pbl_carve_verified(gpu_id));
+        assert!(
+            node.classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_id, 0x0012_3400u64 << 12))
+        );
+
+        // Verified -> fallback revokes carve eligibility while preserving retained page.
+        assert!(!run_scan(node, &fallback_jffs));
+        assert!(!node.gpus.pbl_carve_verified(gpu_id));
+        assert!(
+            node.classes
+                .memory
+                .retired_pages()
+                .contains(&(gpu_id, 0x0012_3400u64 << 12))
+        );
+        // Clean same-list restores carve, then conflicting list revokes carve again.
+        assert!(run_scan(node, &clean_same_jffs));
+        assert!(node.gpus.pbl_carve_verified(gpu_id));
+        assert!(!run_scan(node, &clean_diff_jffs));
+        assert!(!node.gpus.pbl_carve_verified(gpu_id));
         assert!(
             node.classes
                 .memory
@@ -9163,34 +9172,7 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
             base: 0,
             last: (6u64 << 30) - nv_rs_core::mmu::vram::STOCK_GP106_6G_RESERVED_BYTES - 1,
         });
-        let mut with_jffs_pbl = std::vec![0xffu8; 0x4_2000];
-        with_jffs_pbl[..gp106_rom.len()].copy_from_slice(&gp106_rom);
-        with_jffs_pbl[area..area + 4].copy_from_slice(b"JFFS");
-        with_jffs_pbl[area + 4..area + 8].copy_from_slice(&2u32.to_le_bytes());
-        with_jffs_pbl[area + 8..area + 12].copy_from_slice(&0x2000u32.to_le_bytes());
-        let mut pbl_v21 = [0u8; 336];
-        pbl_v21[0..3].copy_from_slice(b"PBL");
-        pbl_v21[3] = 2;
-        pbl_v21[4] = 1;
-        pbl_v21[5..7].copy_from_slice(&336u16.to_le_bytes());
-        pbl_v21[8] = 16;
-        pbl_v21[9] = 1;
-        pbl_v21[11..15].copy_from_slice(&0x0012_3400u32.to_le_bytes());
-        pbl_v21[171..175].copy_from_slice(&((1u32 << 29) | 0x0012_3400u32).to_le_bytes());
-        for (idx, chunk) in pbl_v21.chunks(112).enumerate() {
-            let at = area + (idx + 1) * 0x80;
-            with_jffs_pbl[at..at + 0x80].fill(0);
-            with_jffs_pbl[at] = 0x02;
-            with_jffs_pbl[at + 1..at + 4].copy_from_slice(b"PBL");
-            with_jffs_pbl[at + 4..at + 6].copy_from_slice(&((idx * 112) as u16).to_le_bytes());
-            with_jffs_pbl[at + 6] = chunk.len() as u8;
-            with_jffs_pbl[at + 7] = 1;
-            with_jffs_pbl[at + 16..at + 16 + chunk.len()].copy_from_slice(chunk);
-            let sum = with_jffs_pbl[at..at + 0x80]
-                .iter()
-                .fold(0u8, |acc, &b| acc.wrapping_add(b));
-            with_jffs_pbl[at + 8] = 0u8.wrapping_sub(sum);
-        }
+        let with_jffs_pbl = build_jffs_pbl_rom(0x0012_3400, false);
         fixture_prom_set(with_jffs_pbl.as_ptr(), with_jffs_pbl.len());
         populate_live_inforom(
             gpu_id_jffs,
