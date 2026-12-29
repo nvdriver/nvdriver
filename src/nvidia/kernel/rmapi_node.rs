@@ -9852,10 +9852,23 @@ unsafe fn apply_nvlink_and_ce_on_activation(node: &mut Node, gpu_id: u32, nvlink
                     for (i, link) in links.iter().enumerate() {
                         f.nvlink_links[i] = *link;
                     }
-                    // Only GV100 changes the board CE map when training NVLink.
-                    if f.is_gv100() && !node.gpus.try_refresh_ce_map(gid, ce_words.as_ref()) {
-                        // Block CE queries and copy-class admission until a verified refresh.
-                        node.gpus.invalidate_ce_for_gpu(gid);
+                    // Restrict dynamic PCE2LCE register refreshes to Volta (GV100, arch 0x140)
+                    // so legacy GPUs (such as P100 PCIe) retain their board-specific CE maps.
+                    if f.arch()[0] == 0x140 {
+                        if let Some((mapping, words)) = ce_words.and_then(|words| {
+                            nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
+                                f.arch(),
+                                &words,
+                            )
+                            .map(|mapping| (mapping, words))
+                        }) {
+                            f.publish_ce(mapping, &words);
+                        } else {
+                            // Post-switch snapshot failed: invalidate any stale pre-switch mapping
+                            // and block topology-dependent CE queries / copy-class admission until
+                            // a subsequent on-demand refresh publishes a verified mapping.
+                            f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
+                        }
                     }
                 }
             });
@@ -13619,8 +13632,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
             );
         let mut legacy_uuid = [0u8; 16];
         let mut legacy_pci_dev_id = 0u32;
-        let mut pascal_thermal_limits: Option<(i32, i32)> = None;
-        let mut vbios = LegacyVbiosTables::default();
+        let mut bios = None;
+        let mut decoded_thermal_device = None;
+        let mut decoded_thermal_policy = None;
+        let mut decoded_thermal_channel = None;
+        let mut decoded_pwr_devices = None;
+        let mut decoded_pwr_topology = None;
+        let mut decoded_gm107_clocks = None;
+        let mut decoded_fan_tests = None;
         let mut legacy_arch = u32::from(profile.arch) << 4;
         let mut legacy_impl = u32::from(profile.impl_id);
         let mut legacy_ecc = false;
