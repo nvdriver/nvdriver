@@ -475,6 +475,10 @@ pub struct FetchSummary {
     pub getptr_corrupted_seen: bool,
 }
 
+/// Reads of PUT that [`ReplayableFaultRing::flush_and_refetch`] gives a replayed access to fault again. An access that
+/// needs longer is not lost: its packet starts the next pass, which flushes and replays again.
+const REFAULT_PUT_READS: u32 = 1_000;
+
 /// Action returned by the page mapper for a single coalesced fault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultMapResult {
@@ -482,7 +486,11 @@ pub enum FaultMapResult {
     Mapped { pdb_phys: u64 },
     /// Page was already mapped (e.g. duplicate fault before previous replay landed).
     AlreadyMapped { pdb_phys: u64 },
-    /// Fault cannot be serviced (unmapped address or fatal fault) and must be cancelled.
+    /// No live range covers the page. The packet may be a stale repeat of an access that an earlier replay resolved,
+    /// left in the ring until its range was freed, so it is cancelled only if the access faults again after a flush
+    /// of the ring and a replay ([`ReplayableFaultRing::flush_and_refetch`]).
+    NoRange,
+    /// Fault cannot be serviced and must be cancelled.
     Cancel,
 }
 
@@ -1463,9 +1471,66 @@ impl ReplayableFaultRing {
         })
     }
 
+    /// Drops every unread packet up to the GPU's current PUT. `false` when it stopped at a packet the GPU has not
+    /// finished writing: GET must not pass it, or its late `VALID` would be read as a new fault after a wrap.
+    fn discard_unread(
+        &mut self,
+        io: &mut impl RegisterIo,
+        ring: &mut [[u32; 8]],
+    ) -> Result<bool, NvStatus> {
+        let put = self.read_put(io)?;
+        if put.overflow {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+        }
+        self.cached_put = put.index % self.max_entries;
+        while self.cached_get != self.cached_put {
+            let slot = &mut ring[self.cached_get as usize];
+            if !FaultPacket::is_valid_raw(slot) {
+                break;
+            }
+            FaultPacket::clear_valid_raw(slot);
+            self.cached_get = (self.cached_get + 1) % self.max_entries;
+        }
+        // Owed until it is written: `finish_service_flush` retries it.
+        self.pending_get_sync = true;
+        self.write_get(io, self.cached_get)?;
+        self.pending_get_sync = false;
+        self.hw_get = self.cached_get;
+        Ok(self.cached_get == self.cached_put)
+    }
+
+    /// Tells a stale packet from an access that still faults, as `service_fault_batch_for_cancel` does
+    /// (`uvm_gpu_replayable_faults.c`, open-gpu-kernel-modules 580.178.04): with the ranges locked against changes,
+    /// drop the unread packets, replay, and fetch what faults again. A packet of an access that an earlier replay
+    /// resolved does not come back. `None` when the ring could not be emptied: nothing is confirmed then, and the owed
+    /// replay brings the live faults back to a later pass.
+    ///
+    /// The previous replay and the TLB invalidate of every freed range were acknowledged globally before their caller
+    /// dropped the lock, so no packet from before them arrives after the PUT read here.
+    fn flush_and_refetch(
+        &mut self,
+        io: &mut impl RegisterIo,
+        ring: &mut [[u32; 8]],
+        out_batch: &mut [CoalescedFault],
+        max_raw: u32,
+    ) -> Result<Option<FetchSummary>, NvStatus> {
+        if !self.discard_unread(io, ring)? {
+            return Ok(None);
+        }
+        self.issue_pending_replay(io)?;
+        for _ in 0..REFAULT_PUT_READS {
+            if self.read_put(io)?.index % self.max_entries != self.cached_get {
+                break;
+            }
+        }
+        self.fetch_and_coalesce_inner(io, ring, out_batch, max_raw, true)
+            .map(Some)
+    }
+
     /// End-to-end fault service pass:
     /// 1. Fetches & coalesces a batch of replayable faults from the hardware ring.
-    /// 2. Maps each serviceable faulting page via `mapper`.
+    /// 2. Maps each serviceable faulting page via `mapper`. A fault without a live range is cancelled only if it
+    ///    comes back after a flush of the ring and a replay.
     /// 3. Flushes the GPU TLB and issues `REPLAY_START` (`0x100cbc`) — or
     ///    `REPLAY_CANCEL_GLOBAL` if any unserviceable/fatal fault must be cancelled.
     pub fn service_batch(
@@ -1495,7 +1560,9 @@ impl ReplayableFaultRing {
         // every cancelled fault identity is guaranteed to reach RC recovery even if every entry
         // in the batch cancels or the hardware cancel flush times out.
         let free_slots = self.free_cancel_slots();
-        let fetched = if free_slots == 0 {
+        let fetch_cap = scratch.len().min(free_slots);
+        let max_raw = (fetch_cap as u32).saturating_mul(8).max(16);
+        let mut fetched = if free_slots == 0 {
             FetchSummary {
                 raw_fetched: 0,
                 coalesced_count: 0,
@@ -1503,8 +1570,6 @@ impl ReplayableFaultRing {
                 getptr_corrupted_seen: false,
             }
         } else {
-            let fetch_cap = scratch.len().min(free_slots);
-            let max_raw = (fetch_cap as u32).saturating_mul(8).max(16);
             match self.fetch_and_coalesce_inner(io, ring, &mut scratch[..fetch_cap], max_raw, true)
             {
                 Ok(summary) => summary,
@@ -1547,55 +1612,91 @@ impl ReplayableFaultRing {
         let mut single_pdb: Option<u64> = None;
         let mut multi_pdb = false;
 
-        for fault in &scratch[..fetched.coalesced_count] {
-            // An entry scrubbed by `invalidate_unread_ring_inst`: its channel is gone, so the GPU
-            // has no fault left to cancel for it. `REPLAY_CANCEL_GLOBAL` has no target and would
-            // cancel the serviceable faults of every other context instead. A fatal packet with
-            // instance 0 and another fault type did not come from the scrub: it is cancelled.
-            if fault.inst_ptr == 0 && fault.fault_type == SCRUBBED_FAULT_TYPE {
-                continue;
-            }
-            if fault.is_fatal {
-                cancelled += 1;
-                if first_cancelled.is_none() {
-                    first_cancelled = Some(*fault);
+        // Set once the batch holds only faults that came back after a flush and a replay.
+        let mut confirmed = false;
+        // Whether the current batch had a serviceable fault, so that it needs a replay.
+        let mut serviced = false;
+        let mut raw_fetched = fetched.raw_fetched;
+        let mut coalesced_count = fetched.coalesced_count;
+
+        loop {
+            let mut unconfirmed = false;
+            for fault in &scratch[..fetched.coalesced_count] {
+                // An entry scrubbed by `invalidate_unread_ring_inst`: its channel is gone, so the GPU
+                // has no fault left to cancel for it. `REPLAY_CANCEL_GLOBAL` has no target and would
+                // cancel the serviceable faults of every other context instead. A fatal packet with
+                // instance 0 and another fault type did not come from the scrub: it is cancelled.
+                if fault.inst_ptr == 0 && fault.fault_type == SCRUBBED_FAULT_TYPE {
+                    continue;
                 }
-                let _ = self.enqueue_cancelled(fault);
-                continue;
-            }
-            match mapper.map_fault_page(fault) {
-                FaultMapResult::Mapped { pdb_phys } => {
-                    pages_mapped += 1;
-                    if pdb_phys == 0 {
-                        multi_pdb = true;
-                    } else {
-                        match single_pdb {
-                            None => single_pdb = Some(pdb_phys),
-                            Some(prev) if prev != pdb_phys => multi_pdb = true,
-                            _ => {}
-                        }
-                    }
-                }
-                FaultMapResult::AlreadyMapped { pdb_phys } => {
-                    already_mapped += 1;
-                    if pdb_phys == 0 {
-                        multi_pdb = true;
-                    } else {
-                        match single_pdb {
-                            None => single_pdb = Some(pdb_phys),
-                            Some(prev) if prev != pdb_phys => multi_pdb = true,
-                            _ => {}
-                        }
-                    }
-                }
-                FaultMapResult::Cancel => {
+                if fault.is_fatal {
                     cancelled += 1;
                     if first_cancelled.is_none() {
                         first_cancelled = Some(*fault);
                     }
                     let _ = self.enqueue_cancelled(fault);
+                    continue;
+                }
+                match mapper.map_fault_page(fault) {
+                    FaultMapResult::Mapped { pdb_phys } => {
+                        pages_mapped += 1;
+                        serviced = true;
+                        if pdb_phys == 0 {
+                            multi_pdb = true;
+                        } else {
+                            match single_pdb {
+                                None => single_pdb = Some(pdb_phys),
+                                Some(prev) if prev != pdb_phys => multi_pdb = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    FaultMapResult::AlreadyMapped { pdb_phys } => {
+                        already_mapped += 1;
+                        serviced = true;
+                        if pdb_phys == 0 {
+                            multi_pdb = true;
+                        } else {
+                            match single_pdb {
+                                None => single_pdb = Some(pdb_phys),
+                                Some(prev) if prev != pdb_phys => multi_pdb = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    FaultMapResult::NoRange if !confirmed => unconfirmed = true,
+                    FaultMapResult::NoRange | FaultMapResult::Cancel => {
+                        cancelled += 1;
+                        if first_cancelled.is_none() {
+                            first_cancelled = Some(*fault);
+                        }
+                        let _ = self.enqueue_cancelled(fault);
+                    }
                 }
             }
+            if !unconfirmed {
+                break;
+            }
+            // The faults to confirm may belong to any PDB.
+            self.pending_replay_start = true;
+            self.record_pending_replay_pdb(None, true);
+            if cancelled > 0 {
+                // The owed cancel names no fault: it goes out before anything is fetched again.
+                break;
+            }
+            // On an error the replay, and the GET if it was not written, stay owed to `finish_service_flush`.
+            let Ok(Some(again)) =
+                self.flush_and_refetch(io, ring, &mut scratch[..fetch_cap], max_raw)
+            else {
+                break;
+            };
+            confirmed = true;
+            serviced = false;
+            single_pdb = None;
+            multi_pdb = false;
+            raw_fetched = raw_fetched.saturating_add(again.raw_fetched);
+            coalesced_count += again.coalesced_count;
+            fetched = again;
         }
 
         self.total_pages_mapped = self
@@ -1612,17 +1713,21 @@ impl ReplayableFaultRing {
                 self.pending_first_cancelled = first_cancelled;
             }
         }
-        if !(cancelled > 0 && pages_mapped == 0 && already_mapped == 0) {
+        // The replay of `flush_and_refetch` serves a batch in which nothing came back.
+        if (cancelled == 0 || serviced) && !(confirmed && fetched.raw_fetched == 0) {
             self.pending_replay_start = true;
             let target_pdb = if multi_pdb { None } else { single_pdb };
             self.record_pending_replay_pdb(target_pdb, multi_pdb);
         }
-        let (replay_issued, cancelled, first_cancelled) =
+        let (mut replay_issued, cancelled, first_cancelled) =
             self.finish_service_flush(io, deliver_cancelled)?;
+        if confirmed && replay_issued == ReplayType::None {
+            replay_issued = ReplayType::Start;
+        }
 
         Ok(ServiceSummary {
-            raw_fetched: fetched.raw_fetched,
-            coalesced_count: fetched.coalesced_count as u32,
+            raw_fetched,
+            coalesced_count: coalesced_count as u32,
             pages_mapped,
             already_mapped,
             cancelled,
@@ -2104,6 +2209,131 @@ mod tests {
         // Verify exact PDB + REPLAY_START (0x8000_00c9 for per-PDB) + FB flush sequence.
         assert!(gpu.writes.contains(&(MMU_INVALIDATE, 0x8000_00c9)));
         assert!(gpu.writes.contains(&(FB_FLUSH_REG, 1)));
+    }
+
+    /// A GPU whose replay (`REPLAY_START`) makes `refaults` more packets, already in the ring, visible.
+    struct RefaultGpu {
+        inner: MockGpu,
+        refaults: u32,
+    }
+
+    impl RegisterIo for RefaultGpu {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == MMU_INVALIDATE && value & (7 << 3) == 1 << 3 {
+                self.inner.put += core::mem::take(&mut self.refaults);
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    /// Maps the page `0x7000_0000`; no other page has a range.
+    struct OneLivePage;
+
+    impl FaultPageMapper for OneLivePage {
+        fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+            if fault.page_va == 0x7000_0000 {
+                FaultMapResult::Mapped {
+                    pdb_phys: 0x1_0000_0000,
+                }
+            } else {
+                FaultMapResult::NoRange
+            }
+        }
+    }
+
+    /// One pass over a ring that holds `before` when it starts and gets `after` with the first replay.
+    fn pass_with_refaults(
+        before: &[[u32; 8]],
+        after: &[[u32; 8]],
+    ) -> (ServiceSummary, RefaultGpu, ReplayableFaultRing) {
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: after.len() as u32,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        for (slot, pkt) in buf.iter_mut().zip(before.iter().chain(after)) {
+            *slot = *pkt;
+        }
+        gpu.inner.put = before.len() as u32;
+        gpu.inner.writes.clear();
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let out = ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut OneLivePage)
+            .unwrap();
+        (out, gpu, ring_state)
+    }
+
+    const REPLAY_START_ALL: (u32, u32) = (MMU_INVALIDATE, 0x8000_00cb);
+    const CANCEL_GLOBAL: (u32, u32) = (MMU_INVALIDATE, 0x8000_00e3);
+
+    /// `tools/uvm_replayable_fault_test.c` on a Tesla V100: the kernel ends with repeats of its resolved faults still
+    /// in the ring, the program frees the range, and the next pass finds no range for them. Their channel is alive and
+    /// has nothing to cancel.
+    #[test]
+    fn a_stale_fault_of_a_freed_range_is_not_cancelled() {
+        let stale = [
+            make_pkt(0x3_fbfd_4000, 0x7efe_1800_0000, 2, 0, true),
+            make_pkt(0x3_fbfd_4000, 0x7efe_1800_1000, 2, 0, true),
+        ];
+        let (out, gpu, ring_state) = pass_with_refaults(&stale, &[]);
+        assert_eq!(out.cancelled, 0);
+        assert_eq!(out.first_cancelled, None);
+        assert_eq!(out.replay_issued, ReplayType::Start);
+        assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        let replays = gpu.inner.writes.iter().filter(|w| **w == REPLAY_START_ALL);
+        assert_eq!(replays.count(), 1);
+        assert_eq!(gpu.inner.get, gpu.inner.put);
+        assert!(!ring_state.has_ready_cancelled());
+    }
+
+    #[test]
+    fn a_fault_without_a_range_that_comes_back_is_cancelled() {
+        let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let (out, gpu, _) = pass_with_refaults(&[bad], &[bad]);
+        assert_eq!(out.raw_fetched, 2);
+        assert_eq!(out.cancelled, 1);
+        assert_eq!(out.first_cancelled.unwrap().page_va, 0xdead_beef_0000);
+        assert_eq!(gpu.inner.get, 2);
+        let mmu: Vec<_> = gpu
+            .inner
+            .writes
+            .iter()
+            .filter(|w| w.0 == MMU_INVALIDATE)
+            .copied()
+            .collect();
+        assert_eq!(mmu, [REPLAY_START_ALL, CANCEL_GLOBAL]);
+    }
+
+    /// A live fault behind a stale one is dropped with it, and served when the replay brings it back.
+    #[test]
+    fn a_live_fault_dropped_by_the_flush_is_served_when_it_comes_back() {
+        let stale = make_pkt(0x3_fbfd_4000, 0x7efe_1800_0000, 2, 0, true);
+        let live = make_pkt(0x3_fbfd_4000, 0x7000_0000, 2, 0, true);
+        let (out, gpu, _) = pass_with_refaults(&[stale, live], &[live]);
+        assert_eq!(out.cancelled, 0);
+        assert_eq!(out.pages_mapped, 2);
+        assert_eq!(gpu.inner.get, 3);
+        assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        // The page mapped after the flush gets its own replay, for its PDB.
+        assert_eq!(gpu.inner.writes.last().map(|w| w.0), Some(FB_FLUSH_REG));
+        assert!(gpu.inner.writes.contains(&(MMU_INVALIDATE, 0x8000_00c9)));
+    }
+
+    /// GET stops at a packet the GPU is still writing, and nothing is cancelled on that evidence.
+    #[test]
+    fn the_flush_does_not_pass_an_unfinished_packet() {
+        let stale = make_pkt(0x3_fbfd_4000, 0x7efe_1800_0000, 2, 0, true);
+        let unfinished = make_pkt(0x3_fbfd_4000, 0x7efe_1800_1000, 2, 0, false);
+        let (out, gpu, _) = pass_with_refaults(&[stale, unfinished], &[]);
+        assert_eq!(out.cancelled, 0);
+        assert_eq!(out.replay_issued, ReplayType::Start);
+        assert_eq!(gpu.inner.get, 1);
+        assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
     }
 
     #[test]
