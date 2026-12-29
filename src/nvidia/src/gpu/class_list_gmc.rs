@@ -49,9 +49,6 @@ pub enum Eng {
     Vmmu,
     /// `Pmu` 0xf3d722: `xor %r12d` arm, not supported [A] (re-added by [`class_list_580_into`]).
     Pmu,
-    /// `ENG_SEC2` (`HOPPER_SEC2_WORK_LAUNCH_A` on GB20x+, checked against `RM_ENGINE_TYPE_SEC2`
-    /// caps in `ogkm-620.85.02` `gpu.c:7018-7020`).
-    Sec2Caps(u32),
     /// Explicitly classified future firmware-owned engine instance. An extractor
     /// must establish the report source before emitting this descriptor.
     Reported(ReportedEngine),
@@ -144,7 +141,7 @@ pub fn kept(eng: Eng, engines: &impl Engines) -> bool {
         Eng::Sec2 => ReportedEngine::Caps(SEC2).present(engines),
         Eng::Gr(t) => t == GR0 || ReportedEngine::Fifo(t).present(engines),
         Eng::Ce(t) => ReportedEngine::Fifo(t).present(engines),
-        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) | Eng::Sec2Caps(t) => {
+        Eng::Nvdec(t) | Eng::Nvenc(t) | Eng::Nvjpeg(t) | Eng::Ofa(t) => {
             ReportedEngine::Caps(t).present(engines)
         }
         Eng::Reported(report) => report.present(engines),
