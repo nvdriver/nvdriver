@@ -227,10 +227,6 @@ mod tests {
     struct Sec2 {
         memory: [u8; 256],
         position: usize,
-        command_head: u32,
-        message_head: u32,
-        message_tail: u32,
-        started: u8,
         // The slot the driver selected with the last EMEM_CONTROL write; the
         // command bytes must be there when CMD_HEAD advances.
         emem_slot: usize,
@@ -252,10 +248,6 @@ mod tests {
             Self {
                 memory,
                 position: 0,
-                command_head: EMEM_BASE,
-                message_head: EMEM_BASE + 0xa0,
-                message_tail: EMEM_BASE + 0x80,
-                started: 0,
                 emem_slot: 0,
                 command_head: EMEM_BASE,
                 command_tail: EMEM_BASE,
@@ -270,7 +262,6 @@ mod tests {
     impl RegisterIo for Sec2 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             Ok(match offset {
-                CMD_HEAD | CMD_TAIL => self.command_head,
                 CMD_HEAD => self.command_head,
                 CMD_TAIL => self.command_tail,
                 MSG_HEAD => self.message_head,
@@ -291,7 +282,6 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
                 MSG_TAIL => self.message_tail = value,
-                EMEM_CONTROL => self.position = (value & 0xffff) as usize,
                 CMD_TAIL => self.command_tail = value,
                 EMEM_CONTROL if self.io_fault => return Err(NvStatus::INVALID_ARGUMENT),
                 EMEM_CONTROL => {
@@ -304,7 +294,6 @@ mod tests {
                     self.position += 4;
                 }
                 CMD_HEAD => {
-                    let start = (self.command_head - EMEM_BASE) as usize;
                     let start = self.emem_slot;
                     let id = 2 + self.started;
                     assert_eq!(
