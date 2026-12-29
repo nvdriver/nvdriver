@@ -3801,13 +3801,6 @@ impl GpuFacts {
             return Some(Stage::Loaded(fuse, !u32::from(topology.present)));
         }
         if self.has_gp107_four_copy_engines() {
-            // The two board captures expose CE0 through CE3 after KernelCE StateLoad.
-            let present = if self.ce == CeState::NotLoaded {
-                0
-            } else {
-                0x0f
-            };
-            return Some(Stage::Loaded(fuse, !present));
             // The two board captures expose CE0 through CE3 after KernelCE StateLoad. Only the
             // LCEs the copy-engine state backs go in the mask: `GET_CE_PCE_MASK` answers
             // NOT_SUPPORTED for an LCE with no physical engine, so naming one here would let the
@@ -7380,17 +7373,6 @@ pub fn ce_all_caps_for_arch(
 
 /// [`ce_all_caps_for_arch`] for the copy-engine state of this GPU.
 fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
-    if gpu.swept && gpu.has_gp107_four_copy_engines() {
-        if !gpu.gp107_copy_report_ready() {
-            return status::NOT_SUPPORTED;
-        }
-        clear(params);
-        // NVIDIA reports two shared graphics CEs and two bidirectional async CEs.
-        put(params, 0, 0x03e3_03e3);
-        put(params, 4, 0x03e0_03e0);
-        put(params, 0x80, 0x0f);
-        return status::OK;
-    }
     let mapping = match gpu.ce {
         CeState::Loaded(mapping) => Some(mapping),
         CeState::Unknown => CeMapping::default_for_arch(gpu.arch()),

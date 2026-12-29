@@ -4602,7 +4602,9 @@ fn check_gp107_copy_controls(pci: u32) {
     };
 
     let caps = control(&mut node, CMD_CE_ALL_CAPS, 136, 0);
-    assert_eq!(word(&caps, 0), 0x03e3_03e3);
+    // PR #3855: a Loaded mapping reports its own GRCE shared bit (here unshared);
+    // only the Unknown capture fallback reports shared graphics CEs.
+    assert_eq!(word(&caps, 0), 0x03e1_03e1);
     assert_eq!(word(&caps, 4), 0x03e0_03e0);
     assert_eq!(word(&caps, 0x80), 0x0f);
     let engines = control(&mut node, CMD_ENGINES, kernel_ce::ENGINES_BYTES, 0);
