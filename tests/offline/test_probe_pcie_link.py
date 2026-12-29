@@ -34,6 +34,7 @@ class LinkTests(unittest.TestCase):
         self.cleanup = 0
         self.registers = iter([FAST] * 4 + [IDLE] * 4)
         self.fault = None
+        self.commands = []
 
     def patch(self, obj, name, **kwargs):
         patcher = mock.patch.object(obj, name, **kwargs)
@@ -57,6 +58,9 @@ class LinkTests(unittest.TestCase):
         return data[:12] + struct.pack("<I", self.cleanup)
 
     def control_reply(self, ctl, client, obj, cmd, size, init=b""):
+        self.commands.append(cmd)
+        if cmd in (0x20801320, 0x20801303):
+            return 0, bytes(size)
         if cmd == 0x214:
             return 0, struct.pack("<I", 123).ljust(size, b"\xff")
         if cmd == 0x21B:
@@ -128,11 +132,15 @@ class LinkTests(unittest.TestCase):
         with mock.patch.object(sys, "argv", ["probe_fb_stats.py"]), mock.patch("builtins.open", side_effect=OSError):
             for failure in ("open", "close"):
                 with self.subTest(failure=failure), contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.commands.clear()
                     self.opens.side_effect = OSError if failure == "open" else [10, 11]
                     self.close.side_effect = OSError
                     with self.assertRaises(OSError):
                         rm.main()
                     self.assertEqual(output.getvalue(), "")
+                    if failure == "close":
+                        # both framebuffer queries completed before the cleanup failure replaced the output
+                        self.assertEqual(self.commands[-2:], [0x20801320, 0x20801303])
 
     def test_requires_opt_in(self):
         with self.assertRaises(SystemExit):
