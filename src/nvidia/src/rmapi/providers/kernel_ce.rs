@@ -129,11 +129,42 @@ impl Gp104Topology {
 }
 
 /// The PCE-LCE words of the first copy-engine shim as read from the GPU.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `PartialEq` is written by hand (element-wise `u32` compare, no bulk slice or
+/// struct equality) because the derived form makes LLVM lower the two
+/// `[u32; _]` fields to a `memcmp` call. A kernel module cannot carry a
+/// `R_X86_64_GOTPCREL memcmp` relocation, so `tools/check_kernel_module.py`
+/// rejects the resulting `nvidia_rs.ko` under `no_unsupported_GOT_relocations`.
+/// The hand-written form is behaviour-identical: all fields compared,
+/// short-circuiting, reflexive/symmetric/transitive (each field uses `u32`
+/// `PartialEq`, so deriving `Eq` is still sound).
+#[derive(Clone, Copy, Debug)]
 pub struct CeMapping {
     pub pce2lce: [u32; PCE_COUNT],
     pub grce: [u32; GRCE_COUNT],
 }
+
+impl PartialEq for CeMapping {
+    fn eq(&self, other: &Self) -> bool {
+        let mut i = 0usize;
+        while i < PCE_COUNT {
+            if self.pce2lce[i] != other.pce2lce[i] {
+                return false;
+            }
+            i += 1;
+        }
+        let mut i = 0usize;
+        while i < GRCE_COUNT {
+            if self.grce[i] != other.grce[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+}
+
+impl Eq for CeMapping {}
 
 impl CeMapping {
     /// From the values of [`REGISTERS`]. A word with a pattern the bus returns for a
@@ -314,6 +345,28 @@ impl CeMapping {
             }
             _ => Self::from_registers(values),
         }
+    }
+
+    /// Board-specific four-LCE topology for the GP107 boards that advertise four copy engines. It
+    /// keeps the chip's physical PCE window ([`Self::pce_window`]) but widens the logical CE count
+    /// from the default GP107 three to four, so a `PCE2LCE_CONFIG` word that selects LCE3 is
+    /// retained instead of being dropped by the three-LCE cap. This keeps `GET_CE_PCE_MASK` for CE3
+    /// (`0xc`) consistent with the four copy engines reported by `CMD_ENGINES`/`CMD_CE_ALL_CAPS`.
+    pub fn gp107_four_copy_mapping(
+        arch: [u32; 3],
+        values: &[u32; PCE_COUNT + GRCE_COUNT],
+    ) -> Option<Self> {
+        // When every PCE/GRCE word this map is built from is unreadable (`0xbadf10xx`), the
+        // decoder would fall back to the generic GP107 default (0x05), which drops LCE1/LCE3 and
+        // publishes a `Loaded` mask narrower than the four copy engines the board advertises.
+        // Return `None` instead so attach stays in `CeState::Unknown`, the documented 0x0f
+        // fallback applies, and a later register read can retry the mapping (CodeRabbit 5076036258).
+        if Self::words_read(arch, values) == 0 {
+            return None;
+        }
+        // Physical PCE count is unchanged; only the logical CE count (`max_lce`) widens to four.
+        let (pce_count, _) = Self::pce_window(arch);
+        Self::decode_partial_pce(arch, values, pce_count, 4)
     }
 
     /// `_nv019120rm`: bit i set when LCE i is stubbed.
@@ -547,13 +600,220 @@ pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], encoder_ready: bool
             .filter(|&&engine| encoder_ready || engine != 0x1b),
     ) {
         *word = core::hint::black_box(engine).to_le_bytes();
+/// Engine list returned by the NVIDIA driver on the GP107 boards that expose four copy engines
+/// (Quadro P2000 Mobile, GTX 1050 / 1050 Ti incl. the GP107M `10de:1c8c`, Quadro P620). Derived
+/// from the `wt-gp107m-gr-port` four-copy-engine path; the `10de:1c8c` board capture is evidenced
+/// in nvdriver/nvdriver#2145 (comment 8143213740, @faroque-sm), captured on stock 580.196.07.
+/// The nine engine IDs the NVIDIA driver reports on the four-copy GP107 boards, in `GET_ENGINES`
+/// order. Shared by the v2 inline list ([`gp107_four_copy_engine_list`]) and the legacy
+/// `0x20800123` handler ([`gp107_four_copy_engines_v1`]).
+pub(crate) const GP107_FOUR_COPY_ENGINES: [u32; 9] =
+    [0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
+
+/// The logical copy engines the captured boards advertise, i.e. `NV2080_ENGINE_TYPE_COPY0..COPY3`
+/// (`0x9..0xc` of [`GP107_FOUR_COPY_ENGINES`]), which are LCE0 through LCE3.
+pub(crate) const GP107_FOUR_COPY_LCE_MASK: u32 = 0x0f;
+
+/// The IDs of [`GP107_FOUR_COPY_ENGINES`] an engine list may carry when the copy-engine state
+/// reports the LCE bits of `present`: every non-copy ID stays, and a copy ID stays only while the
+/// logical copy engine behind it has a physical engine, so `GET_ENGINES` never names an engine
+/// whose [`CeMapping::pce_mask_for_lce`] is empty and `GET_CE_PCE_MASK` would refuse.
+pub(crate) fn gp107_four_copy_engine_ids(
+    present: u32,
+) -> ([u32; GP107_FOUR_COPY_ENGINES.len()], usize) {
+    let mut ids = [0u32; GP107_FOUR_COPY_ENGINES.len()];
+    let mut count = 0usize;
+    for &engine in &GP107_FOUR_COPY_ENGINES {
+        let backed = match engine {
+            9..=12 => present & (1 << (engine - 9)) != 0,
+            _ => true,
+        };
+        if backed {
+            ids[count] = engine;
+            count += 1;
+        }
+    }
+    (ids, count)
+}
+
+pub(crate) fn gp107_four_copy_engine_list(params: &mut [u8], present: u32) -> NvStatus {
+    use crate::le::idx::put_u32;
+
+    if params.len() < ENGINES_BYTES {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (ids, count) = gp107_four_copy_engine_ids(present);
+    put_u32(params, 0, count as u32);
+    for (index, &engine) in ids[..count].iter().enumerate() {
+        put_u32(params, 4 + 4 * index, engine);
     }
     status::OK
+}
+
+/// The legacy `0x20800123` `NV2080_CTRL_CMD_GPU_GET_ENGINES` answer for the four-copy GP107
+/// boards: the same engine IDs as [`gp107_four_copy_engine_list`] for this `present` mask, but in
+/// the v1 wire format (a 16-byte parameter block whose word at offset 8 is a pointer into a
+/// separate list buffer), which [`engines_v1`] produces. Routing `CMD_GPU_0123` through the inline
+/// v2 writer instead would overwrite the caller's parameter block with the wrong layout.
+pub(crate) fn gp107_four_copy_engines_v1(
+    params: &mut [u8],
+    nested: &mut [u8],
+    present: u32,
+) -> NvStatus {
+    let (ids, count) = gp107_four_copy_engine_ids(present);
+    engines_v1(ids[..count].iter().copied(), params, nested)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gp107_four_copy_engine_list_reports_nine_engines() {
+        let mut block = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut block, GP107_FOUR_COPY_LCE_MASK),
+            status::OK
+        );
+        let word = |i: usize| u32::from_le_bytes(block[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(word(0), 9);
+        assert_eq!(
+            [
+                word(1),
+                word(2),
+                word(3),
+                word(4),
+                word(5),
+                word(6),
+                word(7),
+                word(8),
+                word(9)
+            ],
+            [0x1u32, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26]
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_engine_list_refuses_short_buffer() {
+        let mut small = [0u8; ENGINES_BYTES - 1];
+        assert_eq!(
+            gp107_four_copy_engine_list(&mut small, GP107_FOUR_COPY_LCE_MASK),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_engines_v1_answers_count_nine_for_a_16_byte_request() {
+        // 0x20800123 count-only request: a 16-byte parameter block whose offset-8 list pointer is
+        // zero must succeed and report the nine four-copy engines as the count, in the v1 layout.
+        let mut params = [0u8; 16];
+        let mut nested = [0u8; 4 * 9];
+        assert_eq!(
+            gp107_four_copy_engines_v1(&mut params, &mut nested, GP107_FOUR_COPY_LCE_MASK),
+            status::OK
+        );
+        assert_eq!(
+            u32::from_le_bytes(params[0..4].try_into().unwrap()),
+            9,
+            "legacy CMD_GPU_0123 count must be nine"
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_engine_ids_drop_an_unbacked_copy_id() {
+        // An LCE with no physical engine has an empty `pce_mask_for_lce`, so `GET_CE_PCE_MASK`
+        // refuses it: the engine lists must not name it either.
+        let (ids, count) = gp107_four_copy_engine_ids(0x0d);
+        let expected = [0x1u32, 0x9, 0xb, 0xc, 0x13, 0x1b, 0x22, 0x26];
+        assert_eq!(count, 8);
+        assert_eq!(
+            &ids[..count],
+            &expected[..],
+            "COPY1 (0xa) goes with its LCE"
+        );
+
+        // The v2 inline list reports the same count and IDs and leaves the words past them.
+        let mut block = [0xa5u8; ENGINES_BYTES];
+        assert_eq!(gp107_four_copy_engine_list(&mut block, 0x0d), status::OK);
+        let word =
+            |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
+        assert_eq!(word(0), 8);
+        for (index, &engine) in expected.iter().enumerate() {
+            assert_eq!(word(1 + index), engine, "engine {index}");
+        }
+        assert_eq!(word(9), 0xa5a5_a5a5, "no engine past the list");
+
+        // The legacy request keeps the v1 layout: the count in the block, the IDs in the list.
+        let mut params = [0u8; 16];
+        params[..4].copy_from_slice(&9u32.to_le_bytes());
+        params[8..].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+        let mut nested = [0xa5u8; 4 * 9];
+        assert_eq!(
+            gp107_four_copy_engines_v1(&mut params, &mut nested, 0x0d),
+            status::OK
+        );
+        assert_eq!(u32::from_le_bytes(params[..4].try_into().unwrap()), 8);
+        let listed =
+            |index: usize| u32::from_le_bytes(nested[4 * index..4 * index + 4].try_into().unwrap());
+        for (index, &engine) in expected.iter().enumerate() {
+            assert_eq!(listed(index), engine, "list {index}");
+        }
+        assert_eq!(listed(8), 0xa5a5_a5a5, "it writes no more than those");
+
+        // No LCE backed: every non-copy engine stays, every copy ID goes.
+        let bare = [0x1u32, 0x13, 0x1b, 0x22, 0x26];
+        let (ids, count) = gp107_four_copy_engine_ids(0);
+        assert_eq!(&ids[..count], &bare[..]);
+    }
+
+    #[test]
+    fn gp107_four_copy_mapping_retains_lce3() {
+        // A physical PCE word selecting logical copy engine 3 survives the four-copy decode, which
+        // widens the logical CE count to four; the default GP107 three-LCE window would drop it.
+        let arch = [0x130u32, 7, 0];
+        let mut values = [PCE_ASSIGNED_LCE_NONE; PCE_COUNT + GRCE_COUNT];
+        values[0] = 3;
+        let mapping = CeMapping::gp107_four_copy_mapping(arch, &values)
+            .expect("four-copy mapping must decode");
+        assert_ne!(
+            mapping.pce_mask_for_lce(3),
+            0,
+            "CE3 PCE mask must be non-zero when a PCE word selects LCE3"
+        );
+    }
+
+    #[test]
+    fn gp107_four_copy_mapping_is_none_when_every_word_is_unreadable() {
+        // A board whose PCE/GRCE registers all return the bus's `0xbadf10xx` "did not answer"
+        // pattern must not fall back to the generic GP107 default (0x05, dropping LCE1/LCE3):
+        // `None` keeps attach in `CeState::Unknown` so the documented 0x0f fallback applies and a
+        // later read can retry (CodeRabbit 5076036258).
+        let arch = [0x130u32, 7, 0];
+        let unreadable = [0xbadf_1000u32; PCE_COUNT + GRCE_COUNT];
+        assert!(
+            unreadable.iter().copied().all(register_unreadable),
+            "0xbadf10xx is a PRI-fault word"
+        );
+        assert_eq!(
+            CeMapping::words_read(arch, &unreadable),
+            0,
+            "no relevant mapping word is readable"
+        );
+        assert!(
+            CeMapping::gp107_four_copy_mapping(arch, &unreadable).is_none(),
+            "all-unreadable registers must leave the mapping unknown, not a 0x05 default"
+        );
+
+        // A single readable word still decodes, so a partially readable window is preserved.
+        let mut partial = unreadable;
+        partial[0] = 3;
+        assert_ne!(CeMapping::words_read(arch, &partial), 0);
+        assert!(
+            CeMapping::gp107_four_copy_mapping(arch, &partial).is_some(),
+            "one readable PCE word must still decode"
+        );
+    }
+
     #[test]
     fn tegra194_keeps_the_legacy_video_engine_list() {
         let mut block = [0xa5; ENGINES_BYTES];
