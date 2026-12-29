@@ -14971,6 +14971,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
+                (&mut *node).classes.memory.drop_video_cache(gpu_id);
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     clear_live_fan_slot(None, gpu_id);
