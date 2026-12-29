@@ -100,18 +100,27 @@ def _collect_unreaped(proc: subprocess.Popen[bytes], timeout: float) -> tuple[st
 
 
 def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
-    cancelled = False
+    cancelled_sig: int | None = None
     collecting = False
     proc: subprocess.Popen[bytes] | None = None
-    stopped = False
+    reaped = False
 
-    def terminate(signum, frame):
-        nonlocal cancelled
-        cancelled = True
+    def _raise_cancel(signum: int) -> None:
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt()
+        raise SystemExit(128 + signum)
+
+    def handle_cancel(signum, _frame):
+        nonlocal cancelled_sig
+        if cancelled_sig is None:
+            cancelled_sig = signum
         if collecting:
-            raise SystemExit(128 + signum)
+            _raise_cancel(signum)
 
-    previous = signal.signal(signal.SIGTERM, terminate)
+    prev_sigterm = signal.signal(signal.SIGTERM, handle_cancel)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    if prev_sigint != signal.SIG_IGN:
+        signal.signal(signal.SIGINT, handle_cancel)
     try:
         proc = subprocess.Popen(
             cmd,
@@ -121,28 +130,34 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
         )
         try:
             collecting = True
-            if cancelled:
-                raise SystemExit(128 + signal.SIGTERM)
+            if cancelled_sig is not None:
+                _raise_cancel(cancelled_sig)
             stdout, stderr = _collect_unreaped(proc, timeout)
             collecting = False
-            if cancelled:
-                raise SystemExit(128 + signal.SIGTERM)
+            if cancelled_sig is not None:
+                _raise_cancel(cancelled_sig)
+            returncode = proc.wait()
+            reaped = True
         except BaseException:
             collecting = False
-            _stop_group(proc)
-            stopped = True
+            if not reaped:
+                _stop_group(proc)
+                reaped = True
             raise
         finally:
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     stream.close()
     finally:
-        signal.signal(signal.SIGTERM, previous)
-        if cancelled:
-            if proc is not None and not stopped:
+        if prev_sigint != signal.SIG_IGN:
+            signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if cancelled_sig is not None:
+            if proc is not None and not reaped:
                 _stop_group(proc)
-            raise SystemExit(128 + signal.SIGTERM)
-    return subprocess.CompletedProcess(cmd, proc.wait(), stdout, stderr)
+                reaped = True
+            _raise_cancel(cancelled_sig)
+    return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
 
 
 def _load_module():
