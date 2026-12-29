@@ -19845,12 +19845,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 /// `node` was initialized; the caller holds the node mutex.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i32 {
+    // SAFETY: `node` was initialized and the caller holds the node mutex, serializing
+    // access to `*node` and `ANY_CE_INVALIDATED`.
     unsafe {
         if !valid(node) {
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
+            Ok(()) => {
+                if (&*node).gpus.any_ce_invalidated() {
+                    ANY_CE_INVALIDATED = true;
+                }
+                0
+            }
             Err(error) => error,
         }
     }

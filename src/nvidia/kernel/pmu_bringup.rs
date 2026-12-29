@@ -5196,13 +5196,19 @@ fn run_runtime_engines(
                                     );
                                 }
                                 if nvlink_ready {
-                                    let _ = nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
+                                    if nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
                                         io.registers,
                                         |us| {
                                             // SAFETY: `nv_rs_os_busy_us` busy-waits the requested microseconds.
                                             unsafe { nv_rs_os_busy_us(us) }
                                         },
-                                    );
+                                    )
+                                    .is_err()
+                                        && runtime_result.is_ok()
+                                    {
+                                        *runtime_result =
+                                            Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+                                    }
                                 }
                                 if nvlink_ready
                                     && io.registers.read32(0x001f_bc00).unwrap_or(
