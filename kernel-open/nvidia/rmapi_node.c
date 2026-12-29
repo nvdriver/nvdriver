@@ -152,7 +152,8 @@ extern int nv_rs_rmapi_prepare(void *node, u64 owner, u64 file_owner, bool admin
                                u64 *address, size_t *length, int *result);
 extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t top_length,
                                      u64 *address, size_t *length);
-extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
+extern int nv_rs_rmapi_nested_plan(void *node, u64 owner, u64 file_owner,
+                                   const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
 extern bool nv_rs_rmapi_os_desc_request(u32 escape, const u8 *top, size_t len, bool control_node,
                                         struct nv_rs_os_desc_pin *out);
@@ -227,7 +228,8 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
 extern bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length);
-extern bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length);
+extern bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length,
+                                        const u8 *params, size_t params_length, bool had_nonzero_tail);
 extern int nv_rs_rmapi_close(void *node, u64 owner);
 extern u32 nv_rs_rmapi_drain_uvm_unpins(void);
 extern u32 nv_rs_rmapi_rc_recover_fault(u32 gpu_id, u64 inst_ptr, u32 xid_code,
@@ -1244,6 +1246,8 @@ struct nv_rs_rmapi_dma_map {
      * (nv_rs_rmapi_dma_free_sg_pad). */
     struct page *sg_pad_page;
     u64 sg_pad_charge;
+    /* nv_rs_rmapi_gtt_map_unlocked is making the scatterlist: nv_rs_rmapi_alloc_lock is free. */
+    bool unlocked;
     bool sg_mapped;
     u64 map_bytes;
     bool coherent;
@@ -4215,7 +4219,7 @@ void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits)
     nv_rs_rmapi_gpu_negotiate_dma_width(gpu_id, bits, false);
 }
 
-static void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
+void nv_rs_rmapi_gpu_ensure_default_dma(u32 gpu_id)
 {
     nv_rs_rmapi_gpu_negotiate_dma_width(gpu_id, 0, true);
 }
@@ -4664,6 +4668,31 @@ static u64 nv_rs_rmapi_dma_sg_table_pages(u64 nents)
 }
 #endif
 
+#ifdef CONFIG_IOMMU_API
+/* The budget for the scatterlist of `dm`, with nv_rs_rmapi_alloc_lock taken unless the caller has it. */
+static bool nv_rs_rmapi_dma_sg_charge(const struct nv_rs_rmapi_dma_map *dm, u64 pages)
+{
+    bool ok;
+
+    if (dm->unlocked)
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+    ok = nv_rs_alloc_reg_charge_extra(pages, dm->user_pinned, nv_rs_rmapi_total_pool_pages(),
+                                      nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages());
+    if (dm->unlocked)
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return ok;
+}
+#endif
+
+static void nv_rs_rmapi_dma_sg_uncharge(const struct nv_rs_rmapi_dma_map *dm, u64 pages)
+{
+    if (dm->unlocked)
+        mutex_lock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_alloc_reg_uncharge_extra(pages, dm->user_pinned);
+    if (dm->unlocked)
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
 /* stock divergence SD-26: on AMD-Vi translating domains, `iommu_map_nosync` emits `NextLevel=7`
  * (`8 KiB .. 256 KiB`) PTEs whenever a physically contiguous run has matching IOVA/phys bit 12
  * without reaching >= 512 KiB alignment; buffers whose `8 KiB .. 256 KiB` `NextLevel=7` coverage
@@ -4717,22 +4746,19 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
          * replaced) and the replacement table, which lives beside `dm->sgt` until that is freed. What the map paid
          * beyond its page addresses is for its table and counts towards both; a batched lookup paid for none. Only
          * the guard page and what the map did not pay of the new table stay charged.
-         * Call `nv_rs_alloc_reg_charge_extra` directly so an opportunistic padding miss
+         * nv_rs_rmapi_dma_sg_charge calls `nv_rs_alloc_reg_charge_extra` directly, so an opportunistic padding miss
          * leaves `nv_rs_rmapi_extra_charge_need` untouched and keeps the unpadded table. */
         sg_paid = dm->charge - nv_rs_rmapi_dma_array_pages(dm->count);
         old_table = nv_rs_rmapi_dma_sg_table_pages(dm->sgt.orig_nents);
         new_table = nv_rs_rmapi_dma_sg_table_pages((u64)dm->sgt.orig_nents + 1);
         keep_charge = 1 + (new_table > sg_paid ? new_table - sg_paid : 0);
         peak_charge = 2 + (old_table + new_table > sg_paid ? old_table + new_table - sg_paid : 0);
-        if (!nv_rs_alloc_reg_charge_extra(peak_charge, dm->user_pinned,
-                                          nv_rs_rmapi_total_pool_pages(),
-                                          nv_rs_rmapi_total_max_pages(),
-                                          nv_rs_rmapi_memory_max_pages()))
+        if (!nv_rs_rmapi_dma_sg_charge(dm, peak_charge))
             return false;
 
         pad = alloc_page(GFP_KERNEL | __GFP_ZERO);
         if (!pad) {
-            nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+            nv_rs_rmapi_dma_sg_uncharge(dm, peak_charge);
             return false;
         }
         if (page_to_pfn(pad) + 1 == page_to_pfn(pages[0])) {
@@ -4742,14 +4768,14 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
             if (!pad2 || page_to_pfn(pad2) + 1 == page_to_pfn(pages[0])) {
                 if (pad2)
                     __free_page(pad2);
-                nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+                nv_rs_rmapi_dma_sg_uncharge(dm, peak_charge);
                 return false;
             }
             pad = pad2;
         }
         if (sg_alloc_table(&padded, dm->sgt.orig_nents + 1, GFP_KERNEL)) {
             __free_page(pad);
-            nv_rs_alloc_reg_uncharge_extra(peak_charge, dm->user_pinned);
+            nv_rs_rmapi_dma_sg_uncharge(dm, peak_charge);
             return false;
         }
         dst = padded.sgl;
@@ -4762,7 +4788,7 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
         dm->sgt = padded;
         dm->sg_pad_page = pad;
         dm->sg_pad_charge = keep_charge;
-        nv_rs_alloc_reg_uncharge_extra(peak_charge - keep_charge, dm->user_pinned);
+        nv_rs_rmapi_dma_sg_uncharge(dm, peak_charge - keep_charge);
         return true;
     }
 #else
@@ -4775,7 +4801,8 @@ static bool nv_rs_rmapi_dma_try_pad_amdv1_sgt(struct nv_rs_rmapi_dma_map *dm,
 /* Drops the whole-allocation scatterlist of a record nobody else can see, with its guard page and
  * `sg_pad_charge`. `mapped` says that dma_map_sgtable() succeeded on it: then it is unmapped first, without
  * a CPU sync, and the page addresses read back from it are cleared. That its pages need no sync
- * (`sg_sync_verified`) was said about this table only and goes with it. */
+ * (`sg_sync_verified`) was said about this table only and goes with it. Called with nv_rs_rmapi_alloc_lock held or
+ * `dm->unlocked` set. */
 static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool mapped)
 {
     u64 pad_pages;
@@ -4786,7 +4813,7 @@ static void nv_rs_rmapi_dma_drop_sgt_locked(struct nv_rs_rmapi_dma_map *dm, bool
     dm->sg_sync_verified = false;
     pad_pages = nv_rs_rmapi_dma_free_sg_pad(dm);
     if (pad_pages)
-        nv_rs_alloc_reg_uncharge_extra(pad_pages, dm->user_pinned);
+        nv_rs_rmapi_dma_sg_uncharge(dm, pad_pages);
     if (mapped)
         memset(dm->encoded, 0, dm->count * sizeof(dm->encoded[0]));
 }
@@ -4839,7 +4866,8 @@ static bool nv_rs_rmapi_dma_load_segments(struct nv_rs_rmapi_dma_map *dm)
  * (NV_ALLOC_DMA_SUBMAP_SCATTERLIST, nv-linux.h:1060-1068), mapped with one dma_map_sg, and each page's DMA address
  * read back from the DMA segments, which the mapping may have merged (nv_load_dma_map_scatterlist, nv-dma.c:327-354).
  * Behind an IOMMU the allocation gets one IOVA range instead of one per page. False leaves nothing mapped and the
- * caller maps page by page. Called with nv_rs_rmapi_alloc_lock held, on a record nobody else can see yet. */
+ * caller maps page by page. Called with nv_rs_rmapi_alloc_lock held or `dm->unlocked` set, on a record nobody else can
+ * see yet. */
 static bool nv_rs_rmapi_dma_map_whole(struct nv_rs_rmapi_dma_map *dm, struct page **pages)
 {
     bool try_pad = true;
@@ -4927,7 +4955,7 @@ static struct nv_rs_rmapi_dma_map *nv_rs_rmapi_dma_map_alloc(u64 count)
 
 /* Discards an unpublished whole-allocation scatterlist mapping without CPU sync so a
  * non-contiguous allocation can fall back to mapping only the requested page(s).
- * Called under `nv_rs_rmapi_alloc_lock` before `dm` is inserted into `DmaMapLedger`. */
+ * Called with `nv_rs_rmapi_alloc_lock` held or `dm->unlocked` set before `dm` is inserted into `DmaMapLedger`. */
 static void nv_rs_rmapi_dma_unmap_whole_discard(struct nv_rs_rmapi_dma_map *dm)
 {
     if (!dm->sg_mapped)
@@ -4987,9 +5015,23 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
 }
 
+/* A map that nv_rs_rmapi_gtt_map_unlocked is making. */
+struct nv_rs_rmapi_gtt_mapping {
+    struct list_head node;
+    struct device *dev;
+};
+static LIST_HEAD(nv_rs_rmapi_gtt_mappings); /* nv_rs_rmapi_alloc_lock */
+
+/* Whether a map of `dev` that is not in the registry is still being removed or made. */
 static bool nv_rs_rmapi_has_pending_unmap_for_dev_locked(struct device *dev)
 {
+    struct nv_rs_rmapi_gtt_mapping *mapping;
     struct nv_rs_rmapi_dma_map *dm;
+
+    list_for_each_entry(mapping, &nv_rs_rmapi_gtt_mappings, node) {
+        if (mapping->dev == dev)
+            return true;
+    }
 
     list_for_each_entry(dm, &nv_rs_rmapi_pending_unmap_list, pending_unmap_node) {
         if (dm->dev == dev)
@@ -6729,6 +6771,14 @@ bool nv_rs_rmapi_gtt_evict_enabled(void)
     return gtt && gtt_evict && PAGE_SIZE == 4096;
 }
 
+static bool lock_park;
+module_param(lock_park, bool, 0644);
+MODULE_PARM_DESC(lock_park, "Let other RM calls run while GSP-RM answers control 0x2080a0d1 (default: 0)");
+bool nv_rs_rmapi_lock_park_enabled(void)
+{
+    return READ_ONCE(lock_park);
+}
+
 bool nv_rs_rmapi_evict_mapped_enabled(void)
 {
     return gtt_evict_mapped && nv_rs_rmapi_gtt_evict_enabled();
@@ -6754,6 +6804,88 @@ bool nv_rs_rmapi_gtt_coherent(u32 gpu_id, u64 token)
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     put_device(dev);
     return ok;
+}
+
+static bool nv_rs_dma_check_whole_sg_sync(const struct nv_rs_rmapi_alloc *alloc, struct nv_rs_rmapi_dma_map *dm);
+
+/* Maps the new allocation `token` as one scatterlist, as nv_rs_rmapi_os_page_dma_batch does, but holds
+ * nv_rs_rmapi_alloc_lock only for the budget and the registry: the map of 4 GiB takes 75 ms, for which every other
+ * allocation would wait. Only the caller knows the token, so the pages have no other mapping whose rules could forbid
+ * this one. nv_rs_rmapi_allocs_unmap_dev waits for nv_rs_rmapi_gtt_mappings. Without a map in the end the lookups under
+ * the lock make one, or answer why not. */
+static void nv_rs_rmapi_gtt_map_unlocked(u32 gpu_id, u64 token)
+{
+    struct nv_rs_rmapi_gtt_mapping mapping = { .dev = nv_rs_rmapi_gpu_device_get(gpu_id) };
+    struct nv_rs_rmapi_dma_map *dm;
+    struct nv_rs_rmapi_alloc *alloc;
+    u64 pages = 0, reserved = 0;
+    bool charged, ok;
+
+    if (!mapping.dev)
+        return;
+    nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->count < 2 || !nv_rs_rmapi_gpu_device_live(gpu_id, mapping.dev) ||
+        !nv_rs_alloc_reg_retain_ptr(alloc)) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(mapping.dev);
+        return;
+    }
+    pages = nv_rs_rmapi_dma_array_pages(alloc->count);
+    charged = nv_rs_alloc_reg_charge_map(token, pages, alloc->user_pinned, nv_rs_rmapi_total_pool_pages(),
+                                         nv_rs_rmapi_total_max_pages(), nv_rs_rmapi_memory_max_pages(), &reserved);
+    if (charged)
+        list_add(&mapping.node, &nv_rs_rmapi_gtt_mappings);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    if (!charged) {
+        put_device(mapping.dev);
+        nv_rs_rmapi_alloc_put(alloc);
+        return;
+    }
+
+    dm = nv_rs_rmapi_dma_map_alloc(alloc->count);
+    ok = false;
+    if (dm) {
+        INIT_LIST_HEAD(&dm->pending_unmap_node);
+        dm->dev = mapping.dev;
+        dm->dir = nv_rs_rmapi_alloc_dma_dir(alloc);
+        dm->alloc_token = token;
+        dm->gpu_id = gpu_id;
+        dm->user_pinned = alloc->user_pinned;
+        dm->charge = pages;
+        dm->reserved = reserved;
+        dm->count = alloc->count;
+        dm->unlocked = true;
+        ok = nv_rs_rmapi_dma_map_whole(dm, alloc->pages);
+        /* A map that needs a CPU sync is of no use here (nv_rs_rmapi_gtt_coherent). */
+        if (ok && nv_rs_dma_check_whole_sg_sync(alloc, dm)) {
+            nv_rs_rmapi_dma_unmap_whole_discard(dm);
+            ok = false;
+        }
+    }
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    list_del(&mapping.node);
+    if (dm)
+        dm->unlocked = false;
+    if (ok && nv_rs_rmapi_gpu_device_live(gpu_id, mapping.dev) &&
+        nv_rs_dma_reg_insert(alloc, gpu_id, mapping.dev, dm, false) == 0) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    } else if (ok) {
+        /* Unmaps without the lock, and drops the map, its charge and the device reference. */
+        nv_rs_rmapi_dma_map_unmap_pending_unlock(alloc, dm, DMA_ATTR_SKIP_CPU_SYNC);
+    } else {
+        if (dm) {
+            nv_rs_rmapi_dma_map_free_locked(dm);
+        } else {
+            nv_rs_alloc_reg_uncharge_extra(pages - reserved, alloc->user_pinned);
+            nv_rs_alloc_reg_return_map_charge(token, reserved, alloc->user_pinned);
+        }
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        put_device(mapping.dev);
+    }
+    nv_rs_rmapi_pending_unmap_wake(false);
+    nv_rs_rmapi_alloc_put(alloc);
 }
 
 u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id, u64 count, u64 *token)
@@ -6791,6 +6923,7 @@ u32 nv_rs_rmapi_os_alloc_gtt(u32 gpu_id, u64 count, u64 *token)
         nv_rs_gtt_release(count);
         return NV_RS_STATUS_NO_MEMORY;
     }
+    nv_rs_rmapi_gtt_map_unlocked(gpu_id, tok);
     while (start < count) {
         u64 n = min_t(u64, count - start, ARRAY_SIZE(dmas));
         rc = nv_rs_rmapi_os_page_dma_batch(gpu_id, tok, start, n, dmas);
@@ -12529,6 +12662,16 @@ static bool nv_rs_rmapi_profiling_ctrl(u32 cmd)
            cls == 0xb0ccu || cls == 0xb1ccu || cls == 0xb2ccu;
 }
 
+/* A NULL context retains the owner already selected for this request. Unlock before user copies. */
+static int nv_rs_rmapi_lock_for_plan(struct nv_rs_rmapi_file *context, u64 *owner)
+{
+    if (nv_rs_rmapi_lock_acquire_interruptible())
+        return -ERESTARTSYS;
+    if (context && context->control)
+        *owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
+    return 0;
+}
+
 /* Locked fallback to nv_rs_rmapi_prepare() when the single-lock 0x2a RM_CONTROL
  * pre-copy hits a kvmalloc() failure or user copy fault, preserving RM status
  * precedence (e.g. INVALID_CLIENT Finish instead of returning -ENOMEM/-EFAULT). */
@@ -12544,10 +12687,8 @@ static int nv_rs_rmapi_ctrl_prepare_fallback(struct nv_rs_rmapi_file *context,
     u32 gpu_access;
     int step;
 
-    if (nv_rs_rmapi_lock_acquire_interruptible())
+    if (nv_rs_rmapi_lock_for_plan(context, &owner))
         return -ERESTARTSYS;
-    if (context->control)
-        owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
     gpu_access = nv_rs_rmapi_gpu_access(access);
     step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin,
                                control_node, gpu_access, request->command, top,
@@ -12781,6 +12922,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u64 nested_in = 0, nested_out = 0;
     size_t length = 0, nested_len = 0;
     u32 write_count = 0, index, build_major = 0;
+    u64 original_tail = 0;
     bool reply_copied = true, params_out;
     bool admin = capable(CAP_SYS_ADMIN), control_node = context->gpu < 0;
     bool owner_resolved = false;
@@ -12883,9 +13025,9 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
         iterate_fd(current->files, 0, nv_rs_rmapi_match_gpu, &access);
     /* Stateless parameter-copy planning for RM_CONTROL (0x2a) and non-channel
      * RM_ALLOC (0x2b): read params pointer/size from `top` without acquiring
-     * nv_rs_rmapi_lock so each ioctl takes the global lock only once. Only channel
-     * RM_ALLOC (368-byte R580 NV_CHANNEL_ALLOC_PARAMS, which grows to 376 B on
-     * R620+ userspace) inspects negotiated version state during prepare(). */
+     * nv_rs_rmapi_lock. Only channel RM_ALLOC (368-byte R580 NV_CHANNEL_ALLOC_PARAMS,
+     * which grows to 376 B on R620+ userspace) inspects negotiated version state during prepare().
+     * An embedded copy may separately need the file's ABI below. */
     if (request.command == 0x2a) {
         if (control_node && request.size == 0x20) {
             u32 ctrl_cmd = *(u32 *)(top + 8);
@@ -12918,12 +13060,10 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             goto out;
         }
         if (length == 368u) {
-            if (nv_rs_rmapi_lock_acquire_interruptible()) {
+            if (nv_rs_rmapi_lock_for_plan(context, &owner)) {
                 result = -ERESTARTSYS;
                 goto out;
             }
-            if (context->control)
-                owner = ((struct nv_rs_rmapi_file *)context->control->private_data)->owner;
             owner_resolved = true;
             gpu_access = nv_rs_rmapi_gpu_access(&access);
             step = nv_rs_rmapi_prepare(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
@@ -12979,13 +13119,29 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             length = 0;
             goto copy_top;
         }
-        if (nv_rs_rmapi_nested_plan(top, request.size, params, length, &nested_in, &nested_out,
-                                    &nested_len) == 1 && nested_len) {
+        /* The copy-out policy can distinguish a cleared field from an unchanged zero. */
+        if (length == 16)
+            memcpy(&original_tail, params + 8, sizeof(original_tail));
+        step = nv_rs_rmapi_nested_plan(NULL, owner, file_owner, top, request.size, params,
+                                       length, &nested_in, &nested_out, &nested_len);
+        /* 2 requests a locked retry before following a release-specific user pointer. */
+        if (step == 2 && request.command == 0x2a) {
+            if (nv_rs_rmapi_lock_for_plan(context, &owner)) {
+                result = -ERESTARTSYS;
+                goto out;
+            }
+            owner_resolved = true;
+            step = nv_rs_rmapi_nested_plan(nv_rs_rmapi_state, owner, file_owner, top,
+                                           request.size, params, length, &nested_in,
+                                           &nested_out, &nested_len);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
+        if (step == 1 && nested_len) {
             nested = kvmalloc(nested_len, GFP_KERNEL_ACCOUNT);
             if (!nested) {
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
-                        context, owner, file_owner, admin, control_node,
+                        owner_resolved ? NULL : context, owner, file_owner, admin, control_node,
                         &access, &request, top, &result);
                     if (step < 0) {
                         result = step;
@@ -13003,7 +13159,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             if (copy_from_user(nested, u64_to_user_ptr(nested_in), nested_len)) {
                 if (request.command == 0x2a) {
                     step = nv_rs_rmapi_ctrl_prepare_fallback(
-                        context, owner, file_owner, admin, control_node,
+                        owner_resolved ? NULL : context, owner, file_owner, admin, control_node,
                         &access, &request, top, &result);
                     if (step < 0) {
                         result = step;
@@ -13067,7 +13223,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
-    /* An allocation of video memory may release nv_rs_rmapi_lock in here for a while (stock divergences SD-243, SD-278). */
+    /* An allocation of video memory (stock divergences SD-243, SD-278) or, with lock_park, a control (SD-3145) may
+     * release nv_rs_rmapi_lock in here for a while. */
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &pp, &build_major);
@@ -13155,7 +13312,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     }
     /* As serverControlApiCopyOut: the control's own status decides the main copy-out, before an
      * output copy fault below can replace that status. */
-    params_out = length && nv_rs_rmapi_params_copy_out(request.command, top, request.size);
+    params_out = length && nv_rs_rmapi_params_copy_out(request.command, top, request.size,
+                                                       params, length, original_tail != 0);
     for (index = 0; index < write_count; index++) {
         const void *src = writes[index].use_inline ? writes[index].inline_data : writes[index].data;
         if (copy_to_user(u64_to_user_ptr(writes[index].address), src,

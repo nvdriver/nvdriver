@@ -15,6 +15,12 @@ as an example of how to record an installation and its observed results.
   workload results and relevant log excerpts.
 - Document rough edges and untested paths. Identify which results were
   observed on physical hardware and which came from source analysis.
+- For hwmon, report registration and sensor readings separately. The `nvdriver`
+  hwmon node can exist before live samples are available, and reads can return
+  `No data available`. In the [RTX A2000 report (#1344)](https://github.com/nvdriver/nvdriver/issues/1344),
+  opening the device node alone did not produce readings; the sensors populated
+  after RM/NVML requests. Record when readings were taken relative to the first
+  successful RM/NVML query.
 - List the verification performed and the hygiene scan results. Review logs,
   commands, and attachments for hostnames, user names, local paths, GPU
   UUIDs, serials, and network addresses before posting.
@@ -57,6 +63,16 @@ the scrubbed `result.json` at the printed path under
 name includes a short digest of the scrubbed result, so keep the printed name.
 Regenerate the index with `python3 tools/benchmark_results_table.py`.
 [Contribution and privacy details](../benchmarks/results/README.md)
+
+For an inference workload outside `driver_bench.py`, share the harness's raw results after
+reviewing them for private data. Record the harness and engine versions, model hash, prompt and
+generation lengths, KV-cache format, and whether the cache was cold or warm. Report prefill and
+decode rates separately; include time to first token and peak VRAM if measured.
+
+The [GA106 Basalt-Ampere report (#2170)](https://github.com/nvdriver/nvdriver/issues/2170)
+records a successful 250,000-input-token run on an RTX 3060 12 GB. The historical stock
+run used a different model hash, so the timings do not establish a driver-only performance
+difference. For that comparison, repeat both runs with the same model hash and workload settings.
 
 ## Reports
 
@@ -208,6 +224,19 @@ GSP-RM booted in 1.75 s (`20470 MiB` FB, `nvidia-smi`, `hwmon`, and CUDA Driver 
 and unloaded cleanly (`fwsec-sb` + `booter-unload`, `WPR2 hi=0`). The report also documents two
 edge cases: R620 userspace controls returning `0x1f` against 580.178.04 GSP-RM (`cuInit=100`),
 and `ga10x_gsp=0` + `gsp_abi=620` timing out on `620.73.04/gsp_ga10x.bin`.
+
+<a id="rtx-4070-super-ad104"></a>
+
+## GeForce RTX 4070 SUPER (AD104, `10de:2783`, 12 GiB), bare metal, Ubuntu 26.04.1 kernel 7.0.0-48 (`580.178.04` GSP-RM, `master` `6b5e116c`) — [full report](https://github.com/nvdriver/nvdriver/issues/1616#issuecomment-8048652202)
+
+Community report from [#1364](https://github.com/nvdriver/nvdriver/issues/1364). The stock reference is `580.196.07` on the same machine's normal install, so
+the two sides use different R580 releases. First open, `nvidia-smi`, the CUDA parity suite (37/37, all digests identical
+to stock), two `llama.cpp` models (identical greedy output) and H.264/HEVC/AV1 NVENC/NVDEC (identical streams and frames)
+passed, with speed on par with stock and no Xid. `total_mem` is 11705 MiB against 11871 MiB on stock.
+
+Not tested: display on `nvidia_rs`, Vulkan, suspend/resume, module unload/reload and long load. In
+[another report](https://github.com/nvdriver/nvdriver/issues/1364#issuecomment-7820646186), the same model with `580.196.07` first failed at the BAR1 check
+and reached a desktop only with a stack of local patches on an earlier `master`.
 
 ## RTX 4070 Laptop (AD106M, 8 GiB), Ubuntu kernel 7.0.0-48 — [full report](FIELD-REPORT-rtx-4070-mobile-ad106.md)
 

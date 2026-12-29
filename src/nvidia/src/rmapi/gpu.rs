@@ -3190,6 +3190,14 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 1.0 (`BIT 'P'` slot `0x6c`) for `0x2080b205`.
     pub vbios_volt_devices:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltDevices>>,
+    /// Decoded VBIOS Power Topology Table 2.0 (`BIT 'P'` v2 slot `0x3c`), `None` when not read or
+    /// unsupported so GV100 keeps its prior reply.
+    pub vbios_pwr_topology:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
+    /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
+    /// `None` keeps `NOT_SUPPORTED`.
+    pub vbios_volt_policies:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltPolicies>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3260,7 +3268,8 @@ pub struct GpuFacts {
     /// used for live pre-GSP board power telemetry.
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     /// VBIOS Power Sensors Table 2.0 (`BIT 'P'` `+0x28`) decoded for `0x2080a610`.
-    pub vbios_pwr_devices: Option<&'static crate::rmapi::nvml_ctrl::VbiosPwrDevices>,
+    pub vbios_pwr_devices:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrDevices>>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     /// Encoder and decoder utilisation of the GV100 idle counters.
@@ -3270,6 +3279,8 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
     pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
+    /// [`crate::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag`]; `None` on other chips too.
+    pub vbios_gm107_gpc_volt: Option<bool>,
     /// Whether stock 580.178.04 builds its VOLT 3.x rail, device and policy groups from this
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
@@ -3623,6 +3634,8 @@ impl GpuFacts {
             vbios_thermal_policy: None,
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
+            vbios_pwr_topology: None,
+            vbios_volt_policies: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -3666,6 +3679,7 @@ impl GpuFacts {
                 830_000
             },
             vbios_volt_pwm: None,
+            vbios_gm107_gpc_volt: None,
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
@@ -3969,6 +3983,24 @@ impl GpuFacts {
             8
         } else {
             1
+        }
+    }
+
+    /// Whether this is a GM107 (`0x110:7`).
+    pub fn is_gm107(&self) -> bool {
+        matches!(self.arch(), [0x110, 7, _])
+    }
+
+    /// The voltage part of the GPC PLL for [`crate::gpu::maxwell_clock::live_core_clocks_khz`].
+    pub fn gpc_voltage_part(&self) -> crate::gpu::maxwell_clock::GpcVoltagePart {
+        use crate::gpu::maxwell_clock::GpcVoltagePart;
+        if !self.is_gm107() || self.vbios_gm107_gpc_volt == Some(false) {
+            GpcVoltagePart::Off
+        } else if self.vbios_gm107_gpc_volt == Some(true) {
+            self.vbios_volt_pwm
+                .map_or(GpcVoltagePart::Unknown, GpcVoltagePart::On)
+        } else {
+            GpcVoltagePart::Unknown
         }
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
@@ -4578,6 +4610,19 @@ impl GpuFacts {
             || self.has_virtual_heads()
             || (self.pci_device_id >> 16, self.pci_subsystem_id >> 16) == (0x13bd, 0x1160)
     }
+    /// R580 keeps GR0 unconditionally on AD10x (`gpuCheckEngineWithOrderList_KERNEL`).
+    /// Other engines need the live FIFO or capability masks before filtering the database.
+    fn ada_gr0_db(&self, engine: u32) -> Option<&'static [(u32, crate::gpu::class_list_gmc::Eng)]> {
+        use crate::rmapi::abi::{self, Abi};
+        let [0x190, implementation, _] = self.arch() else {
+            return None;
+        };
+        if engine != channel::ENGINE_GR0 || self.props.is_virtual || abi::current() != Abi::R580 {
+            return None;
+        }
+        crate::gpu::class_list_gmc::ad10x_db_580(implementation)
+    }
+
     /// `gpuGetClassList` of this board: [`class_db::write_class_list`] without the classes that stock deletes for it.
     fn write_classes(
         &self,
@@ -5600,6 +5645,24 @@ fn legacy_caps_table<'a>(params: &[u8], nested: &'a mut [u8], size: usize) -> Op
         return None;
     }
     nested.get_mut(..size)
+}
+
+/// NVDEC_GET_CAPS has the legacy table header followed by the instance ID.
+/// R580 TU102 and AD102 reject a table larger than V2's inline field before
+/// checking its pointer or decoder. Only the staged eight bytes are writable.
+pub fn nvdec_caps_v1_table<'a>(
+    params: &[u8],
+    nested: &'a mut [u8],
+    r580_gsp_user: bool,
+) -> Result<&'a mut [u8], NvStatus> {
+    use crate::rmapi::providers::nvdec_caps::TABLE_BYTES;
+    if params.len() != 24 {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    if r580_gsp_user && get(params, 0) as usize > TABLE_BYTES {
+        return Err(status::OUT_OF_RANGE);
+    }
+    legacy_caps_table(&params[..16], nested, TABLE_BYTES).ok_or(status::INVALID_ARGUMENT)
 }
 
 /// 0x20801802 `NV2080_CTRL_CMD_BUS_GET_INFO` (v1 converter, 16-byte top params +
@@ -6744,6 +6807,27 @@ fn pre_gsp_gr_caps(
     caps
 }
 
+/// `NV0080_CTRL_CMD_MSENC_GET_CAPS` and `NV0080_CTRL_MSENC_CAPS_TBL_SIZE`
+/// (580.178.04 `ctrl0080msenc.h:59-87`).
+pub const CMD_MSENC_GET_CAPS: u32 = 0x0080_1b01;
+pub const MSENC_CAPS_TBL_SIZE: usize = 5;
+
+/// `ctrlparamAcquire` rejects a list larger than V2's inline array before the pointer
+/// copy. The MSENC converter then requires exactly five bytes (580.178.04
+/// `rmapi_deprecated_control.c:243-264,361-376,757-789`).
+pub fn msenc_caps_v1_table<'a>(
+    params: &[u8],
+    nested: &'a mut [u8],
+) -> Result<&'a mut [u8], NvStatus> {
+    if params.len() != 16 {
+        return Err(status::INVALID_PARAM_STRUCT);
+    }
+    if get(params, 0) as usize > MSENC_CAPS_TBL_SIZE {
+        return Err(status::OUT_OF_RANGE);
+    }
+    legacy_caps_table(params, nested, MSENC_CAPS_TBL_SIZE).ok_or(status::INVALID_ARGUMENT)
+}
+
 /// The NVENC capability table `_nv046437rm` builds on Maxwell, Pascal and GV100, byte 0 to 4.
 /// Bit 0 of byte 1 is fuse id `0xff000026` (`0x21610` bit 0 in `_nv029002rm`..`_nv029006rm`);
 /// of byte 2, VBIOS flag 3 or (on Pascal `_nv031120rm` / GV100 `_nv031121rm`) bit 31 of `0x22408`;
@@ -7292,25 +7376,29 @@ fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     }
 }
 
+/// The R580 COPY0..9 and COMP_DECOMP_COPY0..9 names of the ten slots
+/// retained by [`crate::gpu::gsp_split_turing::filter_ce_caps`].
+pub fn ce_caps_v2_index(engine: u32) -> Option<usize> {
+    let rm = crate::gpu::ga10x_gsp::nv2080_to_rm_engine_type(engine)?;
+    let slot = crate::gpu::kchan::copy_engine_index_from_rm(rm as u32)?;
+    (slot < 10).then_some(slot as usize)
+}
+
 /// `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (0x20802a03): `ceEngineType` at 0, `capsTbl[2]` at 4, taken
-/// from `all`, the `GET_ALL_CAPS` reply. Stock 580.178.04 takes COPY0.. (9) and
-/// COMP_DECOMP_COPY0.. (0x40); any other type, and an engine that is not present, is
-/// NOT_SUPPORTED with nothing written.
-fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
-    if params.len() < 8 {
+/// from `all`, the `GET_ALL_CAPS` reply. Stock 580.178.04 leaves bytes 6 and 7 alone
+/// on both COPY and COMP_DECOMP_COPY queries. A refusal writes nothing.
+pub fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 || all.len() < 0x88 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let lce = match get(params, 0) {
-        engine @ 9..29 => engine - 9,
-        engine @ 0x40..0x54 => engine - 0x40,
-        _ => return status::NOT_SUPPORTED,
+    let Some(lce) = ce_caps_v2_index(get(params, 0)) else {
+        return status::NOT_SUPPORTED;
     };
-    if lce >= 8 || all[0x80] & (1 << lce) == 0 {
+    if quad(all, 0x80) & (1 << lce) == 0 {
         return status::NOT_SUPPORTED;
     }
-    // two bytes: stock leaves the two bytes after `capsTbl` as they were
-    params[4] = all[2 * lce as usize];
-    params[5] = all[2 * lce as usize + 1];
+    params[4] = all[2 * lce];
+    params[5] = all[2 * lce + 1];
     status::OK
 }
 
@@ -8358,6 +8446,18 @@ pub enum ScrubWait {
     Owed { gpu: u32, seq: u32 },
 }
 
+/// How a control sent to GSP-RM waits for its reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlWait {
+    /// Before it returns.
+    #[default]
+    Inside,
+    /// It may leave `Owed` instead. The caller waits, then runs the request again to take the reply.
+    Outside,
+    /// The parked request whose reply such a control needs.
+    Owed { gpu: u32, ticket: u32 },
+}
+
 /// Memory between [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] and [`GpuClasses::finish_mapped`].
 #[derive(Clone, Copy, Debug)]
 pub struct MappedMove {
@@ -8410,6 +8510,7 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub shortfall: Option<Shortfall>,
     /// For class 0x40. The driver's own grants always wait inside.
     pub scrub_wait: ScrubWait,
+    pub control_wait: ControlWait,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -8462,9 +8563,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     pub events: event::Table<A>,
     /// RM User Shared Data buffers of GPUs run by GSP-RM 615 and the `0xde` objects mapping them (`rmapi::rusd`).
     pub rusd: rusd::Table<A>,
-    /// The release of the userspace issuing the control being served (the issuing file's negotiated version, else the
-    /// driver's), loaded by the control node only for the controls whose answer depends on it
-    /// ([`compute_policy_config`]); `None` otherwise.
+    /// Caller release for version-sensitive controls. [`compute_policy_config`] falls back to
+    /// the advertised release. [`nvdec_caps_v1_table`] treats a missing file version as legacy.
     pub control_userspace_major: Option<u32>,
     /// Handles in the order the server destroyed them (the oracle comparison reads it).
     #[cfg(test)]
@@ -8582,6 +8682,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             move_pages: None,
             shortfall: None,
             scrub_wait: ScrubWait::Inside,
+            control_wait: ControlWait::Inside,
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -17394,12 +17495,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let st = nvml::perf_pstates_status_with_clocks(gpu.vbios_clocks, params);
                 nvml::with_max_clocks(st, gpu.vbios_max_clocks, 0x750, params)
             }
-            ctrl_ext4::CMD_PMGR_A610
-                if let Some(devs) = gpu.vbios_pwr_devices.filter(|d| d.is_valid()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(devs, params)
+            ctrl_ext4::CMD_PMGR_A610 if let Some(devs) = gpu.vbios_pwr_devices => {
+                let mut st = status::NOT_SUPPORTED;
+                devs.with_table(|d| {
+                    if let Some(d) = d.filter(|d| d.is_valid()) {
+                        st = crate::rmapi::nvml_ctrl::pmgr_pwr_devices_info(d, params);
+                    }
+                });
+                st
             }
-            CMD_PMGR_PWR_MONITOR_GET_INFO => crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info(params),
+            CMD_PMGR_PWR_MONITOR_GET_INFO => {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
+            }
             // Integrated energy from runtime worker power readings (stock divergence SD-3278).
             CMD_PMGR_PWR_MONITOR_GET_STATUS
                 if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
@@ -18706,22 +18813,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             0x80_1c01 => {
                 use crate::rmapi::providers::nvdec_caps;
-                // `_nv012973rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS`, 24 B): requires
-                // `capsTblSize == NV0080_CTRL_NVDEC_CAPS_TBL_SIZE (8)` and non-null `capsTbl`,
-                // then forwards to `0x80_1c02` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`).
-                if params.len() < 24 || get(params, 0) != 8 || quad(params, 8) == 0 {
-                    return status::INVALID_ARGUMENT;
-                }
+                let r580_gsp_user = gpu.uses_gsp_rm()
+                    && !caller.is_kernel()
+                    && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R580
+                    && self
+                        .classes
+                        .control_userspace_major
+                        .is_none_or(|v| v == 580);
+                let out = match nvdec_caps_v1_table(params, self.nested, r580_gsp_user) {
+                    Ok(out) => out,
+                    Err(st) => return st,
+                };
                 let read = |register| self.engine.read_bar0(entry.gpu_id, register);
                 match nvdec_caps::table(gpu, get(params, 16), read) {
                     Ok(table) => {
-                        clear(self.nested);
-                        if self.nested.len() >= nvdec_caps::TABLE_BYTES {
-                            crate::le::idx::copy(
-                                &mut self.nested[..nvdec_caps::TABLE_BYTES],
-                                &table,
-                            );
-                        }
+                        crate::le::idx::copy(out, &table);
                         status::OK
                     }
                     Err(status) => status,
@@ -18764,9 +18870,18 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // the VBIOS; chips without MSENC (`GM108`/`GP108`) or with unread inputs return
             // `NOT_SUPPORTED` (stock divergence SD-194).
             ctrl_ext5::CMD_DEV_GR1B_1B02 if params.len() == 12 => msenc_get_caps_v2(gpu, params),
-            0x80_1b01 => {
-                clear(self.nested);
-                status::OK
+            CMD_MSENC_GET_CAPS => {
+                let table = match msenc_caps_v1_table(params, self.nested) {
+                    Ok(table) => table,
+                    Err(st) => return st,
+                };
+                if gpu.uses_gsp_rm() {
+                    // Preserve the local fallback when the GSP route is unavailable.
+                    clear(table);
+                    status::OK
+                } else {
+                    msenc_get_caps_v2(gpu, table)
+                }
             }
             0x2080_016c => {
                 if params.len() < 8 {
@@ -18851,7 +18966,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 super::l2_layout::fs_info(gpu.is_gv100(), gpu.l2_layout.as_ref(), params)
             }
-            // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
+            // R580 subdeviceCtrlCmdGpuGetEngineClasslist_IMPL calls gpuGetClassList for
+            // one descriptor. Use the CPU-RM database and the already staged nested buffer.
+            ctrl_ext3::CMD_GPU_0124 if let Some(db) = gpu.ada_gr0_db(get(params, 0)) => {
+                use crate::gpu::class_list_gmc::Eng;
+                let records = db.iter().filter_map(|&(class, engine)| {
+                    (engine == Eng::Gr(channel::ENGINE_GR0))
+                        .then_some((class, channel::ENGDESC_GR0))
+                });
+                let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
+                match class_db::write_class_list(records, get(params, 4), list) {
+                    Ok(count) => {
+                        put(params, 4, count);
+                        status::OK
+                    }
+                    Err(status) => status,
+                }
+            }
+            // `_nv057795rm` with the pre-Turing class database.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
                 // A kernel caller can send a count without a list here: the reply is the count.
                 let (capacity, list) = (get(params, 4), quad(params, 8));
@@ -19659,6 +19791,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 None => crate::rmapi::nvml_ctrl::volt_devices_get_info(None, params),
             },
+            // `_nv058689rm` (`0x2080b209`, 524 B): VOLT 3.x Voltage Policy Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B209 => {
+                crate::rmapi::nvml_ctrl::volt_policies_get_info_for_gpu(gpu, params)
+            }
             // `_nv017863rm` and `_nv017864rm`: is a virtual head active, and is there one. Only a vGPU makes a head
             // active, and nvdriver runs none.
             ctrl_ext8::CMD_SUBBIN_0110 if gpu.has_virtual_heads() && params.len() == 1 => {
