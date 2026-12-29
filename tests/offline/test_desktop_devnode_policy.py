@@ -858,6 +858,28 @@ class DesktopDevnodePolicy(unittest.TestCase):
         self.assertLess(filter_ko_call, mask_pos)
         self.assertLess(filter_loaded_call, mask_pos)
 
+        self.assertIn("# The desktop bind path", rendered.stdout)
+        guard = rendered.stdout.split("# The desktop bind path", 1)[1]
+        guard = guard.split("\n", 1)[1].split("# Validate configured", 1)[0]
+        self.assertLess(rendered.stdout.index(guard), collect_call)
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            mod = sysfs / "module/nvidia_rs"
+            conventional = sysfs / "bus/pci/drivers/nvidia_rs"
+            stock_named = conventional.with_name("nvidia")
+            stock_named.mkdir(parents=True)
+            # A fresh load uses insmod with the module default.
+            check = guard.replace("/sys", shlex.quote(td))
+            self.assertEqual(self.run_bash(check).returncode, 0)
+            mod.mkdir(parents=True)
+            (stock_named / "module").symlink_to(mod)
+            refused = self.run_bash(check)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("use pci_stock_name=0", refused.stderr)
+            conventional.mkdir()
+            (conventional / "module").symlink_to(mod)
+            self.assertEqual(self.run_bash(check).returncode, 0)
+
         # Extract 72-nvidia-rs.rules and validate with udevadm verify when available.
         rules_start = installer.index("cat > /etc/udev/rules.d/72-nvidia-rs.rules <<'EOF'\n")
         rules_body = installer[rules_start:].split("<<'EOF'\n", 1)[1].split("\nEOF\n", 1)[0] + "\n"

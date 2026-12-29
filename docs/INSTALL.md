@@ -696,6 +696,10 @@ echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/release_retained
 sudo rmmod nvidia_rs
 ```
 
+If `pci_stock_name=1` successfully registered the driver as `nvidia`, use
+`/sys/bus/pci/drivers/nvidia/release_retained` instead. Confirm that the
+directory's `module` symlink resolves to `/sys/module/nvidia_rs` before writing.
+
 Afterwards, `echo 0000:01:00.1 | sudo tee /sys/bus/pci/drivers_probe` binds a function again.
 
 Then load the module again; until it is reloaded it keeps refusing this GPU. When the write fails, nothing is freed. The kernel log has the error, and the GPU state before and after the reset if there was one:
@@ -758,6 +762,11 @@ If `./install.sh` stops during the unload step with `Module nvidia_rs is in use`
 ---
 
 ## Rolling Back / Uninstalling
+
+If `uninstall.sh` unbinds a PCI GPU but cannot unload `nvidia_rs`, it checks the device directory at its PCI
+address before attempting to rebind. It skips a removed or replaced GPU that it detects.
+The kernel's sysfs `bind` write takes a PCI address, so a hotplug between this check and the write can still
+change its target. Avoid hotplug or PCI removal/rescan while uninstalling.
 
 To remove `nvdriver` and return to your distribution's stock `nvidia` or `nouveau` driver, first follow the [manual recovery steps](#trial-mode-autoload0-the-default), including removal of any manual Volta overrides. Remove any remaining `options nvidia_rs*` lines from customized files, preserving unrelated settings. Then remove the remaining installer files:
 

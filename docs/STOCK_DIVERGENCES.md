@@ -3286,7 +3286,9 @@ Existing entries keep their original numbers.
   and has no switch.
 - **nvdriver:** a teardown that cannot prove the stop keeps the DMA contexts, GSP images and GSP queues, each with a
   reference to the device and to the module (`nv_rs_retain`). Root can write the PCI address of the GPU to
-  `/sys/bus/pci/drivers/nvidia_rs/release_retained`. The GPU must have no driver and no virtual functions, and must
+  `/sys/bus/pci/drivers/nvidia_rs/release_retained`, or `/sys/bus/pci/drivers/nvidia/release_retained` if the
+  driver registered under the stock name. Verify the PCI driver's `module` link resolves to `/sys/module/nvidia_rs`.
+  The GPU must have no driver and no virtual functions, and must
   support FLR. The driver turns bus mastering off, resets the function by FLR (never by a bus reset), and waits up to
   4 s for the GSP falcon to halt and the GPU's own boot to complete, the two checks stock makes after an FLR
   (`gpuWaitForGfwBootComplete_TU102`, 580.178.04 `kern_gpu_tu102.c:437`, 620.85.02 `:462-498`). It frees the kept

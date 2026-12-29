@@ -55,6 +55,78 @@ nvdriver_detach_install_nodes() {
   done
 }
 
+nvdriver_owns_pci_driver() {
+  [[ "$1/module" -ef "$2/module/nvidia_rs" ]]
+}
+
+# Pin the driver directory and its module instance across unbind and rebind.
+# sudo can close its inherited FDs; use ours.
+nvdriver_open_pci_driver() {
+  local sys="$1" dir
+  for dir in "$sys/bus/pci/drivers/"{nvidia_rs,nvidia}; do
+    [[ -d "$dir" ]] || continue
+    if { exec 9< "$dir"; } 2>/dev/null; then
+      nvdriver_pci_dir="/proc/$BASHPID/fd/9"
+      if { exec {nvdriver_pci_module_fd}< "$nvdriver_pci_dir/module"; } 2>/dev/null; then
+        if nvdriver_owns_open_pci_driver "$sys"; then
+          return 0
+        fi
+        exec {nvdriver_pci_module_fd}<&-
+      fi
+      exec 9<&-
+    fi
+  done
+  return 1
+}
+
+nvdriver_owns_open_pci_driver() {
+  [[ "/proc/$BASHPID/fd/$nvdriver_pci_module_fd" -ef "$1/module/nvidia_rs" ]] &&
+    nvdriver_owns_pci_driver "$nvdriver_pci_dir" "$1"
+}
+
+nvdriver_close_pci_driver() {
+  exec {nvdriver_pci_module_fd}<&- 9<&-
+}
+
+# On success the caller keeps the original device inode pinned for rollback.
+nvdriver_unbind_pci_device() {
+  local sys="$1" dev="$2" bdf="${2##*/}"
+  local device="$sys/bus/pci/devices/$bdf"
+  if ! { exec {pci_device_fd}< "$dev"; } 2>/dev/null; then
+    return 1
+  fi
+  if nvdriver_owns_open_pci_driver "$sys" &&
+      [[ "/proc/$BASHPID/fd/$pci_device_fd" -ef "$device" &&
+         "$device/driver" -ef "$nvdriver_pci_dir" ]]; then
+    # A group signal can kill tee after the kernel has already detached the device.
+    printf '%s\n' "$bdf" | sudo tee -- "$nvdriver_pci_dir/unbind" >/dev/null || true
+    if [[ "/proc/$BASHPID/fd/$pci_device_fd" -ef "$device" && ! -L "$device/driver" ]]; then
+      return 0
+    fi
+  fi
+  exec {pci_device_fd}<&-
+  return 1
+}
+
+nvdriver_rebind_pci_device() {
+  local sys="$1" bdf="$2" fd="$3"
+  if ! nvdriver_owns_open_pci_driver "$sys"; then
+    echo "WARN: skipping rollback for $bdf: the original nvdriver instance is no longer present." >&2
+    return 0
+  fi
+  # The bind write still looks up a BDF; userspace cannot make this check atomic with it.
+  if ! [[ "/proc/$BASHPID/fd/$fd" -ef "$sys/bus/pci/devices/$bdf" ]]; then
+    echo "WARN: skipping rollback for $bdf: the original PCI device is no longer at that address." >&2
+    return 0
+  fi
+  if [[ -L "$sys/bus/pci/devices/$bdf/driver" ]]; then
+    echo "WARN: skipping rollback for $bdf: the PCI device already has a driver." >&2
+    return 0
+  fi
+  printf '%s\n' "$bdf" | sudo tee -- "$nvdriver_pci_dir/bind" >/dev/null ||
+    echo "WARN: could not rebind $bdf to the original nvdriver PCI instance." >&2
+}
+
 nvdriver_udev_rules() {
   local aliases="$1"
   cat <<'EOF'
@@ -81,9 +153,9 @@ EOF
   fi
   cat <<'EOF'
 # Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs|nvidia", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="/sys/module/nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs|nvidia", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="/sys/module/nvidia_rs", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs|nvidia", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="/sys/module/nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
 }
 
@@ -115,7 +187,7 @@ nvdriver_lock_udev() {
 }
 
 nvdriver_finish_udev() {
-  local action="$1" current displaced
+  local action="$1" current displaced rc=0
   [ -n "${NVDRIVER_UDEV_BACKUP:-}" ] || return 0
   if [ "$action" = rollback ]; then
     # The staged inode remains linked in the private directory. It lets
@@ -167,7 +239,10 @@ nvdriver_finish_udev() {
       return 1
     fi
     sudo rm -- "$displaced" || return 1
-    sudo udevadm control --reload-rules || echo "WARN: restored policy reload failed; verify daemon adoption." >&2
+    if ! sudo udevadm control --reload-rules; then
+      echo "WARN: restored policy reload failed; verify daemon adoption." >&2
+      rc=1
+    fi
   elif [ "$action" = commit ]; then
     if [ "$NVDRIVER_UDEV_HAD_PRIOR" = 1 ]; then
       sudo rm -- "$NVDRIVER_UDEV_BACKUP/prior" "$NVDRIVER_UDEV_BACKUP/publication-prior" || return 1
@@ -178,6 +253,7 @@ nvdriver_finish_udev() {
   sudo rm -- "$NVDRIVER_UDEV_BACKUP/next" || return 1
   sudo rmdir -- "$NVDRIVER_UDEV_BACKUP" || echo "WARN: retained backup $NVDRIVER_UDEV_BACKUP" >&2
   NVDRIVER_UDEV_BACKUP=
+  return "$rc"
 }
 
 # Never overwrite a concurrent writer when restoring an entry displaced
@@ -289,9 +365,8 @@ nvdriver_effective_pci_target() {
 
 # Read-only ownership check, not a transfer of PCI ownership.
 nvdriver_verify_target() {
-  local pci_root="$1" bdf="$2" driver
+  local sys="$1" bdf="$2"
   [[ "$bdf" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]] || return 1
   bdf=$(printf %s "$bdf" | tr A-F a-f)
-  driver=$(readlink -f -- "$pci_root/devices/$bdf/driver") || return 1
-  [ "$driver" = "$pci_root/drivers/nvidia_rs" ] && [ -d "$driver" ]
+  nvdriver_owns_pci_driver "$sys/bus/pci/devices/$bdf/driver" "$sys"
 }

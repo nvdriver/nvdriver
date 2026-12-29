@@ -352,7 +352,7 @@ static int probe(struct pci_dev*pdev,const struct pci_device_id*id)
 }
 static void remove_device(struct pci_dev*p){(void)p;}
 static const struct pci_device_id ids[]={{PCI_DEVICE(0x1234,0x11e8)},{0}};
-static struct pci_driver driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.remove=remove_device};
+struct pci_driver nv_rs_driver={.name="nvidia_rs",.id_table=ids,.probe=probe,.remove=remove_device};
 /* RM API control node for the guest userspace test (tests/vm/rmapi_user_test.c): the EDU
  * function stands for the one GPU the driver has bound. Registered after the adapter tests
  * have passed and removed before the driver goes away. */
@@ -811,6 +811,6 @@ static int rmapi_start(void)
  return 0;
 }
 static void rmapi_stop(void){if(!rmapi_gpu)return;nv_rs_rmapi_node_gpu_remove(rmapi_gpu);pci_dev_put(rmapi_gpu);rmapi_gpu=NULL;nv_rs_rmapi_node_exit();}
-static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=vm_gp100?0:rmapi_start();if(e){pci_unregister_driver(&driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
-static void __exit stop(void){rmapi_stop();pci_unregister_driver(&driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
+static int __init start(void){int e=nv_rs_event_workqueue_init();if(e)return e;e=vm_software_manager_init();if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}e=pci_register_driver(&nv_rs_driver);if(e){WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}if(!passed){pci_unregister_driver(&nv_rs_driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return -ENODEV;}e=vm_gp100?0:rmapi_start();if(e){pci_unregister_driver(&nv_rs_driver);WARN_ON(vm_software_manager_shutdown());nv_rs_event_workqueue_destroy();return e;}return 0;}
+static void __exit stop(void){rmapi_stop();pci_unregister_driver(&nv_rs_driver);nv_rs_event_workqueue_destroy();WARN_ON(vm_software_manager_shutdown());}
 module_init(start);module_exit(stop);MODULE_LICENSE("Dual MIT/GPL");MODULE_DESCRIPTION("Guest-only PCI/DMA/IRQ adapter validation on QEMU EDU");

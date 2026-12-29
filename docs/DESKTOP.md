@@ -28,6 +28,11 @@ Before relying on the stock entry, follow the
 your signing options, manual cleanup if it cannot run, Volta overrides and rebuilding the initramfs.
 `tools/reload_stage1.sh` reloads Stage 1 on a running system from an SSH session.
 
+Stage 1 and Stage 2 desktop boot use the default PCI driver name `nvidia_rs` for binding and seat rules.
+The boot hook loads the core with `insmod` without opting into `pci_stock_name=1`. If the core is already
+loaded, the hook requires it to own the `nvidia_rs` PCI driver and stops before loading desktop dependencies
+if it does not. Leave `pci_stock_name=0` for desktop boot.
+
 ## Bridges for the stock modules
 
 `nvidia_rs.ko` has UVM built in and ships its own display modules. The bridges let NVIDIA's **stock** modules run on

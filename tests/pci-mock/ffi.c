@@ -2,12 +2,12 @@
 #define NV_RS_PCI_MOCK_FALCON
 #define NV_RS_PCI_MOCK_MMIO_DWORDS (0x10b000/4)
 #include "../../kernel-open/nvidia/pci_adapter.c"
-static struct pci_driver own_driver={"nvidia_rs"},foreign_driver={"other"};
+static struct pci_driver foreign_driver={"other"};
 static struct pci_dev owner,target;
 void *nv_rs_fixture_owner(void)
 {
  assert(allocations==0);
- owner=(struct pci_dev){.driver=&own_driver,.vendor=0x10de,.class=0x030200,.references=1,.start=0x100000,.length=sizeof mmio,.flags=IORESOURCE_MEM};
+ owner=(struct pci_dev){.driver=&nv_rs_driver,.vendor=0x10de,.class=0x030200,.references=1,.start=0x100000,.length=sizeof mmio,.flags=IORESOURCE_MEM};
  target=(struct pci_dev){.driver=&foreign_driver,.domain=INT_MAX,.bus=255,.slot=31,.function=7,.references=1};
  fail_at=0;lookup_calls=0;lookup_gets=0;lookup_puts=0;mmio_reads=0;mmio_writes=0;config_reads=0;config_read_error=0;memset(config_space,0,sizeof config_space);
  lookup_device=&target;current=&owner;(void)current;return &owner;

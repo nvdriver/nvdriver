@@ -455,6 +455,12 @@ read -r -a RELEASE_ARGS <<< "$(nv_rs_release_args "$FORM" "$DRIVER_VER")"
 EOF
     declare -f nv_rs_kernel_params nv_rs_is_u32_dec nv_rs_parse_u32_any nv_rs_split_option_tokens nv_rs_record_devfile_opt nv_rs_parse_modprobe_conf_file nv_rs_collect_configured_devfile_args nv_rs_devfile_args_are_defaults nv_rs_ko_has_params nv_rs_filter_devfile_args_for_ko nv_rs_filter_configured_devfile_args nv_rs_filter_loaded_devfile_args nv_rs_load_devnode_policy_sysfs nv_rs_load_devnode_policy nv_rs_apply_devnode_policy
     cat <<'EOF'
+# The desktop bind path and seat rules require the default PCI driver name.
+if [[ -d /sys/module/nvidia_rs && ! /sys/bus/pci/drivers/nvidia_rs/module -ef /sys/module/nvidia_rs ]]; then
+    echo "nvidia-rs-boot: the loaded nvidia_rs module does not own the nvidia_rs PCI driver; use pci_stock_name=0 for desktop boot" >&2
+    exit 1
+fi
+
 # Validate configured NVreg_DeviceFile* options (and installed/loaded module support) before
 # loading dependencies or writing the runtime stock-module mask.
 nv_rs_collect_configured_devfile_args

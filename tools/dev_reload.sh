@@ -174,6 +174,12 @@ other_gpus() {
 }
 
 # Only now, under the lock: until then dual_gpu_parity.py could still leave another GPU bound.
+# The scan and unbind paths below require the replacement's normal PCI name.
+# A separate stock module owning the nvidia PCI name is safe.
+if [ /sys/bus/pci/drivers/nvidia/module -ef /sys/module/nvidia_rs ]; then
+    echo "refusing: nvidia_rs is registered as PCI driver nvidia; dev_reload requires the nvidia_rs PCI name" >&2
+    exit 2
+fi
 OTHERS=$(other_gpus)
 [ -z "$OTHERS" ] || { echo "refusing: nvidia_rs is also bound to$OTHERS; only $NV_RS_DEV_RELOAD_BDF is allowed"; exit 2; }
 

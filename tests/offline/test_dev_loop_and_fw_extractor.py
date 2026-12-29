@@ -213,7 +213,7 @@ class TestDevLoopScripts(unittest.TestCase):
                         elf_modules=None, hide_tools=(),
                         hold_lock=False, lock_symlink=None,
                         lock_readonly_dir=False, check_lock_mode=False, other_gpu=None,
-                        selected_bound=False, late_gpu=None):
+                        selected_bound=False, late_gpu=None, stock_name_owner=None):
         """late_gpu is (command, address): another GPU is bound to nvidia_rs when sudo runs the command."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -228,8 +228,15 @@ class TestDevLoopScripts(unittest.TestCase):
             tmp_dir.mkdir()
             bdf = "0000:01:00.0"
             (root / "sys/bus/pci/devices" / bdf).mkdir(parents=True)
+            drivers = root / "sys/bus/pci/drivers"
+            if stock_name_owner:
+                (drivers / "nvidia").mkdir(parents=True)
+                owner = root / "sys/module" / stock_name_owner
+                owner.mkdir(parents=True)
+                (drivers / "nvidia/module").symlink_to(owner)
             if other_gpu:
-                (root / "sys/bus/pci/drivers/nvidia_rs" / other_gpu).mkdir(parents=True)
+                name = "nvidia" if stock_name_owner else "nvidia_rs"
+                (drivers / name / other_gpu).mkdir(parents=True, exist_ok=True)
             if selected_bound:
                 (root / "sys/bus/pci/drivers/nvidia_rs" / bdf).mkdir(parents=True)
             params = root / "sys/module/nvidia_rs/parameters"
@@ -933,6 +940,22 @@ class TestDevLoopScripts(unittest.TestCase):
 
     def test_dev_reload_unbinds_the_selected_gpu(self):
         proc, _ = self.exercise_reload(selected_bound=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([line for line in proc.stderr.splitlines() if line.startswith("tee:")],
+                         ["tee:unbind:0000:01:00.0"])
+    def test_dev_reload_refuses_stock_named_nvdriver_before_teardown(self):
+        proc, calls = self.exercise_reload(
+            stock_name_owner="nvidia_rs", other_gpu="0000:02:00.0", persisted=True,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("nvidia_rs is registered as PCI driver nvidia", proc.stderr)
+        self.assertEqual(calls, "")
+        self.assertNotRegex(proc.stdout + proc.stderr, r"--unbind|sudo:(rmmod|insmod)|tee:unbind")
+
+    def test_dev_reload_allows_a_separate_stock_driver(self):
+        proc, _ = self.exercise_reload(
+            stock_name_owner="nvidia", other_gpu="0000:02:00.0", selected_bound=True,
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([line for line in proc.stderr.splitlines() if line.startswith("tee:")],
                          ["tee:unbind:0000:01:00.0"])

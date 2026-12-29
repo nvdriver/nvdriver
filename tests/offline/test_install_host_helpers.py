@@ -202,6 +202,22 @@ test "$rc" = """ + str(status)
             code+='nvdriver_configure_udev 0 "$1" retain; test -n "$NVDRIVER_UDEV_BACKUP"; nvdriver_finish_udev rollback; cat "$1"'
             self.assertEqual(self.run_policy(code,rules),['prior aliases'])
             self.assertEqual(list(Path(t).iterdir()),[rules])
+    def test_rollback_reports_daemon_reload_failure(self):
+        with tempfile.TemporaryDirectory() as t:
+            rules = Path(t) / "rules"
+            rules.write_text("prior policy\n")
+            code = """
+sudo() {
+    if [ "$1" = udevadm ]; then [ "${reload_fails:-0}" = 0 ]; return; fi
+    command "$@"
+}
+nvdriver_configure_udev 0 "$1" retain
+reload_fails=1
+if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
+cat "$1"
+"""
+            self.assertEqual(self.run_policy(code, rules), ["refused", "prior policy"])
+            self.assertEqual(list(Path(t).iterdir()), [rules])
 
     def test_signal_immediately_after_publication_restores_prior(self):
         for existed in (False, True):
@@ -288,14 +304,21 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
     def test_target_binding_is_exact(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "drivers/nvidia_rs").mkdir(parents=True)
-            (root / "drivers/nvidia").mkdir()
+            pci = root / "bus/pci"
+            for name in ("nvidia_rs", "nvidia"):
+                (root / "module" / name).mkdir(parents=True)
+                driver = pci / "drivers" / name
+                driver.mkdir(parents=True)
+                (driver / "module").symlink_to(root / "module" / name)
             for bdf, driver in (("0000:01:00.0", "nvidia_rs"), ("0000:02:00.0", "nvidia")):
-                d = root / "devices" / bdf
+                d = pci / "devices" / bdf
                 d.mkdir(parents=True)
-                (d / "driver").symlink_to(root / "drivers" / driver)
+                (d / "driver").symlink_to(pci / "drivers" / driver)
             code = 'for bdf in 0000:01:00.0 0000:02:00.0 0000:03:00.0; do if nvdriver_verify_target "$1" "$bdf"; then echo bound; else echo not-bound; fi; done'
             self.assertEqual(self.run_policy(code, root), ["bound", "not-bound", "not-bound"])
+            (pci / "drivers/nvidia/module").unlink()
+            (pci / "drivers/nvidia/module").symlink_to(root / "module/nvidia_rs")
+            self.assertEqual(self.run_policy(code, root), ["bound", "bound", "not-bound"])
 
     def test_ambiguous_live_persistence_fails_before_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,7 +338,7 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
         self.assertLess(source.index('trap release_policy_lock EXIT', early), source.index('nvdriver_finish_udev commit', early))
         self.assertIn('nvdriver_effective_pci_target "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
         self.assertIn('sudo modprobe nvidia_rs "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
-        self.assertLess(source.index('nvdriver_verify_target /sys/bus/pci'), source.index('echo "nvdriver installed and verified."'))
+        self.assertLess(source.index('nvdriver_verify_target /sys '), source.index('echo "nvdriver installed and verified."'))
 
     def test_no_action_for_missing_or_non_mounts(self):
         with tempfile.TemporaryDirectory() as tmp:
