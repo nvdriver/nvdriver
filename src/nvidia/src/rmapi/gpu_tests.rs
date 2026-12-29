@@ -22339,6 +22339,165 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
 }
 
 #[test]
+fn vbios_thermal_channel_control_0x2080853c_matches_stock() {
+    static P4_CHANNEL: crate::rmapi::nvml_ctrl::VbiosThermalChannel = {
+        let mut ch = crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY;
+        ch.channel_mask = 0x3;
+        ch.pri_ch_idx = [0, 1, 0xff, 0xff, 0xff];
+        ch.entries[0].ch_type = 0x01;
+        ch.entries[1].ch_type = 0x02;
+        ch
+    };
+    fn retired_lookup(
+        _gpu_id: u32,
+        _generation: u64,
+        f: &mut dyn FnMut(Option<&crate::rmapi::nvml_ctrl::VbiosThermalChannel>),
+    ) {
+        f(None);
+    }
+
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    // Without a decoded VBIOS thermal channel table, falls back to ctrl_ext2 INVALID_STATE (0x40).
+    let mut untouched = std::vec![0xaau8; 424];
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut untouched),
+        status::INVALID_STATE.0
+    );
+    assert!(untouched.iter().all(|&b| b == 0xaa));
+
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(&P4_CHANNEL));
+
+    // Short buffer fails untouched at RM dispatch (INVALID_ARGUMENT) and handler (INVALID_PARAM_STRUCT).
+    let mut short = std::vec![0xaau8; 423];
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(short.iter().all(|&b| b == 0xaa));
+    assert_eq!(
+        crate::rmapi::nvml_ctrl::thermal_channel_control_with_table(Some(&P4_CHANNEL), &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0xaa));
+
+    // Full P4 mask (0x3) sets params[0]=1 and (type=1, bIsTempSimEnabled=0) at 0x28 + ch*12 only.
+    let mut params = std::vec![0xaau8; 424];
+    params[4..36].fill(0);
+    params[4..8].copy_from_slice(&0x3u32.to_le_bytes());
+    assert_eq!(gp104.control(0x2080_853c, &mut params), status::OK.0);
+    assert_eq!(params[0], 0x01);
+    assert_eq!(&params[4..8], &0x3u32.to_le_bytes());
+    for ch in 0..2usize {
+        let base = 0x28 + ch * 12;
+        assert_eq!(params[base], 0x01);
+        assert_eq!(params[base + 1], 0x00);
+        assert!(params[base + 2..base + 12].iter().all(|&b| b == 0xaa));
+    }
+    assert!(params[0x28 + 2 * 12..].iter().all(|&b| b == 0xaa));
+
+    // Subset mask (0x1) writes only channel 0; channel 1 stays untouched.
+    let mut subset = std::vec![0xaau8; 424];
+    subset[4..36].fill(0);
+    subset[4..8].copy_from_slice(&0x1u32.to_le_bytes());
+    assert_eq!(gp104.control(0x2080_853c, &mut subset), status::OK.0);
+    assert_eq!(subset[0], 0x01);
+    assert_eq!(&subset[0x28..0x2a], &[0x01, 0x00]);
+    assert!(subset[0x34..0x40].iter().all(|&b| b == 0xaa));
+
+    // Empty mask and bit-255-only mask (`_nv018047rm` masks word 7 by 0x7fff_ffff) succeed cleanly.
+    for w7 in [0u32, 0x8000_0000] {
+        let mut empty = std::vec![0xaau8; 424];
+        empty[4..36].fill(0);
+        empty[32..36].copy_from_slice(&w7.to_le_bytes());
+        assert_eq!(gp104.control(0x2080_853c, &mut empty), status::OK.0);
+        assert_eq!(empty[0], 0x01);
+        assert!(empty[0x28..].iter().all(|&b| b == 0xaa));
+    }
+
+    // Out-of-group bits (including mixed valid+invalid 0x5, words 1..=6, or bit 254) return INVALID_DATA (0x25).
+    for (word_off, val) in [
+        (4usize, 0x4u32),
+        (4, 0x5),
+        (8, 1),
+        (28, 1),
+        (32, 0x4000_0000),
+    ] {
+        let mut bad = std::vec![0xaau8; 424];
+        bad[4..36].fill(0);
+        bad[word_off..word_off + 4].copy_from_slice(&val.to_le_bytes());
+        assert_eq!(gp104.control(0x2080_853c, &mut bad), status::INVALID_DATA.0);
+        assert_eq!(bad[0], 0x01);
+        assert!(bad[0x28..].iter().all(|&b| b == 0xaa));
+    }
+
+    // Valid empty table (`slot 0x48 == 0`) accepts empty mask and rejects bit 0 with 0x25.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(
+        &crate::rmapi::nvml_ctrl::VbiosThermalChannel::EMPTY,
+    ));
+    let mut empty_tbl = std::vec![0u8; 424];
+    assert_eq!(gp104.control(0x2080_853c, &mut empty_tbl), status::OK.0);
+    assert_eq!(empty_tbl[0], 0x01);
+    empty_tbl[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut empty_tbl),
+        status::INVALID_DATA.0
+    );
+
+    // Explicit `VbiosTableRef::Unavailable` sentinel (non-GP100 decode failure / pool exhaustion)
+    // keeps 0x2080853a fail-closed (mask 0) while 0x2080853c returns INVALID_STATE (0x40) untouched.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Unavailable);
+    let mut unavail_ctrl = std::vec![0xaau8; 424];
+    unavail_ctrl[4..36].fill(0);
+    let unavail_before = unavail_ctrl.clone();
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut unavail_ctrl),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(unavail_ctrl, unavail_before);
+    let mut unavail_info = std::vec![0u8; 1456];
+    assert_eq!(
+        gp104.control(CMD_THERMAL_CHANNEL_GET_INFO, &mut unavail_info),
+        status::OK.0
+    );
+    assert_eq!(word(&unavail_info, 4), 0);
+
+    // Retired `VbiosTableRef::Live` handle fails closed with INVALID_STATE (0x40) untouched.
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_channel = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Live {
+        gpu_id: Gp100Subdevice::GPU_ID,
+        generation: 1,
+        with_table: retired_lookup,
+    });
+    let mut retired = std::vec![0xaau8; 424];
+    retired[4..36].fill(0);
+    let retired_before = retired.clone();
+    assert_eq!(
+        gp104.control(0x2080_853c, &mut retired),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(retired, retired_before);
+}
+
+#[test]
 fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unchanged() {
     static P4_TP: crate::rmapi::nvml_ctrl::VbiosThermalPolicy = {
         let mut entries = [crate::rmapi::nvml_ctrl::VbiosThermalPolicyEntry::ZERO;
@@ -41583,6 +41742,96 @@ fn tesla_p4_nafll_devices_info_matches_stock_0x208090b0() {
     bad[NAFLL_OFF + 6 + 5] = 0xff; // adc_idx_logic == 0xff
     let bad_tables = tesla_tables(&bad);
     assert!(bad_tables.read && !bad_tables.nafll_read && bad_tables.nafll_count == 0);
+}
+
+#[test]
+fn tesla_p4_clk_domains_control_matches_stock_0x2080901b() {
+    use super::nvml_ctrl::clk_domains_control_tesla as dom_ctrl;
+    use crate::le::idx::put_u32;
+    use crate::rmapi::ctrl_ext2::CMD_CLK_901B;
+
+    const TYPES: [u8; 9] = [5, 6, 5, 6, 6, 3, 3, 5, 6];
+    let build_want = |input: &[u8], slots: &[usize]| {
+        let mut want = input.to_vec();
+        want[0] = 0xff;
+        want[0x08..0x0e].copy_from_slice(&[0, 0, 1, 1, 0, 0]);
+        want[0x10..0x38].fill(0);
+        want[0x38] = 0;
+        for &slot in slots {
+            let at = (slot + 1) * 0x3c;
+            (want[at], want[at + 1]) = (TYPES[slot], TYPES[slot]);
+            if TYPES[slot] != 3 {
+                want[at + 0x08..at + 0x30].fill(0);
+            }
+        }
+        want
+    };
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
+    // Full mask (0x1ff), mixed fixed+prog subset (0x125 = slots 0,2,5,8), and empty mask (0).
+    for (req_mask, slots) in [
+        (0x1ffu32, &[0usize, 1, 2, 3, 4, 5, 6, 7, 8][..]),
+        (0x125, &[0, 2, 5, 8]),
+        (0, &[]),
+    ] {
+        let mut buf = std::vec![0xa5u8; 1980];
+        put_u32(&mut buf, 4, req_mask);
+        let want = build_want(&buf, slots);
+        assert_eq!((p4.control(CMD_CLK_901B, &mut buf), &buf), (0, &want));
+    }
+    let mut p40_buf = std::vec![0x5au8; 1980];
+    put_u32(&mut p40_buf, 4, 0x1ff);
+    let p40_want = build_want(&p40_buf, &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        (p40.control(CMD_CLK_901B, &mut p40_buf), &p40_buf),
+        (0, &p40_want)
+    );
+
+    // Out-of-range request bits write version byte only, return INVALID_DATA, and preserve all other bytes.
+    for bad_req in [0x200u32, 0x8000_0000, 0xa5a5_a5a5] {
+        let mut bad = std::vec![0xa5u8; 1980];
+        put_u32(&mut bad, 4, bad_req);
+        let mut bad_want = bad.clone();
+        bad_want[0] = 0xff;
+        assert_eq!(p4.control(CMD_CLK_901B, &mut bad), status::INVALID_DATA.0);
+        assert_eq!(bad, bad_want);
+    }
+
+    // Short buffer and R620 2,108 B (`0x40`-stride) buffer fail closed untouched.
+    let mut short = std::vec![0xa5u8; 1979];
+    let short_before = short.clone();
+    assert_eq!(
+        p4.control(CMD_CLK_901B, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(dom_ctrl(&mut short), status::INVALID_PARAM_STRUCT);
+    assert_eq!(short, short_before);
+
+    let mut r620 = std::vec![0xa5u8; 2_108];
+    put_u32(&mut r620, 4, 0x1ff);
+    let r620_before = r620.clone();
+    assert_eq!(p4.control(CMD_CLK_901B, &mut r620), status::INVALID_STATE.0);
+    assert_eq!(dom_ctrl(&mut r620), status::INVALID_PARAM_STRUCT);
+    assert_eq!(r620, r620_before);
+
+    // Virtual and non-Tesla-clocks GPUs keep ctrl_ext2's INVALID_STATE fallback untouched.
+    p4.facts().props.is_virtual = true;
+    let mut virt = std::vec![0xa5u8; 1980];
+    put_u32(&mut virt, 4, 0x1ff);
+    let virt_before = virt.clone();
+    assert_eq!(p4.control(CMD_CLK_901B, &mut virt), status::INVALID_STATE.0);
+    assert_eq!(virt, virt_before);
+
+    let mut no_clocks = Gp100Subdevice::with_chip(P4_IDS.0, P4_IDS.1);
+    let mut nc_buf = std::vec![0xa5u8; 1980];
+    put_u32(&mut nc_buf, 4, 0x1ff);
+    let nc_before = nc_buf.clone();
+    assert_eq!(
+        no_clocks.control(CMD_CLK_901B, &mut nc_buf),
+        status::INVALID_STATE.0
+    );
+    assert_eq!(nc_buf, nc_before);
 }
 
 #[test]
