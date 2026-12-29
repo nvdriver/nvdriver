@@ -1125,7 +1125,7 @@ static struct pci_dev *nv_rs_pci_hda_sibling_get(struct pci_dev *pdev)
 #ifdef NV_RS_PCI_HOST_FIXTURE
     if (pdev->function != 0)
         return NULL;
-#ifdef NV_RS_PCI_TEST_RELAXED_ORDERING
+#if defined(NV_RS_PCI_TEST_RELAXED_ORDERING) || defined(NV_RS_PCI_TEST_SRIOV)
     hda = pci_get_domain_bus_and_slot((int)pdev->domain, pdev->bus_nr,
                                       PCI_DEVFN(pdev->slot, 1));
 #else
