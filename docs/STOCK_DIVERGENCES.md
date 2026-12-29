@@ -2762,6 +2762,23 @@ Existing entries keep their original numbers.
   (`nv_rs_modeset_output_color_valid`), comment `stock divergence SD-3536`.
 - **Status:** open.
 
+### SD-3857 — DisplayID formula timings in short payloads and after incomplete blocks
+
+- **Stock** 580.178.04 added no 2560×1440 at 240 Hz timing for a single Type IX or X record in a 9- or
+  120-byte DisplayID 2.0 payload. It added that timing at 121 bytes. In a 121-byte payload, a block with five data bytes
+  hid the following valid block of the same type. These are offline instruction emulation results from
+  `_nv000681kms` with synthetic EDIDs (Type IX `_nv003328kms`, Type X `_nv003322kms`).
+- **nvdriver** accepts complete records in shorter checksummed payloads and skips blocks with no complete
+  record. A block over its record limit ends the scan in a 121-byte payload. In a shorter payload only that
+  block is skipped.
+- **Why** — A complete timing can fit in nine bytes with its block header. The declared block length also
+  locates the next timing even when the first block contains no complete record.
+- **Stock's likely reason** — The parser may expect full sections and treat an empty record list as the end.
+- **Suspect it when** a mode appears only on nvdriver and its DisplayID payload is short or has an incomplete
+  formula block before the mode.
+- **Code** — `src/nvidia/src/nvkms/modes.rs` (`offer_displayid_modes`, comment `stock divergence SD-3857`).
+- **Status** — Open.
+
 ### SD-99: the surface of a vblank semaphore control is imported when the control is enabled
 - **Stock:** `REGISTER_SURFACE` with `useFd` imports the RM object at registration (580.178.04 `nvkms-surface.c:506-526`); enabling a control only maps that surface for the CPU (`nvkms-vblank-sem-control.c:266-277`).
 - **nvdriver:** registration keeps the exported `struct file`; `ENABLE_VBLANK_SEM_CONTROL` imports the object from it, without a temporary user fd, and maps it. Video memory is used only when a BAR1 mapping of it already exists.
