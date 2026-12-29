@@ -21,6 +21,15 @@ the configured policy, not the current PCI power state. Likewise, sysfs
 [SD-83](STOCK_DIVERGENCES.md#sd-83-runtime-d3-is-opt-in-and-works-only-while-no-client-has-the-gpu-open)
 for the open-client restrictions and how the PCI core selects the state.
 
+## Laptop power limits: requested versus enforced
+
+On the RTX 4060 Laptop GPU (`10de:28e0`) in [#2042](https://github.com/nvdriver/nvdriver/issues/2042),
+the tested build (`16895dc2` plus #1989) displayed `Armed` for 60 W and 80 W
+override requests while NVML continued to report a 115 W enforced limit.
+The later [NVPCF notification fix (#2136)](https://github.com/nvdriver/nvdriver/pull/2136)
+addresses live platform-profile changes with `nvidia-powerd`; that is separate
+from whether a manual TGP override takes effect.
+
 ## Performance vs. NVIDIA's Official Driver (RTX 4060)
 
 All comparisons were run on the **exact same physical RTX 4060** inside identical disposable Linux VFIO VMs, comparing `nvidia_rs.ko` against NVIDIA's stock `580.196.07` driver.
