@@ -419,9 +419,17 @@ impl Drop for TestClockGuard {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static TEST_REPLY_CLOCK: core::cell::Cell<Option<u64>> = const { core::cell::Cell::new(None) };
+}
+
 pub(crate) fn now_ns() -> u64 {
     #[cfg(test)]
     {
+        if let Some(ns) = TEST_REPLY_CLOCK.get() {
+            return ns;
+        }
         let v = TEST_CLOCK_OVERRIDE_NS.load(core::sync::atomic::Ordering::SeqCst);
         if v != 0 {
             return v;
@@ -2764,6 +2772,10 @@ impl Ga10xGsp {
         let Some(rptr) = self.msgq_head(timeout_us, &mut head)? else {
             return Ok(MsgRead::Empty);
         };
+        #[cfg(test)]
+        if let Some(ns) = TEST_REPLY_CLOCK.get() {
+            TEST_REPLY_CLOCK.set(Some(ns + 1));
+        }
         let q = self.queues;
         let abi = RPC_ABI;
         let hdr = fw::element_header_bytes(abi);

@@ -105,6 +105,9 @@ void nv_rs_hwmon_invalidate_volt(u32 gpu_id);
 /* Update per-GPU live fan PWM (0..=255) and tachometer RPM; omitted bits clear stale readings. */
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm);
 
+/* R580 RPM expires from the start of the status request on CLOCK_MONOTONIC. */
+void nv_rs_hwmon_mirror_fan_rpm(u32 gpu_id, u32 rpm, u64 request_ns);
+
 /* Called from Rust GSP-RM control mirroring (zero extra RPCs) to publish partial/full snapshots. */
 void nv_rs_hwmon_update_sample(u32 gpu_id, const struct nv_rs_hwmon_sample *sample);
 

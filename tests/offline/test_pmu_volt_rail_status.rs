@@ -1968,6 +1968,20 @@ fn a_cooler_keeps_the_slot_of_its_rom_row() {
 }
 
 #[test]
+fn hwmon_fan_publishes_pwm_and_rpm_independently() {
+    for (pwm, rpm, expected) in [
+        (Some(76), None, (1, 76, 0)),
+        (None, Some(1200), (2, 0, 1200)),
+        // A stopped fan still has a valid tachometer reading.
+        (None, Some(0), (2, 0, 0)),
+    ] {
+        HWMON_FAN.set(None);
+        publish_hwmon_fan(0, pwm, rpm);
+        assert_eq!(HWMON_FAN.get(), Some(expected));
+    }
+}
+
+#[test]
 fn the_fan_close_clears_the_speed_in_hwmon() {
     for mode in [Mode::AutoReply, Mode::Silent] {
         with_running_fan(|io| {
