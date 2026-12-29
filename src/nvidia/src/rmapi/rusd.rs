@@ -1255,9 +1255,18 @@ impl<A: RmAlloc> Table<A> {
         consume_budget: bool,
         send: &mut impl FnMut(u32, PollRequest) -> NvStatus,
     ) {
-        // Keep `b.dirty` set across `self.helper` so `retry_core` can observe it;
-        // `update()` (and the `status::OK` branch below) clears `b.dirty` on success.
-        let st = self.helper(gpu, send);
+        // Optional core-telemetry retry is scoped strictly to reconciliation so foreground
+        // object allocations/controls never transmit unconfirmed kernel bits.
+        let retry_core = if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
+            let retry = b.dirty
+                && b.kernel_mask == CORE_TELEMETRY_MASK
+                && b.kernel_mask & !b.last_mask != 0;
+            b.dirty = false;
+            retry
+        } else {
+            false
+        };
+        let st = self.update(gpu, send, retry_core);
         if let Some(b) = self.buffers.as_mut_slice()[i].as_mut() {
             if st == status::OK {
                 b.dirty = false;
@@ -1369,10 +1378,7 @@ impl<A: RmAlloc> Table<A> {
     /// object left (the last one freed) the objects' union is stock's empty mask, sent after a refused or an
     /// unanswered kernel mask, so neither can keep GSP-RM on freed objects' bits.
     fn helper(&mut self, gpu: u32, send: impl FnMut(u32, PollRequest) -> NvStatus) -> NvStatus {
-        let retry_core = self.buffer(gpu).is_some_and(|b| {
-            b.dirty && b.kernel_mask == CORE_TELEMETRY_MASK && b.kernel_mask & !b.last_mask != 0
-        });
-        self.update(gpu, send, retry_core)
+        self.update(gpu, send, false)
     }
 
     /// [`Self::helper`]. `all_kernel` sends the whole kernel mask (a link) instead of the bits GSP-RM confirmed.
@@ -1433,10 +1439,17 @@ impl<A: RmAlloc> Table<A> {
         }
         if st == status::OK {
             // GSP-RM holds the live aggregate: a later failed cleanup starts with a fresh retry budget, and the
-            // update an unanswered first request left owed (the fallback's) is settled
+            // update an unanswered first request left owed (the fallback's) is settled — unless a deferred
+            // core-telemetry retry is still owed and this foreground call deliberately skipped unconfirmed bits.
             if let Some(b) = self.buffer_mut(gpu) {
-                b.reconcile_failures = 0;
-                b.dirty = false;
+                let core_retry_owed = !all_kernel
+                    && b.dirty
+                    && b.kernel_mask == CORE_TELEMETRY_MASK
+                    && b.kernel_mask & !b.last_mask != 0;
+                if !core_retry_owed {
+                    b.reconcile_failures = 0;
+                    b.dirty = false;
+                }
             }
         }
         st

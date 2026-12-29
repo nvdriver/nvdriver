@@ -866,6 +866,31 @@ fn unanswered_expanded_link_retries_core_on_reconcile() {
 }
 
 #[test]
+fn foreground_interval_request_does_not_retry_unconfirmed_core_mask() {
+    let mut t = table();
+    let core = CORE_TELEMETRY_MASK;
+    t.add_kernel_mask(GPU, KERNEL_TELEMETRY_MASK);
+    assert_eq!(t.link(GPU, |_, _| UNCONFIRMED), UNCONFIRMED);
+    assert_eq!(t.add_object(GPU, 1, 0x10), status::OK);
+
+    // Unchanged foreground 500 ms interval request must stay on the confirmed-kernel-bits
+    // path and return OK without transmitting pending optional core telemetry bits.
+    let mut sent = Vec::new();
+    let st = t.request_poll_interval(1, 0x10, 500, |gpu, r| {
+        sent.push((gpu, r));
+        UNCONFIRMED
+    });
+    assert_eq!(st, status::OK);
+    assert!(sent.is_empty());
+
+    // Reconciliation still retries the pending core mask afterward.
+    let mut gsp = Gsp::new();
+    t.reconcile(gsp.send());
+    assert_eq!(gsp.sent, [(GPU, req(core, 500))]);
+    assert!(t.kernel_subscribed(GPU, core));
+}
+
+#[test]
 fn the_kernel_poll_mask_joins_every_request() {
     let mut t = table();
     let mut gsp = Gsp::new();

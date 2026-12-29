@@ -2121,6 +2121,26 @@ static void test_power_cap_write_and_llm_health(void)
                   fan_pwm_pct_show(&mock_dev, &dev_attr_fan_pwm_pct, buf) == -ENODATA &&
                   mock_deep_calls == calls_before,
               "hwmon_poll_ms=0 issues zero live deep-telemetry RPCs");
+        /* Long poll interval (5000 ms) must expire cached deep readings past the 2 s
+         * served-age bound without issuing an early RPC, then refresh at 5000 ms. */
+        hwmon_poll_ms = 5000;
+        mock_jiffies += 6000;
+        calls_before = mock_deep_calls;
+        CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+                  mock_deep_calls == calls_before + 1,
+              "hwmon_poll_ms=5000 acquires initial deep rails sample");
+        mock_jiffies += 1000;
+        CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+                  mock_deep_calls == calls_before + 1,
+              "hwmon_poll_ms=5000 serves cached deep rails within 2 s age bound");
+        mock_jiffies += 2000; /* 3000 ms elapsed > 2000 ms served-age bound, < 5000 ms poll */
+        CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) == -ENODATA &&
+                  mock_deep_calls == calls_before + 1,
+              "hwmon_poll_ms=5000 expires deep rails past 2 s bound without early RPC");
+        mock_jiffies += 2000; /* 5000 ms elapsed -> next eligible poll */
+        CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+                  mock_deep_calls == calls_before + 2,
+              "hwmon_poll_ms=5000 refreshes deep rails once poll interval elapses");
         hwmon_poll_ms = saved_poll_ms;
     }
 

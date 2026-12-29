@@ -1621,6 +1621,8 @@ static int nv_rs_hwmon_read_deep(struct nv_rs_hwmon_slot *slot,
     struct nv_rs_deep_telemetry fresh;
     unsigned int poll_ms;
     unsigned long ttl;
+    unsigned long max_age;
+    unsigned long now;
     int group;
     int rc;
     u32 gpu_id;
@@ -1648,16 +1650,20 @@ static int nv_rs_hwmon_read_deep(struct nv_rs_hwmon_slot *slot,
     if (poll_ms == 0)
         return -ENODATA;
     nv_rs_hwmon_maybe_refresh(slot);
-    ttl = nv_rs_hwmon_poll_ttl();
 
     mutex_lock(&slot->poll_lock);
-    if (READ_ONCE(slot->removing) || READ_ONCE(hwmon_poll_ms) == 0) {
+    poll_ms = READ_ONCE(hwmon_poll_ms);
+    if (READ_ONCE(slot->removing) || poll_ms == 0) {
         mutex_unlock(&slot->poll_lock);
         return -ENODATA;
     }
+    ttl = nv_rs_hwmon_poll_ttl();
+    max_age = nv_rs_hwmon_live_ttl_jiffies(poll_ms);
+    now = jiffies;
     if (slot->deep_attempted[group] &&
-        time_before(jiffies, slot->deep_last_jiffies[group] + ttl)) {
-        if (slot->deep_valid[group]) {
+        time_before(now, slot->deep_last_jiffies[group] + ttl)) {
+        if (slot->deep_valid[group] &&
+            (unsigned long)(now - slot->deep_last_jiffies[group]) < max_age) {
             *out = slot->deep_cache[group];
             mutex_unlock(&slot->poll_lock);
             return 0;
