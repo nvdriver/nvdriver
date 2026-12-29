@@ -83,6 +83,10 @@ GTX 750 (`GM107`, `10de:1381`), unmodified `master` snapshots. On `e4a7e461` (2 
 The Pascal desktop, workstation, and mining CUDA cells include development-branch tests. On `master` (`2294243b`), a GTX 1060 3GB (`GP106`, `10de:1c02`) reaches `nvidia-smi`, but CUDA context creation fails with error 999 ([#1593](https://github.com/nvdriver/nvdriver/issues/1593), [#1616](https://github.com/nvdriver/nvdriver/issues/1616)). Quadro P2000 Mobile, GTX 1080 Ti, GTX 1070, and P106-100 reports describe their specific branches and workloads. [#332](https://github.com/nvdriver/nvdriver/pull/332), [#545](https://github.com/nvdriver/nvdriver/pull/545), [#628](https://github.com/nvdriver/nvdriver/issues/628), [#358](https://github.com/nvdriver/nvdriver/pull/358)
 
 
+## Hardware field reports on locally patched builds
+
+- **RTX 5090 (`GB202`, `10de:2b85`), [#3009](https://github.com/nvdriver/nvdriver/issues/3009):** Bare-metal KDE Plasma Wayland with both DisplayPort and HDMI driven by the RTX 5090 on `v0.4.0` plus 81 local patches, with 580.178.04 firmware and userspace. The report saw no Xid across two logged boots. KWin used a software cursor with overlays disabled and 10-bit formats hidden. This build did not establish current `master` behavior; no CUDA smoke test or live unload result was reported.
+
 ## `580.178.04` Subsystem Parity & Kernel Modules
 
 `nvdriver` ships 4 standalone Linux kernel modules (`nvidia_rs.ko` with integrated UVM, `nvidia_rs_modeset.ko`, `nvidia_rs_drm.ko`, and `nvidia_rs_peermem.ko`), covering 100% of Linux UVM ioctls (`73/73`), `2,107/2,107` RM controls dispatched (plus R620 userspace RM/channel translation `#514`/`#519`), native VRAM `dma-buf` export by RM handle and CUDA address (`#148`), and 1,717+ passing Rust unit/oracle tests:
