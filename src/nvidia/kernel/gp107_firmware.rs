@@ -971,6 +971,32 @@ fn run_falcon_bootloader(
     guard.write(base + 0x040, 0xcafe_beef)?;
     guard.write(base + 0x104, boot)?;
     guard.write(base + 0x100, 2)?;
+    if base != PMU {
+        // Sample the falcon right after the start command: CPUCTL 0x100,
+        // mailbox0 0x040, SCTL 0x240 and the trace PC (TIDX 0x148 / IP 0x14c,
+        // the gm200_flcn_tracepc read order).
+        for sample in 0..5u32 {
+            let cpuctl = guard.read(base + 0x100).unwrap_or(u32::MAX);
+            let mailbox = guard.read(base + 0x040).unwrap_or(u32::MAX);
+            let sctl = guard.read(base + 0x240).unwrap_or(u32::MAX);
+            let tidx = guard.read(base + 0x148).unwrap_or(u32::MAX);
+            let code = 0x4c47_0240 + sample * 4;
+            unsafe {
+                nv_rs_bringup_note(pci, code, cpuctl);
+                nv_rs_bringup_note(pci, code + 1, mailbox);
+                nv_rs_bringup_note(pci, code + 2, sctl);
+                nv_rs_bringup_note(pci, code + 3, tidx);
+            }
+            let nr = (tidx & 0x00ff_0000) >> 16;
+            for sp in 0..nr.min(3) {
+                let _ = guard.write(base + 0x148, sp);
+                let ip = guard.read(base + 0x14c).unwrap_or(u32::MAX);
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_0260 + sample * 4 + sp, ip) };
+            }
+            let _ = guard.write(base + 0x148, tidx);
+            unsafe { nv_rs_os_busy_us(2000) };
+        }
+    }
     let mut clock = crate::clock::LinuxClock;
     let start = clock.monotonic_ns();
     while clock.monotonic_ns().wrapping_sub(start) < 2_000_000_000 {
