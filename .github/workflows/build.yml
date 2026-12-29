@@ -61,7 +61,15 @@ jobs:
             echo "non-PR event: running full gate"
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
           else
-            python3 tools/classify_build_changes.py
+            # Run the base branch's classifier: a PR must not decide for itself
+            # whether its own build is skipped. -I keeps the checkout off sys.path.
+            base=HEAD^1:tools/classify_build_changes.py
+            if git cat-file -e "$base" 2>/dev/null; then
+              git show "$base" | python3 -I -
+            else
+              echo "base classifier unavailable: running full gate"
+              echo "docs_only=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
   rust-and-fixtures:
