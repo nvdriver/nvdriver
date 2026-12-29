@@ -54,6 +54,8 @@ def normalize_label(label, mapping):
 
 
 def compare_records(original, rust):
+    if not isinstance(original, dict) or not isinstance(rust, dict):
+        raise SystemExit("Both comparison files must contain a JSON object")
     orig_records = original.get("records")
     rust_records = rust.get("records")
     if not isinstance(orig_records, list) or not isinstance(rust_records, list):
