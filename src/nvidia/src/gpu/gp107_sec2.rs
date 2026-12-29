@@ -2,6 +2,9 @@
 //! GP107 SEC2 command transport after the signed ACR loader has started SEC2.
 //! Register and queue formats follow Linux v6.8 Nouveau nvkm/engine/sec2/gp102.c,
 //! nvkm/falcon/{cmdq,msgq,gp102}.c, and include/nvfw/sec2.h.
+//! Provenance: these register offsets and the queue protocol follow those
+//! public Nouveau sources; no independent 580.178.04 GP107 REA/oracle
+//! verification exists for them yet, so none is claimed here.
 
 use super::gp107_acr::{
     bootstrap_command, check_bootstrap_reply, BootstrapReplyError, GraphicsFalcon,
@@ -63,6 +66,10 @@ fn read_emem(io: &mut impl RegisterIo, address: u32, bytes: &mut [u8]) -> Result
     io.write32(EMEM_CONTROL, (1 << 25) | (address - EMEM_BASE))?;
     for part in bytes.as_chunks_mut::<4>().0 {
         part.copy_from_slice(&io.read32(EMEM_DATA)?.to_le_bytes());
+    let mut offset = 0usize;
+    while offset + 4 <= bytes.len() {
+        crate::le::idx::put_u32(bytes, offset, io.read32(EMEM_DATA)?);
+        offset += 4;
     }
     Ok(())
 }
@@ -226,6 +233,15 @@ mod tests {
         message_head: u32,
         message_tail: u32,
         started: u8,
+        // The slot the driver selected with the last EMEM_CONTROL write; the
+        // command bytes must be there when CMD_HEAD advances.
+        emem_slot: usize,
+        command_head: u32,
+        command_tail: u32,
+        message_head: u32,
+        message_tail: u32,
+        started: u8,
+        io_fault: bool,
     }
 
     impl Sec2 {
@@ -242,6 +258,13 @@ mod tests {
                 message_head: EMEM_BASE + 0xa0,
                 message_tail: EMEM_BASE + 0x80,
                 started: 0,
+                emem_slot: 0,
+                command_head: EMEM_BASE,
+                command_tail: EMEM_BASE,
+                message_head: EMEM_BASE + 0xa0,
+                message_tail: EMEM_BASE + 0x80,
+                started: 0,
+                io_fault: false,
             }
         }
     }
@@ -250,6 +273,8 @@ mod tests {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             Ok(match offset {
                 CMD_HEAD | CMD_TAIL => self.command_head,
+                CMD_HEAD => self.command_head,
+                CMD_TAIL => self.command_tail,
                 MSG_HEAD => self.message_head,
                 MSG_TAIL => self.message_tail,
                 EMEM_DATA => {
@@ -269,6 +294,12 @@ mod tests {
             match offset {
                 MSG_TAIL => self.message_tail = value,
                 EMEM_CONTROL => self.position = (value & 0xffff) as usize,
+                CMD_TAIL => self.command_tail = value,
+                EMEM_CONTROL if self.io_fault => return Err(NvStatus::INVALID_ARGUMENT),
+                EMEM_CONTROL => {
+                    self.position = (value & 0xffff) as usize;
+                    self.emem_slot = self.position;
+                }
                 EMEM_DATA => {
                     self.memory[self.position..self.position + 4]
                         .copy_from_slice(&value.to_le_bytes());
@@ -276,6 +307,7 @@ mod tests {
                 }
                 CMD_HEAD => {
                     let start = (self.command_head - EMEM_BASE) as usize;
+                    let start = self.emem_slot;
                     let id = 2 + self.started;
                     assert_eq!(
                         &self.memory[start..start + 16],
@@ -343,5 +375,126 @@ mod tests {
             bootstrap_graphics(&mut controller, 2, || {}),
             Err(Error::Timeout)
         );
+    }
+
+    #[test]
+    fn initialize_rejects_head_not_equal_tail_plus_32() {
+        // Queues::initialize requires head == tail + 32; set head to tail + 16.
+        let mut controller = Sec2::new();
+        controller.message_head = controller.message_tail + 16;
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 10, || {}),
+            Err(Error::Malformed)
+        );
+        assert_eq!(controller.started, 0);
+    }
+
+    #[test]
+    fn send_tracks_independent_tail_and_wraps_with_a_marker() {
+        // CMD_HEAD and CMD_TAIL are independent pointers in the mock now, so
+        // the driver's decision sees the firmware's real consumption point.
+        let queues = Queues {
+            command: Ring {
+                start: EMEM_BASE,
+                end: EMEM_BASE + 0x80,
+            },
+            message: Ring {
+                start: EMEM_BASE + 0x80,
+                end: EMEM_BASE + 0x100,
+            },
+        };
+        let mut controller = Sec2::new();
+        // head 0x70, tail 0x30: no room before the ring end for a 16-byte
+        // command plus the 4-byte wrap marker, but 0x30 free bytes at the
+        // start, so the driver must drop a marker and wrap.
+        controller.command_head = EMEM_BASE + 0x70;
+        controller.command_tail = EMEM_BASE + 0x30;
+        let command = bootstrap_command(GraphicsFalcon::Fecs, 0);
+        queues
+            .send(&mut controller, &command, 10, || {})
+            .expect("a wrapped slot is free");
+        assert_eq!(
+            &controller.memory[0x70..0x74],
+            &[0, 4, 0, 0],
+            "wrap marker at the old head"
+        );
+        assert_eq!(
+            &controller.memory[0x00..0x10],
+            &command[..],
+            "command at ring start"
+        );
+        assert_eq!(controller.command_head, EMEM_BASE + 16);
+        // Backpressure: head 0x70, tail 0x10. The wrapped slot at the start
+        // would still hold unconsumed bytes (tail - start == 16, not >), so
+        // every poll waits and the send times out without writing. Use a fresh
+        // controller: the preceding successful send already populated the command
+        // and marker slots, so reusing it would hide repeated identical writes
+        // (CodeRabbit 5077454907).
+        let mut bp = Sec2::new();
+        bp.command_head = EMEM_BASE + 0x70;
+        bp.command_tail = EMEM_BASE + 0x10;
+        let mem_before = bp.memory;
+        let head_before = bp.command_head;
+        let mut waits = 0usize;
+        assert_eq!(
+            queues.send(&mut bp, &command, 3, || waits += 1),
+            Err(Error::Timeout)
+        );
+        assert_eq!(waits, 3, "every poll backed off instead of writing");
+        assert_eq!(
+            &bp.memory, &mem_before,
+            "backpressure leaves memory unchanged"
+        );
+        assert_eq!(
+            bp.command_head, head_before,
+            "backpressure leaves CMD_HEAD unchanged"
+        );
+    }
+
+    #[test]
+    fn receive_reports_rejected_reply_and_io_failure() {
+        let queues = Queues {
+            command: Ring {
+                start: EMEM_BASE,
+                end: EMEM_BASE + 0x80,
+            },
+            message: Ring {
+                start: EMEM_BASE + 0x80,
+                end: EMEM_BASE + 0x100,
+            },
+        };
+        // A firmware-status reply (byte 8 = 5) for sequence 0, Falcon id 2,
+        // queued at the message tail: accepted framing, rejected execution.
+        let mut controller = Sec2::new();
+        controller.memory[0x80..0x90]
+            .copy_from_slice(&[8, 16, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(
+            queues.receive(&mut controller, GraphicsFalcon::Fecs, 0, 10, || {}),
+            Err(Error::Rejected(BootstrapReplyError::Firmware(5)))
+        );
+        // A failing register write surfaces as Error::Io, not a retry loop.
+        let mut controller = Sec2::new();
+        controller.io_fault = true;
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 10, || {}),
+            Err(Error::Io(NvStatus::INVALID_ARGUMENT))
+        );
+        assert_eq!(controller.started, 0);
+    }
+
+    #[test]
+    fn ring_rejects_a_descriptor_with_start_below_emem_base() {
+        // Init message first ring descriptor is at memory[0x88..0x90].
+        // Set start = 0x00fffffc (4 bytes below EMEM_BASE = 0x0100_0000).
+        let mut controller = Sec2::new();
+        controller.memory[0x88] = 0xfc; // start byte 0
+        controller.memory[0x89] = 0xff; // start byte 1
+        controller.memory[0x8a] = 0xff; // start byte 2
+        controller.memory[0x8b] = 0x00; // start byte 3  → start < EMEM_BASE
+        assert_eq!(
+            bootstrap_graphics(&mut controller, 10, || {}),
+            Err(Error::Malformed)
+        );
+        assert_eq!(controller.started, 0);
     }
 }
