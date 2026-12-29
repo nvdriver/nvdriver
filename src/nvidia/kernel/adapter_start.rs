@@ -1,7 +1,7 @@
 //! CPU timeout configuration at the adapter factory boundary.
 use crate::{
     acr_bringup, bar1_bringup, device_software, fifo_bringup,
-    firmware_pack::{self, LoadedPack},
+    firmware_pack::{self, FirmwareBytes, LoadedPack},
     gpu::{GpuLease, LockedGpuRegisters},
     gpu_registry, gr_bringup,
     hypervisor::BuildProduct,
@@ -2153,6 +2153,175 @@ const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_LEGACY_IRQ_FAIL: u32 = 0x4c47_0025;
+const NOTE_LEGACY_VPR_SCRUB: u32 = 0x4c47_0230;
+const NOTE_LEGACY_VPR_SCRUB_MB0: u32 = 0x4c47_0231;
+/// The scrubber returned an error on the lab branch, which continues the open
+/// instead of aborting it (see the call site below); the errno magnitude.
+const NOTE_LEGACY_VPR_SCRUB_ERR: u32 = 0x4c47_0232;
+/// Task-B n21: the VPR selector words read immediately before and immediately
+/// after the scrubber run, on the same codes `nvdec_bringup` uses for its
+/// passive NVDEC HS observation (nvdec_bringup.rs:64-65) so the decoder needs
+/// no new fields. The scrubber runs first in the boot, so the harness reads
+/// these codes first-occurrence-wins.
+const NOTE_VPR_BEFORE: u32 = 0x4e44_0010;
+const NOTE_VPR_AFTER: u32 = 0x4e44_0014;
+
+struct ScrubIo<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    error: Option<i32>,
+}
+
+impl nv_rs_core::gpu::registers::RegisterIo for ScrubIo<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.guard.read(offset).map_err(|error| {
+            self.error.get_or_insert(error);
+            NvStatus(0x40)
+        })
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.guard.write(offset, value).map_err(|error| {
+            self.error.get_or_insert(error);
+            NvStatus(0x40)
+        })
+    }
+}
+
+impl nv_rs_core::gpu::gp10x_vpr_scrub::Io for ScrubIo<'_> {
+    fn delay_us(&mut self, microseconds: u32) {
+        // SAFETY: `nv_rs_os_busy_us` is a pure delay with no pointer arguments.
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
+const fn gp10x_vpr_scrubber_path(
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Option<&'static [u8]> {
+    use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+    match chip_id {
+        ChipId::Gp102 => Some(b"nvidia/gp102/nvdec/scrubber.bin\0"),
+        ChipId::Gp104 => Some(b"nvidia/gp104/nvdec/scrubber.bin\0"),
+        ChipId::Gp106 => Some(b"nvidia/gp106/nvdec/scrubber.bin\0"),
+        ChipId::Gp107 => Some(b"nvidia/gp107/nvdec/scrubber.bin\0"),
+        ChipId::Gp108 => Some(b"nvidia/gp108/nvdec/scrubber.bin\0"),
+        _ => None,
+    }
+}
+
+/// Task-B n21 diagnostic (read-only): snapshot the VPR_INFO selector words of
+/// 0x100cd0 on `base`..=`base` + 2 around the scrubber. A failed register lock
+/// simply notes nothing, so the observation cannot fail the boot.
+/// # Safety
+/// The caller holds a live lease on the PCI probe owner and is in sleepable
+/// process context without spinlocks held.
+unsafe fn note_vpr_snapshot(lease: &GpuLease, base: u32) {
+    // SAFETY: the caller holds a live lease; this only takes the register lock.
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        crate::gp107_firmware::note_vpr_raw(&mut guard, base);
+    }
+}
+
+/// Runs the NVDEC scrubber before ACR/WPR or VRAM writes. A failed stop remains a
+/// recovery obligation even if a later open observes VPR clear.
+/// # Safety
+/// The caller holds a live lease on the PCI probe owner and is in sleepable
+/// process context without spinlocks held.
+#[inline(never)]
+unsafe fn scrub_protected_video(
+    lease: &GpuLease,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gp10x_vpr_scrub::{self as scrub, Error};
+    let Some(path) = gp10x_vpr_scrubber_path(chip_id) else {
+        return Ok(());
+    };
+    // SAFETY: the caller holds a live lease and the serialized register guard.
+    let mut guard = unsafe { lease.lock_register_io()? };
+    let pci = guard.pci_token();
+    let mut recovery = guard.vpr_recovery();
+    let mut io = ScrubIo {
+        guard: &mut guard,
+        error: None,
+    };
+    let adopt_and_recover = |io: &mut ScrubIo<'_>| -> Result<(), i32> {
+        if io.guard.adopt_waiting_vpr_recovery_for_open()? {
+            let mut recovery = io.guard.vpr_recovery();
+            let result = recovery.recover(&mut *io);
+            io.guard.store_vpr_recovery(recovery);
+            result.map_err(|error| match error {
+                Error::Timeout => -110,
+                _ => io.error.unwrap_or(-5),
+            })?;
+        }
+        Ok(())
+    };
+    let result = recovery.recover(&mut io);
+    io.guard.store_vpr_recovery(recovery);
+    result.map_err(|error| match error {
+        Error::Timeout => -110,
+        _ => io.error.unwrap_or(-5),
+    })?;
+    let required = scrub::scrub_required(&mut io);
+    if !required.map_err(|_| io.error.unwrap_or(-5))? {
+        // VPR can be clear while a retained stop is still outstanding: a Falcon
+        // boot failure may have taken the best-effort stop path. If this GPU's
+        // identity became readable after probe, adopt and resolve that matching
+        // waiting record through the live fuse identity before returning. A
+        // matching older reservation (`-16`) or unverifiable identity with older
+        // records (`-95`) refuses the open so pre-GSP setup cannot proceed past
+        // the unresolved stop.
+        adopt_and_recover(&mut io)?;
+        return Ok(());
+    }
+    // Adopt any matching waiting stop before requesting the scrubber firmware so
+    // a missing file cannot leave an already recoverable obligation retained.
+    adopt_and_recover(&mut io)?;
+    drop(guard);
+    // SAFETY: `pci` is the live adapter token of `lease`; this is sleepable process
+    // context with no spinlocks held, and `path` is a NUL-terminated static path.
+    let blob = unsafe { FirmwareBytes::request(pci, path)? };
+    // SAFETY: the caller holds a live lease and the serialized register guard.
+    let mut guard = unsafe { lease.lock_register_io()? };
+    // Reserve the identity-keyed retention slot BEFORE any NVDEC write can leave
+    // an unconfirmed stop pending.
+    guard.reserve_vpr_recovery()?;
+    // Reservation may adopt a pending stop from a matching waiting slot; reload
+    // the local recovery and resolve it before starting another scrub.
+    let mut recovery = guard.vpr_recovery();
+    let mut io = ScrubIo {
+        guard: &mut guard,
+        error: None,
+    };
+    let recovered = recovery.recover(&mut io);
+    if recovered.is_err() {
+        io.guard.store_vpr_recovery(recovery);
+    }
+    recovered.map_err(|error| match error {
+        Error::Timeout => -110,
+        _ => io.error.unwrap_or(-5),
+    })?;
+    let result = scrub::scrub(&mut io, blob.bytes(), &mut recovery);
+    io.guard.store_vpr_recovery(recovery);
+    let (code, error) = match result {
+        Ok(()) => (0, 0),
+        Err(Error::Register(_)) => (1, io.error.unwrap_or(-5)),
+        Err(Error::Image) => (2, -22),
+        Err(Error::NoEngine) => (3, -19),
+        Err(Error::Timeout) => (4, -110),
+        Err(Error::Mailbox(mailbox)) => {
+            // SAFETY: `pci` is the live adapter token and the note is a plain diagnostic.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB_MB0, mailbox) };
+            (5, -5)
+        }
+        Err(Error::StillLocked) => (6, -5),
+    };
+    // SAFETY: `pci` is the live adapter token and the note is a plain diagnostic.
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB, code) };
+    if error == 0 {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
 const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
@@ -2856,6 +3025,161 @@ fn poll_legacy_ina3221(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gp107_firmware::is_quarantined(_pci)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn park_legacy_runtime(pci: *mut core::ffi::c_void) -> Result<bool, i32> {
+    unsafe extern "C" {
+        fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+        fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+        fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+    }
+    unsafe {
+        loop {
+            match nv_rs_runtime_park_wait(pci) {
+                1 => nv_rs_runtime_gr_reset_complete(pci, -95),
+                2 => crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, false),
+                3 => nv_rs_runtime_hshub_complete(pci, -95),
+                5 => return Ok(false),
+                rc if rc < 0 => return Err(rc),
+                _ => return Ok(true),
+            }
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn serve_gp107_runtime(
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    fb_bytes: u64,
+    resources: &crate::gp107_firmware::Gp107RuntimeResources,
+    golden: Option<crate::gp107_firmware::ImageBuffer>,
+) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
+    use crate::gp107_firmware::Gp107RuntimeError;
+
+    unsafe {
+        let _api = ApiGuard::acquire();
+        if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
+            pci,
+            profile,
+            resources.template_bytes,
+            fb_bytes,
+            true,
+            None,
+            Some(resources),
+            golden.as_ref().map(|buf| buf.bytes()),
+        ) {
+            let error = failure.error;
+            return if crate::rmapi_node::legacy_bar1_retained(pci) {
+                Err(Gp107RuntimeError::Uncertain(error))
+            } else {
+                Err(Gp107RuntimeError::Clean(error))
+            };
+        }
+        drop(golden);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+        let stopped = park_legacy_runtime(pci);
+        crate::rmapi_node::deactivate_runtime_checked(pci, stopped == Ok(false))
+            .map_err(Gp107RuntimeError::Uncertain)?;
+        stopped.map(|_| ()).map_err(Gp107RuntimeError::Clean)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn note_gp107_firmware(
+    pci: *mut core::ffi::c_void,
+    firmware: &crate::gp107_firmware::PreparedFirmware,
+) -> Result<(), i32> {
+    let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
+        nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
+        nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
+    let retained = crate::gp107_firmware::is_quarantined(pci);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, u32::from(!retained)) };
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp107_signed_runtime(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware;
+    unsafe extern "C" {
+        fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
+    }
+    let pci = lease.pci_token();
+    if !unsafe { nv_rs_runtime_is_current(pci) } {
+        return Ok(false);
+    }
+    let (fb_bytes, debug) = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        (
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| {
+                gp107_firmware::read_pri_status(&mut guard, reg)
+            })?,
+            gp107_firmware::read_pri_status(&mut guard, 0x8_7408)? & 0x0010_0000 != 0,
+        )
+    };
+    let fb_bytes =
+        nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    let (runtime_cursor, runtime_floor, _) =
+        nv_rs_core::mmu::vram::legacy_vram_window(profile.id, fb_bytes);
+    if fb_bytes <= 512 << 20 {
+        const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP107_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
+        };
+        // A cap can exclude the signed layout while leaving room for legacy allocations.
+        return if fb_bytes != 0 && runtime_cursor > runtime_floor {
+            Ok(false)
+        } else {
+            Err(-19)
+        };
+    }
+    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    if shadow <= runtime_floor {
+        return Ok(false);
+    }
+    let protected = shadow.checked_add(0x40000).ok_or(-19)?;
+    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, true) } {
+        Ok(graphics) => graphics,
+        Err(-2) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let firmware = match unsafe { gp107_firmware::prepare(pci, shadow, protected, debug) } {
+        Ok(firmware) => firmware,
+        Err(-2) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    note_gp107_firmware(pci, &firmware)?;
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
+        serve_gp107_runtime(pci, profile, fb_bytes, resources, golden)
+    });
+    note_gp107_retirement(pci);
+    result.map(|()| true)
+}
+
 /// One poll of the board power by the CPU's own I2C, with its note. Sets `sensor` to `None` when
 /// polling again cannot help.
 ///
@@ -3158,6 +3482,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _api = unsafe { ApiGuard::acquire() };
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        && try_gp107_signed_runtime(lease, profile)?
+    {
+        return Ok(());
+    }
+
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
@@ -3260,6 +3591,52 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         None
     };
+
+    // Task-B n21 (PR #3531 on real hardware): run the GP10x NVDEC VPR scrubber
+    // at the upstream position, before any ACR/WPR or VRAM write, and bracket
+    // it with the VPR selector snapshot so one boot shows 0x1d3000/0xeff001/
+    // 0x3a -> 0x1ffff000/0x1/0x2a. The scrubber takes its own register lock, so
+    // the guard held since the VRAM sizing above is dropped and re-acquired
+    // around it. GP102-GP108 only: a non-Pascal chip keeps the code path and
+    // the note stream it had before.
+    //
+    // Lab-branch deviation from the PR, deliberate: upstream propagates a scrub
+    // failure (`?`), which would abort this open. This boot has to produce the
+    // n17 walk notes and the n19 ladder as well, so the failure is noted on
+    // NOTE_LEGACY_VPR_SCRUB_ERR and the open continues. The scrubber's own
+    // outcome is still reported by NOTE_LEGACY_VPR_SCRUB/_MB0 (0x4c47_0230/1).
+    if gp10x_vpr_scrubber_path(profile.id).is_some() {
+        drop(guard);
+        // SAFETY: `lease` owns the live probe and this is sleepable context.
+        unsafe { note_vpr_snapshot(lease, NOTE_VPR_BEFORE) };
+        // SAFETY: as above; the scrubber locks and unlocks register I/O itself.
+        let scrub = unsafe { scrub_protected_video(lease, profile.id) };
+        // SAFETY: as above.
+        unsafe { note_vpr_snapshot(lease, NOTE_VPR_AFTER) };
+        guard = unsafe { lease.lock_register_io() }?;
+        if let Err(error) = scrub {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_VPR_SCRUB_ERR, error.unsigned_abs()) };
+        }
+    }
+
+    // Second chance for the GP107 signed runtime within the same first open:
+    // master's cold-POST above just programmed LOCAL_MEMORY_RANGE, which the
+    // gate at the top could not see on a cold board (it read 0 there). The
+    // register-I/O guard MUST be dropped before try_gp107_signed_runtime
+    // takes its own lease.lock_register_io(); on Ok(false) it is re-acquired
+    // so the legacy path below continues with master's semantics unchanged.
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        && posted_vram.is_some_and(|bytes| bytes != 0)
+    {
+        drop(guard);
+        let engaged = try_gp107_signed_runtime(lease, profile)?;
+        if engaged {
+            return Ok(());
+        }
+        guard = unsafe { lease.lock_register_io() }?;
+    }
     let probed_vram_bytes = posted_vram.or_else(|| {
         // Devinit sets up the memory of a P100. While `0x2240c` does not say that it ran, a size
         // in `0x100ce0` is no reason to use that memory.
@@ -3626,6 +4003,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
                 gp104_fb,
+                None,
+                None,
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.

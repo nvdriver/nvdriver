@@ -3800,6 +3800,17 @@ impl GpuFacts {
         if let Some(topology) = self.gp104_topology {
             return Some(Stage::Loaded(fuse, !u32::from(topology.present)));
         }
+        if self.has_gp107_four_copy_engines() {
+            // The two board captures expose CE0 through CE3 after KernelCE StateLoad. Only the
+            // LCEs the copy-engine state backs go in the mask: `GET_CE_PCE_MASK` answers
+            // NOT_SUPPORTED for an LCE with no physical engine, so naming one here would let the
+            // class list offer an engine whose copy class was deleted anyway.
+            if self.ce == CeState::Invalidated {
+                // Failed post-switch snapshot: the same all-9 stub the general path below applies.
+                return Some(Stage::Loaded(fuse, 0x1ff));
+            }
+            return Some(Stage::Loaded(fuse, !self.gp107_copy_present()));
+        }
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
             // With the mapping unknown the class list is taken as unaffected, which holds
@@ -3820,6 +3831,45 @@ impl GpuFacts {
             return None;
         }
         self.class_stage()
+    }
+    /// GP107 boards whose stock capture reports four copy engines (CE0..CE3) after KernelCE
+    /// StateLoad. Derived from the `wt-gp107m-gr-port` four-copy-engine path; `0x1c8c_10de`
+    /// (GTX 1050 Ti Mobile / GP107M) added from the stock 580.196.07 capture in
+    /// nvdriver/nvdriver#2145 (comment 8143213740, @faroque-sm; Dell XPS 15 9570, subsystem
+    /// 1028:087c). That capture, not a 580.178.04 one, is the evidence for this board.
+    pub(crate) fn has_gp107_four_copy_engines(&self) -> bool {
+        matches!(
+            self.pci_device_id,
+            0x1cba_10de | 0x1c81_10de | 0x1c82_10de | 0x1c8c_10de | 0x1cb6_10de
+        ) && matches!(self.arch(), [0x130, 7, _])
+    }
+    /// The logical copy engines the four-copy path may report, as LCE bits: none before the
+    /// KernelCE StateLoad or after a failed refresh, the captured CE0..CE3 window while the
+    /// register window is unreadable (the case the board allowlist exists for), and the LCEs a
+    /// published mapping actually backs. `class_stage`, `CMD_CE_ALL_CAPS` and `CMD_ENGINES` all
+    /// read this one value, so none of them can advertise an engine `GET_CE_PCE_MASK` refuses.
+    fn gp107_copy_present(&self) -> u32 {
+        match self.ce {
+            CeState::NotLoaded | CeState::Invalidated => 0,
+            CeState::Unknown => kernel_ce::GP107_FOUR_COPY_LCE_MASK,
+            CeState::Loaded(mapping) => {
+                // `stubbed()` counts a shared GRCE as backed without checking its target, so a
+                // selector pointing at an LCE no PCE selects advertised an engine whose
+                // `GET_CE_PCE_MASK` answers 0. Keep only LCEs a PCE actually backs, so the
+                // engine lists and the mask query stay identical (CodeRabbit 5077085608).
+                let backed = (0..4usize)
+                    .filter(|&lce| mapping.pce_mask_for_lce(lce) != 0)
+                    .fold(0u32, |mask, lce| mask | 1 << lce);
+                kernel_ce::GP107_FOUR_COPY_LCE_MASK & !mapping.stubbed() & backed
+            }
+        }
+    }
+    fn gp107_copy_report_ready(&self) -> bool {
+        // A `Loaded` mapping is reportable even when it backs zero LCEs (the engine lists then
+        // carry only the non-copy engines), and `Unknown` keeps the documented 0x0f fallback; only
+        // `NotLoaded`/`Invalidated` refuse. Keying on `gp107_copy_present() != 0` instead conflated
+        // an empty `Loaded` mapping with those two refusals (review 6532997137 item 2).
+        self.display_fuse.is_some() && matches!(self.ce, CeState::Loaded(_) | CeState::Unknown)
     }
     /// `_nv030823rm`: architecture, implementation and revision from PMC_BOOT_0.
     pub fn arch(&self) -> [u32; 3] {
@@ -18297,6 +18347,33 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
+            // An all-unreadable CE window on a four-copy GP107 board keeps the state `Unknown`
+            // (CodeRabbit 5076036258), and `gp107_copy_present` then advertises the captured
+            // CE0..CE3. Falling through to the generic table in `ctrl_ext3` answered
+            // `GET_CE_PCE_MASK` from the GV100 crossbar, whose LCE3 mask `0x102` names a PCE8
+            // that does not exist in GP107's three-PCE window. Keep the queryable set identical
+            // to the advertised one: each of the four fallback engines answers with exactly one
+            // in-window PCE, every other engine stays refused (CodeRabbit 5077085626).
+            ctrl_ext3::CMD_CE_2A02
+                if gpu.ce == CeState::Unknown && gpu.swept && gpu.has_gp107_four_copy_engines() =>
+            {
+                if params.len() < 8 {
+                    return status::INVALID_ARGUMENT;
+                }
+                let eng = get(params, 0);
+                if !(9..29).contains(&eng) {
+                    return status::INVALID_ARGUMENT;
+                }
+                let lce = eng - 9;
+                if kernel_ce::GP107_FOUR_COPY_LCE_MASK & (1 << lce) == 0 {
+                    return status::NOT_SUPPORTED;
+                }
+                // CR 5077774845: GP107 has three physical copy engines (bits `0..2`, mask `0x07`).
+                // The four-LCE Unknown-state fallback lets logical engines share physical engines
+                // so LCE3 maps back to PCE0 via modulo rather than naming a nonexistent PCE3.
+                put(params, 4, 1u32 << (lce % 3));
+                status::OK
+            }
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
                 if params.len() < 8 {
                     return status::INVALID_ARGUMENT;
@@ -18311,6 +18388,54 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::NOT_SUPPORTED;
                 }
                 put(params, 4, mask);
+                status::OK
+            }
+            CMD_CE_ALL_CAPS if gpu.swept && gpu.has_gp107_four_copy_engines() => {
+                if gpu.display_fuse.is_none() {
+                    return status::NOT_SUPPORTED;
+                }
+                let present = gpu.gp107_copy_present();
+                // A state that backs none of the four engines has nothing to advertise, so it must
+                // refuse the way `GET_CE_PCE_MASK` does: INVALID_STATE after a failed refresh,
+                // NOT_SUPPORTED otherwise. Falling through to `ce_all_caps_loaded` instead let a
+                // valid `Loaded` map that backs zero LCEs (review 6532997137 item 2) borrow the
+                // general Pascal handler's generic GP107 default, which reports 0x05 and names
+                // CE0/CE2 this state does not back.
+                if present == 0 {
+                    return match gpu.ce {
+                        CeState::Invalidated => status::INVALID_STATE,
+                        _ => status::NOT_SUPPORTED,
+                    };
+                }
+                let Some(reply) = params.get_mut(..136) else {
+                    return status::INVALID_PARAM_STRUCT;
+                };
+                clear(reply);
+                // NVIDIA reports two shared graphics CEs and two bidirectional async CEs, each on
+                // its own caps word, and only for the engines the published state backs. With a
+                // published mapping the graphics engines carry that mapping's own GRCE shared
+                // bit -- the shape the general GP102..GP108 handler already reports, `0x03e1`
+                // unshared and `0x03e3` shared -- while only the captured `Unknown` fallback
+                // keeps both graphics engines shared (CodeRabbit 5077085618).
+                let caps = match gpu.ce {
+                    CeState::Loaded(mapping) => {
+                        let graphics = |lce| {
+                            if mapping.grce_shared(lce) {
+                                0x03e3
+                            } else {
+                                0x03e1
+                            }
+                        };
+                        [graphics(0), graphics(1), 0x03e0, 0x03e0]
+                    }
+                    _ => [0x03e3u16, 0x03e3, 0x03e0, 0x03e0],
+                };
+                for (lce, &cap) in caps.iter().enumerate() {
+                    if present & (1u32 << lce) != 0 {
+                        crate::le::idx::put_u16(reply, 2 * lce, cap);
+                    }
+                }
+                put(reply, 0x80, present);
                 status::OK
             }
             CMD_CE_ALL_CAPS => ce_all_caps_loaded(gpu, params),
@@ -18886,10 +19011,28 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_ENGINES | ctrl_ext3::CMD_GPU_0123 => {
                 let stage = gpu.engine_stage();
                 let arch = gpu.arch();
+                let four_copy_engines = gpu.swept && gpu.has_gp107_four_copy_engines();
+                let ready = gpu.gp107_copy_report_ready();
+                // The mask is read while the facts borrow is still alive: the device-instance
+                // check below borrows `self.gpus` again.
+                let present = gpu.gp107_copy_present();
                 // The handler takes the GPU's device lock itself (`_nv054100rm`), which
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if four_copy_engines {
+                    if !ready {
+                        return status::NOT_SUPPORTED;
+                    }
+                    // CMD_ENGINES (0x20800170) writes the list inline in its v2 block; the legacy
+                    // CMD_GPU_0123 (0x20800123) keeps its 16-byte parameter block plus a separate
+                    // list buffer, so it must be answered through engines_v1 with the same IDs.
+                    return if method.id == CMD_ENGINES {
+                        kernel_ce::gp107_four_copy_engine_list(params, present)
+                    } else {
+                        kernel_ce::gp107_four_copy_engines_v1(params, self.nested, present)
+                    };
                 }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {
@@ -20971,5 +21114,37 @@ mod lowest_indexed_slot_tests {
             },
         ));
         assert_eq!(extents_root_a.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod gp107_four_copy_engine_tests {
+    use super::*;
+
+    // boot0 0x1370_0000 decodes arch [0x130, 7, _] (GP107); 0x1320_0000 decodes [0x130, 2, _] (GP102).
+    #[test]
+    fn gp107m_1c8c_on_pascal_gives_four_copy_engines() {
+        let gpu = GpuFacts::new(0x1370_0000, 0x1c8c_10de, 0x1025_1260, 0xa1);
+        // boot0 0x1370_0000 decodes to a GP107 arch; revision is derived from boot0, not the ctor arg.
+        assert!(matches!(gpu.arch(), [0x130, 7, _]), "arch {:?}", gpu.arch());
+        assert!(gpu.has_gp107_four_copy_engines());
+    }
+
+    #[test]
+    fn other_listed_gp107_ids_qualify() {
+        for id in [0x1cba_10de, 0x1c81_10de, 0x1c82_10de, 0x1cb6_10de] {
+            let gpu = GpuFacts::new(0x1370_0000, id, 0, 0xa1);
+            assert!(gpu.has_gp107_four_copy_engines(), "id {id:#08x}");
+        }
+    }
+
+    #[test]
+    fn wrong_arch_or_unrelated_id_is_not_four_copy() {
+        // Right board id, wrong arch (GP102 -> implementation 2).
+        let gpu = GpuFacts::new(0x1320_0000, 0x1c8c_10de, 0, 0xa1);
+        assert!(!gpu.has_gp107_four_copy_engines());
+        // Right arch, unrelated pci device id (GP102 0x1b06).
+        let gpu = GpuFacts::new(0x1370_0000, 0x1b06_10de, 0, 0xa1);
+        assert!(!gpu.has_gp107_four_copy_engines());
     }
 }

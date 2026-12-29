@@ -614,9 +614,23 @@ extern u32 nv_rs_uvm_dma_pop_detached_batch(u32 *head,
                                           struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern u32 nv_rs_uvm_dma_pop_batch(struct nv_rs_uvm_cpu_dma_record *out, u32 capacity);
 extern void nv_rs_uvm_dma_release_storage(void);
+extern bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id);
 
 /* Leaf mutex serializing Rust's `UvmCpuDmaLedger` (never acquires uvm or rmapi locks). */
 static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
+static LIST_HEAD(nv_rs_uvm_dma_retirements);
+
+/* True while `dev` sits on the deferred retirement list: its backing is held
+ * behind a GP107 quarantine/unverified fence and no new CPU->DMA map may start. */
+static bool nv_rs_uvm_dma_retiring(struct device *dev)
+{
+    struct nv_rs_uvm_dma_retirement *retirement;
+
+    list_for_each_entry(retirement, &nv_rs_uvm_dma_retirements, pending)
+        if (retirement->dev == dev)
+            return true;
+    return false;
+}
 
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
@@ -805,7 +819,15 @@ u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu_ptr)
     page = virt_to_page(cpu_ptr);
     dev = nv_rs_uvm_dev_get(gpu_id);
     if (!dev)
-        return (u64)PFN_PHYS(page_to_pfn(page));
+        return nv_rs_rmapi_gpu_requires_dma_device(gpu_id) ? 0
+               : (u64)PFN_PHYS(page_to_pfn(page));
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    if (nv_rs_uvm_dma_retiring(dev)) {
+        mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+        put_device(dev);
+        return 0;
+    }
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
     /* Hold a page reference across the lifetime of the DMA mapping so concurrent
      * page release cannot reuse the page before dma_unmap_page() completes. */
     get_page(page);
@@ -863,31 +885,62 @@ static void nv_rs_uvm_unmap_cpu_dma(void *cpu_ptr)
     }
 }
 
-void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+static void nv_rs_uvm_unmap_dma_record(const struct nv_rs_uvm_cpu_dma_record *rec)
+{
+    dma_unmap_page(rec->dev, (dma_addr_t)rec->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+    put_page(rec->page);
+    put_device(rec->dev);
+}
+
+/* Detaches `dev`'s CPU->DMA records onto a retirement and blocks new maps. The
+ * caller finishes the drain only once it knows whether DMA is quiesced. */
+void nv_rs_uvm_begin_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                    struct device *dev)
+{
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    retirement->dev = dev;
+    retirement->detached = nv_rs_uvm_dma_detach_dev(dev);
+    list_add(&retirement->pending, &nv_rs_uvm_dma_retirements);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+}
+
+/* Drains a retirement in batches, matching the module's existing eager path.
+ * When DMA is not quiesced the page/device references are deliberately retained
+ * (fail-closed) so an unfenced GP107 cannot have a still-DMA-owned page reused;
+ * they are released only by a later verified fence or at reboot. */
+void nv_rs_uvm_finish_dma_retirement(struct nv_rs_uvm_dma_retirement *retirement,
+                                     bool dma_quiesced)
 {
     struct nv_rs_uvm_cpu_dma_record records[16] = {};
-    u32 dead_head;
+    u32 head = retirement->detached;
 
-    if (!dev)
-        return;
-    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-    dead_head = nv_rs_uvm_dma_detach_dev(dev);
-    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
-    while (dead_head) {
+    while (head) {
         u32 count, i;
 
         mutex_lock(&nv_rs_uvm_cpu_dma_lock);
-        count = nv_rs_uvm_dma_pop_detached_batch(&dead_head, records, ARRAY_SIZE(records));
+        count = nv_rs_uvm_dma_pop_detached_batch(&head, records, ARRAY_SIZE(records));
         mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
         if (!count)
             break;
-        for (i = 0; i < count; i++) {
-            dma_unmap_page(records[i].dev, (dma_addr_t)records[i].dma,
-                           PAGE_SIZE, DMA_BIDIRECTIONAL);
-            put_page(records[i].page);
-            put_device(records[i].dev);
+        if (dma_quiesced) {
+            for (i = 0; i < count; i++)
+                nv_rs_uvm_unmap_dma_record(&records[i]);
         }
     }
+    retirement->detached = head;
+    mutex_lock(&nv_rs_uvm_cpu_dma_lock);
+    list_del(&retirement->pending);
+    mutex_unlock(&nv_rs_uvm_cpu_dma_lock);
+}
+
+void nv_rs_uvm_unmap_gpu_dev(struct device *dev)
+{
+    struct nv_rs_uvm_dma_retirement retirement;
+
+    if (!dev)
+        return;
+    nv_rs_uvm_begin_dma_retirement(&retirement, dev);
+    nv_rs_uvm_finish_dma_retirement(&retirement, true);
 }
 
 void nv_rs_uvm_retire_pci_dma(struct device *dev)

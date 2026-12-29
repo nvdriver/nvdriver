@@ -62,6 +62,7 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/vmalloc.h>
+#include <linux/xarray.h>
 #ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
 #include <linux/vmstat.h>
 #endif
@@ -1022,6 +1023,9 @@ static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
  * is still in flight; guarded by nv_rs_rmapi_lock. */
 static u32 nv_rs_rmapi_reserved_minors;
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
+/* A hardware GPU ID must never fall back to synthetic identity DMA, even
+ * when another GPU has reused its minor. Entries live until module exit. */
+static DEFINE_XARRAY(nv_rs_rmapi_dma_device_ids);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 /* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
  * mmap/fault take only USERD then allocation lock, never the revoke or RM lock. */
@@ -4151,6 +4155,11 @@ static bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev)
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     return live;
+}
+
+bool nv_rs_rmapi_gpu_requires_dma_device(u32 gpu_id)
+{
+    return xa_load(&nv_rs_rmapi_dma_device_ids, gpu_id) != NULL;
 }
 
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id)
@@ -14928,6 +14937,12 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         return -ENODEV;
     if (!desc)
         return -EINVAL;
+    if (desc->dev) {
+        u32 dmaid = ((desc->domain & 0xffffU) << 16) | ((u32)desc->bus << 8) | desc->slot;
+        result = xa_err(xa_store(&nv_rs_rmapi_dma_device_ids, dmaid, xa_mk_value(1), GFP_KERNEL));
+        if (result)
+            return result;
+    }
     gpu = (struct nv_rs_rmapi_gpu){
         .domain = desc->domain, .bus = desc->bus,
         .slot = desc->slot, .function = desc->function,
@@ -16961,6 +16976,7 @@ void nv_rs_rmapi_node_exit(void)
     mutex_lock(&nv_rs_sysmem_pool_lock);
     nv_rs_sysmem_pool_release_storage();
     mutex_unlock(&nv_rs_sysmem_pool_lock);
+    xa_destroy(&nv_rs_rmapi_dma_device_ids);
     kvfree(nv_rs_rmapi_state);
     nv_rs_rmapi_state = NULL;
     if (atomic64_read(&nv_rs_rmapi_kvalloc_live) != 0)

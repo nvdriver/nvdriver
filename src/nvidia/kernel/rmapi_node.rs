@@ -6606,7 +6606,7 @@ mod recovery_tests {
             // The earlier session's stop is not confirmed, so the pool refuses the next one.
             assert!(!deactivate_runtime_gpu(GPU, engines));
             let error = engines
-                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false)
+                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false, None, None)
                 .unwrap_err();
             assert_eq!(
                 LegacyActivationFailure::from_engines(error, engines, GPU),
@@ -9673,6 +9673,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_bytes: u64,
     vram_probed: bool,
     gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
+    graphics: Option<&crate::gp107_firmware::Gp107RuntimeResources>,
+    golden_image: Option<&[u8]>,
 ) -> Result<(), LegacyActivationFailure> {
     if profile.id.is_kepler() {
         // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
@@ -9702,6 +9704,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             vram_probed,
+            graphics,
+            golden_image,
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
@@ -9754,6 +9758,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
             });
             facts.vram_total_bytes = total_vram;
             facts.gr_pes = pes_masks;
+            if let Some(resources) = graphics {
+                facts.gr_fs = Some(resources.floorsweeping);
+                facts.gr_pes = Some(resources.pes_masks);
+            }
             facts.uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd)
                 .unwrap_or([core::hint::black_box(0u8); 16]);
             // GP100 uses dedicated thermal channel handlers (`thermal_channel_info_gp100` /
@@ -10010,19 +10018,36 @@ pub(crate) unsafe fn with_rmapi_node_lock_from_api(op: &mut dyn FnMut()) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn legacy_bar1_retained(pci: *mut core::ffi::c_void) -> bool {
+    unsafe {
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        gpu_id != u32::MAX && (&*ptr::addr_of!(LIVE_ENGINES)).legacy_bar1_retained(gpu_id)
+    }
+}
+
 /// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    unsafe { deactivate_runtime_checked(pci, true) }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn deactivate_runtime_checked(
+    pci: *mut core::ffi::c_void,
+    drained: bool,
+) -> Result<(), i32> {
     // SAFETY: The caller holds the RM API lock and provides a live PCI handle. The node lock
     // serializes node and engine access while the RM API lock is released.
     unsafe {
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, !drained);
             nv_rs_rmapi_node_lock();
             #[cfg(not(nv_rs_edu_guest))]
             crate::gp102_events::release_stopped(pci);
@@ -10056,6 +10081,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             }
             // Its engine made the eviction copies; those of a GPU with GSP firmware end in `on_ga10x_dma_quiesced`.
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            let gp107 = engines.legacy_bar1_retained(gpu_id) || engines.has_unretired_gp107(gpu_id);
             let gv100 = (*ptr::addr_of!(LIVE_ENGINES))
                 .by_gpu(gpu_id)
                 .is_some_and(|e| e.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100);
@@ -10078,6 +10105,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 facts.video = None;
                 facts.gp104_topology = None;
                 facts.gr_pes = None;
+                if gp107 {
+                    facts.gr_fs = None;
+                    facts.gr_pes = None;
+                }
                 facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);

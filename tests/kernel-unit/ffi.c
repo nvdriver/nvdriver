@@ -1667,6 +1667,7 @@ int nv_rs_irq_close_lost(void *irq)
     return fixture_gp102_irq_close_rc;
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar0_fill32, void *, u64, u32, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_pci_bar1_unmap, void *)
@@ -2334,6 +2335,10 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+bool nv_rs_runtime_is_current(void *) { return false; }
+void *nv_rs_rom_buffer_alloc(size_t) { abort(); }
+void nv_rs_rom_buffer_free(void *) { abort(); }
+void nv_rs_copy_owned(void *, const void *, size_t) { abort(); }
 u32 nv_rs_os_context(void) { return 0; }
 void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
 /* Defaults match production `registry_adapter.c`: `NVreg_EnableMSI=1`, no registry strings. */

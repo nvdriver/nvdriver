@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters};
+use crate::gpu::cilp_preempt::ComputePreemptMode;
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -351,6 +352,11 @@ pub trait Engine {
     /// `_nv028020rm`). No hardware access.
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy;
 
+    /// GP107 RAMFC layout uses Pascal CONFIG with no VEID or method buffer.
+    fn uses_gp107_ramfc(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// `tmrGetCurrentTime` for a notification record: R 0x9410 (high word), R 0x9400 (low
     /// word), R 0x9410 again (the high word must not have changed). Returns the two words
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
@@ -363,6 +369,22 @@ pub trait Engine {
     /// failed or implausible read is an error, never a zero time.
     fn read_ptimer_checked(&mut self, _gpu: u32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
+    }
+
+    /// Reports whether the signed GP107 graphics owner has allocated this TSG's MAIN.
+    fn gp107_has_gr_main(&self, _gpu: u32, _group: u32) -> Result<bool, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
+    /// Changes the compute mode of a private GP107 MAIN image after the caller
+    /// has stopped and preempted the resident TSG.
+    fn gp107_write_compute_preemption(
+        &mut self,
+        _gpu: u32,
+        _group: u32,
+        _mode: ComputePreemptMode,
+    ) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// A clock of the CPU by its `NV2080_TIMER_GPU_CPU_TIME_CPU_CLK_ID_*`: 1 = OS time (us since the
@@ -1043,6 +1065,25 @@ pub trait Engine {
         status::OK
     }
 
+    /// `prepare_space_map` for a caller that states which tracked VA space it is preparing `pdb_phys`
+    /// for.
+    ///
+    /// A nonzero `pdb_phys` is not by itself a directory somebody else registered:
+    /// `reserve_native_space_pdb()` hands the caller the root this engine built for its own space as an
+    /// explicit number. Only the pair separates that root from a registration sharing its address, so a
+    /// caller that knows the space says it here and the preparation walks, invalidates and journals its
+    /// own allocation instead of whatever a colliding registrant stated about the same number.
+    fn prepare_space_map_for_space(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        _space_id: u64,
+        va: u64,
+        size: u64,
+    ) -> NvStatus {
+        self.prepare_space_map(gpu, pdb_phys, va, size)
+    }
+
     /// Finalizes a scatter-map preparation started by [`Self::prepare_space_map`].
     /// When `commit` is `true`, keeps prepared page tables for the committed mapping.
     /// When `commit` is `false`, reclaims (or quarantines) newly prepared tables that contain
@@ -1093,6 +1134,39 @@ pub trait Engine {
         }
     }
 
+    /// `map_space_sysmem_with_flags` for a caller that states which tracked VA space it maps `pdb_phys`
+    /// into, so a root the engine built for that space is mapped, invalidated and rolled back as its own
+    /// allocation rather than as a colliding registration's. See
+    /// [`Self::prepare_space_map_for_space`].
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_sysmem_with_flags_for_space(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        _space_id: u64,
+        va: u64,
+        os_token: u64,
+        start_page: u64,
+        page_count: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.map_space_sysmem_with_flags(
+            gpu,
+            pdb_phys,
+            va,
+            os_token,
+            start_page,
+            page_count,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        )
+    }
+
     /// Maps a `0x40` VRAM allocation into the explicit page directory `pdb_phys`.
     fn map_space_vram(
         &mut self,
@@ -1133,6 +1207,37 @@ pub trait Engine {
         }
     }
 
+    /// `map_space_vram_with_flags` for a caller that states which tracked VA space it maps `pdb_phys`
+    /// into, so a root the engine built for that space is mapped, invalidated and rolled back as its own
+    /// allocation rather than as a colliding registration's. See
+    /// [`Self::prepare_space_map_for_space`].
+    #[allow(clippy::too_many_arguments)]
+    fn map_space_vram_with_flags_for_space(
+        &mut self,
+        gpu: u32,
+        pdb_phys: u64,
+        _space_id: u64,
+        va: u64,
+        vram_phys: u64,
+        size: u64,
+        pte_kind: u8,
+        read_only: bool,
+        volatile: bool,
+        restore_sparse: bool,
+    ) -> NvStatus {
+        self.map_space_vram_with_flags(
+            gpu,
+            pdb_phys,
+            va,
+            vram_phys,
+            size,
+            pte_kind,
+            read_only,
+            volatile,
+            restore_sparse,
+        )
+    }
+
     /// Unmaps `[va, va + size)` from the explicit page directory `pdb_phys` and invalidates TLB.
     fn unmap_space(&mut self, _gpu: u32, _pdb_phys: u64, _va: u64, _size: u64) -> NvStatus {
         status::NOT_SUPPORTED
@@ -1140,6 +1245,11 @@ pub trait Engine {
 
     /// Unmaps `[va, va + size)` from `pdb_phys` bound to monotonic `space_id` (`0` when untracked),
     /// optionally restoring sparse PTEs when `restore_sparse` is true.
+    ///
+    /// `space_id` is what lets an implementation tell its own root from somebody else's: an engine that
+    /// built `pdb_phys` for that tracked space unmaps the aperture it allocated, while the same number
+    /// under another space - or untracked - stays the directory its registrant stated. See
+    /// [`Self::prepare_space_map_for_space`].
     fn unmap_space_checked(
         &mut self,
         gpu: u32,
@@ -1281,6 +1391,10 @@ pub trait RunlistOwner {
     /// for `gpu` (independent of any internal engine-private channel such as Scrub-CE).
     fn has_client_entries(&self, _gpu: u32, _runlist: u32) -> bool {
         false
+    }
+
+    fn gp107_compute_preemption(&self, _gpu: u32, _group: u32) -> Option<ComputePreemptMode> {
+        None
     }
 }
 
@@ -7321,6 +7435,15 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
             .iter()
             .flatten()
             .any(|ch| ch.gpu == gpu && ch.runlist == runlist && (ch.on_runlist || ch.bound))
+    }
+    fn gp107_compute_preemption(&self, gpu: u32, group: u32) -> Option<ComputePreemptMode> {
+        self.groups
+            .iter()
+            .flatten()
+            .find(|entry| entry.gpu == gpu && entry.id == group)
+            // The signed GP107 golden context is programmed with the hardware-safe
+            // CTA boundary preemption; mid-warp CILP is not applied by this path.
+            .map(|_| ComputePreemptMode::Cta)
     }
 }
 

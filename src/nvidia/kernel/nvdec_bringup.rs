@@ -252,8 +252,18 @@ impl Registry<'_, '_, '_> {
         if name.len() >= bytes.len() {
             return Err(NvStatus(0x40));
         }
-        nv_rs_core::le::idx::copy(&mut bytes[..name.len()], name);
-        let name = crate::registry::cstr_prefix(&bytes).ok_or(NvStatus(0x40))?;
+        for (destination, source) in bytes.iter_mut().zip(name) {
+            *destination = black_box(*source);
+        }
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .ok_or(NvStatus(0x40))?;
+        // SAFETY: `bytes` is a live stack buffer with a NUL at `end`, so the CStr
+        // ends inside the buffer. This avoids the precompiled core helper that is
+        // not compiled with this module's return-thunk/SLS flags.
+        let name = unsafe { core::ffi::CStr::from_ptr(bytes.as_ptr().cast()) };
+        debug_assert_eq!(name.to_bytes().len(), end);
         let read = self.complete.read(name)?;
         Ok((read.status == NvStatus::OK).then_some(read.value))
     }
