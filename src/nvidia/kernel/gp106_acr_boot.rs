@@ -784,6 +784,28 @@ pub(crate) fn check_wpr1_ownership_under_guard(
     check_wpr1_ownership_io(&mut io, recovery)
 }
 
+/// Reads VPR/WPR2 hardware state and fails closed with `Err(...)` whenever scrubbing
+/// is required and standalone `scrubber.bin` is absent, so callers never fall back to
+/// legacy HS ACR without satisfying the scrub prerequisite.
+#[inline(never)]
+fn check_vpr_scrub_prerequisite_io<R: RegisterIo>(
+    io: &mut R,
+    has_scrubber: bool,
+    scrubber_err: i32,
+) -> Result<bool, i32> {
+    let (vpr_idx2, wpr2_lo, wpr2_hi) = read_vpr_wpr2_state_io(io)?;
+    let need_scrub = vpr_scrub_needed(vpr_idx2, wpr2_lo, wpr2_hi);
+    if need_scrub && !has_scrubber {
+        return Err(if scrubber_err < 0 { scrubber_err } else { -2 });
+    }
+    Ok(need_scrub)
+}
+
+#[inline]
+fn fallback_or_scrub_err(need_scrub: bool) -> Result<Option<Stage1Preflight>, i32> {
+    if need_scrub { Err(-2) } else { Ok(None) }
+}
+
 /// Validates VRAM placement, parsed PMU/SEC2 clients, ACR loader availability, and optional
 /// pre-WPR1 scrubber/unload prerequisites before performing any destructive hardware writes.
 /// On `Ok(Some(_))`, every field of `clients_out` has been initialized in place.
@@ -811,20 +833,24 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     if !has_unload && fw_errs.unload != -2 {
         return Err(fw_errs.unload);
     }
+    // Check the VPR/WPR2 scrub prerequisite before ANY `Ok(None)` fallback return
+    // (missing placement, ACR loader, unloader, or SEC2/PMU clients) so `adapter_start`
+    // can never fall through to legacy HS ACR while VPR/WPR2 requires scrubbing.
+    let need_scrub = check_vpr_scrub_prerequisite_io(io, has_scrubber, fw_errs.scrubber)?;
     let Some((wpr_primary, wpr_shadow)) =
         stage1_wpr_placement(vram_bytes, retired_pages, reserved_ranges)
     else {
-        return Ok(None);
+        return fallback_or_scrub_err(need_scrub);
     };
     if acr_pack.is_none() && !has_ucode_load {
         return if fw_errs.ucode_load != -2 {
             Err(fw_errs.ucode_load)
         } else {
-            Ok(None)
+            fallback_or_scrub_err(need_scrub)
         };
     }
     if !has_unload && !has_pack_unload {
-        return Ok(None);
+        return fallback_or_scrub_err(need_scrub);
     }
     let pmu_hwcfg = read_checked_u32_io(io, PMU_BASE + 0x108)?;
     let sec2_hwcfg = read_checked_u32_io(io, SEC2_BASE + 0x108)?;
@@ -839,33 +865,21 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     else {
         return match fw_errs.sec2_fallback {
             Some(err) => Err(err),
-            None => Ok(None),
+            None => fallback_or_scrub_err(need_scrub),
         };
     };
     if !stage1_firmware_ready(has_pmu, acr_pack.is_some(), has_ucode_load) {
         return if !has_ucode_load && fw_errs.ucode_load != -2 {
             Err(fw_errs.ucode_load)
         } else {
-            Ok(None)
+            fallback_or_scrub_err(need_scrub)
         };
-    }
-    let (vpr_idx2, wpr2_lo, wpr2_hi) = read_vpr_wpr2_state_io(io)?;
-    let need_scrub = vpr_scrub_needed(vpr_idx2, wpr2_lo, wpr2_hi);
-    if need_scrub && !has_scrubber {
-        // Fail closed whenever VPR/WPR2 requires scrubbing before WPR1 setup:
-        // returning `Ok(None)` would let `adapter_start` fall back to legacy HS
-        // ACR without satisfying the detected scrub prerequisite.
-        return Err(if fw_errs.scrubber < 0 {
-            fw_errs.scrubber
-        } else {
-            -2
-        });
     }
     let need_unload = match check_wpr1_ownership_io(io, recovery)? {
         crate::gp104_pmu_i2c::ExistingWpr::Unlocked => false,
         crate::gp104_pmu_i2c::ExistingWpr::OwnedLocked => {
             if !has_unload {
-                return Ok(None);
+                return fallback_or_scrub_err(need_scrub);
             }
             true
         }
@@ -2579,7 +2593,20 @@ pub(crate) fn run_stage1_acr(
         return Err(Stage1Error::stopped(unload_err));
     }
     if !fw.has_boot_gr_fw() {
-        return Ok(None);
+        // Check VPR/WPR2 before returning `Ok(None)` so missing GR firmware cannot
+        // let `adapter_start` fall through to legacy HS ACR while scrubbing is required.
+        let mut io = LockedIo { guard };
+        let need_scrub = check_vpr_scrub_prerequisite_io(
+            &mut io,
+            fw.bytes(FW_NVDEC_SCRUBBER).is_some(),
+            fw.slot_err(FW_NVDEC_SCRUBBER),
+        )
+        .map_err(Stage1Error::stopped)?;
+        return if need_scrub {
+            Err(Stage1Error::stopped(-2))
+        } else {
+            Ok(None)
+        };
     }
     let legacy_pack = resolve_optional_pack(Some(legacy_fw)).map_err(Stage1Error::stopped)?;
     let runtime_pack = resolve_optional_pack(gp104_runtime_fw).map_err(Stage1Error::stopped)?;
@@ -3945,19 +3972,29 @@ pub(crate) mod tests {
             ([0u8; 0x88], [0x77u8; 512], make_lsf_sig(wpr_blob::FALCON_SEC2));
         let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
 
-        // Missing ACR pack + load, missing unload (`-ENOENT`), and unload `-EIO` all make zero MMIO writes.
+        let only_selector_writes = |io: &MockIo| {
+            io.writes
+                .iter()
+                .all(|&(r, _)| r == VPR_INDEX_REG || r == WPR_INDEX_REG)
+        };
+        // Unload `-EIO` fails before any MMIO write; missing ACR load or unload declines
+        // with only read-only VPR/WPR selector reads when VPR/WPR2 are inactive.
+        let mut unload_eio = PreflightCase::base(sec2_fb);
+        unload_eio.has_unload = false;
+        unload_eio.errs = Stage1FwErrors::with_unload(-5);
+        let mut io_eio = MockIo::new(&[]);
+        assert_eq!(unload_eio.run(&mut io_eio, &mut bufs), Err(-5));
+        assert!(io_eio.writes.is_empty());
+
         let mut no_load = PreflightCase::base(sec2_fb);
         no_load.has_load = false;
         let mut no_retire = PreflightCase::base(sec2_fb);
         no_retire.has_unload = false;
         no_retire.errs = Stage1FwErrors::enoent();
-        let mut unload_eio = PreflightCase::base(sec2_fb);
-        unload_eio.has_unload = false;
-        unload_eio.errs = Stage1FwErrors::with_unload(-5);
-        for (case, expect) in [(&no_load, Ok(None)), (&no_retire, Ok(None)), (&unload_eio, Err(-5))] {
+        for case in [&no_load, &no_retire] {
             let mut io = MockIo::new(&[]);
-            assert_eq!(case.run(&mut io, &mut bufs), expect);
-            assert!(io.writes.is_empty());
+            assert_eq!(case.run(&mut io, &mut bufs), Ok(None));
+            assert!(only_selector_writes(&io));
         }
 
         // Missing `ucode_unload.bin` (`-ENOENT`) with 580 pack unload available and unlocked WPR1: permitted.
@@ -3979,7 +4016,7 @@ pub(crate) mod tests {
         pack_retire.has_pack_unload = true;
         assert!(!pack_retire.run(&mut io_pack_retire, &mut bufs).unwrap().unwrap().need_unload);
 
-        // Valid 580 ACR pack without PMU pack or load declines with zero writes; corrupt 6-record stub pack -> `-EINVAL`.
+        // Valid 580 ACR pack without PMU pack or load declines with only selector writes; corrupt 6-record stub pack -> `-EINVAL`.
         let acr_bytes = make_test_acr_pack();
         let acr_pack = Pack::parse(&acr_bytes).unwrap();
         let mut no_pmu = PreflightCase::base(sec2_fb);
@@ -3987,7 +4024,7 @@ pub(crate) mod tests {
         no_pmu.has_load = false;
         let mut io_no_pmu = MockIo::new(&HWCFG_OK);
         assert_eq!(no_pmu.run(&mut io_no_pmu, &mut bufs), Ok(None));
-        assert!(io_no_pmu.writes.is_empty());
+        assert!(only_selector_writes(&io_no_pmu));
 
         let stub_bytes = make_test_pack(&[
             (gp106_wpr::PMU_SIGNATURE, 0, 0),
@@ -4004,26 +4041,31 @@ pub(crate) mod tests {
         stub_case.has_load = false;
         let mut io_stub = MockIo::new(&HWCFG_OK);
         assert_eq!(stub_case.run(&mut io_stub, &mut bufs), Err(-22));
-        assert!(io_stub.writes.is_empty());
+        assert!(only_selector_writes(&io_stub));
 
-        // Active VPR or WPR2 with missing NVDEC scrubber fails closed with `-ENOENT`
-        // (never `Ok(None)` falling back to legacy HS ACR) and issues only selector writes.
+        // Active VPR or WPR2 fails closed with `-ENOENT` before any legacy fallback:
+        // both when scrubber is absent (even with no unloader or no ACR loader) and when
+        // scrubber is present but missing unloader would otherwise fall back via `Ok(None)`.
         for &(vpr_idx2, wpr2_lo, wpr2_hi) in &[(0x10u32, 0u32, 0u32), (0u32, 0x100 << 4, 0x200 << 4)]
         {
-            let mut io_no_scrub = MockIo::new(&[
-                HWCFG_OK[0],
-                HWCFG_OK[1],
-                (VPR_INDEX_REG, vpr_idx2),
-                (WPR_INDEX_REG, wpr2_lo),
-                (WPR_INDEX_REG, wpr2_hi),
-            ]);
-            let mut no_scrub = PreflightCase::base(sec2_fb);
-            no_scrub.has_scrub = false;
-            assert_eq!(no_scrub.run(&mut io_no_scrub, &mut bufs), Err(-2));
-            assert!(io_no_scrub
-                .writes
-                .iter()
-                .all(|&(r, _)| r == VPR_INDEX_REG || r == WPR_INDEX_REG));
+            for (has_scrub, has_unload, has_load) in
+                [(false, true, true), (false, false, true), (false, true, false), (true, false, true)]
+            {
+                let mut io_no_scrub = MockIo::new(&[
+                    HWCFG_OK[0],
+                    HWCFG_OK[1],
+                    (VPR_INDEX_REG, vpr_idx2),
+                    (WPR_INDEX_REG, wpr2_lo),
+                    (WPR_INDEX_REG, wpr2_hi),
+                ]);
+                let mut case = PreflightCase::base(sec2_fb);
+                case.has_scrub = has_scrub;
+                case.has_unload = has_unload;
+                case.has_load = has_load;
+                case.errs = Stage1FwErrors::enoent();
+                assert_eq!(case.run(&mut io_no_scrub, &mut bufs), Err(-2));
+                assert!(only_selector_writes(&io_no_scrub));
+            }
         }
 
         // Foreign locked WPR1 without `WPR_OWNED` returns `-EBUSY` (`-16`) with no destructive writes.

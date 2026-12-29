@@ -177,6 +177,26 @@ fn capability_control(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> u32 {
+    capability_control_for_file(
+        node,
+        engine,
+        (call, call.caller.owner),
+        handles,
+        cmd,
+        params,
+        nested,
+    )
+}
+
+fn capability_control_for_file(
+    node: &mut Node,
+    engine: &mut impl super::channel::Engine,
+    (call, file_owner): (&Call, u64),
+    handles: [u32; 2],
+    cmd: u32,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> u32 {
     let mut top = [0; 32];
     top[0..4].copy_from_slice(&handles[0].to_le_bytes());
     top[4..8].copy_from_slice(&handles[1].to_le_bytes());
@@ -184,14 +204,16 @@ fn capability_control(
     top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
     assert_eq!(
-        node.execute_full(
+        node.execute_full_with_file_owner(
             &mut super::memory::NoOs,
             engine,
             call,
+            file_owner,
             &mut top,
             params,
             nested,
             &mut UserWrites::default(),
+            None,
         ),
         0
     );
@@ -244,6 +266,14 @@ fn legacy_device_capability_tables_match_the_inline_controls() {
         assert_eq!(control(v2, &mut inline, &mut []), 0);
         assert_eq!(inline, expected);
         let mut params = [0; 16];
+        params[4..8].copy_from_slice(&0xa5a5_5a5au32.to_le_bytes());
+        let cleared = params;
+        params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        assert_eq!(
+            control(legacy, &mut params, &mut []),
+            status::INVALID_ARGUMENT.0
+        );
+        assert_eq!(params, cleared);
         params[..4].copy_from_slice(&(expected.len() as u32).to_le_bytes());
         params[8..].copy_from_slice(&0x2000u64.to_le_bytes());
         let mut table = std::vec![0xa5; expected.len()];
@@ -7423,11 +7453,10 @@ fn ctrl_ext_display_internal_controls_are_headless_not_supported() {
 }
 
 /// 0x20800a45 reaches `ctrl_ext` only from nvdriver's in-kernel callers (user callers are refused before, as stock:
-/// `server_tests::pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock`). The answer is `_nv058104rm`'s
-/// on GV100, whose Perf object has no Virtual P-state 1.0 container (`perf+0x1ff8 == 0`): INVALID_STATE (stock
-/// divergence SD-246).
+/// `server_tests::pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock`), and only on a GPU whose
+/// `GpuFacts::vbios_has_vpstates` is not known: INVALID_STATE (stock divergence SD-246).
 #[test]
-fn ctrl_ext_pfm_dependency_check_is_the_gv100_invalid_state() {
+fn ctrl_ext_pfm_dependency_check_is_invalid_state_without_the_vbios_fact() {
     use super::ctrl_ext;
     assert_eq!(
         ctrl_ext::dispatch(ctrl_ext::CMD_INTERNAL_PERF_CHECK_1FF8, &mut []),
@@ -19627,7 +19656,9 @@ impl Gp100Subdevice {
         request[0..4].copy_from_slice(&self.client.to_le_bytes());
         request[4..8].copy_from_slice(&object.to_le_bytes());
         request[8..12].copy_from_slice(&cmd.to_le_bytes());
-        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        // No parameters, no pointer: stock refuses one without the other.
+        let address = if params.is_empty() { 0u64 } else { 0x1000 };
+        request[16..24].copy_from_slice(&address.to_le_bytes());
         request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
         let call = Call {
             caller: self.who,
@@ -19940,6 +19971,33 @@ fn no_repair_is_pending_on_maxwell_pascal_and_volta() {
     let mut gsp = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
     gsp.facts().props.inforom_valid = true;
     assert_eq!(ask(&mut gsp, 2), refused);
+}
+
+/// `0x20800a45` (`_nv058104rm`) for an in-kernel caller: OK when the VBIOS gives Perf a virtual P-state, else
+/// NOT_SUPPORTED. The fixed INVALID_STATE stays while that is not known (stock divergence SD-246). The statuses
+/// are those of the stock handler run under Unicorn on a filled and on an empty container [E].
+#[test]
+fn pfm_dependency_check_follows_the_vbios_vpstates() {
+    let kernel = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, true, 1)
+    };
+    for (boot0, pci) in [(0x1340_00a1, 0x1bb3_10de), (0x1400_00a1, 0x1db5_10de)] {
+        for (present, want) in [
+            (Some(true), status::OK),
+            (Some(false), status::NOT_SUPPORTED),
+            (None, status::INVALID_STATE),
+        ] {
+            let mut sub = Gp100Subdevice::with_caller(boot0, pci, Gp100Subdevice::GPU_ID, kernel);
+            sub.facts().vbios_has_vpstates = present;
+            let cmd = super::ctrl_ext::CMD_INTERNAL_PERF_CHECK_1FF8;
+            assert_eq!(
+                sub.control(cmd, &mut std::vec![]),
+                want.0,
+                "{boot0:#x} {present:?}"
+            );
+        }
+    }
 }
 
 /// `0x2080880a` (`_nv057392rm`) copies the 624-byte VBIOS load record the GPU keeps; without one the
@@ -38012,6 +38070,97 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
     (node, call, owner, device, subdevice)
 }
 
+/// Exercise the native converter directly, without the live GSP pre-dispatch check.
+/// Stock R580 TU102/AD102 wrote eight bytes and left the header and tail intact.
+#[test]
+fn nvdec_caps_v1_native_size_order_and_copy_extent_follow_the_issuing_file() {
+    use super::channel::NoEngine;
+    const PTR: u64 = 0x1234_5678_9000;
+    for (boot, pci) in [(0x1620_00a1, 0x1e30_10de), (0x1920_00a1, 0x2684_10de)] {
+        let (mut node, call, client, device, _) = pre_gsp_caps_node(boot, pci);
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let ctl580 = call.caller.owner;
+        let reg580 = ctl580 + 1;
+        let file620 = ctl580 + 2;
+        let hinted620 = ctl580 + 3;
+        assert_eq!(
+            node.hint_caller_build_version(hinted620, 1, b"620.85.02"),
+            0
+        );
+        for (file, version) in [(ctl580, &b"580.178.04"[..]), (file620, b"620.85.02")] {
+            let mut request = [0u8; 72];
+            request[8..8 + version.len()].copy_from_slice(version);
+            assert_eq!(node.check_version_str(file, &mut request), 0);
+        }
+
+        let mut ask = |file, size: u32, ptr: u64, id: u32, staged, expected| {
+            let mut params = [0x5a; 24];
+            params[..4].copy_from_slice(&size.to_le_bytes());
+            params[8..16].copy_from_slice(&ptr.to_le_bytes());
+            params[16..20].copy_from_slice(&id.to_le_bytes());
+            let header = params;
+            let mut out = [0xa5; 12];
+            let st = capability_control_for_file(
+                &mut node,
+                &mut NoEngine,
+                (&call, file),
+                [client, device],
+                0x80_1c01,
+                &mut params,
+                &mut out[..staged],
+            );
+            assert_eq!(st, expected, "file {file} size {size} id {id}");
+            assert_eq!(params, header);
+            let mut want = [0xa5; 12];
+            if expected == 0 {
+                want[..8].copy_from_slice(&[1, 0, 0, 0, 0x16, 0, 0, 0]);
+            }
+            assert_eq!(out, want);
+            assert_eq!(node.classes.control_userspace_major, None);
+        };
+        for id in [0, 8, 255] {
+            ask(ctl580, 8, PTR, id, 12, 0);
+        }
+        ask(ctl580, 8, PTR, 0, 8, 0);
+        // A registered file without a version inherits its control file's R580.
+        for (id, ptr) in [(0, PTR), (0, 0), (1, PTR)] {
+            ask(reg580, 9, ptr, id, 0, status::OUT_OF_RANGE.0);
+        }
+        for (size, ptr, staged) in [(0, PTR, 0), (7, PTR, 0), (8, 0, 0), (8, PTR, 7)] {
+            ask(ctl580, size, ptr, 0, staged, status::INVALID_ARGUMENT.0);
+        }
+        ask(file620, 9, PTR, 0, 0, status::INVALID_ARGUMENT.0);
+        ask(file620, 8, PTR, 0, 8, 0);
+        ask(hinted620, 9, PTR, 0, 0, status::INVALID_ARGUMENT.0);
+    }
+    // Without a file record, the advertised R620 release must not bypass the
+    // R580 GSP size check. Pre-GSP keeps its original refusal on R580.
+    let r620 = &b"620.85.02"[..];
+    let r580 = &b"580.178.04"[..];
+    for (boot, pci, advertised, expected) in [
+        (0x1620_00a1, 0x1e30_10de, r620, status::OUT_OF_RANGE),
+        (0x1920_00a1, 0x2684_10de, r620, status::OUT_OF_RANGE),
+        (0x1400_00a1, 0x1db5_10de, r580, status::INVALID_ARGUMENT),
+    ] {
+        let (mut node, call, client, device, _) = pre_gsp_caps_node(boot, pci);
+        node.configure_version_for_test(false, false, advertised);
+        let mut params = [0; 24];
+        params[0] = 9;
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [client, device],
+                0x80_1c01,
+                &mut params,
+                &mut [],
+            ),
+            expected.0
+        );
+    }
+}
+
 /// `NVDEC_GET_CAPS_V2` (0x801c02) and the old 0x801c01 on GPUs without GSP-RM. The tables of GP102, GM107 and GV100
 /// come from 580.178.04 run offline through the control entry with these register values; the GP104 and GP106 ones
 /// from the disassembly of `_nv018405rm`.
@@ -44538,6 +44687,85 @@ fn vbios_pwr_devices_match_stock_tesla_p4_0x2080a610() {
         bad[at] = val;
         copy = devs;
         assert!(!parse_pwr(|a| rd(&bad, a), true, &mut copy) && copy == empty);
+    }
+}
+
+#[test]
+fn vbios_power_topology_matches_stock_tesla_p4_0x2080a612() {
+    use crate::rmapi::nvml_ctrl as nvml;
+    let mut prom = std::vec![0u8; 0x1000];
+    prom[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0]);
+    let s: u8 = prom[0x100..0x10b].iter().copied().fold(0, u8::wrapping_add);
+    prom[0x10b] = s.wrapping_neg();
+    prom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x40, 0, 0, 2]);
+    prom[0x23c..0x240].copy_from_slice(&0x0400u32.to_le_bytes());
+    // Exact Tesla P4 (GP104 10de:1bb3, VBIOS 86.04.55.00.01) Power Topology Table 2.0.
+    prom[0x400..0x406].copy_from_slice(&[0x20, 6, 22, 20, 27, 15]);
+    for (i, b0, rail, v, p0, p1) in [
+        (0usize, 2u8, 0xf5u8, 0x00b7_1b00u32, 0x0100u32, 0u32),
+        (1, 1, 0xf6, 0x00b7_1b00, 0x0100, 0),
+        (2, 1, 0xf0, 0x00b7_1b00, 0x0200, 0),
+        (3, 1, 0xff, 0x00b7_1b00, 0, 0),
+        (4, 4, 0xfe, 0x0032_5aa0, 0x000b_b807, 0x000b_b80f),
+        (7, 2, 0xf1, 0x00b7_1b00, 0x0604, 0),
+        (10, 1, 1, 0x00b7_1b00, 5, 0),
+        (11, 1, 1, 0x00b7_1b00, 6, 0),
+    ] {
+        let e = 0x406 + i * 22;
+        (prom[e], prom[e + 1]) = (b0, rail);
+        for (d, w) in [(2, v), (6, 0x1000), (14, p0), (18, p1)] {
+            prom[e + d..e + d + 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    let rels = [0u8, 3, 1, 4, 4, 1, 5, 2, 6, 3];
+    let wts = [0x1000u32, 0x1000, 0xffff_f000, 0xffff_f000, 0x1000];
+    for (k, &wt) in wts.iter().enumerate() {
+        let r = 0x406 + 20 * 22 + rels[k * 2] as usize * 27;
+        (prom[r], prom[r + 1]) = (1, rels[k * 2 + 1]);
+        prom[r + 2..r + 6].copy_from_slice(&wt.to_le_bytes());
+    }
+    let mut topo = nvml::VbiosPowerTopology::EMPTY;
+    let decode = |p: &[u8], t: &mut _| {
+        nvml::read_prom_vbios_power_topology_into(
+            |a| crate::le::u32(p, (a - 0x30_0000) as usize),
+            t,
+        )
+    };
+    assert!(decode(&prom, &mut topo));
+    let mut out = std::vec![0u8; 11680];
+    let rc = nvml::pmgr_pwr_monitor_info_with_topology(Some(&topo), &mut out);
+    assert_eq!(rc, status::OK);
+    let w = |o: usize| crate::le::u32(&out, o);
+    let hdr = [0, 8, 0xc, 0x10, 0x14, 0x18, 0x279c].map(w);
+    assert_eq!(hdr, [1, 0x0c9f, 1, 0xffff_ff00, 0xff_ffff, 0x64, 0x73]);
+    let c03 = [0x1c, 0x3c, 0x158, 0x178, 0x294, 0x2b4, 0x3d0].map(w);
+    let e03 = [0xf501, 0x1_0000, 0xf603, 0x1_0000, 0xf003, 0x2_0000, 0xff03];
+    assert_eq!(c03, e03);
+    let c4 = [0x50c, 0x510, 0x530, 0x534, 0x53c, 0x540, 0x544, 0x54c].map(w);
+    let e4 = [0xfe04, 0x32_5aa0, 0x100, 0xbb8, 0xbb8, 1, 0xbb8, 0xbb8];
+    assert_eq!(c4, e4);
+    let c7 = [0x8c0, 0x8e0, 0xc74, 0xc94, 0xdb0, 0xdd0].map(w);
+    assert_eq!(c7, [0xf101, 0x6_0400, 0x103, 0x500, 0x103, 0x600]);
+    for i in [0, 1, 2, 3, 4, 7, 10, 11] {
+        let o = 0x1c + i * 0x13c;
+        assert!((w(o + 0xc), w(o + 0x18)) == (0x1000, 0x1000) && (i == 4 || w(o + 4) == 0));
+    }
+    for (k, &wt) in wts.iter().enumerate() {
+        let o = 0x27a0 + rels[k * 2] as usize * 0x30;
+        assert_eq!((w(o), w(o + 8)), (u32::from(rels[k * 2 + 1]) << 8, wt));
+    }
+    assert_eq!((0..11680).step_by(4).filter(|&o| w(o) != 0).count(), 54);
+    prom[0x406] = 0x09;
+    assert!(!decode(&prom, &mut topo));
+    let rc2 = nvml::pmgr_pwr_monitor_info_with_topology(Some(&topo), &mut out);
+    assert_eq!((rc2, crate::le::u32(&out, 8)), (status::OK, 0x83));
+    prom[0x406] = 2;
+    prom[0x3c..0x40].copy_from_slice(&0x0400u32.to_le_bytes());
+    for (idx, val) in [(0x10e, 0x3c), (0x10c, b'X')] {
+        let orig = prom[idx];
+        prom[idx] = val;
+        assert!(!decode(&prom, &mut topo));
+        prom[idx] = orig;
     }
 }
 
