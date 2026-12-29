@@ -5250,3 +5250,15 @@ Existing entries keep their original numbers.
   requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
+
+## GP106 Stage 1 ACR
+
+### SD-2774: GP106 Stage 1 allows a 3-client WPR1 fallback (`SEC2`, `FECS`, `GPCCS`) without PMU when only standalone SEC2 fallback firmware is staged
+
+- **Stock:** 580.178.04 `gp106_wpr` (`_nv016967rm` / `wpr_blob` 4-client layout) composes a 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with PMU non-lazy (`falcon_3a2 = false`) and SEC2 lazy (`falcon_3a2 = true`).
+- **nvdriver:** when `gp104-runtime.fw` carries the PMU client, `compose_with_sec2` composes the exact 4-client WPR1 (`PMU`, `SEC2`, `FECS`, `GPCCS`) with `pmu_policy.falcon_3a2 = false` and `sec2_policy.falcon_3a2 = true`. When `gp104-runtime.fw` is absent or omits the PMU client but standalone `nvidia/gp106/sec2/{desc,image,sig}.bin` and `ucode_load.bin` / `ucode_unload.bin` are staged, `compose_with_sec2` allows a 3-client fallback (`SEC2`, `FECS`, `GPCCS`) with `pmu_client = None`, flipping `sec2_policy.falcon_3a2 = false` so HS ACR boots SEC2 directly while leaving PMU outside WPR1 (`gp106_pmu_ls_ready = false`, so `adapter_start.rs` still executes stock's `pmu_pri_reset`).
+- **Why:** allows GP106 systems that only have upstream `linux-firmware` standalone SEC2/GR/ACR blobs (without an extracted 580 `gp104-runtime.fw` pack) to authenticate GR (`FECS`/`GPCCS`) and SEC2 into LS mode without blocking on PMU extraction.
+- **Stock's likely reason:** stock ships all four client images inside its own RM binary and never runs without the PMU client.
+- **Suspect it when:** GP106 Stage 1 succeeds with `has_pmu = false` (`gp106_pmu_ls_ready = false`), `SEC2` exits HS directly into LS mode (`falcon_3a2 = false`), and `PMU` remains non-LS and undergoes `pmu_pri_reset`.
+- **Code:** `src/nvidia/kernel/gp106_acr_boot.rs` (`compose_with_sec2`, comment `stock divergence SD-2774`).
+- **Status:** open.

@@ -852,11 +852,14 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     let (vpr_idx2, wpr2_lo, wpr2_hi) = read_vpr_wpr2_state_io(io)?;
     let need_scrub = vpr_scrub_needed(vpr_idx2, wpr2_lo, wpr2_hi);
     if need_scrub && !has_scrubber {
-        return if fw_errs.scrubber != -2 {
-            Err(fw_errs.scrubber)
+        // Fail closed whenever VPR/WPR2 requires scrubbing before WPR1 setup:
+        // returning `Ok(None)` would let `adapter_start` fall back to legacy HS
+        // ACR without satisfying the detected scrub prerequisite.
+        return Err(if fw_errs.scrubber < 0 {
+            fw_errs.scrubber
         } else {
-            Ok(None)
-        };
+            -2
+        });
     }
     let need_unload = match check_wpr1_ownership_io(io, recovery)? {
         crate::gp104_pmu_i2c::ExistingWpr::Unlocked => false,
@@ -1016,13 +1019,13 @@ fn validate_hs_layout_for_hwcfg(
     layout: hs::Layout,
     img_len: usize,
     hwcfg: u32,
-) -> Result<u32, i32> {
+) -> Result<(u32, u32), i32> {
     let (imem_used, dmem_used) = validate_hs_layout_bounds(layout, img_len)?;
     let (imem_cap, dmem_cap) = falcon_imem_dmem_limits(hwcfg)?;
     if imem_used > imem_cap || dmem_used > dmem_cap {
         return Err(-22);
     }
-    Ok(imem_cap)
+    Ok((imem_cap, dmem_cap))
 }
 
 fn validate_hs_layout_for_falcon_io<R: RegisterIo>(
@@ -1030,7 +1033,7 @@ fn validate_hs_layout_for_falcon_io<R: RegisterIo>(
     base: u32,
     layout: hs::Layout,
     img_len: usize,
-) -> Result<u32, i32> {
+) -> Result<(u32, u32), i32> {
     let hwcfg = read_checked_u32_io(io, base + 0x108)?;
     validate_hs_layout_for_hwcfg(layout, img_len, hwcfg)
 }
@@ -1146,7 +1149,8 @@ fn load_hs_falcon_segments_io<R: RegisterIo>(
     img_bytes: &[u8],
     layout: hs::Layout,
 ) -> Result<(), i32> {
-    let imem_limit = validate_hs_layout_for_falcon_io(io, base, layout, img_bytes.len())?;
+    let (imem_limit, dmem_limit) =
+        validate_hs_layout_for_falcon_io(io, base, layout, img_bytes.len())?;
     let l = layout.0;
     let sec_dst = if l[1] != 0 {
         align256(l[1] as usize).ok_or(-22)? as usize
@@ -1173,7 +1177,14 @@ fn load_hs_falcon_segments_io<R: RegisterIo>(
         true,
         imem_limit,
     )?;
-    load_falcon_dmem_io(io, base, img_bytes, l[2] as usize, l[3] as usize)?;
+    load_falcon_dmem_io(
+        io,
+        base,
+        img_bytes,
+        l[2] as usize,
+        l[3] as usize,
+        dmem_limit,
+    )?;
     Ok(())
 }
 
@@ -1184,11 +1195,12 @@ fn load_falcon_dmem_io<R: RegisterIo>(
     img: &[u8],
     src_off: usize,
     len: usize,
+    dmem_limit: u32,
 ) -> Result<(), i32> {
     if len == 0 {
         return Ok(());
     }
-    if (len & 3) != 0 {
+    if (len & 3) != 0 || len > dmem_limit as usize {
         return Err(-22);
     }
     let end = src_off.checked_add(len).ok_or(-22)?;
@@ -1777,6 +1789,10 @@ fn compose_with_sec2<'a>(
     ws: &mut Workspace,
 ) -> Result<(usize, u32, [u32; 2], HeapBuf), i32> {
     let sec2_len = sec2_image.len_u32()?;
+    // stock divergence SD-2774: when no `gp104-runtime.fw` PMU image is staged,
+    // Stage 1 allows a 3-client WPR1 fallback (`SEC2`, `FECS`, `GPCCS`) and flips
+    // SEC2 from lazy (`falcon_3a2 = true`) to non-lazy (`falcon_3a2 = false`) so
+    // HS ACR bootstraps SEC2 directly while leaving PMU outside WPR1.
     let sec2_policy = Policy {
         bootstrap_owner: BootstrapOwner::Seven,
         falcon_3a2: pmu_client.is_some(),
@@ -3068,7 +3084,6 @@ pub(crate) fn retire_stage1_wpr1(
             return Err(err);
         }
     }
-    let sec2_root = guard.gp104_pmu_i2c_recovery().sec2_root;
     let fuse_word = match read_checked_fuse_word(&mut guard) {
         Ok(word) => word,
         Err(err) => {
@@ -3081,9 +3096,8 @@ pub(crate) fn retire_stage1_wpr1(
     let mut unloaded = false;
     if let Some(Ok(loaded)) = gp104_runtime_fw {
         if let Ok(pack) = loaded.pack() {
-            unloaded = crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(
-                lease, sec2_root, &pack, fuse_word,
-            );
+            unloaded =
+                crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(lease, &pack, fuse_word);
         }
     }
     if unloaded {
@@ -3337,7 +3351,12 @@ pub(crate) mod tests {
             ]
         );
         io.writes.clear();
-        load_falcon_dmem_io(&mut io, SEC2_BASE, &code, 0, code.len()).unwrap();
+        assert_eq!(
+            load_falcon_dmem_io(&mut io, SEC2_BASE, &code, 0, code.len(), 4),
+            Err(-22)
+        );
+        assert!(io.writes.is_empty());
+        load_falcon_dmem_io(&mut io, SEC2_BASE, &code, 0, code.len(), 0x1_0000).unwrap();
         assert_eq!(
             io.writes,
             std::vec![
@@ -3987,18 +4006,25 @@ pub(crate) mod tests {
         assert_eq!(stub_case.run(&mut io_stub, &mut bufs), Err(-22));
         assert!(io_stub.writes.is_empty());
 
-        // Active VPR with missing optional NVDEC scrubber: declines with only VPR/WPR selector writes.
-        let mut io_no_scrub = MockIo::new(&[
-            HWCFG_OK[0],
-            HWCFG_OK[1],
-            (VPR_INDEX_REG, 0x10),
-            (WPR_INDEX_REG, 0),
-            (WPR_INDEX_REG, 0),
-        ]);
-        let mut no_scrub = PreflightCase::base(sec2_fb);
-        no_scrub.has_scrub = false;
-        assert_eq!(no_scrub.run(&mut io_no_scrub, &mut bufs), Ok(None));
-        assert!(io_no_scrub.writes.iter().all(|&(r, _)| r == VPR_INDEX_REG || r == WPR_INDEX_REG));
+        // Active VPR or WPR2 with missing NVDEC scrubber fails closed with `-ENOENT`
+        // (never `Ok(None)` falling back to legacy HS ACR) and issues only selector writes.
+        for &(vpr_idx2, wpr2_lo, wpr2_hi) in &[(0x10u32, 0u32, 0u32), (0u32, 0x100 << 4, 0x200 << 4)]
+        {
+            let mut io_no_scrub = MockIo::new(&[
+                HWCFG_OK[0],
+                HWCFG_OK[1],
+                (VPR_INDEX_REG, vpr_idx2),
+                (WPR_INDEX_REG, wpr2_lo),
+                (WPR_INDEX_REG, wpr2_hi),
+            ]);
+            let mut no_scrub = PreflightCase::base(sec2_fb);
+            no_scrub.has_scrub = false;
+            assert_eq!(no_scrub.run(&mut io_no_scrub, &mut bufs), Err(-2));
+            assert!(io_no_scrub
+                .writes
+                .iter()
+                .all(|&(r, _)| r == VPR_INDEX_REG || r == WPR_INDEX_REG));
+        }
 
         // Foreign locked WPR1 without `WPR_OWNED` returns `-EBUSY` (`-16`) with no destructive writes.
         let mut unowned_rec = crate::gpu::Gp104PmuI2cRecovery::default();

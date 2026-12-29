@@ -699,7 +699,7 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
         return Ok(());
     }
     let pci = lease.pci_token();
-    let (need_wpr_unload, sec2_root, fuse_word) = {
+    let (need_wpr_unload, fuse_word) = {
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }?;
         guard.check_or_claim_gp104_recovery()?;
@@ -742,7 +742,7 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
                     }
                 }
                 let fuse = crate::gp106_acr_boot::read_checked_fuse_word(&mut guard)?;
-                (true, rec.sec2_root, fuse)
+                (true, fuse)
             }
             Ok(_) => {
                 // Pre-existing/foreign locked WPR1 that this driver did not
@@ -774,7 +774,7 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let pack = loaded.pack().map_err(|_| -22)?;
-        let unload_ok = run_acr_unload_confirmed(lease, pci, sec2_root, &pack, fuse_word);
+        let unload_ok = run_acr_unload_confirmed(lease, pci, &pack, fuse_word);
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         if let Ok(guard) = unsafe { lease.lock_register_io() } {
             let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -992,12 +992,11 @@ pub(crate) fn can_unload_with_pack(pack: &Pack<'_>) -> Result<bool, i32> {
 fn run_acr_unload_confirmed(
     lease: &GpuLease,
     pci: *mut c_void,
-    sec2_root: u64,
     pack: &Pack<'_>,
     fuse_word: u32,
 ) -> bool {
     matches!(
-        run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
+        run_acr_unload(lease, pci, pack, fuse_word),
         Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
     )
 }
@@ -1005,11 +1004,10 @@ fn run_acr_unload_confirmed(
 #[inline(never)]
 pub(crate) fn unload_owned_wpr1_with_pack(
     lease: &GpuLease,
-    sec2_root: u64,
     pack: &Pack<'_>,
     fuse_word: u32,
 ) -> bool {
-    run_acr_unload_confirmed(lease, lease.pci_token(), sec2_root, pack, fuse_word)
+    run_acr_unload_confirmed(lease, lease.pci_token(), pack, fuse_word)
 }
 
 fn pmu_stop_observation(cpuctl: Result<u32, i32>, reset: Result<u32, i32>) -> bool {
@@ -1252,7 +1250,7 @@ impl Session {
         prior_unresolved: bool,
     ) -> Result<(), StartError> {
         let pci = lease.pci_token();
-        let (sec2_root, owned_stale_wpr, fuse_word) = {
+        let (owned_stale_wpr, fuse_word) = {
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             let mut guard = unsafe { lease.lock_register_io() }.map_err(|e| {
                 if prior_unresolved || !lease.gp104_pmu_i2c_recovery().is_clean() {
@@ -1313,11 +1311,11 @@ impl Session {
                         rec.set_wpr_obligation(false);
                         guard.set_gp104_pmu_i2c_recovery(rec);
                     }
-                    (sec2_root, false, 0)
+                    (false, 0)
                 }
                 ExistingWpr::OwnedLocked => {
                     let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
-                    (sec2_root, true, fuse)
+                    (true, fuse)
                 }
                 ExistingWpr::ForeignLocked => {
                     // Pre-existing/foreign locked WPR1: this session did not
@@ -1331,7 +1329,7 @@ impl Session {
             }
         };
         if owned_stale_wpr {
-            let unload_ok = run_acr_unload_confirmed(lease, pci, sec2_root, pack, fuse_word);
+            let unload_ok = run_acr_unload_confirmed(lease, pci, pack, fuse_word);
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(guard) = unsafe { lease.lock_register_io() } {
                 let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -1494,7 +1492,7 @@ impl Session {
             guard.set_gp104_pmu_i2c_recovery(rec);
             return Err(-5);
         }
-        let (wpr_loaded, pmu_unresolved, sec2_root, fuse_word) = {
+        let (wpr_loaded, pmu_unresolved, fuse_word) = {
             let SessionInner {
                 layout,
                 transport,
@@ -1608,7 +1606,7 @@ impl Session {
             } else {
                 0
             };
-            (*wpr_loaded, pmu_unresolved, layout.sec2_page(1), fuse)
+            (*wpr_loaded, pmu_unresolved, fuse)
         };
         drop(guard);
 
@@ -1616,7 +1614,7 @@ impl Session {
             let mut wpr_released = false;
             if !pmu_unresolved {
                 if let Some(pack) = fw_pack {
-                    match run_acr_unload(lease, pci, sec2_root, pack, fuse_word) {
+                    match run_acr_unload(lease, pci, pack, fuse_word) {
                         Ok((status, mb, r1_opt)) => {
                             let unlocked = r1_opt.is_some_and(is_wpr_unlocked);
                             // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -2143,7 +2141,6 @@ impl Drop for Session {
 fn run_acr_unload(
     lease: &GpuLease,
     pci: *mut c_void,
-    sec2_root: u64,
     pack: &Pack<'_>,
     fuse_word: u32,
 ) -> Result<(NvStatus, u32, Option<acr_wpr_region::Region>), i32> {
@@ -2151,17 +2148,12 @@ fn run_acr_unload(
     let mut guard = unsafe { lease.lock_register_io() }?;
     // Match OBJACR Unload (_nv016972rm -> _nv016925rm / acr_unload::unlock): never
     // launch the HS unload image when WPR1 is already unlocked or unreadable.
-    let initial_wpr = {
-        let mut acr_io = AcrIo {
-            guard: &mut guard,
-            sec2_root,
-        };
-        acr_wpr_region::read_region(&mut acr_io, 1)
-    };
-    match initial_wpr {
-        Ok(Ok(r1)) if is_wpr_unlocked(r1) => return Ok((NvStatus::OK, 0, Some(r1))),
-        Ok(Ok(_)) => {}
-        _ => return Err(-5),
+    // PMU ACR unload runs over `DevinitIo` + sysmem DMA and never touches SEC2's
+    // MMU space, so read WPR1 directly without constructing a SEC2 `AcrIo`.
+    match crate::gp106_acr_boot::read_wpr1_region_checked_under_guard(&mut guard) {
+        Ok(r1) if is_wpr_unlocked(r1) => return Ok((NvStatus::OK, 0, Some(r1))),
+        Ok(_) => {}
+        Err(_) => return Err(-5),
     }
 
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
@@ -2266,13 +2258,7 @@ fn run_acr_unload(
             return Err(-5);
         }
         let mb = guard.read(pmu_ls_start::PMU_BASE + 0x040).unwrap_or(u32::MAX);
-        let mut acr_io = AcrIo {
-            guard: &mut guard,
-            sec2_root,
-        };
-        let r1_opt = acr_wpr_region::read_region(&mut acr_io, 1)
-            .ok()
-            .and_then(Result::ok);
+        let r1_opt = crate::gp106_acr_boot::read_wpr1_region_checked_under_guard(&mut guard).ok();
         Ok((status, mb, r1_opt))
     })();
 
