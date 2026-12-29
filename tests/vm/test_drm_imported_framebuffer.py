@@ -520,9 +520,10 @@ typedef uint64_t u64;
 #define memcpy_fromio(dst, src, len) memcpy((dst), (src), (len))
 #define dma_sync_sgtable_for_device(...) ((void)0)
 
-struct mutex { int unused; };
-#define mutex_lock(m) ((void)(m))
-#define mutex_unlock(m) ((void)(m))
+struct mutex { bool held; };
+static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
+static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+#define lockdep_assert_held(m) assert((m)->held)
 #define spin_lock_irqsave(l, f) ((void)(l), (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((void)(l), (void)(f))
 struct list_head { struct list_head *next, *prev; };
@@ -635,6 +636,7 @@ struct nv_rs_gem_object {
     struct sg_table *fbdev_sgt;
 };
 struct drm_format_info { u32 format; };
+struct drm_mode_fb_cmd2 { u32 width, height, pitches[4], offsets[4]; };
 struct drm_device;
 struct drm_framebuffer {
     struct drm_device *dev;
@@ -646,7 +648,11 @@ struct drm_framebuffer {
     int refs;
 };
 static void drm_framebuffer_get(struct drm_framebuffer *fb) { fb->refs++; }
-static void drm_framebuffer_put(struct drm_framebuffer *fb) { assert(fb->refs > 0); fb->refs--; }
+static int kms_depth;
+static void drm_framebuffer_put(struct drm_framebuffer *fb) {
+    assert(!kms_depth && fb->refs > 0);
+    fb->refs--;
+}
 
 struct drm_plane_state {
     struct drm_framebuffer *fb;
@@ -712,7 +718,14 @@ struct work_struct { int queued; };
 struct delayed_work { struct work_struct work; };
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)
 #define msecs_to_jiffies(ms) (ms)
-#define queue_delayed_work(wq, d, delay) ((d)->work.queued = (delay))
+#define queue_delayed_work(wq, d, delay) mock_queue_work(d, delay)
+static bool mock_queue_work(struct delayed_work *d, int delay) {
+    assert(kms_depth && delay > 0);
+    if (d->work.queued)
+        return false;
+    d->work.queued = delay;
+    return true;
+}
 #define cancel_delayed_work_sync(d) ((d)->work.queued = 0)
 #define wait_for_completion(done) assert(*(done))
 #define list_empty(h) ((h)->next == (h))
@@ -729,10 +742,10 @@ struct nv_rs_drm_device {
     struct nv_rs_drm_connector connectors[1];
 };
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
-    *idx = 0;
+    *idx = kms_depth++;
     return nv_dev->kms_dev;
 }
-static void nv_rs_kms_exit(int idx) { (void)idx; }
+static void nv_rs_kms_exit(int idx) { kms_depth--; assert(kms_depth == idx); }
 #define nv_rs_trace_kms_flip(...) ((void)0)
 struct drm_device {
     struct nv_rs_drm_device nv;
@@ -864,8 +877,14 @@ static void mock_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memo
         mem->size = 0;
     }
 }
+static struct list_head *watched_batch;
+static struct mutex *watched_lock;
 static bool mock_wait_win_idle(struct nv_rs_kms_device *dev, u32 head) {
-    assert(head < NV_RS_KMS_MAX_HEADS);
+    assert(kms_depth && head < NV_RS_KMS_MAX_HEADS);
+    if (watched_batch) {
+        lockdep_assert_held(watched_lock);
+        assert(!list_empty(watched_batch));
+    }
     dev->idle_checks++;
     return dev->idle;
 }
@@ -925,6 +944,39 @@ static void init_bundle(struct test_fb_bundle *b, struct drm_device *dev, u8 fil
     INIT_LIST_HEAD(&b->fb.prime_staging[1].revoker.link);
     b->fb.prime_staging_pitch = 256;
     b->fb.prime_staging_row_bytes = 256;
+}
+
+static void check_small_cursor(struct drm_device *dev) {
+    struct test_fb_bundle b;
+    struct drm_mode_fb_cmd2 cmd = { .width = 32, .height = 32, .pitches = {128} };
+    struct drm_plane plane = { .dev = dev };
+    struct nv_rs_plane_state ps = { .base.fb = &b.fb.base };
+    struct nv_rs_prime_sync_ctx copy;
+    u8 pixels[8192] = {0};
+
+    init_bundle(&b, dev, 0, 108);
+    b.fb.prime_staging[0].mem = NULL;
+    b.fb.base.width = b.fb.base.height = 32;
+    b.fb.base.pitches[0] = 128;
+    b.dmabuf.backing = pixels;
+    b.dmabuf.size = b.gem.base.size = sizeof(pixels);
+    for (int y = 0; y < 32; y++)
+        memset(pixels + y * 128, y + 1, 128);
+    assert(nv_rs_fb_setup_prime_staging(&dev->nv, dev->nv.kms_dev, &b.fb, &cmd, 128, 4096));
+    assert(b.fb.prime_staging_pitch == 256 && b.fb.prime_staging_row_bytes == 128);
+    assert(b.fb.prime_staging[0].mem->size == 8192 && nv_rs_cursor_staging_pitch_ok(&b.fb));
+    assert(!nv_rs_plane_prepare_fb(&plane, &ps.base));
+    assert(!nv_rs_fb_begin_prime_sync(&b.fb, &ps, &copy));
+    assert(!nv_rs_fb_commit_prime_sync(&copy));
+    for (int y = 0; y < 32; y++) {
+        u8 *row = (u8 *)copy.slot->mem->kmap_addr + y * 256;
+        assert(!memcmp(row, pixels + y * 128, 128) && row[128] == 0);
+    }
+    nv_rs_fb_slot_unpin(copy.slot);
+    nv_rs_plane_cleanup_fb(&plane, &ps.base);
+    b.fb.prime_staging_pitch = 128;
+    assert(!nv_rs_cursor_staging_pitch_ok(&b.fb));
+    nv_rs_fb_release_staging(dev->nv.kms_dev, &b.fb);
 }
 
 /* Two heads reading one FB each need a spare on the next transaction.
@@ -1000,6 +1052,12 @@ static void queue_snapshot(struct nv_rs_drm_crtc *head, struct nv_rs_prime_stagi
     nv_rs_crtc_queue_retired_fb(head, &slot->fb->base, slot, node);
 }
 
+static void run_retry(struct nv_rs_drm_crtc *head) {
+    assert(head->retire_work.work.queued);
+    head->retire_work.work.queued = 0;
+    nv_rs_crtc_retire_work(&head->retire_work.work);
+}
+
 static void check_retirement_retry(struct drm_device *dev) {
     struct nv_rs_kms_device *kms = dev->nv.kms_dev;
     struct nv_rs_drm_crtc head = { .base.dev = dev };
@@ -1007,12 +1065,14 @@ static void check_retirement_retry(struct drm_device *dev) {
     struct test_fb_bundle b;
     struct nv_rs_plane_state ps = { .base.fb = &b.fb.base };
     struct nv_rs_prime_staging_slot *slot = &b.fb.prime_staging[0];
-    int commits = kms->commit_calls, checks = kms->idle_checks;
+    int commits = kms->commit_calls;
 
     init_bundle(&b, dev, 0xdd, 107);
     INIT_LIST_HEAD(&head.deferred_retired_fbs);
     dev->nv.num_heads = 1;
     dev->nv.crtcs = &head;
+    watched_batch = &head.deferred_retired_fbs;
+    watched_lock = &head.hw_fb_lock;
     /* Model other consumers occupying every alternate slot. */
     for (unsigned i = 1; i < ARRAY_SIZE(b.fb.prime_staging); i++)
         b.fb.prime_staging[i].prepare_reserved = true;
@@ -1022,13 +1082,19 @@ static void check_retirement_retry(struct drm_device *dev) {
         kms->idle = false;
         nv_rs_crtc_retire_fbs(&head, true);
         assert(slot->scanout_pins && head.retire_work.work.queued && b.fb.base.refs == 2);
-        head.retire_work.work.queued = 0;
-        kms->idle = worker;
-        nv_rs_crtc_retire_work(&head.retire_work.work);
-        assert(!head.retire_work.work.queued);
+        int checks = kms->idle_checks;
+        run_retry(&head);
+        assert(head.retire_work.work.queued && slot->scanout_pins && b.fb.base.refs == 2);
         if (worker) {
-            assert(!slot->scanout_pins && list_empty(&head.deferred_retired_fbs));
+            kms->idle = true;
+            run_retry(&head);
+            assert(!head.retire_work.work.queued && !slot->scanout_pins);
+            assert(list_empty(&head.deferred_retired_fbs));
         } else {
+            for (unsigned i = 1; i < NV_RS_FB_RETIRE_RETRIES; i++)
+                run_retry(&head);
+            assert(!head.retire_work.work.queued && slot->scanout_pins);
+            assert(kms->idle_checks == checks + NV_RS_FB_RETIRE_RETRIES);
             nv_rs_fb_staging_revoke_bar1(&slot->revoker);
             assert(nv_rs_plane_prepare_fb(&plane, &ps.base) == -EBUSY);
             assert(slot->valid && slot->scanout_pins && slot->mem == &b.staging_mem);
@@ -1040,7 +1106,7 @@ static void check_retirement_retry(struct drm_device *dev) {
         assert(kms->commit_calls == commits);
         nv_rs_plane_cleanup_fb(&plane, &ps.base);
     }
-    assert(slot->mem != &b.staging_mem && kms->idle_checks == checks + 6);
+    assert(slot->mem != &b.staging_mem && !head.retire_work.work.queued);
     /* VRAM can run out before the slot limit. Retire the old copy and
      * reserve it without allocating a second buffer. */
     b.fb.prime_staging[1].prepare_reserved = false;
@@ -1064,6 +1130,8 @@ static void check_retirement_retry(struct drm_device *dev) {
     dev->nv.mode_config_inited = false;
     dev->nv.num_heads = 0;
     dev->nv.crtcs = NULL;
+    watched_batch = NULL;
+    watched_lock = NULL;
 }
 
 int main(void) {
@@ -1275,10 +1343,31 @@ int main(void) {
     assert(fb2.fb.base.refs == 2 && cur2.fb.base.refs == 2);
     assert(fb2.fb.prime_staging[0].scanout_pins == 1 && cur2.fb.prime_staging[0].scanout_pins == 1);
     assert(fb2.fb.prime_staging[0].mem == &fb2.staging_mem);
+    /* A prepare-time poll is busy as disable arrives. Even a successful
+     * disable must keep both active planes and the earlier batch pinned. */
+    struct nv_rs_crtc_state disabled = {0};
+    nv_rs_drm_atomic_state_t off = { .crtc_state = &disabled.base };
     kms.commit_rc = 0;
-    nv_rs_crtc_atomic_disable(&nv_crtc.base, &st4);
+    kms.idle = false;
+    queue_snapshot(&nv_crtc, &fb1.fb.prime_staging[0]);
+    assert(!nv_rs_crtc_retire_fbs(&nv_crtc, false));
+    nv_rs_crtc_atomic_disable(&nv_crtc.base, &off);
     assert(!nv_crtc.hw_primary_fb && !nv_crtc.hw_cursor_fb);
-    assert(fb2.fb.base.refs == 1 && cur2.fb.base.refs == 1);
+    assert(disabled.retired_primary_fb == &fb2.fb.base && disabled.retired_cursor_fb == &cur2.fb.base);
+    assert(fb1.fb.base.refs == 2 && fb2.fb.base.refs == 2 && cur2.fb.base.refs == 2);
+    /* Model the commit tail after flip_done. */
+    nv_rs_crtc_queue_retired_fb(&nv_crtc, disabled.retired_primary_fb, disabled.retired_primary_slot,
+                                 calloc(1, sizeof(struct nv_rs_deferred_fb)));
+    nv_rs_crtc_queue_retired_fb(&nv_crtc, disabled.retired_cursor_fb, disabled.retired_cursor_slot,
+                                 calloc(1, sizeof(struct nv_rs_deferred_fb)));
+    assert(!nv_rs_crtc_retire_fbs(&nv_crtc, true));
+    run_retry(&nv_crtc);
+    assert(fb1.fb.prime_staging[0].scanout_pins && fb2.fb.prime_staging[0].scanout_pins);
+    assert(cur2.fb.prime_staging[0].scanout_pins);
+    kms.idle = true;
+    run_retry(&nv_crtc);
+    assert(!nv_crtc.retire_work.work.queued && list_empty(&nv_crtc.deferred_retired_fbs));
+    assert(fb1.fb.base.refs == 1 && fb2.fb.base.refs == 1 && cur2.fb.base.refs == 1);
     dev.unplugged = 0;
 
     /* 8. Finding #1: BAR1 revoke between begin and commit returns -ENODEV, preserves
@@ -1413,8 +1502,7 @@ int main(void) {
     assert(nv_crtc.hw_cursor_fb_id == 0);
     drm_framebuffer_put(crtc_st_f5.retired_cursor_fb);
     assert(cur_old.fb.base.refs == 1);
-    nv_rs_crtc_release_hw_fbs(&nv_crtc);
-    assert(fb_keep.fb.base.refs == 1);
+    assert(fb_keep.fb.base.refs == 2);
 
     /* A completed modeset copy survives loss of either CPU aperture. */
     struct test_fb_bundle modeset_pri, modeset_cur;
@@ -1441,10 +1529,42 @@ int main(void) {
     assert(kms.last_commit.primary_mem == &modeset_pri.staging_mem);
     assert(kms.last_commit.cursor_mem == &modeset_cur.staging_mem);
     assert(!mps.reserved_slot && !mcs.reserved_slot);
+    assert(mstate.retired_primary_fb == &fb_keep.fb.base);
+    nv_rs_fb_slot_unpin(mstate.retired_primary_slot);
+    drm_framebuffer_put(mstate.retired_primary_fb);
+
+    /* Primary-only and cursor-only flips must not recopy the revoked,
+     * still-pinned snapshot of the plane absent from the transaction. */
+    int before = kms.commit_calls;
+    struct nv_rs_crtc_state flip = { .base.active = true }, move = { .base.active = true };
+    nv_rs_drm_atomic_state_t pri = { .crtc_state = &flip.base, .new_primary = &ps_keep.base };
+    primary.state = &ps_keep.base;
+    assert(!nv_rs_plane_prepare_fb(&primary, primary.state));
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &pri);
+    assert(kms.commit_calls == before + 1 && !flip.staging_failed);
+    assert(kms.last_commit.primary_mem == &fb_keep.staging_mem);
+    assert(kms.last_commit.cursor_mem == &modeset_cur.staging_mem && modeset_cur.dmabuf.begin_cpu_calls == 1);
+    nv_rs_fb_slot_unpin(flip.retired_primary_slot);
+    drm_framebuffer_put(flip.retired_primary_fb);
+    nv_rs_fb_staging_revoke_bar1(&nv_crtc.hw_primary_staging_slot->revoker);
+    fb_keep.staging_mem.kmap_addr = NULL;
+    struct nv_rs_plane_state cs_move = { .base = { .fb = &cur_old.fb.base, .visible = true } };
+    nv_rs_drm_atomic_state_t cur = { .crtc_state = &move.base, .new_cursor = &cs_move.base };
+    cursor.state = &cs_move.base;
+    assert(!nv_rs_plane_prepare_fb(&cursor, cursor.state));
+    nv_rs_crtc_atomic_flush(&nv_crtc.base, &cur);
+    assert(kms.commit_calls == before + 2 && !move.staging_failed);
+    assert(kms.last_commit.primary_mem == &fb_keep.staging_mem && fb_keep.dmabuf.begin_cpu_calls == 1);
+    assert(kms.last_commit.cursor_mem == &cur_old.staging_mem);
+    nv_rs_fb_slot_unpin(move.retired_cursor_slot);
+    drm_framebuffer_put(move.retired_cursor_fb);
     nv_rs_crtc_release_hw_fbs(&nv_crtc);
+    nv_rs_plane_cleanup_fb(&primary, &ps_keep.base);
+    nv_rs_plane_cleanup_fb(&cursor, &cs_move.base);
     nv_rs_plane_cleanup_fb(&primary, &mps.base);
     nv_rs_plane_cleanup_fb(&cursor, &mcs.base);
 
+    check_small_cursor(&dev);
     check_clone_updates(&dev);
     check_retirement_retry(&dev);
 
@@ -1476,6 +1596,7 @@ class ImportedFramebufferTest(unittest.TestCase):
         callbacks = [definition(source, "struct nv_rs_prime_staging_slot {", "\n};"),
                      definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static inline bool nv_rs_fb_has_staging(", "\n}"),
+                     definition(source, "static inline u64 nv_rs_cursor_pitch(", "\n}"),
                      definition(source, "static inline bool nv_rs_cursor_staging_pitch_ok(", "\n}"),
                      definition(source, "static void nv_rs_fb_staging_revoke_bar1(", "\n}"),
                      definition(source, "static void nv_rs_fb_release_staging_slot(", "\n}"),
@@ -1504,6 +1625,7 @@ class ImportedFramebufferTest(unittest.TestCase):
                      definition(source, "struct nv_rs_prime_staging_slot {", "\n};"),
                      definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static inline bool nv_rs_fb_has_staging(", "\n}"),
+                     definition(source, "static inline u64 nv_rs_cursor_pitch(", "\n}"),
                      definition(source, "static inline bool nv_rs_cursor_staging_pitch_ok(", "\n}"),
                      definition(source, "static void nv_rs_fb_staging_revoke_bar1(", "\n}"),
                      definition(source, "static void nv_rs_fb_slot_pin(", "\n}"),
@@ -1511,6 +1633,7 @@ class ImportedFramebufferTest(unittest.TestCase):
                      definition(source, "static void nv_rs_fb_release_staging_slot(", "\n}"),
                      definition(source, "static void nv_rs_fb_release_staging(", "\n}"),
                      definition(source, "static bool nv_rs_fb_alloc_staging_slot(", "\n}"),
+                     definition(source, "static bool nv_rs_fb_setup_prime_staging(", "\n}"),
                      definition(source, "static int nv_rs_fb_ensure_spare_staging(", "\n}"),
                      definition(source, "#ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H\ntypedef struct iosys_map", "\n#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)")
                      .rsplit("\n#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)", 1)[0],
@@ -1520,8 +1643,10 @@ class ImportedFramebufferTest(unittest.TestCase):
                      definition(source, "static void nv_rs_crtc_release_hw_fbs(", "\n}"),
                      definition(source, "static void nv_rs_drm_release_all_hw_fbs(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_enable(", "\n}"),
+                     definition(source, "static void nv_rs_crtc_retire_hw_fbs(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_disable_kms(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_disable(", "\n}"),
+                     definition(source, "static bool nv_rs_can_reuse_staging(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_flush_kms(", "\n}"),
                      definition(source, "static void nv_rs_crtc_atomic_flush(", "\n}"),
                      definition(source, "static void nv_rs_crtc_prestage_modeset(", "\n}")]
@@ -1545,9 +1670,8 @@ class ImportedFramebufferTest(unittest.TestCase):
         self.assertLess(commit_tail.index("nv_rs_crtc_queue_retired_fb"),
                         commit_tail.index("nv_rs_crtc_retire_fbs"))
         retire = definition(source, "static bool nv_rs_crtc_retire_fbs(", "\n}")
-        self.assertLess(retire.index("list_splice_init(&nv_crtc->deferred_retired_fbs, &deferred);"),
-                        retire.index("wait_win_idle"))
-        self.assertLess(retire.index("wait_win_idle"), retire.index("nv_rs_release_retired_fbs"))
+        self.assertLess(retire.index("wait_win_idle"), retire.index("list_splice_init"))
+        self.assertLess(retire.index("nv_rs_kms_exit"), retire.index("nv_rs_release_retired_fbs"))
 
 
 if __name__ == "__main__":

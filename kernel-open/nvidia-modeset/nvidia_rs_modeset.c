@@ -5484,15 +5484,20 @@ static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
 	return nvdisp_poll_eq(ch_ctrl + 4U, target_put, 200U);
 }
 
+static void __iomem *nvdisp_win_armed_surface(struct nv_rs_kms_device *dev, void __iomem *win_ctrl)
+{
+	u32 iso0 = dev->caps.window_channel_class >= 0xc97eU ? NVDISP_WIN_SET_SURF_LO_ISO0 :
+							       NVDISP_WIN_SET_CTX_DMA_ISO0;
+
+	return win_ctrl + NVDISP_WIN_ARMED + iso0;
+}
+
 /* GET == PUT only says that the channel has read its methods; a non-tearing UPDATE takes effect at the next
  * frame. The window has let go of its surface when the armed surface is zero. At least 100 ms: two frames at 24 Hz.
  * stock divergence SD-53: stock asks RM, and forces a stuck channel idle. */
 static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void __iomem *win_ctrl)
 {
-	u32 iso0 = dev->caps.window_channel_class >= 0xc97eU ? NVDISP_WIN_SET_SURF_LO_ISO0 :
-							       NVDISP_WIN_SET_CTX_DMA_ISO0;
-
-	return nvdisp_poll_eq(win_ctrl + NVDISP_WIN_ARMED + iso0, 0U, 500U);
+	return nvdisp_poll_eq(nvdisp_win_armed_surface(dev, win_ctrl), 0U, 500U);
 }
 
 static bool kms_hw_window_usable(const struct nv_rs_kms_device *dev, u32 head)
@@ -10045,30 +10050,41 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 
 static bool kms_wait_win_idle(struct nv_rs_kms_device *dev, u32 head)
 {
-	void __iomem *win_ctrl;
-	u32 target_put, tries;
+	struct nv_rs_kms_head_state *hs;
+	u32 tries;
 
 	if (!dev || head >= dev->num_heads)
 		return false;
-	mutex_lock(&dev->commit_lock);
-	if (!dev->disp_bar0 || !dev->win_ready[head]) {
-		mutex_unlock(&dev->commit_lock);
-		return true;
-	}
-	win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
-	target_put = dev->win_put[head];
-	mutex_unlock(&dev->commit_lock);
-	if (!nvdisp_pb_wait_idle(win_ctrl, target_put))
-		return false;
-	/* Other heads can advance or wrap the shared Core PUT during the
-	 * window wait. Sample GET against the current PUT under the submit
-	 * lock, but let other heads submit between polls. */
+	hs = &dev->heads[head];
+	/* Same-head submissions can advance the window and other heads can
+	 * wrap Core. Compare both GETs with the current PUTs under the submit
+	 * lock, letting commits proceed between polls. */
 	for (tries = 0; tries < 200U; tries++) {
 		bool idle;
 
 		mutex_lock(&dev->commit_lock);
+		if (!dev->disp_bar0 || (!dev->win_ready[head] && hs->hw_win_off_unconfirmed)) {
+			/* A virtual head has no channels. Losing access to a live
+			 * channel cannot establish that its work has retired. */
+			idle = !dev->core_ch_ready && !dev->win_ready[head] &&
+			       !hs->hw_win_off_unconfirmed;
+			mutex_unlock(&dev->commit_lock);
+			return idle;
+		}
 		idle = !dev->core_ch_ready ||
 		       readl(dev->disp_bar0 + 4U) == dev->core_put;
+		if (idle && dev->win_ready[head]) {
+			void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+
+			idle = readl(win_ctrl + 4U) == dev->win_put[head];
+			/* GET can catch up before a window-off UPDATE latches.
+			 * A disable can also finish without room to send it. */
+			if (idle && (!hs->active || hs->hw_win_off_unconfirmed)) {
+				idle = readl(nvdisp_win_armed_surface(dev, win_ctrl)) == 0U;
+				if (idle)
+					hs->hw_win_off_unconfirmed = false;
+			}
+		}
 		mutex_unlock(&dev->commit_lock);
 		if (idle)
 			return true;

@@ -2670,7 +2670,7 @@ Existing entries keep their original numbers.
   fence. Each head can reserve replacements for its primary and cursor while the active copies stay pinned.
   A revoked CPU mapping can be replaced once its snapshot retires.
 - **Why** — a hybrid laptop's display GPU may lack a direct scanout path for the rendering GPU's dma-buf.
-- **Stock's likely reason** — avoiding a CPU copy may reduce latency and video memory use.
+- **Stock's likely reason (guess)** — avoiding a CPU copy may reduce latency and video memory use.
 - **Suspect it when** an external display stops updating after a cloned flip, resume or a staging allocation failure.
 - **Code** — `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_fb_setup_prime_staging`, `nv_rs_crtc_retire_fbs`).
 - **Status** — open.

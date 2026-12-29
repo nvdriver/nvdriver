@@ -2263,7 +2263,8 @@ def detach_window(source):
     return "\n".join((
         extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n"),
         *(extract_function(source, signature) for signature in (
-            "static bool nvdisp_poll_eq(", "static bool nvdisp_win_wait_off(",
+            "static bool nvdisp_poll_eq(", "static void __iomem *nvdisp_win_armed_surface(",
+            "static bool nvdisp_win_wait_off(",
             "static bool kms_hw_window_usable(", "static void kms_hw_push_window_off(",
             "static void kms_hw_kick_window_update(", "static void kms_hw_detach_window(")),
     ))
@@ -2513,51 +2514,87 @@ fn main() {{
             )
             self._run_probe(probe, "drm_atomic_check_31bit_pclk_limit", cwd=tmp)
 
-    def test_retirement_wait_tracks_shared_core_put(self):
+    def test_retirement_wait_tracks_live_channels_and_window_off(self):
         source = MODESET_SOURCE.read_text()
-        harness = r"""
+        registers = "".join(extract_block(source, "#define " + name + " ", "\n") for name in (
+            "NV_UDISP_CHANNEL_STRIDE", "NVDISP_WIN_ARMED", "NVDISP_WIN_SET_SURF_LO_ISO0",
+            "NVDISP_WIN_SET_CTX_DMA_ISO0",
+        ))
+        polling = "\n".join(extract_function(source, signature) for signature in (
+            "static void __iomem *nvdisp_win_armed_surface(", "static bool kms_wait_win_idle(",
+        ))
+        harness = registers + r"""
+#include <stddef.h>
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
 typedef uint32_t u32;
 #define __iomem
-#define NV_UDISP_CHANNEL_STRIDE 0x1000U
-static u32 regs[0x10008 / 4];
+static u32 regs[0x11000 / 4];
+struct nv_rs_kms_head_state { bool active, hw_win_off_unconfirmed; };
 struct nv_rs_kms_device {
     u32 num_heads, core_put, win_put[1];
     void *disp_bar0;
     bool core_ch_ready, win_ready[1], commit_lock;
+    struct nv_rs_kms_head_state heads[1];
+    struct { u32 window_channel_class; } caps;
 };
 static struct nv_rs_kms_device dev = {
-    .num_heads = 1, .core_put = 0xff0, .win_put = {32},
+    .num_heads = 1, .core_put = 0xff0, .win_put = {32}, .heads[0].active = true,
     .disp_bar0 = regs, .core_ch_ready = true, .win_ready = {true}
 };
 static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void mutex_unlock(bool *lock) { assert(*lock); *lock = false; }
 static u32 readl(const void *reg) {
-    assert(dev.commit_lock && reg == &regs[1]);
-    return regs[1];
+    assert(dev.commit_lock);
+    return *(const u32 *)reg;
 }
+static bool advance;
 static void usleep_range(int lo, int hi) {
     assert(!dev.commit_lock);
     (void)lo; (void)hi;
+    if (advance) {
+        advance = false;
+        dev.core_put = regs[1] = 16; /* Another head wrapped Core. */
+        dev.win_put[0] = regs[0x10004 / 4] = 64; /* A same-head flip passed PUT 32. */
+    }
 }
-static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {
-    assert(!dev.commit_lock && ctrl == &regs[0x10000 / 4] && put == 32);
-    dev.core_put = 16; /* Another head wrapped Core while this window drained. */
-    return regs[0x10004 / 4] == put;
-}
-""" + extract_function(source, "static bool kms_wait_win_idle(") + r"""
+""" + polling + r"""
 int main(void) {
-    regs[0x10004 / 4] = 32;
-    regs[1] = 16;
-    assert(kms_wait_win_idle(&dev, 0));
-    dev.core_put = regs[1] = 0xff0;
-    assert(!kms_wait_win_idle(&dev, 0)); /* GET on the previous lap */
+    regs[1] = dev.core_put;
+    advance = true;
+    assert(kms_wait_win_idle(&dev, 0) && !advance);
+    regs[1] = 0xff0;
+    assert(!kms_wait_win_idle(&dev, 0)); /* Core GET on the previous lap */
     dev.core_ch_ready = false;
     assert(kms_wait_win_idle(&dev, 0));
-    regs[0x10004 / 4] = 0;
+    regs[0x10004 / 4] = 32;
+    assert(!kms_wait_win_idle(&dev, 0)); /* Window GET caught only the old PUT. */
+    regs[0x10004 / 4] = 64;
+    for (int addr = 0; addr <= 1; addr++) {
+        dev.caps.window_channel_class = addr ? 0xc97eU : 0xc77eU;
+        u32 iso0 = addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0;
+        u32 *armed = &regs[(0x10000U + NVDISP_WIN_ARMED + iso0) / 4];
+        *armed = 1;
+        dev.heads[0].active = true;
+        assert(kms_wait_win_idle(&dev, 0));
+        dev.heads[0].hw_win_off_unconfirmed = true;
+        assert(!kms_wait_win_idle(&dev, 0));
+        *armed = 0;
+        assert(kms_wait_win_idle(&dev, 0) && !dev.heads[0].hw_win_off_unconfirmed);
+        *armed = 1;
+        dev.heads[0].active = false; /* No room to submit window-off at disable. */
+        assert(!kms_wait_win_idle(&dev, 0));
+        *armed = 0;
+        assert(kms_wait_win_idle(&dev, 0));
+    }
+    dev.heads[0].hw_win_off_unconfirmed = true;
+    dev.win_ready[0] = false;
     assert(!kms_wait_win_idle(&dev, 0));
+    dev.disp_bar0 = NULL;
+    assert(!kms_wait_win_idle(&dev, 0));
+    dev.heads[0].hw_win_off_unconfirmed = false;
+    assert(kms_wait_win_idle(&dev, 0)); /* Virtual head without hardware channels. */
     assert(!dev.commit_lock);
 }
 """
