@@ -9699,6 +9699,20 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         //    when no `OK` PBL is parsed.
         assert!(run_scan(node, &gp106_rom));
         assert!(!run_scan(node, &ri_inforom_rom));
+        // The locator admits the same record on GM107, but not on GM108 and GM204.
+        for (architecture, implementation, found) in
+            [(0x130, 6, true), (0x110, 7, true), (0x110, 8, false), (0x120, 4, false)]
+        {
+            let located = inforom::locate_pascal_ri_inforom(
+                architecture,
+                implementation,
+                probe_boot0,
+                pci,
+                false,
+            );
+            assert_eq!(matches!(located, inforom::PascalRiLocate::Found(_)), found);
+            assert_eq!(located == inforom::PascalRiLocate::Refused, !found);
+        }
 
         // 4. Bad PCI ROM image checksum fails closed.
         let mut bad_csum = gp106_rom.clone();
@@ -13711,6 +13725,8 @@ pub struct RmapiGpu {
     pub pci_class: u32,
     /// Bitmask of minor numbers still draining on the C side; skipped when assigning a minor.
     pub reserved_minors: u32,
+    /// The port above the GPU and the port above that one.
+    pub ports: [nv_rs_core::rmapi::gpu::PciePort; 2],
 }
 
 /// One buffer the C side writes to user memory after `nv_rs_rmapi_execute`.
@@ -14269,6 +14285,7 @@ fn rmapi_close_invalidates_fast_nonstall_snapshot_before_gsp_route_teardown() {
         boot0: 0x1720_00a1,
         pci_class: 0x0300_00,
         reserved_minors: 0,
+        ports: Default::default(),
     };
     assert_eq!(unsafe { nv_rs_rmapi_gpu_add(test_node.node, &gpu) }, 0);
     let node = unsafe { &mut *test_node.node };
@@ -14723,6 +14740,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             Ok(_) => {
                 node.gpus
                     .set_translating_iommu(gpu_id, (gpu.reserved & 2) != 0);
+                let multi_gpu_board = nv_rs_core::rmapi::gpu::is_multi_gpu_board(
+                    u32::from(gpu.device) << 16 | u32::from(gpu.vendor),
+                    u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),
+                );
+                let board_id = nv_rs_core::rmapi::gpu::board_id(gpu_id, multi_gpu_board, gpu.ports);
+                node.gpus.set_board_id(gpu_id, board_id);
                 // The retired pages of a GPU that was at this address before (stock divergence
                 // SD-111). An empty list needs no storage, so this cannot fail.
                 let _ = node.classes.memory.set_retired_pfns(gpu_id, &[]);
@@ -15112,6 +15135,7 @@ fn add_test_gpu_with_function(
         boot0,
         pci_class: 0x30000,
         reserved_minors: 0,
+        ports: Default::default(),
     };
     assert!(unsafe { nv_rs_rmapi_gpu_add(node, &gpu) } >= 0);
     u32::from(bus) << 8
@@ -15143,6 +15167,7 @@ fn nv_rs_rmapi_gpu_add_skips_reserved_minors_until_released() {
         boot0: 0x1400_00a1,
         pci_class: 0x30000,
         reserved_minors,
+        ports: Default::default(),
     };
     // SAFETY: `test_node.node` is initialized and owned by this test under the test engine lock.
     unsafe {
@@ -19191,6 +19216,7 @@ unsafe fn execute(
                             0x2080_a618
                                 | 0x2080_a619
                                 | 0x2080_a61a
+                                | 0x2080_a61c
                                 | 0x2080_a61d
                                 | 0x2080_a61f
                                 | 0x2080_e61d
