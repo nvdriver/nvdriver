@@ -19853,6 +19853,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i3
         }
         match (&mut *node).gpu_open(minor) {
             Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
                 if (&*node).gpus.any_ce_invalidated() {
                     ANY_CE_INVALIDATED = true;
                 }
