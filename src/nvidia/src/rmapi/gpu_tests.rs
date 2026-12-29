@@ -7453,11 +7453,10 @@ fn ctrl_ext_display_internal_controls_are_headless_not_supported() {
 }
 
 /// 0x20800a45 reaches `ctrl_ext` only from nvdriver's in-kernel callers (user callers are refused before, as stock:
-/// `server_tests::pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock`). The answer is `_nv058104rm`'s
-/// on GV100, whose Perf object has no Virtual P-state 1.0 container (`perf+0x1ff8 == 0`): INVALID_STATE (stock
-/// divergence SD-246).
+/// `server_tests::pfm_dependency_check_is_refused_to_callers_outside_rm_as_stock`), and only on a GPU whose
+/// `GpuFacts::vbios_has_vpstates` is not known: INVALID_STATE (stock divergence SD-246).
 #[test]
-fn ctrl_ext_pfm_dependency_check_is_the_gv100_invalid_state() {
+fn ctrl_ext_pfm_dependency_check_is_invalid_state_without_the_vbios_fact() {
     use super::ctrl_ext;
     assert_eq!(
         ctrl_ext::dispatch(ctrl_ext::CMD_INTERNAL_PERF_CHECK_1FF8, &mut []),
@@ -19657,7 +19656,9 @@ impl Gp100Subdevice {
         request[0..4].copy_from_slice(&self.client.to_le_bytes());
         request[4..8].copy_from_slice(&object.to_le_bytes());
         request[8..12].copy_from_slice(&cmd.to_le_bytes());
-        request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        // No parameters, no pointer: stock refuses one without the other.
+        let address = if params.is_empty() { 0u64 } else { 0x1000 };
+        request[16..24].copy_from_slice(&address.to_le_bytes());
         request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
         let call = Call {
             caller: self.who,
@@ -19970,6 +19971,33 @@ fn no_repair_is_pending_on_maxwell_pascal_and_volta() {
     let mut gsp = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
     gsp.facts().props.inforom_valid = true;
     assert_eq!(ask(&mut gsp, 2), refused);
+}
+
+/// `0x20800a45` (`_nv058104rm`) for an in-kernel caller: OK when the VBIOS gives Perf a virtual P-state, else
+/// NOT_SUPPORTED. The fixed INVALID_STATE stays while that is not known (stock divergence SD-246). The statuses
+/// are those of the stock handler run under Unicorn on a filled and on an empty container [E].
+#[test]
+fn pfm_dependency_check_follows_the_vbios_vpstates() {
+    let kernel = Caller {
+        owner: super::server::KERNEL_MODESET_OWNER,
+        ..caller(0, true, 1)
+    };
+    for (boot0, pci) in [(0x1340_00a1, 0x1bb3_10de), (0x1400_00a1, 0x1db5_10de)] {
+        for (present, want) in [
+            (Some(true), status::OK),
+            (Some(false), status::NOT_SUPPORTED),
+            (None, status::INVALID_STATE),
+        ] {
+            let mut sub = Gp100Subdevice::with_caller(boot0, pci, Gp100Subdevice::GPU_ID, kernel);
+            sub.facts().vbios_has_vpstates = present;
+            let cmd = super::ctrl_ext::CMD_INTERNAL_PERF_CHECK_1FF8;
+            assert_eq!(
+                sub.control(cmd, &mut std::vec![]),
+                want.0,
+                "{boot0:#x} {present:?}"
+            );
+        }
+    }
 }
 
 /// `0x2080880a` (`_nv057392rm`) copies the 624-byte VBIOS load record the GPU keeps; without one the

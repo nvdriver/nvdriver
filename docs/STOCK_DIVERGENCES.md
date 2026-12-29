@@ -4750,31 +4750,39 @@ Existing entries keep their original numbers.
   `gsp_route::validate`.
 - **Status:** open.
 
-### SD-246: a kernel caller gets an answer to the INTERNAL control `0x20800a45`, and the GV100 one on every pre-GSP chip
+### SD-246: a kernel caller gets an answer to the INTERNAL control `0x20800a45`, and a fixed one on Maxwell
 - **Stock:** NV2080_CTRL_CMD_INTERNAL_PERF_PFM_REQ_HNDLR_DEPENDENCY_CHECK (no parameters) has flags 0xc0,
   ROUTE_TO_PHYSICAL | INTERNAL (`g_subdevice_nvoc.c`, 580.178.04 and 620.85.02). Every caller outside RM, kernel
   modules included, gets `INVALID_ARGUMENT` for parameters (`_rmapiRmControl`), else `NOT_SUPPORTED`
   (`serverControl_ValidateCookie`; `_nv056312rm` +0x65 in the closed 580 `nv-kernel.o`). Its one caller is RM's own
   platform request handler (`platform_request_handler.c`, when the ACPI GPS `_DSM` is there), which sends it to GSP-RM
   on Turing and later. On Maxwell to Volta the physical handler `_nv058104rm` runs in the same module:
-  `INVALID_STATE` without the Perf object (`gpu+0x2068`), the Pmgr object (`gpu+0x22e8`), Perf's Virtual P-state 1.0
-  container (`perf+0x1ff8`, built by `_nv051079rm` from the VBIOS table) or `pmgr+0x2d8`; `NOT_SUPPORTED` when the
-  container is empty (byte 0 clear or u16 `+0x1a == 0xffff`); else `OK`.
+  `INVALID_STATE` without the Perf object (`gpu+0x2068`), the Pmgr object (`gpu+0x22e8`), Perf's Virtual P-state
+  container (`perf+0x1ff8`) or `pmgr+0x2d8`; `NOT_SUPPORTED` when the container is empty (byte 0 clear or u16
+  `+0x1a == 0xffff`); else `OK`. Both objects exist on every one of these chips: `pmgr+0x2d8` is a 0x188-byte child
+  that Pmgr's construct method `_nv051507rm` creates without a condition (`_nv015172rm`, `_nv006707rm`), and
+  `_nv051069rm` allocates the container before it looks for a table (`_nv051079rm` on Maxwell, `perf+0x357` set;
+  `_nv051081rm` on Pascal and GV100). So a working GPU never gets `INVALID_STATE`. On Pascal and GV100 the container
+  has an entry when the VBIOS Virtual P-state table is version `0x20` or `0x21` with a row whose P-state byte is in
+  `1..=0x0f` (`_nv000271rm`, `_nv013055rm`, `_nv013054rm`).
 - **nvdriver:** user callers get stock's answer (`ControlMethod::caller_check`, `gsp_route::validate`). nvdriver's
-  in-kernel callers pass the INTERNAL check. Without GSP-RM they get `INVALID_STATE` on every chip, GV100's answer
-  (no Virtual P-state 1.0 container). With GSP-RM the control goes to GSP-RM.
-- **Why:** nvdriver's own kernel code stands where RM's own calls stand. The handler is not modelled for other
-  pre-GSP chips: it needs to know whether the VBIOS gave Perf a non-empty Virtual P-state 1.0 table (a GM107 such as
-  the GTX 750 Ti has one, `reports/vpstate10-rea/`) and what `pmgr+0x2d8` is and when stock sets it, which no REA
-  here has resolved. Nothing in nvdriver sends the control.
+  in-kernel callers pass the INTERNAL check. On Pascal and GV100 they get the physical handler's answer, `OK` or
+  `NOT_SUPPORTED`, from the VBIOS table (`GpuFacts::vbios_has_vpstates`). On Maxwell, and when the table could not be
+  read, they get `INVALID_STATE`. With GSP-RM the control goes to GSP-RM.
+- **Why:** nvdriver's own kernel code stands where RM's own calls stand. Maxwell's `_nv051079rm` reads table 1.0 only
+  when bit 7 of byte 6 of the P-state table is set (`_nv000278rm`) and Perf counts more than one clock domain
+  (`perf+0x1bb8`, `_nv050980rm`); that count comes from clock objects that are not modelled. Two conditions of the
+  Pascal and GV100 path are not checked either: the P-state group must hold 1 to 10 P-states, and `gpu+0x2120` must
+  not select the other builder of the container (byte `+0x7cc`, `_nv061010rm`). Nothing in nvdriver sends the control.
 - **Stock's likely reason:** INTERNAL controls are the protocol between CPU-RM and the physical RM, not an API.
-- **Suspect it when:** a kernel module gets `0x40` (Maxwell, Pascal) or a GSP-RM answer (Turing and later) where stock
-  gives `0x56`. No client of the stock driver sends this control (`nvidia-modeset` does not name it, and the command
+- **Suspect it when:** a kernel module gets `0x40` (Maxwell), `OK` (Pascal, GV100) or a GSP-RM answer (Turing and
+  later) where stock gives `0x56`. No client of the stock driver sends this control (`nvidia-modeset` does not name it, and the command
   number is not in the 580.178.04 userspace libraries and tools).
-- **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_INTERNAL_PERF_CHECK_1FF8`, `dispatch`), comments
-  `stock divergence SD-246`; the kernel-caller pass is `ControlMethod::caller_check` (`control_access.rs`) and
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_prom_has_vpstates`), `src/nvidia/src/rmapi/gpu.rs`
+  (`GpuFacts::vbios_has_vpstates`), `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_INTERNAL_PERF_CHECK_1FF8`, `dispatch`),
+  comments `stock divergence SD-246`; the kernel-caller pass is `ControlMethod::caller_check` (`control_access.rs`) and
   `gsp_route::validate`.
-- **Status:** open.
+- **Status:** open for Maxwell and for the kernel-caller pass.
 
 ### SD-127: R620 userspace on 580 GSP-RM is told the 620 ZBC depth table size, not the firmware's own
 - **Stock:** 620.85.02 CPU-RM forwards `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (`0x9096_0106`, ROUTE_TO_PHYSICAL)

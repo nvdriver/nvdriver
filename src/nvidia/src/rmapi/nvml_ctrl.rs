@@ -7909,6 +7909,87 @@ pub fn read_prom_perf_points(chip: [u32; 2], prom: impl FnMut(u64) -> Option<u32
     status.finish(points)
 }
 
+/// Whether stock 580.178.04 fills Perf's Virtual P-state container (`perf+0x1ff8`) from this VBIOS on
+/// Pascal and GV100: the only thing that decides `0x20800a45` (`_nv058104rm`) there [A].
+///
+/// `_nv051081rm` allocates the container on these chips and leaves it empty when the table is missing or
+/// refused. `_nv000271rm` picks the parser by version: `0x20` (`_nv013055rm`, header of 11 bytes or more)
+/// or `0x21` (`_nv013054rm`, 23 or more). Both skip a row whose P-state byte is not in `1..=0x0f` and add
+/// any other row once its clock entries are read. One added row makes the container non-empty.
+///
+/// `arch` is `[architecture, implementation]`. `None` for another architecture (Maxwell's table 1.0 has a
+/// further condition on the clock domains, stock divergence SD-246), a failed read, a VBIOS without a
+/// P-state table, rows without clock entries, or a table that leaves the PROM.
+#[inline(never)]
+pub fn read_prom_has_vpstates(
+    arch: [u32; 2],
+    prom: impl FnMut(u64) -> Option<u32>,
+) -> Option<bool> {
+    if !matches!(arch[0], 0x130 | 0x140) {
+        return None;
+    }
+    let mut status = PromReadStatus::default();
+    let mut rd32 = status.reader(prom);
+    let present = prom_has_vpstates(&mut rd32);
+    drop(rd32);
+    status.finish(present)
+}
+
+fn prom_has_vpstates(rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+    let tables = prom_perf_tables(rd32, 0x3c)?;
+    if tables.perf_table_raw == 0 {
+        return None;
+    }
+    if tables.vpstate_raw == 0 {
+        return Some(false);
+    }
+    let at = adjust_prom_ptr(
+        tables.vpstate_raw,
+        tables.image0_end,
+        tables.expansion_delta,
+    )?;
+    if at > PROM_BYTES - 6 {
+        return None;
+    }
+    let [version, header, base, rows, clock_bytes, clocks] =
+        [0, 1, 2, 3, 4, 5].map(|i| u32::from(prom_u8(rd32, at + i)));
+    let valid_header = match version {
+        0x20 => crate::gpu::gv100_pmu_tables::vpstate_header_is_valid(
+            version as u8,
+            header as usize,
+            base as usize,
+            clock_bytes as usize,
+        ),
+        0x21 => header >= 0x17 && base != 0 && clock_bytes >= 4,
+        _ => false,
+    };
+    if !valid_header || rows == 0 {
+        return Some(false);
+    }
+    if clocks == 0 {
+        return None;
+    }
+    // Every operand is one byte, so none of these sums can overflow.
+    let stride = base + clock_bytes * clocks;
+    for row in 0..rows {
+        let entry = at + header + row * stride;
+        if entry >= PROM_BYTES {
+            return None;
+        }
+        if (1..=0x0f).contains(&prom_u8(rd32, entry)) {
+            let last_clock = entry + base + clock_bytes * (clocks - 1);
+            if last_clock > PROM_BYTES - 4 {
+                return None;
+            }
+            for clock in 0..clocks {
+                prom_u32(rd32, entry + base + clock_bytes * clock);
+            }
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// `0x2080a0a4` without a virtual P-state for "Max Customer Boost": byte 0x3f, its entry number, is
 /// `0xff`. NVML then shows N/A.
 pub fn perf_vpstates_info_no_customer_boost(
@@ -12615,6 +12696,87 @@ mod tests {
         assert_eq!(read(&header, GM107), None);
         assert_eq!(read(&VPSTATE_V10_HEADER, [0x110, 8]), None);
         assert_eq!(read_prom_no_customer_boost(GM107, |_| None), None);
+    }
+
+    /// Which Virtual P-state Tables fill Perf's container on Pascal and GV100. Every `Some` of a row with a
+    /// table is the outcome of stock's own parser (`_nv013055rm` for `0x20`, `_nv013054rm` for `0x21`), run
+    /// under Unicorn on the same table: whether it calls the container's insert [E].
+    #[test]
+    fn vpstate_presence_follows_the_stock_parsers() {
+        const GP104: [u32; 2] = [0x130, 4];
+        // A P-state table at 0x400 and the table under test at 0x440.
+        let image = |table: &[u8]| {
+            let mut prom = prom_with_pstate40(0x50, 4, &[(0x0f, 0x0438)]);
+            prom[0x338..0x33c].copy_from_slice(&0x0440u32.to_le_bytes());
+            prom[0x440..0x440 + table.len()].copy_from_slice(table);
+            prom
+        };
+        // Two 4-byte clocks a row.
+        let table = |version: u8, header: u8, pstates: &[u8]| {
+            let mut bytes = std::vec![version, header, 1, pstates.len() as u8, 4, 2];
+            bytes.resize(usize::from(header), 0);
+            for &pstate in pstates {
+                bytes.extend([pstate, 0x10, 0x27, 0, 0, 0x10, 0x27, 0, 0]);
+            }
+            bytes
+        };
+        let read = |prom: &[u8], arch| {
+            let mut rd = prom_reader(prom);
+            read_prom_has_vpstates(arch, |at| Some(rd(at)))
+        };
+        for (version, header, pstates, want) in [
+            (0x20, 11, &[0x0f][..], true),
+            (0x20, 10, &[0x0f], false),
+            (0x20, 12, &[0, 0x10, 0xff], false),
+            (0x20, 12, &[0, 0xff, 1], true),
+            (0x20, 12, &[], false),
+            (0x20, 0x16, &[8], true),
+            (0x20, 0x18, &[8], true),
+            (0x21, 0x16, &[0x0f], false),
+            (0x21, 0x17, &[0x0f], true),
+            (0x21, 0x17, &[0, 0x10], false),
+            (0x21, 0x18, &[0xff, 8], true),
+            // `_nv000271rm` hands no other version to a parser [A].
+            (0x10, 0x17, &[0x0f], false),
+            (0x40, 0x17, &[0x0f], false),
+        ] {
+            let prom = image(&table(version, header, pstates));
+            let name = (version, header, pstates);
+            assert_eq!(read(&prom, GP104), Some(want), "{name:x?}");
+            assert_eq!(read(&prom, [0x140, 0]), Some(want), "{name:x?}");
+            for arch in [[0x110, 7], [0x120, 4], [0x160, 2]] {
+                assert_eq!(read(&prom, arch), None, "{name:x?} {arch:x?}");
+            }
+        }
+        let good = table(0x20, 12, &[0x0f]);
+        let mut no_base = good.clone();
+        no_base[2] = 0;
+        assert_eq!(read(&image(&no_base), GP104), Some(false));
+        for size in 0..4 {
+            let mut short = good.clone();
+            short[4] = size;
+            assert_eq!(read(&image(&short), GP104), Some(false), "{size}");
+        }
+        let mut no_clocks = good.clone();
+        no_clocks[5] = 0;
+        assert_eq!(read(&image(&no_clocks), GP104), None);
+        // No table: stock's `_nv060072rm` finds no pointer.
+        let mut prom = image(&good);
+        prom[0x338..0x33c].fill(0);
+        assert_eq!(read(&prom, GP104), Some(false));
+        // No P-state table, no VBIOS, and any one failed read: not known.
+        let mut prom = image(&good);
+        prom[0x300..0x304].fill(0);
+        assert_eq!(read(&prom, GP104), None);
+        assert_eq!(read(&[0; 0x600], GP104), None);
+        let prom = image(&good);
+        // Row metadata at 0x44c, then clock words spanning 0x44d..0x455.
+        for at in [0x1b0, 0x338, 0x440, 0x44c, 0x450, 0x454] {
+            let mut rd = prom_reader(&prom);
+            let answer =
+                read_prom_has_vpstates(GP104, |addr| (addr != PROM_BASE + at).then(|| rd(addr)));
+            assert_eq!(answer, None, "{at:#x}");
+        }
     }
 
     /// `0x2080a080` `+0x0c` and `0x20808542` of a GTX 750 Ti: 0x0f and 0x68 in the recording of
