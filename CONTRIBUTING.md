@@ -156,7 +156,11 @@ GitHub may hold the first workflow run of a first-time contributor until a maint
 
 ## Run the gate locally
 
-The `Build gate` workflow runs these; run them before you push (Python 3.10 or newer):
+The `Build gate` workflow runs these; run them before you push. The offline
+Python suite supports Python 3.10, but on that version it skips tests that
+launch the VBIOS corpus parsers: their process-group support requires
+Python 3.11 or newer.
+Use Python 3.12 to match CI.
 
 `make check` also needs the host assembler and ELF tools from `binutils`:
 the kernel-module checker fixtures invoke tools such as `as` and `objdump`
