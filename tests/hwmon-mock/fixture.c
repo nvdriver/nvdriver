@@ -78,10 +78,13 @@ int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out)
 
 static u32 mock_last_power_limit_mw;
 static int mock_power_limit_rc;
+static u8 mock_power_limit_ambiguous;
 static u32 mock_power_limit_confirmed_mw;
-int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw)
+int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw, u8 *out_ambiguous)
 {
     mock_last_power_limit_mw = limit_mw;
+    if (out_ambiguous)
+        *out_ambiguous = mock_power_limit_ambiguous;
     if (mock_power_limit_rc == 0 && mock_power_limit_confirmed_mw != 0)
         nv_rs_hwmon_set_limits(gpu_id, mock_power_limit_confirmed_mw, 0, 0);
     return mock_power_limit_rc;
@@ -99,11 +102,13 @@ int nv_rs_ga10x_llm_health(u32 gpu_id, struct nv_rs_llm_health *out)
 
 static struct nv_rs_deep_telemetry mock_deep_telemetry;
 static int mock_deep_telemetry_rc = -ENODEV;
+static int mock_deep_calls;
 int nv_rs_ga10x_deep_telemetry(u32 gpu_id, u32 query_mask,
                                struct nv_rs_deep_telemetry *out)
 {
     (void)gpu_id;
     (void)query_mask;
+    mock_deep_calls++;
     if (mock_deep_telemetry_rc == 0 && out)
         *out = mock_deep_telemetry;
     return mock_deep_telemetry_rc;
@@ -1962,9 +1967,34 @@ static void test_power_cap_write_and_llm_health(void)
               val == 290000000L,
           "power1_cap read reflects firmware-confirmed arbitrated limit");
     mock_power_limit_confirmed_mw = 0;
+    mock_power_limit_ambiguous = 0;
     CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 295000000L) == 0 &&
               nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == -ENODATA,
           "missing readback invalidates the previously confirmed cap");
+
+    /* Definitive rejection restores the previous confirmed cap; ambiguous timeout/transport
+     * failure leaves power1_cap unavailable until confirmed readback. */
+    mock_power_limit_confirmed_mw = 250000;
+    mock_power_limit_rc = 0;
+    mock_power_limit_ambiguous = 0;
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 250000000L) == 0 &&
+              nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == 0 &&
+              val == 250000000L,
+          "establish 250 W confirmed cap before error cases");
+    mock_power_limit_confirmed_mw = 0;
+    mock_power_limit_rc = -EINVAL;
+    mock_power_limit_ambiguous = 0;
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 240000000L) == -EINVAL &&
+              nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == 0 &&
+              val == 250000000L,
+          "definitive SET rejection restores previous confirmed cap");
+    mock_power_limit_rc = -110; /* -ETIMEDOUT */
+    mock_power_limit_ambiguous = 1;
+    CHECK(nv_rs_hwmon_write(&mock_dev, hwmon_power, hwmon_power_cap, 0, 240000000L) == -110 &&
+              nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == -ENODATA,
+          "ambiguous SET failure leaves cap unavailable instead of restoring obsolete value");
+    mock_power_limit_rc = 0;
+    mock_power_limit_ambiguous = 0;
 
     /* LLM health introspection attributes return -ENODATA when unavailable, live data when ready. */
     mock_llm_health_rc = -ENODEV;
@@ -2054,6 +2084,7 @@ static void test_power_cap_write_and_llm_health(void)
     mock_deep_telemetry.valid_mask = NV_RS_DEEP_VALID_RAILS | NV_RS_DEEP_VALID_EXT12V;
     mock_deep_telemetry.ext12v_mv = 11742;
     mock_deep_telemetry_rc = 0;
+    mock_deep_calls = 0;
     CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
               strstr(buf, "ext12v_mv=11742") != NULL &&
               strstr(buf, "total_mw=") == NULL &&
@@ -2061,17 +2092,37 @@ static void test_power_cap_write_and_llm_health(void)
               strstr(buf, "dv_mv=") == NULL &&
               strstr(buf, "inst_mw=") == NULL,
           "power_rails omits unmeasured rails, dv_mv, and inst_mw");
+    /* Repeated same-jiffy read must reuse cached deep telemetry without a new RPC. */
+    CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
+              mock_deep_calls == 1,
+          "same-jiffy power_rails read hits deep telemetry cache");
+    mock_jiffies += 1000;
     mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_INST_PWR;
     mock_deep_telemetry.pex12v_ma = 240;
     CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
               strstr(buf, "pex12v_ma=240") && !strstr(buf, "dv_mv="),
           "current alone cannot establish a voltage delta");
+    mock_jiffies += 1000;
     mock_deep_telemetry.pex12v_mv = 11896;
     mock_deep_telemetry.inst_power_mw = 210000;
     CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) > 0 &&
               strstr(buf, "dv_mv=154") != NULL &&
               strstr(buf, "inst_mw=210000") != NULL,
           "power_rails prints dv_mv and inst_mw when both are valid");
+
+    /* Passive mode (hwmon_poll_ms=0) must never issue live deep-telemetry RPCs. */
+    {
+        unsigned int saved_poll_ms = hwmon_poll_ms;
+        int calls_before = mock_deep_calls;
+        hwmon_poll_ms = 0;
+        mock_jiffies += 1000;
+        CHECK(power_rails_show(&mock_dev, &dev_attr_power_rails, buf) == -ENODATA &&
+                  thermals_show(&mock_dev, &dev_attr_thermals, buf) == -ENODATA &&
+                  fan_pwm_pct_show(&mock_dev, &dev_attr_fan_pwm_pct, buf) == -ENODATA &&
+                  mock_deep_calls == calls_before,
+              "hwmon_poll_ms=0 issues zero live deep-telemetry RPCs");
+        hwmon_poll_ms = saved_poll_ms;
+    }
 
     /* Deep thermals: omit mem_mc/mem_max_mc when memory thermal policy is absent. */
     memset(&mock_deep_telemetry, 0, sizeof(mock_deep_telemetry));
@@ -2094,6 +2145,7 @@ static void test_power_cap_write_and_llm_health(void)
     CHECK(fan_pwm_pct_show(&mock_dev, &dev_attr_fan_pwm_pct, buf) > 0 &&
               strcmp(buf, "42\n") == 0,
           "fan_pwm_pct omits absent second fan");
+    mock_jiffies += 1000;
     mock_deep_telemetry.valid_mask |= NV_RS_DEEP_VALID_FAN1_PWM;
     CHECK(fan_pwm_pct_show(&mock_dev, &dev_attr_fan_pwm_pct, buf) > 0 &&
               strcmp(buf, "42 0\n") == 0,

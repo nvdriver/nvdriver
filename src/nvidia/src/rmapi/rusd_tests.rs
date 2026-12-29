@@ -1219,7 +1219,10 @@ fn read_r620_telemetry_decodes_cl00de_offsets_and_rejects_unwritten() {
     p.0[96 / 8] = u64::from(u32::MAX) << 32;
     let got = read_r620_telemetry(&p);
     assert_eq!(got.pcie_gen, Some(1));
-    assert_eq!((got.gpc_mhz, got.mem_mhz, got.video_mhz), (None, None, None));
+    assert_eq!(
+        (got.gpc_mhz, got.mem_mhz, got.video_mhz),
+        (None, None, None)
+    );
 
     // Actual fatal counter (data[7], upper 32 bits of word at +32) is reported on its own.
     p.0[2568 / 8] = (3u64 << 32) | 1u64;

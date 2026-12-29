@@ -622,16 +622,26 @@ pub extern "C" fn nv_rs_gsp_cuda_p2_toggle_ok() -> i32 {
 }
 
 /// Sets live GPU TGP power limit in milliwatts (`0x2080_e61e`) on an active GA10x+ GPU.
+/// Writes `1` to `out_ambiguous` when the outcome is uncertain (timeout or post-publication
+/// transport failure) so callers do not restore an obsolete cached cap.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_set_power_limit_mw(gpu_id: u32, limit_mw: u32) -> i32 {
+pub extern "C" fn nv_rs_ga10x_set_power_limit_mw(
+    gpu_id: u32,
+    limit_mw: u32,
+    out_ambiguous: *mut u8,
+) -> i32 {
+    if !out_ambiguous.is_null() {
+        // SAFETY: Caller passes a valid writable u8 pointer (or NULL).
+        unsafe { *out_ambiguous = 0 };
+    }
     #[cfg(not(nv_rs_edu_guest))]
     {
-        ga10x::set_power_limit_mw(gpu_id, limit_mw)
+        ga10x::set_power_limit_mw(gpu_id, limit_mw, out_ambiguous)
     }
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = (gpu_id, limit_mw);
+        let _ = (gpu_id, limit_mw, out_ambiguous);
         -19
     }
 }

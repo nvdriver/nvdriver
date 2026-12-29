@@ -61,6 +61,10 @@ typedef int8_t s8;
 typedef int16_t s16;
 typedef int32_t s32;
 typedef int64_t s64;
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+typedef int32_t __s32;
+typedef int64_t __s64;
 typedef uint64_t dma_addr_t;
 typedef uint64_t phys_addr_t;
 typedef uint64_t resource_size_t;
@@ -106,6 +110,7 @@ static inline bool IS_ERR(const void *ptr) {
 
 int scnprintf(char *buf, size_t size, const char *fmt, ...);
 int kstrtouint(const char *s, unsigned int base, unsigned int *res);
+int kstrtobool(const char *s, bool *res);
 #endif
 """
 
@@ -385,8 +390,11 @@ MOCK_MODULEPARAM_H = """\
 #define _MOCK_LINUX_MODULEPARAM_H
 #include <linux/types.h>
 
+#define KERNEL_PARAM_OPS_FL_NOARG (1 << 0)
+
 struct kernel_param;
 struct kernel_param_ops {
+    unsigned int flags;
     int (*set)(const char *val, const struct kernel_param *kp);
     int (*get)(char *buffer, const struct kernel_param *kp);
 };
@@ -407,6 +415,7 @@ int param_set_int(const char *val, const struct kernel_param *kp);
 int param_get_int(char *buffer, const struct kernel_param *kp);
 int param_set_uint(const char *val, const struct kernel_param *kp);
 int param_get_uint(char *buffer, const struct kernel_param *kp);
+int param_get_bool(char *buffer, const struct kernel_param *kp);
 int param_set_copystring(const char *val, const struct kernel_param *kp);
 int param_get_string(char *buffer, const struct kernel_param *kp);
 
@@ -622,6 +631,8 @@ extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_max_map(void);
 extern void *mock_cb_arg_gpc_clk_max_map(void);
 extern const struct kernel_param_ops *mock_cb_ops_laptop_tgp_target_mw(void);
 extern void *mock_cb_arg_laptop_tgp_target_mw(void);
+extern const struct kernel_param_ops *mock_cb_ops_disable_cuda_p2(void);
+extern void *mock_cb_arg_disable_cuda_p2(void);
 
 struct nv_rs_pci {
     struct device *dev;
@@ -671,6 +682,9 @@ static struct {
     bool gsp_clk_sync_ok;
     u32 laptop_tgp_sync_res;
     int rmapi_lock_depth;
+    bool rmapi_trylock_fail;
+    int cuda_p2_toggle_ret;
+    int cuda_p2_toggle_calls;
 
     /* Owner / Rust bridge mocks */
     size_t gpu_state_size;
@@ -957,6 +971,38 @@ int kstrtouint(const char *s, unsigned int base, unsigned int *res) {
     return 0;
 }
 
+int kstrtobool(const char *s, bool *res) {
+    if (!s || !res)
+        return -EINVAL;
+    switch (s[0]) {
+    case 'y':
+    case 'Y':
+    case '1':
+        *res = true;
+        return 0;
+    case 'n':
+    case 'N':
+    case '0':
+        *res = false;
+        return 0;
+    case 'o':
+    case 'O':
+        if (s[1] == 'n' || s[1] == 'N') {
+            *res = true;
+            return 0;
+        }
+        if ((s[1] == 'f' || s[1] == 'F') && (s[2] == 'f' || s[2] == 'F')) {
+            *res = false;
+            return 0;
+        }
+        return -EINVAL;
+    default:
+        return -EINVAL;
+    }
+}
+int param_get_bool(char *buffer, const struct kernel_param *kp) {
+    return sprintf(buffer, "%c\n", *(bool *)kp->arg ? 'Y' : 'N');
+}
 int param_set_int(const char *val, const struct kernel_param *kp) {
     char *end = NULL;
     long v = strtol(val, &end, 0);
@@ -1091,7 +1137,17 @@ void crypto_free_shash(struct crypto_shash *tfm) { (void)tfm; }
 /* Driver subsystem mocks */
 bool nv_rs_clock_store_process_context(void) { return M.process_ctx; }
 void nv_rs_rmapi_node_lock(void) { M.rmapi_lock_depth++; }
+int nv_rs_rmapi_node_trylock(void) {
+    if (M.rmapi_trylock_fail)
+        return 0;
+    M.rmapi_lock_depth++;
+    return 1;
+}
 void nv_rs_rmapi_node_unlock(void) { assert(M.rmapi_lock_depth > 0); M.rmapi_lock_depth--; }
+int nv_rs_gsp_cuda_p2_toggle_ok(void) {
+    M.cuda_p2_toggle_calls++;
+    return M.cuda_p2_toggle_ret;
+}
 bool nv_rs_ga10x_sync_clock_overrides(void) { return M.gsp_clk_sync_ok; }
 u32 nv_rs_ga10x_sync_laptop_tgp_overrides(void) { return M.laptop_tgp_sync_res; }
 
@@ -1148,6 +1204,13 @@ int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci, void (*fn)(void
 bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.pm_is_suspended; }
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.pm_is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.pm_has_resume_failed; }
+int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
+u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
+u64 nv_rs_rmapi_pm_bar1_gen(u32 gpu_id) { (void)gpu_id; return 0; }
+bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen) { (void)gpu_id; (void)expected_pm_gen; return true; }
+u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id) { (void)gpu_id; return 0; }
+void nv_rs_rmapi_restore_runtime_bar1_seq(u32 gpu_id, u64 expected_seq) { (void)gpu_id; (void)expected_seq; }
 bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) {
     (void)gpu_id;
     M.retry_dma_leases_calls++;
@@ -1629,9 +1692,51 @@ static void test_runtime_kthread_and_requests(void)
     nv_rs_gpu_owner_queue_destroy();
 }
 
+static void test_disable_cuda_p2_callback(void)
+{
+    struct kernel_param kp;
+    char buf[32];
+
+    reset_mock();
+    kp.ops = mock_cb_ops_disable_cuda_p2();
+    kp.arg = mock_cb_arg_disable_cuda_p2();
+    assert((kp.ops->flags & KERNEL_PARAM_OPS_FL_NOARG) != 0);
+
+    /* Start disabled, verify invalid value rejected without touching lock or guard. */
+    assert(kp.ops->set("0", &kp) == 0);
+    assert(nv_rs_disable_cuda_p2() == false);
+    assert(kp.ops->set("bogus", &kp) == -EINVAL);
+    assert(M.cuda_p2_toggle_calls == 0);
+
+    /* Busy RM API lock returns -EBUSY. */
+    M.rmapi_trylock_fail = true;
+    assert(kp.ops->set("1", &kp) == -EBUSY);
+    assert(nv_rs_disable_cuda_p2() == false);
+    M.rmapi_trylock_fail = false;
+
+    /* Refused toggle preserves current value. */
+    M.cuda_p2_toggle_ret = -EBUSY;
+    assert(kp.ops->set("1", &kp) == -EBUSY);
+    assert(M.cuda_p2_toggle_calls == 1);
+    assert(nv_rs_disable_cuda_p2() == false);
+
+    /* Bare-Boolean NULL argument enables when guard permits. */
+    M.cuda_p2_toggle_ret = 0;
+    assert(kp.ops->set(NULL, &kp) == 0);
+    assert(M.cuda_p2_toggle_calls == 2);
+    assert(nv_rs_disable_cuda_p2() == true);
+    assert(kp.ops->get(buf, &kp) > 0 && strcmp(buf, "Y\n") == 0);
+
+    /* Reset back to disabled cleanly. */
+    assert(kp.ops->set("0", &kp) == 0);
+    assert(nv_rs_disable_cuda_p2() == false);
+    assert(M.rmapi_lock_depth == 0);
+}
+
 int main(void)
 {
     test_gsp_clk_overrides();
+    test_disable_cuda_p2_callback();
     test_laptop_tgp_overrides();
     test_metadata_clamps_and_sha256();
     test_owner_lifecycle_and_diag_open();

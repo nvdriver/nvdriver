@@ -427,6 +427,7 @@ impl XidQueue {
     /// line. [`Self::push_rc_triggered`] does the same with the record when it is given one.
     pub fn fast_path_rc(&mut self) {
         self.texted = false;
+        self.log_counted = PrintedRing::NONE;
     }
 
     /// Queues a report built from an RC, unless the error log already carried this (Xid, ChID) or the RC is the
@@ -439,6 +440,7 @@ impl XidQueue {
     pub fn push_rc_triggered(&mut self, rc: &RcTriggered) -> bool {
         if rc.xid == XID_FAST_PATH {
             self.texted = false;
+            self.log_counted = PrintedRing::NONE;
             return false;
         }
         let texted = self.texted && self.texted_xid == rc.xid && self.texted_chid == rc.chid;
@@ -446,7 +448,9 @@ impl XidQueue {
         if texted || self.log_printed.take(rc.xid, rc.chid) {
             return false;
         }
-        let empty_log = self.queued(rc.xid, rc.chid, |r| !r.from_rc && !r.logged && r.text_len == 0);
+        let empty_log = self.queued(rc.xid, rc.chid, |r| {
+            !r.from_rc && !r.logged && r.text_len == 0
+        });
         let new_error = empty_log.is_none() && !self.log_counted.take(rc.xid, rc.chid);
         if new_error {
             self.total = self.total.saturating_add(1);

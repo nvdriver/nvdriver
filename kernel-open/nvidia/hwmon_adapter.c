@@ -147,7 +147,7 @@ u32 nv_rs_hwmon_poll_ms(void)
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
-extern int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw);
+extern int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw, u8 *out_ambiguous);
 extern int nv_rs_ga10x_llm_health(u32 gpu_id, struct nv_rs_llm_health *out);
 extern int nv_rs_ga10x_deep_telemetry(u32 gpu_id, u32 query_mask,
                                       struct nv_rs_deep_telemetry *out);
@@ -227,6 +227,11 @@ struct nv_rs_hwmon_slot {
     unsigned long pin_stamps[NV_RS_HWMON_PIN_COUNT];
     u32 curr_pin_ma[NV_RS_HWMON_PIN_COUNT];
     u32 in_pin_mv[NV_RS_HWMON_PIN_COUNT];
+    /* Deep telemetry cache rate-limited by hwmon_poll_ms (0=rails, 1=thermals, 2=fan_pwm). */
+    struct nv_rs_deep_telemetry deep_cache[3];
+    unsigned long deep_last_jiffies[3];
+    bool deep_attempted[3];
+    bool deep_valid[3];
 };
 
 static DEFINE_MUTEX(nv_rs_hwmon_lock);
@@ -1316,13 +1321,14 @@ static int nv_rs_hwmon_write(struct device *dev,
     {
         unsigned long flags;
         s64 previous;
+        u8 ambiguous = 0;
 
         spin_lock_irqsave(&slot->sample_lock, flags);
         previous = atomic64_read(&slot->power_cap_uw);
         atomic64_set(&slot->power_cap_uw, 0);
         spin_unlock_irqrestore(&slot->sample_lock, flags);
-        rc = nv_rs_ga10x_set_power_limit_mw(gpu_id, limit_mw);
-        if (rc) {
+        rc = nv_rs_ga10x_set_power_limit_mw(gpu_id, limit_mw, &ambiguous);
+        if (rc && !ambiguous) {
             spin_lock_irqsave(&slot->sample_lock, flags);
             atomic64_set(&slot->power_cap_uw, previous);
             spin_unlock_irqrestore(&slot->sample_lock, flags);
@@ -1597,25 +1603,86 @@ static ssize_t gsp_health_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(gsp_health);
 
+static int nv_rs_hwmon_deep_group_index(u32 query_mask)
+{
+    if (query_mask == NV_RS_DEEP_VALID_RAILS)
+        return 0;
+    if (query_mask == NV_RS_DEEP_VALID_THERMALS)
+        return 1;
+    if (query_mask == NV_RS_DEEP_VALID_FAN_PWM)
+        return 2;
+    return -1;
+}
+
 static int nv_rs_hwmon_read_deep(struct nv_rs_hwmon_slot *slot,
                                  u32 query_mask,
                                  struct nv_rs_deep_telemetry *out)
 {
+    struct nv_rs_deep_telemetry fresh;
+    unsigned int poll_ms;
+    unsigned long ttl;
+    int group;
     int rc;
     u32 gpu_id;
 
     if (!slot || !out || slot->poll_fn || READ_ONCE(slot->removing))
         return -ENODATA;
-    nv_rs_hwmon_maybe_refresh(slot);
     memset(out, 0, sizeof(*out));
+    if (query_mask == 0) {
+        /* Static die floorplan: cached in Rust with zero live RPCs. */
+        nv_rs_rmapi_node_lock();
+        if (READ_ONCE(slot->removing)) {
+            nv_rs_rmapi_node_unlock();
+            return -ENODATA;
+        }
+        gpu_id = READ_ONCE(slot->gpu_id);
+        rc = nv_rs_ga10x_deep_telemetry(gpu_id, 0, out);
+        nv_rs_rmapi_node_unlock();
+        return rc == 0 ? 0 : -ENODATA;
+    }
+
+    group = nv_rs_hwmon_deep_group_index(query_mask);
+    if (group < 0)
+        return -EINVAL;
+    poll_ms = READ_ONCE(hwmon_poll_ms);
+    if (poll_ms == 0)
+        return -ENODATA;
+    nv_rs_hwmon_maybe_refresh(slot);
+    ttl = nv_rs_hwmon_poll_ttl();
+
+    mutex_lock(&slot->poll_lock);
+    if (READ_ONCE(slot->removing) || READ_ONCE(hwmon_poll_ms) == 0) {
+        mutex_unlock(&slot->poll_lock);
+        return -ENODATA;
+    }
+    if (slot->deep_attempted[group] &&
+        time_before(jiffies, slot->deep_last_jiffies[group] + ttl)) {
+        if (slot->deep_valid[group]) {
+            *out = slot->deep_cache[group];
+            mutex_unlock(&slot->poll_lock);
+            return 0;
+        }
+        mutex_unlock(&slot->poll_lock);
+        return -ENODATA;
+    }
+    memset(&fresh, 0, sizeof(fresh));
     nv_rs_rmapi_node_lock();
     if (READ_ONCE(slot->removing)) {
         nv_rs_rmapi_node_unlock();
+        mutex_unlock(&slot->poll_lock);
         return -ENODATA;
     }
     gpu_id = READ_ONCE(slot->gpu_id);
-    rc = nv_rs_ga10x_deep_telemetry(gpu_id, query_mask, out);
+    rc = nv_rs_ga10x_deep_telemetry(gpu_id, query_mask, &fresh);
     nv_rs_rmapi_node_unlock();
+    slot->deep_last_jiffies[group] = jiffies;
+    slot->deep_attempted[group] = true;
+    slot->deep_valid[group] = (rc == 0);
+    if (rc == 0) {
+        slot->deep_cache[group] = fresh;
+        *out = fresh;
+    }
+    mutex_unlock(&slot->poll_lock);
     return rc == 0 ? 0 : -ENODATA;
 }
 
@@ -1818,6 +1885,10 @@ int nv_rs_hwmon_register_dev_poll(struct device *dev, u32 gpu_id,
         slot->has_poll = false;
         slot->attempted = false;
         slot->last_poll_jiffies = 0;
+        memset(slot->deep_cache, 0, sizeof(slot->deep_cache));
+        memset(slot->deep_last_jiffies, 0, sizeof(slot->deep_last_jiffies));
+        memset(slot->deep_attempted, 0, sizeof(slot->deep_attempted));
+        memset(slot->deep_valid, 0, sizeof(slot->deep_valid));
         memset(slot->live_stamps, 0, sizeof(slot->live_stamps));
         memset(slot->live_src_deadline_ns, 0, sizeof(slot->live_src_deadline_ns));
         memset(slot->live_session, 0, sizeof(slot->live_session));

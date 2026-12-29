@@ -4742,7 +4742,6 @@ int nv_rs_uvm_node_init(void)
     bool as_stock = uvm_sysfs_compat && nv_rs_rmapi_owns_standard_nodes();
     int status = 0;
 
-    nv_rs_uvm_device.name = as_stock ? "nvidia-uvm" : "nvidia-rs-uvm";
     nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
     nv_rs_uvm_set_module_config(nv_rs_uvm_module_config());
     /* Before the device exists, so no GPU registration runs unwatched; a stock nvidia_uvm

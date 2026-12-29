@@ -990,7 +990,10 @@ fn consumed_halves_cannot_pair_twice_and_dropped_text_allows_fallback() {
         q.push_rc_triggered(&RcTriggered::parse(&rc_payload(69, chid, 0)).unwrap());
     }
     let text = log_payload(31, 0, 8, STOCK_MMU_TEXT);
-    assert_eq!(q.push_os_error_log(&OsErrorLog::parse(&text).unwrap()), LogPush::Full);
+    assert_eq!(
+        q.push_os_error_log(&OsErrorLog::parse(&text).unwrap()),
+        LogPush::Full
+    );
     q.pop();
     assert!(q.push_rc_triggered(&rc));
     assert_eq!(q.total, RING as u32 + 1);
@@ -1108,4 +1111,34 @@ fn paired_xid_notifications_count_once_and_repeat_errors_count_separately() {
         LogPush::Queued
     );
     assert_eq!((q.total, q.last_xid), (2, 69));
+
+    // 8. Fast-path acknowledgments expire dropped text-log tokens in log_counted so a later
+    //    distinct RC on the same (Xid, ChID) counts and logs normally.
+    for use_push_fast_path in [false, true] {
+        let mut q = XidQueue::new();
+        for chid in 0..(RING as u32) {
+            let rc = RcTriggered::parse(&rc_payload(13, chid, 0)).unwrap();
+            assert!(q.push_rc_triggered(&rc));
+        }
+        // Full ring drops this text log and records a log_counted token for (31, 99).
+        let lp = log_payload(31, 0, 99, STOCK_MMU_TEXT);
+        assert_eq!(
+            q.push_os_error_log(&OsErrorLog::parse(&lp).unwrap()),
+            LogPush::Full
+        );
+        assert_eq!(q.total, RING as u32 + 1);
+        if use_push_fast_path {
+            let fp = RcTriggered::parse(&rc_payload(XID_FAST_PATH, 0, 0)).unwrap();
+            assert!(!q.push_rc_triggered(&fp));
+        } else {
+            q.fast_path_rc();
+        }
+        // Drain the ring, then send a fresh RC for (31, 99): must count as a new error.
+        for _ in 0..RING {
+            q.pop();
+        }
+        let fresh_rc = RcTriggered::parse(&rc_payload(31, 99, 0)).unwrap();
+        assert!(q.push_rc_triggered(&fresh_rc));
+        assert_eq!(q.total, RING as u32 + 2);
+    }
 }
