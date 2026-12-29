@@ -602,6 +602,7 @@ u64 nv_rs_dmabuf_block_pdev_runtime(struct pci_dev *pdev, bool *was_held)
                                                   true, was_held);
 }
 
+/* silent-ok: nv_rs_dmabuf_block_pdev_reason_gen returns a u64 block generation, not an error status */
 void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason_mask, bool blocked)
 {
     (void)nv_rs_dmabuf_block_pdev_reason_gen(pdev, reason_mask, blocked);
@@ -2850,6 +2851,7 @@ static int nv_rs_dmabuf_commit_pdev_suspend_mode(struct pci_dev *pdev,
     return ret;
 }
 
+/* silent-ok: unbounded (has_deadline=false) suspend commit cannot return -EBUSY */
 void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev)
 {
     (void)nv_rs_dmabuf_commit_pdev_suspend_mode(pdev, false, 0);
@@ -3248,6 +3250,7 @@ static bool nv_rs_dmabuf_try_clear_runtime_if_gen(struct pci_dev *pdev,
     return true;
 }
 
+/* silent-ok: require_other_blocked=false always clears and returns true */
 static void nv_rs_dmabuf_clear_runtime_if_gen(struct pci_dev *pdev, u64 expected_rt_gen)
 {
     (void)nv_rs_dmabuf_try_clear_runtime_if_gen(pdev, expected_rt_gen, false);
@@ -3426,6 +3429,7 @@ bool nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long de
     return nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, true, deadline, false);
 }
 
+/* silent-ok: unbounded (has_deadline=false) runtime restore never defers and returns true */
 void nv_rs_dmabuf_restore_runtime_gen(struct pci_dev *pdev, u64 expected_rt_gen)
 {
     (void)nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, false, 0, false);
@@ -3793,6 +3797,7 @@ int nv_rs_dmabuf_ext_commit_bar1_until(struct dma_buf *dmabuf,
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_ext_commit_bar1_until);
 
+/* silent-ok: unbounded (has_deadline=false) external BAR1 commit cannot fail */
 void nv_rs_dmabuf_ext_commit_bar1(struct nv_rs_dmabuf_priv *priv, bool permanent)
 {
     (void)nv_rs_dmabuf_ext_commit_bar1_until(NULL, priv, permanent, false, 0);
@@ -3819,6 +3824,7 @@ int nv_rs_dmabuf_ext_restore_bar1_until(struct nv_rs_dmabuf_priv *priv,
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_ext_restore_bar1_until);
 
+/* silent-ok: unbounded (has_deadline=false) external BAR1 restore cannot fail */
 void nv_rs_dmabuf_ext_restore_bar1(struct nv_rs_dmabuf_priv *priv)
 {
     (void)nv_rs_dmabuf_ext_restore_bar1_until(priv, false, 0);

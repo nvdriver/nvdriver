@@ -11533,6 +11533,7 @@ static int nv_rs_rmapi_revoke_userd_locked_until(struct nv_rs_rmapi_file *contex
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) USERD revoke cannot return -EBUSY */
 static void nv_rs_rmapi_revoke_userd_locked(struct nv_rs_rmapi_file *context)
 {
     (void)nv_rs_rmapi_revoke_userd_locked_until(context, false, 0, NULL);
@@ -11776,6 +11777,7 @@ static int nv_rs_rmapi_runtime_userd_ready_until(u32 gpu_id, bool verified_pm_re
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
 {
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, verified_pm_resume, false, 0,
@@ -11786,6 +11788,7 @@ void nv_rs_rmapi_runtime_userd_ready_seq(u32 gpu_id, u64 expected_seq)
 {
     if (!expected_seq)
         return;
+    /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
                                                 false, 0, true, expected_seq, NULL);
 }
@@ -11813,6 +11816,7 @@ bool nv_rs_rmapi_runtime_userd_ready_pm_gen(u32 gpu_id, u64 expected_pm_gen)
 {
     bool matched = false;
 
+    /* silent-ok: unbounded (has_deadline=false) USERD ready cannot return -EBUSY */
     (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, true, false, 0,
                                                 true, expected_pm_gen, false, 0,
                                                 &matched);
@@ -14007,6 +14011,7 @@ static int nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(u32 gpu_id, bool has_deadli
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32 gpu_id)
 {
     (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0, false, 0);
@@ -14016,6 +14021,7 @@ void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32 gpu_id, u64 expected_seq)
 {
     if (!expected_seq)
         return;
+    /* silent-ok: unbounded (has_deadline=false) cancel_quiesce cannot return -EBUSY */
     (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0, false, 0,
                                                     true, expected_seq);
 }
@@ -14280,6 +14286,7 @@ static int nv_rs_rmapi_revoke_dyn_bar1_matching_locked_until(bool by_cookie, u32
     return 0;
 }
 
+/* silent-ok: unbounded (has_deadline=false) dyn_bar1 revoke cannot return -EBUSY */
 static void nv_rs_rmapi_revoke_dyn_bar1_matching_locked(bool by_cookie, u32 gpu_id, u64 cookie,
                                                         bool by_minor, int minor,
                                                         unsigned int generation)
@@ -14437,10 +14444,12 @@ static void nv_rs_pm_bar1_rollback_work_fn(struct work_struct *work)
     if (!nv_rs_rmapi_pm_bar1_gen_matches(gpu_id, node_slot, generation, expected_pm_gen))
         return;
     if (ops & NV_RS_PM_ROLLBACK_USERD_READY)
+        /* silent-ok: unbounded (has_deadline=false) USERD ready rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_runtime_userd_ready_until(gpu_id, false, false, 0,
                                                     true, expected_pm_gen,
                                                     true, expected_runtime_seq, NULL);
     if (ops & NV_RS_PM_ROLLBACK_CANCEL_QUIESCE)
+        /* silent-ok: unbounded (has_deadline=false) cancel_quiesce rollback cannot return -EBUSY */
         (void)nv_rs_rmapi_dyn_bar1_cancel_quiesce_until(gpu_id, false, 0,
                                                         true, expected_pm_gen,
                                                         true, expected_runtime_seq);
@@ -15138,7 +15147,11 @@ static int nv_rs_rmapi_commit_bar1_with_op_until(u32 gpu_id, u32 op,
 
 static void nv_rs_rmapi_commit_bar1_with_op(u32 gpu_id, u32 op)
 {
-    (void)nv_rs_rmapi_commit_bar1_with_op_until(gpu_id, op, false, 0);
+    int err = nv_rs_rmapi_commit_bar1_with_op_until(gpu_id, op, false, 0);
+
+    if (err)
+        pr_warn("nvidia_rs: unbounded BAR1 commit op %u failed for gpu 0x%x (%d)\n",
+                op, gpu_id, err);
 }
 
 static void nv_rs_rmapi_set_pm_bar1_committed(u32 gpu_id, bool committed)
@@ -15362,7 +15375,11 @@ u64 nv_rs_rmapi_runtime_bar1_seq(u32 gpu_id)
 
 void nv_rs_rmapi_restore_runtime_bar1(u32 gpu_id)
 {
-    (void)nv_rs_notify_modeset_bar1_op(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME);
+    int err = nv_rs_notify_modeset_bar1_op(gpu_id, NV_RS_BAR1_OP_RESTORE_RUNTIME);
+
+    if (err)
+        pr_warn("nvidia_rs: unbounded runtime BAR1 restore failed for gpu 0x%x (%d)\n",
+                gpu_id, err);
 }
 
 void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id, bool revoke_static)
