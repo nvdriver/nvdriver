@@ -8,7 +8,7 @@ Use the current reviewed source commit and an already inventoried discrete BOOT4
 
 ```sh
 python3 tools/generation_integration.py init --base "$(git rev-parse HEAD)" \
-  --reference 17:2 --target 3f:1 > generation-plan.json
+  --reference 17:2 --target 3f:1 > generation-plan.json &&
 python3 tools/generation_integration.py check generation-plan.json
 ```
 
@@ -41,10 +41,17 @@ explicit chip IDs and the source hashes. Attach a comparison to a plan without
 turning observations into reuse decisions:
 
 ```sh
-python3 tools/generation_integration.py observe generation-plan.json \
-  --database analysis/generation-review/class-db.json > observed-plan.json
+(set -C; python3 tools/generation_integration.py observe generation-plan.json \
+  --database analysis/generation-review/class-db.json > observed-plan.json) &&
 python3 tools/generation_integration.py check observed-plan.json
 ```
+
+Use a new output filename if `observed-plan.json` already exists, and use that
+filename in the later commands. The subshell refuses to overwrite an existing
+plan; the output path must also differ from the input plan.
+If `observe` fails, it can leave an empty or partial output file. Do not use
+that file as a plan. Retry with a fresh output filename, and use that filename
+in the later commands.
 
 The comparison retains ordered metadata equality, added and removed rows and
 unknown engine kinds. The checker revalidates the source hash and comparison.
