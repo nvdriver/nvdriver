@@ -103,7 +103,7 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
     cancelled_sig: int | None = None
     collecting = False
     proc: subprocess.Popen[bytes] | None = None
-    reaped = False
+    stopped = False
 
     def _raise_cancel(signum: int) -> None:
         if signum == signal.SIGINT:
@@ -117,11 +117,12 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
         if collecting:
             _raise_cancel(signum)
 
-    prev_sigterm = signal.signal(signal.SIGTERM, handle_cancel)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
-    if prev_sigint != signal.SIG_IGN:
-        signal.signal(signal.SIGINT, handle_cancel)
     try:
+        signal.signal(signal.SIGTERM, handle_cancel)
+        if prev_sigint != signal.SIG_IGN:
+            signal.signal(signal.SIGINT, handle_cancel)
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -137,25 +138,27 @@ def _run_verify(cmd: list[str], *, timeout: int) -> subprocess.CompletedProcess[
             if cancelled_sig is not None:
                 _raise_cancel(cancelled_sig)
             returncode = proc.wait()
-            reaped = True
         except BaseException:
             collecting = False
-            if not reaped:
+            if not stopped:
+                stopped = True
                 _stop_group(proc)
-                reaped = True
             raise
         finally:
             for stream in (proc.stdout, proc.stderr):
                 if stream is not None:
                     stream.close()
     finally:
-        if prev_sigint != signal.SIG_IGN:
-            signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        if cancelled_sig is not None:
-            if proc is not None and not reaped:
+        try:
+            # A cancel can arrive after the leader was reaped; the group may still hold descendants.
+            if cancelled_sig is not None and proc is not None and not stopped:
+                stopped = True
                 _stop_group(proc)
-                reaped = True
+        finally:
+            if prev_sigint != signal.SIG_IGN:
+                signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if cancelled_sig is not None:
             _raise_cancel(cancelled_sig)
     return subprocess.CompletedProcess(cmd, returncode, stdout, stderr)
 
