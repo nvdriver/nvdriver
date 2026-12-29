@@ -146,6 +146,44 @@ class DriverBenchTest(unittest.TestCase):
             self.assertFalse(buffer.closed)
             self.assertTrue(all("error" in row for row in trial["trial"].values()))
 
+    def test_hmm_interrupted_drain_retains_mapping(self):
+        class InterruptedCuda(HmmCuda):
+            def __init__(self, fails_drain):
+                super().__init__()
+                self.fails_drain = fails_drain
+                self.sync_attempts = 0
+
+            def __call__(self, name, *args):
+                if name == "cuCtxSynchronize":
+                    self.sync_attempts += 1
+                    if self.sync_attempts == 1:
+                        raise cuda.CudaError(name, 999) if self.fails_drain else KeyboardInterrupt()
+                    if self.sync_attempts == 2 and self.fails_drain:
+                        raise KeyboardInterrupt()
+                return super().__call__(name, *args)
+
+        for fails_drain in (False, True):
+            with self.subTest(fails_drain=fails_drain):
+                cu = InterruptedCuda(fails_drain)
+                allocate = cuda.anonymous_mapping
+                mappings = []
+
+                def mapping(size):
+                    buffer = allocate(size)
+                    mappings.append(buffer)
+                    self.addCleanup(buffer.close)
+                    return buffer
+
+                with (patch.object(cuda, "ABANDONED_MAPPINGS", []) as retained,
+                      patch.object(cuda, "anonymous_mapping", mapping),
+                      self.assertRaises(KeyboardInterrupt)):
+                    self.hmm_worker(cu)
+                self.assertEqual(cu.sync_attempts, 2)
+                self.assertEqual(cu.launches, 1)
+                buffer, = mappings
+                self.assertEqual(buffer.closed, not fails_drain)
+                self.assertEqual(retained, [buffer] if fails_drain else [])
+
     def test_hmm_migration_policy_and_comparison(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "MODULE_ROOT", Path(tmp)):
             for path, module, enabled, disabled in (

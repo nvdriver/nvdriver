@@ -728,8 +728,8 @@ def hmm(cu, reps, trial, size):
     with cu.context() as stack:
         kernel = cu.kernel(stack, "increment")
 
-        def increment(ptr):
-            with cu.synchronized(stack):
+        def increment(ptr, mapping):
+            with cu.synchronized(stack, mapping):
                 start = time.perf_counter_ns()
                 cu.launch(kernel, size // 4, ptr)
             return elapsed_us(start)
@@ -744,19 +744,24 @@ def hmm(cu, reps, trial, size):
             with trial(warmup=warmup) as sample:
                 # Obtain the address without populating the anonymous pages.
                 buffer = anonymous_mapping(size)
-                in_use = False
+                in_use = True
+
+                def mapping_releasable():
+                    nonlocal in_use
+                    in_use = False
+
                 try:
-                    ptr = DEVICE_PTR(C.addressof(C.c_char.from_buffer(buffer)))
-                    first = increment(ptr)
-                    repeat = increment(ptr)
-                    host = HOST_PTR(ptr.value)
-                    verify(host, 2)
-                    C.memset(host, 0xA5, size)
-                    after_write = increment(ptr)
-                    verify(host, 0xA6)
-                except ProbeError as exc:
-                    in_use = exc.code == "cuda_drain_failed"
-                    raise
+                    with ExitStack() as mapping:
+                        # An unconfirmed drain discards the release callback.
+                        mapping.callback(mapping_releasable)
+                        ptr = DEVICE_PTR(C.addressof(C.c_char.from_buffer(buffer)))
+                        first = increment(ptr, mapping)
+                        repeat = increment(ptr, mapping)
+                        host = HOST_PTR(ptr.value)
+                        verify(host, 2)
+                        C.memset(host, 0xA5, size)
+                        after_write = increment(ptr, mapping)
+                        verify(host, 0xA6)
                 finally:
                     release_mapping(buffer, in_use)
                 sample("first_touch_us", first, size, page_bytes=PAGE)
