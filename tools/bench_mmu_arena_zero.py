@@ -15,6 +15,10 @@ HARNESS=ROOT/'tools/bench_mmu_arena_zero.rs'
 SRC='src/nvidia/src/mmu/arena_tables.rs'
 
 def sha(x):return hashlib.sha256(x).hexdigest()
+
+def verify_source(root, revision):
+ if (root/SRC).read_bytes()!=subprocess.check_output(['git','show',f'{revision}:{SRC}'],cwd=ROOT):
+  raise ValueError(f'benchmark source differs from {revision}:{SRC}')
 def validated_counts(counts):
  if len(counts)!=1:
   raise ValueError('inconsistent operation counts')
@@ -32,12 +36,15 @@ def main():
   subprocess.run(['git','worktree','add','--detach',str(old),base],cwd=ROOT,check=True,stdout=subprocess.DEVNULL)
   try:
    for name,src in [('baseline',old),('candidate',ROOT)]:
+    revision=base if name=='baseline' else head
+    verify_source(src,revision)
     target=d/f'target-{name}'
     example=src/'src/nvidia/examples/bench_mmu_arena_zero.rs';example.parent.mkdir(exist_ok=True)
     if example.exists():raise RuntimeError('benchmark example path already exists')
     example.write_bytes(HARNESS.read_bytes())
     try:
      subprocess.run(['cargo','build','-p','nv-rs-core','--release','--example','bench_mmu_arena_zero','--target-dir',str(target)],cwd=src,check=True,stdout=subprocess.DEVNULL)
+     verify_source(src,revision)
      b=d/name if name!='baseline' else d/'baseline-bin'
      import shutil
      shutil.copy2(target/'release/examples/bench_mmu_arena_zero',b);bins[name]=b

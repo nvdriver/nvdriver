@@ -21,6 +21,10 @@ BENCH_TIMEOUT = 120
 TOOL_TIMEOUT = 30
 
 def sha(x):return hashlib.sha256(x).hexdigest()
+
+def verify_source(root, revision):
+ if (root/SRC).read_bytes()!=subprocess.check_output(['git','show',f'{revision}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT):
+  raise ValueError(f'benchmark source differs from {revision}:{SRC}')
 def validate_oracle(proof):
  if proof['baseline']!=proof['candidate'] or len(proof['baseline'].splitlines())!=40:
   raise ValueError('differential oracle output mismatch or incomplete coverage')
@@ -63,12 +67,15 @@ def main():
   try:
    subprocess.run(['git','worktree','add','--detach',str(old),base],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
    for name,src in [('baseline',old),('candidate',ROOT)]:
+    revision=base if name=='baseline' else head
+    verify_source(src,revision)
     target=d/f'target-{name}'
     example=src/'src/nvidia/examples/bench_native_program.rs';example.parent.mkdir(exist_ok=True)
     if example.exists():raise RuntimeError('benchmark example path already exists')
     example.write_bytes(HARNESS.read_bytes())
     try:
      _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_native_program','--target-dir',str(target)],cwd=src)
+     verify_source(src,revision)
      b=d/name if name!='baseline' else d/'baseline-bin'
      shutil.copy2(target/'release/examples/bench_native_program',b);bins[name]=b
     finally:example.unlink()
