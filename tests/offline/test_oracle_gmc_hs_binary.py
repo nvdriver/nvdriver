@@ -75,6 +75,14 @@ descendant.wait(timeout=6)
             self.assert_cleanup(subprocess.TimeoutExpired(["gcc"], 120))
         sleep.assert_called_once_with(0.25)
 
+    def test_sigterm_during_grace_still_sigkills_group(self):
+        def terminate_during_grace(_seconds):
+            signal.raise_signal(signal.SIGTERM)
+
+        with patch.object(time, "sleep", side_effect=terminate_during_grace) as sleep:
+            self.assert_cleanup(subprocess.TimeoutExpired(["gcc"], 120))
+        sleep.assert_called_once_with(0.25)
+
     def assert_cleanup(self, interrupt):
         proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
         proc.communicate.side_effect = interrupt
