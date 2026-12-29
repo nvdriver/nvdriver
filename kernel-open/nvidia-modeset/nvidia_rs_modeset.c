@@ -833,7 +833,6 @@ struct nv_rs_kms_mem_entry {
 	u32 unconfirmed_ctxdma_handle;
 	struct sg_table *sysmem_dma_sgt;
 	struct device *sysmem_dma_dev;
-	void *park;
 	bool exported;
 	/* Off its device's mem_list (kms_disown_memory): only its host backing is left, freed by
 	 * kms_free_memory() without a device. Under nv_rs_kms_lock. */
@@ -10046,8 +10045,8 @@ static void kms_release_issuer_permissions(u64 issuer_id)
 
 static bool kms_wait_win_idle(struct nv_rs_kms_device *dev, u32 head)
 {
-	void __iomem *win_ctrl, *core_ctrl;
-	u32 target_put, core_target;
+	void __iomem *win_ctrl;
+	u32 target_put, tries;
 
 	if (!dev || head >= dev->num_heads)
 		return false;
@@ -10056,14 +10055,26 @@ static bool kms_wait_win_idle(struct nv_rs_kms_device *dev, u32 head)
 		mutex_unlock(&dev->commit_lock);
 		return true;
 	}
-	core_ctrl = dev->core_ch_ready ? dev->disp_bar0 : NULL;
-	core_target = dev->core_put;
 	win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
 	target_put = dev->win_put[head];
 	mutex_unlock(&dev->commit_lock);
 	if (!nvdisp_pb_wait_idle(win_ctrl, target_put))
 		return false;
-	return !core_ctrl || nvdisp_pb_wait_idle(core_ctrl, core_target);
+	/* Other heads can advance or wrap the shared Core PUT during the
+	 * window wait. Sample GET against the current PUT under the submit
+	 * lock, but let other heads submit between polls. */
+	for (tries = 0; tries < 200U; tries++) {
+		bool idle;
+
+		mutex_lock(&dev->commit_lock);
+		idle = !dev->core_ch_ready ||
+		       readl(dev->disp_bar0 + 4U) == dev->core_put;
+		mutex_unlock(&dev->commit_lock);
+		if (idle)
+			return true;
+		usleep_range(200, 500);
+	}
+	return false;
 }
 
 static void kms_set_drm_master(u32 gpu_id, u32 pid, u64 start_time)

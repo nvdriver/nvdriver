@@ -205,6 +205,7 @@ struct nv_rs_drm_device {
     bool mode_config_inited;
     struct mutex gem_lock;
     struct list_head gem_list;
+    struct list_head staging_fbs;
     struct completion kms_detached;
     unsigned int semsurf_cancels;
     wait_queue_head_t semsurf_cancels_wq;

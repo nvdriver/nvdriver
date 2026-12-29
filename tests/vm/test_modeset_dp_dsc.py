@@ -2089,6 +2089,9 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
+static int nv_rs_kms_lock;
+#define mutex_lock(m) ((void)(m))
+#define mutex_unlock(m) ((void)(m))
 #define __iomem
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_RS_KMS_CONN_DP   1U
@@ -2509,6 +2512,60 @@ fn main() {{
                 check=True,
             )
             self._run_probe(probe, "drm_atomic_check_31bit_pclk_limit", cwd=tmp)
+
+    def test_retirement_wait_tracks_shared_core_put(self):
+        source = MODESET_SOURCE.read_text()
+        harness = r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uint32_t u32;
+#define __iomem
+#define NV_UDISP_CHANNEL_STRIDE 0x1000U
+static u32 regs[0x10008 / 4];
+struct nv_rs_kms_device {
+    u32 num_heads, core_put, win_put[1];
+    void *disp_bar0;
+    bool core_ch_ready, win_ready[1], commit_lock;
+};
+static struct nv_rs_kms_device dev = {
+    .num_heads = 1, .core_put = 0xff0, .win_put = {32},
+    .disp_bar0 = regs, .core_ch_ready = true, .win_ready = {true}
+};
+static void mutex_lock(bool *lock) { assert(!*lock); *lock = true; }
+static void mutex_unlock(bool *lock) { assert(*lock); *lock = false; }
+static u32 readl(const void *reg) {
+    assert(dev.commit_lock && reg == &regs[1]);
+    return regs[1];
+}
+static void usleep_range(int lo, int hi) {
+    assert(!dev.commit_lock);
+    (void)lo; (void)hi;
+}
+static bool nvdisp_pb_wait_idle(void *ctrl, u32 put) {
+    assert(!dev.commit_lock && ctrl == &regs[0x10000 / 4] && put == 32);
+    dev.core_put = 16; /* Another head wrapped Core while this window drained. */
+    return regs[0x10004 / 4] == put;
+}
+""" + extract_function(source, "static bool kms_wait_win_idle(") + r"""
+int main(void) {
+    regs[0x10004 / 4] = 32;
+    regs[1] = 16;
+    assert(kms_wait_win_idle(&dev, 0));
+    dev.core_put = regs[1] = 0xff0;
+    assert(!kms_wait_win_idle(&dev, 0)); /* GET on the previous lap */
+    dev.core_ch_ready = false;
+    assert(kms_wait_win_idle(&dev, 0));
+    regs[0x10004 / 4] = 0;
+    assert(!kms_wait_win_idle(&dev, 0));
+    assert(!dev.commit_lock);
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "retirement_idle"
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                           input=harness, text=True, check=True)
+            self._run_probe(probe, "retirement_idle", cwd=tmp)
 
     def test_head_disable_preserves_detach_before_dsc_teardown_and_forces_reattach(self):
         source = MODESET_SOURCE.read_text()
@@ -3664,7 +3721,8 @@ struct nv_rs_kms_head_state {{
     mutex_t vblank_deliver_lock;
     int vblank_work;
     struct list_head vblank_waiters;
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, crc_stop_pending;
+    bool hw_active, hw_detach_pending, hw_win_off_unconfirmed, hw_disable_cleanup_pending;
+    bool hw_dsc_enabled, crc_notifier_ready, crc_stop_pending;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, crc_notifier_ctxdma;
     struct nv_rs_modeset_dma_buf crc_notifier_buf;
 }};
