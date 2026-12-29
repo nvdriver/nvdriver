@@ -891,7 +891,7 @@ module_param(unlock_ada_tpc, bool, 0444);
 MODULE_PARM_DESC(unlock_ada_tpc, "Opt-in experimental Ada (AD102-AD107) pre-GSP RECONF-cut TPC reactivation via 3-phase GPC_OVR handoff; requires pre-boot open RECONFIG_PLM (0x8200d8) (default: 0)");
 static unsigned int ada_tpc_drop_ms = 335;
 module_param(ada_tpc_drop_ms, uint, 0444);
-MODULE_PARM_DESC(ada_tpc_drop_ms, "Delay in ms after GSP T_gsp anchor before dropping Ada GPC_OVR to stock for SEC2 AHESASC WPR1 lock (clamped 50..1000; default: 335)");
+MODULE_PARM_DESC(ada_tpc_drop_ms, "Delay in ms after GSP T_gsp anchor before dropping Ada GPC_OVR to stock for SEC2 AHESASC WPR1 lock (0=default 335, 1..49->50, >1000->1000; default: 335)");
 bool nv_rs_unlock_ada_tpc(void) { return unlock_ada_tpc; }
 u32 nv_rs_ada_tpc_drop_ms(void) { return ada_tpc_drop_ms; }
 void nv_rs_ada_tpc_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 active_tpcs,

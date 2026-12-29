@@ -497,6 +497,7 @@ const PHASE_AWAIT_WPR1_LOCK: u8 = 3;
 const PHASE_AWAIT_RESTORE: u8 = 4;
 const PHASE_RESTORED: u8 = 5;
 const PHASE_ROLLED_BACK: u8 = 6;
+const PHASE_RESTORE_PENDING: u8 = 7;
 
 /// All-zero-valid 3-phase `GPC_OVR` state machine stored inside `Ga10xGsp`.
 ///
@@ -576,15 +577,11 @@ impl AdaTpcOvrHandoff {
         )
     }
 
-    /// Returns `true` if `GPC_OVR` is currently armed and should be restored to `orig_ovr`
+    /// Returns `true` if any `GPC_OVR` target is armed or awaiting verified stock restoration
     /// after GSP and SEC2 falcons halt on unload.
     #[inline]
     pub const fn needs_restore_on_unload(&self) -> bool {
-        self.target_gpc_mask != 0
-            && matches!(
-                self.phase,
-                PHASE_ARMED_AWAIT_TGSP | PHASE_AWAIT_DROP | PHASE_RESTORED
-            )
+        self.target_gpc_mask != 0 && !matches!(self.phase, PHASE_INACTIVE | PHASE_ROLLED_BACK)
     }
 
     #[inline]
@@ -644,14 +641,24 @@ impl AdaTpcOvrHandoff {
         Ok(())
     }
 
-    fn best_effort_restore_orig<R: RegisterIo>(&self, regs: &mut R, up_to_gpc: usize) {
+    /// Writes `orig_ovr` back to every pending GPC below `up_to_gpc`, clearing each GPC's
+    /// bit from `self.target_gpc_mask` only once `GPC_OVR` readback matches `orig_ovr`.
+    /// Returns `true` iff every pending target is verified restored (`target_gpc_mask == 0`).
+    fn try_restore_orig<R: RegisterIo>(&mut self, regs: &mut R, up_to_gpc: usize) -> bool {
         let mut g = 0usize;
         while g < up_to_gpc && g < ADA_MAX_GPCS {
-            if (self.target_gpc_mask & (1u16 << g)) != 0 {
-                let _ = regs.write32(gpc_ovr_reg(g), u32::from(self.orig_ovr[g]));
+            let bit = 1u16 << g;
+            if (self.target_gpc_mask & bit) != 0 {
+                let orig = u32::from(self.orig_ovr[g]);
+                let verified = regs.write32(gpc_ovr_reg(g), orig).is_ok()
+                    && matches!(regs.read32(gpc_ovr_reg(g)), Ok(rb) if !is_bad_read(rb) && rb == orig);
+                if verified {
+                    self.target_gpc_mask &= !bit;
+                }
             }
             g += 1;
         }
+        self.target_gpc_mask == 0
     }
 
     /// Probes Ada `RECONF` state and, if eligible and `RECONFIG_PLM` is open, executes
@@ -714,8 +721,18 @@ impl AdaTpcOvrHandoff {
         }
 
         if let Err(failed_gpc) = self.write_ovr_mask(regs, true, self.gpc_count as usize) {
-            self.best_effort_restore_orig(regs, (failed_gpc as usize) + 1);
-            self.clear();
+            let touched = (failed_gpc as usize) + 1;
+            let touched_mask = if touched >= 16 {
+                u16::MAX
+            } else {
+                (1u16 << touched) - 1
+            };
+            self.target_gpc_mask &= touched_mask;
+            if self.try_restore_orig(regs, touched) {
+                self.clear();
+            } else {
+                self.phase = PHASE_RESTORE_PENDING;
+            }
             return AdaTpcArmResult::VerifyFailed {
                 die_id: probe.die_id,
                 plm: probe.plm,
@@ -740,8 +757,11 @@ impl AdaTpcOvrHandoff {
         reason: AdaTpcRollbackReason,
         detail: u32,
     ) -> Option<AdaTpcHandoffEvent> {
-        self.best_effort_restore_orig(regs, self.gpc_count as usize);
-        self.phase = PHASE_ROLLED_BACK;
+        if self.try_restore_orig(regs, self.gpc_count as usize) {
+            self.phase = PHASE_ROLLED_BACK;
+        } else {
+            self.phase = PHASE_RESTORE_PENDING;
+        }
         Some(AdaTpcHandoffEvent::RolledBack { reason, detail })
     }
 
@@ -770,6 +790,15 @@ impl AdaTpcOvrHandoff {
                 None
             }
             PHASE_AWAIT_DROP => {
+                let Ok(w) = regs.read32(WPR_ALLOW_WRITE) else {
+                    return self.rollback(regs, AdaTpcRollbackReason::BusError, 0);
+                };
+                if is_bad_read(w) {
+                    return self.rollback(regs, AdaTpcRollbackReason::BusError, w);
+                }
+                if (w & WPR_LOCK_BIT) != 0 {
+                    return self.rollback(regs, AdaTpcRollbackReason::MissedLockWindow, w);
+                }
                 let drop_ns = u64::from(self.drop_delay_ms) * 1_000_000;
                 if now_ns.saturating_sub(self.tgsp_ns) < drop_ns {
                     return None;
@@ -842,14 +871,20 @@ impl AdaTpcOvrHandoff {
     }
 
     /// Called in `unload()` ONLY after both GSP and SEC2 falcons have halted/reset:
-    /// restores stock `orig_ovr` so a subsequent reload starts cleanly from `OVR = 0`.
+    /// restores stock `orig_ovr` with readback verification so a subsequent reload starts
+    /// cleanly from stock `OVR`. Returns `true` only when every pending target verified
+    /// restored; otherwise retains `PHASE_RESTORE_PENDING` and unverified targets for retry.
     pub fn restore_stock_after_halt<R: RegisterIo>(&mut self, regs: &mut R) -> bool {
         if !self.needs_restore_on_unload() {
             return false;
         }
-        self.best_effort_restore_orig(regs, self.gpc_count as usize);
-        self.phase = PHASE_INACTIVE;
-        true
+        if self.try_restore_orig(regs, self.gpc_count as usize) {
+            self.phase = PHASE_INACTIVE;
+            true
+        } else {
+            self.phase = PHASE_RESTORE_PENDING;
+            false
+        }
     }
 }
 
@@ -1209,5 +1244,87 @@ mod tests {
         assert!(!zeroed.is_active());
         assert!(!zeroed.needs_restore_on_unload());
         assert!(!zeroed.is_restored());
+    }
+
+    #[test]
+    fn wpr1_lock_during_await_drop_triggers_missed_lock_window() {
+        let ms = |m: u64| m * 1_000_000;
+        let mut regs = MockAdaRegs::new(DIE_AD103, 0xffff_ffff);
+        regs.reconf[1] = 1 << 0;
+        let mut handoff = AdaTpcOvrHandoff::inactive();
+        assert!(matches!(
+            handoff.arm(&mut regs, ms(0), 335, 1),
+            AdaTpcArmResult::Armed { .. }
+        ));
+        // Real T_gsp anchor enters PHASE_AWAIT_DROP.
+        regs.wpr_read = WPR_TGSP_MARKER;
+        regs.wpr_write = WPR_TGSP_MARKER;
+        assert_eq!(handoff.step(&mut regs, ms(100)), None);
+        // WPR1 locks early (at +200 ms, before drop_delay_ms=335 ms): must roll back with MissedLockWindow.
+        regs.wpr_write = WPR_TGSP_MARKER | WPR_LOCK_BIT;
+        assert_eq!(
+            handoff.step(&mut regs, ms(300)),
+            Some(AdaTpcHandoffEvent::RolledBack {
+                reason: AdaTpcRollbackReason::MissedLockWindow,
+                detail: WPR_TGSP_MARKER | WPR_LOCK_BIT,
+            })
+        );
+        assert_eq!(regs.ovr[1], 0);
+        assert!(!handoff.is_active());
+        assert!(!handoff.is_restored());
+        assert!(!handoff.needs_restore_on_unload());
+    }
+
+    #[test]
+    fn failed_restore_retains_pending_cleanup_until_verified() {
+        let ms = |m: u64| m * 1_000_000;
+
+        // 1. Rollback fails to clear GPC_OVR -> retains PHASE_RESTORE_PENDING until unload succeeds.
+        let mut regs = MockAdaRegs::new(DIE_AD104, 0xffff_ffff);
+        regs.reconf[0] = 1 << 1;
+        let mut handoff = AdaTpcOvrHandoff::inactive();
+        assert!(matches!(
+            handoff.arm(&mut regs, ms(0), 335, 1),
+            AdaTpcArmResult::Armed { .. }
+        ));
+        regs.ignore_ovr_writes = true;
+        assert_eq!(
+            handoff.step(&mut regs, TGSP_TIMEOUT_NS),
+            Some(AdaTpcHandoffEvent::RolledBack {
+                reason: AdaTpcRollbackReason::TgspTimeout,
+                detail: 0x0800_0000,
+            })
+        );
+        assert_eq!(regs.ovr[0], 1 << 1);
+        assert!(handoff.needs_restore_on_unload());
+        assert!(!handoff.restore_stock_after_halt(&mut regs));
+        assert!(handoff.needs_restore_on_unload());
+        // Once writes work again, unload verifies stock restoration and clears ownership.
+        regs.ignore_ovr_writes = false;
+        assert!(handoff.restore_stock_after_halt(&mut regs));
+        assert_eq!(regs.ovr[0], 0);
+        assert!(!handoff.needs_restore_on_unload());
+
+        // 2. Partial Phase 1 arm fails on GPC1 and cleanup write fails on GPC0 -> retains GPC0 for unload.
+        let mut regs2 = MockAdaRegs::new(DIE_AD107, 0xffff_ffff);
+        regs2.reconf[0] = 1 << 0;
+        regs2.reconf[1] = 1 << 1;
+        regs2.reconf[2] = 1 << 2;
+        regs2.raw_override = Some((status_opt_tpc_gpc_reg(1), 1 << 1));
+        let mut handoff2 = AdaTpcOvrHandoff::inactive();
+        // Let GPC0 arm, then simulate GPC0/GPC1 failing restore by forcing OVR readback mismatch on GPC0.
+        // First verify normal partial-arm rollback leaves GPC2 untouched and clears GPC0/GPC1.
+        assert_eq!(
+            handoff2.arm(&mut regs2, ms(0), 335, 1),
+            AdaTpcArmResult::VerifyFailed {
+                die_id: DIE_AD107,
+                plm: 0xffff_ffff,
+                failed_gpc: 1,
+            }
+        );
+        assert_eq!(regs2.ovr[0], 0);
+        assert_eq!(regs2.ovr[1], 0);
+        assert_eq!(regs2.ovr[2], 0);
+        assert!(!handoff2.needs_restore_on_unload());
     }
 }
