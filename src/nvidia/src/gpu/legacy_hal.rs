@@ -2711,30 +2711,15 @@ pub mod fifo {
         legacy_chip_for_arch(arch).is_some_and(copy_runlists_from_ptop)
     }
 
-    /// Chips with a driver-owned Pascal BAR1 USERD pool (`GP100`/`GP104`/`GP106`/`GP107`).
+    /// Chips with a driver-owned Pascal BAR1 USERD pool (`GP100`/`GP104`/`GP106`).
     pub const fn supports_pascal_userd_bar1(chip: ChipId) -> bool {
-        matches!(
-            chip,
-            ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107
-        )
-    }
-
-    /// Chips whose channels have their USERD in the driver-owned BAR1 pool: GM107 and `supports_pascal_userd_bar1`.
-    pub const fn has_bar1_userd_pool(chip: ChipId) -> bool {
-        matches!(chip, ChipId::Gm107) || supports_pascal_userd_bar1(chip)
+        matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
     }
 
     /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) uses the
-    /// driver-owned BAR1 USERD pool.
-    pub fn arch_has_bar1_userd_pool(arch: [u32; 3]) -> bool {
-        legacy_chip_for_arch(arch).is_some_and(has_bar1_userd_pool)
-    }
-
-    fn bit_mask_u8(slots: [Option<u8>; 9]) -> u32 {
-        slots
-            .into_iter()
-            .flatten()
-            .fold(0, |mask, bit| mask | (1u32 << (u32::from(bit) & 31)))
+    /// driver-owned Pascal BAR1 USERD pool.
+    pub fn arch_supports_pascal_userd_bar1(arch: [u32; 3]) -> bool {
+        legacy_chip_for_arch(arch).is_some_and(supports_pascal_userd_bar1)
     }
 
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
@@ -3082,7 +3067,6 @@ mod tests {
         let ptop = fifo::pascal_copy_ptop(gm107).unwrap();
         let copy = ptop.runlists;
         assert_eq!(copy[..3], [Some(4), None, Some(0)]);
-        assert_eq!(ptop.pmc_reset_mask(), (1 << 6) | (1 << 21));
         for id in [
             chip::ChipId::Gm107,
             chip::ChipId::Gp100,
