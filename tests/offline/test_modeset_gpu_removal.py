@@ -46,6 +46,7 @@ HEAD = r"""
 #include <stdint.h>
 #include <string.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 struct list_head { struct list_head *next, *prev; };
 #define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
 #define list_for_each_entry(pos, head, member) \
@@ -99,6 +100,14 @@ static unsigned long jiffies;
 #define pr_warn(...) ((void)0)
 static void msleep(unsigned int ms) { (void)ms; }
 static u32 drm_probes, step, bar1_revoked, owner_released, waiters_cancelled;
+static u32 drain_attempts;
+static struct nv_rs_kms_device *retired;
+
+static void nv_rs_nvkms_fliplock_remove(u64 key, u32 heads)
+{
+    assert(nv_rs_kms_lock.held && heads == ~0U && !retired);
+    retired = (struct nv_rs_kms_device *)(uintptr_t)key;
+}
 
 static void kms_bar1_quiesce_reset_locked(u32 gpu_id) { (void)gpu_id; }
 static void kms_close_device(struct nv_rs_kms_device *dev)
@@ -113,6 +122,10 @@ static int kms_revoke_bar1_deadline(u32 gpu_id, bool include_static,
 {
     assert(gpu_id == GPU && include_static && permanent && !runtime_owner && has_deadline);
     assert(step == 0U && !bar1_revoked && !locks_held);
+    /* Even a busy first drain must find the old request already retired. */
+    assert(retired == drm_ref && drm_ref->removing);
+    if (++drain_attempts == 1U)
+        return -EBUSY;
     (void)deadline;
     bar1_revoked = 1U;
     return 0;
@@ -139,6 +152,8 @@ static struct nv_rs_kms_device *get(struct nv_rs_kms_device *dev) { return kms_d
 static void drm_remove(u32 gpu_id)
 {
     assert(step == 0 && drm_ref->gpu_id == gpu_id && drm_ref->removing && !get(drm_ref));
+    assert(retired == drm_ref && bar1_revoked && drain_attempts == 2U);
+    retired = NULL;
     step = 1U;
     kms_close_device(drm_ref);
     drm_ref = NULL;
@@ -168,7 +183,7 @@ static void check_free(const struct nv_rs_kms_device_slot *s)
 }
 static void remove_gpu(void)
 {
-    step = bar1_revoked = owner_released = waiters_cancelled = 0;
+    step = bar1_revoked = drain_attempts = owner_released = waiters_cancelled = 0;
     nv_rs_ms_cb_remove(GPU);
     assert(bar1_revoked == 1U && step == 1U && !drm_ref && !locks_held);
 }
@@ -229,6 +244,7 @@ int main(void)
 
     /* A device keeps its mark when later removals push its GPU out of the table. */
     kms_set_gpu_removing(OTHER_GPU, true);
+    assert(retired == &other);
     for (u32 i = 0; i < NV_RS_KMS_MAX_GPUS; i++)
         kms_set_gpu_removing(0x1000U + i, true);
     mutex_lock(&nv_rs_kms_lock);
