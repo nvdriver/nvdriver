@@ -207,7 +207,7 @@ fn gpu_i2c_mc_and_internal_handlers() {
 
     // CMD_MC_0810
     assert_eq!(
-        dispatch(CMD_MC_0810, &mut vec![0u8; 123]),
+        dispatch(CMD_MC_0810, &mut [0u8; 123]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b124 = vec![0xaa; 124];
@@ -273,7 +273,7 @@ fn gpu_i2c_mc_and_internal_handlers() {
 
     // CMD_INTERNAL_0ABF
     assert_eq!(
-        dispatch(CMD_INTERNAL_0ABF, &mut vec![0u8; 95]),
+        dispatch(CMD_INTERNAL_0ABF, &mut [0u8; 95]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     for (w30, w48, want) in [
