@@ -75,12 +75,35 @@ Key module parameters:
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:
 
 ```sh
-# Read live per-GPU sensors directly from sysfs (no libnvidia-ml.so required)
+# Report board power in microwatts from each nvdriver hwmon node.
 for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)%"
+  [ "$(cat "$h/name" 2>/dev/null)" = nvdriver ] || continue
+  if [ -e "$h/power1_input" ]; then
+    field=power1_input
+    source=instantaneous
+  else
+    field=power1_average
+    source=legacy_unqualified
+  fi
+  value=$(cat "$h/$field" 2>/dev/null) || value=
+  case "$value" in
+    ''|*[!0-9]*) value=unavailable ;;
+  esac
+  printf '%s power_uw=%s power_source=%s\n' "$h" "$value" "$source"
 done
+```
 
+The tuner, GDDR5X VRAM gate and GA10x guest check prefer instantaneous `power1_input` in µW. They select
+`power1_average` only when reading `power1_input` returns `ENOENT`. A missing sample (`ENODATA`), a permission
+error or a malformed reading leaves a gap. Older drivers can serve a single sample under `power1_average`,
+so the tools label that statistic `legacy_unqualified`. A windowed average requires a verified averaging window.
+
+The GDDR5X VRAM gate records the available raw filenames in `hwmon_before` and `hwmon_after` with a
+`power_source` label. These observations are diagnostic. The guest GA10x hwmon check requires a positive board
+power observation at or below 2 kW, a positive reported cap, and the existing thermal comparison. An expired,
+unreadable, or malformed `power1_input` fails that check when the attribute exists.
+
+```sh
 # Tune GV100 GPC NAFLL clock live (takes effect within 1 s, no reload)
 echo 160 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1200 MHz
 echo 172 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1290 MHz
