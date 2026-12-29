@@ -98,6 +98,7 @@ mod fw {
     @HS_UCODE_IMPL@
     @BOOTER_STRUCT@
     @PARSE_BOOTER@
+    pub enum Parked { Free }
     @FW_RD32@
     @FW_SPAN@
     @ALIGN_UP@
@@ -391,23 +392,53 @@ impl LinuxDma {
         })
     }
 }
-struct Heap<T>(Box<T>);
-impl<T> Heap<T> {
-    unsafe fn zeroed() -> Option<Self> {
-        let available = STATE.with(|cell| {
-            let mut state = cell.borrow_mut();
-            if state.heap_failure { return false; }
-            state.live_heaps += 1;
-            true
-        });
-        if !available { return None; }
-        Some(Self(Box::new(unsafe { core::mem::zeroed() })))
+const HEAP_ALIGN: usize = 16;
+
+fn alloc_zeroed(bytes: usize) -> *mut c_void {
+    let available = STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        if state.heap_failure { return false; }
+        state.live_heaps += 1;
+        true
+    });
+    if !available { return ptr::null_mut(); }
+    let layout = std::alloc::Layout::from_size_align(bytes.max(1), HEAP_ALIGN).unwrap();
+    // SAFETY: `layout` has non-zero size and power-of-two alignment.
+    let p = unsafe { std::alloc::alloc_zeroed(layout) };
+    if p.is_null() {
+        STATE.with(|cell| { cell.borrow_mut().live_heaps -= 1; });
+        return ptr::null_mut();
     }
-    fn get(&mut self) -> &mut T { &mut self.0 }
+    p.cast()
+}
+
+struct Heap<T>(*mut T, usize);
+impl<T> Heap<T> {
+    unsafe fn from_raw(p: *mut T) -> Option<Self> {
+        assert!(core::mem::align_of::<T>() <= HEAP_ALIGN);
+        if p.is_null() { return None; }
+        Some(Self(p, core::mem::size_of::<T>()))
+    }
+    unsafe fn zeroed() -> Option<Self> {
+        assert!(core::mem::align_of::<T>() <= HEAP_ALIGN);
+        let p = alloc_zeroed(core::mem::size_of::<T>()).cast::<T>();
+        // SAFETY: `p` came from `alloc_zeroed` with `size_of::<T>()`, caller guarantees all-zero is valid for `T`.
+        unsafe { Self::from_raw(p) }
+    }
+    fn get(&mut self) -> &mut T {
+        // SAFETY: `self.0` is an exclusively owned, initialized allocation for `T`.
+        unsafe { &mut *self.0 }
+    }
     fn into_raw(self) -> *mut T { panic!("unexpected DMA leak") }
 }
 impl<T> Drop for Heap<T> {
     fn drop(&mut self) {
+        let layout = std::alloc::Layout::from_size_align(self.1.max(1), HEAP_ALIGN).unwrap();
+        // SAFETY: `self.0` was allocated with `layout` in `alloc_zeroed` and initialized as `T`.
+        unsafe {
+            ptr::drop_in_place(self.0);
+            std::alloc::dealloc(self.0.cast(), layout);
+        }
         STATE.with(|cell| {
             let mut state = cell.borrow_mut();
             assert!(state.live_heaps > 0);
@@ -590,8 +621,8 @@ const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 mod attach {
     use super::nv_rs_core::gpu::chip_arch::BootId;
     use core::cell::Cell;
-    use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
+    use super::{alloc_zeroed, c_void, fw, nv_rs_core, ptr, DmaError, Family as GspFirmwareChipFamily,
+                Heap, EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
@@ -673,6 +704,7 @@ mod attach {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64,
+        parked: fw::Parked, park_buf: Option<Heap<[u8; 1]>>,
     }
     impl Ga10xGsp {
         fn begin_provenance(&mut self) {}
