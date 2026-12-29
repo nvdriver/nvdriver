@@ -3146,6 +3146,120 @@ pub const CE_GET_HUB_PCE_MASK_V2: u32 = 0x2080_2a0e;
 pub const CE_HUB_PCE_V2_BYTES: usize = 0x88;
 /// `NV2080_CTRL_CMD_INTERNAL_HSHUB_GET_NUM_UNITS` (ctrl2080internal.h): numHshubs.
 pub const HSHUB_GET_NUM_UNITS: u32 = 0x2080_0a8b;
+/// `NV2080_CTRL_CMD_INTERNAL_CE_GET_PCE_CONFIG_FOR_LCE_TYPE` (ctrl2080ce.h): lceType, metadataForLceType, numPces 8,
+/// numLces 0xc, supportedPceMask 0x10, supportedLceMask 0x14, pcePerHshub 0x18.
+pub const CE_GET_PCE_CONFIG_FOR_LCE_TYPE: u32 = 0x2080_2a0f;
+pub const CE_PCE_CONFIG_BYTES: usize = 0x1c;
+/// `NV2080_CTRL_CE_LCE_TYPE_SCRUB`, the type GB202 asks for.
+pub const CE_LCE_TYPE_SCRUB: u32 = 3;
+
+/// No LCE for a PCE, no shared LCE for a GRCE (`NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_INVALID_LCE`).
+const CE_NO_LCE: u32 = 0xf;
+
+/// `CE_GET_LOWEST_AVAILABLE_IDX` (kernel_ce_private.h): 0 and all ones have no index and give `u32::MAX`.
+const fn ce_lowest_idx(x: u32) -> u32 {
+    if x == 0 || x == u32::MAX {
+        u32::MAX
+    } else {
+        x.trailing_zeros()
+    }
+}
+
+/// Fills the UPDATE_PCE_LCE_MAPPINGS_V2 params for shim 0; PCEs from `pces` on have no LCE.
+fn write_pce_lce_v2(
+    out: &mut [u8],
+    map: &[u32; 32],
+    pces: usize,
+    grce: &[u32; 4],
+    expose: u32,
+) -> Result<()> {
+    for (i, &m) in map.iter().enumerate() {
+        wr32(out, 4 * i, if i < pces { m } else { CE_NO_LCE })?;
+    }
+    for (i, &g) in grce.iter().enumerate() {
+        wr32(out, 0x80 + 4 * i, g)?;
+    }
+    wr32(out, 0x90, expose)?;
+    wr32(out, 0x94, 1)?;
+    wr32(out, 0x98, 0)
+}
+
+/// The PCE-LCE map NVIDIA's kernel side sends a GB202, GB203, GB205, GB206 or GB207 at load (580.178.04
+/// `kceGetMappings_GB202`: `kceMapAsyncLceDefault_GB202`, `kceMapPceLceForGRCE_GB202`, returned through
+/// `kceGetNvlinkAutoConfigCeValues_GA100`): each of the at most two scrub LCEs GSP-RM names, from LCE 4 up, takes the
+/// next `numPces` PCEs, and GRCE 0 shares the odd one. `cfg` is the CE_GET_PCE_CONFIG_FOR_LCE_TYPE reply for
+/// [`CE_LCE_TYPE_SCRUB`], `out` the UPDATE_PCE_LCE_MAPPINGS_V2 params. Returns exposeCeMask. A reply that names too
+/// few PCEs or LCEs is an error: stock would index its map with -1, or expose an LCE whose PCEs do not exist.
+pub fn gb202_pce_lce_map(cfg: &[u8], out: &mut [u8]) -> Result<u32> {
+    const PCES: usize = 4; // NV_CE_BASE_PCE2LCE_CONFIG__SIZE_1 (gb202 dev_ce_base.h)
+    const PCE_MASK: u32 = (1 << PCES) - 1; // a reply bit at or above PCES names no PCE
+    const ASYNC_LCES: u32 = !0xf; // NV_CE_EVEN_ASYNC_LCE_MASK | NV_CE_ODD_ASYNC_LCE_MASK
+    const ODD_ASYNC_LCES: u32 = 0xaaaa_aaa0;
+    if cfg.len() < CE_PCE_CONFIG_BYTES || out.len() < CE_PCE_LCE_V2_BYTES {
+        return Err(Error::Truncated);
+    }
+    let (per_lce, num_lces) = (rd32(cfg, 8)?, rd32(cfg, 0xc)?);
+    let mut pces = rd32(cfg, 0x10)? & PCE_MASK;
+    let mut lces = rd32(cfg, 0x14)? & ASYNC_LCES;
+    if num_lces > 2 {
+        return Err(Error::BadLayout); // NV_ERR_INVALID_STATE
+    }
+    let mut map = [CE_NO_LCE; 32];
+    let mut expose = 0u32;
+    for _ in 0..num_lces {
+        let l = ce_lowest_idx(lces);
+        if l == u32::MAX {
+            return Err(Error::NotFound);
+        }
+        lces &= !(1 << l);
+        for _ in 0..per_lce {
+            let p = ce_lowest_idx(pces);
+            *map.get_mut(p as usize).ok_or(Error::NotFound)? = l;
+            pces &= !(1 << p);
+        }
+        expose |= 1 << l;
+    }
+    // the first PCE on an odd async LCE names it; with none stock shares LCE 0
+    let mut shared = 0;
+    for &l in map.iter().take(PCES) {
+        if l != CE_NO_LCE && (ODD_ASYNC_LCES >> (l & 31)) & 1 != 0 {
+            shared = l;
+            break;
+        }
+    }
+    // the other GRCEs are not shared
+    write_pce_lce_v2(
+        out,
+        &map,
+        PCES,
+        &[1 << 30 | (shared & 0xf), 0, 0, 0],
+        expose,
+    )?;
+    Ok(expose)
+}
+
+/// Asks GSP-RM for the scrub LCE config, builds [`gb202_pce_lce_map`] from it and sends that. `control` is
+/// `GSP_RM_CONTROL` on the internal subdevice: (status, reply copied back) or an errno. `cfg` and `upd` are zeroed
+/// buffers. Returns whether the update was attempted, with its outcome, or else the outcome that stopped it: the
+/// query's, or -EINVAL for a reply that was not copied back or gives no map (`upd` then stays zero).
+pub fn gb202_send_pce_lce_map(
+    cfg: &mut [u8],
+    upd: &mut [u8],
+    mut control: impl FnMut(u32, &mut [u8]) -> core::result::Result<(u32, bool), i32>,
+) -> (bool, core::result::Result<u32, i32>) {
+    const EINVAL: i32 = -22;
+    if wr32(cfg, 0, CE_LCE_TYPE_SCRUB).is_err() {
+        return (false, Err(EINVAL));
+    }
+    match control(CE_GET_PCE_CONFIG_FOR_LCE_TYPE, cfg) {
+        Ok((0, true)) if gb202_pce_lce_map(cfg, upd).is_ok() => {
+            (true, control(CE_UPDATE_PCE_LCE_V2, upd).map(|(st, _)| st))
+        }
+        Ok((0, _)) => (false, Err(EINVAL)),
+        Ok((status, _)) => (false, Ok(status)),
+        Err(e) => (false, Err(e)),
+    }
+}
 
 /// The PCE-LCE map NVIDIA's kernel side sends a single PCIe GA100 with no NVLink peer at load (OGKM 580.178.04
 /// `kceTopLevelPceLceMappingsUpdate_IMPL`, kernel_ce.c:708; `kceGetMappings_GA100` and the functions it calls,
@@ -3155,20 +3269,14 @@ pub const HSHUB_GET_NUM_UNITS: u32 = 0x2080_0a8b;
 /// UPDATE_PCE_LCE_MAPPINGS_V2 params. Returns exposeCeMask. Hub masks hold disjoint PCEs, so one taken mask serves
 /// all hubs.
 pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]) -> Result<u32> {
-    const NONE: u32 = 0xf;
+    const NONE: u32 = CE_NO_LCE;
     const PCES: usize = 18; // NV_CE_PCE2LCE_CONFIG__SIZE_1 (ga100 dev_ce.h)
     const PCE_MASK: u32 = (1 << PCES) - 1; // a reply bit at or above PCES names no PCE
     if hub.len() < CE_HUB_PCE_V2_BYTES || out.len() < CE_PCE_LCE_V2_BYTES {
         return Err(Error::Truncated);
     }
-    // CE_GET_LOWEST_AVAILABLE_IDX: no bit -> 0xffffffff; a bit of an index >= 32 wraps as on x86
-    let low = |x: u32| {
-        if x == 0 || x == u32::MAX {
-            u32::MAX
-        } else {
-            x.trailing_zeros()
-        }
-    };
+    let low = ce_lowest_idx;
+    // a bit of an index >= 32 wraps as on x86
     let bit = |i: u32| 1u32.wrapping_shl(i);
     let fb = rd32(hub, 0x80)? & PCE_MASK;
     let mut map = [NONE; 32];
@@ -3222,16 +3330,7 @@ pub fn ga100_pce_lce_map(hub: &[u8], num_hshubs: u32, gen4: bool, out: &mut [u8]
             lces &= !bit(l);
         }
     }
-    for (i, &m) in map.iter().enumerate() {
-        wr32(out, 4 * i, if i < PCES { m } else { NONE })?;
-    }
-    wr32(out, 0x80, grce[0])?;
-    wr32(out, 0x84, grce[1])?;
-    wr32(out, 0x88, NONE)?;
-    wr32(out, 0x8c, NONE)?;
-    wr32(out, 0x90, expose)?;
-    wr32(out, 0x94, 1)?;
-    wr32(out, 0x98, 0)?;
+    write_pce_lce_v2(out, &map, PCES, &[grce[0], grce[1], NONE, NONE], expose)?;
     Ok(expose)
 }
 
@@ -9597,6 +9696,165 @@ mod tests {
         let glue = include_str!("../../kernel/ga10x.rs");
         assert!(glue.contains("self.ce_pce_lce_update();"));
         assert!(glue.contains("self.mem.ce_class_db = ga100"));
+    }
+
+    #[test]
+    fn gb202_copy_engines_get_the_stock_pce_lce_map() {
+        let cfg = |per_lce: u32, lces: u32, pce_mask: u32, lce_mask: u32| {
+            let mut b = [0u8; CE_PCE_CONFIG_BYTES];
+            for (off, v) in [
+                (8, per_lce),
+                (0xc, lces),
+                (0x10, pce_mask),
+                (0x14, lce_mask),
+            ] {
+                wr32(&mut b, off, v).unwrap();
+            }
+            b
+        };
+        let mut out = [0u8; CE_PCE_LCE_V2_BYTES];
+        // [E] kceMapAsyncLceDefault_GB202 (0x18ada0) then kceMapPceLceForGRCE_GB202 (0x18b060) of the 580.178.04
+        // nv-kernel.o_binary (open flavour), emulated with these replies: map, GRCE 0, exposeCeMask. The first is the
+        // map the source comment names (PCEs 0, 1 on LCE 4 and 2, 3 on LCE 5).
+        for (reply, map, grce0, expose) in [
+            (cfg(2, 2, 0xf, 0x30), [4, 4, 5, 5], 0x4000_0005, 0x30),
+            (cfg(1, 2, 0xf, 0x30), [4, 5, 15, 15], 0x4000_0005, 0x30),
+            (cfg(2, 1, 0xf, 0x30), [4, 4, 15, 15], 0x4000_0000, 0x10),
+            (cfg(2, 2, 0xf, 0x3ff), [4, 4, 5, 5], 0x4000_0005, 0x30),
+            (cfg(1, 2, 0xc, 0x3c0), [15, 15, 6, 7], 0x4000_0007, 0xc0),
+            (cfg(4, 1, 0xf, 0x20), [5, 5, 5, 5], 0x4000_0005, 0x20),
+            (cfg(2, 0, 0xf, 0x30), [15; 4], 0x4000_0000, 0),
+            (cfg(0, 2, 0xf, 0x30), [15; 4], 0x4000_0000, 0x30),
+        ] {
+            assert_eq!(gb202_pce_lce_map(&reply, &mut out), Ok(expose));
+            let sent: [u32; 4] = core::array::from_fn(|i| rd32(&out, 4 * i).unwrap());
+            assert_eq!(sent, map);
+            for i in 4..32 {
+                assert_eq!(rd32(&out, 4 * i), Ok(0xf));
+            }
+            // GRCE 1-3 leave the map function as 0xf, which kceGetNvlinkAutoConfigCeValues_GA100 (0x187250) turns to 0
+            let tail: [u32; 7] = core::array::from_fn(|i| rd32(&out, 0x80 + 4 * i).unwrap());
+            assert_eq!(tail, [grce0, 0, 0, 0, expose, 1, 0]);
+        }
+        // three LCEs: NV_ERR_INVALID_STATE; masks with too few bits: no map
+        assert_eq!(
+            gb202_pce_lce_map(&cfg(2, 3, 0xf, 0x70), &mut out),
+            Err(Error::BadLayout)
+        );
+        assert_eq!(
+            gb202_pce_lce_map(&cfg(2, 2, 0x7, 0x30), &mut out),
+            Err(Error::NotFound)
+        );
+        // PCEs from 4 on do not exist: LCE 5 is not exposed on them
+        for pce_mask in [0x33, 0xf0, 0xffff_fff3] {
+            assert_eq!(
+                gb202_pce_lce_map(&cfg(2, 2, pce_mask, 0x30), &mut out),
+                Err(Error::NotFound)
+            );
+        }
+        assert_eq!(
+            gb202_pce_lce_map(&cfg(2, 2, 0xffff, 0x30), &mut out),
+            Ok(0x30)
+        );
+        assert_eq!(
+            gb202_pce_lce_map(&cfg(2, 2, 0xf, 0x1f), &mut out),
+            Err(Error::NotFound)
+        );
+        assert_eq!(
+            gb202_pce_lce_map(&cfg(u32::MAX, 1, u32::MAX, 0x10), &mut out),
+            Err(Error::NotFound)
+        );
+        assert!(gb202_pce_lce_map(&[0; CE_PCE_CONFIG_BYTES - 1], &mut out).is_err());
+        assert!(gb202_pce_lce_map(&cfg(2, 2, 0xf, 0x30), &mut out[..0x98]).is_err());
+    }
+
+    #[test]
+    fn gb202_reports_an_attempted_update_only_when_it_was_sent() {
+        // (query answer, numPces, update answer) -> (attempted, outcome)
+        for (query, pces, update, want) in [
+            (Ok((0, true)), 2, Ok((0, true)), (true, Ok(0))),
+            (Ok((0, true)), 2, Ok((0, false)), (true, Ok(0))),
+            (Ok((0, true)), 2, Ok((0x56, true)), (true, Ok(0x56))),
+            (Ok((0, true)), 2, Err(-110), (true, Err(-110))),
+            (Ok((0, true)), 3, Ok((0, true)), (false, Err(-22))), // six PCEs of four: no map
+            (Ok((0, false)), 2, Ok((0, true)), (false, Err(-22))),
+            (Ok((0x56, true)), 2, Ok((0, true)), (false, Ok(0x56))),
+            (Err(-110), 2, Ok((0, true)), (false, Err(-110))),
+        ] {
+            let mut cfg = [0u8; CE_PCE_CONFIG_BYTES];
+            let mut upd = [0u8; CE_PCE_LCE_V2_BYTES];
+            let mut cmds = std::vec::Vec::new();
+            let got = gb202_send_pce_lce_map(&mut cfg, &mut upd, |cmd, p| {
+                cmds.push(cmd);
+                if cmd == CE_UPDATE_PCE_LCE_V2 {
+                    assert_eq!(rd32(p, 0x90), Ok(0x30));
+                    return update;
+                }
+                assert_eq!((p.len(), rd32(p, 0)), (0x1c, Ok(CE_LCE_TYPE_SCRUB)));
+                for (off, v) in [(8, pces), (0xc, 2), (0x10, 0xf), (0x14, 0x30)] {
+                    wr32(p, off, v).unwrap();
+                }
+                query
+            });
+            assert_eq!(got, want);
+            let sent = [CE_GET_PCE_CONFIG_FOR_LCE_TYPE, CE_UPDATE_PCE_LCE_V2];
+            assert_eq!(cmds, sent[..1 + usize::from(want.0)]);
+            assert_eq!(upd == [0; CE_PCE_LCE_V2_BYTES], !want.0);
+        }
+    }
+
+    #[test]
+    fn gb202_pce_lce_update_goes_before_the_class_db_sync() {
+        let glue = include_str!("../../kernel/ga10x.rs");
+        let call = glue
+            .find("ce_map_sent = self.ce_pce_lce_update_gb202();")
+            .unwrap();
+        assert!(glue[..call].ends_with(
+            r#"} else if !self.gmc() && self.boot_id().has_gb202_ce_map() {
+            // the control layouts are verified for the 580 GSP-RM only
+            "#
+        ));
+        assert!(
+            call < glue
+                .find("if !self.ce_class_db() && ce_map_sent {")
+                .unwrap()
+        );
+        let (_, body) = glue
+            .split_once("fn ce_pce_lce_update_gb202(&mut self) -> bool {")
+            .unwrap();
+        let (body, _) = body.split_once("\n    }").unwrap();
+        // an earlier unanswered request skips the step before its first request
+        let budget = body.find("if self.nvlink_query_budget_spent() {").unwrap();
+        assert!(budget < body.find("fw::gb202_send_pce_lce_map(").unwrap());
+        // only a refused or unsent update leaves the boot map for certain
+        assert!(body
+            .trim_end()
+            .ends_with("attempted && matches!(r, Ok(0) | Err(_))"));
+        // the boot note says whether the update was attempted
+        assert!(body.contains("let (attempted, r) = fw::gb202_send_pce_lce_map(cfg, upd, "));
+        let (yes, no) = body
+            .split_once("if attempted {")
+            .unwrap()
+            .1
+            .split_once("} else {")
+            .unwrap();
+        assert!(yes.contains("CE PCE-LCE update attempted ("));
+        assert!(no.trim_start().starts_with("NOT_SENT\n"));
+        assert!(body.contains(r#"NOT_SENT: &[u8] = b"CE PCE-LCE update not sent ("#));
+        for (implementation, gb202) in [
+            (2, true),
+            (3, true),
+            (4, false),
+            (5, true),
+            (6, true),
+            (7, true),
+            (0xb, false),
+            (0xc, false),
+        ] {
+            let id = crate::gpu::chip_arch::BootId::decode(0, 0x1b00_0000 | implementation << 20);
+            assert_eq!(id.has_gb202_ce_map(), gb202, "{implementation:#x}");
+        }
+        assert!(!crate::gpu::chip_arch::BootId::decode(0, 0x1920_0000).has_gb202_ce_map());
     }
 
     #[test]

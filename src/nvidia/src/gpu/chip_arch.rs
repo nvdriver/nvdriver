@@ -87,6 +87,15 @@ impl BootId {
         )
     }
 
+    /// The chips whose copy-engine map is `kceGetMappings_GB202` with the `_GB202` steps under it
+    /// (`g_kernel_ce_nvoc.c` of 580.178.04: GB202, GB203, GB205, GB206, GB207). GB20B and GB20C have their own steps.
+    pub const fn has_gb202_ce_map(&self) -> bool {
+        matches!(
+            (self.arch_family(), self.implementation),
+            (Some(ArchFamily::Blackwell2), 0x2 | 0x3 | 0x5..=0x7)
+        )
+    }
+
     /// Whether 620.85.02 GSP-RM answers `0x2080_9029` (client clock-domain info) with the byte at `+0x08` set: the
     /// byte 620 NVML's GPC/memory VF-offset getters test before they take the `0x2080_9030` client control path
     /// (`libnvidia-ml.so.620.85.02` `0x119c1d`; with it zero they return NOT_SUPPORTED to a caller that falls back to
