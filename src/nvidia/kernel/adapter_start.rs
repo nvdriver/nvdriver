@@ -3391,6 +3391,7 @@ fn try_gp107_signed_runtime(
         Err(-2) => return Ok(false),
         Err(error) => return Err(error),
     };
+    unsafe { gp107_firmware::note_clk_regs(lease, pci, 0x4c47_0290) };
     note_gp107_firmware(pci, &firmware)?;
     let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
         serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, None)

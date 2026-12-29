@@ -106,6 +106,8 @@ pub enum Memory {
 
 pub trait Io {
     type Timeout;
+    /// Diagnostic note hook (no-op unless the provider records notes).
+    fn note(&mut self, _code: u32, _value: u32) {}
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus>;
     /// The GPU timeout record with the default interval and flags zero.
@@ -585,12 +587,15 @@ pub fn load<S: Io>(io: &mut S, inputs: &Inputs) -> Result<Outcome, NvStatus> {
     if inputs.surface_bytes >= 0x2000_0000 || inputs.instance_address & 0xfff != 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+    io.note(0x4c47_02b3, inputs.surface_bytes);
     let mut run = Run {
         arguments: [0; ARGUMENT_BYTES],
         state: 0,
         surface_va: 0,
     };
     let status = body(io, inputs, &mut run)?;
+    io.note(0x4c47_02c0, status.0);
+    io.note(0x4c47_02c1, run.state);
     Ok(Outcome {
         status,
         arguments: run.arguments,

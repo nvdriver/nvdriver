@@ -151,8 +151,10 @@ fn inputs(framebuffer: Framebuffer) -> pmu_ls_start::Inputs {
         // GP107's PMU+2f8 returns immediately and the GCX child with
         // GPU+998 clear has no access. The GV100 prefix reads scratch here.
         gcx: false,
-        // NVIDIA's GP107 driver reapplies both PMU gating tables after the CPU start.
-        lpwr_gating: true,
+        // GP104's working signed PMU path passes false (gp104_pmu_i2c.rs
+        // Inputs). Try the same on GP107: the post-boot gating writes are the
+        // only Inputs difference and run after the CPU start.
+        lpwr_gating: false,
         second_surface: false,
     }
 }
@@ -600,7 +602,116 @@ impl BoardGroups {
         fll: &[u8],
         status: &[u8],
     ) -> Result<OperatingPoint, NvStatus> {
-        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)?;
+        // p19 diag: which boost_operating_point stage rejects this board?
+        // 04d0 boost freq, 04d1 boost pstate, 04d2..04d4 GPC nominal/min/max,
+        // 04d5 memory nominal, 04d6 video max, 04d7 status count,
+        // 04d8 last point freq, 04d9 last point uV, 04da error status
+        // (absent 04da + present 01a1 = boost accepted).
+        // 04dc rom.len, 04dd fll.len, 04de status.len,
+        // 04df/04e0 first two fll header words (LE).
+        // u32::MAX = sentinel: that parse stage failed or the entry is
+        // missing; a missing note must never be ambiguous again.
+        io.note(0x4c47_04dc, rom.len() as u32);
+        io.note(0x4c47_04dd, fll.len() as u32);
+        io.note(0x4c47_04de, status.len() as u32);
+        io.note(
+            0x4c47_04df,
+            fll.get(0..4).map_or(u32::MAX, |b| {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            }),
+        );
+        io.note(
+            0x4c47_04e0,
+            fll.get(4..8).map_or(u32::MAX, |b| {
+                u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            }),
+        );
+        match gp107_clock_pstate::ClockPstates::from_rom(rom) {
+            Ok(pstates) => match pstates.boost_clock(0) {
+                Some(boost) => {
+                    io.note(0x4c47_04d0, boost.frequency_mhz);
+                    io.note(0x4c47_04d1, u32::from(boost.pstate_id));
+                    match pstates.state_by_id(boost.pstate_id) {
+                        Some(active) => {
+                            io.note(
+                                0x4c47_04d2,
+                                active
+                                    .clocks
+                                    .get(0)
+                                    .map_or(u32::MAX, |c| u32::from(c.nominal_mhz)),
+                            );
+                            io.note(
+                                0x4c47_04d3,
+                                active
+                                    .clocks
+                                    .get(0)
+                                    .map_or(u32::MAX, |c| u32::from(c.min_mhz)),
+                            );
+                            io.note(
+                                0x4c47_04d4,
+                                active
+                                    .clocks
+                                    .get(0)
+                                    .map_or(u32::MAX, |c| u32::from(c.max_mhz)),
+                            );
+                            io.note(
+                                0x4c47_04d5,
+                                active
+                                    .clocks
+                                    .get(2)
+                                    .map_or(u32::MAX, |c| u32::from(c.nominal_mhz)),
+                            );
+                            io.note(
+                                0x4c47_04d6,
+                                active
+                                    .clocks
+                                    .get(7)
+                                    .map_or(u32::MAX, |c| u32::from(c.max_mhz)),
+                            );
+                        }
+                        None => {
+                            for code in 0x4c47_04d2..=0x4c47_04d6 {
+                                io.note(code, u32::MAX);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for code in 0x4c47_04d0..=0x4c47_04d6 {
+                        io.note(code, u32::MAX);
+                    }
+                }
+            },
+            Err(_) => {
+                for code in 0x4c47_04d0..=0x4c47_04d6 {
+                    io.note(code, u32::MAX);
+                }
+            }
+        }
+        let count = status
+            .get(4..6)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]));
+        io.note(0x4c47_04d7, count.map_or(u32::MAX, u32::from));
+        match count {
+            Some(count) if count > 0 => {
+                match gp107_clock_points::evaluated_point(status, usize::from(count) - 1) {
+                    Ok(last) => {
+                        io.note(0x4c47_04d8, u32::from(last.frequency_mhz));
+                        io.note(0x4c47_04d9, last.voltage_uv);
+                    }
+                    Err(_) => {
+                        io.note(0x4c47_04d8, u32::MAX);
+                        io.note(0x4c47_04d9, u32::MAX);
+                    }
+                }
+            }
+            _ => {
+                io.note(0x4c47_04d8, u32::MAX);
+                io.note(0x4c47_04d9, u32::MAX);
+            }
+        }
+        let point = gp107_clock_transition::boost_operating_point(rom, fll, status)
+            .inspect_err(|status| io.note(0x4c47_04da, status.0))?;
         io.note(0x4c47_01a1, point.clocks.gpc_khz);
         io.note(0x4c47_01a2, point.clocks.xbar_khz);
         io.note(0x4c47_01a3, point.clocks.sys_khz);
@@ -657,7 +768,23 @@ impl BoardGroups {
     #[inline(never)]
     fn verify_fll(io: &mut PmuIo<'_, '_>, fll: &[u8], expected: FllClocks) -> Result<(), NvStatus> {
         let start = io.clock.monotonic_ns();
+        let mut first = true;
         loop {
+            if first {
+                first = false;
+                io.note(0x4c47_02a6, expected.gpc_khz);
+                io.note(0x4c47_02a7, expected.xbar_khz);
+                io.note(0x4c47_02a8, expected.sys_khz);
+                for index in 0..4usize {
+                    let base = FLL_BASES[index];
+                    let control =
+                        super::read_pri_status(io.aperture.guard, base).unwrap_or(u32::MAX);
+                    let request = super::read_pri_status(io.aperture.guard, base + 0x58)
+                        .unwrap_or(u32::MAX);
+                    io.note(0x4c47_0298 + index as u32, control);
+                    io.note(0x4c47_029c + index as u32, request);
+                }
+            }
             let observed = Self::read_fll_requests(io, fll);
             if observed == Ok(expected) {
                 return Ok(());
@@ -744,7 +871,10 @@ impl BoardGroups {
         target_uv: u32,
     ) -> Result<(), NvStatus> {
         Self::wait_for_vid(io, vid, duty, target_uv)?;
-        if Self::read_logic_voltage(io, transport)? != target_uv {
+        let observed = Self::read_logic_voltage(io, transport)?;
+        io.note(0x4c47_02a3, observed);
+        if observed != target_uv {
+            io.note(0x4c47_02a4, target_uv);
             return Err(INVALID_STATE);
         }
         Ok(())
@@ -804,14 +934,21 @@ impl BoardGroups {
         uv: u32,
     ) -> Result<(), NvStatus> {
         let start = io.clock.monotonic_ns();
+        let mut last_duty = u32::MAX;
         loop {
             match Self::read_vid(io, vid) {
-                Ok(observed) if observed == (duty, uv) => return Ok(()),
+                Ok(observed) if observed == (duty, uv) => {
+                    io.note(0x4c47_02a1, duty);
+                    return Ok(());
+                }
+                Ok(observed) => last_duty = observed.0,
                 Err(IO_ERROR) => return Err(IO_ERROR),
                 // The PWM trigger can remain set while a new duty is latching.
                 _ => {}
             }
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
+                io.note(0x4c47_02a2, last_duty);
+                io.note(0x4c47_02a5, duty);
                 return Err(pmu_ls_start::TIMEOUT);
             }
             unsafe { nv_rs_os_schedule_tick() };
@@ -1014,12 +1151,22 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
+        let before_10c =
+            super::read_pri_status(io.aperture.guard, PMU + 0x10c).unwrap_or(u32::MAX);
+        let before_110 =
+            super::read_pri_status(io.aperture.guard, PMU + 0x110).unwrap_or(u32::MAX);
+        io.note(0x4c47_02c2, before_10c);
+        io.note(0x4c47_02c3, before_110);
         let result = gp107_pmu_init::start(
             &mut io,
             &inputs(self.framebuffer),
             &mut self.transport,
             || unsafe { nv_rs_os_schedule_tick() },
         );
+        let after_10c = super::read_pri_status(io.aperture.guard, PMU + 0x10c).unwrap_or(u32::MAX);
+        let after_110 = super::read_pri_status(io.aperture.guard, PMU + 0x110).unwrap_or(u32::MAX);
+        io.note(0x4c47_02c4, after_10c);
+        io.note(0x4c47_02c5, after_110);
         let result = match &result {
             Ok(receipt) => {
                 io.note(0x4c47_00d1, u32::from(receipt.falcon_value));
@@ -1047,7 +1194,7 @@ impl Session {
         &mut self,
         aperture: &mut Aperture<'_>,
         board: &BoardGroups,
-    ) -> Result<RuntimeClock, StartError> {
+    ) -> Result<Option<RuntimeClock>, StartError> {
         let mut io = PmuIo {
             aperture,
             framebuffer: self.framebuffer,
@@ -1061,7 +1208,7 @@ impl Session {
         let result =
             Self::configure_runtime_clock(&mut io, &mut self.transport, board, &mut vfe_touched);
         match result {
-            Ok(clock) => Ok(clock),
+            Ok(clock) => Ok(Some(clock)),
             Err(error) => {
                 let cleanup = if vfe_touched && !self.transport.has_failed() {
                     BoardGroups::set_vfe_active(&mut io, &mut self.transport, false)
@@ -1082,9 +1229,41 @@ impl Session {
                     // Reset the Falcon and let the outer transaction verify its
                     // original clock baseline before releasing the reservation.
                     self.reset_on_stop = true;
+                    io.note(0x4c47_01b5, error as u32);
+                    return Err(StartError::Init(error));
                 }
                 io.note(0x4c47_01b5, error as u32);
-                Err(StartError::Init(error))
+                // Degrade only on the known pre-apply boost rejection:
+                // -95 NOT_SUPPORTED from boost_operating_point, after VFE
+                // was touched and cleaned up, transport still healthy
+                // (rechecked here, after the cleanup above). Any other
+                // configure error may leave a partial clock transition or
+                // a desynced transport: keep the Init path.
+                if error != -95 || !vfe_touched || self.transport.has_failed() {
+                    self.reset_on_stop = true;
+                    return Err(StartError::Init(error));
+                }
+                // Baseline readback (observational, not a proof): raw FLL
+                // control/request registers after VFE cleanup, same reads
+                // as verify_fll (0298/029c). 04e1..04e4 control,
+                // 04e5..04e8 request, u32::MAX = read failed. Compare
+                // against the pre-configure CLK dumps; no unchanged
+                // baseline is claimed without that comparison.
+                for index in 0..4usize {
+                    let base = FLL_BASES[index];
+                    let control =
+                        super::read_pri_status(io.aperture.guard, base).unwrap_or(u32::MAX);
+                    let request = super::read_pri_status(io.aperture.guard, base + 0x58)
+                        .unwrap_or(u32::MAX);
+                    io.note(0x4c47_04e1 + index as u32, control);
+                    io.note(0x4c47_04e5 + index as u32, request);
+                }
+                // The PMU session is up (INIT, ACR region, SEC2 bootstrap);
+                // a boost-point rejection must not kill the whole PMU
+                // cycle and poison the legacy fallback. Run at default
+                // clocks without runtime clock control instead.
+                io.note(0x4c47_04db, 1);
+                Ok(None)
             }
         }
     }
@@ -1096,6 +1275,7 @@ impl Session {
         board: &BoardGroups,
         vfe_touched: &mut bool,
     ) -> Result<RuntimeClock, i32> {
+        io.note(0x4c47_02a0, 1);
         let tables = board.load_tables(io, transport).map_err(errno)?;
         let mut status = ImageBuffer::allocate(gp107_clock_points::STATUS_BYTES)?;
         gp107_clock_points::serialize_status(tables.points, status.bytes_mut()).map_err(errno)?;
@@ -1826,6 +2006,10 @@ impl gr_level::FuseDiagnostics for PmuIo<'_, '_> {
 impl pmu_ls_start::Io for PmuIo<'_, '_> {
     type Timeout = u64;
 
+    fn note(&mut self, code: u32, value: u32) {
+        PmuIo::note(self, code, value)
+    }
+
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.register(offset)
     }
@@ -1980,6 +2164,14 @@ impl pmu_ls_start::Io for PmuIo<'_, '_> {
 
 impl pmu_fbq::Io for PmuIo<'_, '_> {
     type Timeout = u64;
+
+    fn diag_enabled(&self) -> bool {
+        true
+    }
+
+    fn diag(&mut self, code: u32, value: u32) {
+        PmuIo::note(self, code, value)
+    }
 
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         self.register(offset)

@@ -27,6 +27,30 @@ mod pmu;
 
 const REGION_BYTES: u32 = 0x40000;
 const PMU_REGION_BYTES: u32 = 0x100000;
+
+/// Isolation switch from the kernel side (gp107_pack_variant): 0 full pack,
+/// 1 ACR ucode from linux-firmware, 2 WPR shadow from sec2 linux-firmware.
+fn pack_variant() -> u32 {
+    unsafe extern "C" {
+        fn nv_rs_gp107_pack_variant() -> u32;
+    }
+    unsafe { nv_rs_gp107_pack_variant() }
+}
+
+/// Dump eight words of the CLK register window 0x600..0x61c at `base_code`.
+fn note_clk_block(guard: &mut LockedGpuRegisters, pci: *mut c_void, base_code: u32) {
+    for index in 0..8u32 {
+        let value = guard.read(0x600 + index * 4).unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(pci, base_code + index, value) };
+    }
+}
+
+/// Same dump for the legacy (=0) reference path.
+pub(crate) unsafe fn note_clk_regs(lease: &GpuLease, pci: *mut c_void, base_code: u32) {
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        note_clk_block(&mut guard, pci, base_code);
+    }
+}
 const ACR_CODE_BYTES: usize = 0x10000;
 
 unsafe extern "C" {
@@ -326,36 +350,35 @@ unsafe fn prepare_image(
             ],
         )?;
         let (shadow, load_ucode) = if let Some(registers) = pmu {
-            (
+            // Isolation experiment (gp107_pack_variant): 1 replaces only the ACR
+            // ucode with linux-firmware, 2 replaces only the WPR shadow with the
+            // sec2 linux-firmware composition. 0 is the full pack.
+            let variant = pack_variant();
+            let shadow = if variant == 2 {
+                compose_sec2_shadow(pci, fecs.borrow(), gpccs.borrow(), protected_address)?
+            } else {
                 compose_pmu_shadow(
                     pci,
                     fecs.borrow(),
                     gpccs.borrow(),
                     registers,
                     protected_address,
-                )?,
-                request_nvidia_acr(pci)?,
-            )
-        } else {
-            let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
-            let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
-            let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
-            let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize)?;
-            let used = gp107_wpr::compose(
-                fecs.borrow(),
-                gpccs.borrow(),
-                Sec2Firmware {
-                    descriptor: descriptor.bytes(),
-                    image: image.bytes(),
-                    signature: signature.bytes(),
-                },
-                protected_address,
-                shadow.bytes_mut(),
-            )
-            .map_err(|_| -22)?;
-            if used != REGION_BYTES {
-                return Err(-22);
+                )?
+            };
+            let load_ucode = if variant == 1 {
+                LoadUcode::Linux(FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?)
+            } else {
+                request_nvidia_acr(pci)?
+            };
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_023b, variant);
+                nv_rs_bringup_note(pci, 0x4c47_023c, u32::from(variant == 1));
+                nv_rs_bringup_note(pci, 0x4c47_023d, u32::from(variant == 2));
             }
+            (shadow, load_ucode)
+        } else {
+            let shadow =
+                compose_sec2_shadow(pci, fecs.borrow(), gpccs.borrow(), protected_address)?;
             let load = FirmwareBytes::request(pci, gp107_file!("acr/ucode_load"))?;
             (shadow, LoadUcode::Linux(load))
         };
@@ -436,6 +459,35 @@ fn decode_firmware_record(pack: &Pack<'_>, descriptor: u32) -> Result<Firmware, 
 }
 
 #[inline(never)]
+unsafe fn compose_sec2_shadow(
+    pci: *mut c_void,
+    fecs: GraphicsFirmware<'_>,
+    gpccs: GraphicsFirmware<'_>,
+    protected_address: u64,
+) -> Result<ImageBuffer, i32> {
+    let descriptor = FirmwareBytes::request(pci, gp107_file!("sec2/desc-1"))?;
+    let image = FirmwareBytes::request(pci, gp107_file!("sec2/image-1"))?;
+    let signature = FirmwareBytes::request(pci, gp107_file!("sec2/sig-1"))?;
+    let mut shadow = ImageBuffer::allocate(REGION_BYTES as usize)?;
+    let used = gp107_wpr::compose(
+        fecs,
+        gpccs,
+        Sec2Firmware {
+            descriptor: descriptor.bytes(),
+            image: image.bytes(),
+            signature: signature.bytes(),
+        },
+        protected_address,
+        shadow.bytes_mut(),
+    )
+    .map_err(|_| -22)?;
+    if used != REGION_BYTES {
+        return Err(-22);
+    }
+    Ok(shadow)
+}
+
+#[inline(never)]
 unsafe fn compose_pmu_shadow(
     pci: *mut c_void,
     fecs: GraphicsFirmware<'_>,
@@ -474,6 +526,25 @@ unsafe fn compose_pmu_shadow(
             pmu_hwcfg: registers.pmu_hwcfg,
             sec2_hwcfg: registers.sec2_hwcfg,
         };
+        // Variant 1 experiment: the GP104/GP106 signed PMU WPR registers only
+        // PMU and SEC2 (no NVDEC, no DPU). Drop the auxiliary clients in that
+        // variant to test whether the extra entries stop the HS from loading
+        // the PMU.
+        if pack_variant() == 1 {
+            let used = gp107_wpr::compose_pmu_clients(
+                fecs,
+                gpccs,
+                controllers,
+                None,
+                protected,
+                shadow.bytes_mut(),
+            )
+            .map_err(|_| -22)?;
+            if used > PMU_REGION_BYTES {
+                return Err(-22);
+            }
+            return Ok(shadow);
+        }
         let used = compose_full_pmu(
             &pack,
             fecs,
@@ -2134,6 +2205,7 @@ pub(crate) fn prepare_runtime_clock(
 ) -> Result<(PreparedFirmware, RuntimeClockBoard), i32> {
     let mut guard = unsafe { lease.lock_register_io()? };
     let pci = guard.pci_token();
+    note_clk_block(&mut guard, pci, 0x4c47_0280);
     let fuses = pmu::read_vin_fuses(&mut guard)?;
     let debug = read_pri_status(&mut guard, PMU + 0xc08)? & (1 << 20) != 0;
     let registers = PmuFirmwareRegisters {
@@ -2142,9 +2214,17 @@ pub(crate) fn prepare_runtime_clock(
         dpu_hwcfg: read_pri_status(&mut guard, 0x62_7108)?,
     };
     drop(guard);
-    let protected = shadow.checked_add(u64::from(PMU_REGION_BYTES)).ok_or(-22)?;
+    let region = if pack_variant() == 2 {
+        REGION_BYTES
+    } else {
+        PMU_REGION_BYTES
+    };
+    let protected = shadow.checked_add(u64::from(region)).ok_or(-22)?;
     let board = unsafe { pmu::BoardGroups::from_board_rom(pci, &fuses)? };
     let firmware = unsafe { prepare_image(pci, shadow, protected, debug, Some(registers))? };
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        note_clk_block(&mut guard, pci, 0x4c47_0288);
+    }
     Ok((firmware, RuntimeClockBoard(board)))
 }
 
@@ -2560,10 +2640,12 @@ impl ActiveAcrCycle {
         pmu_baseline: Option<[u32; 10]>,
     ) -> Result<Self, Gp107ClockRunError> {
         let with_pmu = pmu_baseline.is_some();
-        let region = if with_pmu {
-            PMU_REGION_BYTES
-        } else {
+        // The region follows the composed shadow: the sec2 shadow (pack variant 2)
+        // is REGION_BYTES, the PMU shadow is PMU_REGION_BYTES.
+        let region = if firmware.shadow.size == REGION_BYTES as usize {
             REGION_BYTES
+        } else {
+            PMU_REGION_BYTES
         };
         if firmware.shadow.size != region as usize {
             return Err(Gp107ClockRunError::Fatal(-22));
@@ -2682,7 +2764,7 @@ impl ActiveAcrCycle {
                 error
             })?;
             self.pmu_running = true;
-            self.clock = Some(session.start_runtime_clock(aperture, &board.0).map_err(
+            self.clock = session.start_runtime_clock(aperture, &board.0).map_err(
                 |error| {
                     let value = match error {
                         pmu::StartError::Init(value) | pmu::StartError::Stop(value) => value,
@@ -2692,7 +2774,7 @@ impl ActiveAcrCycle {
                     };
                     error
                 },
-            )?);
+            )?;
             Some(session)
         } else {
             None
@@ -2767,7 +2849,7 @@ impl ActiveAcrCycle {
         )
         .map_err(|_| -22)?;
         self.flush.program(aperture.guard)?;
-        start_acr_transaction(
+        let result = start_acr_transaction(
             aperture,
             self.shadow,
             self.code,
@@ -2779,7 +2861,74 @@ impl ActiveAcrCycle {
             &unload,
             self.sec2_mask,
             &mut self.state,
-        )
+        );
+        // WPR header table as the HS ACR left it: 5 headers of 6 words at
+        // shadow + index*24 (falcon_id, lsb_offset, policy, bin_version,
+        // status, reserved). A status the HS did not write up to 4 means the
+        // entry was never processed.
+        let pci = aperture.guard.pci_token();
+        for index in 0..5u32 {
+            for word in 0..6u32 {
+                let value = aperture
+                    .read(self.shadow + u64::from(index * 24 + word * 4))
+                    .unwrap_or(u32::MAX);
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_0450 + index * 6 + word, value)
+                };
+            }
+        }
+        // p17 discriminating dump, right after the HS ACR transaction and
+        // before any PMU CPU start: did the HS touch the PMU at all?
+        // 0x0470.. PMU SCTL/CPUCTL/BOOTVEC/HWCFG/DMACTL/MAILBOX0/ENGINE_RESET
+        // 0x0478 PMC_ENABLE, 0x0480.. SEC2 same subset,
+        // 0x0490.. WPR headers from the PROTECTED region (shadow+region),
+        // 0x04c0.. PMU IMEM port reads (plain, then secure bit).
+        for (index, offset) in [0x240u32, 0x100, 0x104, 0x108, 0x10c, 0x040, 0x3c0]
+            .into_iter()
+            .enumerate()
+        {
+            let value = aperture.guard.read(PMU + offset).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0470 + index as u32, value) };
+        }
+        let pmc = aperture.guard.read(PMC_ENABLE).unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0478, pmc) };
+        for (index, offset) in [0x240u32, 0x100, 0x104, 0x108, 0x10c, 0x040, 0x3c0]
+            .into_iter()
+            .enumerate()
+        {
+            let value = aperture.guard.read(SEC2 + offset).unwrap_or(u32::MAX);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0480 + index as u32, value) };
+        }
+        let protected = self.shadow + self.firmware.shadow.size as u64;
+        for index in 0..5u32 {
+            for word in 0..6u32 {
+                let value = aperture
+                    .read(protected + u64::from(index * 24 + word * 4))
+                    .unwrap_or(u32::MAX);
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_0490 + index * 6 + word, value)
+                };
+            }
+        }
+        for (index, addr) in [0x5e00u32, 0x5e04, 0x0000, 0x0100].into_iter().enumerate() {
+            for (slot, secure) in [0u32, 0x1000_0000].into_iter().enumerate() {
+                let value = match aperture
+                    .guard
+                    .write(PMU + 0x180, 0x0200_0000 | secure | (addr & 0xffff))
+                {
+                    Ok(()) => aperture.guard.read(PMU + 0x184).unwrap_or(u32::MAX),
+                    Err(_) => u32::MAX,
+                };
+                unsafe {
+                    nv_rs_bringup_note(
+                        pci,
+                        0x4c47_04c0 + (index * 2 + slot) as u32,
+                        value,
+                    )
+                };
+            }
+        }
+        result
     }
 
     fn detach_scratch(&mut self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {

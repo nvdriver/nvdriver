@@ -1,0 +1,63 @@
+# NVDRIVER GP107 LIVE — 2026-12-28/29
+
+Host: Omarchy, GTX 1050 Ti 4GB (GP107, 01:00.0), drzewo ~/scratch/nvdriver-gp107,
+branch gp107/upstream-d4dcc38f. Zakaz: bez rebootu i bez commita do odwołania
+przez Szymona. Desktop (greetd) wyłączony na czas bringupu.
+
+## Procedura live / recovery (skrypty w ~/scratch/)
+- Run: `sudo ~/scratch/nvrs-run.sh <clock 0|1> <pack_variant 0|1|2> <tag>`
+  (unbind, rmmod, insmod bringup=0 runtime_engines=1, bind, jeden open
+  /dev/nvidia-rs-rmapi-gpu0, log /var/log/nvrs-<tag>.log).
+- Recovery czyste: `sudo ~/scratch/nvrs-restore.sh` (rmmod nvidia_rs, stock
+  nvidia, probe, greetd; zweryfikowane 2026-12-28 23:42, nvidia-smi OK).
+- Recovery po retirement failure: `sudo ~/scratch/nvrs-recover.sh`
+  (release_retained + stock). 2026-12-29 20:52 release_retained odmówione
+  (-2) po p17 — reboot wymagany, tylko Szymon przy konsoli.
+- Build: `make modules` (gate check_kernel_module passed=true).
+  Testy: `FBUILD_ALLOW_NOLIB_TEST=1 make test CARGO=$HOME/.cargo/bin/cargo`
+  (mise shim cargo zapętla się w ssh non-interactive).
+
+## p7–p16 (poprzedni agent): PMU INIT nie przychodzi
+Wszystkie przebiegi clock=1 były pack_variant=1 (linux ACR + WPR tylko
+PMU/SEC2) albo variant=2 (shadow sec2-only). PMU HALTED, brak INIT.
+Dwie obserwacje były artefaktem pomiaru: status WPR czytany z shadow
+(host kopia, zawsze COPY=1), IMEM PMU czytane portem hosta przy LS
+(zawsze 0). Protected WPR czyta się jako bad0acxx (PRI error).
+
+## p17 2026-12-29 20:45 — M1: PMU INIT PRZYSZŁO
+`nvrs-run.sh 1 0 p17` — pierwszy raz clock=1 + variant=0 (stock ACR z packa
++ pełny WPR z NVDEC/DPU). Dowody (/var/log/nvrs-p17.log):
+- po ACR: PMU SCTL 0470=00007021, CPUCTL 0471=00000050, BOOTVEC=00005e00
+  (HS ustawił), SEC2 SCTL=00003000 CPUCTL=10 (halted, czeka na bootstrap PMU)
+- 02b8 CPUCTL po pmu_ls_start=00000040 (nie halted), 02b6=00010001
+  (INIT wait OK + transport ready), 00d1 falcon value 1c24
+- register_acr_region + bootstrap_sec2 OK (0185–0188), load_tables OK,
+  VFE enable OK (0199=0), read_clock_curve OK (019a=0, count 5c,
+  pierwszy punkt 0x116 MHz / 0x6ddd0 uV)
+- BLOKER: start_runtime_clock -95 (0223/0204=ffffffa1): NOT_SUPPORTED z
+  boost_operating_point(rom,fll,status) w note_operating_point; brak not
+  01a1–01a5. Test boost w repo jest #[ignore] z fixture spoza repo.
+- Po restore cyklu PMU legacy cycle padł: start_graphics -110 (0224),
+  open ETIMEDOUT, brak noty 0002. Unbind po p17: retirement failure,
+  "retaining DMA backing until reboot", release_retained odmówione (-2).
+  GPU odpięte, moduł retained refcnt=2, desktop off. REBOOT WYMAGANY.
+
+## Zmiany koordynatora (niezacommitowane, na bazie diffu poprzednika)
+- gp107_firmware.rs load_acr: dump p17 (0470 PMU, 0480 SEC2, 0490 protected
+  WPR, 04c0 IMEM) zaraz po ACR.
+- gp107_pmu.rs note_operating_point: noty 04d0–04da (boost freq/pstate,
+  GPC nominal/min/max, memory nominal, video max, status count/last, błąd).
+- gp107_pmu.rs start_runtime_clock -> Option: błąd konfiguracji clocka przy
+  zdrowym transporcie i zweryfikowanym baseline degraduje do pracy bez
+  runtime clock (nota 04db=1) zamiast ubijać cykl PMU i legacy fallback.
+  Transport failed / cleanup failed nadal = Init error.
+- Build make modules OK (gate passed) po każdej zmianie.
+
+## Następny krok po reboocie (Szymon przy konsoli)
+1. Po boocie stock nvidia + desktop powinny wrócić same (moduł nvidia_rs
+   nie jest zainstalowany w systemie, tylko insmod z drzewa).
+2. Przełączenie na nvidia_rs: `sudo ~/scratch/nvrs-live.sh`, potem
+   `sudo ~/scratch/nvrs-run.sh 1 0 p19`.
+3. Oczekiwane: INIT jak p17, 04d0–04da wyjaśnia boost rejection, 04db=1
+   degradacja clocka, start_graphics przez PMU, open OK, brak 0002=3.
+4. Potem M3: nvidia-smi/NVML/cuInit; M4 pascal-server smoke; M5 greetd.

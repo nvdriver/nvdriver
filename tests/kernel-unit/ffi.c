@@ -2090,6 +2090,11 @@ UNEXPECTED_KERNEL_CALL(void *, nv_rs_rom_buffer_alloc, size_t)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rom_buffer_free, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_copy_owned, void *, const void *, size_t)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_gp107_pmu_runtime_clock_control, void)
+// The unit tests run the default pack variant.
+u32 nv_rs_gp107_pack_variant(void)
+{
+    return 0;
+}
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_runtime_clock_mmio_allowed, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_runtime_clock_tick_due, void *)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_runtime_get_clock_request, void *, u32 *)

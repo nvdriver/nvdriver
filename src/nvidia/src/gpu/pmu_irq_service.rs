@@ -125,7 +125,9 @@ fn dispatch_before_halt<S: Io>(
     }
     let mut serviced = false;
     if pass.pending & BIT_MESSAGE != 0 {
-        if io.read32(MAILBOX0)? == MAILBOX_MARKER {
+        let mailbox = io.read32(MAILBOX0)?;
+        io.diag(0x4c47_02ed, mailbox);
+        if mailbox == MAILBOX_MARKER {
             io.write32(MAILBOX0, 0)?;
             pass.marker = true;
         } else {
@@ -159,6 +161,7 @@ pub fn service<S: Io>(
         return Err(INVALID_STATE);
     }
     pass.pending = pending(io)?;
+    io.diag(0x4c47_02ee, pass.pending);
     if pass.pending == 0 {
         return Ok(pass);
     }

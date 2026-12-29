@@ -244,6 +244,12 @@ static bool gp107_pmu_runtime_clock_control = true;
 module_param(gp107_pmu_runtime_clock_control, bool, 0400);
 MODULE_PARM_DESC(gp107_pmu_runtime_clock_control, "Enable GP107 PMU clock control for CUDA boost");
 bool nv_rs_gp107_pmu_runtime_clock_control(void) { return gp107_pmu_runtime_clock_control; }
+
+static unsigned int gp107_pack_variant;
+module_param(gp107_pack_variant, uint, 0400);
+MODULE_PARM_DESC(gp107_pack_variant,
+		 "GP107 signed pack variant: 0 full pack, 1 ACR ucode from linux-firmware, 2 WPR shadow from sec2 linux-firmware");
+u32 nv_rs_gp107_pack_variant(void) { return gp107_pack_variant; }
 static bool pascal_cold_post_unverified;
 module_param(pascal_cold_post_unverified, bool, 0400);
 MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on unverified GP102, GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1080 Ti, GTX 1070, Tesla P4, and Quadro P400 (default: 0)");

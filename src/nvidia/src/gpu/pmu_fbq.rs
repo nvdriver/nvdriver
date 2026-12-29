@@ -347,6 +347,15 @@ pub const fn classify_pmu_fan_load_reply(
 
 pub trait Io {
     type Timeout;
+    /// True when `diag` records to a real sink; enables extra register and
+    /// surface reads that test models do not script.
+    fn diag_enabled(&self) -> bool {
+        false
+    }
+    /// Diagnostic bring-up note; no-op for models and tests. Named differently
+    /// from `pmu_ls_start::Io::note` so a type implementing both traits (the
+    /// real PMU io) is never ambiguous.
+    fn diag(&mut self, _code: u32, _value: u32) {}
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus>;
     /// Write a 32-bit BAR0 register. An `Err` guarantees no hardware store
     /// (`writel`) was issued (e.g. removed device, alignment, or range check

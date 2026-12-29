@@ -88,17 +88,48 @@ pub fn start<S: pmu_ls_start::Io + pmu_fbq::Io>(
     if !valid_inputs(inputs) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
+    io.note(
+        0x4c47_02b0,
+        u32::from(transport.is_gp107())
+            | (u32::from(transport.is_ready()) << 1)
+            | (u32::from(transport.has_failed()) << 2),
+    );
     if !transport.is_gp107() || transport.is_ready() || transport.has_failed() {
         return Err(INVALID_STATE);
     }
     let load = pmu_ls_start::load(io, inputs)?;
+    io.note(0x4c47_02b4, load.status.0);
+    io.note(0x4c47_02b7, load.state);
     if load.status != NvStatus::OK {
         return Err(load.status);
     }
+    io.note(0x4c47_02b1, load.state);
     if load.state != pmu_irq_service::STATE_STARTED {
         return Err(INVALID_STATE);
     }
-    wait_init(io, transport, &mut poll_delay)?;
+    if io.diag_enabled() {
+        // Right after pmu_ls_start::load returned, before the INIT wait: is
+        // the PMU still running (CPUCTL bit 4 clear) and did it take the
+        // boot vector (PMU+0x104 = 0x5e00)?
+        let cpuctl = pmu_fbq::Io::read32(io, 0x10_a100).unwrap_or(u32::MAX);
+        let bootvec = pmu_fbq::Io::read32(io, 0x10_a104).unwrap_or(u32::MAX);
+        io.diag(0x4c47_02b8, cpuctl);
+        io.diag(0x4c47_02b9, bootvec);
+    }
+    let waited = wait_init(io, transport, &mut poll_delay);
+    io.note(
+        0x4c47_02b6,
+        (u32::from(waited.is_ok()) << 16) | u32::from(transport.is_ready()),
+    );
+    if let Err(status) = waited {
+        // GP107 bring-up ring 0x4c47_02c6..0x4c47_02ec: queue state and the
+        // first message element at the moment the INIT wait failed.
+        dump_init_state(io, transport, status);
+    }
+    if waited == Err(INVALID_STATE) {
+        io.note(0x4c47_02b2, u32::from(transport.is_ready()));
+    }
+    waited?;
     transport.interrupt_entry = Some(pmu_irq_service::Gate::running(
         pmu_irq_service::STATE_INIT_DONE,
     ));
@@ -137,6 +168,148 @@ pub fn verify<S: pmu_ls_start::Io + pmu_fbq::Io>(
         init_error: result.as_ref().err().copied(),
     })?;
     result.map_err(Error::Init)
+}
+
+/// Diagnostic dump of the INIT failure state (GP107 bring-up ring
+/// 0x4c47_02c6..0x4c47_02ec). Only the real PMU io enables the extra reads.
+fn dump_init_state<S: pmu_fbq::Io>(
+    io: &mut S,
+    transport: &pmu_fbq::Transport,
+    status: NvStatus,
+) {
+    if !io.diag_enabled() {
+        return;
+    }
+    io.diag(0x4c47_02e9, status.0);
+    io.diag(0x4c47_02ea, u32::from(transport.has_failed()));
+    io.diag(0x4c47_02eb, u32::from(transport.is_ready()));
+    // Scan the whole surface for nonzero words: the PMU writes its INIT
+    // message somewhere in the surface, and this says where (code 0x0300 +
+    // 2n = offset, +1 = value; 0x02ef = total nonzero words, capped).
+    let mut buffer = [0u8; 16];
+    let mut found: u32 = 0;
+    let mut offset: u32 = 0;
+    while offset < SURFACE_BYTES {
+        if io.surface_read(offset, &mut buffer).is_ok() {
+            for (index, word) in buffer.chunks_exact(4).enumerate() {
+                let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+                if value != 0 {
+                    if found < 96 {
+                        io.diag(0x4c47_0300 + found * 2, offset + index as u32 * 4);
+                        io.diag(0x4c47_0301 + found * 2, value);
+                    }
+                    found = found.saturating_add(1);
+                }
+            }
+        }
+        offset += buffer.len() as u32;
+    }
+    io.diag(0x4c47_02ef, found);
+    let tail = io.read32(pmu_fbq::MSGQ_TAIL).unwrap_or(u32::MAX);
+    let head = io.read32(pmu_fbq::MSGQ_HEAD).unwrap_or(u32::MAX);
+    io.diag(0x4c47_02c6, tail);
+    io.diag(0x4c47_02c7, head);
+    let mailbox = io.read32(pmu_irq_service::MAILBOX0).unwrap_or(u32::MAX);
+    io.diag(0x4c47_02ec, mailbox);
+    // Falcon halt evidence: CPUCTL +0x100, ICD PC/SP/r14 (write (i<<8)|8 to
+    // +0x200, read +0x20c, as pmu_log_halt_icd does), EXCi +0xd0, OS +0x80.
+    const PMU_BASE: u32 = 0x10_a000;
+    let cpuctl = io.read32(PMU_BASE + 0x100).unwrap_or(u32::MAX);
+    io.diag(0x4c47_02f0, cpuctl);
+    let exci = io.read32(PMU_BASE + 0x0d0).unwrap_or(u32::MAX);
+    io.diag(0x4c47_02f4, exci);
+    let os = io.read32(PMU_BASE + 0x080).unwrap_or(u32::MAX);
+    io.diag(0x4c47_02f5, os);
+    let irqstat = io.read32(PMU_BASE + 0x008).unwrap_or(u32::MAX);
+    io.diag(0x4c47_02f6, irqstat);
+    for (index, code) in [(0x15u32, 0x4c47_02f1u32), (0x14, 0x4c47_02f2), (0x0e, 0x4c47_02f3)] {
+        let value = match io.write32(PMU_BASE + 0x200, (index << 8) | 8) {
+            Ok(()) => io.read32(PMU_BASE + 0x20c).unwrap_or(u32::MAX),
+            Err(_) => u32::MAX,
+        };
+        io.diag(code, value);
+    }
+    // Falcon IMEM/DMEM readback: is the PMU boot loader (IMEM 0x5e00) and the
+    // app code (IMEM 0) actually resident, and what does the app's DMEM hold?
+    // Port read: IMEMC = AINCR | address, then IMEMD.
+    const IMEMC: u32 = PMU_BASE + 0x180;
+    const IMEMD: u32 = PMU_BASE + 0x184;
+    for (index, code) in [
+        (0x5e00u32, 0x4c47_0400u32),
+        (0x5e04, 0x4c47_0401),
+        (0x5e08, 0x4c47_0402),
+        (0x0000, 0x4c47_0403),
+        (0x0004, 0x4c47_0404),
+        (0x0008, 0x4c47_0405),
+        (0x0100, 0x4c47_0406),
+        (0x0200, 0x4c47_0407),
+    ] {
+        let value = match io.write32(IMEMC, 0x0200_0000 | (index & 0xffff)) {
+            Ok(()) => io.read32(IMEMD).unwrap_or(u32::MAX),
+            Err(_) => u32::MAX,
+        };
+        io.diag(code, value);
+        // LS falcons keep IMEM behind the secure bit (0x1000_0000).
+        let value = match io.write32(IMEMC, 0x1200_0000 | (index & 0xffff)) {
+            Ok(()) => io.read32(IMEMD).unwrap_or(u32::MAX),
+            Err(_) => u32::MAX,
+        };
+        io.diag(code + 0x10, value);
+    }
+    // Control: the SEC2 falcon (base 0x87000) is loaded and known good. If a
+    // port read returns data there, the read protocol works and PMU IMEM
+    // really reads zero; if it reads zero too, the port read is not usable
+    // on a light-secure falcon.
+    const SEC2_BASE: u32 = 0x87000;
+    for (index, code) in [
+        (0x0000u32, 0x4c47_0430u32),
+        (0x0100, 0x4c47_0431),
+        (0x0200, 0x4c47_0432),
+    ] {
+        let value = match io.write32(SEC2_BASE + 0x180, 0x0200_0000 | index) {
+            Ok(()) => io.read32(SEC2_BASE + 0x184).unwrap_or(u32::MAX),
+            Err(_) => u32::MAX,
+        };
+        io.diag(code, value);
+    }
+    let hwcfg = io.read32(PMU_BASE + 0x108).unwrap_or(u32::MAX);
+    io.diag(0x4c47_0433, hwcfg);
+    let imemc_after = io.read32(IMEMC).unwrap_or(u32::MAX);
+    io.diag(0x4c47_0434, imemc_after);
+    const DMEMC: u32 = PMU_BASE + 0x1c0;
+    const DMEMD: u32 = PMU_BASE + 0x1c4;
+    for (index, code) in [(0u32, 0x4c47_0420u32), (4, 0x4c47_0421), (8, 0x4c47_0422)] {
+        let value = match io.write32(DMEMC, 0x1200_0000 | (index & 0xffff)) {
+            Ok(()) => io.read32(DMEMD).unwrap_or(u32::MAX),
+            Err(_) => u32::MAX,
+        };
+        io.diag(code, value);
+    }
+    diag_surface_words(io, pmu_fbq::MSGQ_OFFSET, 0x4c47_02c8);
+    let index = if tail < pmu_fbq::ELEMENTS {
+        tail
+    } else {
+        u32::MAX
+    };
+    io.diag(0x4c47_02d8, index);
+    if index != u32::MAX {
+        diag_surface_words(
+            io,
+            pmu_fbq::MSGQ_OFFSET + index * pmu_fbq::MESSAGE_ELEMENT,
+            0x4c47_02d9,
+        );
+    }
+}
+
+fn diag_surface_words<S: pmu_fbq::Io>(io: &mut S, base: u32, code: u32) {
+    let mut buffer = [0u8; 4];
+    for index in 0..16 {
+        let value = match io.surface_read(base + index * 4, &mut buffer) {
+            Ok(()) => u32::from_le_bytes(buffer),
+            Err(_) => u32::MAX,
+        };
+        io.diag(code + index, value);
+    }
 }
 
 fn wait_init<S: pmu_fbq::Io>(
