@@ -2359,6 +2359,9 @@ u32 nv_rs_gm107_cg(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
+bool nv_rs_unlock_ada_tpc(void) { return false; }
+u32 nv_rs_ada_tpc_drop_ms(void) { return 335; }
+void nv_rs_ada_tpc_unlock_log(u32, uint8_t, u32, u32, u32, u32) {}
 static char fixture_legacy_fw_log[512];
 /* The log lines since the last call, one after the other, cut at the end. */
 const char *fixture_legacy_fw_log_take(void)

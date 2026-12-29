@@ -99,6 +99,16 @@ unsafe extern "C" {
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
+    fn nv_rs_unlock_ada_tpc() -> bool;
+    fn nv_rs_ada_tpc_drop_ms() -> u32;
+    fn nv_rs_ada_tpc_unlock_log(
+        gpu_id: u32,
+        status: u8,
+        plm: u32,
+        active_tpcs: u32,
+        candidate_tpcs: u32,
+        detail: u32,
+    );
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -1118,6 +1128,8 @@ pub(crate) struct Ga10xGsp {
     pub last_os_error: u32,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
+    /// Opt-in Ada (`AD102`–`AD107`) 3-phase `GPC_OVR` handoff state (all-zero = `Inactive`).
+    ada_tpc_ovr: nv_rs_core::gpu::ada_tpc_unlock::AdaTpcOvrHandoff,
     seq_mismatch: u32,
     pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
@@ -2859,6 +2871,9 @@ impl Ga10xGsp {
     #[inline(never)]
     fn wait_until(&mut self, function: u32, seq: u32, rx: &mut [u8], end: u64) -> Result<(u32, usize), i32> {
         loop {
+            if self.ada_tpc_ovr.is_active() {
+                self.step_ada_tpc_ovr();
+            }
             // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
             // with ENODEV and counts no timeout, once the queue is read to its end without sleeping
             let refused = self.rpc_refused();
@@ -2888,7 +2903,13 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            let poll_us = if refused { 0 } else { left.min(GONE_CHECK_US) };
+            let poll_us = if refused {
+                0
+            } else if self.ada_tpc_ovr.is_active() {
+                left.min(200)
+            } else {
+                left.min(GONE_CHECK_US)
+            };
             let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
             let read = self
                 .posted_room_for_read(function, seq, poll_us)
@@ -5740,21 +5761,30 @@ impl Ga10xGsp {
             })?;
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            self.booter_load(meta_dma)?;
+            // Read-only Ada RECONF TPC diagnostic probe + opt-in PLM-guarded Phase 1 arm right before booter_load.
+            self.probe_and_arm_ada_tpc(now_ns());
+            if let Err(e) = self.booter_load(meta_dma) {
+                self.finish_ada_tpc_ovr();
+                return Err(e);
+            }
         }
         self.running = true;
         self.parked = fw::Parked::Free;
         if self.gmc {
-            return self.init_gmc(t0);
+            let r = self.init_gmc(t0);
+            self.finish_ada_tpc_ovr();
+            return r;
         }
         let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
         let mut none = [0u8; 0];
-        match self.wait(
+        let wait_res = self.wait(
             function::EVENT_GSP_INIT_DONE,
             seq,
             &mut none,
             INIT_DONE_TIMEOUT_MS,
-        ) {
+        );
+        self.finish_ada_tpc_ovr();
+        match wait_res {
             Ok((res, _)) => {
                 let elapsed_ms = (now_ns() - t0) / 1_000_000;
                 // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
@@ -5785,6 +5815,229 @@ impl Ga10xGsp {
             self.apply_opt_in_ga100_hbm()?;
         }
         Ok(())
+    }
+    #[inline(never)]
+    fn probe_and_arm_ada_tpc(&mut self, now: u64) {
+        use nv_rs_core::gpu::ada_tpc_unlock::{
+            clamp_drop_delay_ms, log_status, probe_ada_tpc_reconfig, AdaTpcArmResult,
+            DEFAULT_RESTORE_DELAY_MS,
+        };
+        let mut io = PciRegIo(self.pci, None);
+        // SAFETY: `self.pci` is a live bound PCI handle owned by this `Ga10xGsp` session.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+        let probe = probe_ada_tpc_reconfig(&mut io);
+        if probe.valid {
+            self.note(
+                b"pre-GSP Ada TPC RECONF probe (die|plm_open, plm, active|cand, def|mask)\0",
+                (u64::from(probe.die_id) << 1) | u64::from(probe.plm_open),
+                u64::from(probe.plm),
+                (u64::from(probe.active_tpcs) << 16) | u64::from(probe.candidate_tpcs),
+                (u64::from(probe.defective_tpcs) << 16) | u64::from(probe.target_gpc_mask),
+            );
+        }
+        // SAFETY: module parameter getter reads immutable `0444` boolean.
+        if !unsafe { nv_rs_unlock_ada_tpc() } {
+            if probe.valid && (probe.candidate_tpcs > 0 || probe.already_overridden_tpcs > 0) {
+                let detail = (u32::from(probe.die_id) << 16) | u32::from(probe.target_gpc_mask);
+                // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+                unsafe {
+                    nv_rs_ada_tpc_unlock_log(
+                        gpu_id,
+                        log_status::PROBE_ONLY,
+                        probe.plm,
+                        u32::from(probe.active_tpcs),
+                        u32::from(probe.candidate_tpcs),
+                        detail,
+                    );
+                }
+            }
+            return;
+        }
+        // SAFETY: module parameter getter reads immutable `0444` unsigned integer.
+        let drop_ms = clamp_drop_delay_ms(unsafe { nv_rs_ada_tpc_drop_ms() });
+        let arm = self
+            .ada_tpc_ovr
+            .arm(&mut io, now, drop_ms, DEFAULT_RESTORE_DELAY_MS);
+        let (tag, plm, active, cand, detail) = match arm {
+            AdaTpcArmResult::Armed {
+                die_id,
+                plm,
+                active_tpcs,
+                candidate_tpcs,
+                target_gpc_mask,
+            } => (
+                log_status::ARMED,
+                plm,
+                u32::from(active_tpcs),
+                u32::from(candidate_tpcs),
+                (u32::from(die_id) << 16) | u32::from(target_gpc_mask),
+            ),
+            AdaTpcArmResult::AlreadyUnlocked {
+                die_id,
+                plm,
+                active_tpcs,
+                overridden_tpcs,
+            } => (
+                log_status::ALREADY_UNLOCKED,
+                plm,
+                u32::from(active_tpcs),
+                u32::from(overridden_tpcs),
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::NoCandidates {
+                die_id,
+                plm,
+                active_tpcs,
+            } => (
+                log_status::NO_CANDIDATES,
+                plm,
+                u32::from(active_tpcs),
+                0,
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::PlmLocked {
+                die_id,
+                plm,
+                active_tpcs,
+                candidate_tpcs,
+            } => (
+                log_status::PLM_LOCKED,
+                plm,
+                u32::from(active_tpcs),
+                u32::from(candidate_tpcs),
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::UnsupportedArch { die_id } => (
+                log_status::UNSUPPORTED_ARCH,
+                0,
+                0,
+                0,
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::BusError => (log_status::BUS_ERROR, 0, 0, 0, 0),
+            AdaTpcArmResult::VerifyFailed {
+                die_id,
+                plm,
+                failed_gpc,
+            } => (
+                log_status::VERIFY_FAILED,
+                plm,
+                u32::from(probe.active_tpcs),
+                u32::from(probe.candidate_tpcs),
+                (u32::from(die_id) << 16) | u32::from(failed_gpc),
+            ),
+        };
+        // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+        unsafe {
+            nv_rs_ada_tpc_unlock_log(gpu_id, tag, plm, active, cand, detail);
+        }
+        self.note(
+            b"pre-GSP Ada TPC RECONF arm (status, plm, active|cand, detail)\0",
+            u64::from(tag),
+            u64::from(plm),
+            (u64::from(active) << 16) | u64::from(cand),
+            u64::from(detail),
+        );
+    }
+    #[inline(never)]
+    fn log_ada_tpc_event(&mut self, ev: nv_rs_core::gpu::ada_tpc_unlock::AdaTpcHandoffEvent) {
+        use nv_rs_core::gpu::ada_tpc_unlock::{log_status, AdaTpcHandoffEvent};
+        // SAFETY: `self.pci` is a live bound PCI handle owned by this `Ga10xGsp` session.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+        let plm = self.ada_tpc_ovr.plm();
+        let active = u32::from(self.ada_tpc_ovr.active_tpcs_before());
+        let cand = u32::from(self.ada_tpc_ovr.candidate_tpcs());
+        match ev {
+            AdaTpcHandoffEvent::Restored {
+                candidate_tpcs,
+                tgsp_to_drop_ms,
+                tgsp_to_lock_ms,
+                lock_to_restore_ms,
+            } => {
+                let detail = ((tgsp_to_drop_ms & 0xffff) << 16) | (tgsp_to_lock_ms & 0xffff);
+                // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+                unsafe {
+                    nv_rs_ada_tpc_unlock_log(
+                        gpu_id,
+                        log_status::RESTORED,
+                        plm,
+                        active + u32::from(candidate_tpcs),
+                        u32::from(candidate_tpcs),
+                        detail,
+                    );
+                }
+                self.note(
+                    b"Ada TPC RECONF restored (+tpc, tgsp->drop ms, tgsp->lock ms, lock->restore ms)\0",
+                    u64::from(candidate_tpcs),
+                    u64::from(tgsp_to_drop_ms),
+                    u64::from(tgsp_to_lock_ms),
+                    u64::from(lock_to_restore_ms),
+                );
+            }
+            AdaTpcHandoffEvent::RolledBack { reason, detail } => {
+                let packed = ((reason as u32) << 24) | (detail & 0x00ff_ffff);
+                // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+                unsafe {
+                    nv_rs_ada_tpc_unlock_log(
+                        gpu_id,
+                        log_status::ROLLED_BACK,
+                        plm,
+                        active,
+                        cand,
+                        packed,
+                    );
+                }
+                self.note(
+                    b"Ada TPC RECONF rolled back (reason, detail)\0",
+                    reason as u64,
+                    u64::from(detail),
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    #[inline(never)]
+    fn step_ada_tpc_ovr(&mut self) {
+        let mut io = PciRegIo(self.pci, None);
+        if let Some(ev) = self.ada_tpc_ovr.step(&mut io, now_ns()) {
+            self.log_ada_tpc_event(ev);
+        }
+    }
+    #[inline(never)]
+    fn finish_ada_tpc_ovr(&mut self) {
+        if !self.ada_tpc_ovr.is_active() {
+            return;
+        }
+        let mut io = PciRegIo(self.pci, None);
+        if let Some(ev) = self.ada_tpc_ovr.finish_boot_or_rollback(&mut io) {
+            self.log_ada_tpc_event(ev);
+        }
+    }
+    #[inline(never)]
+    fn restore_ada_tpc_ovr_after_halt(&mut self) {
+        if !self.ada_tpc_ovr.needs_restore_on_unload() {
+            return;
+        }
+        let mut io = PciRegIo(
+            self.pci,
+            self.tearing_down.then_some(&self.teardown_write_failed),
+        );
+        if self.ada_tpc_ovr.restore_stock_after_halt(&mut io) {
+            // SAFETY: `self.pci` is a live bound PCI handle owned by this `Ga10xGsp` session.
+            let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+            // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+            unsafe {
+                nv_rs_ada_tpc_unlock_log(
+                    gpu_id,
+                    nv_rs_core::gpu::ada_tpc_unlock::log_status::UNLOAD_RESTORED,
+                    self.ada_tpc_ovr.plm(),
+                    u32::from(self.ada_tpc_ovr.active_tpcs_before()),
+                    u32::from(self.ada_tpc_ovr.candidate_tpcs()),
+                    0,
+                );
+            }
+        }
     }
     #[inline(never)]
     fn apply_opt_in_ga100_hbm(&mut self) -> Result<(), i32> {
@@ -6077,6 +6330,7 @@ impl Ga10xGsp {
             );
             return false;
         }
+        self.restore_ada_tpc_ovr_after_halt();
         booter_unload_ok
     }
     #[inline(never)]
@@ -7130,6 +7384,9 @@ impl Ga10xGsp {
     fn wait_gsp_init_gmc(&mut self, seq: u32) -> Result<(), i32> {
         let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
         loop {
+            if self.ada_tpc_ovr.is_active() {
+                self.step_ada_tpc_ovr();
+            }
             match self.poll_gmc(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT, seq, end) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
