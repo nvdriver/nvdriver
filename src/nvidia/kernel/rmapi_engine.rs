@@ -2550,10 +2550,9 @@ impl EngineArchMode {
         matches!(self, Self::Pascal(_))
     }
 
-    /// The channels of these have their USERD in a pool of the driver's, which it maps in BAR1.
-    const fn has_bar1_userd_pool(self) -> bool {
+    pub const fn supports_pascal_userd_bar1(self) -> bool {
         match self {
-            Self::Maxwell(chip) | Self::Pascal(chip) => legacy_fifo::has_bar1_userd_pool(chip),
+            Self::Pascal(chip) => legacy_fifo::supports_pascal_userd_bar1(chip),
             _ => false,
         }
     }
@@ -2893,8 +2892,7 @@ pub struct LiveEngine {
     /// so `method_buffers_free` recycles them on immediate free, deferred teardown, and rollback.
     pub raw_method_bufs: KernelVec<(u32, [u64; RUNQUEUES])>,
     pascal_userd_bar1: Option<PascalUserdBar1>,
-    maxwell_flush: Option<MaxwellFlushPage>,
-    /// Explicit degraded-admission marker on GP100/GP104/GP106/GP107 when `activate_legacy`
+    /// Explicit degraded-admission marker on GP100/GP104/GP106 when `activate_legacy`
     /// ran without `legacy_userd_eligible` (`vram_probed == false`, e.g. `< 256 MiB`
     /// administrative clamp): caller-supplied USERD remains admitted while
     /// driver-allocated USERD fails closed with `NOT_SUPPORTED`.
@@ -3300,7 +3298,6 @@ impl LiveEngine {
             method_bufs: KernelVec::new(),
             raw_method_bufs: KernelVec::new(),
             pascal_userd_bar1: None,
-            maxwell_flush: None,
             pascal_driver_userd_degraded: false,
             num_channels: 0x1000,
             vram_cursor: 0x7_fd00_0000,
@@ -3490,6 +3487,32 @@ impl LiveEngine {
                     }
                 }
                 Some(table.map_or([None; 9], |ptop| ptop.runlists))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns decoded PTOP copy-engine runlists for pre-Volta GPUs whose CE routing
+    /// comes from `NV_PTOP_DEVICE_INFO` (`0x22700`), or `None` for Volta+ (`GV100` rule).
+    ///
+    /// A chip whose CE routing comes from PTOP never falls back to the GV100 runlist map
+    /// when discovery fails: after one retry it publishes an all-absent table, so UVM
+    /// refuses CE allocation instead of binding CE2..CE8 to the wrong runlists. UVM
+    /// registers the descriptor once per open, so a later engine-side retry would not
+    /// update it.
+    pub fn uvm_copy_runlists(&mut self) -> Option<[Option<u8>; 9]> {
+        match self.arch_mode {
+            EngineArchMode::Maxwell(chip) | EngineArchMode::Pascal(chip)
+                if legacy_fifo::copy_runlists_from_ptop(chip) =>
+            {
+                let mut table = self.ptop_copy_runlists();
+                if table.is_none() {
+                    table = self.read_ptop_copy_runlists();
+                    if table.is_some() {
+                        self.ptop_copy = table;
+                    }
+                }
+                Some(table.unwrap_or([None; 9]))
             }
             _ => None,
         }
@@ -7920,10 +7943,6 @@ impl LiveEngine {
         gpfifo_entries: u32,
         userd_phys: u64,
     ) -> Result<u64, (NvStatus, Option<u64>)> {
-        // Stock divergence SD-262.
-        if self.channels_closed {
-            return Err((status::NOT_SUPPORTED, None));
-        }
         if !self.active
             || self.pci.is_null()
             || pde3 == 0
@@ -8665,13 +8684,14 @@ impl LiveEngine {
         }
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
+        let priv_flag = mmu_v2::pte_privilege_flag(self.uses_privileged_global_ctx_ptes());
         let st = self.map_ptes_in_pdb(pde3, &ranges, pages, false, |range, page| {
             mmu_v2::make_pte_4k(
                 globals[range].1 + page * mmu_v2::PAGE_4K,
                 true,
                 Protection::ReadWriteAtomic,
                 true,
-            ) | mmu_v2::PTE_PRIVILEGE_TRUE
+            ) | priv_flag
         });
         if st != status::OK {
             return Err(st);
@@ -13211,87 +13231,6 @@ impl LiveEngine {
         false
     }
 
-    /// Gives a Maxwell GPU a live page to flush system memory through, for as long as the engine runs. Without it the
-    /// register keeps the address the last driver left, and every `SYS_MEMBAR` reads memory that is gone. Returns `Err`
-    /// (with bringup note `4c47007c`) if no usable page can be allocated or mapped, or `Err(-5)` if the register does
-    /// not take the address.
-    #[inline(never)]
-    fn program_maxwell_flush_page(&mut self) -> Result<(), i32> {
-        if !self.arch_mode.is_maxwell() {
-            return Ok(());
-        }
-        if self.maxwell_flush.is_some() {
-            return Err(-16);
-        }
-        // SAFETY: the caller of the start holds the GPU's lease until it returns.
-        let page = match unsafe { MaxwellFlushPage::allocate(self.pci) } {
-            Ok(page) => page,
-            Err(error) => {
-                // SAFETY: as above.
-                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007c, error as u32) };
-                return Err(error);
-            }
-        };
-        let address = page.address;
-        // Owned before the write: a write that fails may still have reached the GPU.
-        self.maxwell_flush = Some(page);
-        nv_rs_core::gpu::acr_inputs::set_flush_address(self, address).map_err(|_| -5)
-    }
-
-    /// Takes the flush page out of the register and frees it. The caller has found the engines stopped, or never started
-    /// them. `false` if a TLB invalidate or a framebuffer flush may still be under way, or the register could not be
-    /// cleared: the GPU may still read the page then, so it is kept, and the engine is not retired.
-    #[inline(never)]
-    fn release_maxwell_flush_page(&mut self) -> bool {
-        if self.maxwell_flush.is_none() {
-            return true;
-        }
-        if self.pci.is_null()
-            || self.poll_mmu_ctrl_checked(mmu_v2_pascal::invalidate_done).is_err()
-            // pending (bit 0) and outstanding (bit 1)
-            || uflush_wait_pci(self.pci, BUS_FLUSH_REG, 3).is_err()
-            || nv_rs_core::gpu::acr_inputs::clear_flush_address(self).is_err()
-        {
-            return false;
-        }
-        // Bus mastering may still be on, so this is not `force_close`, but nothing names the page or reads it any more.
-        let freed = self
-            .maxwell_flush
-            .as_mut()
-            .is_none_or(|page| page.dma.close_page(&mut page.backing, &mut page.mapping).is_ok());
-        if freed {
-            self.maxwell_flush = None;
-        }
-        freed
-    }
-
-    fn restore_pascal_userd_bar1_noted(&mut self) {
-        if self.has_pascal_userd_bar1() {
-            if let Err(restore_err) = self.restore_pascal_userd_bar1() {
-                // SAFETY: `self.pci` is the live owned PCI handle from `activate_legacy`.
-                unsafe {
-                    nv_rs_bringup_note(
-                        self.pci,
-                        Self::NOTE_PASCAL_USERD_BAR1_QUARANTINE,
-                        restore_err as u32,
-                    );
-                }
-            }
-        }
-    }
-
-    /// Undoes what a failed start had given the GPU. If any of it cannot be taken back, the engine still belongs to that
-    /// GPU, for the next retry.
-    #[inline(never)]
-    fn roll_back_legacy_start(&mut self) {
-        self.restore_pascal_userd_bar1_noted();
-        let clean = self.pascal_userd_bar1.is_none() && self.release_maxwell_flush_page();
-        self.pci = core::ptr::null_mut();
-        if clean {
-            self.gpu_id = 0;
-        }
-    }
-
     const NOTE_PASCAL_USERD_BAR1_QUARANTINE: u32 = 0x4c47_0076;
 
     fn restore_pascal_userd_bar1(&mut self) -> Result<(), i32> {
@@ -13703,7 +13642,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !self.arch_mode.has_bar1_userd_pool() {
+        if !legacy_fifo::supports_pascal_userd_bar1(chip) {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -13725,7 +13664,18 @@ impl LiveEngine {
     }
 
     fn rollback_pascal_userd_bar1_on_activation_error(&mut self) {
-        self.restore_pascal_userd_bar1_noted();
+        if self.has_pascal_userd_bar1() {
+            if let Err(restore_err) = self.restore_pascal_userd_bar1() {
+                // SAFETY: `self.pci` is the live owned PCI handle from `activate_legacy`.
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci,
+                        Self::NOTE_PASCAL_USERD_BAR1_QUARANTINE,
+                        restore_err as u32,
+                    );
+                }
+            }
+        }
         self.pci = core::ptr::null_mut();
         if self.pascal_userd_bar1.is_none() {
             self.gpu_id = 0;
@@ -13820,11 +13770,6 @@ impl LiveEngine {
         // Only the client heap has the list of these chips (stock divergence SD-125).
         self.retired_pages.load(gpu_id, &[]);
         self.free_blocks.clear_and_free();
-        // First, as stock does: a TLB invalidate may already flush system memory.
-        if let Err(error) = self.program_maxwell_flush_page() {
-            self.roll_back_legacy_start();
-            return Err(error);
-        }
         // Deployment & quarantine recovery contract:
         // - On eligible probed Pascal boards (`vram_probed == true`), attempt dedicated BAR1
         //   USERD setup (`GP100`/`GP104`/`GP106`). Clean refusals (BAR1 already virtual `-16`,
@@ -13844,7 +13789,7 @@ impl LiveEngine {
         //   `retire_removed_pci` after DMA drain / external hardware restoration).
         self.pascal_driver_userd_degraded = false;
         if vram_probed {
-            if let Err(error) = self.init_pascal_userd_bar1() {
+            if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 // SAFETY: `pci` is the live owned PCI token passed to `activate_legacy`.
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
                 if self.has_pascal_userd_bar1() {
@@ -13858,7 +13803,7 @@ impl LiveEngine {
                 }
             }
         }
-        if self.arch_mode.has_bar1_userd_pool() && !self.has_pascal_userd_bar1() {
+        if legacy_fifo::supports_pascal_userd_bar1(profile.id) && !self.has_pascal_userd_bar1() {
             // Explicit degraded admission when BAR1 USERD was skipped (`vram_probed == false`)
             // or refused cleanly: caller-supplied USERD stays available while driver-allocated
             // USERD fails closed with `NOT_SUPPORTED`.
@@ -13906,7 +13851,7 @@ impl LiveEngine {
                         }
                     }
                     self.vram_cursor = runlist_saved_cursor;
-                    self.roll_back_legacy_start();
+                    self.rollback_pascal_userd_bar1_on_activation_error();
                     return Err(-12);
                 };
                 self.runlist_bufs[rl][b] = addr;
@@ -16473,7 +16418,7 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !self.arch_mode.has_bar1_userd_pool() {
+        if !self.arch_mode.supports_pascal_userd_bar1() {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -17239,6 +17184,8 @@ impl Engine for LiveEngine {
             let global_ranges = globals.map(|(va, phys, size)| {
                 (va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K })
             });
+            let global_priv_flag =
+                mmu_v2::pte_privilege_flag(self.uses_privileged_global_ctx_ptes());
             if let Err(st) = self.ensure_v2_ranges_unmapped_or_matching(
                 pde3,
                 &global_ranges,
@@ -17248,7 +17195,7 @@ impl Engine for LiveEngine {
                         true,
                         Protection::ReadWriteAtomic,
                         true,
-                    ) | mmu_v2::PTE_PRIVILEGE_TRUE
+                    ) | global_priv_flag
                 },
             ) {
                 if !was_active {
@@ -22409,6 +22356,13 @@ mod tests {
         MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| p.mock_bar1_map_ok))
     }
 
+    pub(super) fn mock_pci_bar1_map_ok(pci: *mut c_void) -> bool {
+        if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
+            return false;
+        }
+        MOCK_PRAMIN.with(|m| m.borrow().as_ref().is_some_and(|p| p.mock_bar1_map_ok))
+    }
+
     pub(super) fn mock_pci_read32(pci: *mut c_void, offset: u64) -> Option<Result<u32, NvStatus>> {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
@@ -27174,28 +27128,6 @@ mod tests {
         }
     }
 
-    /// A runtime without channels has no runlist for any engine and refuses the UVM copy channels
-    /// before the first write. The next activation offers them again.
-    #[test]
-    fn a_runtime_with_closed_channels_offers_no_engine() {
-        let mock = MockPraminGuard::install();
-        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
-        let offered = |eng: &mut LiveEngine| {
-            let runlists = (0..=0x40).filter(|&engine| eng.engine_runlist(0, engine).is_some());
-            runlists.count()
-        };
-        assert_ne!(offered(&mut eng), 0);
-        eng.channels_closed = true;
-        assert_eq!(offered(&mut eng), 0);
-        assert_eq!(
-            eng.uvm_bind_ce_channel(64, 0x10_0000, 0x1_0000_0000, 1024, 0x20_0000),
-            Err((status::NOT_SUPPORTED, None))
-        );
-        assert!(mock.with(|m| m.ccsr_writes.is_empty()));
-        eng.begin_runtime();
-        assert_ne!(offered(&mut eng), 0);
-    }
-
     /// PTOP of a PCIe Tesla P100 lists six copy engines, and the board has PCEs for three. A bind
     /// to one of the others is refused: its channel would never run.
     #[test]
@@ -28382,7 +28314,7 @@ mod tests {
             true,
             nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
             true,
-        ) | nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
+        ) | nv_rs_core::uvm::mmu_v2::pte_privilege_flag(eng.uses_privileged_global_ctx_ptes());
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
         eng.clear_and_free();
 
@@ -28434,7 +28366,7 @@ mod tests {
             true,
             nv_rs_core::uvm::va_space::Protection::ReadWriteAtomic,
             true,
-        ) | nv_rs_core::uvm::mmu_v2::PTE_PRIVILEGE_TRUE;
+        ) | nv_rs_core::uvm::mmu_v2::pte_privilege_flag(eng.uses_privileged_global_ctx_ptes());
         assert_eq!(mock.with(|m| m.read64(leaf_slot)), expected_pte);
         eng.clear_and_free();
     }
@@ -37824,7 +37756,7 @@ mod tests {
         // refuses cleanly (`-95`, `has_pascal_userd_bar1() == false`): probed activation
         // must carry on in degraded mode (matching master) rather than aborting runtime.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
             Ok(())
         );
         assert!(eng.active);
@@ -37835,7 +37767,7 @@ mod tests {
 
         // Unprobed / `< 256 MiB`-clamped admission also explicitly marks degraded driver-USERD mode.
         assert_eq!(
-            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
             Ok(())
         );
         assert!(eng.active);
@@ -37862,7 +37794,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+                eng.activate_legacy(72, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
                 Ok(())
             );
             assert!(eng.active);
@@ -37903,7 +37835,7 @@ mod tests {
             });
             let mut eng = LiveEngine::new();
             assert_eq!(
-                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), true),
+                eng.activate_legacy(73, mock.pci(), gp106, 0x1000, 0x1_8000_0000, true),
                 Err(-5)
             );
             assert!(!eng.active);
@@ -37959,7 +37891,7 @@ mod tests {
         // rewrite `BAR1_BLOCK` and preserves the `-EBUSY` quarantine while hardware remains modified.
         mock.with(|m| m.fail_bar1_write = false);
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
             Err(-16)
         );
         assert_eq!(mock.with(|m| m.bar1_block), 0x8000_0008);
@@ -37974,7 +37906,7 @@ mod tests {
         assert_eq!(mock.with(|m| m.bar1_block), 0);
         assert!(!pool.has_retained_recovery(GPU));
         assert_eq!(
-            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, nv_rs_core::mmu::vram::legacy_vram_window(gp106.id, 0x1_8000_0000), false),
+            pool.activate_legacy(GPU, mock.pci(), gp106, 0x1000, 0x1_8000_0000, false),
             Ok(())
         );
         pool.clear_and_free();
