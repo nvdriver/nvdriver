@@ -8,7 +8,7 @@ use std::vec;
 fn root_handlers_batch1() {
     // CMD_ROOT_0102
     assert_eq!(
-        dispatch(CMD_ROOT_0102, &mut vec![0u8; 107]),
+        dispatch(CMD_ROOT_0102, &mut [0u8; 107]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b108 = vec![0xaa; 108];
@@ -21,7 +21,7 @@ fn root_handlers_batch1() {
 
     // CMD_ROOT_0104
     assert_eq!(
-        dispatch(CMD_ROOT_0104, &mut vec![0u8; 151]),
+        dispatch(CMD_ROOT_0104, &mut [0u8; 151]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b152 = vec![0x55; 152];
@@ -52,7 +52,7 @@ fn root_handlers_batch1() {
 
     // CMD_ROOT_0108
     assert_eq!(
-        dispatch(CMD_ROOT_0108, &mut vec![0u8; 131]),
+        dispatch(CMD_ROOT_0108, &mut [0u8; 131]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b132 = vec![0xdd; 132];
@@ -179,7 +179,7 @@ fn root_handlers_batch1() {
 fn root_handlers_batch2() {
     // CMD_ROOT_0141
     assert_eq!(
-        dispatch(CMD_ROOT_0141, &mut vec![0u8; 135]),
+        dispatch(CMD_ROOT_0141, &mut [0u8; 135]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b136 = vec![0xaa; 136];
@@ -199,7 +199,7 @@ fn root_handlers_batch2() {
     // CMD_ROOT_0146 and CMD_ROOT_0147
     for cmd in [CMD_ROOT_0146, CMD_ROOT_0147] {
         assert_eq!(
-            dispatch(cmd, &mut vec![0u8; 147]),
+            dispatch(cmd, &mut [0u8; 147]),
             Some(status::INVALID_PARAM_STRUCT)
         );
         let mut b = vec![0xee; 148];
@@ -411,7 +411,7 @@ fn root_handlers_batch2() {
     );
 
     assert_eq!(
-        dispatch(CMD_ROOT_0A02, &mut vec![0u8; 139]),
+        dispatch(CMD_ROOT_0A02, &mut [0u8; 139]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     for (cnt, want) in [
@@ -484,7 +484,7 @@ fn dev_and_subdev_handlers() {
 
     // CMD_DEV_0291
     assert_eq!(
-        dispatch(CMD_DEV_0291, &mut vec![0u8; 79]),
+        dispatch(CMD_DEV_0291, &mut [0u8; 79]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b80 = vec![0xaa; 80];
@@ -528,7 +528,7 @@ fn dev_and_subdev_handlers() {
 
     // CMD_DEV_1306
     assert_eq!(
-        dispatch(CMD_DEV_1306, &mut vec![0u8; 79]),
+        dispatch(CMD_DEV_1306, &mut [0u8; 79]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b80 = vec![0x99; 80];
@@ -866,7 +866,7 @@ fn subdev_remaining_handlers_and_flush_gpu_cache() {
     );
 
     assert_eq!(
-        dispatch(CMD_SUBDEV_240C, &mut vec![0u8; 168]),
+        dispatch(CMD_SUBDEV_240C, &mut [0u8; 168]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b169 = vec![0xbb; 169];
