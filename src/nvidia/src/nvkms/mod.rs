@@ -397,8 +397,6 @@ pub const MAX_SURFACE_GRANTS: usize = 64;
 pub const MAX_SURFACE_ACQUIRES: usize = 128;
 /// Stock 580.178.04 `NvKmsSurfaceMemoryFormatMax` (`NvKmsSurfaceMemoryFormatRF16GF16BF16XF16 = 35`).
 pub const MAX_SURFACE_FORMAT: u32 = 35;
-/// Registration limit in pixels, except for R620 one-row pitch-linear buffers.
-pub const MAX_SURFACE_DIM_PX: u32 = 32_768;
 
 /// Returns `(plane_count, bytes_per_pixel_plane0)` for stock 580.178.04
 /// `enum NvKmsSurfaceMemoryFormat` (`nvkms-format.h:53-92`).
@@ -594,7 +592,6 @@ impl SurfaceRegistry {
         layout: u32,
         format: u32,
         backing_token: u64,
-        r620: bool,
     ) -> Result<u32, i32> {
         if file_id == 0 || device_handle == 0 || rm_device_id >= MAX_RM_DEVICES {
             return Err(EINVAL);
@@ -602,10 +599,9 @@ impl SurfaceRegistry {
         if !use_fd || plane0_fd < 0 {
             return Err(EINVAL);
         }
-        if (width == 0) != (height == 0)
-            || height > MAX_SURFACE_DIM_PX
-            || (width > MAX_SURFACE_DIM_PX && !(r620 && height == 1 && layout == 1))
-        {
+        // Stock `ValidatePlaneProperties` has no upper bound: Vulkan registers its
+        // 512 KiB semaphore buffer as a 524288x1 surface.
+        if (width == 0) != (height == 0) {
             return Err(EINVAL);
         }
         if layout > 1 {
@@ -715,7 +711,6 @@ impl SurfaceRegistry {
             layout,
             format,
             0,
-            false,
         )
     }
 
@@ -2086,37 +2081,14 @@ mod tests {
         let h3 = reg
             .register(1, 10, 0, true, 5, 0, 4096, 4096, 0, 0, 1, 0)
             .expect("valid 0x0 notifier surface");
-        // R580 keeps the unconditional MAX_SURFACE_DIM_PX cap even for 1D linear surfaces.
-        assert_eq!(
-            reg.register(1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0),
-            Err(EINVAL)
-        );
-        // Valid R620 1D linear NISO/noDisplayHardwareAccess surface > 32768 px wide
-        // (libnvidia-glcore registers 512 KiB I8 pitch buffers as 524288x1).
+        // Stock ValidatePlaneProperties allows 524288x1 linear surfaces when backing extent fits
+        // (Vulkan semaphore buffers on R580 and libnvidia-glcore 512 KiB I8 pitch buffers on R620).
         let h4 = reg
-            .register_with_backing(
-                1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0, 0, true,
-            )
-            .expect("valid R620 512 KiB 1D linear GL surface");
-        // Undersized backing for R620 524288x1 must still fail.
+            .register(1, 10, 0, true, 6, 0, 524_288, 524_288, 524_288, 1, 1, 0)
+            .expect("valid 512 KiB 1D linear surface");
+        // Undersized backing for 524288x1 must still fail.
         assert_eq!(
-            reg.register_with_backing(
-                1, 10, 0, true, 6, 0, 524_288, 262_144, 524_288, 1, 1, 0, 0, true,
-            ),
-            Err(EINVAL)
-        );
-        // R620 2D surface exceeding MAX_SURFACE_DIM_PX must still fail.
-        assert_eq!(
-            reg.register_with_backing(
-                1, 10, 0, true, 6, 0, 524_288, 1_048_576, 524_288, 2, 1, 0, 0, true,
-            ),
-            Err(EINVAL)
-        );
-        // R620 block-linear 1D surface exceeding MAX_SURFACE_DIM_PX must still fail.
-        assert_eq!(
-            reg.register_with_backing(
-                1, 10, 0, true, 6, 0, 8192, 524_288, 524_288, 1, 0, 0, 0, true,
-            ),
+            reg.register(1, 10, 0, true, 6, 0, 524_288, 262_144, 524_288, 1, 1, 0),
             Err(EINVAL)
         );
         assert_eq!(
@@ -2180,22 +2152,7 @@ mod tests {
     fn test_release_surface() {
         let mut reg = SurfaceRegistry::new();
         let h = reg
-            .register_with_backing(
-                1,
-                10,
-                0,
-                true,
-                3,
-                0,
-                256,
-                16384,
-                64,
-                64,
-                1,
-                4,
-                0xdead_beef,
-                false,
-            )
+            .register_with_backing(1, 10, 0, true, 3, 0, 256, 16384, 64, 64, 1, 4, 0xdead_beef)
             .unwrap();
         reg.grant(1, 10, h, 99).unwrap();
         let ah = reg.acquire(2, 20, 0, 99).unwrap();
@@ -2720,7 +2677,10 @@ mod tests {
     #[test]
     fn test_flip() {
         use ClientRelease::{R580, R615, R620};
-        assert_eq!(validate_flip(0x1000, 3_104, R580, 1, 0x2000, 1), Err(EINVAL));
+        assert_eq!(
+            validate_flip(0x1000, 3_104, R580, 1, 0x2000, 1),
+            Err(EINVAL)
+        );
         for (release, size, entry_size) in [
             (R580, 3_112, 4_488),
             (R615, 3_104, 4_984),

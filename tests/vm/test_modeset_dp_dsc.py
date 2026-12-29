@@ -5999,14 +5999,14 @@ static int nv_rs_nvkms_validate_alloc_device(u64 a, u32 sz, u32 rm_id, u32 mig) 
     (void)a; (void)sz; (void)rm_id; (void)mig; return 0;
 }}
 
+#define lockdep_assert_held(m) ((void)0)
+static int nv_rs_modeset_owner_lock;
 {open_for_rm}
 static int nv_rs_nvkms_validate_get_next_event(u64 a, u32 s) {{ (void)a; return s == NV_RS_KMS_GET_NEXT_EVENT_SIZE ? 0 : -EINVAL; }}
 {client_abi}
 {reply_failed}
 {queue_event}
 {alloc_dev}
-#define lockdep_assert_held(m) ((void)0)
-static int nv_rs_modeset_owner_lock;
 #define nv_rs_modeset_release_owner_locked(...) assert(0)
 {revoke}
 {broadcast}
@@ -6068,6 +6068,14 @@ static struct nv_rs_modeset_file *race_file;
 static const char *race_version;
 static bool race_copy_fails;
 static long race_rc;
+static void declare_event_interest_during_reply(void) {{
+    u32 interest[2] = {{ 4U, 0U }};
+
+    assert(race_file->devices[0].reserving && !race_file->devices[0].in_use);
+    assert(!race_file->abi_committed && race_file->abi == NV_RS_KMS_CLIENT_580);
+    race_rc = kms_ioctl(race_file, 32U, interest, sizeof(interest));
+    assert(!race_file->abi_committed && race_file->abi == NV_RS_KMS_CLIENT_580);
+}}
 static void revoke_during_reply(void) {{
     struct nv_rs_modeset_file *owner = NULL;
     u32 handle = 0;
@@ -6311,7 +6319,12 @@ int main(void) {{
             assert(f.abi == NV_RS_KMS_CLIENT_580 && !f.abi_committed);
             memset(buf, 0, sizeof(buf));
             strcpy(req->version_string, releases[r].version);
+            race_file = &f;
+            race_rc = -999;
+            during_copy_to_user = declare_event_interest_during_reply;
             assert(kms_ioctl(&f, NV_RS_KMS_CMD_ALLOC_DEVICE, buf, sizeof(buf)) == 0);
+            assert(race_rc == (since_615 ? 0 : -EINVAL));
+            assert(f.event_interest_mask == (since_615 ? 4U : 1U));
             assert(f.abi == releases[r].abi);
             /* The release is known now: the number is the client's, whatever the size. */
             interest[0] = 2U;

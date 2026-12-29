@@ -167,7 +167,7 @@ extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_d
 					u8 use_fd, s32 plane0_fd, u64 plane0_offset,
 					u32 plane0_pitch, u64 plane0_size, u32 width,
 					u32 height, u32 layout, u32 format,
-					u64 backing_token, u8 r620, u32 *out_surface_handle);
+					u64 backing_token, u32 *out_surface_handle);
 extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
 					  u8 skip_sync);
 extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
@@ -11045,8 +11045,7 @@ static long nv_rs_modeset_register_surface(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_surface_register((u64)(uintptr_t)f, device_handle, rm_device_id,
 					  use_fd, plane0_fd, plane0_offset, plane0_pitch,
 					  plane0_size, width, height, layout, format,
-					  (u64)(uintptr_t)backing,
-					  dev->is_r620 ? 1u : 0u, &surface_handle);
+					  (u64)(uintptr_t)backing, &surface_handle);
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	if (rc) {
@@ -15046,7 +15045,9 @@ static bool nv_rs_kms_cmd_since_615(struct nv_rs_modeset_file *f, const struct n
 	if (!nv_rs_nvkms_cmd_size_since_615(p->cmd, p->size))
 		return false;
 	mutex_lock(&f->lock);
-	since_615 = nv_rs_kms_client_since_615(f) || !(f->abi_committed || f->abi_replies);
+	since_615 = nv_rs_kms_client_since_615(f) ||
+		    (!f->abi_committed &&
+		     (!f->abi_replies || f->pending_abi != NV_RS_KMS_CLIENT_580));
 	mutex_unlock(&f->lock);
 	return since_615;
 }
