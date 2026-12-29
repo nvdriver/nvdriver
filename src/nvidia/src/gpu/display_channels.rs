@@ -3283,12 +3283,10 @@ impl DisplayEngineState {
                 if head >= self.num_heads || head >= 4 {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
-                let (_, active_y) = unpack_raster_active(self.raster_active[head as usize]);
-                wr_u32(params, 8, active_y);
-                params[12] = 1; // b_in_vblank
-                wr_u32(params, 20, active_y); // rg_scanline
-                wr_u32(params, 28, 1); // rg_vblank
-                Some(NV_OK)
+                // stock divergence SD-3812: this model has neither register access nor the head
+                // timing that `raster_scanline::read_current_scanline` needs, and the mode's
+                // height is not a raster position.
+                Some(NV_ERR_NOT_SUPPORTED)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER => {
                 if params.len() < 12 {
@@ -4421,6 +4419,26 @@ mod tests {
         assert_eq!(disp.handle_disp_power_ctrl(1), NV_ERR_INVALID_ARGUMENT);
         assert_eq!(disp.handle_disp_power_ctrl(0), 0x1000);
         assert_eq!(disp.handle_disp_power_ctrl(3), 0x1003);
+    }
+
+    /// The mode's height must not pass for a raster position (issue #3407).
+    #[test]
+    fn get_scanline_does_not_report_the_configured_height() {
+        let mut disp = DisplayEngineState::new_headless();
+        let mut irqs = DispIrqRegistry::new();
+        disp.modeset_head(0, 0, 0, 1920, 1080).unwrap();
+        let mut query = |head: u8, len: usize| {
+            let mut params = [0xaau8; 32];
+            params[4..8].copy_from_slice(&u32::from(head).to_le_bytes());
+            let before = params;
+            let cmd = ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE;
+            let status = disp.handle_nv0073_ctrl(cmd, &mut params[..len], &mut irqs);
+            assert_eq!(params, before, "a failed query must not write an answer");
+            status
+        };
+        assert_eq!(query(0, 32), Some(NV_ERR_NOT_SUPPORTED));
+        assert_eq!(query(1, 32), Some(NV_ERR_INVALID_ARGUMENT));
+        assert_eq!(query(0, 8), Some(NV_ERR_INVALID_ARGUMENT));
     }
 
     #[test]

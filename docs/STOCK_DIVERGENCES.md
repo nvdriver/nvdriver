@@ -5250,3 +5250,39 @@ Existing entries keep their original numbers.
   requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
+
+## Display raster position
+
+### SD-3812: the local modeset path has no live scanline, and its scanline id is not stock's
+
+- **Stock:** two commands.
+  - `0x00730104` (`_nv025650rm`, 20 bytes) answers the live scanline at `+8`. `_nv035366rm` reads the raster generator
+    line (`0x616340 + 0x800 * head` on display IP 2.x, `0x616330 + 0x800 * head` from 3.0 on) and rebases it with the
+    head's timing.
+  - `0x00730103` (`_nv025622rm`, 32 bytes) is a different query. It presets its outputs to "no value" and returns the
+    status of the head slot `+0x190`: `_nv035336rm`, which reads `0x62c040 + 0x800 * head`, or a stub that returns 0x56,
+    depending on the chip.
+- **nvdriver:** the local `NV0073` handler names `0x00730103` `GET_SCANLINE` and `0x00730104` `GET_VBLANK_COUNTER`.
+  - `0x00730103` answers `NOT_SUPPORTED` (0x56) for a valid head and writes no outputs. Before #3812 it answered the
+    mode's height, which looks like a position but never moves.
+  - `0x00730104`, stock's scanline id, answers `NV_OK` with the software vblank counter at `+8`, for any head below 8.
+    That is a wrong answer, not a refusal. #3812 does not change it; #3245 proposes the stock ids.
+- **Why:** the handler has neither register access nor the head timing (`HeadRasterState`), so it cannot answer live.
+- **Stock's likely reason:** none needed, this is a gap in nvdriver.
+- **Suspect it when:** a client on the local modeset path gets 0x56 from `0x00730103`, or gets success from
+  `0x00730104` with a "scanline" that follows the vblank count instead of the raster.
+- **Code:** `src/nvidia/src/gpu/display_channels.rs` (`handle_nv0073_ctrl`).
+- **Status:** open (issue #3407).
+
+### SD-3812b: the live scanline reader refuses lost GPUs and untraced families
+
+- **Stock:** `_nv035366rm` and its line readers do not check for a failed register read; they compute a line from
+  whatever the read returned.
+- **nvdriver:** `read_current_scanline` answers `GPU_IS_LOST` when either register read returns a PRI fault word, and
+  `NOT_SUPPORTED`, without a read, for Kepler, Hopper, Blackwell1 and Rubin. No control handler calls the reader yet, so
+  no client can see these results.
+- **Why:** a fault word is not a scanline, and the stock path of those four families was not traced.
+- **Stock's likely reason:** guess: a lost GPU is detected elsewhere.
+- **Suspect it when:** a future caller of the reader gets one of these statuses where stock returns a line.
+- **Code:** `src/nvidia/src/gpu/raster_scanline.rs` (`read_current_scanline`).
+- **Status:** open (issue #3407).

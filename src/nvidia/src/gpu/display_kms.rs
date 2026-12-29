@@ -7,6 +7,8 @@
 
 #[path = "evo_planes.rs"]
 pub mod evo_planes;
+#[path = "raster_scanline.rs"]
+pub mod raster_scanline;
 
 use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::registers::RegisterIo;
