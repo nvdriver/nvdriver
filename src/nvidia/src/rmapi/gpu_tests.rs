@@ -35494,21 +35494,23 @@ mod pr10_tests {
             let f = node.gpus.facts_mut(gpu_id).unwrap();
             f.swept = true;
             f.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 1 });
-            f.ce = CeState::Invalidated;
-            // `engine_stage` must return None on invalidated GV100 CE state.
-            assert_eq!(f.engine_stage(), None);
-            // `class_stage` must stub all 9 copy engines (removing 0xc3b5).
-            let stage = f.class_stage().expect("class_stage present");
-            let mut list = [0u8; 800];
-            let count =
-                class_db::class_list_for_arch(f.arch(), stage, 200, &mut list).expect("class list");
-            let classes: Vec<u32> = (0..count as usize)
-                .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
-                .collect();
-            assert!(
-                !classes.contains(&0xc3b5),
-                "0xc3b5 must be blocked when CE is Invalidated"
-            );
+            for state in [CeState::Unknown, CeState::Invalidated] {
+                f.ce = state;
+                // `engine_stage` must return None on Unknown/Invalidated GV100 CE state.
+                assert_eq!(f.engine_stage(), None, "{state:?}");
+                // `class_stage` must stub all 9 copy engines (removing 0xc3b5).
+                let stage = f.class_stage().expect("class_stage present");
+                let mut list = [0u8; 800];
+                let count = class_db::class_list_for_arch(f.arch(), stage, 200, &mut list)
+                    .expect("class list");
+                let classes: Vec<u32> = (0..count as usize)
+                    .map(|i| u32::from_le_bytes(list[4 * i..4 * i + 4].try_into().unwrap()))
+                    .collect();
+                assert!(
+                    !classes.contains(&0xc3b5),
+                    "0xc3b5 must be blocked when CE is {state:?}"
+                );
+            }
         }
         let who = caller(1, true, 1);
         let cl = root(&mut node, &who);

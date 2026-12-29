@@ -19990,7 +19990,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                retry_prom_read(&mut *node, minor);
+                {
+                    retry_prom_read(&mut *node, minor);
+                    if (&*node).gpus.any_ce_invalidated() {
+                        ANY_CE_INVALIDATED = true;
+                    }
+                }
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
                 // register transcript. It has no FECS or physical graphics engine to start.
                 #[cfg(nv_rs_edu_guest)]

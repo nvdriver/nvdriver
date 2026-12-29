@@ -3815,13 +3815,23 @@ impl GpuFacts {
         }
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
-            // With the mapping unknown the class list is taken as unaffected, which holds
-            // unless every copy engine is stubbed.
+            // On GV100 there is no arch default for an unknown CE map: CE caps return
+            // NOT_SUPPORTED and `engine_stage` returns None, so stub all 9 copy engines
+            // here as well until a live read publishes a verified mapping (#735).
+            CeState::Unknown if self.is_gv100() => Stage::Loaded(fuse, 0x1ff),
+            // With the mapping unknown on non-GV100 (or not yet loaded) the class list
+            // is taken as unaffected, which holds unless every copy engine is stubbed.
             CeState::NotLoaded | CeState::Unknown => Stage::Swept(fuse),
             // Failed post-switch snapshot: stub all 9 copy engines so copy-class admission is
             // blocked until a subsequent refresh reads back a verified CE mapping.
             CeState::Invalidated => Stage::Loaded(fuse, 0x1ff),
         })
+    }
+    /// Whether this GPU's copy-engine map needs an on-demand BAR0 refresh: `Invalidated` on any
+    /// GPU, or `Unknown` on a GV100 (which has no arch default and stays blocked until a live
+    /// register read succeeds; #735).
+    pub fn ce_needs_refresh(&self) -> bool {
+        self.ce == CeState::Invalidated || (self.ce == CeState::Unknown && self.is_gv100())
     }
     /// The class database the engine table is built from; unknown on GV100 when the copy-engine
     /// registers were not read. Maxwell/Pascal fall back to `Stage::Swept(fuse)`.

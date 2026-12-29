@@ -5196,8 +5196,12 @@ fn run_runtime_engines(
                                     );
                                 }
                                 if nvlink_ready {
-                                    nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
+                                    let _ = nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(
                                         io.registers,
+                                        |us| {
+                                            // SAFETY: `nv_rs_os_busy_us` busy-waits the requested microseconds.
+                                            unsafe { nv_rs_os_busy_us(us) }
+                                        },
                                     );
                                 }
                                 if nvlink_ready
@@ -5557,7 +5561,15 @@ fn runtime_prepare_ce_and_video(
     {
         // Clear any prebonded entry-4 map when NVLink boot did not
         // succeed so LCE0/LCE1 keep valid PCE mappings.
-        nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(io.registers);
+        if nv_rs_core::gpu::nvlink_gv100::restore_gv100_ce_pce2lce_default(io.registers, |us| {
+            // SAFETY: `nv_rs_os_busy_us` busy-waits the requested microseconds.
+            unsafe { nv_rs_os_busy_us(us) }
+        })
+        .is_err()
+        {
+            *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+            return false;
+        }
     }
     // Boot ACR-authenticated LS video/security Falcons (NVDEC/NVENC/SEC2).
     let video_mask = runtime_video_mask(io.parts.records, skip_nvdec);
