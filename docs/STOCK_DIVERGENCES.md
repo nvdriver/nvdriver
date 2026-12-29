@@ -2202,6 +2202,23 @@ Existing entries keep their original numbers.
   `src/nvidia/src/uvm/ioctl.rs` (`TOOLS_NODE_COMMANDS`).
 - **Status:** open.
 
+### SD-4964: a fault to confirm is waited for only a bounded time, and one without a range is the only kind confirmed
+
+- **Stock:** `service_fault_batch_for_cancel` (`uvm_gpu_replayable_faults.c`, open-gpu-kernel-modules 580.178.04)
+  confirms every fatal fault: it flushes the buffer, waits on the replay tracker, fetches again and cancels what came
+  back. `fault_buffer_flush_locked` spins until a packet that the GPU has not finished writing is valid.
+- **nvdriver:** on GV100 and GP100 only a fault that no live range covers is confirmed. A packet that the GPU marked
+  fatal, and a page that has a range but cannot be mapped, are cancelled at once. After the replay the pass reads PUT at
+  most `REFAULT_PUT_READS` times. If nothing came, or if the flush met an unfinished packet, it cancels nothing and the
+  next pass starts over.
+- **Why:** the replay is a register write and has no tracker to wait on, and the pass must not spin without a limit under
+  the UVM lock. An access that still waits faults again after each replay, so a later pass finds it.
+- **Stock's likely reason:** Guess: its pushes end with a semaphore, so it can wait for the replay itself.
+- **Suspect it when:** a bad managed-memory access hangs its channel and never gets Xid 31, or a healthy channel gets
+  Xid 31 for a page whose range is still live.
+- **Code:** `src/nvidia/src/uvm/replayable_faults.rs` (`flush_and_refetch`, comment `stock divergence SD-4964`).
+- **Status:** open.
+
 ### SD-4359: `UvmPmmPool` and `BlockResidency` carry persistent per-page clean-zero tracking across partial chunk use (planner awaiting integration)
 
 - **Stock:** 580.178.04 `kernel-open/nvidia-uvm/uvm_pmm_gpu.h:257-263` tracks chunk cleanliness as an

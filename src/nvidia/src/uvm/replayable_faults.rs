@@ -1504,6 +1504,7 @@ impl ReplayableFaultRing {
     /// drop the unread packets, replay, and fetch what faults again. A packet of an access that an earlier replay
     /// resolved does not come back. `None` when the ring could not be emptied: nothing is confirmed then, and the owed
     /// replay brings the live faults back to a later pass.
+    /// The wait after the replay is bounded: stock divergence SD-4964.
     ///
     /// The previous replay and the TLB invalidate of every freed range were acknowledged globally before their caller
     /// dropped the lock, so no packet from before them arrives after the PUT read here.
