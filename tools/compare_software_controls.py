@@ -53,9 +53,11 @@ def normalize_label(label, mapping):
     return pattern.sub(lambda m: replacements[m.group(0)], label)
 
 
-def compare_records(original, rust):
-    if not isinstance(original, dict) or not isinstance(rust, dict):
-        raise SystemExit("Both comparison files must contain a JSON object")
+def compare_records(original, rust, *, original_path="Original capture", rust_path="Rust capture"):
+    if not isinstance(original, dict):
+        raise SystemExit(f"{original_path}: expected a JSON object")
+    if not isinstance(rust, dict):
+        raise SystemExit(f"{rust_path}: expected a JSON object")
     orig_records = original.get("records")
     rust_records = rust.get("records")
     if not isinstance(orig_records, list) or not isinstance(rust_records, list):
@@ -161,7 +163,7 @@ def main(argv=None):
     a = p.parse_args(argv)
     original = json.loads(a.original.read_text())
     rust = json.loads(a.rust.read_text())
-    cases = compare_records(original, rust)
+    cases = compare_records(original, rust, original_path=a.original, rust_path=a.rust)
     report = {
         "passed": all(c["passed"] for c in cases),
         "scope": "Actual loaded Rust software-only controls vs original responses. Not CUDA or physical GPU parity.",
