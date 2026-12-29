@@ -57,65 +57,12 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          python3 - <<'PY'
-          import os
-          import subprocess
-          import sys
-
-          def write_output(val: bool) -> None:
-              out = os.environ["GITHUB_OUTPUT"]
-              with open(out, "a", encoding="utf-8") as f:
-                  f.write(f"docs_only={'true' if val else 'false'}\n")
-
-          if os.environ.get("EVENT_NAME") != "pull_request":
-              print("non-PR event: running full gate")
-              write_output(False)
-              sys.exit(0)
-
-          proc = subprocess.run(
-              ["git", "diff", "--name-only", "-z", "--no-renames", "HEAD^1", "HEAD"],
-              capture_output=True,
-              check=False,
-          )
-          if proc.returncode != 0:
-              print("git diff failed: failing closed to full gate", file=sys.stderr)
-              write_output(False)
-              sys.exit(0)
-
-          paths = [p.decode("utf-8", "surrogateescape") for p in proc.stdout.split(b"\0") if p]
-          if not paths:
-              print("no changed paths detected: failing closed to full gate")
-              write_output(False)
-              sys.exit(0)
-
-          def is_fast_path_doc(path: str) -> bool:
-              if not path.endswith(".md"):
-                  return False
-              if "/" in path and not path.startswith("docs/"):
-                  return False
-              # Offline/integrity tests validate these docs directly.
-              if path in {
-                  "docs/REPLAY_TESTING.md",
-                  "docs/PARITY_LEDGER.md",
-                  "docs/OPERATION_INVENTORY_TRIAGE.md",
-              }:
-                  return False
-              return True
-
-          docs_only = all(is_fast_path_doc(p) for p in paths)
-          print(f"changed={len(paths)} docs_only={docs_only}")
-          for p in paths[:20]:
-              print(f"  {p}")
-
-          if docs_only and "docs/STOCK_DIVERGENCES.md" in paths:
-              print("running test_stock_divergence_ids.py for docs/STOCK_DIVERGENCES.md")
-              subprocess.run(
-                  ["python3", "-m", "unittest", "tests/offline/test_stock_divergence_ids.py"],
-                  check=True,
-              )
-
-          write_output(docs_only)
-          PY
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo "non-PR event: running full gate"
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"
+          else
+            python3 tools/classify_build_changes.py
+          fi
 
   rust-and-fixtures:
     name: cargo fmt/clippy/lib tests + fixture gates
@@ -313,21 +260,17 @@ jobs:
             echo "build-gate: changes job finished as '$CHANGES_RESULT', not 'success'"
             exit 1
           fi
-          if [ "$DOCS_ONLY" = true ]; then
-            for item in "rust-and-fixtures:$RUST_RESULT" "offline-python:$PYTHON_RESULT" "kernel-modules:$KERNEL_RESULT" "lint:$LINT_RESULT"; do
-              res=${item#*:}
-              if [ "$res" != skipped ] && [ "$res" != success ]; then
-                echo "build-gate: docs-only run had unexpected status '$item'"
-                exit 1
-              fi
-            done
-            echo "build-gate: docs-only PR fast-path passed"
-            exit 0
-          fi
           for item in "rust-and-fixtures:$RUST_RESULT" "offline-python:$PYTHON_RESULT" "kernel-modules:$KERNEL_RESULT" "lint:$LINT_RESULT"; do
             res=${item#*:}
-            if [ "$res" != success ]; then
-              echo "build-gate: $item (expected success)"
-              exit 1
+            if [ "$res" = success ]; then
+              continue
             fi
+            if [ "$DOCS_ONLY" = true ] && [ "$res" = skipped ]; then
+              continue
+            fi
+            echo "build-gate: $item (docs_only=$DOCS_ONLY)"
+            exit 1
           done
+          if [ "$DOCS_ONLY" = true ]; then
+            echo "build-gate: docs-only PR fast-path passed"
+          fi
