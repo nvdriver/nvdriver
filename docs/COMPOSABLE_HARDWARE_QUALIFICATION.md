@@ -38,15 +38,20 @@ host and firmware identifiers must be the sanitized identifiers actually
 recorded in the performance environment. The parity module digest must
 come from the actual tested module, not be guessed from another report.
 
+Use a fresh output filename and keep `set -C` in the subshells below:
+ordinary `>` can truncate an existing report before Python starts. A failed
+command can leave an empty or partial new file; use it only after the
+command exits successfully.
+
 ```sh
-python3 tools/assemble_qualification_evidence.py \
+(set -C; python3 tools/assemble_qualification_evidence.py \
   --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT row \
   --arch ARCH --implementation IMPL \
   --first-open tester-a/first-open.json --parity tester-a/parity.json \
   --performance tester-a/performance.json \
   --host-id SANITIZED_HOST --firmware RECORDED_FIRMWARE_ID \
   --parity-module-sha256 ACTUAL_MODULE_DIGEST --attest-report-linkage \
-  > /path/to/captures/tester-a/fragment.json
+  > /path/to/captures/tester-a/fragment.json)
 ```
 
 The command hashes the source reports and calls the existing matrix checker.
@@ -64,11 +69,14 @@ array. An already combined multi-row matrix is not a fragment; pass it
 directly to `qualify_composable_hardware.py` instead.
 
 ```sh
+(
+set -Ce
 python3 tools/assemble_qualification_evidence.py \
   --artifact-dir /path/to/captures --candidate-commit EXACT_COMMIT combine \
   tester-a/fragment.json tester-b/fragment.json > /path/to/captures/matrix.json
 python3 tools/qualify_composable_hardware.py /path/to/captures/matrix.json \
   --artifact-dir /path/to/captures
+)
 ```
 
 Combination retains each fragment's original report hashes, rechecks all
@@ -87,14 +95,17 @@ configuration. Keep them private until reviewed for identifying paths or other
 sensitive information. With an exact, clean candidate checkout, create a receipt:
 
 ```sh
-python3 tools/capture_build_receipt.py \
+(set -C; python3 tools/capture_build_receipt.py \
   --repo /path/to/candidate --artifact-dir /path/to/captures \
   --candidate-commit EXACT_COMMIT --kernel TEST_KERNEL_RELEASE \
   --module tester-a/nvidia_rs.ko --rust-object tester-a/nv-rust.o_binary \
   --audit tester-a/audit.json --build-log tester-a/modules.log \
   --kernel-config tester-a/kernel.config --attest-build-linkage \
-  > /path/to/captures/tester-a/build-receipt.json
+  > /path/to/captures/tester-a/build-receipt.json)
 ```
+
+If capture fails, the shell redirection may leave an empty file. Retry with
+a new output filename and use that filename in `--build-receipt` below.
 
 The receipt captures the clean checkout commit and tree before/after reading,
 pins all five artifacts, and requires the full kernel module audit to have
