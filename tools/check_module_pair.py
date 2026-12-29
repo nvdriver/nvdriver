@@ -98,7 +98,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         problems = pair_problems(args.consumer, args.provider)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
         print(f"error: cannot read the modules: {error}", file=sys.stderr)
         return 2
     for problem in problems:

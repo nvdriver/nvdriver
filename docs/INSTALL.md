@@ -206,6 +206,24 @@ What `./install.sh` does automatically:
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
 
+#### Loading modeset and DRM on headless hosts
+
+`./install.sh` installs `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko` when their
+build outputs exist (the DRM module requires kernel `CONFIG_DRM`). Loading them
+is a separate choice: `LOAD_DESKTOP_KMS` defaults to `STANDALONE_DESKTOP` (`1`),
+except when the installer sees NVIDIA PCI 3D controllers and no NVIDIA VGA
+controller, as on a headless V100-only host. In that case it defaults to `0`.
+Set `LOAD_DESKTOP_KMS=1` explicitly to have the installer load the available
+modules during the current run.
+
+For boot-time loading, `CONFIGURE_MODPROBE=1` (the default) and `AUTOLOAD=1`
+write `/etc/modules-load.d/nvdriver.conf`. The file lists each of the two modules
+only if `LOAD_DESKTOP_KMS=1` and its `.ko` exists. With `AUTOLOAD=0`, the installer
+removes its boot list but can still load the modules during the current run.
+With `CONFIGURE_MODPROBE=0`, it leaves existing boot policy alone, even if
+`AUTOLOAD=1`. A manual `modprobe` loads modules for the running boot only;
+if you manage loading yourself, check your boot configuration separately.
+
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
@@ -217,6 +235,36 @@ What `./install.sh` does automatically:
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
+
+#### Side-by-side installation (experimental)
+
+For a dedicated test GPU while retaining stock NVIDIA on another GPU, use
+`BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and select only the
+test GPU with `MODPROBE_ARGS="runtime_engines=1 pci_target=<PCI-BDF>"`.
+Use a real PCI BDF in place of the placeholder. `pci_target` only selects a
+probe candidate; it does not transfer a device already owned by stock NVIDIA.
+Before proceeding, use a dedicated idle test GPU whose ownership has been
+safely prepared independently, preferably in an isolated VFIO guest. Do not
+unbind the active desktop GPU or a GPU with live clients. Check the target's
+`/sys/bus/pci/devices/<PCI-BDF>/driver` link before installation; after installation,
+verify that it points to `nvidia_rs`. A single explicit BDF in coexistence mode
+is now checked after module loading; module `srcversion` alone is not evidence
+of target binding. The namespace launcher does not transfer ownership.
+Shared stock device-node
+aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
+but nvdriver node permissions are still configured. Permission-only udev
+rules must reload successfully before teardown; stale rules are not accepted. A refused reload restores the prior managed file (or removes the newly created file) and reports any rollback failure. Module loading and exact-target verification share the same literal whitespace-separated arguments; the last explicit single-BDF assignment is checked, including double-quoted values. An explicit
+`PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
+The installer does not stop stock persistence or detach unrelated standard
+NVIDIA device-node mounts in this mode. It can still reload the nvdriver
+module and detach its own live mounts. If nvdriver is already loaded and
+the systemd persistence service is active, coexistence installation stops
+before teardown because daemon ownership is not established by the installer.
+Prepare an independently idle test environment and resolve that ownership
+first; the installer does not stop a stock-owned daemon automatically. This does not guarantee simultaneous
+stock and nvdriver CUDA userspace compatibility; use the existing isolated
+device-node/userspace approach (`tools/rmapi_namespace_launcher.py`) for testing, and check for stale configuration
+from a previous full-replacement installation before proceeding.
 
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
@@ -407,6 +455,52 @@ done
 
 ---
 
+## Tesla P100 (GP100)
+
+**State:** `nvidia-smi` works. CUDA does not run yet: a program hangs or fails when it creates its CUDA context, because the driver does not start the card's context controllers (FECS and GPCCS). After such a program the card can stay blocked until a reboot. This was seen on the PCIe 16 GB board (`10de:15f8`). The work on it is in [issue 1649](https://github.com/nvdriver/nvdriver/issues/1649).
+
+Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-running-driver). At this first open the kernel log (`dmesg | grep nvidia_rs`) can have these lines:
+
+| Kernel log | Meaning | What to do |
+| :--- | :--- | :--- |
+| `GPU not started: its memory size cannot be measured` | The driver could not measure usable VRAM. One possible cause is that system firmware did not initialize the GPU. | For a Tesla P100, see [Starting a Tesla P100 that no firmware initialized](#starting-a-tesla-p100-that-no-firmware-initialized). For a GTX 960M (GM107M) with `4c470020 badf1201`, see [#2797](https://github.com/nvdriver/nvdriver/issues/2797). The Pascal cold-POST options do not apply to GM107M. |
+| `pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with ...` | The driver goes on without the firmware pack. The number at the end is `-2` when there is no such file, and `-22` when the file is not a usable pack. | Nothing for `nvidia-smi`. The next part has the commands for the pack. |
+| `CUDA does not run on GP100 yet: ...` | Every P100 logs this. It is not a fault of your installation. | Nothing. |
+
+**The firmware pack `gp100.fw`** is made from one file of NVIDIA's driver 580.178.04, `nv-kernel.o_binary`. `./install.sh` makes and installs it when it finds that version under `/usr/src`. With another version there it prints `WARN: pre-GSP firmware extraction (gp100) ... failed` or the same with `(all)`, and with none it prints nothing about it. By hand, from the root of this repository:
+
+```sh
+python3 tools/extract_gv100_firmware.py --family gp100
+sudo install -D -m 0644 target/firmware/nvidia-rs/580.178.04/gp100.fw \
+  /lib/firmware/nvidia-rs/580.178.04/gp100.fw
+```
+
+With another driver version installed, or none, get the file first and name it in the first command. The script downloads NVIDIA's installer, does not run it, and checks the file:
+
+```sh
+sh tools/fetch_580_kernel_object.sh
+python3 tools/extract_gv100_firmware.py --family gp100 \
+  --rm-object target/stock-580.178.04/nv-kernel.o_binary
+```
+
+If `target/firmware` or `target/stock-580.178.04` belongs to root, because an earlier command ran with `sudo`, these commands end with `Permission denied`. Put `sudo` before them.
+
+The extractor prints `gp100.fw: 24 records` and the file's SHA-256. To compare the installed pack with what this version of the extractor makes, add `--check --out /lib/firmware/nvidia-rs/580.178.04/gp100.fw` to the same command. It writes nothing, and says `missing or stale` when they differ.
+
+The driver asks for the pack when it starts the card. If it had already started the card when you installed the pack, close all programs that use the card and reboot.
+
+With the pack installed, the first open also loads NVIDIA's signed ACR firmware into the card's PMU and starts it, and the driver does not reset the PMU afterwards. CUDA does not run with it either. Reboot before you load NVIDIA's driver again: that worked, and going back without a reboot was not tried.
+
+**To unload the module**, unbind first every card that the driver enabled DMA for. The kernel log has `DMA ownership pins nvidia_rs` for each of them. Before that, close all programs that use any of these cards: unbinding does not wait for them and ends their work. While one of them is bound, `rmmod` fails with `Module nvidia_rs is in use`:
+
+```sh
+echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind   # repeat with the address of each such card
+lsmod | grep '^nvidia_rs_'   # unload these first, if there are any
+sudo rmmod nvidia_rs
+```
+
+---
+
 ## Troubleshooting
 
 ### `Failed to initialize NVML: GPU access blocked by the operating system`
@@ -476,20 +570,40 @@ sudo systemctl restart nvidia-cdi-refresh.service
 
 Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_MODVERSIONS`. Update to the latest `master` (or pass `BUILD_BRIDGES=0 ./install.sh` to use `nvidia_rs.ko`'s built-in UVM).
 
-### Firmware file not found (`gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
+### Firmware file not found (`gm20x.fw` / `gv100.fw` / `gp10x.fw` / `gsp_*.bin`)
 
-- **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package:
+On Maxwell 2 cards such as the GTX 980 (GM204), `Direct firmware load for
+nvidia-rs/580.178.04/gm20x.fw failed with error -2` means the file was not found
+when the driver requested it. Check `/lib/firmware/nvidia-rs/580.178.04/gm20x.fw`.
+If the module loads from the initramfs, also check that the booted image contains
+the pack (on Arch, use `lsinitcpio` on that image). A copy on the root filesystem
+may not be available at that point. The log line alone does not explain a
+later CUDA error or missing display output: in [#743](https://github.com/nvdriver/nvdriver/issues/743),
+the DRM device registered after the failed firmware request.
+
+- **Pre-GSP cards (Maxwell / Pascal / Volta):** Extract the signed firmware packs from your installed 580.178.04 driver package. With another version installed, or none, run `sh tools/fetch_580_kernel_object.sh` first and add `--rm-object target/stock-580.178.04/nv-kernel.o_binary` to the first command:
   ```sh
   sudo python3 tools/extract_gv100_firmware.py --family all
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
+  With `gp100_signed_gr=1` a Tesla P100 PCIe 16 GB also needs `nvidia/gp100/acr/bl.bin` and `nvidia/gp100/acr/ucode_unload.bin` of your distribution's `linux-firmware`. When one of the three files is missing or its structure is wrong, the GPU does not open and the kernel log names the file. Only the records of `gp100.fw` are compared with checksums: a changed byte in one of the two `linux-firmware` files is not noticed as long as the structure is intact. This version only checks the files; it does not put the protected region together from them, so a later version that does can still refuse a file.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
 
+### BAR1 check fails while a firmware framebuffer holds the console
+
+A firmware framebuffer can continue scanning the boot picture out of BAR1. One report on an RTX 3060 Ti ([#1838](https://github.com/nvdriver/nvdriver/issues/1838)) saw six BAR1-check failures with `efidrm` bound and passed the next open after unbinding it. Check `sudo cat /proc/iomem` for a framebuffer reservation; its presence alone does not establish the cause. Unbinding a framebuffer can blank the console, so have an independent means of access first. For the `efi-framebuffer.0` device in that report:
+
+```sh
+echo efi-framebuffer.0 | sudo tee /sys/bus/platform/drivers/efi-framebuffer/unbind
+```
+
+The device and driver names differ with `simpledrm` (see `/sys/bus/platform/drivers/`).
+
 ### GP104 recovery after a Devinit DMA timeout
 
-If a GTX 1080 Ti, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
+If a GTX 1080 Ti, Tesla P40, Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
 
@@ -628,3 +742,5 @@ If you installed `nvdriver` via `configuration.nix`:
    sudo nixos-rebuild boot
    sudo reboot
    ```
+
+The installer refuses existing administrator udev symlinks (including `/dev/null` masks). Publication validates the actual displaced entry against its snapshot and uses a no-clobber hard link; a concurrent mask or replacement is never silently overwritten. If an unexpected entry was displaced, it is restored without clobbering where possible, or retained in the reported private snapshot. Publication as well as rollback can briefly leave the live path absent. Cooperating invocations serialize on the existing policy-directory inode. Early permission-only adoption retains the prior file until old nvdriver removal is confirmed; ordinary failure or INT/TERM before that point restores it if the new policy is still the expected file. Rollback moves the displaced entry into a private snapshot before checking it, and restores with a no-clobber link. A replacement detected before or during rollback is preserved at the live path when possible, otherwise in the reported snapshot for explicit recovery. A non-cooperating administrator can still change the live path; the directory lock does not serialize arbitrary external writers, and rollback may briefly leave the path absent. SIGKILL/power loss is not a transactional rollback guarantee.

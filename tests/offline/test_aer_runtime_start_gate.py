@@ -69,13 +69,12 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
+    bool runtime_short_wait;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
-    bool runtime_hshub_req;
-    int runtime_hshub_rc;
     int runtime_error;
 };
 
@@ -271,7 +270,10 @@ int main(void)
     nv_rs_gpu_owner_set_aer_recovering(&owner, true);
     assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
     nv_rs_gpu_owner_set_aer_recovering(&owner, false);
+    owner.runtime_short_wait = true;
     assert(nv_rs_gpu_owner_runtime_start(&owner) == 0);
+    /* The new worker tells only changes of the pace, and begins with the normal one. */
+    assert(!owner.runtime_short_wait);
     assert(pci_get_calls == 1 && pci_put_calls == 1);
     assert(power_get_calls == 1 && power_put_calls == 1);
     assert(kthread_create_calls == 1);

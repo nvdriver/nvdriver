@@ -71,29 +71,31 @@ pub const fn engine_exposed(caps: &[u32; 3], stubbed_ce_mask: u32, t: u32) -> bo
 /// unchanged prefix. Preserve firmware order, duplicates, and the unused
 /// tail; truncate an overreported count to the actual available words.
 pub fn filter_engine_list(engines: ExposedEngines, p: &mut [u8]) {
+    filter_counted_list(p, |t| engines.contains(t));
+}
+
+/// Compact a count followed by u32 words, zeroing only the vacated entries.
+pub fn filter_counted_list(p: &mut [u8], keep: impl Fn(u32) -> bool) {
     let Some((header, body)) = p.split_first_chunk_mut::<4>() else {
         return;
     };
-    let reported = u32::from_le_bytes(*header);
+    let reported = crate::le::idx::u32(header, 0);
     let (entries, _) = body.as_chunks_mut::<4>();
     let n = (reported as usize).min(entries.len());
     let entries = &mut entries[..n];
     let mut k = 0;
     for i in 0..n {
         let entry = entries[i];
-        if engines.contains(u32::from_le_bytes(entry)) {
+        if keep(crate::le::idx::u32(&entry, 0)) {
             if k != i {
                 entries[k] = entry;
             }
             k += 1;
         }
     }
-    // Keep word-sized stores opaque to prevent a kernel memset libcall.
-    for entry in &mut entries[k..] {
-        *entry = core::hint::black_box([0; 4]);
-    }
+    crate::le::idx::zero(&mut body[k * 4..n * 4]);
     if k as u32 != reported {
-        *header = (k as u32).to_le_bytes();
+        crate::le::idx::put_u32(header, 0, k as u32);
     }
 }
 

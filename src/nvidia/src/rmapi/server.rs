@@ -96,6 +96,11 @@ pub const CONTROL_FLAG_SERIALIZED: u32 = 4;
 /// `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (620.85.02 `control.h:263`): a failed control still copies its parameters out.
 pub const RMCTRL_COPYOUT_ON_ERROR: u32 = 0x800;
 
+/// Controls that wait for GSP-RM without the RM API node's lock under `lock_park` (stock divergence SD-3145):
+/// 580.178.04 takes its API lock in READ mode for each, and no host state or kept answer follows its reply.
+/// It is run twice on the same buffers: it may not write them before it waits, and its reply fits one record.
+pub const PARKED_CONTROLS: [u32; 1] = [crate::rmapi::ctrl_ext4::CMD_PERF_A0D1];
+
 /// Owner tag for in-kernel RM API callers (`rm_kernel_rmapi_op` / `nvidia-modeset`).
 pub const KERNEL_MODESET_OWNER: u64 = 0x4d4f_4445_5345_5400;
 
@@ -176,6 +181,7 @@ pub trait Objects {
     fn destruct(&mut self, object: &ObjectRef);
     fn control(
         &mut self,
+        caller: &Caller,
         object: &ObjectRef,
         method: &ControlMethod,
         params: &mut [u8],
@@ -230,7 +236,7 @@ impl Objects for NoObjects {
         status::NOT_SUPPORTED
     }
     fn destruct(&mut self, _: &ObjectRef) {}
-    fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+    fn control(&mut self, _: &Caller, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
 }
@@ -272,9 +278,14 @@ pub enum ControlPlan {
 /// So do the graphics and compute objects (`KernelGraphicsObject`) and the debugger session (`0x83de`):
 /// 580.178.04 has `_nv054049rm`, which returns 0, in that slot of both. A copy of either would give
 /// its new owner the debugger's view of a context without `RS_ACCESS_DEBUG` on it.
+/// `ThirdPartyP2P` (`0x503c`) inherits `resCanCopy_IMPL` as well (580.178.04 `g_third_party_p2p_nvoc.c:483`).
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640 | 0x9010 | super::gpu::CLASS_DEBUGGER)
-        || super::channel::is_gr_class(class)
+    use super::gpu::CLASS_DEBUGGER;
+    use super::vaspace::CLASS_THIRD_PARTY_P2P;
+    matches!(
+        class,
+        0xc639 | 0xc640 | 0x9010 | CLASS_DEBUGGER | CLASS_THIRD_PARTY_P2P
+    ) || super::channel::is_gr_class(class)
 }
 
 /// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
@@ -311,6 +322,10 @@ const MAX_CLIENT_GPUS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Client {
+    /// Next live client in allocation order, independent of handle and slab reuse.
+    next_client: Option<usize>,
+    /// Scratch for one GET_PIDS under the RM lock. Drained by finish_pid_query.
+    pid_match: bool,
     handle: u32,
     /// The root class it was allocated with (`NV01_ROOT` 0x0, `NV01_ROOT_NON_PRIV` 0x1, `NV01_ROOT_CLIENT` 0x41):
     /// the client resource's external class.
@@ -442,6 +457,8 @@ const WALK_ROOM: usize = WALK_LEVEL_ROOM * WALK_LEVELS as usize;
 
 pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     clients: Slab<Client, C, A>,
+    first_client: Option<usize>,
+    last_client: Option<usize>,
     resources: Slab<Resource, R, A>,
     /// The share lists of the resources whose `share_modified` is set.
     share_policies: Slab<SharePolicyEntry, 0, A>,
@@ -491,15 +508,27 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
         0x2080_01a3 => Some(320),
         0x2080_121b => Some(10_264),
         0x2080_1361 => Some(8_208),
+        0x2080_3001 => Some(64),
         0x2080_3002 => Some(27_704),
         0x2080_3083 => Some(40),
         0x2080_852e => Some(1_432),
         0x2080_852f => Some(844),
+        // 620.85.02 CLK client domains info (`libnvidia-ml.so.620.85.02`, 620 `gsp_ga10x.bin` export table)
+        0x2080_9029 => Some(908),
+        // 620.85.02 clock-domain GET_CONTROL / SET_CONTROL (`libnvidia-ml.so.620.85.02`, `libnvidia-api.so.1`,
+        // 620 `gsp_ga10x.bin` export table)
+        0x2080_901b => Some(2_108),
+        0x2080_d01c => Some(2_108),
         // 620.85.02 sizes (stock `nvidia-smi -q` on an RTX 3090): THERMAL_DEVICE_GET_INFO, 0x2080_a0f1
         0x2080_8536 => Some(24_532),
+        // 620.85.02 sizes registered by `nvidia-smi -q` on a CMP 50HX: THERMAL_CHANNEL_GET_INFO,
+        // PMGR_PWR_POLICY_GET_CONTROL
+        0x2080_853a => Some(17_392),
+        0x2080_853b => Some(76_540),
         0x2080_a0f1 => Some(9_216),
         0x2080_a612 => Some(54_352),
         0x2080_a618 => Some(20_512),
+        0x2080_a61a => Some(13_876),
         0x2081_0108 => Some(1_376),
         _ => None,
     }
@@ -706,6 +735,18 @@ const SYNTH_CMD_3D0F: ControlMethod = ControlMethod {
     flags: 0x48,
     access_right: 0,
     param_size: 4,
+    handler: 0,
+};
+/// `NV0000_CTRL_CMD_GPUACCT_GET_PROC_ACCOUNTING_INFO_V2` (`0xb06`, 64 bytes): new with the 615/620 interfaces
+/// (`m(0x37a701, 0xb06, 0x10008, 0, 64, 0)` in their tables), which R620 userspace sends under the 580 one too.
+/// Admitted only at its 64 bytes, as `0x3d0f` at its 4: any other size is refused NOT_SUPPORTED as 580.178.04,
+/// which has no such method, refuses it. The caller's release is not asked (see [`unprivileged_since_r615`]).
+const SYNTH_CMD_0B06: ControlMethod = ControlMethod {
+    class: CLIENT_CLASS_ID,
+    id: client::CMD_GET_PROC_ACCOUNTING_INFO_V2,
+    flags: 0x10008,
+    access_right: 0,
+    param_size: 64,
     handler: 0,
 };
 const SYNTH_CMD_2080_0802: ControlMethod = ControlMethod {
@@ -1074,6 +1115,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     pub const fn new() -> Self {
         Self {
             clients: Slab::new(),
+            first_client: None,
+            last_client: None,
             resources: Slab::new(),
             share_policies: Slab::new(),
             res_index: HandleIndex::new(),
@@ -1129,6 +1172,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.pid)
     }
+    /// Mark a matching object owner during the native or GSP GET_PIDS scan.
+    /// A client with multiple matching objects still contributes just once.
+    /// A retained GSP mirror can outlive its client's handle. Only accept
+    /// it if the live client still belongs to the file that made the mirror.
+    pub fn mark_pid_client(&mut self, handle: u32, mirror_owner: Option<u64>) {
+        if let Some(slot) = self.client_slot(handle) {
+            let client = self.clients[slot].as_mut().unwrap();
+            if mirror_owner.is_none_or(|owner| client.owned_by(owner)) {
+                client.pid_match = true;
+            }
+        }
+    }
+
+    /// Emit matching processes in client allocation order (R580 gpuGetProcWithObject_IMPL).
+    /// Drain even the matches beyond the result limit before the next request.
+    pub fn finish_pid_query(&mut self, params: &mut [u8], mut caller_pid: impl FnMut(u32) -> u32) {
+        use super::pid_info as pi;
+        let mut count = 0;
+        let mut next = self.first_client;
+        while let Some(slot) = next {
+            let client = self.clients[slot].as_mut().unwrap();
+            next = client.next_client;
+            if core::mem::take(&mut client.pid_match) && count < pi::GET_PIDS_MAX {
+                // stock divergence SD-253: deduplicate the PID visible to the caller.
+                count = pi::pids_add(params, count, caller_pid(client.pid));
+            }
+        }
+        pi::pids_finish(params, count);
+    }
+
     /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
     /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
     /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
@@ -1147,6 +1220,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         self.client_slot(client)
             .and_then(|slot| self.clients[slot])
             .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
+    }
+
+    /// Whether libcuda has created a context with `client` ([`Self::context_ready`]).
+    pub fn has_cuda_context(&self, client: u32) -> bool {
+        self.client_slot(client)
+            .and_then(|slot| self.clients[slot])
+            .is_some_and(|entry| entry.own_memory_last != 0)
     }
 
     /// Whether `caller` came through the file that allocated `handle`.
@@ -2236,6 +2316,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::OBJECT_NOT_FOUND;
         }
         self.clients[slot] = Some(Client {
+            next_client: None,
+            pid_match: false,
             handle,
             class: request.class,
             owner: caller.owner,
@@ -2252,8 +2334,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
         });
+        if let Some(last) = self.last_client {
+            self.clients[last].as_mut().unwrap().next_client = Some(slot);
+        } else {
+            self.first_client = Some(slot);
+        }
+        self.last_client = Some(slot);
         if params.len() >= 4 {
-            params[..4].copy_from_slice(&handle.to_le_bytes());
+            crate::le::idx::put_u32(params, 0, handle);
         }
         status::OK
     }
@@ -2314,9 +2402,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if params.len() != expected {
-            // An R620+ userspace sends the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it added
-            // `hHandleVASpace`), which the GSP route translates into this table's 368-byte struct
-            // after the handle is placed here; the extra 8 bytes are never read as R580 fields.
+            // An R610+ userspace (610.43.02/610.43.03, 615, 620) sends the 376-byte
+            // `NV_CHANNEL_ALLOC_PARAMS` (it added `hHandleVASpace`), which the GSP route translates
+            // into this table's 368-byte struct after the handle is placed here; the extra 8 bytes
+            // are never read as R580 fields.
             let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
                 && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
             if !r620_channel {
@@ -3050,8 +3139,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 self.share_policies.clear_slot(idx);
             }
         }
-        for other in self.clients.as_mut_slice().iter_mut().flatten() {
+        // Splice the freed slot out during the existing share-list sweep.
+        if self.first_client == Some(client_slot) {
+            self.first_client = client.next_client;
+        }
+        let mut previous = None;
+        for (slot, entry) in self.clients.as_mut_slice().iter_mut().enumerate() {
+            let Some(other) = entry else { continue };
+            if other.next_client == Some(client_slot) {
+                other.next_client = client.next_client;
+                previous = Some(slot);
+            }
             other.share.remove_client(client.handle);
+        }
+        if self.last_client == Some(client_slot) {
+            self.last_client = previous;
         }
     }
 
@@ -3370,6 +3472,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && request.params_size == 4
         {
             &SYNTH_CMD_3D0F
+        } else if request.cmd == client::CMD_GET_PROC_ACCOUNTING_INFO_V2
+            && object.internal_class == CLIENT_CLASS_ID
+            && request.params_size == 64
+        {
+            &SYNTH_CMD_0B06
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)
@@ -3378,7 +3485,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             || (request.cmd == crate::rmapi::gpu::CMD_PCI_INFO_V2
                 && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
                 && request.params_size == 28)
-            || (request.cmd == 0x80_1b01
+            || (request.cmd == crate::rmapi::gpu::CMD_MSENC_GET_CAPS
                 && object.class == crate::rmapi::gpu::CLASS_DEVICE
                 && request.params_size == 16)
             || (request.cmd == 0x80_1c01
@@ -3420,11 +3527,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let gsp_only_size = r610_resized_control(request.cmd) == Some(request.params_size)
             || (matches!(
                 request.cmd,
-                0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
+                0x2080_852e | 0x2080_8530 | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size))
-            // The 620 THERMAL_DEVICE_GET_INFO and 0x2080_a0f1 layouts are translated
+            // The 620 THERMAL_DEVICE_GET_INFO, THERMAL_CHANNEL_GET_INFO/GET_STATUS,
+            // PMGR_PWR_POLICY_GET_CONTROL, 0x2080_a0f1 and NVLINK_GET_NVLINK_CAPS layouts are
+            // translated only on the GSP route, like the R610 ones.
             // only on the GSP route, like the R610 ones.
-            || (matches!(request.cmd, 0x2080_8536 | 0x2080_a0f1)
+            || (matches!(
+                request.cmd,
+                0x2080_8536 | 0x2080_a0f1 | 0x2080_853a | 0x2080_853b | 0x2080_a61a | 0x2080_3001
+            )
                 && r620_resized_control(request.cmd) == Some(request.params_size));
         if active == abi::Abi::R580
             && gsp_only_size
@@ -3498,22 +3610,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
-        // It checks the lists of these two at the same place, for the same callers.
-        let count = match request.cmd {
-            ctrl_ext3::CMD_GPU_0123 => Some(0),
-            ctrl_ext3::CMD_GPU_0124 => Some(4),
+        // Check embedded lists at the same point. Each row gives the count offset and entry size.
+        let list = match request.cmd {
+            // Serialized GET_CLASSLIST bytes are opaque. The admission check handles them.
+            crate::rmapi::ctrl_ext7::CMD_DEV_0201
+                if request.flags & CONTROL_FLAG_SERIALIZED == 0 =>
+            {
+                Some((0, 4))
+            }
+            ctrl_ext3::CMD_GPU_0123 => Some((0, 4)),
+            ctrl_ext3::CMD_GPU_0124 => Some((4, 4)),
+            ctrl_ext3::CMD_GPU_016E => Some((0, 32)),
             _ => None,
         };
-        if let (Some(count), 16) = (count, params.len()) {
+        if let (Some((count, entry_bytes)), 16) = (list, params.len()) {
             let count = crate::le::idx::u32(params, count);
             let list = crate::le::idx::u64(params, 8);
-            let refused = if caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0 {
-                // stock divergence SD-124: `Node::nested_plan` does not map a longer list.
-                list != 0 && count > abi::EMBEDDED_WORDS_MAX
-            } else {
-                abi::embedded_words_refused(count, list)
-            };
-            if refused {
+            let skip_copy = caller.is_kernel() || request.flags & CONTROL_FLAG_SERIALIZED != 0;
+            if abi::control_list_refused(count, list, entry_bytes, skip_copy) {
                 return status::INVALID_ARGUMENT;
             }
         }
@@ -3526,7 +3640,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             Err(status) => return status,
         };
         if object.internal_class != CLIENT_CLASS_ID {
-            return objects.control(&object, &method, params);
+            return objects.control(caller, &object, &method, params);
         }
         match request.cmd {
             client::CMD_BUILD_VERSION_V2 => {
@@ -3552,6 +3666,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_GET_PROC_ACCOUNTING_INFO => {
                 client::get_proc_accounting_info(system, params)
             }
+            client::CMD_GET_PROC_ACCOUNTING_INFO_V2 => {
+                client::get_proc_accounting_info_v2(system, params)
+            }
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),
             client::CMD_FABRIC_STATUS => client::fabric_status(system, params),
             client::CMD_P2P_GET_CAPS_V2 | client::CMD_P2P_GET_CAPS_V2_EXT => {
@@ -3560,6 +3677,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
             client::CMD_RM_INSTANCE_ID => client::rm_instance_id(system, params),
             client::CMD_GPU_GET_VIDEO_LINKS => client::video_links(system, params),
+            client::CMD_GPU_GET_SVM_SIZE => client::svm_size(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),
@@ -3601,7 +3719,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 if params.len() < 4 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                crate::le::idx::put_u32(params, 0, 0);
                 status::OK
             }
             client::CMD_PRIVILEGED_STATUS => self.privileged_status(caller, request.client, params),
@@ -3660,7 +3778,13 @@ mod dependant_order_tests {
             status::OK
         }
         fn destruct(&mut self, _: &ObjectRef) {}
-        fn control(&mut self, _: &ObjectRef, _: &ControlMethod, _: &mut [u8]) -> NvStatus {
+        fn control(
+            &mut self,
+            _: &Caller,
+            _: &ObjectRef,
+            _: &ControlMethod,
+            _: &mut [u8],
+        ) -> NvStatus {
             status::NOT_SUPPORTED
         }
         fn depends_on(&self, candidate: &ObjectRef, _: &ObjectRef) -> bool {

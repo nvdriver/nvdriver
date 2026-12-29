@@ -470,6 +470,11 @@ pub struct InternalVramSpec {
     pub gr_ctx_bytes: u64,
     pub bar1_pt_bytes: u64,
     pub has_display: bool,
+    /// The stock CPU-RM's reserved heap for this GPU (`memmgrCalcReservedFbSpaceHal_GM107`,
+    /// [`crate::gpu::fb_heap_gmc::reserved_heap`]) where it is modeled, else 0. When set, it is the headroom of a pool
+    /// sized for the default number of context sets: the kernel-side area then withholds what stock withholds, and
+    /// contexts past it take lent client-heap chunks (stock divergences SD-177, SD-102).
+    pub stock_reserved_heap: u64,
 }
 
 /// Partition of `[heap_base, heap_limit]` into the kernel-side internal pool `[int_floor, int_top)`
@@ -501,7 +506,11 @@ impl InternalVramPlan {
 /// - `fixed = align_up(gr_global_bytes, 4 KiB) + floor_pad + align_up(bar1_pt_bytes, 4 KiB)`
 ///   `+ (64 KiB if has_display else 0) + 64 KiB /* CE scrub + boot margin */`
 /// - `headroom = (slots * gr_ctx_bytes + heap / 512).clamp(24 MiB, 256 MiB)`, `slots` = 128 with a
-///   display and the whole heap behind BAR1, else 40 (heuristic sizing
+///   display and the whole heap behind BAR1, else 40; in that second case `stock_reserved_heap` instead, where set
+///   (clamped the same way), so that the area is what the stock CPU-RM withholds. A desktop keeps the 128-slot
+///   formula even then: the area also holds every client's page tables, instance blocks and USERD, which stock places
+///   anywhere in the heap and which cannot use a lent client-heap chunk (SD-102), and a desktop's many graphics
+///   clients fill stock's reserve with them (heuristic sizing
 ///   target for GR context sets and kernel VAS page tables, not a capacity guarantee or admission
 ///   limit: clamping to `[24 MiB, 256 MiB]` means larger context sets or denser 4 KiB page-table
 ///   workloads can still exhaust the pool earlier)
@@ -523,9 +532,10 @@ impl InternalVramPlan {
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
 ///
-/// On the measured RTX 3090 the pool exceeds the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`
-/// budgets 39 MiB for contexts). This accounts for part of the observed `HEAP_FREE` and Vulkan budget gap
-/// (stock divergence SD-177).
+/// On the measured RTX 3090 the pool sized by context sets (126 MiB) exceeded the stock CPU-RM's reserved heap
+/// (`memmgrCalcReservedFbSpaceHal_GM107`, 94.25 MiB: 39 MiB for contexts and CeUtils, page tables for the whole heap);
+/// with `stock_reserved_heap` it is that heap plus what only the area holds (GR global buffers, BAR1 tables, display,
+/// margin), 106 MiB, and contexts past it take lent chunks (stock divergences SD-177, SD-102).
 pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
     const MIB: u64 = 1 << 20;
     const PAGE_2M: u64 = 2 * MIB;
@@ -587,16 +597,22 @@ pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<Internal
         return None;
     };
 
-    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool.
+    // A desktop's parallel shader workers hold 3 contexts each; a small BAR1 has no room for the larger pool. A desktop
+    // keeps it even with a model of stock's reserved heap: lent client-heap chunks take only context buffers (SD-102),
+    // and its graphics clients' page tables, instance blocks and USERD alone outgrow stock's reserve (48 `vkcube` on an
+    // 8 GiB AD107 laptop: the 102 MiB reserve filled, page-table pages were refused and the compositor faulted).
     let ctx_slots = if spec.has_display && spec.bar1_usable >= align_down(heap_end, PAGE_2M) {
         GR_CTX_DESKTOP_SLOTS
     } else {
         GR_CTX_HEADROOM_SLOTS
     };
-    let raw_headroom = spec
-        .gr_ctx_bytes
-        .saturating_mul(ctx_slots)
-        .saturating_add(heap / 512);
+    let raw_headroom = if ctx_slots == GR_CTX_HEADROOM_SLOTS && spec.stock_reserved_heap != 0 {
+        spec.stock_reserved_heap
+    } else {
+        spec.gr_ctx_bytes
+            .saturating_mul(ctx_slots)
+            .saturating_add(heap / 512)
+    };
     let headroom = if raw_headroom < MIN_HEADROOM_BYTES {
         MIN_HEADROOM_BYTES
     } else if raw_headroom > MAX_HEADROOM_BYTES {
@@ -746,7 +762,9 @@ pub const BAR1_PT_WINDOW: u64 = 16 << 20;
 /// aperture is smaller than usable client VRAM (`bar1_usable < client_last + 1`).
 ///
 /// Returns `None` on:
-/// - MMU v3 GPUs (`v3 == true`, Hopper/Blackwell),
+/// - static-only GPUs (`static_only == true`): zero-FB integrated GPUs whose page tables live in
+///   system memory, or `SysmembarFlush::GspControl` GPUs (GH100 / GB100 / GB102) whose `Ga10xMem`
+///   dynamic BAR1 adapter cannot issue GSP-control sysmembar flushes,
 /// - ReBAR GPUs whose PCI BAR1 already covers `[0, client_last]` 1:1 (AD102 32 GiB, GA100 64 GiB),
 /// - degenerate layouts that cannot leave at least 16 MiB of dynamic BAR1 VA above `static_end`,
 /// - hybrid layouts whose static prefix contains no probeable client 4 KiB page
@@ -761,7 +779,7 @@ pub const fn plan_gsp_dynamic_bar1(
     int_top: u64,
     client_base: u64,
     client_last: u64,
-    v3: bool,
+    static_only: bool,
 ) -> Option<GspDynamicBar1Plan> {
     use crate::mmu::bar1_dynamic::{
         force_64k_for_aperture, BAR1_MAILBOX_RESERVED, BAR1_PAGE_2M, BAR1_TOP_GUARD,
@@ -772,7 +790,7 @@ pub const fn plan_gsp_dynamic_bar1(
     const MIN_DYNAMIC_WITH_PREFIX: u64 = 64 << 20;
     const MIN_DYNAMIC_BYTES: u64 = 16 << 20;
 
-    if v3 || client_last < client_base {
+    if static_only || client_last < client_base {
         return None;
     }
     let Some(client_end) = client_last.checked_add(1) else {
@@ -2830,6 +2848,56 @@ pub const RPC_LARGE_MAX_RECORDS: usize = 4;
 /// Slots of the transport's stale ring: (function, sequence) of replies that are dropped when they come.
 pub const RPC_STALE_SLOTS: usize = 8;
 
+/// The one request per transport whose caller gave the RM API node's lock away while GSP-RM answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Parked {
+    #[default]
+    Free,
+    Sent {
+        ticket: u32,
+        function: u32,
+        seq: u32,
+        deadline_ns: u64,
+    },
+    /// `len` reply bytes wait in the transport's park buffer.
+    Answered {
+        ticket: u32,
+        result: u32,
+        len: usize,
+    },
+    /// A read of GSP-RM's queue failed with `errno` before the reply came.
+    Failed { ticket: u32, errno: i32 },
+}
+
+impl Parked {
+    pub fn is_reply(&self, reply_function: u32, reply_seq: u32) -> bool {
+        matches!(*self, Self::Sent { function, seq, .. } if (function, seq) == (reply_function, reply_seq))
+    }
+
+    pub fn is_sent(&self, of: u32) -> bool {
+        matches!(*self, Self::Sent { ticket, .. } if ticket == of)
+    }
+
+    /// Whether `of` still waits for its reply at `now_ns`.
+    pub fn pending(&self, of: u32, now_ns: u64) -> bool {
+        matches!(*self, Self::Sent { ticket, deadline_ns, .. } if ticket == of && now_ns < deadline_ns)
+    }
+
+    /// Takes the request `of` out; `None` when it is not here (the transport was started again).
+    pub fn take(&mut self, of: u32) -> Option<Self> {
+        match *self {
+            Self::Sent { ticket, .. }
+            | Self::Answered { ticket, .. }
+            | Self::Failed { ticket, .. }
+                if ticket == of =>
+            {
+                Some(core::mem::take(self))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What the receive of a large RPC does after reply record k of n payload bytes lands at got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LargeReply {
@@ -4103,6 +4171,8 @@ fn for_each_boot_registry_entry<F: FnMut(&'static [u8], u32)>(
     if opts.enable_dyn_bar1_p2p {
         f(b"RMDynBar1P2PEnable\0", 1);
         f(b"RMDisableFeatureDisablement\0", 1);
+        // 2 = NV_REG_STR_RM_FORCE_P2P_TYPE_NVLINK (nvrm_registry.h:1066), not BAR1 P2P: stock reads it on CPU-RM
+        // only (kernel_bif.c:770), where 2 keeps NVLink P2P (p2p_caps.c:138/190); see `pack_unlock_registry`
         f(b"RMForceP2PType\0", 2);
     }
     if opts.unpriv_profiling {
@@ -4130,7 +4200,7 @@ pub fn populate_boot_registry(
 }
 
 /// Encodes [`REGISTRY`], [`LOGON_RC`], and opt-in/default feature-unlock keys (`EnableResizableBar`,
-/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType`,
+/// `RMDynBar1P2PEnable`, `RMDisableFeatureDisablement`, `RMForceP2PType` (2 = NVLink, not BAR1),
 /// `RMRestrictProfilingToAdminUsers`, and `RMEnableEcc = 0` when `disable_ecc` is set).
 ///
 /// `RmLogonRC` is stock's `nv-reg.h` default (`NV_DEFINE_REG_ENTRY(__NV_RM_LOGON_RC, 1)`), which stock CPU-RM sends
@@ -7101,6 +7171,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("TU106 plan");
 
@@ -7174,9 +7245,19 @@ mod tests {
             None
         );
 
-        // 5. MMU v3 (Hopper/Blackwell GB205 even with 256 MiB BAR1) -> stays on static 1:1.
+        // 5. Non-ReBAR MMU v3 GB205 (RTX 5070, 12 GiB VRAM, 256 MiB BAR1 -> 254 MiB usable
+        //    below the 2 MiB doorbell slot, #2371): enables hybrid dynamic BAR1 strictly below
+        //    the doorbell slot at 0x0fe0_0000.
+        let gb205 = plan_gsp_dynamic_bar1(254 * MIB, 98 * MIB, 98 * MIB, 12 * GIB - 1, false)
+            .expect("non-ReBAR GB205 with 254 MiB usable BAR1 must enable hybrid dynamic BAR1");
+        assert_eq!(gb205.static_end, 106 * MIB);
+        assert_eq!(gb205.dynamic_va_start, 106 * MIB);
+        assert_eq!(gb205.dynamic_va_end, 0x0fdf_0000);
+        assert!(gb205.force_64k);
+
+        // 6. Static-only GPU (zero-FB integrated or GH100/GB100/GB102 GspControl flush) -> stays static.
         assert_eq!(
-            plan_gsp_dynamic_bar1(256 * MIB, 98 * MIB, 98 * MIB, 12 * GIB - 1, true),
+            plan_gsp_dynamic_bar1(254 * MIB, 98 * MIB, 98 * MIB, 12 * GIB - 1, true),
             None
         );
     }
@@ -7261,6 +7342,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("TU106 plan");
 
@@ -7347,6 +7429,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes: rebar_pts,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("GB205 ReBAR plan");
 
@@ -7371,6 +7454,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes: small_pts,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("GB205 non-ReBAR plan");
 
@@ -7404,6 +7488,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("AD102 plan");
 
@@ -7435,6 +7520,7 @@ mod tests {
             gr_ctx_bytes,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("AD107 plan");
 
@@ -7472,6 +7558,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("GA100 40 GB plan");
 
@@ -7517,6 +7604,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB + 512 * 1024, // 2.5 MiB
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("80 GiB datacenter plan");
 
@@ -7561,6 +7649,7 @@ mod tests {
             gr_ctx_bytes: 2 * MIB,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("GB205 plan");
 
@@ -7619,6 +7708,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("two 32 MiB-aligned 4 KiB globals on fixed 256 MiB BAR1");
 
@@ -7684,6 +7774,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("four 32 MiB-aligned globals fall back to top");
         assert_eq!(top_plan.client_base, 32 * MIB);
@@ -7710,6 +7801,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("128 MiB-aligned global reserves floor padding");
         let order_128 = gr_global_alloc_order(&sz_128, &al_128);
@@ -7729,6 +7821,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -7755,6 +7848,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes,
             has_display: true,
+            stock_reserved_heap: 0,
         };
 
         // vram_limit_mb=64: 64 MiB < bot_top (98 MiB) -> falls back to top placement, preserving
@@ -7876,6 +7970,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes: 20 << 10,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("capped client range < raw_internal falls back to top");
         assert_eq!(client_size_guard.internal_bytes, 140 * MIB);
@@ -7898,6 +7993,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes: 0x3000,
             has_display: true,
+            stock_reserved_heap: 0,
         };
 
         for tiny_bar1 in [0, 64 * MIB, 128 * MIB, 192 * MIB] {
@@ -7948,6 +8044,7 @@ mod tests {
             gr_ctx_bytes: 0,
             bar1_pt_bytes: 12 << 10,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("small heap");
         // fixed = 12 KiB + 64 KiB = 76 KiB, headroom clamped to 24 MiB -> align_up = 26 MiB.
@@ -7964,6 +8061,7 @@ mod tests {
             gr_ctx_bytes: 16 * MIB, // 40*16 + 512 = 1152 MiB -> clamped to 256 MiB
             bar1_pt_bytes: 2 * MIB,
             has_display: false,
+            stock_reserved_heap: 0,
         })
         .expect("huge heap");
         // fixed = 60 + 2 + 64 KiB = 62.06 MiB, headroom = 256 MiB -> 318.06 MiB -> 320 MiB.
@@ -7981,6 +8079,7 @@ mod tests {
                 gr_ctx_bytes: MIB,
                 bar1_pt_bytes: 12 << 10,
                 has_display: true,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -7997,6 +8096,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8011,6 +8111,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8025,6 +8126,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8039,6 +8141,7 @@ mod tests {
                 gr_ctx_bytes: 0,
                 bar1_pt_bytes: 0,
                 has_display: false,
+                stock_reserved_heap: 0,
             }),
             None
         );
@@ -8061,6 +8164,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes: 0x10_0000,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("zero-based bottom plan");
         assert_eq!(plan.int_floor, 2 * MIB);
@@ -8081,6 +8185,7 @@ mod tests {
             gr_ctx_bytes: 0xf_c000,
             bar1_pt_bytes: 0x10_0000,
             has_display: true,
+            stock_reserved_heap: 0,
         })
         .expect("top fallback plan");
         assert!(fallback.int_floor > 0);
@@ -8698,6 +8803,32 @@ mod tests {
     }
 
     #[test]
+    fn a_parked_request_waits_for_its_own_reply_until_its_deadline() {
+        let sent = Parked::Sent {
+            ticket: 7,
+            function: 76,
+            seq: 5,
+            deadline_ns: 100,
+        };
+        assert!(sent.is_reply(76, 5));
+        assert!(!sent.is_reply(76, 4) && !sent.is_reply(10, 5) && !Parked::Free.is_reply(76, 5));
+        assert!(sent.pending(7, 99) && !sent.pending(7, 100) && !sent.pending(6, 99));
+        let answered = Parked::Answered {
+            ticket: 7,
+            result: 0,
+            len: 4,
+        };
+        assert!(!answered.pending(7, 0) && !answered.is_reply(76, 5));
+        for mut parked in [sent, answered] {
+            let before = parked;
+            assert_eq!(parked.take(6), None);
+            assert_eq!(parked.take(7), Some(before));
+            assert_eq!(parked, Parked::Free);
+            assert_eq!(parked.take(7), None);
+        }
+    }
+
+    #[test]
     fn ga10x_large_rpc_stale_ring_holds_the_marks() {
         let abi = GspAbiVersion::R580;
         assert_eq!(rpc_records(2 * MAX_ELEMENT_BYTES, abi), 3);
@@ -8924,8 +9055,15 @@ mod tests {
             fn read(&mut self, reg: u32) -> u32 {
                 self.0[reg as usize]
             }
-            fn write(&mut self, reg: u32, val: u32) {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                val: u32,
+                before_write: impl FnOnce(),
+            ) -> core::result::Result<(), i32> {
+                before_write();
                 self.0[reg as usize] = val;
+                Ok(())
             }
         }
         struct SimMem {
@@ -9596,7 +9734,8 @@ mod tests {
         );
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
         let tail = &body[at[4]..];
-        assert!(tail.contains("ga10x_disarm_scrub(gpu_id)"));
+        assert!(tail.contains("scrubber_off(gpu_id, g)"));
+        assert!(glue_fn(src, "fn scrubber_off(").contains("ga10x_disarm_scrub(gpu_id)"));
     }
 
     /// The body after `open` (`"fn name("`) in `src`, up to the first top-level `}`.
