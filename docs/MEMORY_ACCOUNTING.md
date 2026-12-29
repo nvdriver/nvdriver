@@ -85,7 +85,7 @@ kernel-side pool was ~11 MiB (llama.cpp-class workload).
 
 ## Legacy pre-GSP path (e.g. Tesla P100, GP100)
 
-`legacy_vram_window(chip, vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
+`legacy_vram_window(chip, vram_bytes)` and `legacy_board_vram_window(chip, pci_device, probed_vram_bytes, vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
 applies to Maxwell and Pascal boards and reserves, for boards
 >= 512 MiB:
 
@@ -135,7 +135,7 @@ Bare-metal stock `580.178.04` CUDA `cuDeviceTotalMem` measurements (`[O]`) compa
 |---|---|---|
 | stock 580.178.04 (bare-metal `[O]`) | 24,018,616,320 B (22,906 MiB free, 135 MiB reserved) | 11,707,809,792 B (11,166 MiB free, 99 MiB reserved) |
 | nvdriver before (512 MiB heuristic, calculated) | 23,622,320,128 B (22,528 MiB) | 11,274,289,152 B (10,752 MiB) |
-| nvdriver now (`legacy_vram_window`, offline `[V]`) | 24,018,616,320 B (22,906 MiB) | 11,707,809,792 B (11,166 MiB) |
+| nvdriver now (`legacy_board_vram_window`, offline `[V]`) | 24,018,616,320 B (22,906 MiB) | 11,707,809,792 B (11,166 MiB) |
 
 ### Physical evidence (GP104: Tesla P4, 8 GiB ECC-enabled, VFIO guest)
 

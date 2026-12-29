@@ -1796,16 +1796,22 @@ mod tests {
         }
 
         let raw = 24u64 << 30;
-        for usable in [p40_usable, ti_usable] {
+        for (pci_device, usable, other_device) in [
+            (TESLA_P40_PCI_DEVICE, p40_usable, 0x1b06),
+            (0x1b06, ti_usable, TESLA_P40_PCI_DEVICE),
+        ] {
             let capped = clamp_vram_bytes(raw, (usable >> 20) as u32);
             assert_eq!(capped, usable);
             let (_, floor, _) =
-                legacy_board_vram_window(ChipId::Gp102, TESLA_P40_PCI_DEVICE, Some(raw), capped);
+                legacy_board_vram_window(ChipId::Gp102, pci_device, Some(raw), capped);
             assert_eq!(capped - floor, 512 << 20);
 
-            let (_, floor, _) =
-                legacy_board_vram_window(ChipId::Gp102, 0x1b00, Some(usable), usable);
-            assert_eq!(usable - floor, 512 << 20);
+            // Crossed PCI device IDs and unknown GP102 IDs keep the 512 MiB heuristic.
+            for mismatch_dev in [other_device, 0x1b00] {
+                let (_, floor, _) =
+                    legacy_board_vram_window(ChipId::Gp102, mismatch_dev, Some(usable), usable);
+                assert_eq!(usable - floor, 512 << 20);
+            }
         }
 
         // Measured on GP102 only: other chips keep the 512 MiB heuristic at both sizes.
