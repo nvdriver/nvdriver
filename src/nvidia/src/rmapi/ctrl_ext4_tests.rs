@@ -335,7 +335,7 @@ fn perf_handlers() {
     }
 
     // Direct check of helper perf_e0d6
-    assert_eq!(perf_e0d6(&mut vec![0u8; 67]), status::INVALID_PARAM_STRUCT);
+    assert_eq!(perf_e0d6(&mut [0u8; 67]), status::INVALID_PARAM_STRUCT);
     let mut b68 = vec![0u8; 68];
     assert_eq!(perf_e0d6(&mut b68), status::INVALID_STATE);
     b68[0] = 1;
