@@ -53,7 +53,9 @@ class HbmFailedFanStartTests(unittest.TestCase):
             "pub(crate) fn hbm_clock_unknown(",
             "pub(crate) fn set_hbm_clock_unknown(",
         )]
-        compile_and_run(fixture.replace("/* SLOTS */", source[start:end] + "\n".join(helpers)),
+        masks = source[source.index("pub(crate) fn hbm_sched_pause_mask("):
+                       source.index("/// Releases the fault hold")]
+        compile_and_run(fixture.replace("/* SLOTS */", "\n".join([source[start:end], *helpers, masks])),
                         "hbm_slot", test_args=("--test-threads=1",))
 
     def test_the_published_state_ends_also_when_the_runtime_did_not_start(self):

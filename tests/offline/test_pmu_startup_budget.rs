@@ -1,5 +1,6 @@
 // Host providers for test_pmu_startup_budget.py. Production Start::run, NVDEC,
 // the deadline helpers and the queue write callback are included by the runner.
+use bar1_bringup::RuntimeHoldError;
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     level_guard, nvdec_hs_run as flcn, pmu_fbq, registers::RegisterIo, wpr_blob,
@@ -36,10 +37,10 @@ struct Registers {
     stage_ns: u64,
     fail: bool,
     reject_fecs: bool,
-    fault: bool,
+    fault_gpu: u32,
     irq_pending: bool,
     transport_failed: bool,
-    release_attempted: bool,
+    released_gpu: Option<u32>,
     accesses: Vec<u32>,
     calls: Vec<u64>,
     writes: Vec<(u32, u32)>,
@@ -48,7 +49,7 @@ struct Registers {
 }
 impl Registers {
     fn pci_token(&self) -> u32 {
-        u32::from(self.fault)
+        self.fault_gpu
     }
 }
 
@@ -71,8 +72,8 @@ mod rmapi_node {
         id != 0
     }
 
-    pub fn release_runtime_fault_hold(_: u32, regs: &mut super::Registers) -> bool {
-        regs.release_attempted = true;
+    pub fn release_runtime_fault_hold(id: u32, regs: &mut super::Registers) -> bool {
+        regs.released_gpu = Some(id);
         !regs.irq_pending
     }
 }
@@ -195,7 +196,7 @@ struct Start<'a> {
     descriptor: (),
     nvdec_wpr_addr: Option<u64>,
     firmware: (),
-    runtime_result: (),
+    runtime_result: Result<(), RuntimeHoldError>,
 }
 fn pmu_load(_: &mut PmuIo) -> bool {
     true
@@ -263,7 +264,7 @@ fn run(mut regs: Registers, wpr: Option<u64>) -> Registers {
         descriptor: (),
         nvdec_wpr_addr: wpr,
         firmware: (),
-        runtime_result: (),
+        runtime_result: Ok(()),
     };
     start.run(&mut regs, (), ());
     assert!(start.ran && regs.unloaded);
@@ -275,12 +276,19 @@ fn run(mut regs: Registers, wpr: Option<u64>) -> Registers {
         );
         return regs;
     }
-    if regs.fault {
-        assert_eq!(regs.release_attempted, !regs.transport_failed);
-        assert_eq!(regs.runtime, !regs.transport_failed && !regs.irq_pending);
+    let fault = regs.fault_gpu != 0;
+    let attempted = fault && !regs.transport_failed;
+    assert_eq!(regs.released_gpu, attempted.then_some(regs.fault_gpu));
+    let admits = !fault || (attempted && !regs.irq_pending);
+    assert_eq!(regs.runtime, admits);
+    assert!(if admits {
+        start.runtime_result.is_ok()
+    } else {
+        matches!(start.runtime_result, Err(RuntimeHoldError::Startup(-5)))
+    });
+    if fault {
         return regs;
     }
-    assert!(regs.runtime);
     assert_eq!(regs.other_checks, 2);
     assert_eq!(
         start.steps | STEP_GRAPHICS | STEP_PMU_UNLOAD | STEP_CLEANUP,
@@ -291,13 +299,21 @@ fn run(mut regs: Registers, wpr: Option<u64>) -> Registers {
 
 #[test]
 fn fault_reopen_requires_transport_and_irq_retirement() {
-    for (transport_failed, irq_pending) in [(true, false), (false, true), (false, false)] {
-        run(Registers {
-            fault: true,
-            transport_failed,
-            irq_pending,
-            ..Default::default()
-        }, None);
+    for (fault_gpu, transport_failed, irq_pending) in [
+        (0, true, false),
+        (17, true, false),
+        (23, false, true),
+        (42, false, false),
+    ] {
+        run(
+            Registers {
+                fault_gpu,
+                transport_failed,
+                irq_pending,
+                ..Default::default()
+            },
+            None,
+        );
     }
 }
 

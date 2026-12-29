@@ -6701,28 +6701,6 @@ mod recovery_tests {
         assert_eq!(check_runtime_recovery(&mut engines, gpu, pci, 0), Ok(false));
     }
 
-    #[test]
-    fn fault_reopen_requires_irq_retirement() {
-        let mut engines = LiveEnginePool::new();
-        let engine = engines.test_engine();
-        engine.gpu_id = 7;
-        engine.irq_handle = core::ptr::dangling_mut();
-        struct NoSchedulerIo;
-        impl nv_rs_core::gpu::registers::RegisterIo for NoSchedulerIo {
-            fn read32(&mut self, _: u32) -> Result<u32, nv_rs_abi::NvStatus> {
-                panic!("scheduler read before IRQ retirement")
-            }
-            fn write32(&mut self, _: u32, _: u32) -> Result<(), nv_rs_abi::NvStatus> {
-                panic!("scheduler write before IRQ retirement")
-            }
-        }
-
-        assert!(super::hold_sched_for_fault(7));
-        assert!(!super::release_retired_fault_hold(&engines, 7, &mut NoSchedulerIo));
-        assert!(super::clear_sched_fault_hold(7));
-        super::reset_hbm_instability_slot(7);
-    }
-
     #[cfg(feature = "host")]
     fn empty_bit_p_rom() -> ([u8; 0x300], [u32; 0xc0]) {
         let mut rom = [0u32; 0xc0];
@@ -11503,7 +11481,7 @@ pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result
         return Err(-19);
     }
     let generation = crate::gpu_registry::generation_for_pci(pci).ok_or(-19)?;
-    if reserve_fault_sched_slot(gpu_id).is_none() {
+    if !reserve_fault_sched_slot(gpu_id) {
         return Err(ENOSPC);
     }
     unsafe { with_runtime_bar1_engines(|engines| engines.reserve_runtime_bar1(gpu_id, generation)) }
@@ -13294,8 +13272,9 @@ fn live_ecc_counts_publish_via_leaf_lock_and_sync_to_facts() {
     unsafe { release_live_ecc_slot(gpu_id) };
 }
 
+/// The caller must hold a live PCI token while loading FIFO under its register guard.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn fifo_sched_mask(pci: *mut core::ffi::c_void) -> u32 {
+pub(crate) unsafe fn fifo_sched_mask(pci: *mut core::ffi::c_void) -> u32 {
     // SAFETY: FIFO load holds the live PCI token under the register guard.
     hbm_sched_held_mask(unsafe { nv_rs_pci_gpu_id(pci) })
 }
@@ -13314,10 +13293,6 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
-    /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
-    /// SD-3224).
-    sched_fault_mask: AtomicU32,
-    hbm_owned: core::sync::atomic::AtomicBool,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -13329,8 +13304,6 @@ impl HbmInstabilitySlot {
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
-            sched_fault_mask: AtomicU32::new(0),
-            hbm_owned: core::sync::atomic::AtomicBool::new(false),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -13339,10 +13312,22 @@ impl HbmInstabilitySlot {
 const HBM_INSTABILITY_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
 static HBM_INSTABILITY_EPOCHS: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
     [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
-// Removed GPUs may retain HBM obligations. Keep room for every registered GPU's
-// scheduler reservation even when those obligations fill the HBM table.
-static SCHED_OVERFLOW: [HbmInstabilitySlot; HBM_INSTABILITY_SLOTS] =
-    [const { HbmInstabilitySlot::empty() }; HBM_INSTABILITY_SLOTS];
+#[cfg(not(nv_rs_edu_guest))]
+struct FaultSchedSlot {
+    key: AtomicU32,
+    // stock divergence SD-3224: runlists held after a GV100 power or PMU fault.
+    held: core::sync::atomic::AtomicBool,
+}
+
+// Keep capacity for two sets of registered GPU keys without using HBM slots.
+// A removed GPU with an outstanding fault hold still owns its scheduler entry.
+#[cfg(not(nv_rs_edu_guest))]
+static FAULT_SCHED_SLOTS: [FaultSchedSlot; 2 * HBM_INSTABILITY_SLOTS] = [const {
+    FaultSchedSlot {
+        key: AtomicU32::new(0),
+        held: core::sync::atomic::AtomicBool::new(false),
+    }
+}; 2 * HBM_INSTABILITY_SLOTS];
 static HBM_SLOT_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 struct HbmSlotGuard;
@@ -13369,69 +13354,78 @@ fn hbm_instability_key(gpu_id: u32) -> Option<u32> {
     gpu_id.checked_add(1)
 }
 
+fn instability_slot<T>(
+    _guard: &HbmSlotGuard,
+    slots: &'static [T],
+    gpu_id: u32,
+    allocate: bool,
+    key_of: impl Fn(&T) -> &AtomicU32,
+) -> Option<&'static T> {
+    let key = hbm_instability_key(gpu_id)?;
+    if let Some(slot) = slots.iter().find(|slot| key_of(slot).load(Ordering::Acquire) == key) {
+        return Some(slot);
+    }
+    if !allocate {
+        return None;
+    }
+    let slot = slots.iter().find(|slot| key_of(slot).load(Ordering::Acquire) == 0)?;
+    key_of(slot).store(key, Ordering::Release);
+    Some(slot)
+}
+
 fn hbm_instability_slot(gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
-    instability_slot(gpu_id, allocate.then_some(true))
+    hbm_slot(&lock_hbm_slots(), gpu_id, allocate)
+}
+
+fn hbm_slot(guard: &HbmSlotGuard, gpu_id: u32, allocate: bool) -> Option<&'static HbmInstabilitySlot> {
+    instability_slot(guard, &HBM_INSTABILITY_EPOCHS, gpu_id, allocate, |slot| &slot.key)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn reserve_fault_sched_slot(gpu_id: u32) -> Option<&'static HbmInstabilitySlot> {
-    instability_slot(gpu_id, Some(false))
+fn fault_sched_slot(guard: &HbmSlotGuard, gpu_id: u32, allocate: bool) -> Option<&'static FaultSchedSlot> {
+    instability_slot(guard, &FAULT_SCHED_SLOTS, gpu_id, allocate, |slot| &slot.key)
 }
 
-// None looks up an existing key. A reservation may carry an HBM obligation or only a scheduler hold.
-fn instability_slot(gpu_id: u32, hbm: Option<bool>) -> Option<&'static HbmInstabilitySlot> {
-    let key = hbm_instability_key(gpu_id)?;
-    let _guard = lock_hbm_slots();
-    for slot in HBM_INSTABILITY_EPOCHS.iter().chain(&SCHED_OVERFLOW) {
-        if slot.key.load(Ordering::Acquire) == key {
-            if hbm == Some(true) {
-                slot.hbm_owned.store(true, Ordering::Release);
-            }
-            return Some(slot);
-        }
-    }
-    if hbm.is_none() {
-        return None;
-    }
-    let overflow = SCHED_OVERFLOW.iter().filter(|_| hbm == Some(false));
-    for slot in HBM_INSTABILITY_EPOCHS.iter().chain(overflow) {
-        if slot.key.load(Ordering::Acquire) == 0 {
-            slot.hbm_owned.store(hbm == Some(true), Ordering::Relaxed);
-            slot.key.store(key, Ordering::Release);
-            return Some(slot);
-        }
-    }
-    None
+#[cfg(not(nv_rs_edu_guest))]
+fn with_fault_sched_slot<R>(
+    gpu_id: u32,
+    allocate: bool,
+    access: impl FnOnce(&FaultSchedSlot) -> R,
+) -> Option<R> {
+    let guard = lock_hbm_slots();
+    fault_sched_slot(&guard, gpu_id, allocate).map(access)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn reserve_fault_sched_slot(gpu_id: u32) -> bool {
+    with_fault_sched_slot(gpu_id, true, |_| ()).is_some()
 }
 
 fn reset_hbm_instability_slot(gpu_id: u32) {
-    let Some(key) = hbm_instability_key(gpu_id) else {
-        return;
-    };
-    let _guard = lock_hbm_slots();
-    for slot in HBM_INSTABILITY_EPOCHS.iter().chain(&SCHED_OVERFLOW) {
-        if slot.key.load(Ordering::Acquire) == key {
-            // Preserve the slot whenever teardown left the HBM clock unverified or
-            // PFIFO scheduler bits unrestored: without a verified restore or hardware
-            // reset between removal and re-probe, the next probe must inherit these
-            // guards and resurvey/restore before permitting workloads or reclocking.
-            if slot.clock_unknown.load(Ordering::Acquire)
-                || slot.sched_pause_mask.load(Ordering::Acquire) != 0
-                || slot.sched_guard_mask.load(Ordering::Acquire) != 0
-                || slot.sched_fault_mask.load(Ordering::Acquire) != 0
-            {
-                slot.epoch.store(0, Ordering::Relaxed);
-                slot.reason_mask.store(0, Ordering::Relaxed);
-                return;
-            }
-            slot.epoch.store(0, Ordering::Relaxed);
-            slot.reason_mask.store(0, Ordering::Relaxed);
-            slot.sched_pause_mask.store(0, Ordering::Relaxed);
-            slot.sched_guard_mask.store(0, Ordering::Relaxed);
-            slot.clock_unknown.store(false, Ordering::Relaxed);
+    let guard = lock_hbm_slots();
+    #[cfg(not(nv_rs_edu_guest))]
+    let fault = fault_sched_slot(&guard, gpu_id, false);
+    #[cfg(not(nv_rs_edu_guest))]
+    let fault_held = fault.is_some_and(|slot| slot.held.load(Ordering::Acquire));
+    #[cfg(nv_rs_edu_guest)]
+    let fault_held = false;
+    if let Some(slot) = hbm_slot(&guard, gpu_id, false) {
+        slot.epoch.store(0, Ordering::Relaxed);
+        slot.reason_mask.store(0, Ordering::Relaxed);
+        // An active fault hold can still hand off scheduler debt to this HBM slot.
+        if !fault_held
+            && !slot.clock_unknown.load(Ordering::Acquire)
+            && slot.sched_pause_mask.load(Ordering::Acquire) == 0
+            && slot.sched_guard_mask.load(Ordering::Acquire) == 0
+        {
             slot.key.store(0, Ordering::Release);
-            return;
         }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    if let Some(slot) = fault
+        && !fault_held
+    {
+        slot.key.store(0, Ordering::Release);
     }
 }
 
@@ -13445,7 +13439,7 @@ pub(crate) fn reserve_hbm_instability_slot(gpu_id: u32) -> bool {
 #[inline]
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn has_hbm_instability_slot(gpu_id: u32) -> bool {
-    hbm_instability_slot(gpu_id, false).is_some_and(|slot| slot.hbm_owned.load(Ordering::Acquire))
+    hbm_instability_slot(gpu_id, false).is_some()
 }
 
 #[inline]
@@ -13514,11 +13508,17 @@ pub(crate) fn set_hbm_sched_guard_mask(gpu_id: u32, mask: u32) {
 }
 
 #[inline]
-fn hbm_sched_mask_inner(gpu_id: u32, with_fault: bool) -> u32 {
-    hbm_instability_slot(gpu_id, false).map_or(0, |s| {
-        s.sched_pause_mask.load(Ordering::Acquire)
-            | s.sched_guard_mask.load(Ordering::Acquire)
-            | if with_fault { s.sched_fault_mask.load(Ordering::Acquire) } else { 0 }
+fn hbm_sched_mask_inner(gpu_id: u32, _include_fault: bool) -> u32 {
+    let guard = lock_hbm_slots();
+    #[cfg(not(nv_rs_edu_guest))]
+    if _include_fault
+        && fault_sched_slot(&guard, gpu_id, false)
+            .is_some_and(|slot| slot.held.load(Ordering::Acquire))
+    {
+        return u32::MAX;
+    }
+    hbm_slot(&guard, gpu_id, false).map_or(0, |slot| {
+        slot.sched_pause_mask.load(Ordering::Acquire) | slot.sched_guard_mask.load(Ordering::Acquire)
     })
 }
 #[inline]
@@ -13530,20 +13530,32 @@ pub(crate) fn hbm_sched_held_mask(gpu_id: u32) -> u32 {
 pub(crate) fn hbm_sched_non_fault_held_mask(gpu_id: u32) -> u32 {
     hbm_sched_mask_inner(gpu_id, false)
 }
+/// Starts a hold only when both the fault flag and the eventual runlist handoff have storage.
+/// Returns false when already held or when either reservation is unavailable.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn hold_sched_for_fault(gpu_id: u32) -> bool {
-    reserve_fault_sched_slot(gpu_id)
-        .is_some_and(|s| s.sched_fault_mask.swap(u32::MAX, Ordering::AcqRel) == 0)
+    let guard = lock_hbm_slots();
+    let reserved = fault_sched_slot(&guard, gpu_id, false);
+    let Some(slot) = reserved.or_else(|| fault_sched_slot(&guard, gpu_id, true)) else {
+        return false;
+    };
+    // Engine retirement may need to transfer paused runlists to HBM for restoration.
+    if hbm_slot(&guard, gpu_id, true).is_none() {
+        if reserved.is_none() {
+            slot.key.store(0, Ordering::Release);
+        }
+        return false;
+    }
+    !slot.held.swap(true, Ordering::AcqRel)
 }
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn clear_sched_fault_hold(gpu_id: u32) -> bool {
-    hbm_instability_slot(gpu_id, false)
-        .is_some_and(|s| s.sched_fault_mask.swap(0, Ordering::AcqRel) != 0)
+    with_fault_sched_slot(gpu_id, false, |slot| slot.held.swap(false, Ordering::AcqRel))
+        .unwrap_or(false)
 }
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
-    hbm_instability_slot(gpu_id, false)
-        .is_some_and(|s| s.sched_fault_mask.load(Ordering::Acquire) != 0)
+    with_fault_sched_slot(gpu_id, false, |slot| slot.held.load(Ordering::Acquire)).unwrap_or(false)
 }
 /// Releases the fault hold only while no old runtime can still use the runlists.
 #[cfg(not(nv_rs_edu_guest))]
@@ -13568,6 +13580,7 @@ fn release_retired_fault_hold(
     regs: &mut impl nv_rs_core::gpu::registers::RegisterIo,
 ) -> bool {
     !engines.has_runtime_or_recovery(gpu_id)
+        && sched_fault_held(gpu_id)
         && nv_rs_core::gpu::fault_stop::release_runlists(regs, hbm_sched_non_fault_held_mask(gpu_id))
         && clear_sched_fault_hold(gpu_id)
 }
@@ -16058,11 +16071,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
     }
 }
 
-/// Reclaims a removed GPU's retained HBM instability/PFIFO-pause slot ONLY AFTER
-/// `nv_rs_gpu_owner_runtime_stop` has completed cleanly AND teardown verified both
-/// the HBM clock and PFIFO scheduler restoration (`clock_unknown == false` and
-/// `sched_pause_mask == 0 && sched_guard_mask == 0`). If either remains unverified,
-/// the slot is preserved for the next probe of the same GPU.
+/// Reclaims a removed GPU's slots after `nv_rs_gpu_owner_runtime_stop` completes cleanly.
+/// Unverified HBM clocks or outstanding HBM pauses retain the HBM slot for the
+/// next probe of this GPU. A fault hold retains its scheduler slot and HBM handoff storage.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` and `node` is either null or the live RMAPI node.

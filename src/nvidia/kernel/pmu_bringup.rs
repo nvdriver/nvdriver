@@ -5533,7 +5533,10 @@ fn stop_runtime_on_fault(
     {
         return;
     }
-    let _ = fault_stop::stop_runlists(regs, &mut tick.fault_preempt_pending);
+    // Keep preemption best effort. Only a confirmed pause permits a clock change.
+    if !fault_stop::stop_runlists(regs, &mut tick.fault_preempt_pending).pause.paused {
+        return;
+    }
     if regs.reserve_gv100_recovery_slot()
         && let Some(saved) = regs.retained_gv100_p0().or(p0.baseline)
     {

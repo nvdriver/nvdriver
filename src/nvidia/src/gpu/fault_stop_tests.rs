@@ -74,7 +74,7 @@ impl RegisterIo for Card {
                     self.refuse_remasks -= 1;
                     return Err(NvStatus(0x1f));
                 }
-                self.disabled = value & 0x1fff;
+                self.disabled = value & 0x9fff;
             }
             PREEMPT => {
                 assert_eq!(value.count_ones(), 1, "one runlist per write");
@@ -235,6 +235,14 @@ fn failed_pause_read_preempts_all_known_runlists_even_on_a_later_tick() {
     let stopped = stop_runlists(&mut card, &mut Some(0));
     assert_eq!(stopped.pause.added, None);
     assert_eq!((stopped.due, stopped.preempted), (0x1fff, 0x1fff));
+}
+
+#[test]
+fn verified_release_keeps_hbm_and_non_runlist_bits() {
+    let mut card = Card::new(None);
+    card.disabled = 0x9fff;
+    assert!(release_runlists(&mut card, 2));
+    assert_eq!(card.disabled, 0x8002);
 }
 
 #[test]

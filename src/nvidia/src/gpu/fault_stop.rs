@@ -51,10 +51,11 @@ pub fn stop_runlists(io: &mut impl RegisterIo, pending: &mut Option<u32>) -> Sto
 /// An unconfirmed release refuses startup even if the original mask can be restored.
 pub fn release_runlists(io: &mut impl RegisterIo, keep: u32) -> bool {
     let pause = pause_gv100_runlists(io);
-    let Some(original) = pause.readback.filter(|_| pause.paused) else {
+    let (Some(original), Some(runlists), true) = (pause.readback, pause.runlists, pause.paused)
+    else {
         return false;
     };
-    let keep = keep | (original & !pause.runlists.unwrap_or(0));
+    let keep = keep | (original & !runlists);
     if original == keep {
         return true;
     }

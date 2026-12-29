@@ -14,7 +14,8 @@
 //! 5. GPU+99f is set. Unless load flag bit 0 is set: +160 _nv027753rm with
 //!    the context-switch timeout of the constructor: every engine's runlist
 //!    is stopped (_nv027770rm -> _nv027771rm), register 0x2a0c is written,
-//!    and every engine's runlist is enabled again (_nv027803rm).
+//!    and stock enables every engine's runlist again (_nv027803rm).
+//!    Inherited scheduler holds skip that runlist's enable (stock divergence SD-3224).
 //! 6. Timeouts: +640, +508, +518 (`init::initialize_timeouts`).
 //!
 //! Stopping a runlist (_nv027771rm with its flag set): the busy check
@@ -273,12 +274,13 @@ pub struct State<'a> {
 }
 
 pub trait Services: mc_reset::Services + clock_gating::Services + lpwr::Services {
-    /// _nv059509rm(gpu+1e08, record, microseconds, 0). Zero asks for the
-    /// GPU's default interval. Only the last started record is checked.
-    fn timeout_start(&mut self, microseconds: u32) -> Result<(), NvStatus>;
+    /// Runlists owned by a previous fault or by HBM, indexed by hardware runlist ID.
     fn inherited_sched_mask(&self) -> u32 {
         0
     }
+    /// _nv059509rm(gpu+1e08, record, microseconds, 0). Zero asks for the
+    /// GPU's default interval. Only the last started record is checked.
+    fn timeout_start(&mut self, microseconds: u32) -> Result<(), NvStatus>;
     /// _nv059505rm(gpu+1e08, record, line): the executed status.
     fn timeout_check(&mut self, line: u32) -> Result<NvStatus, NvStatus>;
     /// _nv047869rm(module, location, ...).
@@ -322,6 +324,10 @@ impl GpuFlags {
     }
 }
 
+fn scheduling_bit(runlist: u32) -> u32 {
+    1 << (runlist & 0x1f)
+}
+
 /// OBJFIFO+2d8 _nv028277rm(gpu, fifo, descriptor, disable, 1).
 fn set_scheduling<S: Services>(
     services: &mut S,
@@ -333,7 +339,7 @@ fn set_scheduling<S: Services>(
     restricted(services, &inputs.gpu, runlist)?;
     let held = reference.acquire(services)?;
     let raw = services.read32(SCHEDULING_DISABLE)?;
-    let bit = 1 << (runlist & 0x1f);
+    let bit = scheduling_bit(runlist);
     services.write32(
         SCHEDULING_DISABLE,
         if disable { raw | bit } else { raw & !bit },
@@ -528,11 +534,13 @@ fn program_context_switch_timeout<S: Services>(
         }
     }
     services.write32(CONTEXT_SWITCH_TIMEOUT, value)?;
+    let inherited = services.inherited_sched_mask();
     // _nv027803rm.
     for index in 0..engines {
         let (runlist, _, _) = row(inputs.records, index)?;
         restricted(services, &inputs.gpu, runlist)?;
-        if services.inherited_sched_mask() & (1 << (runlist & 0x1f)) != 0 {
+        // Stock divergence SD-3224: reopening must keep inherited fault and HBM holds.
+        if inherited & scheduling_bit(runlist) != 0 {
             continue;
         }
         let status = set_scheduling(services, inputs, &mut state.lpwr, runlist, false)?;

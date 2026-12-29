@@ -175,6 +175,7 @@ struct Reg {
     fan_reads: usize,
     recovery_reserves: usize,
     fault_reservation: Option<bool>,
+    fail_sched_pause: bool,
     p0_journal: Option<SavedP0State>,
     /// The clock and temperature registers, for the tests that set clocks.
     clocks: BTreeMap<u32, u32>,
@@ -210,18 +211,22 @@ impl RegisterIo for Reg {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if self.fail_sched_pause && offset == nv_rs_core::fifo::load::SCHEDULING_DISABLE {
+            return Err(pmu_fbq::INVALID_STATE);
+        }
         let naflls = [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS, NAFLL_GPC];
+        let clock_request = naflls.iter().any(|base| offset == base + NAFLL_OFF_SW_FREQ_REQ);
+        if clock_request && self.fault_reservation == Some(true) {
+            assert!(self.p0_journal.is_some());
+        }
         if matches!(offset, VID0_PWM_0 | VID0_PWM_1 | gv100_p0_boost::LDIV_0 | gv100_p0_boost::LDIV_1)
-            || naflls.iter().any(|base| offset == base + NAFLL_OFF_SW_FREQ_REQ)
+            || clock_request
         {
             self.p0_register_writes.push(offset);
         }
         if value == pmu_pmgr::PMU_IDLE_COUNT_RESET && (0x10_a508..=0x10_a578).contains(&offset) {
             if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
             return Ok(());
-        }
-        if self.fault_reservation == Some(true) && naflls.iter().any(|base| offset == base + NAFLL_OFF_SW_FREQ_REQ) {
-            assert!(self.p0_journal.is_some());
         }
         if offset == GPC_REQUEST {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
@@ -257,6 +262,7 @@ impl Default for Reg {
             fan_reads: 0,
             recovery_reserves: 0,
             fault_reservation: None,
+            fail_sched_pause: false,
             p0_journal: None,
             clocks: BTreeMap::new(),
             p0_register_writes: Vec::new(),
@@ -633,9 +639,11 @@ mod pmu_pmgr {
 
 mod rmapi_node {
     use super::*;
-    thread_local! { static FAULT_HELD: Cell<bool> = const { Cell::new(false) }; }
-    pub fn hold_sched_for_fault(_: u32) -> bool { !FAULT_HELD.replace(true) }
-    pub fn sched_fault_held(_: u32) -> bool { FAULT_HELD.get() }
+    thread_local! { pub static FAULT_HELD: Cell<Option<bool>> = const { Cell::new(None) }; }
+    pub fn hold_sched_for_fault(_: u32) -> bool {
+        FAULT_HELD.get() == Some(false) && FAULT_HELD.replace(Some(true)) == Some(false)
+    }
+    pub fn sched_fault_held(_: u32) -> bool { FAULT_HELD.get() == Some(true) }
     pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
         use nv_rs_core::rmapi::nvml_ctrl::{VbiosThermalPolicy, read_prom_vbios_thermal_policy_into};
         let mut policy = VbiosThermalPolicy::EMPTY;
@@ -6385,26 +6393,43 @@ fn startup_and_reload_use_the_board_limit_without_clock_tables() {
 
 #[test]
 fn runtime_fault_journals_p0_before_downclock_and_skips_the_governor() {
-    for reserved in [false, true] {
+    use nv_rs_core::fifo::{load::SCHEDULING_DISABLE, preempt::PREEMPT};
+
+    for (handoff, reserved) in [(false, true), (true, false), (true, true)] {
         runtime_case(800_000, |io| {
+            rmapi_node::FAULT_HELD.set(handoff.then_some(false));
             let mut run = started(io, 0);
-            let saved = run.p0_state.baseline.unwrap();
-            let voltage_requests = io.set_rpcs.len();
-            let pwm_writes = io.registers.pwm_writes;
+            let saved = run.p0_state.baseline.as_mut().unwrap();
+            saved.orig_ndiv = [160; 4];
+            let saved = *saved;
+            let initial_restore = run.p0_state.restore;
+            let voltage = (io.set_rpcs.len(), io.registers.pwm_writes);
             let xbar = NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ;
-            io.registers.clocks.insert(xbar, 160 << 4);
-            io.registers.clocks.insert(GPC_REQUEST, 172 << 4);
-            io.registers.fail_read = Some(0x2_2700);
+            let clocks = &mut io.registers.clocks;
+            clocks.extend((0..64).map(|i| (0x2_2700 + i * 4, 0)));
+            clocks.extend([
+                (0x2_2700, 0x12), // PTOP runlist 0
+                (SCHEDULING_DISABLE, 0),
+                (PREEMPT, 0),
+                (xbar, 160 << 4),
+                (GPC_REQUEST, 172 << 4),
+            ]);
             io.registers.fault_reservation = Some(reserved);
             run.tick_aux.fault_time_ns = Some(1);
-            tick(io, &mut run);
-            assert_eq!(io.registers.gpc_ndiv(), if reserved { 74 } else { 172 });
-            assert_eq!((io.registers.clocks[&xbar] >> 4) & 0x1ff, if reserved { 74 } else { 160 });
-            io.registers.clocks.insert(GPC_REQUEST, 172 << 4);
-            tick(io, &mut run);
-            assert_eq!(io.registers.gpc_ndiv(), if reserved { 74 } else { 172 });
-            assert_eq!(io.registers.p0_journal.map(|p| p.orig_ndiv), reserved.then_some(saved.orig_ndiv));
-            assert_eq!((io.set_rpcs.len(), io.registers.pwm_writes), (voltage_requests, pwm_writes));
+            for refuses_pause in [true, false] {
+                io.registers.fail_sched_pause = refuses_pause;
+                tick(io, &mut run);
+                let paused = handoff && !refuses_pause;
+                let lowered = paused && reserved;
+                assert_eq!(rmapi_node::sched_fault_held(0), handoff);
+                assert_eq!(io.registers.clocks[&SCHEDULING_DISABLE], u32::from(paused));
+                assert_eq!(io.registers.clocks[&PREEMPT], u32::from(handoff));
+                assert_eq!(io.registers.gpc_ndiv(), if lowered { 74 } else { 172 });
+                assert_eq!((io.registers.clocks[&xbar] >> 4) & 0x1ff, if lowered { 74 } else { 160 });
+                assert_eq!(io.registers.p0_journal, lowered.then_some(saved));
+                assert_eq!(run.p0_state.restore, lowered.then_some(saved).or(initial_restore));
+                assert_eq!((io.set_rpcs.len(), io.registers.pwm_writes), voltage);
+            }
         });
     }
 }

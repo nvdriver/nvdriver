@@ -25,17 +25,20 @@ Existing entries keep their original numbers.
 
 ## PMU and FBQ
 
-### SD-3224: a GV100 fault hold keeps scheduling paused through close
+### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
 
-- **Stock:** 580.178.04 reports Xid 62 for a halted PMU (`_nv052650rm`, `0xa1875a`).
-- **nvdriver:** the fault tick refuses new enables, pauses and preempts runlists, and saves the P0 baseline before
-  downclocking. It keeps scheduling paused through engine close and memory-clock restore. Reopen verifies runlist release
-  after PMU readiness and retirement of the old runtime. Only the offline fixture supplies the fault timestamp. A live
-  PMU halt does not activate this path. Channel Xid 62 delivery for this fault is deferred.
+- **Stock:** 580.178.04 reports Xid 62 on PMU halt (`_nv052650rm`, `0xa1875a`) without a hold. FIFO load writes
+  the context-switch timeout and enables runlists (`_nv027753rm`, `0x5543cb` calls `_nv027803rm`).
+- **nvdriver:** a per-GPU hold blocks scheduling through engine close, HBM restore and FIFO load. Only the offline
+  fixture supplies a fault timestamp. The tick requests pause and best-effort preemption, then journals P0 and lowers
+  clocks only after verified pause. Live timestamps and channel Xid 62 delivery are deferred.
+  Scheduler reservations precede BAR1 admission and use separate storage. Active holds also retain an HBM slot for
+  retirement to record only HBM guard debt. Reopen needs PMU readiness, old runtime and IRQ retirement, and verified
+  scheduler readback. HBM pause debt survives until verified restoration. Non-runlist bits are preserved.
 - **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
 - **Stock's likely reason:** not applicable.
-- **Suspect it when:** a live PMU halt produces no channel Xid 62, or enables return INVALID_STATE during fault recovery.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `release_runtime_fault_hold`), comment `stock
+- **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `recover_running_groups`), comment `stock
   divergence SD-3224`.
 - **Status:** open.
 
