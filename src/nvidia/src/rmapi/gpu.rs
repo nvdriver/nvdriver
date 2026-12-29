@@ -4424,16 +4424,6 @@ impl GpuFacts {
         };
     }
 
-    fn has_gp107_four_copy_engines(&self) -> bool {
-        matches!(
-            self.pci_device_id,
-            0x1cba_10de | 0x1c81_10de | 0x1c82_10de | 0x1cb6_10de
-        ) && matches!(self.arch(), [0x130, 7, _])
-    }
-    fn gp107_copy_report_ready(&self) -> bool {
-        self.display_fuse.is_some() && self.ce != CeState::NotLoaded
-    }
-
     /// The floorsweeping for the per-GPC controls `0x20801234`, `0x20801237` and `0x20800139`. Before
     /// GSP-RM it is what the fuses say, or nothing. A GSP-RM GPU has no fuse words here and keeps the
     /// fixed layout that it always answered.
@@ -19062,10 +19052,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 if four_copy_engines {
                     if !ready {
-                        return status::NOT_SUPPORTED;
-                    }
-                    let encoder_ready = self.engine.engine_runlist(entry.gpu_id, 0x1b).is_some();
-                    return kernel_ce::gp107_four_copy_engine_list(params, encoder_ready);
                         // Review 6539187690 item 2: the refusal ladder of the sibling CE controls
                         // -- `CMD_CE_2A02` answers `INVALID_STATE` for an `Invalidated` state
                         // (gpu.rs:18307) and `CMD_CE_ALL_CAPS` answers it when the state backs
