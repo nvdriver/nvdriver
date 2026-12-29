@@ -17,6 +17,15 @@ mean every model of the series reached it. Evidence column links the report or P
 | Laptop (5090–5050 Laptop) | GB20x mobile | — | everything | Same GSP path; mobile power and display untested. NVPCF bridging landed in [#1990](https://github.com/nvdriver/nvdriver/pull/1990), but Dynamic Boost is unverified on GB20x mobile. The RTX 5070 Laptop P4 report [#2054](https://github.com/nvdriver/nvdriver/issues/2054) used stock NVIDIA 595-open only. |
 | GB10 (DGX Spark) | GB20B (`10de:2e12`, `PMC_BOOT_0 = 0x1bb000a1`) | — | everything | offline wiring only |
 
+**RTX 5060 Ti inference follow-up ([#1541](https://github.com/nvdriver/nvdriver/issues/1541)).**
+With matching `620.85.02` userspace, Lamina and Basalt prefill was within
+0.6% of stock at 16K input tokens and 2–2.6% slower at 4K. These are prompt
+lengths, not context limits. The four-client Basalt run reported 5.4% lower
+aggregate throughput; four clients is concurrency, not token batch size.
+The separate llama.cpp result used Qwen4-35B-A3B UD-Q4_K_XL (33.74 GiB GGUF)
+with partial offload. Its reported command does not specify a batch size
+or context limit.
+
 Notes:
 
 - **RTX 5060 Ti (GB206), concurrent CUDA:** In the [#1720 reporter retest](https://github.com/nvdriver/nvdriver/issues/1720#issuecomment-8166935403), `MULTIPROC_2X` passed with both workers in a VFIO guest on `61982d0a`. The original hang occurred on bare metal after a live driver swap; it did not reproduce in the guest, and the original setup was not retested in that run.
