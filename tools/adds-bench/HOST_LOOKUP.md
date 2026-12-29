@@ -41,9 +41,9 @@ commands below. `host_lookup.rs` is a local file in that directory, and
 the commands write `tmp/` and `evidence/` there.
 
     mkdir -p tmp evidence
-    rustc --edition 2024 -D warnings --test host_lookup.rs -o tmp/host-lookup-tests
-    tmp/host-lookup-tests
-    rustc --edition 2024 -D warnings -C opt-level=3 host_lookup.rs -o tmp/host-lookup
+    rustc --edition 2024 -D warnings --test host_lookup.rs -o tmp/host-lookup-tests &&
+    tmp/host-lookup-tests &&
+    rustc --edition 2024 -D warnings -C opt-level=3 host_lookup.rs -o tmp/host-lookup &&
     tmp/host-lookup > evidence/host-lookup.csv
 
 Compare a nested linear lookup, a surface-only tree index, and a key-to-slot
