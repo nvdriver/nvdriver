@@ -53,8 +53,17 @@ def _defer_cancellation():
                     signal.signal(signum, record)
         yield pending
     finally:
+        first_exc = None
         for signum, handler in handlers.items():
-            signal.signal(signum, handler)
+            while True:
+                try:
+                    signal.signal(signum, handler)
+                    break
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+        if first_exc is not None:
+            raise first_exc
 
 
 def _owns_group(proc, error):
@@ -109,36 +118,39 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
             raise ValueError("stdout and stderr cannot be passed with capture_output")
         kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    with _defer_cancellation() as pending:
-        proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+    proc = None
     try:
+        with _defer_cancellation() as pending:
+            proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
         if pending:
             handler, signum, frame = pending[0]
             handler(signum, frame)
         stdout, stderr = _communicate(proc, input, timeout)
     except BaseException as error:
-        # An unreaped leader pins the PGID, even if a descendant alone holds a pipe open.
-        # Cleanup errors must not replace the communication failure.
-        with _defer_cancellation(), suppress(OSError):
-            if _owns_group(proc, error):
-                if termination_grace:
+        if proc is not None:
+            # An unreaped leader pins the PGID, even if a descendant alone holds a pipe open.
+            # Cleanup errors must not replace the communication failure.
+            with _defer_cancellation(), suppress(OSError):
+                if _owns_group(proc, error):
+                    if termination_grace:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGTERM)
+                            # Do not reap the leader before the final group signal.
+                            with suppress(KeyboardInterrupt, SystemExit):
+                                time.sleep(termination_grace)
                     with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGTERM)
-                        # Do not reap the leader before the final group signal.
-                        with suppress(KeyboardInterrupt, SystemExit):
-                            time.sleep(termination_grace)
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=1)
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
         raise
     finally:
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                # communicate already closed its pipes on success. A failed
-                # flush during cleanup must not mask a communication error.
-                with suppress(OSError):
-                    stream.close()
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    # communicate already closed its pipes on success. A failed
+                    # flush during cleanup must not mask a communication error.
+                    with suppress(OSError):
+                        stream.close()
 
     result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     if check:

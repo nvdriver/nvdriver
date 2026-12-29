@@ -90,3 +90,38 @@ descendant.wait(timeout=6)
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
         self.assertEqual(kill.call_args_list, [call(1234, signal.SIGTERM), call(1234, signal.SIGKILL)])
         proc.wait.assert_called_once_with(timeout=1)
+
+    def test_defer_cancellation_restores_all_handlers_on_interrupt(self):
+        from _process_group import _defer_cancellation
+
+        prev_term = signal.getsignal(signal.SIGTERM)
+
+        def custom_term(_sig, _frame):
+            return None
+
+        signal.signal(signal.SIGTERM, custom_term)
+        orig_signal = signal.signal
+        raised_once = False
+
+        def flaky_restore(sig, handler):
+            nonlocal raised_once
+            res = orig_signal(sig, handler)
+            if (
+                sig == signal.SIGINT
+                and not raised_once
+                and handler == signal.default_int_handler
+            ):
+                raised_once = True
+                raise KeyboardInterrupt()
+            return res
+
+        try:
+            with (
+                patch.object(signal, "signal", side_effect=flaky_restore),
+                self.assertRaises(KeyboardInterrupt),
+                _defer_cancellation(),
+            ):
+                pass
+            self.assertIs(signal.getsignal(signal.SIGTERM), custom_term)
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
