@@ -40,7 +40,8 @@ class CompilerTests(unittest.TestCase):
                 "#!/bin/sh\n"
                 "trap 'touch received; exit 0' TERM\n"
                 "kill -TERM \"$PPID\"\n"
-                "sleep 3\n",
+                "sleep 3 &\n"
+                "wait\n",
                 encoding="utf-8",
             )
             compiler.chmod(0o700)

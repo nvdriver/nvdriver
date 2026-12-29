@@ -110,6 +110,45 @@ def _termination(enabled):
             os.kill(os.getpid(), pending)
 
 
+def _cleanup_group(proc, error, signum):
+    prev_sigint = None
+    interrupted = False
+    if current_thread() is main_thread():
+        prev = signal.getsignal(signal.SIGINT)
+        if prev != signal.SIG_IGN:
+            prev_sigint = prev
+
+            def _defer_sigint(_sig, _frame):
+                nonlocal interrupted
+                interrupted = True
+
+            signal.signal(signal.SIGINT, _defer_sigint)
+    try:
+        with suppress(OSError):
+            if _owns_group(proc, error):
+                try:
+                    if signum is not None:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signum)
+                            # Keep the leader unreaped throughout the grace period.
+                            deadline = time.monotonic() + 0.25
+                            while not interrupted:
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                time.sleep(min(0.05, remaining))
+                finally:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
+    finally:
+        if prev_sigint is not None:
+            signal.signal(signal.SIGINT, prev_sigint)
+    if interrupted and signum is None:
+        os.kill(os.getpid(), signal.SIGINT)
+
+
 def run_process_group(argv, *, timeout, check=False, capture_output=False, input=None,
                       forward_termination=False, **kwargs):
     """Run in a private session and clean up its owned group on failure.
@@ -137,17 +176,7 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
             signum = disarm()
             # An unreaped leader pins the PGID, even if a descendant alone holds a pipe open.
             # Cleanup errors must not replace the communication failure.
-            with suppress(OSError):
-                if _owns_group(proc, error):
-                    if signum is not None:
-                        with suppress(ProcessLookupError):
-                            os.killpg(proc.pid, signum)
-                            # Keep the leader unreaped throughout the grace period.
-                            time.sleep(0.25)
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    with suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=1)
+            _cleanup_group(proc, error, signum)
             raise
         finally:
             disarm()
