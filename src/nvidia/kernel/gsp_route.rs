@@ -25213,7 +25213,9 @@ mod tests {
                 test(node.node, written);
                 assert!(WHILE_UNLOCKED.take().is_none(), "the lock was never free");
                 assert!(!park_gsp().test_parked().0);
-                PARK_PROGRAMS.map(|(_, client, _)| drop_client(gpu, client));
+                for (_, client, _) in PARK_PROGRAMS {
+                    drop_client(gpu, client);
+                }
             });
         });
         // SAFETY: as above.

@@ -8927,7 +8927,6 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
         fn nv_rs_test_link_caps_arm(on: bool);
-        fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     }
     const BAD: u32 = 0xbadf_5040;
     let test_node = test_rmapi_node();
@@ -8994,7 +8993,6 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
         fn nv_rs_test_link_caps_arm(on: bool);
-        fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     }
     let test_node = test_rmapi_node();
     let node = test_node.node;
