@@ -427,13 +427,15 @@ rows in [README.md](../README.md):
 
 ```sh
 # Stop whatever owns the display first (display manager, compositor service).
-sudo ./scanout-retest.sh --modeset        # picks the card owned by nvidia_rs_drm
+sudo ./scanout-retest.sh --modeset        # picks the DRM card bound to the nvidia_rs PCI driver
 sudo ./scanout-retest.sh --modeset --connector DP-1 --frames 240 --hold-ms 10000
 sudo ./scanout-retest.sh --probe-only     # read-only: connectors + connector-ID set
 ```
 
 It builds `tools/kms-scanout.c` and `tools/nv_conn_probe.c` into an exec-capable
-work directory (default `~/.cache/nvdriver/scanout-gate/run.<random>`). An
+work directory (default `${XDG_CACHE_HOME:-$HOME/.cache}/nvdriver/scanout-gate/run.<random>`,
+using the environment of the process that runs the script, including under `sudo`).
+The `WORK` line reports the actual directory for each run. An
 explicit `--work` must be an absolute, empty or missing directory with no
 symlink component; its ancestors must be owned by the caller or root and, unless
 sticky, not group/other-writable, and the work directory itself must not be
@@ -448,12 +450,27 @@ occurrence of the last line of its initial read; a missing boundary is treated
 as `incomplete`, never as a complete window. Verdict lines go to stdout and to
 `<work>/verdict.txt`; the helpers and raw logs stay in `<work>`.
 
+Each default invocation creates a separate directory. For a comparison across
+driver revisions, record the tested commit, repetition number, `WORK` path and
+terminal `VERDICT` together for each run. Keep that run's `verdict.txt` and
+`dmesg.window` if present. A full kernel log saved once per revision provides
+context but does not identify which verdict belongs to which repetition.
+For [#3914](https://github.com/nvdriver/nvdriver/issues/3914), keep
+`dmesg-master.txt` for the comparison revision and `dmesg-test.txt` for the
+test revision. Repeating the comparison log redirection with the same filename
+would overwrite the baseline. Use a fresh artifact directory for each comparison.
+
 During `--modeset`, DPCD/AUX probe failures reported for other `DP-*` connectors
 are ignored once `display.log` maps their dpyIds and the connector being
 exercised is selected; the gate prints `LOG complete errors=N ignored=M`,
 where `ignored` counts those suppressed diagnostics and does not fail the run.
 The raw `dmesg.window` still contains every line, and `--probe-only` counts all
 errors.
+
+The connector map describes only the selected DRM card. DPCD/AUX log lines
+carry a `dpyId` but no GPU address, and different GPUs can reuse the same
+`dpyId`. If another GPU running `nvidia_rs` can log during the run, review the
+raw `dmesg.window` before relying on the filtered error count.
 
 The helper classifies a connector `physical` only when it exposes a non-empty EDID
 blob, and `virtual` when its DRM type is `VIRTUAL`. Everything else is `unknown`:
@@ -473,6 +490,12 @@ Read the verdict narrowly:
 | `pass-connector-unknown` | same, but the tested connector is not provably physical: it has no EDID and is not typed virtual. The driver's headless fallback is typed as DP, so this is not scanout evidence; the gate prints this named verdict and exits nonzero |
 | `pass-with-log-*` | the flips completed but the log window is `unavailable` (no `dmesg` permission) or `incomplete` (ring-buffer wrap), so nothing can exclude a silently rejected commit; treated as not green |
 | `fail*` | a stage failed. Connector probe: see `<work>/probe.log`. Modeset or flips: see `<work>/stage1.log`, and the log window if the run got that far (a timeout does not). `fail-health`: the verdict text names the reason, and no log may exist |
+
+With a missing log boundary, `LOG incomplete errors=0 ignored=0` means no
+errors were counted because the window could not be checked. Even when the
+modeset stage passes, the terminal result is `VERDICT pass-with-log-incomplete`
+with a nonzero exit status. For [#3914](https://github.com/nvdriver/nvdriver/issues/3914),
+that is an inconclusive run, not a pass or evidence of a disable timeout.
 
 A pass is not a claim about pixels. A commit the driver rejects while still
 delivering the flip event is only logged as a rate-limited warning
