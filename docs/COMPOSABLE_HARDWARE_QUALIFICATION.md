@@ -29,7 +29,10 @@ of writing the qualification matrix by hand. Keep raw performance artifacts
 and all reports. Agree on an artifact root and unique tester subdirectory
 names before capture: all report and raw-artifact paths are relative to
 the shared root, not to the JSON file's directory. Keep that root outside
-the candidate checkout. Preserve that layout
+the candidate checkout. The positional `matrix.json` passed to the checker
+is different: a relative matrix filename is resolved from the shell's
+working directory. Moving the matrix does not change the base for paths
+inside it or inside its build receipts and performance manifests. Preserve that layout
 when copying bundles. Review the evidence for sensitive data before sharing.
 
 The following command is a template, not a hardware test invocation.
@@ -117,8 +120,10 @@ belong to the candidate build and tested kernel; a clean checkout at capture
 does not prove how existing binaries were built. This tool does not build,
 load, independently attest or authorize a driver.
 
-Add `--build-receipt tester-a/build-receipt.json` to the row assembler command
-to select matrix schema 2. All fragments in one matrix must use the same schema.
+To select matrix schema 2, put `--build-receipt tester-a/build-receipt.json`
+after the `row` subcommand and before the output redirection. The path is
+relative to `--artifact-dir`, like the other row inputs. All fragments in one
+matrix must use the same schema.
 Schema 2 requires a pinned build receipt per row and rechecks each retained
 artifact, the first-open module digest, source revision and reported kernel.
 Schema 1 is retained for older captures and explicitly reports
