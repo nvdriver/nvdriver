@@ -33,15 +33,24 @@ with socket.socket(fileno=int(sys.argv[1])) as channel:
 """
 
 
+def _group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _cleanup_process_group(proc, grace):
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
         pass
+    deadline = time.monotonic() + grace
+    reaped = False
     # Never reap the leader before the last group signal.
     try:
         if callable(getattr(os, "waitid", None)):
-            deadline = time.monotonic() + grace
             while os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -50,7 +59,14 @@ def _cleanup_process_group(proc, grace):
         else:
             time.sleep(grace)
     except ChildProcessError:
-        return
+        reaped = True
+    if reaped:
+        # A reaped leader no longer pins the group ID; the group keeps it reserved
+        # only while members live, so wait for them and signal only a live group.
+        while _group_alive(proc.pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not _group_alive(proc.pid):
+            return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -87,7 +103,9 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
     def _on_signal(signum, _frame):
         nonlocal pending_signal
         if defer_signals:
-            pending_signal = signum
+            # Keep the first deferred signal so a later SIGINT cannot replace a SIGTERM.
+            if pending_signal is None:
+                pending_signal = signum
             return
         _raise_signal(signum)
 
@@ -141,7 +159,8 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
                     else:
                         proc.wait()
             except BaseException:
-                if proc is not None and proc.returncode is None:
+                # Clean up even if the leader was already reaped: its group may still have members.
+                if proc is not None:
                     _cleanup_process_group(proc, grace)
                 raise
         finally:

@@ -201,6 +201,27 @@ class CargoTestRunnersTest(unittest.TestCase):
             self.assertTrue(_wait_pid_gone(leader_pid), "leader must be cleaned up on SIGINT")
             self.assertTrue(_wait_pid_gone(desc_pid), "second SIGINT during cleanup must not skip SIGKILL")
 
+    def test_cleanup_reaped_leader_still_kills_surviving_group_members(self):
+        runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            desc_pid_file = tmp_path / "desc.pid"
+            desc_code = (
+                f"import os, pathlib, signal, time; "
+                f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                f"pathlib.Path({str(desc_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+                f"time.sleep(60)"
+            )
+            leader_code = (
+                f"import subprocess, sys; "
+                f"subprocess.Popen([sys.executable, '-c', {desc_code!r}])"
+            )
+            proc = subprocess.Popen([sys.executable, "-c", leader_code], start_new_session=True)
+            desc_pid = _wait_pid_file(desc_pid_file)
+            proc.wait(timeout=5)
+            runner._cleanup_process_group(proc, 0.5)
+            self.assertTrue(_wait_pid_gone(desc_pid), "reaped leader must not skip group cleanup")
+
     def test_cancel_after_cargo_reaped(self):
         runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
         for sig, exception in ((signal.SIGINT, KeyboardInterrupt), (signal.SIGTERM, SystemExit)):
