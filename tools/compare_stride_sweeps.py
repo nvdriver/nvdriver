@@ -31,6 +31,8 @@ STEADY = 0.005   # readings within 0.5 % of each other count as one clock
 def load(path):
     """(header, {(span, stride): median}, {(span, stride): spread}) for the sweep section."""
     header, samples = {}, {}
+    repetitions = None
+    seen = {}
     with open(path, newline="") as stream:
         lines = stream.read().splitlines()
     for line in lines:
@@ -39,6 +41,13 @@ def load(path):
         if line.startswith("# "):
             for item in line[2:].split():
                 key, sep, value = item.partition("=")
+                if key == "reps" and sep and key not in header:
+                    try:
+                        repetitions = int(value)
+                    except ValueError as exc:
+                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer") from exc
+                    if repetitions < 1:
+                        raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer")
                 if sep:
                     header.setdefault(key, value)
     data = [line for line in lines if line and not line.startswith("#")]
@@ -56,7 +65,16 @@ def load(path):
         # A zero stride or rate would divide by zero later; NaN would pass every --expect check.
         if key[0] <= 0 or key[1] <= 0 or not math.isfinite(rate) or rate <= 0:
             raise ValueError(f"{path}: span {key[0]}, stride {key[1]}, rate {row['mreads_per_s']} is not a sweep row")
+        if repetitions is not None:
+            rep = int(row.get("rep") or "")
+            indices = seen.setdefault(key, set())
+            if not 0 <= rep < repetitions or rep in indices:
+                raise ValueError(f"{path}: invalid or duplicate repetition {rep} for pair {key}")
+            indices.add(rep)
         samples.setdefault(key, []).append(rate)
+    for key, values in samples.items():
+        if repetitions is not None and len(values) != repetitions:
+            raise ValueError(f"{path}: pair {key} has {len(values)} samples, expected {repetitions}")
     if not samples:
         raise ValueError(f"{path} has no sweep rows")
     medians = {key: statistics.median(values) for key, values in samples.items()}
