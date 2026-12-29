@@ -3092,7 +3092,7 @@ fn try_gp107_runtime_clock(
         graphics,
         &board,
         |resources, golden, clock| {
-            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, Some(clock))
+            serve_gp107_runtime(pci, profile, fb_bytes, resources, golden, clock)
         },
     );
     note_gp107_retirement(pci);

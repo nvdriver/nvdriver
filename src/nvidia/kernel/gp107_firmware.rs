@@ -2335,9 +2335,10 @@ impl PreparedFirmware {
         run: impl FnOnce(
             &Gp107RuntimeResources,
             Option<ImageBuffer>,
-            &mut RuntimeClockControl<'_, '_>,
+            Option<&mut RuntimeClockControl<'_, '_>>,
         ) -> Result<(), Gp107RuntimeError>,
     ) -> Result<(), Gp107ClockRunError> {
+        let pci = lease.pci_token();
         self.run_runtime_inner(
             lease,
             shadow,
@@ -2345,11 +2346,13 @@ impl PreparedFirmware {
             graphics,
             Some(board),
             |resources, golden, control| {
-                run(
-                    resources,
-                    golden,
-                    control.ok_or(Gp107RuntimeError::Clean(-5))?,
-                )
+                if control.is_none() {
+                    // Degraded runtime clock (start_runtime_clock Ok(None),
+                    // e.g. -95 boost rejection): serve at boot clocks
+                    // instead of failing after graphics start.
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_04e9, 1) };
+                }
+                run(resources, golden, control)
             },
         )
     }
