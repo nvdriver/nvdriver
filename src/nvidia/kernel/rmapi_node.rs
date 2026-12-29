@@ -14468,32 +14468,16 @@ fn rmapi_shutdown_invalidates_fast_nonstall_snapshot_without_republishing() {
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-#[test]
-fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
+pub(crate) fn test_alloc_client_device(node: &mut Node, owner: u64, pid: u32, client: u32, device: u32) {
     use nv_rs_core::rmapi::{escape, status};
 
-    let _lock = lock_test_engine_pool();
-    // SAFETY: the fixture holds the test engine lock across the reset.
-    unsafe { nv_rs_test_fast_nonstall_reset() };
-    crate::gsp_route::test_clear_fast_nonstall_state();
-
-    const OWNER: u64 = 0xdead_1781_0001;
-    const CLIENT: u32 = 0xc100_1783;
-    const DEV: u32 = 0x0080_1783;
-    const CHAN: u32 = 0xc56f_1783;
-    const USERD_MEM: u32 = 0x5100_1783;
-
-    let test_node = test_rmapi_node();
-    let gpu_id = add_test_gpu(test_node.node, 7, 0x2684, 0x1920_00a1);
-    // SAFETY: test_node owns this initialized node exclusively under the test engine lock.
-    let node = unsafe { &mut *test_node.node };
     node.gpu_open(0).unwrap();
 
     let mut writes = UserWrites::default();
     let call = Call {
         caller: Caller {
-            owner: OWNER,
-            pid: 4243,
+            owner,
+            pid,
             admin: false,
             gpu_access: u32::MAX,
             pinned: false,
@@ -14502,8 +14486,8 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
         control_node: true,
     };
     let mut top = [0u8; 48];
-    top[0..4].copy_from_slice(&CLIENT.to_le_bytes());
-    top[8..12].copy_from_slice(&CLIENT.to_le_bytes());
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[8..12].copy_from_slice(&client.to_le_bytes());
     top[12..16].copy_from_slice(&0x0041u32.to_le_bytes());
     assert_eq!(
         node.execute_full(
@@ -14523,13 +14507,13 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
     );
 
     let mut top = [0u8; 48];
-    top[0..4].copy_from_slice(&CLIENT.to_le_bytes());
-    top[4..8].copy_from_slice(&CLIENT.to_le_bytes());
-    top[8..12].copy_from_slice(&DEV.to_le_bytes());
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&client.to_le_bytes());
+    top[8..12].copy_from_slice(&device.to_le_bytes());
     top[12..16].copy_from_slice(&0x0080u32.to_le_bytes());
     top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
     let mut dev_params = [0u8; 56];
-    dev_params[4..8].copy_from_slice(&CLIENT.to_le_bytes());
+    dev_params[4..8].copy_from_slice(&client.to_le_bytes());
     dev_params[48] = 2;
     assert_eq!(
         node.execute_full(
@@ -14547,6 +14531,27 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
         u32::from_le_bytes(top[40..44].try_into().unwrap()),
         status::OK.0
     );
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
+    let _lock = lock_test_engine_pool();
+    // SAFETY: the fixture holds the test engine lock across the reset.
+    unsafe { nv_rs_test_fast_nonstall_reset() };
+    crate::gsp_route::test_clear_fast_nonstall_state();
+
+    const OWNER: u64 = 0xdead_1781_0001;
+    const CLIENT: u32 = 0xc100_1783;
+    const DEV: u32 = 0x0080_1783;
+    const CHAN: u32 = 0xc56f_1783;
+    const USERD_MEM: u32 = 0x5100_1783;
+
+    let test_node = test_rmapi_node();
+    let gpu_id = add_test_gpu(test_node.node, 7, 0x2684, 0x1920_00a1);
+    // SAFETY: test_node owns this initialized node exclusively under the test engine lock.
+    let node = unsafe { &mut *test_node.node };
+    test_alloc_client_device(node, OWNER, 4243, CLIENT, DEV);
 
     let _guard = crate::gsp_quarantine::test_quarantine_lock();
     crate::gsp_bringup::mark_native_quarantine_for_test(gpu_id + 1);

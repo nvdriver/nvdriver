@@ -659,12 +659,56 @@ impl Objects {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_promote_tsg_ctx(&mut self, slot: usize, ctx: [u64; 3], ctx_size: [u64; 3]) {
+        self.tsg[slot].ctx_promoted = true;
+        self.tsg[slot].ctx = ctx;
+        self.tsg[slot].ctx_size = ctx_size;
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_seed_chan(&mut self, slot: usize, client: u32, parent: u32, handle: u32, chid: u32) {
         self.chan[slot].client = client;
         self.chan[slot].parent = parent;
         self.chan[slot].handle = handle;
         self.chan[slot].chid = chid;
         self.note_chan_used(slot);
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn test_seed_chan_uvm(
+        &mut self,
+        slot: usize,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        tsg: u32,
+        engine: u32,
+        vas: u32,
+        chid: u32,
+        inst: u64,
+    ) {
+        self.test_seed_chan(slot, client, parent, handle, chid);
+        self.chan[slot].tsg = tsg;
+        self.chan[slot].internal_tsg_slot = 0;
+        self.chan[slot].engine = engine;
+        self.chan[slot].vas = vas;
+        self.chan[slot].inst = inst;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_chan_err_vram(
+        &mut self,
+        slot: usize,
+        err_mem: u32,
+        err_pa: u64,
+        err_size: u64,
+    ) {
+        self.chan[slot].err_mem = err_mem;
+        self.chan[slot].err_vram = true;
+        self.chan[slot].err_pa = err_pa;
+        self.chan[slot].err_size = err_size;
+        self.chan[slot].notif_index = 0;
     }
 
     /// A seeded channel's engine (`NV2080_ENGINE_TYPE`) and runqueue.
@@ -4307,9 +4351,9 @@ pub(crate) fn stop_channel(
     outcome
 }
 
-/// UVM_REGISTER_CHANNEL: runlist, group index, and the context buffers UVM maps into the VA space, by PROMOTE_CTX
-/// id (as NVIDIA's UVM bound them on this card: MAIN 0, PM 1, PATCH 2 of the group; BUNDLE_CB 3, PAGEPOOL 4,
-/// ATTRIBUTE_CB 5, RTV_CB 6, FECS_EVENT 9, PRIV_ACCESS_MAP 10,
+/// UVM_REGISTER_CHANNEL: runlist, group index (when the channel belongs to a TSG), and the context buffers UVM
+/// maps into the VA space, by PROMOTE_CTX id (as NVIDIA's UVM bound them on this card: MAIN 0, PM 1, PATCH 2 of the
+/// group; BUNDLE_CB 3, PAGEPOOL 4, ATTRIBUTE_CB 5, RTV_CB 6, FECS_EVENT 9, PRIV_ACCESS_MAP 10,
 /// UNRESTRICTED_PRIV_ACCESS_MAP 11 of the GPU).
 #[inline(never)]
 pub(crate) fn channel_info(
@@ -4319,44 +4363,47 @@ pub(crate) fn channel_info(
     ids: &mut [u32; 12],
     pa: &mut [u64; 12],
     size: &mut [u64; 12],
-) -> Option<(u32, u32, usize)> {
+) -> Option<(u32, Option<u32>, usize)> {
     let c = g.objs.chan(client, handle)?;
-    let t = g.objs.chan_tsg(c)?;
-    let tsg = g.objs.tsg[t];
-    let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
+    let engine = chan_engine_nv2080(g, c)?;
+    let runlist = g.engine_topology().uvm_runlist(engine);
+    let tsg_idx = g.objs.chan_tsg(c);
     let mut k = 0usize;
-    if tsg.ctx_promoted {
-        // Retain the aperture used for PROMOTE_CTX. UVM consumes bit 63 as
-        // a sysmem tag, stripping it before encoding the DMA address.
-        let zero_fb = g.is_zero_fb();
-        let descriptor = |id: u16, addr: u64| {
-            if addr != 0 && fw::gr_ctx_buf_in_sysmem(zero_fb, id) {
-                addr | (1u64 << 63)
-            } else {
-                addr
+    if let Some(t) = tsg_idx {
+        let tsg = g.objs.tsg[t];
+        if tsg.ctx_promoted {
+            // Retain the aperture used for PROMOTE_CTX. UVM consumes bit 63 as
+            // a sysmem tag, stripping it before encoding the DMA address.
+            let zero_fb = g.is_zero_fb();
+            let descriptor = |id: u16, addr: u64| {
+                if addr != 0 && fw::gr_ctx_buf_in_sysmem(zero_fb, id) {
+                    addr | (1u64 << 63)
+                } else {
+                    addr
+                }
+            };
+            for (id, sz) in [
+                (0u32, fw::align_up(tsg.ctx_size[0], 0x1000)),
+                (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
+                (2, fw::align_up(tsg.ctx_size[2], 0x1000)),
+            ] {
+                ids[k] = id;
+                pa[k] = descriptor(id as u16, tsg.ctx[id as usize]);
+                size[k] = sz;
+                k += 1;
             }
-        };
-        for (id, sz) in [
-            (0u32, fw::align_up(tsg.ctx_size[0], 0x1000)),
-            (1, fw::align_up(tsg.ctx_size[1], 0x1000)),
-            (2, fw::align_up(tsg.ctx_size[2], 0x1000)),
-        ] {
-            ids[k] = id;
-            pa[k] = descriptor(id as u16, tsg.ctx[id as usize]);
-            size[k] = sz;
-            k += 1;
-        }
-        for id in [3usize, 4, 5, 6, 9, 10, 11] {
-            if g.gr_global_pa[id] == 0 {
-                continue;
+            for id in [3usize, 4, 5, 6, 9, 10, 11] {
+                if g.gr_global_pa[id] == 0 {
+                    continue;
+                }
+                ids[k] = id as u32;
+                pa[k] = descriptor(id as u16, g.gr_global_pa[id]);
+                size[k] = g.gr_global_size[id];
+                k += 1;
             }
-            ids[k] = id as u32;
-            pa[k] = descriptor(id as u16, g.gr_global_pa[id]);
-            size[k] = g.gr_global_size[id];
-            k += 1;
         }
     }
-    Some((runlist, t as u32, k))
+    Some((runlist, tsg_idx.map(|t| t as u32), k))
 }
 
 /// The VA space handle `client`'s channel `handle` is bound to (`Chan::vas`: a `FERMI_VASPACE_A`, a `Device` standing
@@ -4378,22 +4425,21 @@ pub(crate) fn uvm_instance(
     handle: u32,
 ) -> Option<(nv_rs_core::uvm::r620_faults::InstanceEntry, bool)> {
     let c = g.objs.chan(client, handle)?;
-    let t = g.objs.chan_tsg(c)?;
-    let engine = chan_engine_nv2080(g, c).unwrap_or(1);
+    let engine = chan_engine_nv2080(g, c)?;
+    let tsg = g.objs.chan_tsg(c);
     // NV2080_ENGINE_TYPE_GR0..GR7
     let gr = (1..=8).contains(&engine);
-    let tsg = g.objs.tsg[t];
-    let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
+    let runlist = g.engine_topology().uvm_runlist(engine);
     let ch = g.objs.chan[c];
-    let in_subctx = gr && ch.in_subctx;
+    let in_subctx = tsg.is_some() && gr && ch.in_subctx;
     let entry = nv_rs_core::uvm::r620_faults::InstanceEntry {
         aperture: inst_aperture(g),
         inst_ptr: ch.inst,
         runlist,
-        tsg_id: t as u32,
+        tsg_id: tsg.map_or(0, |t| t as u32),
         in_subctx,
         subctx_id: if in_subctx { ch.subctx } else { 0 },
-        tsg_max_subctx: g.gr_max_subctx,
+        tsg_max_subctx: if tsg.is_some() { g.gr_max_subctx } else { 0 },
         smc_ve_id_offset: 0,
         va_space: 0,
         chid: ch.chid,
@@ -5254,7 +5300,8 @@ pub(crate) mod tests {
                 for zero_fb in [false, true] {
                     g.mem.zero_fb = zero_fb;
                     let (mut ids, mut pa, mut sizes) = ([0; 12], [0; 12], [0; 12]);
-                    let (_, _, n) = channel_info(g, 1, 2, &mut ids, &mut pa, &mut sizes).unwrap();
+                    let (_, tsg, n) = channel_info(g, 1, 2, &mut ids, &mut pa, &mut sizes).unwrap();
+                    assert_eq!(tsg, Some(0));
                     assert_eq!(&ids[..n], &[0, 1, 2, 3, 4, 5, 6, 9, 10, 11]);
                     for i in 0..n {
                         let id = ids[i];
@@ -7863,11 +7910,22 @@ pub(crate) mod tests {
                 assert_eq!((e.tsg_id, e.in_subctx, e.subctx_id, e.tsg_max_subctx), (3, true, 5, 64));
                 unpin_gsp_retained(RETAINED);
             }
-            // a channel without a group keeps its instance
+            // a channel without a group keeps its instance and engine type (group 0, no subcontext)
             g.objs.chan[0].tsg = 0;
             g.objs.chan[0].engine = 1;
             let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
-            assert_eq!((e.aperture, e.inst_ptr, e.tsg_id, e.in_subctx, gr), (Aperture::Sys, 0x12_3000, 0, false, false));
+            assert_eq!(
+                (e.aperture, e.inst_ptr, e.tsg_id, e.in_subctx, e.tsg_max_subctx, gr),
+                (Aperture::Sys, 0x12_3000, 0, false, 0, true)
+            );
+            unpin_gsp_retained(RETAINED);
+            g.test_report_engine(0x0b);
+            g.objs.chan[0].engine = 0x0b;
+            let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
+            assert_eq!(
+                (e.aperture, e.inst_ptr, e.tsg_id, e.in_subctx, e.tsg_max_subctx, gr),
+                (Aperture::Sys, 0x12_3000, 0, false, 0, false)
+            );
             unpin_gsp_retained(RETAINED);
             g.mem.zero_fb = false;
         });
@@ -8429,5 +8487,158 @@ pub(crate) mod tests {
                 assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
+    }
+
+    #[test]
+    fn standalone_ce_channel_info_uvm_instance_stop_and_cleanup() {
+        use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as CH;
+        use nv_rs_core::uvm::r620_faults::{self as rf, Aperture, ClientType, Fault, Lookup};
+
+        let gpu_id = 0x0007_ce01u32;
+        let client = 0xc1e0_ce01u32;
+        let device = 0x0080_ce01u32;
+        let subdevice = 0x2080_ce01u32;
+        let ce_chan = 0xc56f_ce01u32;
+        let tsg = 0xa06c_ce01u32;
+        let gr_chan = 0xc56f_ce02u32;
+        let orphan_chan = 0xc56f_ce03u32;
+
+        // Single STOP_CHANNEL reply (no EVICT_CTX must be issued for a CE channel).
+        let mut stop_reply = [0u8; CH + 1];
+        fw::wr32(&mut stop_reply, 8, 0xa06f_0112).unwrap();
+        fw::wr32(&mut stop_reply, 12, 0).unwrap();
+        fw::wr32(&mut stop_reply, 16, 1).unwrap();
+
+        let (stop_outcome, sent_stop_cmd, second_cmd_zero) = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &stop_reply)],
+            |gsp| {
+                let outcome = crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    // GR0 on runlist 0, COPY2 (NV2080_ENGINE_TYPE_COPY2 = 0x0b) on runlist 4.
+                    g.runlist[1] = 0;
+                    g.runlist_valid[1] = true;
+                    g.runlist[0x0b] = 4;
+                    g.runlist_valid[0x0b] = true;
+                    g.gr_max_subctx = 64;
+
+                    // 1) Standalone Device-parented CE channel (`tsg = 0`, `internal_tsg_slot = 0`).
+                    g.objs.test_seed_chan_uvm(
+                        0, client, device, ce_chan, 0, 0x0b, device, 17, 0x4_0000,
+                    );
+                    g.objs.chid_set(17, true);
+
+                    let (mut ids, mut pa, mut sizes) = ([0; 12], [0; 12], [0; 12]);
+                    assert_eq!(
+                        channel_info(g, client, ce_chan, &mut ids, &mut pa, &mut sizes),
+                        Some((4, None, 0))
+                    );
+
+                    let (mut ce_entry, ce_gr) = uvm_instance(g, client, ce_chan).unwrap();
+                    assert!(!ce_gr);
+                    assert_eq!(ce_entry.aperture, Aperture::Vid);
+                    assert_eq!(ce_entry.inst_ptr, 0x4_0000);
+                    assert_eq!(ce_entry.runlist, 4);
+                    assert_eq!(ce_entry.tsg_id, 0);
+                    assert!(!ce_entry.in_subctx);
+                    assert_eq!(ce_entry.subctx_id, 0);
+                    assert_eq!(ce_entry.tsg_max_subctx, 0);
+                    assert_eq!(ce_entry.chid, 17);
+
+                    // 2) TSG-parented GR channel keeps `Some(tsg_slot)` and promoted ctx buffers.
+                    g.objs.test_seed_tsg(0, client, tsg, 1);
+                    g.objs
+                        .test_promote_tsg_ctx(0, [0x1_0000, 0x2_0000, 0x3_0000], [0x1000; 3]);
+                    g.gr_global_pa[3] = 0x5_0000;
+                    g.gr_global_size[3] = 0x1000;
+
+                    g.objs.test_seed_chan_uvm(
+                        1, client, tsg, gr_chan, tsg, 1, device, 18, 0x8_0000,
+                    );
+                    g.objs.chan[1].in_subctx = true;
+                    g.objs.chan[1].subctx = 3;
+
+                    let (gr_rl, gr_tsg, gr_n) =
+                        channel_info(g, client, gr_chan, &mut ids, &mut pa, &mut sizes).unwrap();
+                    assert_eq!((gr_rl, gr_tsg, gr_n), (0, Some(0), 4));
+                    assert_eq!(&ids[..gr_n], &[0, 1, 2, 3]);
+
+                    let (mut gr_entry, is_gr) = uvm_instance(g, client, gr_chan).unwrap();
+                    assert!(is_gr);
+                    assert_eq!(gr_entry.runlist, 0);
+                    assert_eq!(gr_entry.tsg_id, 0);
+                    assert!(gr_entry.in_subctx);
+                    assert_eq!(gr_entry.subctx_id, 3);
+                    assert_eq!(gr_entry.tsg_max_subctx, 64);
+                    assert_eq!(gr_entry.chid, 18);
+
+                    // Share the lookup key with TSG slot 0 to isolate the subcontext flag.
+                    ce_entry.runlist = gr_entry.runlist;
+                    ce_entry.va_space = 0xaa00_0000;
+                    gr_entry.va_space = 0xbb00_0000;
+                    let ce_fault = Fault {
+                        inst_aperture: Aperture::Vid,
+                        inst_ptr: 0x4_0000,
+                        fault_address: 0x7000_0000,
+                        client_type: ClientType::Hub,
+                        is_replayable: true,
+                        ..Fault::default()
+                    };
+                    assert_eq!(
+                        rf::lookup(&[ce_entry, gr_entry], &ce_fault),
+                        Lookup::VaSpace(0xaa00_0000)
+                    );
+
+                    let gr_fault = Fault {
+                        inst_ptr: gr_entry.inst_ptr,
+                        client_type: ClientType::Gpc,
+                        ve_id: 0,
+                        ..ce_fault
+                    };
+                    assert_eq!(
+                        rf::lookup(&[ce_entry, gr_entry], &gr_fault),
+                        Lookup::NoSubcontextVaSpace
+                    );
+                    assert_eq!(
+                        rf::lookup(&[ce_entry, gr_entry], &Fault { ve_id: 3, ..gr_fault }),
+                        Lookup::VaSpace(gr_entry.va_space)
+                    );
+
+                    // 3) Orphaned TSG channel (`c.tsg != 0` but TSG absent) still returns None.
+                    g.objs.test_seed_chan_uvm(
+                        2,
+                        client,
+                        0xa06c_9999,
+                        orphan_chan,
+                        0xa06c_9999,
+                        0x0b,
+                        device,
+                        19,
+                        0,
+                    );
+                    assert_eq!(
+                        channel_info(g, client, orphan_chan, &mut ids, &mut pa, &mut sizes),
+                        None
+                    );
+                    assert_eq!(uvm_instance(g, client, orphan_chan), None);
+
+                    // 4) Stop + destroy standalone CE channel cleanly (no EVICT_CTX, ChID freed).
+                    let stop = stop_channel(g, client, subdevice, ce_chan, true);
+                    obj_free(g, client, ce_chan);
+                    assert!(g.objs.chan(client, ce_chan).is_none());
+                    assert!(!g.objs.chid_used(17));
+                    stop
+                });
+                let cmd0 = gsp.test_cmdq_payload(0, CH);
+                let cmd1 = gsp.test_cmdq_payload(1, CH);
+                (
+                    outcome,
+                    fw::rd32(&cmd0, 8).unwrap(),
+                    fw::rd32(&cmd1, 8).unwrap() == 0,
+                )
+            },
+        );
+        assert_eq!(stop_outcome, ChannelStop::Stopped);
+        assert_eq!(sent_stop_cmd, 0xa06f_0112);
+        assert!(second_cmd_zero, "CE stop must not send EVICT_CTX");
     }
 }
