@@ -97,9 +97,6 @@ fn parse_bootloader(data: &[u8]) -> Result<(&[u8], u32), Error> {
 impl<'a> AcrFirmware<'a> {
     pub fn parse(ucode: &'a [u8], bootloader: &'a [u8]) -> Result<Self, Error> {
         let (bootloader, boot_address) = parse_bootloader(bootloader)?;
-impl<'a> AcrFirmware<'a> {
-    pub fn parse(ucode: &'a [u8], bootloader: &'a [u8]) -> Result<Self, Error> {
-        let boot = container(bootloader, 24)?;
         let code = container(ucode, 32)?;
         let load = slice(
             ucode,
@@ -113,11 +110,6 @@ impl<'a> AcrFirmware<'a> {
         let non_secure_code = segment(u32_at(load, 0)?, u32_at(load, 4)?, code.image.len())?;
         let secure_code = segment(u32_at(load, 20)?, u32_at(load, 24)?, code.image.len())?;
         let dmem = segment(u32_at(load, 8)?, u32_at(load, 12)?, code.image.len())?;
-        let signature = |offset| {
-            let index = u32_at(ucode, u32_at(code.header, 20)? as usize)?;
-            let base = u32_at(code.header, offset)?
-                .checked_add(index)
-                .ok_or(Error::Firmware)?;
         let signature = |base_field| {
             let region = u32_at(code.header, base_field)?;
             let region_end = region
@@ -144,14 +136,6 @@ impl<'a> AcrFirmware<'a> {
         Ok(Self {
             bootloader,
             boot_address,
-            bootloader: slice(
-                boot.image,
-                u32_at(boot.header, 8)? as usize,
-                u32_at(boot.header, 12)? as usize,
-            )?,
-            boot_address: u32_at(boot.header, 0)?
-                .checked_mul(256)
-                .ok_or(Error::Firmware)?,
             non_secure_code,
             secure_code,
             dmem,
@@ -293,7 +277,6 @@ impl<'a> AcrFirmware<'a> {
         for (byte, source) in output.iter_mut().zip(self.image.iter()) {
             *byte = core::hint::black_box(*source);
         }
-        crate::le::idx::copy(output, self.image);
         let signature = if debug_device {
             self.debug
         } else {
@@ -325,19 +308,6 @@ impl<'a> AcrFirmware<'a> {
         if image_address & 0xff != 0 {
             return Err(Error::Placement);
         }
-        crate::le::idx::copy(
-            &mut output[self.signature_offset..self.signature_offset + signature.len()],
-            signature,
-        );
-        Ok(output)
-    }
-
-    /// Packed v1 Falcon bootloader DMEM record, interpreted by the signed
-    /// bootloader. The two DMA addresses use the bound GPU virtual address space.
-    pub fn boot_descriptor(&self, image_address: u64, output: &mut [u8; 76]) -> Result<(), Error> {
-        if image_address & 0xff != 0 {
-            return Err(Error::Placement);
-        }
         // The whole image window must stay inside the u64 address space; the per-field DMA
         // additions below only cover dmem.start, not the image top.
         image_address
@@ -363,7 +333,6 @@ impl<'a> AcrFirmware<'a> {
         for word in output.as_chunks_mut::<4>().0 {
             word.copy_from_slice(&core::hint::black_box(0u32).to_le_bytes());
         }
-        crate::le::idx::zero(output);
         for (offset, value) in [
             (32, 1),
             (36, image_address as u32),
@@ -377,7 +346,6 @@ impl<'a> AcrFirmware<'a> {
             (72, self.dmem.end - self.dmem.start),
         ] {
             output[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            crate::le::idx::put_u32(output, offset, value);
         }
         Ok(())
     }
