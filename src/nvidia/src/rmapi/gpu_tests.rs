@@ -6962,6 +6962,62 @@ fn nvml_complete_parity_controls() {
     }
 }
 
+/// Stock 580.196.07 on two Tesla M10: GPUs 39:00.0 to 3c:00.0 report board id 0x3700 and GPUs
+/// 88:00.0 to 8b:00.0 report 0x8600, the upstream port of the PEX 8747 of each board.
+#[test]
+fn board_id_is_the_switch_of_a_multi_gpu_board() {
+    let port = |vendor, device, id| PciePort { vendor, device, id };
+    let plx = |id| port(0x10b5, 0x8747, id);
+    for (gpu, down) in [
+        (0x3900, 0x3808),
+        (0x3a00, 0x3809),
+        (0x3b00, 0x3810),
+        (0x3c00, 0x3811),
+    ] {
+        assert_eq!(board_id(gpu, true, [plx(down), plx(0x3700)]), 0x3700);
+    }
+    assert_eq!(board_id(0x8900, true, [plx(0x8709), plx(0x8600)]), 0x8600);
+    // A board with one GPU keeps its GPU id, also behind the same switch.
+    assert_eq!(board_id(0x3900, false, [plx(0x3808), plx(0x3700)]), 0x3900);
+    // Both ports must belong to a supported switch: root port, no port, other bridge.
+    let root = port(0x8086, 0x2030, 0x3600);
+    assert_eq!(board_id(0x3900, true, [plx(0x3808), root]), 0x3900);
+    assert_eq!(board_id(0x3900, true, [root, PciePort::default()]), 0x3900);
+    assert_eq!(board_id(0x3900, true, [PciePort::default(); 2]), 0x3900);
+}
+
+#[test]
+fn supported_switches_are_those_of_stock() {
+    let up = |vendor, device| {
+        let port = PciePort {
+            vendor,
+            device,
+            id: 0x0200,
+        };
+        board_id(0x0400, true, [port, port]) == 0x0200
+    };
+    for (vendor, device) in [
+        (0x10de, 0x05b0),
+        (0x10de, 0x05bf),
+        (0x10de, 0x01b3),
+        (0x10b5, 0x8747),
+        (0x10b5, 0x9797),
+        (0x11f8, 0x8536),
+        (0x11f8, 0x4000),
+        (0x15b3, 0x1976),
+    ] {
+        assert!(up(vendor, device), "{vendor:x}:{device:x}");
+    }
+    for (vendor, device) in [
+        (0x10de, 0x05c0),
+        (0x10b5, 0x8696),
+        (0x11f8, 0x8636),
+        (0x15b3, 0x1977),
+    ] {
+        assert!(!up(vendor, device), "{vendor:x}:{device:x}");
+    }
+}
+
 /// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
 /// (`0x2080014b`): OBD 1.1, ECC 5.0, EEN 1.0 and PBL 3.0 with status OK, PWR/CFG with status
 /// `0x57` OBJECT_NOT_FOUND [T]. The generic table already matches; pin the captured answers.
@@ -20615,11 +20671,12 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         .map(|unchanged| (status::NOT_SUPPORTED.0, unchanged.to_vec()));
     assert_eq!(objects, refused);
 
-    // Every Pascal board answers from a file system that its `RI` record located, and as before
-    // without one. Maxwell keeps its answers even with one in its facts.
+    // GM107 and every Pascal board answer from a file system that the `RI` record located, and as
+    // before without one. GM204 keeps its answers even with one in its facts.
     for (boot0, pci, answers_from_it) in [
         (0x1300_00a1, 0x15f7_10de, true),
         (0x1320_00a1, 0x1b06_10de, true),
+        (0x1170_00a2, 0x13bd_10de, true), // GM107, Tesla M10
         (0x1240_00a1, 0x13c2_10de, false),
     ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
@@ -21929,7 +21986,7 @@ fn gm107_throttle_reason_words_come_from_the_board() {
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
-/// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
+/// Tesla products other than the Tesla M10 (stock 580.196.07: 0 there), which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
 #[test]
 fn gpu_info_v2_tesla_capability_follows_product_brand() {
@@ -21938,11 +21995,8 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
     let m10 = GpuFacts::new(0x1380_00a1, 0x13bd_10de, 0x1160_10de, 0xa1);
     assert!(!p106.is_tesla_brand());
     assert!(v100.is_tesla_brand());
-    assert!(
-        m10.is_tesla_brand(),
-        "NVIDIA Tesla M10 has the vendor prefix"
-    );
-    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 1u32)] {
+    assert!(!m10.is_tesla_brand());
+    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 0u32)] {
         let mut query = [0u8; 564];
         query[..4].copy_from_slice(&1u32.to_le_bytes());
         query[4..8].copy_from_slice(&0x11u32.to_le_bytes());
@@ -37983,7 +38037,7 @@ fn gm107_graphics_caps_match_stock() {
 /// `0x20810111` and `0x20810110`, which NVML asks for "Display Attached" and "Display Active". The answers are the ones of
 /// stock 580.178.04: its board list and both controls, run offline for a GV100, a GM107 and a GP102.
 #[test]
-fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
+fn a_tesla_v100_and_a_tesla_m10_have_a_virtual_head_in_place_of_a_display() {
     let ask = |boot0, id: u32, subsystem: u32, fuse| {
         let (mut node, mut call, owner, _, subdevice) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
         let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
@@ -38029,6 +38083,9 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         let answer = ask(GV100, id, subsystem, fused_off);
         assert_eq!(answer, ([0, 0], 1, 0), "{id:#x}");
     }
+    // stock 580.196.07 on 8 dies of two Tesla M10
+    const GM107: u32 = 0x1170_00a2;
+    assert_eq!(ask(GM107, 0x13bd, 0x1160, fused_off), ([0, 0], 1, 0));
     let refused = ([0x56, 0x56], 0xa5a5_a5a5, 0xa5);
     // a fuse that was not read, or whose read failed, does not show that the display is off
     for fuse in [
@@ -38043,6 +38100,7 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         }),
     ] {
         assert_eq!(ask(GV100, 0x1db5, 0x1249, fuse), refused, "{fuse:x?}");
+        assert_eq!(ask(GM107, 0x13bd, 0x1160, fuse), refused, "{fuse:x?}");
     }
     for (boot0, id, subsystem, fuse) in [
         (GV100, 0x1db0, 0, fused_off),
@@ -38053,7 +38111,9 @@ fn a_tesla_v100_has_a_virtual_head_in_place_of_a_display() {
         (GV100, 0x1dba, 0, present),
         // stock asks for the display engine before the list
         (GV100, 0x1db5, 0x1249, present),
-        (0x1170_00a2, 0x1380, 0, present),
+        (GM107, 0x13bd, 0x1160, present),
+        (GM107, 0x13bd, 0, fused_off),
+        (GM107, 0x1380, 0, present),
         (0x1320_00a1, 0x1b38, 0x11d9, fused_off),
     ] {
         assert_eq!(ask(boot0, id, subsystem, fuse), refused, "{id:#x}");
@@ -38146,7 +38206,8 @@ fn device_class_list_v1_uses_the_embedded_copy_limit() {
 }
 
 /// Stock's PreInit deletes class 0xa083 unless the board has virtual heads. The GTX 750 Ti and Tesla P40 (greg-a-atkinson,
-/// #2573) rows are from recordings of stock 580.178.04 on the cards, the V100 and TITAN V rows from stock run offline.
+/// #2573) rows are from recordings of stock 580.178.04 on the cards, the Tesla M10 row from stock 580.196.07 on 8 dies, the V100
+/// and TITAN V rows from stock run offline.
 #[test]
 fn class_a083_is_listed_only_for_a_board_with_virtual_heads() {
     const ABSENT: DisplayFuse = DisplayFuse { jtag: 0, fuse: 1 };
@@ -38156,8 +38217,10 @@ fn class_a083_is_listed_only_for_a_board_with_virtual_heads() {
         (0x1320_00a1, 0x1b38, 0x11d9, ABSENT, false), // Tesla P40
         (0x1400_00a1, 0x1db5, 0x1249, ABSENT, true),  // Tesla V100
         (0x1400_00a1, 0x1d81, 0, PRESENT, false),     // TITAN V
-        (0x1170_00a2, 0x13bd, 0x1160, PRESENT, true), // Tesla M10: not settled, unchanged
+        (0x1170_00a2, 0x13bd, 0x1160, ABSENT, true),  // Tesla M10
         (0x1660_00a1, 0x2182, 0, PRESENT, true),      // GTX 1660 Ti: GSP-RM, unchanged
+        // a Tesla M10 whose display fuse is clear
+        (0x1170_00a2, 0x13bd, 0x1160, PRESENT, false),
     ] {
         let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
         let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
@@ -44175,7 +44238,7 @@ fn fabric_probe_info_writes_only_the_state() {
 }
 
 /// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
-/// where the InfoROM read decided on Pascal or GV100, and the fixed refusal everywhere else.
+/// where the InfoROM read decided on GM107, Pascal or GV100, and the fixed refusal everywhere else.
 #[test]
 fn inforom_checksum_validation_answers_only_what_the_read_decided() {
     let leak = |checksums_ok| {
@@ -44183,11 +44246,12 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
         ir.checksums_ok = checksums_ok;
         &*Box::leak(Box::new(ir))
     };
-    // A Tesla P4, a V100, a GM107 and a GA102.
+    // A Tesla P4, a V100, a Tesla M10 (GM107; stock answers 2 there), a GM204 and a GA102.
     for (boot0, pci, read) in [
         (0x1340_00a1, 0x1bb3_10de, true),
         (0x1400_00a1, 0x1db5_10de, true),
-        (0x1170_00a2, 0x1380_10de, false),
+        (0x1170_00a2, 0x13bd_10de, true),
+        (0x1240_00a1, 0x13c2_10de, false),
         (0x1720_00a1, 0x2204_10de, false),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
