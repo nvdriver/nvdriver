@@ -94,6 +94,13 @@ static bool runtime_engines = true;
 static struct mutex runtime_owner_lock;
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
 static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS];
+static struct {
+    struct nv_rs_pci *pci;
+    u32 refs;
+} nv_rs_runtime_teardowns[NV_RS_MAX_RUNTIME_OWNERS];
+static u32 nv_rs_runtime_teardown_overflow;
+static struct task_struct caller_task;
+static struct task_struct *current = &caller_task;
 static struct task_struct fake_task;
 
 static int pci_get_calls;
@@ -101,11 +108,15 @@ static int pci_put_calls;
 static int power_get_calls;
 static int power_put_calls;
 static int kthread_create_calls;
+static int kthread_stop_calls;
 static bool set_aer_on_power_get;
 static bool set_aer_on_runtime_lock;
 static struct nv_rs_gpu_owner *aer_hook_owner;
+static struct nv_rs_pci *teardown_on_kthread_create_pci;
 
 static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+static bool nv_rs_runtime_begin_teardown(struct nv_rs_pci *pci);
+static void nv_rs_runtime_end_teardown(struct nv_rs_pci *pci);
 
 static void mutex_lock(struct mutex *m)
 {
@@ -181,6 +192,11 @@ static struct task_struct *kthread_create(int (*fn)(void *), void *data, const c
     (void)fmt;
     (void)slot;
     kthread_create_calls++;
+    if (teardown_on_kthread_create_pci) {
+        struct nv_rs_pci *tpci = teardown_on_kthread_create_pci;
+        teardown_on_kthread_create_pci = NULL;
+        assert(nv_rs_runtime_begin_teardown(tpci));
+    }
     fake_task.refs = 1;
     return &fake_task;
 }
@@ -189,7 +205,7 @@ static void get_task_struct(struct task_struct *t) { t->refs++; }
 static void put_task_struct(struct task_struct *t) { assert(t->refs > 0); t->refs--; }
 static void wake_up_process(struct task_struct *t) { (void)t; }
 static void wait_for_completion(struct completion *c) { c->done = true; }
-static int kthread_stop(struct task_struct *t) { (void)t; return 0; }
+static int kthread_stop(struct task_struct *t) { (void)t; kthread_stop_calls++; return 0; }
 """
 
 CHECKS = r"""
@@ -200,12 +216,17 @@ static void reset_counters(void)
     power_get_calls = 0;
     power_put_calls = 0;
     kthread_create_calls = 0;
+    kthread_stop_calls = 0;
     set_aer_on_power_get = false;
     set_aer_on_runtime_lock = false;
     aer_hook_owner = NULL;
+    teardown_on_kthread_create_pci = NULL;
+    nv_rs_runtime_teardown_overflow = 0;
     for (int i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         nv_rs_runtime_owners[i] = NULL;
         nv_rs_runtime_tasks[i] = NULL;
+        nv_rs_runtime_teardowns[i].pci = NULL;
+        nv_rs_runtime_teardowns[i].refs = 0;
     }
 }
 
@@ -279,6 +300,44 @@ int main(void)
     assert(kthread_create_calls == 1);
     assert(owner.runtime_started);
     assert(!owner.runtime_lock.locked);
+
+    /* 6. Active teardown reservation rejects runtime_start with -EBUSY before
+     *    calling kthread_create. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    assert(nv_rs_runtime_begin_teardown(&pci));
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EBUSY);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(kthread_create_calls == 0 && kthread_stop_calls == 0);
+    assert(!owner.runtime_lock.locked);
+    nv_rs_runtime_end_teardown(&pci);
+    assert(nv_rs_runtime_teardowns[0].refs == 0 && nv_rs_runtime_teardown_overflow == 0);
+
+    /* 7. Teardown reservation acquired during kthread_create succeeds because
+     *    nv_rs_runtime_tasks[slot] is still NULL, then runtime_start aborts
+     *    with -EBUSY and stops the uncommitted kthread before publishing it. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    teardown_on_kthread_create_pci = &pci;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EBUSY);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(kthread_create_calls == 1 && kthread_stop_calls == 1);
+    assert(nv_rs_runtime_owners[0] == NULL && nv_rs_runtime_tasks[0] == NULL);
+    assert(owner.runtime_starting == 0);
+    assert(!owner.runtime_started);
+    assert(!owner.runtime_lock.locked);
+
+    /* 8. Once teardown releases the reservation, runtime_start succeeds. */
+    nv_rs_runtime_end_teardown(&pci);
+    assert(nv_rs_runtime_teardowns[0].refs == 0 && nv_rs_runtime_teardown_overflow == 0);
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == 0);
+    assert(pci_get_calls == 2 && pci_put_calls == 2);
+    assert(power_get_calls == 2 && power_put_calls == 2);
+    assert(kthread_create_calls == 2 && kthread_stop_calls == 1);
+    assert(owner.runtime_started);
+    assert(!owner.runtime_lock.locked);
     return 0;
 }
 """
@@ -289,6 +348,9 @@ class AerRuntimeStartGateTests(unittest.TestCase):
         src_text = "\n".join((
             FIXTURE,
             extract_function("kernel-open/nvidia/gpu_owner.c", "void", "nv_rs_gpu_owner_set_aer_recovering"),
+            extract_function("kernel-open/nvidia/gpu_owner.c", "static bool", "nv_rs_runtime_teardown_active_locked"),
+            extract_function("kernel-open/nvidia/gpu_owner.c", "bool", "nv_rs_runtime_begin_teardown"),
+            extract_function("kernel-open/nvidia/gpu_owner.c", "void", "nv_rs_runtime_end_teardown"),
             extract_function("kernel-open/nvidia/gpu_owner.c", "int", "nv_rs_gpu_owner_runtime_start"),
             CHECKS,
         ))

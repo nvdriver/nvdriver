@@ -85,6 +85,10 @@ unsafe extern "C" {
         irq: *mut u32,
     );
     fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
+    fn nv_rs_runtime_is_owner_thread(pci: *mut c_void) -> bool;
+    fn nv_rs_runtime_has_owner_thread(pci: *mut c_void) -> bool;
+    fn nv_rs_runtime_begin_teardown(pci: *mut c_void) -> bool;
+    fn nv_rs_runtime_end_teardown(pci: *mut c_void);
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_node_lock();
@@ -7952,19 +7956,106 @@ fn sync_acpi_power_initial(pci: *mut c_void) {
 /// runtime thread parks like nvdriver's GV100 one. When `nv_rs_gpu_owner_runtime_stop` wakes it (S3/s2idle/hibernate
 /// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
 /// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
+#[cfg(test)]
+static TEST_SIMULATE_FRESH_BOOT: AtomicBool = AtomicBool::new(false);
+
 #[inline(never)]
-fn open_vbios(pci: *mut c_void, gpu_id: u32) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
+fn boot_vbios(
+    pci: *mut c_void,
+    gpu_id: u32,
+) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
+    #[cfg(not(test))]
+    {
+        boot(pci, gpu_id)
+    }
+    #[cfg(test)]
+    {
+        if !TEST_SIMULATE_FRESH_BOOT.swap(false, Ordering::Relaxed) {
+            return Err(ENODEV);
+        }
+        // SAFETY: `pci` is a live test-fixture PCI adapter handle.
+        let vbios = unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) };
+        assert!(!vbios.reopened);
+        tests::install_owned_active_slot(gpu_id, pci);
+        Ok(vbios)
+    }
+}
+
+#[inline(never)]
+fn open_vbios(
+    pci: *mut c_void,
+    gpu_id: u32,
+) -> Result<(crate::rmapi_node::Ga10xVbiosFacts, bool), i32> {
     if get(gpu_id).is_none() {
-        return boot(pci, gpu_id);
+        return boot_vbios(pci, gpu_id).map(|vbios| (vbios, true));
     }
     let mut vbios = unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) };
     vbios.reopened = true;
-    Ok(vbios)
+    Ok((vbios, false))
+}
+
+struct TeardownGuard(*mut c_void);
+
+impl Drop for TeardownGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` matches the `pci` handle for which `nv_rs_runtime_begin_teardown`
+        // returned `true`; released strictly after `nv_rs_rmapi_node_unlock()`.
+        unsafe { nv_rs_runtime_end_teardown(self.0) };
+    }
+}
+
+fn teardown_open_session(pci: *mut c_void, gpu_id: u32, pm_lost: bool) -> Result<(), i32> {
+    let _teardown_guard = TeardownGuard(pci);
+    // Revoke dynamic BAR1 VMAs and close admission BEFORE taking `nv_rs_rmapi_node_lock`
+    // (matching `deactivate_runtime` and `rmapi_node.c`'s lock order), then release kernel/user
+    // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
+    // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
+    unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
+    // SAFETY: Acquires `nv_rs_rmapi_node_lock` outside `rm_api` to serialize teardown.
+    unsafe { nv_rs_rmapi_node_lock() };
+    let end_res = if pm_lost {
+        // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
+        // zero MMIO on a lost/AER/bus-master-disabled GPU while still revoking user VMAs,
+        // unmapping kernel `ioremap_wc`, and clearing `node.classes.memory`.
+        mark_suspend_teardown_skipped(gpu_id);
+        // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+        Err(EIO)
+    } else {
+        // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
+        unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
+        end(gpu_id, false)
+    };
+    crate::gsp_route::forget_gpu(gpu_id, None);
+    // SAFETY: Balances `nv_rs_rmapi_node_lock()` above before `_teardown_guard` drops.
+    unsafe { nv_rs_rmapi_node_unlock() };
+    end_res
+}
+
+/// Cleans up a GSP-RM slot handed off by `ga10x::open` when a later step inside
+/// `nv_rs_gpu_first_open` fails before the dedicated runtime owner worker parks.
+pub(crate) fn cleanup_failed_owner_open(pci: *mut c_void) {
+    // SAFETY: `pci` is a live PCI adapter handle held by the failing `nv_rs_gpu_first_open`.
+    if !unsafe { nv_rs_runtime_is_owner_thread(pci) } {
+        return;
+    }
+    // SAFETY: `pci` is a live PCI adapter handle for the duration of `nv_rs_gpu_first_open`.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    if get(gpu_id).is_none() {
+        return;
+    }
+    // SAFETY: `pci` is live; reserves teardown before invoking `teardown_open_session`.
+    if !unsafe { nv_rs_runtime_begin_teardown(pci) } {
+        return;
+    }
+    // SAFETY: `pci` is a live PCI adapter handle for the duration of `nv_rs_gpu_first_open`.
+    let pm_lost = unsafe { crate::ga10x_mem::pci_gone(pci) };
+    let _ = teardown_open_session(pci, gpu_id, pm_lost);
 }
 
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    let vbios = open_vbios(pci, gpu_id)?;
+    let (vbios, booted) = open_vbios(pci, gpu_id)?;
     ga10x_gsp::note(
         pci,
         b"VBIOS facts: version|OEM<<32, power min|default<<32 mW, max mW|ECC gate<<32 (0 none 1 no 2 yes), P0 MCLK kHz|SKU<<32\0",
@@ -7981,9 +8072,21 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         u64::from(vbios.clocks.map_or(0, |c| c.p0_mclk_khz))
             | (u64::from(u32::from_le_bytes(vbios.chip_sku)) << 32),
     );
-    publish_facts(gpu_id, &vbios);
-    sync_acpi_power_initial(pci);
+    // SAFETY: `pci` is a live PCI adapter handle for the duration of `open`.
+    let is_owner = unsafe { nv_rs_runtime_is_owner_thread(pci) };
+    // SAFETY: `pci` is a live PCI adapter handle for the duration of `open`.
+    let has_owner = unsafe { nv_rs_runtime_has_owner_thread(pci) };
+    // SAFETY: `pci` is a live PCI adapter handle for the duration of `open`.
+    let gone = unsafe { crate::ga10x_mem::pci_gone(pci) };
+    // Avoid clobbering active power caps, republishing BAR1 ready, or resetting ACPI `_PSR` sync
+    // state from a racing direct open or a non-owner after the PCI device is gone/revoked.
+    let skip_side_effects = !is_owner && (has_owner || gone);
+    if (booted && !gone) || !skip_side_effects {
+        publish_facts(gpu_id, &vbios);
+        sync_acpi_power_initial(pci);
+    }
     if level >= 9 {
+        // SAFETY: `nv_rs_rm_api_lock` serializes `nv_rs_runtime_park` and balances its parked unlock/relock.
         let park_err = unsafe {
             nv_rs_rm_api_lock();
             let rc = nv_rs_runtime_park(pci);
@@ -7991,30 +8094,19 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
             rc
         };
         // Idempotent if `nv_rs_rmapi_node_gpu_remove` already ended `gpu_id`.
-        // Revoke dynamic BAR1 VMAs and close admission BEFORE taking `nv_rs_rmapi_node_lock`
-        // (matching `deactivate_runtime` and `rmapi_node.c`'s lock order), then release kernel/user
-        // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
         // SAFETY: `pci` is a live PCI adapter handle owned by this runtime-open call.
         let pm_lost = matches!(park_err, EIO | ENODEV)
             || unsafe { crate::ga10x_mem::pci_gone(pci) };
-        // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
-        unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
-        unsafe { nv_rs_rmapi_node_lock() };
-        let end_res = if pm_lost {
-            // Quarantine the slot BEFORE releasing dynamic BAR1 mappings so `unmap` issues
-            // zero MMIO on a lost/AER/bus-master-disabled GPU while still revoking user VMAs,
-            // unmapping kernel `ioremap_wc`, and clearing `node.classes.memory`.
-            mark_suspend_teardown_skipped(gpu_id);
-            // SAFETY: `nv_rs_rmapi_node_lock` is held above and the GPU slot is quarantined.
-            unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            Err(EIO)
-        } else {
-            // SAFETY: `nv_rs_rmapi_node_lock` is held above and GSP-RM is still live prior to `end()`.
-            unsafe { crate::rmapi_node::release_bar1_mappings_locked(gpu_id) };
-            end(gpu_id, false)
-        };
-        crate::gsp_route::forget_gpu(gpu_id, None);
-        unsafe { nv_rs_rmapi_node_unlock() };
+        // SAFETY: `pci` is live; atomically checks for a committed runtime owner and reserves
+        // teardown so no concurrent `nv_rs_gpu_owner_runtime_start` can spawn or publish a worker
+        // until `TeardownGuard` drops after `nv_rs_rmapi_node_unlock()`.
+        if !unsafe { nv_rs_runtime_begin_teardown(pci) } {
+            if park_err < 0 {
+                return Err(park_err);
+            }
+            return if pm_lost { Err(EIO) } else { Ok(()) };
+        }
+        let end_res = teardown_open_session(pci, gpu_id, pm_lost);
         if park_err < 0 {
             return Err(park_err);
         }
@@ -9647,6 +9739,356 @@ mod tests {
         assert_eq!(SLOTS[0].irq_readers.load(Ordering::SeqCst), 0);
         assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
         reset_slots_for_test();
+    }
+
+    struct OpenTestEnv {
+        pci: *mut c_void,
+        reset_slots: bool,
+    }
+
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_gsp_regs_of(pci: *mut c_void);
+        fn fixture_suspend_dma_revoke(revoked: bool);
+        safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+        fn nv_rs_test_runtime_owner_set(is_owner: bool, has_owner: bool);
+        fn nv_rs_test_runtime_owner_detail_set(
+            is_owner: bool,
+            has_starting: bool,
+            has_committed: bool,
+        );
+        fn nv_rs_test_runtime_teardown_counts(
+            depth: *mut u32,
+            begin_calls: *mut u32,
+            end_calls: *mut u32,
+        );
+        fn nv_rs_test_runtime_park_set(enabled: bool, rc: i32);
+        fn nv_rs_test_runtime_park_calls() -> u32;
+        fn nv_rs_test_bar1_static_ready_set(enabled: bool);
+        fn nv_rs_test_bar1_static_ready_calls() -> u32;
+        fn nv_rs_test_acpi_calls_reset();
+        fn nv_rs_test_acpi_sync_calls() -> u32;
+        fn nv_rs_test_acpi_dnotifier_calls() -> u32;
+    }
+
+    impl OpenTestEnv {
+        fn new(
+            gpu_id: u32,
+            is_owner: bool,
+            has_owner: bool,
+            park_rc: i32,
+            dma_revoked: bool,
+            bar1_ready_enabled: bool,
+            reset_slots: bool,
+        ) -> Self {
+            if reset_slots {
+                reset_native_quarantine_for_test();
+                reset_slots_for_test();
+            }
+            // SAFETY: host test fixture creates a standalone fake PCI handle and sets thread-local flags.
+            let pci = unsafe {
+                let pci = fixture_pci_create();
+                assert!(!pci.is_null());
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                nv_rs_test_pci_gpu_id_set(gpu_id);
+                nv_rs_test_runtime_owner_set(is_owner, has_owner);
+                nv_rs_test_runtime_park_set(true, park_rc);
+                nv_rs_test_bar1_static_ready_set(bar1_ready_enabled);
+                nv_rs_test_acpi_calls_reset();
+                fixture_suspend_dma_revoke(dma_revoked);
+                pci
+            };
+            Self { pci, reset_slots }
+        }
+
+        fn park_calls(&self) -> u32 {
+            // SAFETY: reads this thread's test-fixture counter.
+            unsafe { nv_rs_test_runtime_park_calls() }
+        }
+
+        fn assert_side_effects(&self, expected: u32) {
+            // SAFETY: reads this thread's test-fixture counters.
+            let (bar1, sync, dnotifier) = unsafe {
+                (
+                    nv_rs_test_bar1_static_ready_calls(),
+                    nv_rs_test_acpi_sync_calls(),
+                    nv_rs_test_acpi_dnotifier_calls(),
+                )
+            };
+            assert_eq!((bar1, sync, dnotifier), (expected, expected, expected));
+        }
+
+        fn assert_teardown_counts(&self, expected_begin: u32, expected_end: u32) {
+            let (mut depth, mut begin_calls, mut end_calls) = (0u32, 0u32, 0u32);
+            // SAFETY: reads this thread's test-fixture counters into valid stack locals.
+            unsafe {
+                nv_rs_test_runtime_teardown_counts(&mut depth, &mut begin_calls, &mut end_calls);
+            }
+            assert_eq!((depth, begin_calls, end_calls), (0, expected_begin, expected_end));
+        }
+    }
+
+    impl Drop for OpenTestEnv {
+        fn drop(&mut self) {
+            TEST_SIMULATE_FRESH_BOOT.store(false, Ordering::Relaxed);
+            if self.reset_slots {
+                reset_slots_for_test();
+                reset_native_quarantine_for_test();
+            }
+            // SAFETY: restores host test fixture thread-local flags and closes the handle created in `new`.
+            unsafe {
+                fixture_suspend_dma_revoke(false);
+                nv_rs_test_runtime_park_set(false, 0);
+                nv_rs_test_bar1_static_ready_set(false);
+                nv_rs_test_acpi_calls_reset();
+                nv_rs_test_runtime_owner_set(true, false);
+                nv_rs_test_pci_gpu_id_set(u32::MAX);
+                fixture_gsp_regs(false);
+                assert_eq!(fixture_pci_close(self.pci), 0);
+            }
+        }
+    }
+
+    pub(super) fn install_owned_active_slot(gpu_id: u32, pci: *mut c_void) {
+        // SAFETY: zero-initialized `Ga10xGpu`, `Events`, and `Ga10xGsp` are valid test allocations;
+        // `open` -> `end` / `mark_suspend_teardown_skipped` takes ownership via `Heap::from_raw`.
+        let mut device = unsafe { Heap::<Ga10xGpu>::zeroed() }.unwrap();
+        // SAFETY: `Events` is valid all-zero (atomics, null pointers, integer primitives).
+        let ev = unsafe { Heap::<Events>::zeroed() }.unwrap();
+        let ev_raw = ev.into_raw();
+        let gsp = ga10x_gsp::alloc_state().unwrap();
+        let scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
+        assert!(!scratch.is_null());
+        {
+            let gpu = device.get();
+            gpu.gpu_id = gpu_id;
+            gpu.pci = pci;
+            gpu.ev = ev_raw;
+            gpu.gsp = gsp.into_raw();
+            gpu.scratch = scratch;
+        }
+        SLOTS[0].ev.store(ev_raw, Ordering::Relaxed);
+        SLOTS[0].gpu.store(device.into_raw(), Ordering::Relaxed);
+        SLOTS[0].gpu_id.store(gpu_id, Ordering::Relaxed);
+        SLOTS[0].state.store(ACTIVE, Ordering::Release);
+    }
+
+    #[test]
+    fn non_owner_level_9_open_leaves_active_slot_intact() {
+        let gpu_id = 0x0007_0201u32;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(gpu_id, gsp, || {
+                let env = OpenTestEnv::new(gpu_id, false, true, 0, false, false, false);
+                assert_eq!(open(env.pci, 9), Ok(()));
+                assert_eq!(env.park_calls(), 1);
+                env.assert_side_effects(0);
+                env.assert_teardown_counts(0, 0);
+                assert_eq!(SLOTS[0].state.load(Ordering::Acquire), ACTIVE);
+                assert!(!SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+                assert!(!SLOTS[0].dma_leaked.load(Ordering::Acquire));
+            });
+        });
+    }
+
+    #[test]
+    fn non_owner_level_9_open_no_pm_lost_park_err_returns_err_without_teardown() {
+        let gpu_id = 0x0007_0204u32;
+        crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+            with_test_control_gpu(gpu_id, gsp, || {
+                let env = OpenTestEnv::new(gpu_id, false, true, EBUSY, false, false, false);
+                assert_eq!(open(env.pci, 9), Err(EBUSY));
+                assert_eq!(env.park_calls(), 1);
+                env.assert_side_effects(0);
+                env.assert_teardown_counts(0, 0);
+                assert_eq!(SLOTS[0].state.load(Ordering::Acquire), ACTIVE);
+                assert!(!SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+                assert!(!SLOTS[0].dma_leaked.load(Ordering::Acquire));
+                assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
+            });
+        });
+    }
+
+    #[test]
+    fn non_owner_level_9_open_pm_lost_with_owner_returns_err_without_teardown() {
+        let gpu_id = 0x0007_0202u32;
+        for (park_rc, dma_revoked, expected) in [
+            (EIO, false, EIO),
+            (ENODEV, false, ENODEV),
+            (0, true, EIO),
+        ] {
+            crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                with_test_control_gpu(gpu_id, gsp, || {
+                    let env =
+                        OpenTestEnv::new(gpu_id, false, true, park_rc, dma_revoked, false, false);
+                    assert_eq!(open(env.pci, 9), Err(expected));
+                    assert_eq!(env.park_calls(), 1);
+                    env.assert_side_effects(0);
+                    env.assert_teardown_counts(0, 0);
+                    assert_eq!(SLOTS[0].state.load(Ordering::Acquire), ACTIVE);
+                    assert!(!SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+                    assert!(!SLOTS[0].dma_leaked.load(Ordering::Acquire));
+                    assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn non_owner_level_9_open_booted_live_runs_both_side_effects_without_teardown() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_0208u32;
+        let env = OpenTestEnv::new(gpu_id, false, true, 0, false, true, true);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        TEST_SIMULATE_FRESH_BOOT.store(true, Ordering::Relaxed);
+        assert_eq!(open(env.pci, 9), Ok(()));
+        assert_eq!(env.park_calls(), 1);
+        env.assert_side_effects(1);
+        env.assert_teardown_counts(0, 0);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), ACTIVE);
+        assert!(!SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+        assert!(!SLOTS[0].dma_leaked.load(Ordering::Acquire));
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
+        assert_eq!(end(gpu_id, false), Ok(()));
+    }
+
+    #[test]
+    fn non_owner_level_9_open_booted_gone_skips_both_side_effects_without_teardown() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_0209u32;
+        let env = OpenTestEnv::new(gpu_id, false, true, 0, true, false, true);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        TEST_SIMULATE_FRESH_BOOT.store(true, Ordering::Relaxed);
+        assert_eq!(open(env.pci, 9), Err(EIO));
+        assert_eq!(env.park_calls(), 1);
+        env.assert_side_effects(0);
+        env.assert_teardown_counts(0, 0);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), ACTIVE);
+        assert!(!SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+        assert!(!SLOTS[0].dma_leaked.load(Ordering::Acquire));
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
+        mark_suspend_teardown_skipped(gpu_id);
+    }
+
+    #[test]
+    fn non_owner_level_9_open_pm_lost_without_owner_quarantines_slot() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_0205u32;
+        for (park_rc, dma_revoked, expected_side_effects, expected) in [
+            (EIO, false, 1, EIO),
+            (0, true, 0, EIO),
+        ] {
+            let env = OpenTestEnv::new(
+                gpu_id,
+                false,
+                false,
+                park_rc,
+                dma_revoked,
+                expected_side_effects != 0,
+                true,
+            );
+            install_owned_active_slot(gpu_id, env.pci);
+
+            assert_eq!(open(env.pci, 9), Err(expected));
+            assert_eq!(env.park_calls(), 1);
+            env.assert_side_effects(expected_side_effects);
+            env.assert_teardown_counts(1, 1);
+            assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+            assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+            assert!(SLOTS[0].dma_leaked.load(Ordering::Acquire));
+            assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+        }
+    }
+
+    #[test]
+    fn owner_level_9_open_pm_lost_quarantines_slot() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_0206u32;
+        for (park_rc, dma_revoked, expected) in [(EIO, false, EIO), (0, true, EIO)] {
+            let env = OpenTestEnv::new(gpu_id, true, true, park_rc, dma_revoked, true, true);
+            install_owned_active_slot(gpu_id, env.pci);
+
+            assert_eq!(open(env.pci, 9), Err(expected));
+            assert_eq!(env.park_calls(), 1);
+            env.assert_side_effects(1);
+            env.assert_teardown_counts(1, 1);
+            assert_eq!(SLOTS[0].state.load(Ordering::Acquire), QUARANTINED);
+            assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+            assert!(SLOTS[0].dma_leaked.load(Ordering::Acquire));
+            assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_PERMANENT);
+        }
+    }
+
+    #[test]
+    fn owner_level_9_open_tears_down_active_slot_cleanly() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_0203u32;
+        let env = OpenTestEnv::new(gpu_id, true, true, 0, false, true, true);
+        install_owned_active_slot(gpu_id, env.pci);
+
+        assert_eq!(open(env.pci, 9), Ok(()));
+        assert_eq!(env.park_calls(), 1);
+        env.assert_side_effects(1);
+        env.assert_teardown_counts(1, 1);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert!(SLOTS[0].ev.load(Ordering::Acquire).is_null());
+        assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
+    }
+
+    #[test]
+    fn non_owner_diagnostic_level_9_open_without_owner_tears_down_synchronously() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_0207u32;
+        // Uses `env.pci` rather than null because `tests/dma-mock/ffi.c` treats null `pci` as removed (`pci_gone`).
+        // Covers worker-free direct level-9 opens (both diagnostic `bringup=9, runtime_engines=0` and default runtime).
+        let env = OpenTestEnv::new(gpu_id, false, false, 0, false, true, true);
+        install_owned_active_slot(gpu_id, env.pci);
+
+        assert_eq!(open(env.pci, 9), Ok(()));
+        assert_eq!(env.park_calls(), 1);
+        env.assert_side_effects(1);
+        env.assert_teardown_counts(1, 1);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert!(SLOTS[0].ev.load(Ordering::Acquire).is_null());
+        assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
+    }
+
+    #[test]
+    fn non_owner_level_9_open_uncommitted_starting_owner_retains_synchronous_teardown() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_020au32;
+        let env = OpenTestEnv::new(gpu_id, false, false, 0, false, false, true);
+        // SAFETY: updates this thread's test-fixture owner flags (uncommitted starting owner only).
+        unsafe { nv_rs_test_runtime_owner_detail_set(false, true, false) };
+        install_owned_active_slot(gpu_id, env.pci);
+
+        assert_eq!(open(env.pci, 9), Ok(()));
+        assert_eq!(env.park_calls(), 1);
+        env.assert_side_effects(0);
+        env.assert_teardown_counts(1, 1);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert!(SLOTS[0].ev.load(Ordering::Acquire).is_null());
+        assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
+    }
+
+    #[test]
+    fn cleanup_failed_owner_open_tears_down_handed_off_active_slot() {
+        let _guard = test_quarantine_lock();
+        let gpu_id = 0x0007_020bu32;
+        let env = OpenTestEnv::new(gpu_id, true, true, 0, false, true, true);
+        install_owned_active_slot(gpu_id, env.pci);
+
+        cleanup_failed_owner_open(env.pci);
+        env.assert_teardown_counts(1, 1);
+        assert_eq!(SLOTS[0].state.load(Ordering::Acquire), FREE);
+        assert!(SLOTS[0].ev.load(Ordering::Acquire).is_null());
+        assert!(SLOTS[0].gpu.load(Ordering::Acquire).is_null());
+        assert_eq!(quarantine_state(gpu_id), PM_QUARANTINE_NONE);
     }
 
 }

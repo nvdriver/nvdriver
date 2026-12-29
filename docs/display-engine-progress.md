@@ -127,11 +127,25 @@ inflate the load average and an observed `D`-state task is **not** the
 expected owner. It wakes on `runtime_stop_req`, `runtime_gr_reset_state`, or
 `runtime_hshub_pending_seq`; the 1 s timeout is only a liveness re-check.
 
-The teardown hazard is **unresolved**: level 9 (runtime) is also selected for a
-direct `/dev/nvidia-rs-<bdf>` open when no runtime thread exists yet, and
-`ga10x::open` calls `nv_rs_runtime_park(pci)` and then `end(gpu_id)` without
-checking `nv_rs_runtime_is_owner_thread()`. Such an opener can boot GSP-RM,
-find the park returning immediately (its task is not `runtime_task`), and tear
-down the session it just booted, potentially under a concurrently starting
-runtime thread. The owner-thread helper exists but is not yet wired into that
-teardown.
+A direct `/dev/nvidia-rs-<bdf>` open can still enter level 9 (runtime) when no
+runtime thread exists yet (or race a concurrently starting runtime thread).
+`ga10x::open` checks `nv_rs_runtime_is_owner_thread(pci)` and
+`nv_rs_runtime_has_owner_thread(pci)` for reopen side effects (skipping them
+unless it performed the fresh boot on a live device), and after
+`nv_rs_runtime_park` (still called under `nv_rs_rm_api_lock()` to serialize
+against lost-device suspend revocation) acquires an atomic teardown reservation
+via `nv_rs_runtime_begin_teardown(pci)` under `runtime_owner_lock`. Only a
+**committed** runtime worker (`nv_rs_runtime_tasks[i] != NULL`, published after
+`kthread_create` succeeds) suppresses non-owner teardown; while a teardown
+reservation is held, `nv_rs_gpu_owner_runtime_start` rejects starts with
+`-EBUSY` (both before reserving a slot and again before publishing/waking a
+newly created kthread, stopping it cleanly if a reservation raced
+`kthread_create`). When a committed runtime owner exists, a non-owner skips
+level-9 teardown (returning `Err(park_err)`, `Err(EIO)` on `pm_lost`, or
+`Ok(())`). Otherwise `teardown_open_session` runs synchronous teardown (or
+quarantine on `pm_lost`) and releases the reservation via
+`nv_rs_runtime_end_teardown(pci)` after `nv_rs_rmapi_node_unlock()` so closing
+the file never leaves a worker-less GSP-RM session active. If a later step in
+`nv_rs_gpu_first_open` fails before the dedicated runtime owner thread parks,
+`ga10x::cleanup_failed_owner_open` tears down any handed-off active slot through
+the same reservation and teardown helper.

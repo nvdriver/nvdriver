@@ -1518,6 +1518,25 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 static DEFINE_MUTEX(runtime_owner_lock);
 static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
 static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS];
+static struct {
+    struct nv_rs_pci *pci;
+    u32 refs;
+} nv_rs_runtime_teardowns[NV_RS_MAX_RUNTIME_OWNERS];
+static u32 nv_rs_runtime_teardown_overflow;
+
+static bool nv_rs_runtime_teardown_active_locked(struct nv_rs_pci *pci)
+{
+    int i;
+
+    if (nv_rs_runtime_teardown_overflow > 0)
+        return true;
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        if (nv_rs_runtime_teardowns[i].pci == pci &&
+            nv_rs_runtime_teardowns[i].refs > 0)
+            return true;
+    }
+    return false;
+}
 
 bool nv_rs_is_runtime_kthread(void)
 {
@@ -1785,6 +1804,102 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
     }
 }
 
+static bool runtime_owner_match(struct nv_rs_pci *pci, bool require_current)
+{
+    bool matched = false;
+    int i;
+
+    if (!pci)
+        return false;
+    mutex_lock(&runtime_owner_lock);
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        struct nv_rs_gpu_owner *owner = nv_rs_runtime_owners[i];
+        if (!owner || owner->pci != pci)
+            continue;
+        if (require_current) {
+            matched = READ_ONCE(nv_rs_runtime_tasks[i]) == current;
+        } else {
+            matched = READ_ONCE(nv_rs_runtime_tasks[i]) != NULL ||
+                      atomic_read(&owner->runtime_starting) > 0;
+        }
+        if (matched)
+            break;
+    }
+    mutex_unlock(&runtime_owner_lock);
+    return matched;
+}
+
+bool nv_rs_runtime_is_owner_thread(struct nv_rs_pci *pci)
+{
+    return runtime_owner_match(pci, true);
+}
+
+bool nv_rs_runtime_has_owner_thread(struct nv_rs_pci *pci)
+{
+    return runtime_owner_match(pci, false);
+}
+
+bool nv_rs_runtime_begin_teardown(struct nv_rs_pci *pci)
+{
+    bool is_owner = false, has_committed_owner = false;
+    int match_slot = -1, free_slot = -1, i;
+
+    if (!pci)
+        return true;
+    mutex_lock(&runtime_owner_lock);
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        struct nv_rs_gpu_owner *owner = nv_rs_runtime_owners[i];
+        if (nv_rs_runtime_teardowns[i].pci == pci &&
+            nv_rs_runtime_teardowns[i].refs > 0)
+            match_slot = i;
+        else if (free_slot < 0 && nv_rs_runtime_teardowns[i].refs == 0)
+            free_slot = i;
+        if (owner && owner->pci == pci) {
+            struct task_struct *task = READ_ONCE(nv_rs_runtime_tasks[i]);
+            if (task == current)
+                is_owner = true;
+            else if (task != NULL)
+                has_committed_owner = true;
+        }
+    }
+    if (!is_owner && has_committed_owner) {
+        mutex_unlock(&runtime_owner_lock);
+        return false;
+    }
+    if (match_slot >= 0) {
+        nv_rs_runtime_teardowns[match_slot].refs++;
+    } else if (free_slot >= 0) {
+        nv_rs_runtime_teardowns[free_slot].pci = pci;
+        nv_rs_runtime_teardowns[free_slot].refs = 1;
+    } else {
+        nv_rs_runtime_teardown_overflow++;
+    }
+    mutex_unlock(&runtime_owner_lock);
+    return true;
+}
+
+void nv_rs_runtime_end_teardown(struct nv_rs_pci *pci)
+{
+    int i;
+
+    if (!pci)
+        return;
+    mutex_lock(&runtime_owner_lock);
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        if (nv_rs_runtime_teardowns[i].pci == pci &&
+            nv_rs_runtime_teardowns[i].refs > 0) {
+            nv_rs_runtime_teardowns[i].refs--;
+            if (nv_rs_runtime_teardowns[i].refs == 0)
+                nv_rs_runtime_teardowns[i].pci = NULL;
+            mutex_unlock(&runtime_owner_lock);
+            return;
+        }
+    }
+    if (nv_rs_runtime_teardown_overflow > 0)
+        nv_rs_runtime_teardown_overflow--;
+    mutex_unlock(&runtime_owner_lock);
+}
+
 void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -2032,6 +2147,34 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         nv_rs_pci_put(pci);
         return -EBUSY;
     }
+    mutex_lock(&runtime_owner_lock);
+    if (nv_rs_runtime_teardown_active_locked(pci)) {
+        mutex_unlock(&runtime_owner_lock);
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
+    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
+        if (nv_rs_runtime_owners[i] == owner) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !nv_rs_runtime_owners[i])
+            slot = i;
+    }
+    if (slot < 0) {
+        mutex_unlock(&runtime_owner_lock);
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -ENOSPC;
+    }
+    /* Publish the owner slot before raising runtime_starting so
+     * nv_rs_runtime_has_owner_thread() never misses the starting window, and
+     * finish resetting owner fields before releasing runtime_owner_lock so
+     * find_runtime_owner() never observes half-initialized state. */
+    nv_rs_runtime_owners[slot] = owner;
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
     init_completion(&owner->runtime_ready);
@@ -2046,40 +2189,37 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
     owner->runtime_error = 0;
-    mutex_lock(&runtime_owner_lock);
-    for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
-        if (nv_rs_runtime_owners[i] == owner) {
-            slot = i;
-            break;
-        }
-        if (slot < 0 && !nv_rs_runtime_owners[i])
-            slot = i;
-    }
-    if (slot < 0) {
-        mutex_unlock(&runtime_owner_lock);
-        atomic_dec(&owner->runtime_starting);
-        mutex_unlock(&owner->runtime_lock);
-        nv_rs_pci_power_put(pci);
-        nv_rs_pci_put(pci);
-        return -ENOSPC;
-    }
-    nv_rs_runtime_owners[slot] = owner;
     mutex_unlock(&runtime_owner_lock);
     task = kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
     if (IS_ERR(task)) {
-        mutex_lock(&runtime_owner_lock);
-        if (nv_rs_runtime_owners[slot] == owner)
-            nv_rs_runtime_owners[slot] = NULL;
-        mutex_unlock(&runtime_owner_lock);
         err = PTR_ERR(task);
+        mutex_lock(&runtime_owner_lock);
+        if (nv_rs_runtime_owners[slot] == owner) {
+            nv_rs_runtime_owners[slot] = NULL;
+            WRITE_ONCE(nv_rs_runtime_tasks[slot], NULL);
+        }
+        mutex_unlock(&runtime_owner_lock);
         atomic_dec(&owner->runtime_starting);
         mutex_unlock(&owner->runtime_lock);
         nv_rs_pci_power_put(pci);
         nv_rs_pci_put(pci);
         return err;
     }
-    get_task_struct(task);
     mutex_lock(&runtime_owner_lock);
+    if (nv_rs_runtime_teardown_active_locked(pci)) {
+        if (nv_rs_runtime_owners[slot] == owner) {
+            nv_rs_runtime_owners[slot] = NULL;
+            WRITE_ONCE(nv_rs_runtime_tasks[slot], NULL);
+        }
+        mutex_unlock(&runtime_owner_lock);
+        kthread_stop(task);
+        atomic_dec(&owner->runtime_starting);
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EBUSY;
+    }
+    get_task_struct(task);
     WRITE_ONCE(nv_rs_runtime_tasks[slot], task);
     mutex_unlock(&runtime_owner_lock);
     if (nv_rs_pci_is_pm_resuming_current(pci))

@@ -2079,7 +2079,25 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_r
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_scatter, u32, u64, const struct nv_rs_extent *, size_t, int, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_revoke_bar1_cookie, u32, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_dyn_bar1_ready, u32, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_ready, u32, u64)
+static _Thread_local bool fixture_bar1_static_ready_enabled;
+static _Thread_local u32 fixture_bar1_static_ready_calls;
+void nv_rs_test_bar1_static_ready_set(bool enabled)
+{
+    fixture_bar1_static_ready_enabled = enabled;
+    fixture_bar1_static_ready_calls = 0;
+}
+u32 nv_rs_test_bar1_static_ready_calls(void)
+{
+    return fixture_bar1_static_ready_calls;
+}
+void nv_rs_rmapi_bar1_static_ready(u32, u64)
+{
+    if (!fixture_bar1_static_ready_enabled) {
+        fputs("unexpected kernel call: nv_rs_rmapi_bar1_static_ready\n", stderr);
+        abort();
+    }
+    fixture_bar1_static_ready_calls++;
+}
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_bar1_static_clear, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_note_kernel_status, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
@@ -2331,6 +2349,91 @@ void *nv_rs_pci_pdev(void *) { abort(); }
 int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
 u32 nv_rs_rmapi_gpu_dma_bits(u32) { abort(); }
 void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
+static _Thread_local bool fixture_runtime_is_owner = true;
+static _Thread_local bool fixture_runtime_has_starting_owner = false;
+static _Thread_local bool fixture_runtime_has_committed_owner = false;
+static _Thread_local u32 fixture_runtime_teardown_depth;
+static _Thread_local u32 fixture_runtime_begin_teardown_calls;
+static _Thread_local u32 fixture_runtime_end_teardown_calls;
+static _Thread_local bool fixture_runtime_park_enabled;
+static _Thread_local int fixture_runtime_park_rc = 0;
+static _Thread_local u32 fixture_runtime_park_calls;
+static _Thread_local u32 fixture_acpi_sync_calls;
+static _Thread_local u32 fixture_acpi_dnotifier_calls;
+void nv_rs_test_runtime_owner_detail_set(bool is_owner, bool has_starting, bool has_committed)
+{
+    fixture_runtime_is_owner = is_owner;
+    fixture_runtime_has_starting_owner = has_starting;
+    fixture_runtime_has_committed_owner = has_committed;
+    fixture_runtime_teardown_depth = 0;
+    fixture_runtime_begin_teardown_calls = 0;
+    fixture_runtime_end_teardown_calls = 0;
+}
+void nv_rs_test_runtime_owner_set(bool is_owner, bool has_owner)
+{
+    nv_rs_test_runtime_owner_detail_set(is_owner, false, has_owner);
+}
+void nv_rs_test_runtime_teardown_counts(u32 *depth, u32 *begin_calls, u32 *end_calls)
+{
+    if (depth)
+        *depth = fixture_runtime_teardown_depth;
+    if (begin_calls)
+        *begin_calls = fixture_runtime_begin_teardown_calls;
+    if (end_calls)
+        *end_calls = fixture_runtime_end_teardown_calls;
+}
+void nv_rs_test_runtime_park_set(bool enabled, int rc)
+{
+    fixture_runtime_park_enabled = enabled;
+    fixture_runtime_park_rc = rc;
+    fixture_runtime_park_calls = 0;
+}
+u32 nv_rs_test_runtime_park_calls(void)
+{
+    return fixture_runtime_park_calls;
+}
+void nv_rs_test_acpi_calls_reset(void)
+{
+    fixture_acpi_sync_calls = 0;
+    fixture_acpi_dnotifier_calls = 0;
+}
+u32 nv_rs_test_acpi_sync_calls(void)
+{
+    return fixture_acpi_sync_calls;
+}
+u32 nv_rs_test_acpi_dnotifier_calls(void)
+{
+    return fixture_acpi_dnotifier_calls;
+}
+bool nv_rs_runtime_is_owner_thread(void *) { return fixture_runtime_is_owner; }
+bool nv_rs_runtime_has_owner_thread(void *)
+{
+    return fixture_runtime_has_committed_owner || fixture_runtime_has_starting_owner;
+}
+bool nv_rs_runtime_begin_teardown(void *)
+{
+    if (!fixture_runtime_is_owner && fixture_runtime_has_committed_owner)
+        return false;
+    fixture_runtime_teardown_depth++;
+    fixture_runtime_begin_teardown_calls++;
+    return true;
+}
+void nv_rs_runtime_end_teardown(void *)
+{
+    if (fixture_runtime_teardown_depth == 0)
+        abort();
+    fixture_runtime_teardown_depth--;
+    fixture_runtime_end_teardown_calls++;
+}
+int nv_rs_runtime_park(void *)
+{
+    if (!fixture_runtime_park_enabled)
+        abort();
+    fixture_runtime_park_calls++;
+    return fixture_runtime_park_rc;
+}
+void nv_rs_acpi_sync_initial(void *) { fixture_acpi_sync_calls++; }
+void nv_rs_acpi_request_dnotifier(void *) { fixture_acpi_dnotifier_calls++; }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }

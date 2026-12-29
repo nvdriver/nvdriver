@@ -4836,6 +4836,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
             let lease = gpu_registry::acquire(key.read())?;
             open_trace_note(lease.pci_token(), 0x02);
             lease.with_open_power(|| {
+                let res = (|| {
                 open_trace_note(lease.pci_token(), 0x03);
                 // Detect architecture from (PMC_BOOT_0, PMC_BOOT_42):
                 // - Turing / Ampere / Ada / Hopper / Blackwell -> GSP-RM firmware loader & live RPC session.
@@ -4934,6 +4935,12 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     let (runtime, level) = resolve_bringup_mode();
                     run_first_open_stages(&lease, inventory, runtime, level)
                 })?
+                })();
+                #[cfg(not(nv_rs_edu_guest))]
+                if res.is_err() {
+                    crate::ga10x::cleanup_failed_owner_open(lease.pci_token());
+                }
+                res
             })?
         })();
         result.map_or_else(|error| error, |()| 0)

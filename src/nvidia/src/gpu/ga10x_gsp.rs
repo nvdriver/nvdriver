@@ -9826,17 +9826,31 @@ mod tests {
         let hw_live = glue_fn(mem, "pub fn bar1_hw_live(");
         assert_glue_order(hw_live, ["!self.hw_gone()", "pci_gone(self.regs.0)"], 1);
         let open_body = glue_fn(include_str!("../../kernel/ga10x.rs"), "pub(crate) fn open(");
-        let (lost_arm, live_arm) = open_body
+        assert_glue_order(
+            open_body,
+            [
+                "nv_rs_runtime_begin_teardown(pci)",
+                "teardown_open_session(pci, gpu_id, pm_lost)",
+            ],
+            1,
+        );
+        let teardown_body = glue_fn(
+            include_str!("../../kernel/ga10x.rs"),
+            "fn teardown_open_session(",
+        );
+        let (_, end_branch) = teardown_body
+            .split_once("let end_res = if pm_lost {")
+            .expect("ga10x::teardown_open_session must bind end_res on pm_lost");
+        let (lost_arm, live_arm) = end_branch
             .split_once("} else {")
-            .expect("ga10x::open must split pm_lost and live teardown arms");
+            .expect("ga10x::teardown_open_session must split pm_lost and live teardown arms");
         assert_glue_order(
             lost_arm,
             [
-                "if pm_lost {",
                 "mark_suspend_teardown_skipped(gpu_id);",
                 "release_bar1_mappings_locked(gpu_id)",
             ],
-            2,
+            1,
         );
         assert_glue_order(
             live_arm,
