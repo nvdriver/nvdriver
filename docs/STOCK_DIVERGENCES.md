@@ -3460,7 +3460,8 @@ Existing entries keep their original numbers.
   memory descriptor: the copy keeps naming the source client's memory, and depends on it.
 - **nvdriver:** a copy made by `NV_ESC_RM_DUP_OBJECT` or by `NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD` binds, at
   copy time (for an import batch, after the batch), to the memory object its `hMemory` handle names in the copy's own
-  client, or to none. With none, a channel naming the copy as its error notifier gets no notifier.
+  client, or to none. With none, a channel naming the copy as its error notifier gets no notifier, and a display DMA
+  channel naming it as its push buffer is refused with `NV_ERR_INVALID_ARGUMENT`.
 - **Why:** the notifier holds the memory's pages, and only the owning client's dependency walk frees the channels
   that use a memory object. A copy bound to another client's memory would keep its pages after that client frees it.
 - **Stock's likely reason:** guess: stock's resource server tracks dependants across clients, so the source memory's
@@ -3469,7 +3470,24 @@ Existing entries keep their original numbers.
   `VK_ERROR_DEVICE_LOST` missing, or a hang where stock reports a fault), and the copying client has no memory object
   under the source's memory handle.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuClasses::rebind_copied_context_dma`), `src/nvidia/src/rmapi/node.rs`
-  (`dup_object`, `import_slot`, the import batch).
+  (`dup_object`, `import_slot`, the import batch), `src/nvidia/kernel/gsp_route.rs` (`set_disp_channel_pushbuf`).
+- **Status:** open.
+
+### SD-4771: a display channel on an absent window with an unresolvable push buffer gets the push buffer's status
+- **Stock:** `kdispSetPushBufferParamsToPhysical_IMPL` (`src/nvidia/src/kernel/gpu/disp/disp_channel.c:806-825`) asks
+  for the channel number first. For a window or immediate-window instance below 32 that the board does not have,
+  `kdispGetChannelNum_v03_00` (`arch/v03/kern_disp_0300.c:81-113`) gives `NV_ERR_NOT_SUPPORTED`, whatever
+  `hObjectBuffer` names.
+- **nvdriver:** on the GSP route the host does not know the board's window mask and checks the instance against all 32.
+  When the push buffer of such a request cannot be resolved, the host refuses it and GSP-RM is not asked:
+  `NV_ERR_OBJECT_NOT_FOUND` for a handle that names nothing, `NV_ERR_INVALID_OBJECT_HANDLE` for an object that is no
+  context DMA, `NV_ERR_INVALID_ARGUMENT` for a context DMA whose memory is not found. With a context DMA and memory
+  that pass the host's checks the request goes to GSP-RM, which answers for the window.
+- **Why:** the handle has to be resolved on the host before anything is sent, and the host has no window mask there.
+- **Stock's likely reason:** stock's host has the display's static info.
+- **Suspect it when:** a program that probes for windows by allocating channels with a null push buffer handle reads
+  another error than Not Supported for a window the board lacks.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`set_disp_channel_pushbuf`).
 - **Status:** open.
 
 ### SD-273: ThirdPartyP2P registration used to accept overlapping ranges on different handles
