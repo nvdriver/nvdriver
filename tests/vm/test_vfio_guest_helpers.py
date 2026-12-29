@@ -4183,7 +4183,7 @@ class SignalPolicyTests(unittest.TestCase):
                 "time.sleep(60)\n"
             )
             started = []
-            self.addCleanup(lambda: [self._reap(x) for x in started])
+            real_popen, track_popen = self._track_popen()
             real_fdopen = vfio.os.fdopen
             late_writes = []
 
@@ -4194,7 +4194,8 @@ class SignalPolicyTests(unittest.TestCase):
 
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.25), \
                     mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.1), \
-                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
+                    mock.patch.object(vfio.subprocess, "Popen", track_popen), \
+                    mock.patch.object(real_popen, "kill", lambda self_: None), \
                     mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: SpyFile(real_fdopen(fd, *a, **k))):
                 with self.assertRaises(vfio.QemuStillRunning):
                     vfio.run_qemu_streaming(
