@@ -21,11 +21,22 @@ import argparse
 import csv
 import math
 import os
-import statistics
 import sys
 import tempfile
 
 STEADY = 0.005   # readings within 0.5 % of each other count as one clock
+
+
+def positive_midpoint(a, b):
+    # Split only on overflow so tiny inputs retain normal rounding.
+    total = a + b
+    return total / 2 if math.isfinite(total) else a / 2 + b / 2
+
+
+def positive_median(values):
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else positive_midpoint(ordered[mid - 1], ordered[mid])
 
 
 def load(path):
@@ -77,7 +88,7 @@ def load(path):
             raise ValueError(f"{path}: pair {key} has {len(values)} samples, expected {repetitions}")
     if not samples:
         raise ValueError(f"{path} has no sweep rows")
-    medians = {key: statistics.median(values) for key, values in samples.items()}
+    medians = {key: positive_median(values) for key, values in samples.items()}
     spreads = {key: (max(v) - min(v)) / medians[key] for key, v in samples.items()}
     return header, medians, spreads
 
@@ -114,7 +125,7 @@ def within(ratio, pct):
 
 def summary(ratios, tolerances):
     values = sorted(ratios.values())
-    lines = [f"pairs {len(values)}; B/A median {statistics.median(values):.4f}, "
+    lines = [f"pairs {len(values)}; B/A median {positive_median(values):.4f}, "
              f"range {values[0]:.4f} to {values[-1]:.4f}"]
     for pct in tolerances:
         count = sum(within(v, pct) for v in values)
@@ -133,6 +144,8 @@ def main(argv=None):
     parser.add_argument("--expect-within", metavar="PCT:COUNT",
                         help="fail unless at least COUNT pairs are within PCT percent")
     args = parser.parse_args(argv)
+    if args.expect_min_ratio is not None and not math.isfinite(args.expect_min_ratio):
+        parser.error("--expect-min-ratio must be finite")
     try:
         tolerances = [float(t) for t in args.within.split(",")]
         expect_within = None
@@ -160,6 +173,11 @@ def main(argv=None):
         return 2
     keys = sorted(ma)
     ratios = {key: mb[key] / ma[key] for key in keys}
+    for (span, stride), ratio in ratios.items():
+        if not math.isfinite(ratio) or ratio <= 0:
+            print(f"error: B/A ratio out of range at span {size(span)}, stride {size(stride)}",
+                  file=sys.stderr)
+            return 2
 
     for name, header, spreads in (("A", ha, sa), ("B", hb, sb)):
         clock = clocks(header)
@@ -221,7 +239,7 @@ def main(argv=None):
     failed = []
     if args.expect_min_ratio is not None and min(ratios.values()) < args.expect_min_ratio:
         worst = min(keys, key=lambda k: ratios[k])
-        failed.append(f"B/A {ratios[worst]:.4f} at span {size(worst[0])}, stride {size(worst[1])} "
+        failed.append(f"B/A {ratios[worst]} at span {size(worst[0])}, stride {size(worst[1])} "
                       f"is below {args.expect_min_ratio}")
     if expect_within:
         count = sum(within(v, expect_within[0]) for v in ratios.values())
