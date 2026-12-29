@@ -99,7 +99,7 @@ def main() -> int:
     return run_subdevice_probe(index, out, fb_queries, publish=True)
 
 
-def run_subdevice_probe(index, out, query, *, required_version=None, required_bdf=None, publish=False):
+def run_subdevice_probe(index, out, query, *, required_version=None, ctl=None, required_bdf=None, publish=False):
     """Run query(ctl, client, sub, out) with a live client. None as index requires a single GPU.
 
     A version-pinned probe must see that exact version before registration,
@@ -121,7 +121,8 @@ def run_subdevice_probe(index, out, query, *, required_version=None, required_bd
     def allocation_failed(handle, status):
         return status or (required_version is not None and not handle)
 
-    ctl = os.open("/dev/nvidiactl", os.O_RDWR)
+    if ctl is None:
+        ctl = os.open("/dev/nvidiactl", os.O_RDWR)
     dev = None
     client = 0
     try:
