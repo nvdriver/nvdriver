@@ -110,7 +110,9 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
         child.close()
         defer_signals = False
         if pending_signal is not None:
-            _raise_signal(pending_signal)
+            signum = pending_signal
+            pending_signal = None
+            _raise_signal(signum)
         if not _wait_readable(channel, timeout):
             raise subprocess.TimeoutExpired(cmd, timeout)
         with channel.makefile("rb") as stream:
@@ -130,21 +132,25 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
     finally:
         defer_signals = True
         try:
+            try:
+                child.close()
+                channel.close()
+                if proc is not None:
+                    if pending_signal is not None and proc.returncode is None:
+                        _cleanup_process_group(proc, grace)
+                    else:
+                        proc.wait()
+            except BaseException:
+                if proc is not None and proc.returncode is None:
+                    _cleanup_process_group(proc, grace)
+                raise
+        finally:
             for sig, prev in prev_handlers.items():
                 if sig != signal.SIGCHLD:
                     signal.signal(sig, prev)
-            if proc is not None and pending_signal is not None:
-                _raise_signal(pending_signal)
-        except BaseException:
-            if proc is not None and proc.returncode is None:
-                _cleanup_process_group(proc, grace)
-            raise
-        finally:
-            child.close()
-            channel.close()
-            if proc is not None:
-                proc.wait()
             if signal.SIGCHLD in prev_handlers:
                 signal.signal(signal.SIGCHLD, prev_handlers[signal.SIGCHLD])
+        if pending_signal is not None:
+            _raise_signal(pending_signal)
     if returncode != 0:
         raise subprocess.CalledProcessError(returncode, cmd)

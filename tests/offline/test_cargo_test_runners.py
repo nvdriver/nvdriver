@@ -262,6 +262,75 @@ class CargoTestRunnersTest(unittest.TestCase):
             self.assertTrue(_wait_pid_gone(leader_pid), "isolated cargo leader must exit on runner SIGTERM")
             self.assertTrue(_wait_pid_gone(desc_pid), "surviving descendant must be killed on runner SIGTERM")
 
+    def test_signal_during_timeout_cleanup_propagates_cancellation(self):
+        runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            leader_pid_file = tmp_path / "leader.pid"
+            desc_pid_file = tmp_path / "desc.pid"
+            fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
+            original_wait = runner._wait_readable
+            original_killpg = os.killpg
+
+            def wait_then_timeout(channel, _timeout):
+                _wait_pid_file(leader_pid_file)
+                _wait_pid_file(desc_pid_file)
+                return original_wait(channel, 0.05)
+
+            def signal_during_cleanup(group, sig):
+                if sig == signal.SIGTERM:
+                    os.kill(os.getpid(), signal.SIGINT)
+                original_killpg(group, sig)
+
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            with (
+                mock.patch.object(os, "killpg", side_effect=signal_during_cleanup),
+                mock.patch.object(runner, "_wait_readable", side_effect=wait_then_timeout),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.5)
+            self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
+            self.assertTrue(_wait_pid_gone(_wait_pid_file(leader_pid_file)))
+            self.assertTrue(_wait_pid_gone(_wait_pid_file(desc_pid_file)))
+
+    def test_second_signal_during_finally_cleanup_does_not_skip_sigkill(self):
+        runner = _load("_cargo_test_runner", "tools/_cargo_test_runner.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            leader_pid_file = tmp_path / "leader.pid"
+            desc_pid_file = tmp_path / "desc.pid"
+            fake = _write_surviving_descendant_cargo(tmp_path, leader_pid_file, desc_pid_file)
+            original_wait = runner._wait_readable
+            original_killpg = os.killpg
+            sent_second = False
+
+            def cancel_after_result(channel, timeout):
+                pid = _wait_pid_file(leader_pid_file)
+                _wait_pid_file(desc_pid_file)
+                os.kill(pid, signal.SIGTERM)
+                ready = original_wait(channel, timeout)
+                self.assertTrue(ready)
+                os.kill(os.getpid(), signal.SIGINT)
+                return ready
+
+            def interrupt_finally_cleanup(group, sig):
+                nonlocal sent_second
+                if sig == signal.SIGTERM and not sent_second:
+                    sent_second = True
+                    os.kill(os.getpid(), signal.SIGINT)
+                original_killpg(group, sig)
+
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            with (
+                mock.patch.object(os, "killpg", side_effect=interrupt_finally_cleanup),
+                mock.patch.object(runner, "_wait_readable", side_effect=cancel_after_result),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                runner.run_cargo_test(str(fake), tmp_path / "Cargo.toml", timeout=10, grace=0.2)
+            self.assertTrue(sent_second)
+            self.assertEqual(signal.getsignal(signal.SIGINT), prev_sigint)
+            self.assertTrue(_wait_pid_gone(_wait_pid_file(desc_pid_file)))
+
 
 if __name__ == "__main__":
     unittest.main()
