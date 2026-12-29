@@ -2319,6 +2319,10 @@ static void list_splice_init(struct list_head *from, struct list_head *to) {
 static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id) {
     assert(list_empty(list) && gpu_id != 0U);
 }
+static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
+    (void)d; (void)e;
+    abort();
+}
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
     assert(gpu == 0x10U);
@@ -3657,6 +3661,8 @@ struct nv_rs_kms_device {{
     mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head bar1_put_link;
+    bool bar1_quiesced;
     struct list_head vblank_sem_list;
 }};
 
@@ -3740,6 +3746,7 @@ static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
 static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
+static bool kms_bar1_quiesce_active_locked(u32 gpu_id) {{ (void)gpu_id; return false; }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
     if (probe_channels) {{
