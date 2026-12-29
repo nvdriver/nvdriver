@@ -84,6 +84,16 @@ class WipCapNudgeTests(unittest.TestCase):
             author_already_nudged("nvdriver/nvdriver", "alice", gh_fn=lambda _args: empty)
         )
 
+        truncated = json.dumps({"incomplete_results": False, "total_count": 2, "items": [{"number": 99}]})
+        self.assertTrue(
+            author_already_nudged(
+                "nvdriver/nvdriver",
+                "alice",
+                gh_fn=lambda _args: truncated,
+                fetch_comments=lambda _r, _n: [],
+            )
+        )
+
         found = json.dumps({"incomplete_results": False, "items": [{"number": 99}]})
         self.assertFalse(
             author_already_nudged(
