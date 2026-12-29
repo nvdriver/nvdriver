@@ -2453,6 +2453,24 @@ Existing entries keep their original numbers.
   DisplayPort hardware.
 - **nvdriver:** does not send it at probe unless `dp_manual_at_init=1` (default 0). The DSC path still sends it
   when a mode actually needs manual watermarks. Virtual fallback connectors are not probed as sinks.
+  The firmware takeover (`fw_takeover=1`, default, before CA7D) also sends it: after a VBIOS/GOP-lit boot
+  GSP-RM refuses every `DP_CTRL` on the firmware's link in automatic mode (status 0xffff,
+  `err=0x80000000`), observed on GA104 (C67D) with GSP-RM 580.196.07, power-down included.
+  An UHBR-capable device is the exception: manual mode turns UHBR selection off for the whole GPU and
+  nvdriver has no manual UHBR training, so such a device keeps automatic DP and the firmware's link.
+  Only displays whose `OR_GET_INFO` protocol is DP (or unknown) count as DP links: a DP++ port's TMDS display
+  ID is a DP connector too, and stock takes `isDP` from that protocol (`nvRmGetConnectorORInfo`).
+  Before the handover nvdriver asks `DP_GET_CAPS` of the SOR of every such display (the `OR_GET_INFO` index),
+  whatever connector the commit is on; stock asks each connector's own SOR (`queryGPUCapability`,
+  `dp_evoadapter.cpp:269`). One SOR with UHBR makes the device UHBR-capable, and only an answer from all of
+  them without UHBR makes it not. While one has not answered, RM refuses manual mode, or another head drives a
+  DP display under RM's automatic watermarks (the probe-time latch skips manual mode for a busy head too), the
+  firmware's DP links stay pending: each later enabling commit tries again, and a commit of one of those
+  displays fails (`-EIO`) meanwhile. While links wait, mode validation applies the manual rules, so the training
+  that follows the handover cannot refuse a mode the validation accepted. If the UHBR answer is still missing
+  after three enabling commits, the links keep automatic DP, as without the takeover, and dmesg has
+  `GPU UHBR support still unknown`. NvDisplay can route a connector to another SOR later; a SOR that no DP
+  connector reports at that point is not asked.
 - **Why:** the control latches manual DP for the whole GPU and disables RM's automatic UHBR/watermark path.
   Shipping it on by default would change every SST mode, not only the 4K120 failure under investigation.
 - **Stock's likely reason:** DPLib owns link training from the moment the link object exists.
@@ -2460,7 +2478,48 @@ Existing entries keep their original numbers.
   no `DP_SET_MANUAL_DISPLAYPORT` at probe. Set `dp_manual_at_init=1` to send it at probe as stock does. It is still
   skipped, with the warning `skip SET_MANUAL_DISPLAYPORT at probe`, while any head is active or has detach or
   disable cleanup pending, so load the module with that setting rather than changing it on a running desktop.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`, `dp_manual_at_init`).
+  After a firmware-lit boot, a DP display that fails every modeset while dmesg has `firmware links 0x... wait for`
+  is waiting for the handover; `the other DP heads to go idle` names the heads it waits for.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_query_connectors`, `dp_manual_at_init`,
+  `kms_hand_over_firmware_links`, `kms_dp_busy_heads`, `kms_dp_gpu_uhbr`, `kms_dpy_sor`,
+  `kms_dp_manual_rules`).
+- **Status:** open; narrowed for firmware-lit DP links.
+
+### SD-3587: the first modeset releases only the firmware's heads
+- **Stock:** on the first modeset after the Core channel is allocated (`coreInitMethodsPending`),
+  `nvShutDownApiHeads` (`nvkms-modeset.c`, open-gpu-kernel-modules 580.196.07) shuts down every head, not only
+  the ones `GetVbiosHeadAssignmentOneDisp` (`nvkms-rm.c`) reported. A failed `SYSTEM_GET_ACTIVE` for a head is
+  only asserted there; that head is shut down with the rest.
+- **nvdriver:** `kms_release_firmware_heads` detaches only the SORs and windows that the firmware's heads own,
+  and clears only those heads' `DISPLAY_ID0`. The release counts once the Core's armed state (Core channel +
+  0x8000, where stock reads it with `nvDmaLoadPioMethod`) shows none of those SORs or windows, also where no
+  notifier confirms the update (C97D and later); otherwise, after 200 ms, the heads are kept for the next
+  enabling commit. A head whose query failed at capture is asked again on the first
+  enabling commit. If RM still does not answer, the head counts as the firmware's when the Core shows it owning
+  a SOR, and so do the DP displays whose `OR_GET_INFO` index is that SOR (the field stock's
+  `MarkConnectorBootHeadActive` takes the boot display's SOR from); their DP links are handed over like the
+  others (SD-19). DP links still to hand over and sinks the handover could not wake back to D0 stay pending
+  until a later enabling commit succeeds, also across a device close and reopen on the same GPU. A pending sink
+  that `GET_CONNECT_STATE` reports unplugged gets no AUX at a commit, and its link waits; a wake is tried when it
+  is found connected again, before its caps are read, as stock writes D0 on a long pulse
+  (`notifyLongPulseInternal`). If that wake fails, the caps just read may be the sleeping sink's: they are read
+  again once a commit or a later probe wakes it. A link whose sink was unplugged since the capture is powered
+  down without the sink's D3 and wake: the monitor there now may be another one. If the modeset after the
+  release fails, the released displays stay dark until a modeset succeeds, as after stock's
+  `nvShutDownApiHeads`.
+- **Why:** the other heads have no software state yet, and nvdriver has no `InheritPreviousModesetState` path
+  to shut them down through a full modeset.
+- **Stock's likely reason:** its own `XXX TODO` in `nvShutDownApiHeads`: heads lit at boot have no mode timings
+  in NVKMS, so shutting down only some of them programs invalid modes on the others.
+- **Suspect it when:** after a firmware-lit boot a head that was not released still scans out, or window
+  updates wait on a Core update that never comes; dmesg has `firmware head query failed` or
+  `releasing it by its SOR ownership`. A DP display that fails its modesets with `-EIO` and dmesg
+  `refused its wake after the firmware takeover` is a sink still pending its wake. `firmware head release failed
+  rc=-110` on every enabling commit means the armed state never showed the release.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_capture_firmware_heads`,
+  `kms_retry_firmware_head_queries`, `kms_dp_dpys_on_sors`, `kms_release_firmware_heads`,
+  `kms_fw_release_armed`, `kms_hand_over_firmware_links`, `kms_wake_firmware_sinks`,
+  `kms_dp_refresh_sink_caps_gsp`, `kms_dp_retain_masks_locked`).
 - **Status:** open.
 
 ### SD-20: DP_NOTIFY_LT does not bracket training

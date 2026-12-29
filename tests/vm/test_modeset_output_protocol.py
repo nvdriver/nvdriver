@@ -88,6 +88,7 @@ static bool setup_link(u32 port, u64 tmds_hz) {
     bool link_ok = true;
 ''' + commit[start:end] + "return link_ok; }"
         parts = (MOCK, defines, function("static u32 kms_sor_protocol_for_conn("),
+                 function("static bool kms_or_get_info("),
                  function("static u32 kms_query_or_protocol_gsp("), dispatch, CASES)
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
