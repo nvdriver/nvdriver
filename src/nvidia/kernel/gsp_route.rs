@@ -10374,12 +10374,14 @@ enum KcbQueueOutcome {
 struct DeferredKernelCb {
     used: bool,
     gpu: u32,
+    seq: u64,
     cb: crate::ga10x_events::PendingKernelCb,
 }
 
 const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
     used: false,
     gpu: 0,
+    seq: 0,
     cb: crate::ga10x_events::PendingKernelCb {
         gpu: 0,
         client: 0,
@@ -10396,8 +10398,41 @@ const EMPTY_DEFERRED_KCB: DeferredKernelCb = DeferredKernelCb {
 
 static mut DEFERRED_KCBS: [DeferredKernelCb; DEFERRED_KCB_CAP] =
     [EMPTY_DEFERRED_KCB; DEFERRED_KCB_CAP];
+static mut DEFERRED_KCB_SEQ: u64 = 0;
 static mut DEFERRED_KCB_OVERFLOW: crate::kernel_vec::KernelVec<DeferredKernelCb> =
     crate::kernel_vec::KernelVec::new();
+
+#[inline]
+fn next_deferred_kcb_seq_locked(_guard: &FastSemSurfLockGuard) -> u64 {
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing monotonic sequence assignment.
+    let seq = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_SEQ) };
+    *seq = seq.wrapping_add(1);
+    *seq
+}
+
+/// Finds the matching `used` deferred callback with the earliest enqueue `seq` across both
+/// `DEFERRED_KCBS` and `ov` (`(is_overflow, index)`).
+#[inline]
+fn find_oldest_deferred_kcb_locked(
+    _guard: &FastSemSurfLockGuard,
+    ov: &[DeferredKernelCb],
+    mut matches: impl FnMut(&DeferredKernelCb) -> bool,
+) -> Option<(bool, usize)> {
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing reads of `DEFERRED_KCBS`.
+    let buf = unsafe { &*core::ptr::addr_of!(DEFERRED_KCBS) };
+    let mut best: Option<(bool, usize, u64)> = None;
+    for (idx, slot) in buf.iter().enumerate() {
+        if slot.used && matches(slot) && best.is_none_or(|(_, _, s)| slot.seq < s) {
+            best = Some((false, idx, slot.seq));
+        }
+    }
+    for (idx, slot) in ov.iter().enumerate() {
+        if slot.used && matches(slot) && best.is_none_or(|(_, _, s)| slot.seq < s) {
+            best = Some((true, idx, slot.seq));
+        }
+    }
+    best.map(|(is_ov, idx, _)| (is_ov, idx))
+}
 
 #[inline]
 fn same_deferred_kcb(
@@ -10804,7 +10839,7 @@ fn purge_deferred_kcbs_scoped(client: u32, h_event: u32, authorized: Option<&[u3
 }
 
 /// Extracts all deferred kernel callbacks matching `(gpu, client, h_event)` from both the
-/// static buffer and overflow vector (caller holds `nv_rs_rmapi_lock`).
+/// static buffer and overflow vector in enqueue order (caller holds `nv_rs_rmapi_lock`).
 #[inline(never)]
 fn take_deferred_kcb(
     gpu: u32,
@@ -10812,31 +10847,41 @@ fn take_deferred_kcb(
     h_event: u32,
     mut collect: impl FnMut(crate::ga10x_events::PendingKernelCb),
 ) {
-    for idx in 0..DEFERRED_KCB_CAP {
-        let entry = {
-            let _guard = FastSemSurfLockGuard::acquire();
-            // SAFETY: the fast lock protects the indexed static slot.
-            let slot = unsafe { &mut (*core::ptr::addr_of_mut!(DEFERRED_KCBS))[idx] };
-            if !slot.used || slot.gpu != gpu || slot.cb.client != client || slot.cb.h_event != h_event {
-                continue;
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which exclusively serializes `DEFERRED_KCB_OVERFLOW`.
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    let mut ov_removed = false;
+    loop {
+        let next = {
+            let guard = FastSemSurfLockGuard::acquire();
+            let chosen = find_oldest_deferred_kcb_locked(&guard, ov.as_slice(), |slot| {
+                slot.gpu == gpu && slot.cb.client == client && slot.cb.h_event == h_event
+            });
+            match chosen {
+                Some((false, idx)) => {
+                    // SAFETY: `guard` protects `DEFERRED_KCBS` and `idx < DEFERRED_KCB_CAP`.
+                    let slot = unsafe { &mut (*core::ptr::addr_of_mut!(DEFERRED_KCBS))[idx] };
+                    slot.used = false;
+                    Some(slot.cb)
+                }
+                Some((true, idx)) => {
+                    let slot = &mut ov.as_mut_slice()[idx];
+                    slot.used = false;
+                    ov_removed = true;
+                    Some(slot.cb)
+                }
+                None => None,
             }
-            slot.used = false;
-            slot.cb
+        };
+        let Some(entry) = next else {
+            break;
         };
         collect(entry);
     }
-    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which exclusively serializes `DEFERRED_KCB_OVERFLOW`.
-    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
-    ov.retain(|slot| {
-        if slot.used && slot.gpu == gpu && slot.cb.client == client && slot.cb.h_event == h_event {
-            collect(slot.cb);
-            false
-        } else {
-            true
+    if ov_removed {
+        ov.retain(|slot| slot.used);
+        if ov.is_empty() {
+            ov.clear_and_free();
         }
-    });
-    if ov.is_empty() {
-        ov.clear_and_free();
     }
 }
 
@@ -10858,35 +10903,46 @@ fn purge_deferred_kcbs_gpu(gpu: u32) {
     }
 }
 
-/// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring`.
+/// Attempts to flush deferred kernel callbacks for `gpu` into `g.ev.kcb_ring` in enqueue order.
 /// Returns `true` if all deferred callbacks for `gpu` were queued, or `false` if the ring filled.
 pub(crate) fn flush_deferred_kcbs(g: &crate::ga10x::Ga10xGpu, gpu: u32) -> bool {
-    {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively serializing `DEFERRED_KCB_OVERFLOW`.
+    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
+    let mut ring_full = false;
+    let mut ov_removed = false;
+    loop {
         let guard = FastSemSurfLockGuard::acquire();
-        let buf = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCBS) };
-        for slot in buf.iter_mut() {
-            if slot.used && slot.gpu == gpu {
+        let chosen =
+            find_oldest_deferred_kcb_locked(&guard, ov.as_slice(), |slot| slot.gpu == gpu);
+        match chosen {
+            Some((false, idx)) => {
+                // SAFETY: `guard` protects `DEFERRED_KCBS` and `idx < DEFERRED_KCB_CAP`.
+                let slot = unsafe { &mut (*core::ptr::addr_of_mut!(DEFERRED_KCBS))[idx] };
                 if queue_kernel_cb_tracked_locked(&guard, g, gpu, slot.cb) {
                     slot.used = false;
                 } else {
-                    return false;
+                    ring_full = true;
+                    break;
                 }
             }
+            Some((true, idx)) => {
+                let slot = &mut ov.as_mut_slice()[idx];
+                if queue_kernel_cb_tracked_locked(&guard, g, gpu, slot.cb) {
+                    slot.used = false;
+                    ov_removed = true;
+                } else {
+                    ring_full = true;
+                    break;
+                }
+            }
+            None => break,
         }
     }
-    let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
-    let mut ring_full = false;
-    ov.retain(|slot| {
-        if slot.used && slot.gpu == gpu && !ring_full {
-            if queue_kernel_cb_tracked(g, gpu, slot.cb) {
-                return false;
-            }
-            ring_full = true;
+    if ov_removed {
+        ov.retain(|slot| slot.used);
+        if ov.is_empty() {
+            ov.clear_and_free();
         }
-        true
-    });
-    if ov.is_empty() {
-        ov.clear_and_free();
     }
     if !ring_full {
         refresh_awaken_deferred(g.events(), gpu);
@@ -10949,9 +11005,11 @@ fn defer_kcb_inner(
         return KcbQueueOutcome::Full;
     }
     if let Some(idx) = first_free {
+        let seq = next_deferred_kcb_seq_locked(&_guard);
         buf[idx] = DeferredKernelCb {
             used: true,
             gpu,
+            seq,
             cb,
         };
         kcb_track_add_locked(gpu, cb.client, cb.h_event);
@@ -10975,11 +11033,16 @@ fn defer_kcb_or_grow_ev(
         KcbQueueOutcome::Stopped => return false,
         KcbQueueOutcome::Full => {}
     }
+    let seq = {
+        let guard = FastSemSurfLockGuard::acquire();
+        next_deferred_kcb_seq_locked(&guard)
+    };
     let ov = unsafe { &mut *core::ptr::addr_of_mut!(DEFERRED_KCB_OVERFLOW) };
     let pushed = ov
         .push(DeferredKernelCb {
             used: true,
             gpu,
+            seq,
             cb,
         })
         .is_some();
@@ -13886,12 +13949,111 @@ struct PendingDispAwakenFree {
 /// and cleared on refusal or exit in `post(0x29)`.
 static mut PENDING_DISP_AWAKEN_FREE: Option<PendingDispAwakenFree> = None;
 
+const FLUSHED_AWAKEN_FALLBACK_CAP: usize = 64;
+
+#[derive(Clone, Copy)]
+struct FlushedAwakenFallbackSlot {
+    seq: u64,
+    cb: crate::ga10x_events::PendingKernelCb,
+}
+
+static mut FLUSHED_AWAKEN_FALLBACK_POOL: [FlushedAwakenFallbackSlot; FLUSHED_AWAKEN_FALLBACK_CAP] =
+    [FlushedAwakenFallbackSlot {
+        seq: 0,
+        cb: EMPTY_DEFERRED_KCB.cb,
+    }; FLUSHED_AWAKEN_FALLBACK_CAP];
+static mut FLUSHED_AWAKEN_FALLBACK_USED: u64 = 0;
+static mut FLUSHED_AWAKEN_FALLBACK_SEQ: u64 = 0;
+
+/// Reserves a slot in `FLUSHED_AWAKEN_FALLBACK_POOL` under `FastSemSurfLockGuard` so queued
+/// callbacks preserve their full payload (`data`, `status`, `ev_data`, `ev_data_words`) in FIFO
+/// order even when heap allocation for `FlushedAwakenBatch::queued` fails.
+#[inline]
+fn push_flushed_awaken_fallback_locked(
+    _guard: &FastSemSurfLockGuard,
+    batch_mask: &mut u64,
+    cb: crate::ga10x_events::PendingKernelCb,
+) -> bool {
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, exclusively serializing the fallback pool.
+    let used = unsafe { &mut *core::ptr::addr_of_mut!(FLUSHED_AWAKEN_FALLBACK_USED) };
+    let free = !*used;
+    if free == 0 {
+        return false;
+    }
+    let idx = free.trailing_zeros() as usize;
+    *used |= 1u64 << idx;
+    *batch_mask |= 1u64 << idx;
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing sequence + slot write.
+    let seq = unsafe {
+        let s = &mut *core::ptr::addr_of_mut!(FLUSHED_AWAKEN_FALLBACK_SEQ);
+        *s = s.wrapping_add(1);
+        *s
+    };
+    // SAFETY: `idx < FLUSHED_AWAKEN_FALLBACK_CAP` and `_guard` serializes pool writes.
+    unsafe {
+        (*core::ptr::addr_of_mut!(FLUSHED_AWAKEN_FALLBACK_POOL))[idx] =
+            FlushedAwakenFallbackSlot { seq, cb };
+    }
+    true
+}
+
+#[inline]
+fn pop_next_flushed_awaken_fallback(
+    batch_mask: &mut u64,
+) -> Option<crate::ga10x_events::PendingKernelCb> {
+    if *batch_mask == 0 {
+        return None;
+    }
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing the fallback pool.
+    let pool = unsafe { &*core::ptr::addr_of!(FLUSHED_AWAKEN_FALLBACK_POOL) };
+    let mut rem = *batch_mask;
+    let mut best: Option<(usize, u64)> = None;
+    while rem != 0 {
+        let idx = rem.trailing_zeros() as usize;
+        let seq = pool[idx].seq;
+        if best.is_none_or(|(_, s)| seq < s) {
+            best = Some((idx, seq));
+        }
+        rem &= rem - 1;
+    }
+    let (idx, _) = best?;
+    let cb = pool[idx].cb;
+    let bit = 1u64 << idx;
+    *batch_mask &= !bit;
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing the fallback usage bitmask.
+    unsafe {
+        *core::ptr::addr_of_mut!(FLUSHED_AWAKEN_FALLBACK_USED) &= !bit;
+    }
+    Some(cb)
+}
+
+#[inline]
+fn release_flushed_awaken_fallback(batch_mask: &mut u64) {
+    if *batch_mask == 0 {
+        return;
+    }
+    let _guard = FastSemSurfLockGuard::acquire();
+    // SAFETY: `_guard` holds `FAST_SEMSURF_LOCK`, serializing the fallback usage bitmask.
+    unsafe {
+        *core::ptr::addr_of_mut!(FLUSHED_AWAKEN_FALLBACK_USED) &= !*batch_mask;
+    }
+    *batch_mask = 0;
+}
+
 /// Deliver older queued work before the newly observed channel completion.
 pub(crate) struct FlushedAwakenBatch {
     queued: crate::kernel_vec::AutoKernelVec<crate::ga10x_events::PendingKernelCb>,
+    fallback_mask: u64,
     fast: u64,
     fired: bool,
     cb: FlushedDispAwaken,
+}
+
+impl Drop for FlushedAwakenBatch {
+    fn drop(&mut self) {
+        release_flushed_awaken_fallback(&mut self.fallback_mask);
+    }
 }
 
 /// Protected by `nv_rs_rmapi_lock` until `modeset_op_locked` takes the batch.
@@ -13934,8 +14096,8 @@ pub(crate) fn take_flushed_disp_awaken() -> Option<FlushedAwakenBatch> {
 /// Invokes a display AWAKEN kernel callback (`0x78`/`0x7e`) strictly outside all RM locks
 /// and spinlocks.
 #[inline(never)]
-pub(crate) fn invoke_flushed_disp_awaken(batch: FlushedAwakenBatch) {
-    for entry in batch.queued.0.as_slice() {
+pub(crate) fn invoke_flushed_disp_awaken(mut batch: FlushedAwakenBatch) {
+    let invoke_pending = |entry: &crate::ga10x_events::PendingKernelCb| {
         invoke_disp_awaken(FlushedDispAwaken {
             class: entry.class,
             h_event: entry.h_event,
@@ -13946,6 +14108,12 @@ pub(crate) fn invoke_flushed_disp_awaken(batch: FlushedAwakenBatch) {
             data: entry.data,
             status: entry.status,
         });
+    };
+    for entry in batch.queued.0.as_slice() {
+        invoke_pending(entry);
+    }
+    while let Some(entry) = pop_next_flushed_awaken_fallback(&mut batch.fallback_mask) {
+        invoke_pending(&entry);
     }
     for _ in 0..batch.fast {
         invoke_disp_awaken(batch.cb);
@@ -14453,36 +14621,77 @@ fn flush_disp_awaken_on_free(pending: PendingDispAwakenFree) {
         schedule_engine_events_now();
     }
 
-    // 5. Extract any already-queued/deferred callback for `(gpu, client, object)` (Case B) and
-    //    wait for any currently executing `kcb.dispatch()` invocation to finish.
+    // 5. Extract all already-queued/deferred callbacks for `(gpu, client, object)` (Case B)
+    //    in FIFO order under one `lock_kcb()` pass (pre-reserving heap storage outside
+    //    spinlocks and spilling losslessly to the static fallback pool on OOM), then wait
+    //    strictly outside spinlocks for any currently executing `kcb.dispatch()` invocation.
     let mut queued = crate::kernel_vec::AutoKernelVec::new();
-    let mut fallback = 0;
-    let mut collect = |entry| {
-        if queued.0.push(entry).is_none() {
-            // Preserve the completion even if the heap cannot retain its payload.
-            fallback += 1;
+    let mut fallback_mask = 0u64;
+    let mut overflow_fallback = 0u64;
+    let mut oom = false;
+    let ring_count = events.count_kernel_cb(gpu_id, client, object);
+    let mut reserved = if ring_count > 0 {
+        if queued.0.reserve(ring_count) {
+            ring_count
+        } else {
+            oom = true;
+            0
         }
+    } else {
+        0
     };
-    while let Some(entry) = events.take_kernel_cb_and_sync(gpu_id, client, object) {
-        collect(entry);
+    let wait_exec = {
+        let guard = FastSemSurfLockGuard::acquire();
+        events.take_all_kernel_cbs_queued(gpu_id, client, object, |entry| {
+            if !oom && reserved > 0 {
+                reserved -= 1;
+                let _ = queued.0.push(entry);
+            } else {
+                oom = true;
+                if !push_flushed_awaken_fallback_locked(&guard, &mut fallback_mask, entry) {
+                    overflow_fallback += 1;
+                }
+            }
+        })
+    };
+    if wait_exec {
+        events.wait_kernel_cb_exec_scoped(gpu_id, client, object);
     }
-    take_deferred_kcb(gpu_id, client, object, collect);
+    take_deferred_kcb(gpu_id, client, object, |entry| {
+        if !oom && queued.0.push(entry).is_some() {
+            return;
+        }
+        oom = true;
+        let guard = FastSemSurfLockGuard::acquire();
+        if !push_flushed_awaken_fallback_locked(&guard, &mut fallback_mask, entry) {
+            overflow_fallback += 1;
+        }
+    });
     // SAFETY: the node lock protects the overflow vector during retirement.
     let overflow = unsafe { &*core::ptr::addr_of!(DEFERRED_KCB_OVERFLOW) };
     if !overflow.as_slice().iter().any(|slot| slot.used && slot.gpu == gpu_id) {
         refresh_awaken_deferred(events, gpu_id);
     }
 
-    if (fired || fast != 0 || fallback != 0 || !queued.0.is_empty()) && !events.kcb_is_stopped() {
+    if (fired
+        || fast != 0
+        || overflow_fallback != 0
+        || fallback_mask != 0
+        || !queued.0.is_empty())
+        && !events.kcb_is_stopped()
+    {
         // SAFETY: Caller holds `nv_rs_rmapi_lock`, exclusively guarding `PENDING_FLUSHED_AWAKEN`.
         unsafe {
             *core::ptr::addr_of_mut!(PENDING_FLUSHED_AWAKEN) = Some(FlushedAwakenBatch {
                 queued,
-                fast: fast + fallback,
+                fallback_mask,
+                fast: fast + overflow_fallback,
                 fired,
                 cb,
             });
         }
+    } else {
+        release_flushed_awaken_fallback(&mut fallback_mask);
     }
 }
 
@@ -33154,7 +33363,7 @@ mod tests {
                 assert_eq!(ctx_core_b.uaf_hits.load(Ordering::Acquire), 0);
                 assert_eq!(ctx_sub.count.load(Ordering::Acquire), 0);
                 assert_eq!(ctx_sub.uaf_hits.load(Ordering::Acquire), 0);
-                assert_eq!(ctx_h1_b.count.load(Ordering::Acquire), 2);
+                assert_eq!(ctx_h1_b.count.load(Ordering::Acquire), 1);
                 assert_eq!(ctx_h1_b.last_event.load(Ordering::Acquire), ev_h1_b);
 
                 assert_eq!(free_kernel_like_modeset(client, h_win1, ev_h1_b), 0);
@@ -33775,5 +33984,173 @@ mod tests {
                 drop_client(gpu, client);
             });
         });
+    }
+
+    #[test]
+    fn deferred_kcb_drains_in_enqueue_order_after_lower_slot_reuse() {
+        let _serial = FastSemSurfTestGuard::acquire();
+        let gpu = 0x5150;
+        purge_deferred_kcbs_gpu(gpu);
+        let mk = |h: u32, data: u32| crate::ga10x_events::PendingKernelCb {
+            gpu,
+            client: 0xc100,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            h_event: h,
+            data,
+            status: 0,
+            callback_fn: 0x1000,
+            callback_arg: 0x2000,
+            ev_data: [data, data + 1],
+            ev_data_words: 2,
+        };
+
+        // Fill slot 0 with a decoy listener, slot 1 with older entry `data=1`, then remove the
+        // decoy so newer entry `data=2` reuses slot 0 (lower array index than `data=1`).
+        assert!(defer_kcb_or_grow(gpu, mk(0xe900, 99)));
+        assert!(defer_kcb_or_grow(gpu, mk(0xe901, 1)));
+        take_deferred_kcb(gpu, 0xc100, 0xe900, |_| {});
+        assert!(defer_kcb_or_grow(gpu, mk(0xe901, 2)));
+
+        let mut taken = std::vec::Vec::new();
+        take_deferred_kcb(gpu, 0xc100, 0xe901, |cb| taken.push(cb.data));
+        assert_eq!(
+            taken,
+            std::vec![1, 2],
+            "take_deferred_kcb must preserve enqueue order after lower-index slot reuse"
+        );
+
+        // Verify `flush_deferred_kcbs` also preserves enqueue order after lower-index slot reuse.
+        assert!(defer_kcb_or_grow(gpu, mk(0xe900, 99)));
+        assert!(defer_kcb_or_grow(gpu, mk(0xe902, 10)));
+        take_deferred_kcb(gpu, 0xc100, 0xe900, |_| {});
+        assert!(defer_kcb_or_grow(gpu, mk(0xe902, 20)));
+
+        let replies: [(u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).unwrap();
+                assert!(flush_deferred_kcbs(g, gpu));
+                let mut flushed = std::vec::Vec::new();
+                g.events()
+                    .take_all_kernel_cbs_queued(gpu, 0xc100, 0xe902, |cb| flushed.push(cb.data));
+                assert_eq!(
+                    flushed,
+                    std::vec![10, 20],
+                    "flush_deferred_kcbs must preserve enqueue order after lower-index slot reuse"
+                );
+            });
+        });
+
+        purge_deferred_kcbs_gpu(gpu);
+        kcb_track_remove_all_gpu(gpu);
+    }
+
+    #[test]
+    fn flushed_awaken_preserves_queued_payloads_and_order_under_oom() {
+        use core::sync::atomic::Ordering;
+        use nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX;
+
+        static PAYLOADS: std::sync::Mutex<std::vec::Vec<(u32, u32, [u32; 2], u8)>> =
+            std::sync::Mutex::new(std::vec::Vec::new());
+
+        extern "C" fn record_payload(
+            _arg: *mut core::ffi::c_void,
+            ev: *mut core::ffi::c_void,
+            _h_event: u32,
+            data: u32,
+            status: u32,
+        ) {
+            let (words, ev_words) = if ev.is_null() {
+                ([0u32, 0u32], 0u8)
+            } else {
+                // SAFETY: `invoke_kernel_cb_args` passes a valid 4-u32 stack buffer when non-null.
+                let s = unsafe { core::slice::from_raw_parts(ev.cast::<u32>(), 2) };
+                ([s[0], s[1]], 2u8)
+            };
+            PAYLOADS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((data, status, words, ev_words));
+        }
+
+        let _serial = FastSemSurfTestGuard::acquire();
+        PAYLOADS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let gpu = 0x5151;
+        let client = 0xc151;
+        let object = 0xe151;
+        purge_deferred_kcbs_gpu(gpu);
+        clear_flushed_disp_awaken();
+
+        let replies: [(u32, &[u8]); 0] = [];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).unwrap();
+                let mk = |data: u32, status: u32, w0: u32, w1: u32| {
+                    crate::ga10x_events::PendingKernelCb {
+                        gpu,
+                        client,
+                        class: CLASS_KERNEL_CALLBACK_EX,
+                        h_event: object,
+                        data,
+                        status,
+                        callback_fn: record_payload as *const () as usize as u64,
+                        callback_arg: 0,
+                        ev_data: [w0, w1],
+                        ev_data_words: 2,
+                    }
+                };
+                // Queue two entries in `kcb` ring and one in `DEFERRED_KCBS`.
+                assert!(g.events().queue_kernel_cb(mk(7, 9, 11, 12)));
+                assert!(g.events().queue_kernel_cb(mk(8, 10, 13, 14)));
+                assert!(defer_kcb_or_grow_ev(
+                    gpu,
+                    Some(g.events()),
+                    mk(15, 16, 17, 18),
+                ));
+
+                // Force heap allocation failure for `FlushedAwakenBatch::queued` during RM_FREE flush.
+                let batch = {
+                    let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                    flush_disp_awaken_on_free(PendingDispAwakenFree {
+                        gpu_id: gpu,
+                        client,
+                        object,
+                        is_core: false,
+                        src_inst: 0,
+                        other_listener: false,
+                        cb: FlushedDispAwaken {
+                            class: CLASS_KERNEL_CALLBACK_EX,
+                            h_event: object,
+                            callback_fn: record_payload as *const () as usize as u64,
+                            callback_arg: 0,
+                            ..FlushedDispAwaken::default()
+                        },
+                    });
+                    take_flushed_disp_awaken().expect("OOM flush must still stage queued batch")
+                };
+                assert!(batch.queued.0.is_empty());
+                assert_ne!(batch.fallback_mask, 0);
+                invoke_flushed_disp_awaken(batch);
+
+                let got = PAYLOADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                assert_eq!(
+                    got,
+                    std::vec![
+                        (7, 9, [11, 12], 2),
+                        (8, 10, [13, 14], 2),
+                        (15, 16, [17, 18], 2),
+                    ],
+                    "OOM flush must preserve exact queued payloads and FIFO order"
+                );
+                // SAFETY: serialized test verifies zero leaked fallback pool slots.
+                let leaked_mask = unsafe { *core::ptr::addr_of!(FLUSHED_AWAKEN_FALLBACK_USED) };
+                assert_eq!(leaked_mask, 0);
+                assert_eq!(g.events().count_kernel_cb(gpu, client, object), 0);
+                assert!(!g.events().awaken_deferred.load(Ordering::Acquire));
+            });
+        });
+
+        purge_deferred_kcbs_gpu(gpu);
+        kcb_track_remove_all_gpu(gpu);
     }
 }

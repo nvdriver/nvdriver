@@ -1308,6 +1308,7 @@ impl<const N: usize> KcbQueue<N> {
     /// Extracts the oldest queued callback for `(gpu, client, h_event)` (zeroing its ring slot so
     /// [`Self::dispatch`] will not also invoke it) and waits until any currently executing
     /// matching callback returns.
+    #[allow(dead_code)]
     #[inline(never)]
     pub(crate) fn take_and_sync(
         &self,
@@ -1319,6 +1320,100 @@ impl<const N: usize> KcbQueue<N> {
             return None;
         }
         self.remove_and_sync_scoped(client, h_event, Some(&[gpu]), true)
+    }
+
+    /// Counts queued non-zero callbacks matching `(gpu, client, h_event)` so callers can
+    /// pre-reserve batch storage strictly outside `lock_kcb()`.
+    #[inline(never)]
+    pub(crate) fn count_matching(&self, gpu: u32, client: u32, h_event: u32) -> usize {
+        if h_event == 0 {
+            return 0;
+        }
+        let guard = self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        let mut count = 0usize;
+        while idx != tail {
+            // SAFETY: `guard` holds the KCB lock, serializing access to `self.ring`.
+            let entry = unsafe { &*self.ring[(idx as usize) % N].get() };
+            if entry.gpu == gpu
+                && entry.client == client
+                && entry.h_event == h_event
+                && entry.callback_fn != 0
+            {
+                count += 1;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        drop(guard);
+        count
+    }
+
+    /// Extracts and zeroes ALL queued callbacks matching `(gpu, client, h_event)` in FIFO ring
+    /// order under a single `lock_kcb()` hold so concurrent [`Self::dispatch`] cannot overtake an
+    /// extracted entry with a later entry for the same listener. Returns `true` if a matching
+    /// callback is currently executing on another thread; caller must then call
+    /// [`Self::wait_executing_scoped`] strictly outside all spinlocks.
+    ///
+    /// `collect` runs under `lock_kcb()` and MUST NOT sleep, allocate, or acquire outer locks.
+    #[inline(never)]
+    pub(crate) fn take_all_queued(
+        &self,
+        gpu: u32,
+        client: u32,
+        h_event: u32,
+        mut collect: impl FnMut(PendingKernelCb),
+    ) -> bool {
+        if h_event == 0 {
+            return false;
+        }
+        let guard = self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        while idx != tail {
+            // SAFETY: `guard` holds the KCB lock, serializing exclusive access to `self.ring`.
+            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
+            if entry.gpu == gpu
+                && entry.client == client
+                && entry.h_event == h_event
+                && entry.callback_fn != 0
+            {
+                let cb = *entry;
+                entry.callback_fn = 0;
+                collect(cb);
+            }
+            idx = idx.wrapping_add(1);
+        }
+        let wait = self.executing_elsewhere(client, h_event, |g| g == gpu);
+        drop(guard);
+        wait
+    }
+
+    /// Waits strictly outside spinlocks until any callback for `(gpu, client, h_event)`
+    /// executing on another thread returns.
+    #[inline(never)]
+    pub(crate) fn wait_executing_scoped(&self, gpu: u32, client: u32, h_event: u32) {
+        self.wait_executing_matching(client, h_event, |g| g == gpu);
+    }
+
+    fn wait_executing_matching(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) {
+        let mut spins = 0u32;
+        loop {
+            let guard = self.lock_kcb();
+            let wait = self.executing_elsewhere(client, h_event, &gpu_matches);
+            drop(guard);
+            if !wait {
+                return;
+            }
+            spin_then_sleep_pause(&mut spins);
+        }
     }
 
     #[inline(never)]
@@ -1357,14 +1452,10 @@ impl<const N: usize> KcbQueue<N> {
             }
             idx = idx.wrapping_add(1);
         }
-        let mut wait = self.executing_elsewhere(client, h_event, gpu_matches);
+        let wait = self.executing_elsewhere(client, h_event, gpu_matches);
         drop(guard);
-        let mut spins = 0u32;
-        while wait {
-            spin_then_sleep_pause(&mut spins);
-            let guard = self.lock_kcb();
-            wait = self.executing_elsewhere(client, h_event, gpu_matches);
-            drop(guard);
+        if wait {
+            self.wait_executing_matching(client, h_event, gpu_matches);
         }
         taken
     }
@@ -1571,6 +1662,7 @@ impl Events {
 
     /// Extracts the oldest queued `0x78`/`0x7e` callback for `(gpu, client, h_event)` and waits for any
     /// currently executing invocation to return.
+    #[allow(dead_code)]
     pub(crate) fn take_kernel_cb_and_sync(
         &self,
         gpu: u32,
@@ -1578,6 +1670,30 @@ impl Events {
         h_event: u32,
     ) -> Option<PendingKernelCb> {
         self.kcb.take_and_sync(gpu, client, h_event)
+    }
+
+    /// Counts queued `0x78`/`0x7e` callbacks matching `(gpu, client, h_event)`.
+    pub(crate) fn count_kernel_cb(&self, gpu: u32, client: u32, h_event: u32) -> usize {
+        self.kcb.count_matching(gpu, client, h_event)
+    }
+
+    /// Atomically extracts and zeroes all queued `0x78`/`0x7e` callbacks for
+    /// `(gpu, client, h_event)` in FIFO ring order under a single `lock_kcb()` hold.
+    /// Returns `true` if a matching callback is currently executing on another thread.
+    pub(crate) fn take_all_kernel_cbs_queued(
+        &self,
+        gpu: u32,
+        client: u32,
+        h_event: u32,
+        collect: impl FnMut(PendingKernelCb),
+    ) -> bool {
+        self.kcb.take_all_queued(gpu, client, h_event, collect)
+    }
+
+    /// Waits strictly outside spinlocks until any executing callback for
+    /// `(gpu, client, h_event)` on another thread finishes.
+    pub(crate) fn wait_kernel_cb_exec_scoped(&self, gpu: u32, client: u32, h_event: u32) {
+        self.kcb.wait_executing_scoped(gpu, client, h_event);
     }
 
     /// Reserve the same consumer as ring dispatch. The caller holds the fast lock
@@ -4816,6 +4932,49 @@ mod tests {
         assert!(taken_while_exec.is_none());
         disp_thread.join().unwrap();
         assert_eq!(CALLS.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn kcb_take_all_queued_extracts_all_matching_entries_in_one_pass_in_order() {
+        static OTHER_CALLS: AtomicU32 = AtomicU32::new(0);
+        extern "C" fn count_other(
+            _arg: *mut c_void,
+            _ev: *mut c_void,
+            _h_event: u32,
+            _data: u32,
+            _status: u32,
+        ) {
+            OTHER_CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+        OTHER_CALLS.store(0, Ordering::Release);
+        let q = KcbQueue::<8>::new();
+        let mk = |h: u32, data: u32| PendingKernelCb {
+            gpu: 0x42,
+            client: 0xc1d0,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX,
+            h_event: h,
+            data,
+            status: data + 10,
+            callback_fn: count_other as *const () as usize as u64,
+            callback_arg: u64::from(h),
+            ev_data: [data, data + 1],
+            ev_data_words: 2,
+        };
+        assert!(q.queue(mk(0xe001, 1)));
+        assert!(q.queue(mk(0xe002, 99)));
+        assert!(q.queue(mk(0xe001, 2)));
+        assert!(q.queue(mk(0xe001, 3)));
+        assert_eq!(q.count_matching(0x42, 0xc1d0, 0xe001), 3);
+
+        let mut got = std::vec::Vec::new();
+        let wait = q.take_all_queued(0x42, 0xc1d0, 0xe001, |cb| got.push(cb.data));
+        assert!(!wait);
+        assert_eq!(got, std::vec![1, 2, 3]);
+        assert_eq!(q.count_matching(0x42, 0xc1d0, 0xe001), 0);
+
+        // Dispatching afterwards invokes only the unrelated 0xe002 entry, never 0xe001.
+        q.dispatch();
+        assert_eq!(OTHER_CALLS.load(Ordering::Acquire), 1);
     }
 }
 
