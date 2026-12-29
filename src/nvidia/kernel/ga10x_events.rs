@@ -62,6 +62,8 @@ unsafe extern "C" {
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close_lost(irq: *mut c_void) -> i32;
     fn nv_rs_irq_mode(irq: *const c_void) -> u32;
+    fn nv_rs_irq_top_lock(irq: *mut c_void) -> usize;
+    fn nv_rs_irq_top_unlock(irq: *mut c_void, flags: usize);
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_disp_irq_lock(pci: *mut c_void) -> usize;
@@ -83,6 +85,35 @@ fn current_thread_token() -> u64 {
     // SAFETY: `nv_rs_current_thread_token` is provided by `thread_adapter.c` (and the
     // kernel-unit C shim) and only reads the calling thread's identity pointer (`current`).
     unsafe { nv_rs_current_thread_token() }
+}
+
+struct TopLockGuard {
+    irq: *mut c_void,
+    flags: usize,
+}
+
+impl TopLockGuard {
+    #[inline]
+    fn acquire(irq: *mut c_void) -> Self {
+        if irq.is_null() {
+            return Self { irq, flags: 0 };
+        }
+        // SAFETY: `irq` is the live `nv_rs_irq` owner held across `ops.unmask` under
+        // `owner->transition`; `owner->top_lock` is acquired strictly before `DispIrqGuard`
+        // (matching `nv_rs_irq_top -> ack_disp`).
+        let flags = unsafe { nv_rs_irq_top_lock(irq) };
+        Self { irq, flags }
+    }
+}
+
+impl Drop for TopLockGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.irq.is_null() {
+            // SAFETY: Matches `nv_rs_irq_top_lock(self.irq)` in `acquire`.
+            unsafe { nv_rs_irq_top_unlock(self.irq, self.flags) };
+        }
+    }
 }
 
 struct DispIrqGuard {
@@ -1758,6 +1789,10 @@ fn restore_enable(
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
     // SAFETY: The IRQ owner keeps the registered Events allocation live throughout this callback.
     let e = unsafe { &*ctx.cast::<Events>() };
+    // Serialize leaf/TOP_EN restore + readback verification with `ga10x_top` (which toggles
+    // `TOP_EN_CLEAR`/`TOP_EN_SET` under `owner->top_lock` on non-single-MSI policies).
+    // Acquire `owner->top_lock` BEFORE `DispIrqGuard`, matching `nv_rs_irq_top -> ack_disp`.
+    let _top_guard = TopLockGuard::acquire(e.irq.load(Ordering::Acquire));
     let _disp_guard = DispIrqGuard::acquire(e.pci);
     let write = |reg, val| wr_rc(e.pci, reg, val);
     let read = |reg| rd_checked(e.pci, reg);
@@ -2045,13 +2080,15 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
     e.kcb.stop_begin();
     e.pending.store(0, Ordering::Release);
     let mut closed = true;
-    let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    // Keep `e.irq` populated while `nv_rs_irq_close*` runs so an `irq_quiesce` rollback
+    // calling `ga10x_unmask` can still acquire `owner->top_lock`; clear once closed.
+    let irq = e.irq.load(Ordering::Acquire);
     if !irq.is_null() {
         let close_rc = close_irq_with_fallback(
             hardware_live,
             || {
-                // SAFETY: `irq` was atomically taken from `e.irq` (non-null, exclusively owned
-                // by this `stop()` call) and `g` (owning `g.events()`) remains alive until teardown.
+                // SAFETY: `irq` is exclusively owned by `&mut Ga10xGpu` during `stop()` and
+                // `g` (owning `g.events()`) remains alive until teardown completes.
                 unsafe { nv_rs_irq_close(irq) }
             },
             || rd_checked(g.pci, 0) == Err(ENODEV),
@@ -2065,7 +2102,6 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
         if close_rc != 0 {
             // Preserve the handle so a subsequent stop/teardown can retry instead of leaking
             // a registered IRQ owner; caller must retire `Ga10xGpu` while `closed == false`.
-            e.irq.store(irq, Ordering::Release);
             closed = false;
             ga10x_gsp::note(
                 g.pci,
@@ -2076,6 +2112,7 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) -> bool {
                 0,
             );
         } else {
+            e.irq.store(core::ptr::null_mut(), Ordering::Release);
             ga10x_gsp::note(
                 g.pci,
                 b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
@@ -2716,11 +2753,11 @@ pub(crate) fn setup_and_arm_gsp(
             let e = unsafe { &*ptr };
             e.on.store(false, Ordering::Release);
             e.pending.store(0, Ordering::Release);
-            let old = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+            let old = e.irq.load(Ordering::Acquire);
             if !old.is_null() && unsafe { nv_rs_irq_close(old) } != 0 {
-                e.irq.store(old, Ordering::Release);
                 false
             } else {
+                e.irq.store(core::ptr::null_mut(), Ordering::Release);
                 true
             }
         };
@@ -2780,11 +2817,10 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
         e.on.store(false, Ordering::Release);
         e.pending.store(0, Ordering::Release);
         let mut closed = true;
-        let irq = e.irq.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        let irq = e.irq.load(Ordering::Acquire);
         if !irq.is_null() {
             let close_rc = unsafe { nv_rs_irq_close(irq) };
             if close_rc != 0 {
-                e.irq.store(irq, Ordering::Release);
                 closed = false;
                 if !e.pci.is_null() {
                     ga10x_gsp::note(
@@ -2796,15 +2832,18 @@ pub(crate) fn stop_gsp_slot(slot_idx: usize) {
                         0,
                     );
                 }
-            } else if !e.pci.is_null() {
-                ga10x_gsp::note(
-                    e.pci,
-                    b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
-                    e.irqs.load(Ordering::Relaxed),
-                    e.seen[0].load(Ordering::Relaxed),
-                    e.posts.load(Ordering::Relaxed),
-                    e.busy.load(Ordering::Relaxed),
-                );
+            } else {
+                e.irq.store(core::ptr::null_mut(), Ordering::Release);
+                if !e.pci.is_null() {
+                    ga10x_gsp::note(
+                        e.pci,
+                        b"events: stopped (interrupts, GR0 seen, posts, busy retries)\0",
+                        e.irqs.load(Ordering::Relaxed),
+                        e.seen[0].load(Ordering::Relaxed),
+                        e.posts.load(Ordering::Relaxed),
+                        e.busy.load(Ordering::Relaxed),
+                    );
+                }
             }
         }
         closed
@@ -4623,6 +4662,86 @@ mod tests {
         );
         assert_eq!(rc, 0);
         assert!(lost_called);
+    }
+
+    #[test]
+    fn ga10x_unmask_serializes_with_top_lock_before_disp_lock() {
+        unsafe extern "C" {
+            fn fixture_pci_create() -> *mut c_void;
+            fn fixture_pci_close(pci: *mut c_void) -> i32;
+            fn fixture_gsp_regs(on: bool);
+            fn fixture_gsp_regs_of(pci: *mut c_void);
+        }
+        struct FixtureGuard(*mut c_void);
+        impl Drop for FixtureGuard {
+            fn drop(&mut self) {
+                // SAFETY: balances `fixture_gsp_regs(true)` and `fixture_pci_create()`.
+                unsafe {
+                    fixture_gsp_regs(false);
+                    assert_eq!(fixture_pci_close(self.0), 0);
+                }
+            }
+        }
+        let fake_irq = 0x2000usize as *mut c_void;
+        // SAFETY: allocates a real host-unit PCI fixture handle and enables fake BAR0 regs.
+        let fake_pci = unsafe {
+            let pci = fixture_pci_create();
+            assert!(!pci.is_null());
+            fixture_gsp_regs(true);
+            fixture_gsp_regs_of(pci);
+            pci
+        };
+        let _fixture = FixtureGuard(fake_pci);
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: local test `Events` instance, exclusively initialized before spawning.
+        let ev_ptr = cell.get();
+        unsafe {
+            let e = &mut *ev_ptr;
+            e.pci = fake_pci;
+            e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+            e.leaf[0] = 1;
+            e.nleaf = 1;
+            e.top = 1 << (1 / 2);
+            e.irq.store(fake_irq, Ordering::Release);
+        }
+        // Simulate an in-flight `nv_rs_irq_top` holding `owner->top_lock` while TOP_EN is
+        // transiently cleared (the non-single-MSI `TOP_EN_CLEAR -> TOP_EN_SET` window).
+        wr(fake_pci, INTR + 0x1608, 0);
+        wr(fake_pci, INTR + 0x1204, 0);
+
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let started_bg = std::sync::Arc::clone(&started);
+        let done_bg = std::sync::Arc::clone(&done);
+        let ev_addr = ev_ptr as usize;
+
+        let top_guard = TopLockGuard::acquire(fake_irq);
+        let disp_guard = DispIrqGuard::acquire(fake_pci);
+        let handle = std::thread::spawn(move || {
+            started_bg.store(true, Ordering::Release);
+            // SAFETY: `ev_addr` points to the stack-pinned `Events` kept alive until `join()`.
+            let rc = unsafe { ga10x_unmask(ev_addr as *mut c_void) };
+            done_bg.store(true, Ordering::Release);
+            rc
+        });
+
+        while !started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Drop `DispIrqGuard` while still holding `TopLockGuard`: `ga10x_unmask` must still
+        // block on `owner->top_lock` before touching MMIO or `DispIrqGuard`.
+        drop(disp_guard);
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(!done.load(Ordering::Acquire));
+        assert_eq!(rd(fake_pci, INTR + 0x1608), 0);
+
+        // Release `owner->top_lock` (top half finished); `ga10x_unmask` must now complete cleanly.
+        drop(top_guard);
+        let rc = handle.join().expect("ga10x_unmask thread panicked");
+        assert_eq!(rc, 0);
+        assert!(done.load(Ordering::Acquire));
+        assert_eq!(rd(fake_pci, INTR + 0x1608) & 1, 1);
+        assert_eq!(rd(fake_pci, INTR + 0x1204) & (1 << 3), 1 << 3);
     }
 }
 

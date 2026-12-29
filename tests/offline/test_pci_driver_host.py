@@ -910,9 +910,12 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_gate_open_calls = 0;
     mock_registered_driver->remove(&pdev);
     assert(mock_gate_open_calls == 1);
-    /* The same cleanup error with unsafe DMA must preserve the mappings. */
+    /* The same cleanup error with unsafe DMA marks parked modeset buffers non-quiescent;
+     * RMAPI/UVM PCI DMA unmapping is gated separately by nv_rs_rmapi_defer_pci_dma_unmap(). */
     mock_remove_dma_stopped = false;
     mock_modeset_quiesce_calls = 0;
+    mock_defer_dma_unmap = true;
+    mock_unmap_pci_dma_calls = 0;
     pdev.enabled = true;
     pdev.bus_master = true;
     assert(mock_registered_driver->probe(&pdev, NULL) == 0);
@@ -920,6 +923,8 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_registered_driver->remove(&pdev);
     pdev.driver = NULL;
     assert(mock_modeset_quiesce_calls == 1 && !mock_modeset_last_quiescent);
+    assert(mock_unmap_pci_dma_calls == 0);
+    mock_defer_dma_unmap = false;
     mock_remove_dma_stopped = true;
     mock_remove_cleanup_ret = 0;
 }
