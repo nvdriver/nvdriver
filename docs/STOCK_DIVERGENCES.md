@@ -4040,6 +4040,21 @@ Existing entries keep their original numbers.
   comments `stock divergence SD-3278`).
 - **Status:** open.
 
+## Linux hwmon observation
+
+### SD-4987 — The RUSD hwmon observer runs only while sysfs reads are recent
+
+- **Stock** 580.178.04 has no Linux hwmon observer. The shipped `nvidia.ko` symbol table has no hwmon registration
+  imports or hwmon observer, and its `nv_procfs_add_gpu` exposes GPU information through procfs.
+- **nvdriver** reads the RUSD buffer for Linux hwmon. The host observer stops when the provider is unavailable,
+  polling is disabled, or five seconds elapse without a refresh-capable read. A read re-arms an available provider.
+- **Why** Periodic host-side copies keep RUSD ages bounded during reads. Stopping the copies when idle avoids waking
+  the CPU without a reader. GSP-RM buffer collection continues independently.
+- **Stock's likely reason** Stock services its userspace telemetry through RM interfaces and does not need a hwmon cache.
+- **Suspect it when** A read after inactivity briefly returns `ENODATA` while RUSD timestamps establish freshness.
+- **Code** `kernel-open/nvidia/hwmon_adapter.c` (`nv_rs_hwmon_refresh`).
+- **Status** Open.
+
 ## FIFO and PBDMA
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
