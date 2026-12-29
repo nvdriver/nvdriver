@@ -75,18 +75,6 @@ static inline void list_del_init(struct list_head *e) {
     list_del(e);
     INIT_LIST_HEAD(e);
 }
-static inline void list_splice_init(struct list_head *list, struct list_head *head) {
-    if (list->next != list) {
-        struct list_head *first = list->next;
-        struct list_head *last = list->prev;
-        struct list_head *at = head->next;
-        first->prev = head;
-        head->next = first;
-        last->next = at;
-        at->prev = last;
-        INIT_LIST_HEAD(list);
-    }
-}
 #define list_for_each_entry_safe(pos, n, head, member) \
     for (pos = container_of((head)->next, typeof(*pos), member), \
          n = container_of(pos->member.next, typeof(*pos), member); \
@@ -506,7 +494,11 @@ typedef uint64_t u64;
 #define DMA_TO_DEVICE 1
 #define DMA_FROM_DEVICE 2
 #define ERESTARTSYS 512
+#define NV_RS_GEM_NVKMS 0
 #define NV_RS_GEM_DMABUF 1
+#define DRM_PLANE_TYPE_PRIMARY 1
+#define DRM_PLANE_TYPE_CURSOR 2
+#define drm_atomic_helper_check_plane_state(...) 0
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define check_mul_overflow __builtin_mul_overflow
 #define check_add_overflow __builtin_add_overflow
@@ -655,6 +647,7 @@ static void drm_framebuffer_put(struct drm_framebuffer *fb) {
 }
 
 struct drm_plane_state {
+    struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
     struct dma_fence *fence;
     u32 src_x, src_y, src_w, src_h;
@@ -663,6 +656,7 @@ struct drm_plane_state {
     bool visible;
 };
 struct drm_plane {
+    int type;
     struct drm_device *dev;
     struct drm_plane_state *state;
 };
@@ -733,7 +727,7 @@ static bool mock_queue_work(struct delayed_work *d, int delay) {
 
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
-    struct { u32 window_channel_class; } caps;
+    struct { u32 window_channel_class; bool display_present; } caps;
     struct pci_dev *pdev;
     u32 num_connectors, num_heads;
     struct nv_rs_drm_crtc *crtcs;
@@ -949,10 +943,16 @@ static void init_bundle(struct test_fb_bundle *b, struct drm_device *dev, u8 fil
 static void check_small_cursor(struct drm_device *dev) {
     struct test_fb_bundle b;
     struct drm_mode_fb_cmd2 cmd = { .width = 32, .height = 32, .pitches = {128} };
-    struct drm_plane plane = { .dev = dev };
-    struct nv_rs_plane_state ps = { .base.fb = &b.fb.base };
+    struct drm_crtc_state cs = { .active = true };
+    struct drm_crtc crtc = { .dev = dev, .state = &cs };
+    struct nv_rs_plane_state ps = { .base = {
+        .fb = &b.fb.base, .crtc = &crtc, .visible = true,
+        .crtc_w = 32, .crtc_h = 32, .src_w = 32 << 16, .src_h = 32 << 16,
+    } };
+    struct drm_plane plane = { .dev = dev, .type = DRM_PLANE_TYPE_CURSOR, .state = &ps.base };
+    nv_rs_drm_atomic_state_t state = { .crtc_state = &cs, .new_cursor = &ps.base };
     struct nv_rs_prime_sync_ctx copy;
-    u8 pixels[8192] = {0};
+    u8 pixels[4096] = {0};
 
     init_bundle(&b, dev, 0, 108);
     b.fb.prime_staging[0].mem = NULL;
@@ -964,7 +964,18 @@ static void check_small_cursor(struct drm_device *dev) {
         memset(pixels + y * 128, y + 1, 128);
     assert(nv_rs_fb_setup_prime_staging(&dev->nv, dev->nv.kms_dev, &b.fb, &cmd, 128, 4096));
     assert(b.fb.prime_staging_pitch == 256 && b.fb.prime_staging_row_bytes == 128);
-    assert(b.fb.prime_staging[0].mem->size == 8192 && nv_rs_cursor_staging_pitch_ok(&b.fb));
+    struct nv_rs_kms_memory *mem = b.fb.prime_staging[0].mem;
+    assert(mem->size == 8192 && nv_rs_has_window(&dev->nv));
+    assert(!nv_rs_plane_atomic_check(&plane, &state));
+
+    /* The copy must reject either a short source or a short destination. */
+    b.dmabuf.size--;
+    assert(nv_rs_plane_prepare_fb(&plane, &ps.base) == -EINVAL && !ps.reserved_slot);
+    b.dmabuf.size++;
+    mem->size--;
+    assert(nv_rs_plane_prepare_fb(&plane, &ps.base) == -EINVAL && !ps.reserved_slot);
+    mem->size++;
+    assert(!b.dmabuf.vmap_calls && !b.dmabuf.begin_cpu_calls);
     assert(!nv_rs_plane_prepare_fb(&plane, &ps.base));
     assert(!nv_rs_fb_begin_prime_sync(&b.fb, &ps, &copy));
     assert(!nv_rs_fb_commit_prime_sync(&copy));
@@ -975,7 +986,7 @@ static void check_small_cursor(struct drm_device *dev) {
     nv_rs_fb_slot_unpin(copy.slot);
     nv_rs_plane_cleanup_fb(&plane, &ps.base);
     b.fb.prime_staging_pitch = 128;
-    assert(!nv_rs_cursor_staging_pitch_ok(&b.fb));
+    assert(nv_rs_plane_atomic_check(&plane, &state) == -EINVAL);
     nv_rs_fb_release_staging(dev->nv.kms_dev, &b.fb);
 }
 
@@ -1136,7 +1147,9 @@ static void check_retirement_retry(struct drm_device *dev) {
 
 int main(void) {
     struct nv_rs_kms_device kms = {0};
-    struct drm_device dev = { .nv = { .kms_dev = &kms, .caps = { .window_channel_class = 0xc97eU }, .num_connectors = 0 } };
+    struct drm_device dev = { .nv = {
+        .kms_dev = &kms, .caps = { .window_channel_class = 0xc97eU, .display_present = true },
+    } };
     struct drm_plane primary = { .dev = &dev }, cursor = { .dev = &dev };
     struct nv_rs_drm_crtc nv_crtc = {
         .base = { .dev = &dev, .primary = &primary, .cursor = &cursor },
@@ -1635,6 +1648,9 @@ class ImportedFramebufferTest(unittest.TestCase):
                      definition(source, "static bool nv_rs_fb_alloc_staging_slot(", "\n}"),
                      definition(source, "static bool nv_rs_fb_setup_prime_staging(", "\n}"),
                      definition(source, "static int nv_rs_fb_ensure_spare_staging(", "\n}"),
+                     definition(source, "static bool nv_rs_has_window(", "\n}"),
+                     definition(source, "static bool nv_rs_pitch_aligned_64b(", "\n}"),
+                     definition(source, "static int nv_rs_plane_atomic_check(", "\n}"),
                      definition(source, "#ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H\ntypedef struct iosys_map", "\n#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)")
                      .rsplit("\n#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)", 1)[0],
                      definition(source, "struct nv_rs_crtc_state {", "\n#if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)")

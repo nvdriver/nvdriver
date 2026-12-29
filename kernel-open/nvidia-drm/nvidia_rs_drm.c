@@ -4833,22 +4833,27 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
-		const struct drm_framebuffer *fb = new_state->fb;
-		const struct nv_rs_gem_object *gem = to_nv_fb(new_state->fb)->nv_gem;
-		u32 w = fb->width;
+		const struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
+		const struct nv_rs_gem_object *gem = nv_fb->nv_gem;
+		u32 w = nv_fb->base.width;
 
 		if (new_state->crtc_w > 256 || new_state->crtc_h > 256 ||
-		    !nv_rs_cursor_staging_pitch_ok(to_nv_fb(new_state->fb)))
+		    !nv_rs_cursor_staging_pitch_ok(nv_fb))
 			return -EINVAL;
 		if (nv_rs_has_window(to_nv_drm_dev(plane->dev))) {
 			/* The cursor uses the whole NVKMS image. R580
 			 * nvEvoGetHeadSetControlCursorValueC3 requires a square
 			 * hardware size and 256-byte rows even for 32x32. */
-			if ((gem->kind != NV_RS_GEM_NVKMS && !nv_rs_fb_has_staging(to_nv_fb(new_state->fb))) ||
-			    w != fb->height ||
+			if (w != nv_fb->base.height ||
 			    (w != 32 && w != 64 && w != 128 && w != 256) ||
-			    new_state->crtc_w != w || new_state->crtc_h != w ||
-			    gem->base.size < (w == 32 ? 8192 : w * w * 4))
+			    new_state->crtc_w != w || new_state->crtc_h != w)
+				return -EINVAL;
+			/* A staged GEM is only the copy source. Once prepare_fb
+			 * selects a slot, nv_rs_fb_validate_prime_staging() checks
+			 * the source and the padded scanout allocation separately. */
+			if (!nv_rs_fb_has_staging(nv_fb) &&
+			    (gem->kind != NV_RS_GEM_NVKMS ||
+			     gem->base.size < nv_rs_cursor_pitch(w) * w))
 				return -EINVAL;
 		}
 	}

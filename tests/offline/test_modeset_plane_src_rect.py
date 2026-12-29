@@ -407,7 +407,7 @@ int main(void) {
     struct drm_crtc crtc = { 0 };
     struct drm_crtc_state cs = { 0 };
     struct nv_rs_drm_fb fb = {
-        .base = { 3840, 1080, { 3840U * 4U } },
+        .base = { .width = 3840, .height = 1080, .pitches = { 3840U * 4U } },
         .has_unscannable_import = false,
     };
     struct drm_device dev = { .nv.caps = { .display_present = 1, .window_channel_class = 0xc67eU } };
@@ -535,6 +535,7 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
                 extract_function(drm_src, "static bool nv_rs_pitch_aligned_64b("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),
+                extract_function(drm_src, "static inline u64 nv_rs_cursor_pitch("),
                 extract_function(drm_src, "static int nv_rs_plane_atomic_check("),
             ]
         )
