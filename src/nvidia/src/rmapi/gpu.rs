@@ -4271,12 +4271,16 @@ impl GpuFacts {
         self.known_live_ecc_subp_mask().unwrap_or(0)
     }
     /// The InfoROM read from the flash file system, which answers the board-info, image and
-    /// object-version queries on Pascal and GV100; `None` on other architectures, or when it was
+    /// object-version queries on GM107, Pascal and GV100; `None` on other chips, or when it was
     /// not found. Stock 580.178.04 runs the same handlers on GP100 and GV100 (chip HAL 0x1d and
     /// 0x23: `_nv037280rm`, `_nv037086rm`, `_nv037095rm`).
     pub fn flash_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
-        self.gp100_inforom
-            .filter(|ir| ir.found && (self.arch()[0] == 0x130 || self.is_gv100()))
+        let [architecture, implementation, _] = self.arch();
+        self.gp100_inforom.filter(|ir| {
+            ir.found
+                && (crate::gpu::inforom_locate::mounts_ri_inforom(architecture, implementation)
+                    || self.is_gv100())
+        })
     }
     /// Whether `0x2080012f` shows units 0 (FBPA) and 1 (L2) enabled, for a physical GV100 only.
     fn gv100_fb_ecc_on(&self) -> Option<bool> {
@@ -4319,15 +4323,19 @@ impl GpuFacts {
             status::INVALID_ARGUMENT
         }
     }
-    /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
+    /// The value of `0x20800102` index `0x11`: whether the board's product name is a Tesla-branded SKU. The index
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
     /// unmodified `libnvidia-ml` report `Product Brand: Tesla` on V100/P100 and `GeForce`
-    /// on a P106-090 (`10de:1c09`) instead of branding every GPU as Tesla.
+    /// on a P106-090 (`10de:1c09`) instead of branding every GPU as Tesla. Stock 580.196.07 answers 0 on a Tesla M10
+    /// (8 dies) and NVML then takes the brand from `0x00800294`, which is Quadro there (`brand_caps`).
     pub fn is_tesla_brand(&self) -> bool {
         use crate::le::idx::eq;
         let device = (self.pci_device_id >> 16) as u16;
         let subvendor = (self.pci_subsystem_id & 0xffff) as u16;
         let subdevice = (self.pci_subsystem_id >> 16) as u16;
+        if (device, subdevice) == (0x13bd, 0x1160) {
+            return false;
+        }
         let Some(product) = crate::hardware::product(device, subvendor, subdevice) else {
             return false;
         };
@@ -4597,26 +4605,27 @@ impl GpuFacts {
         self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
     }
     /// Whether stock gives this board virtual heads in place of a display engine (`_nv030928rm`). It decides by a list of
-    /// PCI ids (`_nv030279rm`), here the GV100 part: Tesla V100 boards, but no TITAN V and no Quadro GV100. The display
-    /// fuse must say that there is no display engine; one that was not read, or reads as a fault, says nothing.
+    /// PCI ids (`_nv030279rm`), here the GV100 and GM107 part: Tesla V100 boards and the Tesla M10, but no TITAN V and no
+    /// Quadro GV100. The display fuse must say that there is no display engine; one that was not read, or reads as a fault,
+    /// says nothing. A Tesla M10 has the fuse set (`0x21c04` = 1 on 8 dies), and stock 580.196.07 answers as for a V100.
     fn has_virtual_heads(&self) -> bool {
         let device = self.pci_device_id >> 16;
         let subsystem = self.pci_subsystem_id >> 16;
-        self.is_gv100()
+        let listed = (self.is_gv100()
+            && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
+                || (device, subsystem) == (0x1df6, 0x13d6)))
+            || (self.is_gm107() && (device, subsystem) == (0x13bd, 0x1160));
+        listed
             && self.display_fuse.is_some_and(|fuse| {
                 !crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse) && fuse.fuse & 1 != 0
             })
-            && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
-                || (device, subsystem) == (0x1df6, 0x13d6))
     }
     /// Whether the class list has `NVA083_GRID_DISPLAYLESS`. Stock's PreInit deletes the class unless the board has
-    /// virtual heads (`_nv030928rm`). Not settled, so still listed: the Tesla M10 (`10de:13bd`, subsystem `1160`), which is on
-    /// stock's board list but may have a display engine, and the chips that this rule was not read for.
+    /// virtual heads (`_nv030928rm`). Still listed on the chips that this rule was not read for.
     fn lists_displayless_class(&self) -> bool {
         !self.swept
             || !matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
             || self.has_virtual_heads()
-            || (self.pci_device_id >> 16, self.pci_subsystem_id >> 16) == (0x13bd, 0x1160)
     }
     /// R580 keeps GR0 unconditionally on AD10x (`gpuCheckEngineWithOrderList_KERNEL`).
     /// Other engines need the live FIFO or capability masks before filtering the database.
@@ -5388,6 +5397,46 @@ pub const fn is_multi_gpu_board(pci_device_id: u32, pci_subsystem_id: u32) -> bo
     let sub_dev = (pci_subsystem_id >> 16) as u16;
     matches!(dev_id, 0x1789 | 0x13bd | 0x13f2)
         || (dev_id == 0x25b6 && sub_ven == 0x10de && sub_dev == 0x14a9)
+}
+
+/// A PCIe port above a GPU, as the PCI probe saw it; all zero when there is none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciePort {
+    pub vendor: u16,
+    pub device: u16,
+    /// Address in the format of a GPU id: `domain << 16 | bus << 8 | device`.
+    pub id: u32,
+}
+
+impl PciePort {
+    /// `IS_SUPPORTED_PCIE_SWITCH` (`pcie_switch_ref.h`, 580.95.05).
+    const fn is_supported_switch(self) -> bool {
+        match self.vendor {
+            // BR04 and BR03
+            0x10de => self.device >> 4 == 0x05b || self.device == 0x01b3,
+            // PLX 87xx and 97xx
+            0x10b5 => matches!(self.device >> 8, 0x87 | 0x97),
+            // PMC-Sierra 85xx and 40xx
+            0x11f8 => matches!(self.device >> 8, 0x85 | 0x40),
+            // The Mellanox bridge of the A16
+            0x15b3 => self.device == 0x1976,
+            _ => false,
+        }
+    }
+}
+
+/// Board id of a GPU: its GPU id, or on a multi-GPU board the address of the upstream port of
+/// the board's PCIe switch, which all GPUs of the board share (`gpumgrUpdateBoardId_IMPL`,
+/// `gpu_mgr.c:2817`, called for multi-GPU boards only at `chipset_pcie.c:1010`, 580.95.05).
+/// `ports` are the port above the GPU and the port above that one; stock needs both to belong
+/// to a supported switch (`clFindBrdgUpstreamPort_IMPL`).
+pub const fn board_id(gpu_id: u32, multi_gpu_board: bool, ports: [PciePort; 2]) -> u32 {
+    if multi_gpu_board && ports[0].is_supported_switch() && ports[1].is_supported_switch() {
+        ports[1].id
+    } else {
+        gpu_id
+    }
 }
 
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`_nv057817rm` -> `_nv029324rm`, 564 bytes).
@@ -17114,7 +17163,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let modes = (gpu.ecc_modes).unwrap_or(Ok((gpu.ecc_enabled, Some(gpu.ecc_enabled))));
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(modes, params)
             }
-            // Pascal and GV100: board info, InfoROM image and object versions from the InfoROM
+            // GM107, Pascal and GV100: board info, InfoROM image and object versions from the InfoROM
             // flash file system [O], which the flat-object scan below does not read. Other chips,
             // and a board whose file system was not found, keep the answers below; an object version
             // has no other source, so that query is refused there.
