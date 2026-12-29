@@ -7211,7 +7211,11 @@ mod tests {
         assert!(tbl.has_pending_work());
 
         tbl.set_tsg_channel_preempt_supported(0xc1d0_4001, 0x10, false);
-        assert!(tbl.channel_preempt_state(0xc1d0_4001, 0x100).unwrap().gfx_unknown);
+        assert!(
+            tbl.channel_preempt_state(0xc1d0_4001, 0x100)
+                .unwrap()
+                .gfx_unknown
+        );
         assert!(!tbl.has_pending_work());
     }
 
