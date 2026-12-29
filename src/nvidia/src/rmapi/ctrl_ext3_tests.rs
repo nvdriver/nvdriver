@@ -319,7 +319,7 @@ fn internal_handlers() {
 
     // CMD_INTERNAL_0AB3
     assert_eq!(
-        dispatch(CMD_INTERNAL_0AB3, &mut vec![0u8; 143]),
+        dispatch(CMD_INTERNAL_0AB3, &mut [0u8; 143]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b144 = vec![0u8; 144];
@@ -657,7 +657,7 @@ fn nvlink_handlers() {
 
     // CMD_NVLINK_3039
     assert_eq!(
-        dispatch(CMD_NVLINK_3039, &mut vec![0u8; 0xa9]),
+        dispatch(CMD_NVLINK_3039, &mut [0u8; 0xa9]),
         Some(status::INVALID_PARAM_STRUCT)
     );
     let mut b = vec![0xee; 0xb0];
