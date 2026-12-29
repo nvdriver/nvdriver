@@ -23,8 +23,11 @@ TOOL_TIMEOUT = 30
 def sha(x):return hashlib.sha256(x).hexdigest()
 
 def verify_source(root, revision):
- if (root/SRC).read_bytes()!=subprocess.check_output(['git','show',f'{revision}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT):
+ raw=(root/SRC).read_bytes()
+ if raw!=subprocess.check_output(['git','show',f'{revision}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT):
   raise ValueError(f'benchmark source differs from {revision}:{SRC}')
+ return sha(raw)
+
 def validate_oracle(proof):
  if proof['baseline']!=proof['candidate'] or len(proof['baseline'].splitlines())!=40:
   raise ValueError('differential oracle output mismatch or incomplete coverage')
@@ -63,7 +66,7 @@ def _run_cargo_build(cmd, cwd):
 def main():
  p=argparse.ArgumentParser(description=__doc__);p.add_argument('base');p.add_argument('--pairs',type=int,default=9);p.add_argument('--baseline-writes',type=int,default=234);a=p.parse_args();base=subprocess.check_output(['git','rev-parse',a.base],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();head=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True,timeout=GIT_TIMEOUT).strip();cpu=min(os.sched_getaffinity(0));cases=[]
  with tempfile.TemporaryDirectory(prefix='nvdriver-compute-bench-') as tmp:
-  d=Path(tmp);old=d/'baseline';bins={}
+  d=Path(tmp);old=d/'baseline';bins={};source_hashes={}
   try:
    subprocess.run(['git','worktree','add','--detach',str(old),base],cwd=ROOT,check=True,stdout=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
    for name,src in [('baseline',old),('candidate',ROOT)]:
@@ -75,7 +78,7 @@ def main():
     example.write_bytes(HARNESS.read_bytes())
     try:
      _run_cargo_build(['cargo','build','-p','nv-rs-core','--release','--example','bench_native_program','--target-dir',str(target)],cwd=src)
-     verify_source(src,revision)
+     source_hashes[name]=verify_source(src,revision)
      b=d/name if name!='baseline' else d/'baseline-bin'
      shutil.copy2(target/'release/examples/bench_native_program',b);bins[name]=b
     finally:example.unlink()
@@ -96,5 +99,5 @@ def main():
   finally:
    subprocess.run(['git','worktree','remove','--force',str(old)],cwd=ROOT,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
    subprocess.run(['git','worktree','prune'],cwd=ROOT,check=False,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=GIT_TIMEOUT)
- print(json.dumps({'base':base,'candidate_head':head,'base_source_sha256':sha(subprocess.check_output(['git','show',f'{base}:{SRC}'],cwd=ROOT,timeout=GIT_TIMEOUT)),'candidate_source_sha256':sha((ROOT/SRC).read_bytes()),'harness_sha256':sha(HARNESS.read_bytes()),'script_sha256':sha(Path(__file__).read_bytes()),'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True,timeout=TOOL_TIMEOUT),'oracle_comparisons':40,'oracle_sha256':sha(proof['baseline']),'method':'actual native program preparation, mock VM, byte-for-byte result and failure at every write; no hardware execution','cases':cases},indent=2))
+ print(json.dumps({'base':base,'candidate_head':head,'base_source_sha256':source_hashes['baseline'],'candidate_source_sha256':source_hashes['candidate'],'harness_sha256':sha(HARNESS.read_bytes()),'script_sha256':sha(Path(__file__).read_bytes()),'cpu':cpu,'host':platform.platform(),'rustc':subprocess.check_output(['rustc','--version','--verbose'],text=True,timeout=TOOL_TIMEOUT),'oracle_comparisons':40,'oracle_sha256':sha(proof['baseline']),'method':'actual native program preparation, mock VM, byte-for-byte result and failure at every write; no hardware execution','cases':cases},indent=2))
 if __name__=='__main__':main()
