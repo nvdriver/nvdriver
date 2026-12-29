@@ -4119,6 +4119,31 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_has_resume_failed(storage: *const KernelGp
     }
 }
 
+/// Read the wrapping count of committed system and runtime resumes.
+/// # Safety
+/// `storage` is null or a live `KernelGpu` pinned by the PCI device group callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_resume_count(storage: *const KernelGpu) -> u32 {
+    if !valid(storage) {
+        return 0;
+    }
+    // SAFETY: The caller pins storage, and transitions() only reads an atomic in pm.
+    unsafe { (&*ptr::addr_of!((*storage).pm)).transitions() }
+}
+
+/// Read the immutable architecture and implementation packed as in PMC_BOOT_42.
+/// # Safety
+/// `storage` is null or a live `KernelGpu` pinned by the PCI device group callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_chip_id(storage: *const KernelGpu) -> u32 {
+    if !valid(storage) {
+        return 0;
+    }
+    // SAFETY: The caller pins storage, and the boot registers are immutable since probe.
+    let boot = unsafe { (*storage).boot };
+    nv_rs_core::gpu::chip_arch::BootId::decode(boot.boot0, boot.boot42).chip_id
+}
+
 /// Returns true for GPUs bound solely for read-only diagnostics (Kepler GK10x,
 /// whose first open refuses with `-EOPNOTSUPP` before enabling PCI Bus Master).
 /// PM resume and AER recovery must not enable Bus Master for these devices.
