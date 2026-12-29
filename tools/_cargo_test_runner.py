@@ -145,12 +145,22 @@ def run_cargo_test(cargo, manifest_path, *, timeout=CARGO_TEST_TIMEOUT, grace=CA
                     _cleanup_process_group(proc, grace)
                 raise
         finally:
-            for sig, prev in prev_handlers.items():
-                if sig != signal.SIGCHLD:
-                    signal.signal(sig, prev)
             if signal.SIGCHLD in prev_handlers:
                 signal.signal(signal.SIGCHLD, prev_handlers[signal.SIGCHLD])
+            restore_exc = None
+            for sig, prev in prev_handlers.items():
+                if sig == signal.SIGCHLD:
+                    continue
+                while True:
+                    try:
+                        signal.signal(sig, prev)
+                        break
+                    except BaseException as exc:
+                        if restore_exc is None:
+                            restore_exc = exc
         if pending_signal is not None:
             _raise_signal(pending_signal)
+        if restore_exc is not None:
+            raise restore_exc
     if returncode != 0:
         raise subprocess.CalledProcessError(returncode, cmd)
