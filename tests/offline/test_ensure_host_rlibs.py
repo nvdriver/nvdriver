@@ -84,11 +84,7 @@ def _forward_sigterm():
 
     def terminate(signum, frame):
         for proc in _active_groups.copy():
-            if proc.returncode is None:
-                try:
-                    os.killpg(proc.pid, signum)
-                except ProcessLookupError:
-                    pass
+            _stop_group(proc)
         signal.signal(signum, previous)
         signal.raise_signal(signum)
 
@@ -1051,11 +1047,17 @@ class EnsureHostRlibsTests(unittest.TestCase):
     def test_run_forwards_sigterm(self) -> None:
         if signal.getsignal(signal.SIGTERM) != signal.SIG_DFL:
             self.skipTest("requires default SIGTERM disposition")
-        with mock.patch.object(signal, "raise_signal") as terminate:
-            result = _run(
-                ["sh", "-c", 'kill -TERM "$1"; exec sleep 60', "_", str(os.getpid())],
-                timeout=5,
-            )
+        orig_capture = _capture
+
+        def capture_and_sigterm(proc: subprocess.Popen[str], timeout: float):
+            os.kill(os.getpid(), signal.SIGTERM)
+            return orig_capture(proc, timeout)
+
+        with (
+            mock.patch.object(signal, "raise_signal") as terminate,
+            mock.patch.dict(globals(), _capture=capture_and_sigterm),
+        ):
+            result = _run(["sleep", "60"], timeout=5)
         terminate.assert_called_once_with(signal.SIGTERM)
         self.assertEqual(result.returncode, -signal.SIGTERM)
 
