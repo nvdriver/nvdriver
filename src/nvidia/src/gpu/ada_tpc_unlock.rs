@@ -909,6 +909,7 @@ mod tests {
         writes: usize,
         raw_override: Option<(u32, u32)>,
         ignore_ovr_writes: bool,
+        ignore_ovr_value: Option<u32>,
     }
 
     impl MockAdaRegs {
@@ -928,6 +929,7 @@ mod tests {
                 writes: 0,
                 raw_override: None,
                 ignore_ovr_writes: false,
+                ignore_ovr_value: None,
             }
         }
 
@@ -988,7 +990,8 @@ mod tests {
             self.writes += 1;
             for g in 0..ADA_MAX_GPCS {
                 if offset == gpc_ovr_reg(g) {
-                    if !self.ignore_ovr_writes && (self.plm & PLM_WRITE_LEVEL0_ENABLE) != 0 {
+                    let blocked = self.ignore_ovr_writes || self.ignore_ovr_value == Some(value);
+                    if !blocked && (self.plm & PLM_WRITE_LEVEL0_ENABLE) != 0 {
                         self.ovr[g] = value;
                     }
                     return Ok(());
@@ -1305,15 +1308,15 @@ mod tests {
         assert_eq!(regs.ovr[0], 0);
         assert!(!handoff.needs_restore_on_unload());
 
-        // 2. Partial Phase 1 arm fails on GPC1 and cleanup write fails on GPC0 -> retains GPC0 for unload.
+        // 2. Partial Phase 1 arm fails on GPC1 and restore writes (`0`) are ignored -> retains
+        //    PHASE_RESTORE_PENDING for touched GPC0/GPC1 (never touching GPC2) until unload succeeds.
         let mut regs2 = MockAdaRegs::new(DIE_AD107, 0xffff_ffff);
         regs2.reconf[0] = 1 << 0;
         regs2.reconf[1] = 1 << 1;
         regs2.reconf[2] = 1 << 2;
         regs2.raw_override = Some((status_opt_tpc_gpc_reg(1), 1 << 1));
+        regs2.ignore_ovr_value = Some(0);
         let mut handoff2 = AdaTpcOvrHandoff::inactive();
-        // Let GPC0 arm, then simulate GPC0/GPC1 failing restore by forcing OVR readback mismatch on GPC0.
-        // First verify normal partial-arm rollback leaves GPC2 untouched and clears GPC0/GPC1.
         assert_eq!(
             handoff2.arm(&mut regs2, ms(0), 335, 1),
             AdaTpcArmResult::VerifyFailed {
@@ -1322,6 +1325,19 @@ mod tests {
                 failed_gpc: 1,
             }
         );
+        // GPC0 and GPC1 remain armed (restore writes of 0 were ignored), GPC2 was never touched,
+        // and cleanup ownership stays pending for unload.
+        assert_eq!(regs2.ovr[0], 1 << 0);
+        assert_eq!(regs2.ovr[1], 1 << 1);
+        assert_eq!(regs2.ovr[2], 0);
+        assert!(!handoff2.is_active());
+        assert!(handoff2.needs_restore_on_unload());
+        assert!(!handoff2.restore_stock_after_halt(&mut regs2));
+        assert!(handoff2.needs_restore_on_unload());
+
+        // Clearing the restore fault lets unload restore GPC0/GPC1 to stock and drop ownership.
+        regs2.ignore_ovr_value = None;
+        assert!(handoff2.restore_stock_after_halt(&mut regs2));
         assert_eq!(regs2.ovr[0], 0);
         assert_eq!(regs2.ovr[1], 0);
         assert_eq!(regs2.ovr[2], 0);
