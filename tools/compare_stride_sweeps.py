@@ -61,6 +61,9 @@ def load(path):
                         raise ValueError(f"{path}: invalid reps={value!r}; expected a positive integer")
                 if sep:
                     header.setdefault(key, value)
+    fields = next(csv.reader(line for line in lines if line and not line.startswith("#")), [])
+    if len(fields) != len(set(fields)):
+        raise ValueError(f"{path}: duplicate CSV column names")
     data = [line for line in lines if line and not line.startswith("#")]
     for row in csv.DictReader(data):
         if row.get("section") != "sweep":
