@@ -2655,13 +2655,25 @@ Existing entries keep their original numbers.
 ### SD-88: from window class C97E on, the primary plane scans out an imported buffer with one DMA segment
 - **Stock:** on a GPU with video memory, a framebuffer outside it gets no NVKMS surface (580.178.04
   `nvidia-drm-fb.c:167-169`, `236-238`), and the plane check returns `-EINVAL` (`nvidia-drm-crtc.c:1178-1181`).
-- **nvdriver:** the same refusal up to Ada, and for the cursor plane on every class. From C97E (Blackwell) on, the
-  primary plane shows a dma-buf with one DMA segment by its DMA address.
+- **nvdriver:** from C97E (Blackwell) on, the primary plane shows a dma-buf with one DMA segment by its
+  DMA address. For imports that cannot be scanned out directly, see SD-1240.
 - **Why:** the window takes an address there instead of a context DMA, and this path existed before the refusal.
 - **Stock's likely reason:** guess: system memory may not meet the display's bandwidth and latency needs.
 - **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
 - **Status:** open.
+
+### SD-1240 — Stage linear PRIME imports in video memory for hybrid displays
+- **Stock** refuses plane scanout without an NVKMS surface on GPUs with video memory
+  (580.178.04 `nvidia-drm-fb.c:167-169,236-238` and `nvidia-drm-crtc.c:1178-1181`, as in SD-88).
+- **nvdriver** copies eligible single-plane linear imports into private video memory after the rendering
+  fence. Each head can reserve replacements for its primary and cursor while the active copies stay pinned.
+  A revoked CPU mapping can be replaced once its snapshot retires.
+- **Why** — a hybrid laptop's display GPU may lack a direct scanout path for the rendering GPU's dma-buf.
+- **Stock's likely reason (guess)** — avoiding a CPU copy may reduce latency and video memory use.
+- **Suspect it when** an external display stops updating after a cloned flip, resume or a staging allocation failure.
+- **Code** — `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_fb_setup_prime_staging`, `nv_rs_crtc_retire_fbs`).
+- **Status** — open.
 
 ### SD-98: teardown stops the display FE by clearing the instance memory pointer, and the next session writes it back
 - **Stock:** RM writes the display instance memory pointer (FE `0x610010` enable and aperture, `0x610014` address >> 16)

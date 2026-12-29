@@ -9,6 +9,7 @@
  * nvidia-modeset.ko and nvidia-drm.ko. */
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/io.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>

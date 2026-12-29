@@ -71,6 +71,8 @@ typedef uint64_t u64;
 
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define U64_MAX UINT64_MAX
 #define DRM_FORMAT_MOD_INVALID UINT64_MAX
 #define DRM_FORMAT_MOD_NV_BL 0x0300000000606014ULL
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
@@ -125,6 +127,7 @@ struct nv_rs_gem_object {
 struct nv_rs_drm_fb {
     struct drm_framebuffer base;
     struct nv_rs_gem_object *nv_gem;
+    u32 prime_staging_pitch;
     bool has_modifier;
     bool has_unscannable_import;
 };
@@ -138,6 +141,14 @@ struct drm_file { struct nv_rs_gem_object *objects[2]; };
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
+static inline bool nv_rs_cursor_staging_pitch_ok(const struct nv_rs_drm_fb *nv_fb) {
+    (void)nv_fb;
+    return true;
+}
+static inline bool nv_rs_fb_has_staging(const struct nv_rs_drm_fb *nv_fb) {
+    (void)nv_fb;
+    return false;
+}
 static inline struct nv_rs_gem_object *to_nv_gem(struct drm_gem_object *obj) {
     return (struct nv_rs_gem_object *)obj;
 }
@@ -145,6 +156,15 @@ struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
 struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
+#define for_each_sg(sgl, sg, nents, i) for ((i) = 0, (sg) = (sgl); (i) < (nents); (i)++, (sg)++)
+#define mutex_init(m) ((void)0)
+#define mutex_destroy(m) ((void)0)
+#define mutex_lock(m) ((void)0)
+#define mutex_unlock(m) ((void)0)
+#define INIT_LIST_HEAD(h) ((void)0)
+#define list_add_tail(n, h) ((void)0)
+#define nv_rs_fb_setup_prime_staging(dev, kms, fb, cmd, pitch, size) ((void)(pitch), (void)(size), false)
+#define nv_rs_fb_drop_staging(dev, fb) ((void)0)
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
 static struct {

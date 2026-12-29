@@ -80,6 +80,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_retain_mem_entry("),
                 extract_function(source, "static void kms_release_retained_mem_list("),
+                extract_function(source, "static void kms_release_vidmem_mapping("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
@@ -210,7 +211,8 @@ struct nv_rs_kms_mem_entry {
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
-    bool exported;    bool disowned;
+    bool exported;
+    bool disowned;
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
