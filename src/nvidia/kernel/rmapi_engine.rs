@@ -2869,9 +2869,6 @@ pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     aer_flush: Option<crate::bar1_bringup::RuntimeFlush>,
     runtime_bar1_reserved: bool,
-    /// No client channel runs in this runtime: `engine_runlist` answers for no engine, and the UVM
-    /// copy channels are refused (stock divergence SD-262).
-    pub(crate) channels_closed: bool,
     retirement_pending: bool,
     #[cfg(not(nv_rs_edu_guest))]
     aer_retirement_deferred: bool,
@@ -3288,7 +3285,6 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             aer_flush: None,
             runtime_bar1_reserved: false,
-            channels_closed: false,
             retirement_pending: false,
             #[cfg(not(nv_rs_edu_guest))]
             aer_retirement_deferred: false,
@@ -9308,7 +9304,6 @@ impl LiveEngine {
 
     /// For both activations, with the interrupt off: `deactivate` or the caller turned it off.
     fn begin_runtime(&mut self) {
-        self.channels_closed = false;
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
@@ -16133,10 +16128,6 @@ impl Engine for LiveEngine {
     }
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
-        // Stock divergence SD-262.
-        if self.channels_closed {
-            return None;
-        }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
         // - Runlist 1: NVDEC0 (0x13)
