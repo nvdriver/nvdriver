@@ -11125,7 +11125,7 @@ fn clock_event_counters_have_the_power_capping_time() {
     }
 }
 
-/// The reply of `0x2080a613` has the accumulated energy of a GV100 or physical Maxwell/Pascal GPU
+/// The reply of `0x2080a613` has the worker's energy estimate for GV100 or physical Maxwell/Pascal
 /// at `+0x1c` and `+0x30`, keeps the `0x3a65` template for virtual or non-Maxwell/Pascal GPUs, and
 /// refuses with `NOT_SUPPORTED` when `live_power_mw == 0`.
 #[test]
@@ -11133,6 +11133,8 @@ fn power_monitor_status_has_the_gv100_energy() {
     let mj: u64 = 0x0000_0002_1234_5678;
     for (boot0, device, is_virtual, power_mw, want_st, want_mj) in [
         (0x1400_00a1, 0x1db5, false, 61_500, 0, mj),
+        (0x1400_00a1, 0x1dba, false, 41_000, 0, mj),
+        (0x1400_00a1, 0x1db4, false, 39_000, 0, mj),
         (0x1340_00a1, 0x1bb3, false, 24_600, 0, mj),
         (0x1320_00a1, 0x1b38, false, 61_500, 0, mj),
         (0x1170_00a1, 0x1380, false, 35_000, 0, mj),
