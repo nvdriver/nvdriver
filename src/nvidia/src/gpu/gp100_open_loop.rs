@@ -235,8 +235,9 @@ impl OpenLoop {
         self.go(io, core, &mut delay_us)
     }
 
-    /// Puts the requests back as they were found, also after an error of a move. Every request is tried,
-    /// and the first error is returned.
+    /// Puts the requests back as they were found, also after an error of a move. The core clock goes back
+    /// first: if it does not take its word, the others stay where they are and the error is returned.
+    /// Otherwise every other request is tried, and the first error is returned.
     pub fn stop<I: RegisterIo>(
         &mut self,
         io: &mut I,
@@ -246,8 +247,10 @@ impl OpenLoop {
         // The steps end early where a move broke off, and there is no step to make if that was the first
         // one. Lower is safe in one move, so write every request that is not back yet and look.
         let _ = self.go(io, boot, &mut delay_us);
+        // The others fall after the core clock, never before it.
+        restore(io, CLOCKS[0].request, self.boot[0], &mut delay_us)?;
         let mut result: Result<(), Error> = Ok(());
-        for (clock, word) in CLOCKS.iter().zip(self.boot) {
+        for (clock, word) in CLOCKS.iter().zip(self.boot).skip(1) {
             result = result.and(restore(io, clock.request, word, &mut delay_us));
         }
         result?;
@@ -581,6 +584,12 @@ mod tests {
         card.stuck = Some(CLOCKS[0].request);
         let error = Error::Request(CLOCKS[0].request, card.words[&CLOCKS[0].request]);
         assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        // The others did not fall before the core clock.
+        assert_eq!(card.multipliers(), [80, 77, 79, 72]);
+        // Once the core clock takes writes again, a hot card goes back to the VBIOS's clocks.
+        card.stuck = None;
+        clocks.settle(&mut card, Some(HOT_C), nap).unwrap();
+        assert_eq!((clocks.ndiv(), card.multipliers()), (32, [32, 60, 60, 65]));
     }
 
     #[test]
