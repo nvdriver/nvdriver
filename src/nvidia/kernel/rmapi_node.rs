@@ -14460,8 +14460,12 @@ unsafe fn rc_recover_fault_inner(
                             1, // NV2080_ENGINE_TYPE_GRAPHICS (`_nv030672rm(1) == 1`)
                         );
                     eng.rc_shared_gr_capture_vetoed = false;
+                    // Only clear the engine-wide repeating PFIFO SCHED_ERROR policy once
+                    // this TSG's teardown is confirmed AND no other TSG (live or retiring)
+                    // on `gpu_id` still has an unconfirmed recovery.
                     let teardown_confirmed =
-                        res_with_conf.is_some_and(|(_, _, _, _, confirmed)| confirmed);
+                        res_with_conf.is_some_and(|(_, _, _, _, confirmed)| confirmed)
+                            && !node.classes.channels.has_unconfirmed_recovery(gpu_id);
                     let res =
                         res_with_conf.map(|(chid, gid, rl, written, _)| (chid, gid, rl, written));
                     let cancel_mmu = !deferred

@@ -469,6 +469,12 @@ pub trait Engine {
     /// references, even when its instance block remains pinned by UVM.
     fn channel_retired(&mut self, _gpu: u32) {}
 
+    /// Called when the last channel on `gpu` with an unconfirmed fault recovery is
+    /// confirmed stopped or retired outside RC recovery (e.g. normal free or retired-
+    /// channel reap), so the engine can clear a preserved PFIFO scheduler-error breaker
+    /// quarantine and schedule a quiesced IRQ refresh.
+    fn recovery_unconfirmed_drained(&mut self, _gpu: u32) {}
+
     /// Maps the instance block for one phase of the channel construction
     /// (`_nv043739rm`, a BAR2 CPU mapping) and [`Engine::instance_end`] unmaps it:
     /// the page-directory words (`_nv019335rm`; preceded by a read of BAR0 0x15f8), the
@@ -4464,6 +4470,26 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
+    /// Whether any channel on `gpu` (live or retiring) still has an unconfirmed fault recovery.
+    pub fn has_unconfirmed_recovery(&self, gpu: u32) -> bool {
+        self.channels
+            .iter()
+            .flatten()
+            .any(|channel| channel.gpu == gpu && channel.recovery_unconfirmed)
+    }
+
+    #[inline]
+    fn notify_if_unconfirmed_recovery_drained(
+        &self,
+        engine: &mut dyn Engine,
+        gpu: u32,
+        had_unconfirmed: bool,
+    ) {
+        if had_unconfirmed && !self.has_unconfirmed_recovery(gpu) {
+            engine.recovery_unconfirmed_drained(gpu);
+        }
+    }
+
     /// A runlist other than `runlist` that can still list a freed channel of the group.
     fn retiring_runlist(&self, group: &Group, runlist: u32) -> Option<u32> {
         self.channels
@@ -7160,10 +7186,10 @@ impl<A: RmAlloc> Table<A> {
     ) {
         for idx in 0..self.channels.len() {
             // Only scalars are taken out, as in `stop_channel`.
-            let Some((roots, userd)) = self.channels[idx]
+            let Some((roots, userd, had_unconfirmed)) = self.channels[idx]
                 .as_ref()
                 .filter(|ch| ch.retire_pending && ch.gpu == gpu)
-                .map(|ch| (ch.roots, RetiredUserd::of(ch)))
+                .map(|ch| (ch.roots, RetiredUserd::of(ch), ch.recovery_unconfirmed))
             else {
                 continue;
             };
@@ -7171,6 +7197,7 @@ impl<A: RmAlloc> Table<A> {
                 self.roots.clear_slot(slot);
             }
             self.channels.clear_slot(idx);
+            self.notify_if_unconfirmed_recovery_drained(engine, gpu, had_unconfirmed);
             engine.channel_retired(gpu);
             if userd.aperture == Aperture::Video || userd.pages != 0 {
                 release_userd_orphan(self, memory, os, engine, &userd);
@@ -7373,8 +7400,10 @@ impl<A: RmAlloc> Table<A> {
         if (flag_3b0 || removal_confirmed)
             && let Some(channel) = self.channels[index].as_mut()
         {
+            let had_unconfirmed = channel.recovery_unconfirmed;
             channel.physical = 0;
             channel.recovery_unconfirmed = false;
+            self.notify_if_unconfirmed_recovery_drained(engine, gpu, had_unconfirmed);
         }
     }
 
@@ -7456,6 +7485,11 @@ impl<A: RmAlloc> Table<A> {
             self.roots.clear_slot(slot);
         }
         self.channels.clear_slot(index);
+        self.notify_if_unconfirmed_recovery_drained(
+            engine,
+            channel.gpu,
+            channel.recovery_unconfirmed,
+        );
         // A UVM retain pins the instance block: mark the pre-reserved deferred record as
         // retired so the last `uvm_unpin` returns it to the engine pool without allocating
         // during teardown, and always notify the UVM reclaimer that root refs are cleared.
@@ -8182,6 +8216,7 @@ mod unit_tests {
         enables: u32,
         submits: u32,
         emitted_channels: u32,
+        unconfirmed_drained: u32,
     }
 
     impl ScheduleRetryEngine {
@@ -8204,11 +8239,15 @@ mod unit_tests {
                 enables: 0,
                 submits: 0,
                 emitted_channels: 0,
+                unconfirmed_drained: 0,
             }
         }
     }
 
     impl Engine for ScheduleRetryEngine {
+        fn recovery_unconfirmed_drained(&mut self, _gpu: u32) {
+            self.unconfirmed_drained += 1;
+        }
         fn present(&self, _: u32) -> bool {
             true
         }
@@ -10248,5 +10287,70 @@ mod unit_tests {
             (run(&mut t, true), run(&mut t, true).1),
             (([0x2000, 0, 0, 0], 1), 0)
         );
+    }
+
+    #[test]
+    fn recovery_unconfirmed_drained_waits_for_last_unconfirmed_channel() {
+        let client = 0x101u32;
+        let mut table = Table::new();
+        // TSG A (handle 0x10, channel 0x11) and TSG B (handle 0x20, channel 0x21)
+        // both carry unconfirmed recovery state on GPU 0; TSG C (handle 0x30,
+        // channel 0x31) is a healthy unrelated TSG on GPU 0.
+        for (g, c, id, inst, unconfirmed) in [
+            (0x10, 0x11, 1, 0x1000, true),
+            (0x20, 0x21, 2, 0x2000, true),
+            (0x30, 0x31, 3, 0x3000, false),
+        ] {
+            seed_group_and_channel(&mut table, client, g, c);
+            let ch = table.channel_mut(client, c).unwrap();
+            ch.id = id;
+            ch.instance.address = inst;
+            ch.physical = c + 0x100;
+            ch.bound = true;
+            ch.on_runlist = true;
+            ch.recovery_unconfirmed = unconfirmed;
+        }
+        assert!(table.has_unconfirmed_recovery(0));
+
+        let mut eng = ScheduleRetryEngine::new(None);
+        // 1. Freeing healthy TSG C must not signal drain while TSGs A and B remain.
+        table.channel_free(&mut eng, client, 0x31);
+        assert_eq!(eng.unconfirmed_drained, 0);
+        assert!(table.has_unconfirmed_recovery(0));
+
+        // 2. Normal confirmed free of TSG A clears its `recovery_unconfirmed`, but
+        //    TSG B still holds an unconfirmed recovery on GPU 0 -> no drain yet.
+        table.channel_free(&mut eng, client, 0x11);
+        assert_eq!(eng.unconfirmed_drained, 0);
+        assert!(table.has_unconfirmed_recovery(0));
+
+        // 3. Freeing TSG B while unbind fails moves it to `retire_pending` with
+        //    `recovery_unconfirmed` preserved -> still no drain.
+        eng.fail_unbind_channel = Some(2);
+        table.channel_free(&mut eng, client, 0x21);
+        assert_eq!(eng.unconfirmed_drained, 0);
+        assert!(table.has_unconfirmed_recovery(0));
+
+        // 4. Reaping TSG B once unbind succeeds removes the last unconfirmed channel
+        //    on GPU 0 and fires `recovery_unconfirmed_drained` exactly once.
+        eng.fail_unbind_channel = None;
+        table.reap_retired_channels(&mut eng, 0, 0);
+        assert!(!table.has_unconfirmed_recovery(0));
+        assert_eq!(eng.unconfirmed_drained, 1);
+
+        // 5. Direct confirmed normal free of a single unconfirmed channel also fires
+        //    `recovery_unconfirmed_drained` immediately (and does not double-fire).
+        seed_group_and_channel(&mut table, client, 0x40, 0x41);
+        {
+            let ch = table.channel_mut(client, 0x41).unwrap();
+            ch.id = 4;
+            ch.physical = 0x141;
+            ch.bound = true;
+            ch.on_runlist = true;
+            ch.recovery_unconfirmed = true;
+        }
+        table.channel_free(&mut eng, client, 0x41);
+        assert!(!table.has_unconfirmed_recovery(0));
+        assert_eq!(eng.unconfirmed_drained, 2);
     }
 }

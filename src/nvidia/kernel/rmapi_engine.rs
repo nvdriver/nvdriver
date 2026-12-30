@@ -976,9 +976,18 @@ impl LiveIrqContext {
         self.pfifo_left.store(servicer.pfifo_left, Ordering::Release);
         self.pgraph_fifo_restore_pending
             .store(servicer.pgraph_fifo_restore_pending, Ordering::Release);
+        self.publish_pfifo_sched_err_state(servicer);
+        self.pci.store(pci, Ordering::Release);
+    }
+
+    /// Publishes only the repeating `PFIFO_INTR_SCHED_ERROR` breaker state (`code`,
+    /// `streak`, `rc_sent`, `quarantined`) without modifying IRQ arming/masking
+    /// fields, so failed arming probes still persist streak/`rc_sent` progress
+    /// across retries.
+    #[inline]
+    fn publish_pfifo_sched_err_state(&self, servicer: StormGuardedServicer) {
         self.pfifo_sched_err_state
             .store(servicer.packed_sched_err_state(), Ordering::Release);
-        self.pci.store(pci, Ordering::Release);
     }
 
     #[inline]
@@ -1376,6 +1385,22 @@ pub(crate) fn reset_irq_refresh_retries(gpu_id: u32) {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn prepare_deferred_irq_refresh(gpu_id: u32, pci: *mut c_void) -> bool {
+    if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) {
+        return false;
+    }
+    mark_irq_rearm_after_gr_reset(gpu_id, pci);
+    if is_gr_reset_in_flight(pci) {
+        // Re-check in case the GR reset finished right before the flag store.
+        if !is_gr_reset_in_flight(pci) {
+            notify_gr_reset_complete(pci);
+        }
+        return false;
+    }
+    true
+}
+
 /// Retains a pending PGRAPH IRQ servicer rebuild and arranges a wakeup: if a GR reset
 /// is in flight, `notify_gr_reset_complete` wakes the worker on completion; otherwise
 /// schedules delayed poll retries (`IRQ_REFRESH_RETRY_DELAY_MS` for the first
@@ -1384,15 +1409,7 @@ pub(crate) fn reset_irq_refresh_retries(gpu_id: u32) {
 /// recover automatically without hot-spinning.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
-    if gpu_id == 0 || pci.is_null() || pci_is_removed(pci) {
-        return;
-    }
-    mark_irq_rearm_after_gr_reset(gpu_id, pci);
-    if is_gr_reset_in_flight(pci) {
-        // Re-check in case the GR reset finished right before the flag store.
-        if !is_gr_reset_in_flight(pci) {
-            notify_gr_reset_complete(pci);
-        }
+    if !prepare_deferred_irq_refresh(gpu_id, pci) {
         return;
     }
     if let Some(attempt) = increment_irq_refresh_retry(gpu_id) {
@@ -1404,6 +1421,17 @@ pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
         // SAFETY: `nv_rs_rmapi_pgraph_rc_request_poll_delayed` only takes the spinlock-guarded
         // PGRAPH RC queue and queues delayed work on `NV_RS_SYSTEM_DFL_WQ`.
         unsafe { nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id, delay_ms) };
+    }
+}
+
+/// Marks a deferred IRQ refresh/rearm for `gpu_id` and queues an immediate RC-worker
+/// poll (or defers wakeup until an in-flight GR reset completes), so clearing a
+/// preserved PFIFO scheduler-error breaker quarantine re-arms `PMC_BIT_PFIFO` under
+/// the worker's quiesced IRQ lock order without running `quiesce` inside `RM_FREE`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn schedule_pfifo_sched_clear_refresh(gpu_id: u32, pci: *mut c_void) {
+    if prepare_deferred_irq_refresh(gpu_id, pci) {
+        request_pgraph_rc_poll(gpu_id, None);
     }
 }
 
@@ -3485,6 +3513,35 @@ impl LiveEngine {
         }
     }
 
+    /// Called when the last `recovery_unconfirmed` channel on this GPU is confirmed
+    /// stopped or retired outside RC recovery (e.g. normal `RM_FREE`, client close, or
+    /// retired-channel reap). Releases `Preserve` into `PendingConfirmedClear` and
+    /// schedules a quiesced IRQ refresh when PFIFO scheduler-error state is active
+    /// (or resets directly to `ClearOnRefresh` if no PFIFO scheduler-error state exists).
+    pub fn note_unconfirmed_recovery_drained(&mut self) {
+        if self.pfifo_sched_refresh_policy != PfifoSchedRefreshPolicy::Preserve {
+            return;
+        }
+        let has_pfifo_sched_state = self.irq_servicer.packed_sched_err_state() != 0
+            || self
+                .live_irq_ctx()
+                .is_some_and(|ctx| ctx.pfifo_sched_err_state.load(Ordering::Acquire) != 0);
+        if !has_pfifo_sched_state {
+            self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::ClearOnRefresh;
+            return;
+        }
+        self.pfifo_sched_refresh_policy = PfifoSchedRefreshPolicy::PendingConfirmedClear;
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.active
+            && !self.pci.is_null()
+            && !pci_is_removed(self.pci)
+            // SAFETY: read-only module parameter accessor.
+            && unsafe { nv_rs_live_pci_irq() }
+        {
+            schedule_pfifo_sched_clear_refresh(self.gpu_id, self.pci);
+        }
+    }
+
     #[inline]
     fn preserve_pfifo_sched_on_refresh(&self) -> bool {
         self.pfifo_sched_refresh_policy == PfifoSchedRefreshPolicy::Preserve
@@ -3671,6 +3728,13 @@ impl LiveEngine {
             &mut outcome,
         );
         self.irq_servicer = servicer;
+        // Persist any repeating PFIFO SCHED_ERROR streak / `rc_sent` / quarantine
+        // progress observed during the probe even when arming fails (e.g. PGRAPH
+        // drain failed after PFIFO acknowledged the error), so retries reloading
+        // `irq_ctx` keep the updated streak and do not emit a duplicate Xid 8.
+        if let Some(irq_ctx) = self.live_irq_ctx() {
+            irq_ctx.publish_pfifo_sched_err_state(self.irq_servicer);
+        }
         if drained {
             self.settle_pfifo_sched_after_successful_refresh();
         }
@@ -15098,6 +15162,10 @@ impl Engine for LiveEngine {
         }
     }
 
+    fn recovery_unconfirmed_drained(&mut self, _gpu: u32) {
+        self.note_unconfirmed_recovery_drained();
+    }
+
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
             self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
@@ -18885,6 +18953,12 @@ impl Engine for LiveEnginePool {
     fn channel_retired(&mut self, _gpu: u32) {
         #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
         crate::uvm_interface_ffi::notify_backing_retirement();
+    }
+
+    fn recovery_unconfirmed_drained(&mut self, gpu: u32) {
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            e.note_unconfirmed_recovery_drained();
+        }
     }
 
     fn instance_begin(&mut self, gpu: u32, instance: Instance, phase: Phase) -> NvStatus {
@@ -42081,6 +42155,126 @@ mod tests {
                 eng.pfifo_sched_refresh_policy,
                 PfifoSchedRefreshPolicy::Preserve
             );
+
+            // 6. When no PFIFO scheduler-error state is active (`packed == 0`), draining
+            //    the last unconfirmed recovery clears `Preserve -> ClearOnRefresh` without
+            //    scheduling a spurious quiesced refresh.
+            POLL_RETRY_REQUESTS.set(0);
+            clear_gr_reset_deferred(eng.gpu_id);
+            eng.note_unconfirmed_recovery_drained();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::ClearOnRefresh
+            );
+            assert!(!take_irq_rearm_after_gr_reset(eng.gpu_id));
+            assert_eq!(POLL_RETRY_REQUESTS.get(), 0);
+
+            // 7. When PFIFO is breaker-quarantined under `Preserve`, draining the last
+            //    unconfirmed recovery via normal free/reap latches `PendingConfirmedClear`
+            //    and schedules a quiesced refresh that re-arms `PMC_BIT_PFIFO`.
+            eng.irq_servicer = seeded;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
+            }
+            eng.note_pfifo_sched_teardown_result(false);
+            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
+            eng.note_unconfirmed_recovery_drained();
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::PendingConfirmedClear
+            );
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            assert_eq!(POLL_RETRY_REQUESTS.get(), 1);
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert_eq!(
+                eng.pfifo_sched_refresh_policy,
+                PfifoSchedRefreshPolicy::ClearOnRefresh
+            );
+            assert_eq!(eng.irq_servicer.stuck_mask, 0);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn arm_pgraph_irq_failed_probe_publishes_pfifo_sched_state_without_duplicate_xid8() {
+        use nv_rs_core::gpu::gv100_irq_service::{
+            FECS_CURRENT_CTX, PFIFO_INTR_SCHED_ERROR, PFIFO_SCHED_ERROR_NEW_RUNLIST,
+        };
+        const PFIFO_SCHED_ERROR_BIT: u32 = 0x0000_0100;
+
+        with_pascal_cold_irq_fixture(|mock, pci, _lease| {
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.gpu_id = 0x1063;
+            eng.pci = pci;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+            eng.irq_ctx_slot = 0;
+
+            mock.with(|m| {
+                m.plain_regs.insert(0x0, 0x1360_00a1);
+                m.plain_regs.insert(0x2100, 0);
+                m.plain_regs.insert(
+                    u64::from(PFIFO_INTR_SCHED_ERROR),
+                    PFIFO_SCHED_ERROR_NEW_RUNLIST,
+                );
+                m.plain_regs
+                    .insert(u64::from(FECS_CURRENT_CTX), (1 << 31) | 0x0002_3456);
+                m.plain_regs.insert(0x40_0100, 0x0000_0001);
+                m.plain_regs.insert(0x40_0500, 1);
+                m.plain_regs.insert(u64::from(PMC_INTR_0), 0);
+                m.plain_regs.insert(u64::from(PMC_INTR_EN_0), 0);
+                m.plain_regs.insert(u64::from(PMC_INTR_EN_0) + 4, 0);
+                // First arming probe: PFIFO acknowledges `SCHED_ERROR` (advancing
+                // streak 3 -> 4 and emitting Xid 8), then PGRAPH ack fails (`drained == false`).
+                m.read_seq.insert(
+                    0x2100,
+                    std::collections::VecDeque::from([PFIFO_SCHED_ERROR_BIT, 0]),
+                );
+                m.fail_reg_writes.push(0x40_0100);
+            });
+
+            let mut seeded = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            seeded.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
+            seeded.pfifo_sched_err_streak = 3;
+            seeded.pfifo_sched_err_rc_sent = false;
+            eng.irq_servicer = seeded;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
+            }
+            eng.note_pfifo_sched_teardown_result(false);
+
+            let mut first_batch = FatalFaultBatch::new(eng.gpu_id);
+            assert!(!eng.arm_pgraph_irq_capturing(Some(&mut first_batch)));
+            assert_eq!(first_batch.len(), 1);
+            assert_eq!(first_batch.get(0).unwrap().xid_code, 8);
+            let published = eng.live_irq_ctx().unwrap().load_servicer();
+            assert_eq!(
+                published.pfifo_last_sched_err,
+                PFIFO_SCHED_ERROR_NEW_RUNLIST as u8
+            );
+            assert_eq!(published.pfifo_sched_err_streak, 4);
+            assert!(published.pfifo_sched_err_rc_sent);
+
+            // Retry after PGRAPH recovers while the same `PFIFO_INTR_SCHED_ERROR`
+            // reasserts: reloads published streak=4 / `rc_sent=true` and advances
+            // to streak=5 without emitting a duplicate Xid 8.
+            mock.with(|m| {
+                m.fail_reg_writes.clear();
+                m.plain_regs.insert(0x40_0100, 0);
+                m.read_seq.insert(
+                    0x2100,
+                    std::collections::VecDeque::from([PFIFO_SCHED_ERROR_BIT, 0]),
+                );
+            });
+            let mut retry_batch = FatalFaultBatch::new(eng.gpu_id);
+            assert!(eng.arm_pgraph_irq_capturing(Some(&mut retry_batch)));
+            assert_eq!(retry_batch.len(), 0);
+            assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 5);
+            assert!(eng.irq_servicer.pfifo_sched_err_rc_sent);
         });
     }
 
