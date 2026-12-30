@@ -994,6 +994,7 @@ MOCK_HEADERS: dict[str, str] = {
             int active_mutex_locks;
             int active_spinlocks;
             int active_srcu_locks;
+            int active_resv_locks;
             int live_allocs;
             int total_dev_refs;
             int total_pci_refs;
@@ -1544,6 +1545,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         assert(M.active_mutex_locks == 0);
         assert(M.active_spinlocks == 0);
         assert(M.active_srcu_locks == 0);
+        assert(M.active_resv_locks == 0);
         assert(M.drm_dev_enter_depth == 0);
         assert(M.total_pci_refs == 0);
         assert(M.total_page_refs == 0);
@@ -1974,8 +1976,21 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.fence_chains_live--;
         kfree(chain);
     }
-    int dma_resv_lock(struct dma_resv *obj, void *ctx) { (void)ctx; assert(obj->locked == 0); obj->locked = 1; return 0; }
-    void dma_resv_unlock(struct dma_resv *obj) { assert(obj->locked == 1); obj->locked = 0; }
+    int dma_resv_lock(struct dma_resv *obj, void *ctx) {
+        (void)ctx;
+        assert(obj != NULL);
+        assert(obj->locked == 0);
+        obj->locked = 1;
+        M.active_resv_locks++;
+        return 0;
+    }
+    void dma_resv_unlock(struct dma_resv *obj) {
+        assert(obj != NULL);
+        assert(obj->locked == 1);
+        assert(M.active_resv_locks > 0);
+        obj->locked = 0;
+        M.active_resv_locks--;
+    }
     int dma_resv_reserve_fences(struct dma_resv *obj, unsigned int num_fences) { (void)obj; (void)num_fences; return 0; }
     void dma_resv_add_fence(struct dma_resv *obj, struct dma_fence *fence, enum dma_resv_usage usage) {
         obj->attach_count++;
@@ -2061,6 +2076,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return 0;
     }
     void drm_gem_object_release(struct drm_gem_object *obj) {
+        assert(obj != NULL);
+        assert(!obj->_resv.locked);
+        assert(!obj->resv || !obj->resv->locked);
         if (obj->_resv.last_fence) {
             dma_fence_put(obj->_resv.last_fence);
             obj->_resv.last_fence = NULL;
