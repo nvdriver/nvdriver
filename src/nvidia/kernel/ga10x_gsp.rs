@@ -29,13 +29,28 @@ use nv_rs_core::gpu::ga10x_gsp::{self as fw, function, GSP_PAGE};
 use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 use nv_rs_core::gpu::gsp_image::GspFirmware;
 use nv_rs_core::gpu::gsp_sequencer::Command;
+use nv_rs_core::gpu::timer::init as timer_init;
 use nv_rs_core::gpu::{gsp_gmc, gsp_xid, msgq_gmc};
 
 unsafe extern "C" {
     fn nv_rs_gsp_strict_enabled() -> bool;
     fn nv_rs_pci_read32_irq(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32_irq(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_irq_after(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_write32_unless_suspend_revoked(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_pci_write32_after_unless_suspend_revoked(
+        pci: *mut c_void,
+        offset: u64,
+        value: u32,
+        before_write: Option<unsafe extern "C" fn(*mut c_void)>,
+        ctx: *mut c_void,
+    ) -> i32;
     fn nv_rs_pci_widen_dma(pci: *mut c_void, bits: u32) -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_os_sleep_us(microseconds: u32);
@@ -84,6 +99,16 @@ unsafe extern "C" {
     fn nv_rs_ga10x_fill_acpi_sysinfo(pci: *mut c_void, sysinfo: *mut u8, len: u32);
     fn nv_rs_unlock_ada_tensor() -> bool;
     fn nv_rs_ada_tensor_unlock_log(gpu_id: u32, status: u8, plm: u32, ss0: u32, ss1: u32);
+    fn nv_rs_unlock_ada_tpc() -> bool;
+    fn nv_rs_ada_tpc_drop_ms() -> u32;
+    fn nv_rs_ada_tpc_unlock_log(
+        gpu_id: u32,
+        status: u8,
+        plm: u32,
+        active_tpcs: u32,
+        candidate_tpcs: u32,
+        detail: u32,
+    );
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_rmapi_set_tensor_fp32_rate(gpu_id: u32, rate: u8);
     fn nv_rs_dyn_bar1_p2p() -> bool;
@@ -110,6 +135,7 @@ unsafe extern "C" {
     ) -> bool;
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_rmapi_lock_is_contended() -> bool;
+    fn nv_rs_pci_check_bar0_write32(pci: *mut c_void, offset: u64) -> i32;
 }
 
 /// Thin `RegisterIo` adapter over the PCI IRQ-safe MMIO helpers for core `gsp_boot` routines.
@@ -128,6 +154,40 @@ impl PciRegIo<'_> {
             unsafe { nv_rs_pci_write32_irq(self.0, offset, value) }
         }
     }
+
+    fn write_after<F: FnOnce()>(&self, offset: u32, value: u32, before_write: F) -> i32 {
+        unsafe extern "C" fn invoke<F: FnOnce()>(ctx: *mut c_void) {
+            // SAFETY: `ctx` points to the live stack-allocated `Option<F>` in `write_after`,
+            // invoked at most once synchronously before `write_after` returns.
+            if let Some(cb) = unsafe { (*(ctx as *mut Option<F>)).take() } {
+                cb();
+            }
+        }
+        let mut cb = Some(before_write);
+        let ctx = (&mut cb as *mut Option<F>).cast::<c_void>();
+        let offset = u64::from(offset);
+        if let Some(failed) = self.1 {
+            // SAFETY: `self.0` is the live PCI lease for this GPU session, and `ctx` remains
+            // valid for the synchronous duration of the C helper call.
+            let rc = unsafe {
+                nv_rs_pci_write32_after_unless_suspend_revoked(
+                    self.0,
+                    offset,
+                    value,
+                    Some(invoke::<F>),
+                    ctx,
+                )
+            };
+            if rc != 0 {
+                failed.set(true);
+            }
+            rc
+        } else {
+            // SAFETY: `self.0` is the live PCI lease for this GPU session, and `ctx` remains
+            // valid for the synchronous duration of the C helper call.
+            unsafe { nv_rs_pci_write32_irq_after(self.0, offset, value, Some(invoke::<F>), ctx) }
+        }
+    }
 }
 
 impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo<'_> {
@@ -142,6 +202,16 @@ impl nv_rs_core::gpu::registers::RegisterIo for PciRegIo<'_> {
         if self.write(offset, value) != 0 {
             return Err(nv_rs_abi::NvStatus(0x40));
         }
+        Ok(())
+    }
+}
+
+impl timer_init::Io for PciRegIo<'_> {
+    fn system_time(&mut self) -> Result<timer_init::SystemTime, nv_rs_abi::NvStatus> {
+        Ok(crate::clock::LinuxClock.system_time())
+    }
+    /// The status says the same, and the caller logs it.
+    fn diagnostic(&mut self, _: timer_init::Diagnostic) -> Result<(), nv_rs_abi::NvStatus> {
         Ok(())
     }
 }
@@ -315,6 +385,20 @@ fn gmc_family_check(pci: *mut c_void, gmc: bool, boot: &BootId, boot0: u32) -> R
     }
     error(pci, b"gmc: this driver profile does not boot this GPU (PMC_BOOT_0)\0", u64::from(boot0), 0, 0, 0);
     Err(EOPNOTSUPP)
+}
+
+/// Notice logged when `gsp_abi` is ignored on the `ga10x_gsp=1` R580 path; skipped for driver-profile (`ga10x_gsp_rm`) boots.
+fn gsp_abi_override_note(
+    gmc: bool,
+    abi: nv_rs_core::gpu::gsp_rpc::GspAbiVersion,
+) -> Option<&'static [u8]> {
+    if !gmc && abi != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
+        Some(
+            b"GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)\0",
+        )
+    } else {
+        None
+    }
 }
 
 /// Log label for the GSP-RM `.fwimage` copy, named for the container the family loads.
@@ -774,11 +858,16 @@ impl msgq_gmc::Regs for PciRegIo<'_> {
     fn read(&mut self, reg: u32) -> u32 {
         Regs(self.0).rd(reg)
     }
-    fn write(&mut self, reg: u32, value: u32) {
-        let _ = PciRegIo::write(self, reg, value);
-    }
-    fn try_write(&mut self, reg: u32, value: u32) -> bool {
-        PciRegIo::write(self, reg, value) == 0
+    fn write_checked(
+        &mut self,
+        reg: u32,
+        value: u32,
+        before_write: impl FnOnce(),
+    ) -> Result<(), i32> {
+        match PciRegIo::write_after(self, reg, value, before_write) {
+            0 => Ok(()),
+            rc => Err(rc),
+        }
     }
 }
 
@@ -876,9 +965,6 @@ pub(crate) struct RcNotify {
     pub info_type: u32,
     pub instblk: u64,
     pub instblk_aperture: u32,
-    /// TSG scope: the members up to this `alloc_seq` are written and notified (an earlier pass that a busy write
-    /// stopped); the next pass resumes after them.
-    pub tsg_done: u64,
     /// TSG scope: the highest `alloc_seq` a member may have, the last channel allocated before the record was queued
     /// (`u64::MAX` until a channel is allocated after it).
     pub tsg_limit: u64,
@@ -904,8 +990,8 @@ pub(crate) struct RcNotify {
 }
 
 /// One order for the CPU-RM notification actions being armed and the RC records arriving: a record handled later
-/// than stock would (a busy notifier, a channel freed meanwhile) still notifies only the actions that existed when it
-/// arrived.
+/// than stock would (one an RPC wait read, a channel freed meanwhile) still notifies only the actions that existed when
+/// it arrived.
 static EVENT_ORDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The next number of [`EVENT_ORDER`], above every one handed out before.
@@ -928,35 +1014,6 @@ pub(crate) struct GoneChannel {
     /// record, and a DMA that outlives the channel still gets the wake (the id tells a reused handle apart).
     pub err_ctxdma: u32,
     pub err_ctxdma_id: u64,
-}
-
-/// How long a GPU's Xid lines have waited for a busy RC notifier ([`Ga10xGsp::rc_busy_holds_xids`]): the first pass
-/// that found the queue's head busy, `0` while no write is busy. Kept for the GPU rather than per record, so busy
-/// records that follow one another do not restart the wait. Plain fields: lives in zero-initialised memory.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct RcXidHold {
-    since_ns: u64,
-}
-
-impl RcXidHold {
-    /// A pass found the queue's head busy at `now_ns`: whether the GPU's Xid lines still wait for it. Stock writes the
-    /// notifier in `_kgspRpcRCTriggered`, before the Xid is reported, so the line follows the notifier; a busy
-    /// notifier (an overlapping DMA unmap) holds the lines from the first busy pass of the episode for at most
-    /// [`gsp_xid::EMPTY_LOG_HOLD_NS`], the bound the Xid queue already gives a report that waits for its RC, whichever
-    /// records are busy in turn. After that the lines print before the notifier is written, and the notifier follows
-    /// when the memory is free.
-    pub(crate) fn busy(&mut self, now_ns: u64) -> bool {
-        if self.since_ns == 0 {
-            self.since_ns = now_ns.max(1);
-            return true;
-        }
-        now_ns.saturating_sub(self.since_ns) < gsp_xid::EMPTY_LOG_HOLD_NS
-    }
-
-    /// A pass wrote every queued record without a busy write: the next busy one starts a new wait.
-    pub(crate) fn clear(&mut self) {
-        self.since_ns = 0;
-    }
 }
 
 impl RcNotify {
@@ -1077,11 +1134,16 @@ pub(crate) struct Ga10xGsp {
     /// (function, sequence) of requests whose replies were not waited for or timed out: dropped when they come.
     stale: [(u32, u32); fw::RPC_STALE_SLOTS],
     stale_next: usize,
+    parked: fw::Parked,
+    /// The parked request's reply; allocated by the first one.
+    park_buf: Option<Bytes>,
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
+    /// Opt-in Ada (`AD102`–`AD107`) 3-phase `GPC_OVR` handoff state (all-zero = `Inactive`).
+    ada_tpc_ovr: nv_rs_core::gpu::ada_tpc_unlock::AdaTpcOvrHandoff,
     seq_mismatch: u32,
     pub boot_id: nv_rs_core::gpu::chip_arch::BootId,
     pub fw_family: nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily,
@@ -1109,6 +1171,8 @@ pub(crate) struct Ga10xGsp {
     ucodes_len: u64,
     /// Where GSP-RM saves itself for a sleep.
     save: sleep::SaveArea,
+    /// 615: GSP-RM sent `GMCAPI_CMD_GSP_RESUME_DONE` since [`Ga10xGsp::sleep_resume`] started it.
+    resume_done: bool,
     /// `fwWprLayoutOffset` of the static info: where the boot firmware put the non-WPR heap and FRTS.
     pub(crate) wpr_offsets: [u64; 2],
     /// 615: the RM task queue pair (`msgq.c` state; head and tail live in GSP registers).
@@ -1118,6 +1182,9 @@ pub(crate) struct Ga10xGsp {
     gmc_rx_stalls: u8,
     /// 615: the static info from the `GSP_INIT` answer, in the form the kernel side uses.
     pub static_gmc: fw::StaticInfo,
+    /// 615: the reserved regions of that answer's region table. Not in `fw::StaticInfo`, which is moved by value and
+    /// may not grow past what the compiler copies without a `memcpy` call.
+    pub(crate) reserved_gmc: nv_rs_core::gpu::fb_heap_gmc::ReservedRegions,
     /// Channel id the CE scrubber is watching. `0` means none. An `EVENT_RC_TRIGGERED`
     /// for this id sets `scrub_rc`. The scrubber consumes the flag; this struct only records it.
     pub scrub_watch_chid: u32,
@@ -1128,6 +1195,7 @@ pub(crate) struct Ga10xGsp {
     ecc_acks_owed: u32,
     /// The last send failed: only the deferred event pass tries again ([`Self::flush_new_ecc_acks`]).
     ecc_ack_failed: bool,
+    deferred_ack_logged: bool,
     /// Sends of the owed `ECC_NOTIFIER_WRITE_ACK` that published nothing, in a row: deferred event passes retry it
     /// until [`ECC_ACK_RETRIES`], then it is dropped and logged.
     ecc_ack_tries: u8,
@@ -1148,8 +1216,6 @@ pub(crate) struct Ga10xGsp {
     /// front before it grows.
     rc_notify: AutoKernelVec<RcNotify>,
     rc_notify_head: usize,
-    /// How long the Xid lines have waited for a busy head of `rc_notify`.
-    rc_xid_hold: RcXidHold,
 }
 
 /// Whether Booter is told to start GSP-RM of the GPU behind `pci` with boost clocks
@@ -2137,7 +2203,12 @@ impl Ga10xGsp {
             }
             Err(gsp_image::FirmwareProbeError::Request(failure)) => {
                 let err = failure.errno();
-                self.error(b"gsp firmware: request_firmware\0", err as u64, 0, 0, 0);
+                let message: &'static [u8] = if err == -2 {
+                    b"gsp firmware: matching release image missing; install under nvdriver/<release>/\0"
+                } else {
+                    b"gsp firmware: request_firmware\0"
+                };
+                self.error(message, err as u64, 0, 0, 0);
                 return Err(err);
             }
         };
@@ -2706,11 +2777,24 @@ impl Ga10xGsp {
     /// One message into the element scratch (its RPC header and payload from offset 0). `Ok(None)`: none within
     /// `timeout_us`, or a malformed one was dropped. A message that cannot be dropped either (its element header's
     /// page count is no good) stops the transport: every later RPC fails with ENODEV until the GPU is torn down.
-    #[inline(never)]
     fn recv(&mut self, timeout_us: u64) -> Result<Option<fw::RpcReply>, i32> {
+        Ok(match self.recv_status(timeout_us)? {
+            MsgRead::Reply(reply) => Some(reply),
+            MsgRead::Empty | MsgRead::Incomplete | MsgRead::Dropped => None,
+        })
+    }
+
+    fn valid_element_pages(head: &[u8], q_count: u32) -> Option<u32> {
+        let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
+        let pages = fw::element_pages(head, RPC_ABI).ok()?;
+        (pages != 0 && pages <= max_pages && pages < q_count).then_some(pages)
+    }
+
+    #[inline(never)]
+    fn recv_status(&mut self, timeout_us: u64) -> Result<MsgRead, i32> {
         let mut head = [0u8; MSGQ_HEAD_BYTES];
         let Some(rptr) = self.msgq_head(timeout_us, &mut head)? else {
-            return Ok(None);
+            return Ok(MsgRead::Empty);
         };
         let q = self.queues;
         let abi = RPC_ABI;
@@ -2719,20 +2803,22 @@ impl Ga10xGsp {
             Ok(r) if (r.length as usize) <= fw::MAX_ELEMENT_BYTES - hdr => r,
             _ => return self.drop_message(rptr, &head),
         };
-        // GSP-RM moves its write pointer once the whole element is in place; a message longer than that is no good
-        let pages = match fw::element_pages(&head, abi) {
-            Ok(p) if (p as usize) * GSP_PAGE as usize >= hdr + rpc.length as usize => p,
-            _ => (hdr + rpc.length as usize).div_ceil(GSP_PAGE as usize) as u32,
+        // Size the element strictly from its own header (matching stock 580
+        // `GspMsgQueueReceiveStatus`, which consumes `pCQE->elemCount` elements
+        // and never inflates it from `rpc.length`). A record whose `rpc.length`
+        // exceeds its element pages is dropped by `pages` so it cannot absorb
+        // the next record in the queue.
+        let Some(pages) = Self::valid_element_pages(&head, q.count) else {
+            return self.drop_message(rptr, &head);
         };
         if timeout_us == 0 {
-            let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
             if self.msgq_used_from(rptr) < pages {
-                if pages == 0 || pages > max_pages || pages >= q.count {
-                    return self.drop_message(rptr, &head);
-                }
-                return Ok(None);
+                return Ok(MsgRead::Incomplete);
             }
         } else if !poll_sleep(1_000_000, || self.msgq_used_from(rptr) >= pages) {
+            return self.drop_message(rptr, &head);
+        }
+        if (pages as usize) * (GSP_PAGE as usize) < hdr + rpc.length as usize {
             return self.drop_message(rptr, &head);
         }
         let len = rpc.length as usize;
@@ -2744,14 +2830,14 @@ impl Ga10xGsp {
             self.shm_read(q.msgq_entry(0), &mut elem[first..len])?;
         }
         self.shm_wr32(q.msgq_read_ptr(), (rptr + pages) % q.count)?;
-        Ok(Some(rpc))
+        Ok(MsgRead::Reply(rpc))
     }
 
-    /// A message whose RPC header is no good (length out of range, or longer than what GSP-RM wrote): skipped by the
-    /// page count of its element header when that fits what is in the queue, so the queue keeps moving; otherwise the
-    /// transport stops (`running` off), since the read pointer cannot be placed again.
+    /// A message whose RPC header is no good (length out of range, or longer than its element header's page count):
+    /// skipped by the page count of its element header when that fits what is in the queue, so the queue keeps moving;
+    /// otherwise the transport stops (`running` off), since the read pointer cannot be placed again.
     #[inline(never)]
-    fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<Option<fw::RpcReply>, i32> {
+    fn drop_message(&mut self, rptr: u32, head: &[u8]) -> Result<MsgRead, i32> {
         let abi = RPC_ABI;
         let q = self.queues;
         let elem_pages = fw::element_pages(head, abi).unwrap_or(0);
@@ -2759,8 +2845,7 @@ impl Ga10xGsp {
             Ok(r) => (r.length, r.function),
             Err(_) => (0, 0),
         };
-        let max_pages = (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32;
-        if elem_pages == 0 || elem_pages > max_pages || elem_pages > self.msgq_used() {
+        if Self::valid_element_pages(head, q.count).is_none_or(|p| p > self.msgq_used()) {
             self.error(
                 b"msgq: bad message, cannot skip it: GSP-RM transport stopped (length, function, pages, rptr)\0",
                 u64::from(length),
@@ -2779,7 +2864,7 @@ impl Ga10xGsp {
             u64::from(rptr),
         );
         self.shm_wr32(q.msgq_read_ptr(), (rptr + elem_pages) % q.count)?;
-        Ok(None)
+        Ok(MsgRead::Dropped)
     }
 
     fn mark_stale(&mut self, function: u32, seq: u32) {
@@ -2799,16 +2884,17 @@ impl Ga10xGsp {
 
     /// Waits for the reply to `function` (sequence `seq`), handling the events GSP-RM sends meanwhile. Replies left
     /// by requests that timed out or were sent without waiting are recognized by their sequence and dropped.
+    fn wait(&mut self, function: u32, seq: u32, rx: &mut [u8], timeout_ms: u64) -> Result<(u32, usize), i32> {
+        self.wait_until(function, seq, rx, now_ns() + timeout_ms * 1_000_000)
+    }
+
+    /// [`Self::wait`] with its deadline as a time of the clock.
     #[inline(never)]
-    fn wait(
-        &mut self,
-        function: u32,
-        seq: u32,
-        rx: &mut [u8],
-        timeout_ms: u64,
-    ) -> Result<(u32, usize), i32> {
-        let end = now_ns() + timeout_ms * 1_000_000;
+    fn wait_until(&mut self, function: u32, seq: u32, rx: &mut [u8], end: u64) -> Result<(u32, usize), i32> {
         loop {
+            if self.ada_tpc_ovr.is_active() {
+                self.step_ada_tpc_ovr();
+            }
             // `_kgspRpcRecvPoll` looks whether GSP-RM can still answer before it looks at the timeout: such a wait ends
             // with ENODEV and counts no timeout, once the queue is read to its end without sleeping
             let refused = self.rpc_refused();
@@ -2838,7 +2924,13 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(ETIMEDOUT);
             }
-            let poll_us = if refused { 0 } else { left.min(GONE_CHECK_US) };
+            let poll_us = if refused {
+                0
+            } else if self.ada_tpc_ovr.is_active() {
+                left.min(200)
+            } else {
+                left.min(GONE_CHECK_US)
+            };
             let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
             let read = self
                 .posted_room_for_read(function, seq, poll_us)
@@ -2853,6 +2945,9 @@ impl Ga10xGsp {
                     return Err(ended.err().unwrap_or(ENODEV));
                 }
             };
+            if self.park_reply(&m) {
+                continue;
+            }
             let n = m.payload_len();
             if m.function == function {
                 let event = function >= 0x1000;
@@ -2904,6 +2999,11 @@ impl Ga10xGsp {
             self.flush_ecc_acks_in_poll();
         }
     }
+}
+
+/// A header that does not parse is no post: `recv` drops the message.
+fn head_is_post(head: &[u8]) -> bool {
+    fw::parse_reply_abi(head, RPC_ABI).is_ok_and(|r| r.function == function::EVENT_POST_EVENT)
 }
 
 impl fw::LargeRpcIo for Ga10xGsp {
@@ -3077,7 +3177,6 @@ impl Ga10xGsp {
                     instblk_aperture: rc.instblk_aperture.unwrap_or(0),
                     partition: rc.partition_attribution_id,
                     handler_615: rc.channel_info_type.is_some(),
-                    tsg_done: 0,
                     tsg_limit: u64::MAX,
                     tsg_gate: 0,
                     channel_gone: false,
@@ -3281,7 +3380,7 @@ impl Ga10xGsp {
         let head = self.rc_notify_head;
         if let Some(waiting) = self.rc_notify.0.as_mut_slice().get_mut(head..) {
             for rc in waiting.iter_mut() {
-                if seq > rc.tsg_done && seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
+                if seq <= rc.tsg_limit && (rc.tsg_gate == 0 || seq < rc.tsg_gate) && reaches(rc) {
                     rc.tsg_gate = seq;
                 }
             }
@@ -3303,24 +3402,6 @@ impl Ga10xGsp {
     #[cfg(test)]
     pub(crate) fn test_ecc_ack_failed(&mut self) {
         self.ecc_ack_failed = true;
-    }
-
-    /// A pass found the head of the RC queue busy at `now_ns`: whether the Xid lines still wait ([`RcXidHold::busy`]).
-    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
-        self.rc_xid_hold.busy(now_ns)
-    }
-
-    /// A pass wrote every queued RC without a busy write ([`RcXidHold::clear`]).
-    pub(crate) fn rc_not_busy(&mut self) {
-        self.rc_xid_hold.clear();
-    }
-
-    /// Stores the progress of a record [`Self::peek_rc_notify`] returned and leaves it queued ([`RcNotify::tsg_done`]).
-    pub(crate) fn keep_rc_notify(&mut self, rc: RcNotify) {
-        let head = self.rc_notify_head;
-        if let Some(slot) = self.rc_notify.0.as_mut_slice().get_mut(head) {
-            *slot = rc;
-        }
     }
 
     /// A channel was allocated with `alloc_seq` `last + 1`: no RC queued before it reaches it as a TSG member.
@@ -3427,6 +3508,16 @@ impl Ga10xGsp {
     /// A request went unanswered (`_kgspRpcRecvPoll`; `kgspRecvPoll_IMPL` in 615.71.09+): the third one gives GSP-RM
     /// up. An answer in between does not restart the count: stock's `timeoutCount = 0` stands behind a loop that is
     /// left only by `goto done`, in 580.178.04, 615.71.09 and 620.85.02 alike. Stock divergence SD-40.
+    /// Unanswered requests so far ([`Self::rpc_timed_out`]); the [`RPC_TIMEOUT_RESET_THRESHOLD`]th gives GSP-RM up.
+    pub(crate) fn rpc_timeouts(&self) -> u8 {
+        self.rpc_timeouts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_rpc_timeouts_for_test(&mut self, n: u8) {
+        self.rpc_timeouts = n;
+    }
+
     fn rpc_timed_out(&mut self) {
         self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
         if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
@@ -3445,11 +3536,19 @@ impl Ga10xGsp {
     /// (`_issueRpcAsync`). Called once the message has been handled (the element scratch is free again), and by the
     /// event pass for the requests that waited behind RCs. The first failed send ends the call.
     pub(crate) fn flush_async(&mut self) {
-        self.flush_async_with(false);
+        self.flush_async_with(false, true);
     }
 
-    /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now.
-    fn flush_async_with(&mut self, no_wait: bool) {
+    /// [`Self::flush_async`] from a deferred pass. While an RPC is parked it is a pass that the waiting RPC's lock
+    /// keeps out: it takes only the room there is now, and a send that fails uses up none of the ack's tries.
+    pub(crate) fn flush_async_deferred(&mut self) {
+        let parked = self.parked != fw::Parked::Free;
+        self.flush_async_with(parked, !parked);
+    }
+
+    /// [`Self::flush_async`]; with `no_wait` each send takes only the command-queue room there is now, and only a
+    /// `counted` one that fails uses up a try.
+    fn flush_async_with(&mut self, no_wait: bool, counted: bool) {
         if !self.ecc_ack_owed() {
             return;
         }
@@ -3461,23 +3560,29 @@ impl Ga10xGsp {
             let Err((e, published)) = self.send_async(f, &[], no_wait) else {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
+                self.deferred_ack_logged = false;
                 self.ecc_ack_failed = false;
                 continue;
             };
-            self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(1);
-            self.ecc_ack_failed = true;
-            self.error(
-                b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
-                e as u64,
-                u64::from(published),
-                u64::from(self.ecc_ack_tries),
-                0,
-            );
+            self.ecc_ack_tries = self.ecc_ack_tries.saturating_add(u8::from(counted));
+            // one line for a run of passes that do not count: they come every 1 ms while the RPC is parked
+            if counted || !self.deferred_ack_logged {
+                self.error(
+                    b"ECC_NOTIFIER_WRITE_ACK not sent (errno, published, tries)\0",
+                    e as u64,
+                    u64::from(published),
+                    u64::from(self.ecc_ack_tries),
+                    0,
+                );
+            }
+            self.deferred_ack_logged = !counted;
+            self.ecc_ack_failed |= counted;
             // A send that published nothing leaves the ack owed: a deferred event pass sends it again
             // (ga10x_events::retry sees [`Self::ecc_ack_owed`]), up to ECC_ACK_RETRIES passes.
             if published || self.ecc_ack_tries >= ECC_ACK_RETRIES {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
+                self.deferred_ack_logged = false;
             }
             if self.ecc_ack_owed() {
                 // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's
@@ -3494,7 +3599,7 @@ impl Ga10xGsp {
     /// [`ECC_ACK_RETRIES`], so one pass makes at most one that fails.
     pub(crate) fn flush_new_ecc_acks(&mut self) {
         if !self.ecc_ack_failed {
-            self.flush_async();
+            self.flush_async_deferred();
         } else if self.ecc_ack_owed() {
             // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
             // event work (`schedule_delayed_work`, rmapi_node.c); it takes no lock and is safe in any context.
@@ -3509,7 +3614,7 @@ impl Ga10xGsp {
     /// as [`Self::flush_new_ecc_acks`] does.
     fn flush_ecc_acks_in_poll(&mut self) {
         if !self.ecc_ack_failed {
-            self.flush_async_with(true);
+            self.flush_async_with(true, true);
         } else if self.ecc_ack_owed() {
             // SAFETY: as in `flush_new_ecc_acks`.
             unsafe { nv_rs_rmapi_engine_events_later() };
@@ -3696,8 +3801,7 @@ impl Ga10xGsp {
         if self.msgq_head(timeout_us, &mut head)?.is_none() {
             return Ok(false);
         }
-        // a header that does not parse is no post: `recv` drops the message
-        if fw::parse_reply_abi(&head, RPC_ABI).is_ok_and(|r| r.function == function::EVENT_POST_EVENT) {
+        if head_is_post(&head) {
             return Err(self.no_posted_room(function, seq));
         }
         Ok(true)
@@ -3874,7 +3978,7 @@ impl Ga10xGsp {
                 Ok(Some(m)) => m,
                 Ok(None) | Err(_) => break,
             };
-            if self.take_stale(m.function, m.sequence) {
+            if self.park_reply(&m) || self.take_stale(m.function, m.sequence) {
                 continue;
             }
             if m.function >= 0x1000 {
@@ -3882,7 +3986,7 @@ impl Ga10xGsp {
                 drained += 1;
             }
         }
-        self.flush_async();
+        self.flush_async_deferred();
         if self.running && self.msgq_used() >= 1 {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
@@ -3927,12 +4031,210 @@ impl Ga10xGsp {
                 StatusRecord::Awaited | StatusRecord::Ignored => {}
             }
         }
-        self.flush_async();
+        self.flush_async_deferred();
         // a record that cannot be read is retried by a few deferred passes, not every millisecond for ever
         if self.has_pending_msgq() && self.gmc_rx_stalls < GMC_RX_STALL_RETRIES {
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
         drained
+    }
+
+    /// Sends `tx` without waiting. The caller may then give the RM API node's lock away until [`Self::park_over`], and
+    /// takes the reply with [`Self::park_collect`]. `Err((_, false))`: not sent, so it goes the ordinary way.
+    #[inline(never)]
+    pub fn park_send(&mut self, function: u32, tx: &[u8]) -> Result<u32, (i32, bool)> {
+        use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        // two transports of one GPU that follow each other do not share them
+        static TICKETS: AtomicU32 = AtomicU32::new(0);
+        if self.rpc_refused() {
+            return Err((ENODEV, false));
+        }
+        if self.gmc || self.parked != fw::Parked::Free || tx.len() > fw::max_rpc_payload(RPC_ABI) {
+            return Err((EBUSY, false));
+        }
+        if self.park_buf.is_none() {
+            self.park_buf = Some(Bytes::zeroed(fw::MAX_ELEMENT_BYTES).map_err(|e| (e, false))?);
+        }
+        let seq = fw::LargeRpcIo::take_seq(self);
+        // only into the room there is now: the caller sends under the lock when there is none, and waits there once
+        self.push_with(function, tx, seq, true).map_err(|e| (e, false))?;
+        let ticket = TICKETS.fetch_add(1, Relaxed);
+        let deadline_ns = now_ns() + RPC_TIMEOUT_MS * 1_000_000;
+        self.parked = fw::Parked::Sent { ticket, function, seq, deadline_ns };
+        Ok(ticket)
+    }
+
+    /// Keeps the message in the element scratch when it is the parked request's reply.
+    fn park_reply(&mut self, m: &fw::RpcReply) -> bool {
+        let fw::Parked::Sent { ticket, .. } = self.parked else {
+            return false;
+        };
+        let Some(kept) = self.park_buf.as_mut().filter(|_| self.parked.is_reply(m.function, m.sequence)) else {
+            return false;
+        };
+        let len = m.payload_len().min(fw::MAX_ELEMENT_BYTES - fw::RPC_HEADER_BYTES);
+        // SAFETY: `elem` is `MAX_ELEMENT_BYTES` long, owned by this transport and apart from `park_buf`.
+        let elem = unsafe { core::slice::from_raw_parts(self.elem, fw::MAX_ELEMENT_BYTES) };
+        fw::copy(&mut kept.get()[..len], &elem[fw::RPC_HEADER_BYTES..][..len]);
+        self.parked = fw::Parked::Answered { ticket, result: m.result, len };
+        true
+    }
+
+    /// Whether GSP-RM's next message is an `EVENT_POST_EVENT`, looked at in place. `None`: there is none to look at.
+    fn next_is_post(&mut self) -> Result<Option<bool>, i32> {
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        Ok(self.msgq_head(0, &mut head)?.map(|_| head_is_post(&head)))
+    }
+
+    /// Ends the wait of the parked request with the error of a read: as the synchronous wait, no timeout is counted.
+    fn park_fail(&mut self, errno: i32) {
+        if let fw::Parked::Sent { ticket, function, seq, .. } = self.parked {
+            self.mark_stale(function, seq);
+            self.parked = fw::Parked::Failed { ticket, errno };
+        }
+    }
+
+    /// Reads what GSP-RM has queued, at most 64 messages, without waiting. `true` once `ticket` was answered or is not
+    /// here, or GSP-RM will not answer it. A reply that is there counts also after the deadline or a loss: others may
+    /// have held the lock until then.
+    pub fn park_over(&mut self, ticket: u32) -> bool {
+        self.park_read(ticket, false).0
+    }
+
+    /// Whether the next message is one only the synchronous reader ends: its element header asks for more pages
+    /// than are in the queue. That reader gives the pages 1 s, then drops it or stops the transport.
+    fn head_needs_wait(&mut self) -> Result<bool, i32> {
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        let Some(rptr) = self.msgq_head(0, &mut head)? else {
+            return Ok(false);
+        };
+        let hdr = fw::element_header_bytes(RPC_ABI);
+        // a length or element page count that is no good is dropped at once by every reader
+        let Ok(rpc) = fw::parse_reply_abi(&head, RPC_ABI) else {
+            return Ok(false);
+        };
+        if (rpc.length as usize) > fw::MAX_ELEMENT_BYTES - hdr {
+            return Ok(false);
+        }
+        let Some(pages) = Self::valid_element_pages(&head, self.queues.count) else {
+            return Ok(false);
+        };
+        Ok(pages > self.msgq_used_from(rptr))
+    }
+
+    /// [`Self::park_over`], where the look stopped, and whether the request's time was over when it began. With
+    /// `collect` the look is the collection's, under the lock for as long as it takes.
+    fn park_read(&mut self, ticket: u32, collect: bool) -> (bool, ParkStop, bool) {
+        let late = !self.parked.pending(ticket, now_ns());
+        let ended = late || self.rpc_refused();
+        for _ in 0..64 {
+            if !self.parked.is_sent(ticket) {
+                return (true, ParkStop::Other, late);
+            }
+            // a look that began with time left ends with that time, as the synchronous wait does
+            if !late && !self.parked.pending(ticket, now_ns()) {
+                return (true, ParkStop::Other, late);
+            }
+            if !self.posted_room() {
+                match self.next_is_post() {
+                    Ok(Some(false)) => {}
+                    Ok(Some(true)) => {
+                        // the event pass empties the ring while the lock is free
+                        // SAFETY: as in `flush_new_ecc_acks`.
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                        return (ended, ParkStop::BehindPost, late);
+                    }
+                    // a read now could take a post that comes only after this look
+                    Ok(None) => return (ended, ParkStop::Other, late),
+                    Err(e) => {
+                        self.park_fail(e);
+                        return (true, ParkStop::Other, late);
+                    }
+                }
+            }
+            let read = match self.head_needs_wait() {
+                // with time left, entered as the synchronous reader enters it: 1 s for its pages
+                Ok(true) if collect && !late && !self.rpc_refused() => self.recv_status(1),
+                // hand the page wait to collection, which holds the lock for it
+                Ok(true) if !collect && !late => return (true, ParkStop::Unread, late),
+                // after refusal or expiry, take only what is here now
+                Ok(_) => self.recv_status(0),
+                Err(e) => Err(e),
+            };
+            #[cfg(test)]
+            if let Some(pages) = PUBLISH_AFTER_READ.take() {
+                self.test_replies_written(pages);
+            }
+            #[cfg(test)]
+            {
+                let step_ns = ADVANCE_NS_AFTER_READ.get();
+                if step_ns != 0 {
+                    // SAFETY: single-threaded host test clock helper.
+                    unsafe { fixture_clock_advance(step_ns) };
+                }
+            }
+            match read {
+                Ok(MsgRead::Reply(m)) => {
+                    if !self.park_reply(&m) && !self.take_stale(m.function, m.sequence) && m.function >= 0x1000 {
+                        let _ = self.event(&m);
+                        self.flush_ecc_acks_in_poll();
+                    }
+                }
+                Ok(MsgRead::Dropped) => {}
+                Ok(MsgRead::Incomplete) => return (ended, ParkStop::Unread, late),
+                Ok(MsgRead::Empty) => return (ended, ParkStop::Other, late),
+                Err(e) => {
+                    self.park_fail(e);
+                    return (true, ParkStop::Other, late);
+                }
+            }
+        }
+        let sent = self.parked.is_sent(ticket);
+        (ended || !sent, if sent { ParkStop::Unread } else { ParkStop::Other }, late)
+    }
+
+    /// Ends `ticket`: its reply, `(rpc_result, reply bytes)` with up to `rx.len()` copied, or why there is none.
+    /// `None` when it is not here.
+    #[inline(never)]
+    pub fn park_collect(&mut self, ticket: u32, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
+        // the queue may have moved on, or room come, since the caller's last look
+        let (_, stop, late) = self.park_read(ticket, true);
+        let result = self.park_end(ticket, stop, late, rx);
+        // as after the synchronous wait: what a message asked for while it was read. Not for a ticket that is not here.
+        if result.is_some() {
+            self.flush_async();
+        }
+        result
+    }
+
+    /// [`Self::park_collect`] after its look, which stopped at `stop` and began after the request's time when `late`.
+    /// A request with time left is the synchronous wait's from here, to its own deadline. A late one counts a timeout
+    /// of GSP-RM only when its look read the queue to its end.
+    fn park_end(&mut self, ticket: u32, stop: ParkStop, late: bool, rx: &mut [u8]) -> Option<Result<(u32, usize), i32>> {
+        Some(match self.parked.take(ticket)? {
+            fw::Parked::Answered { result, len, .. } => {
+                let n = len.min(rx.len());
+                fw::copy(&mut rx[..n], &self.park_buf.as_mut()?.get()[..n]);
+                Ok((result, len))
+            }
+            fw::Parked::Sent { function, seq, deadline_ns, .. } if !late => self.wait_until(function, seq, rx, deadline_ns),
+            fw::Parked::Sent { function, seq, .. } => {
+                self.mark_stale(function, seq);
+                if self.rpc_refused() {
+                    Err(ENODEV)
+                } else if stop == ParkStop::BehindPost {
+                    // no timeout of GSP-RM: its reply may be behind the post that could not be read
+                    Err(self.no_posted_room(function, seq))
+                } else {
+                    if stop != ParkStop::Unread {
+                        self.rpc_timed_out();
+                    }
+                    Err(ETIMEDOUT)
+                }
+            }
+            fw::Parked::Failed { errno, .. } => Err(errno),
+            fw::Parked::Free => return None,
+        })
     }
 
     /// One RPC: the request, then its reply (`(rpc_result, reply payload bytes)`; up to `rx.len()` copied).
@@ -4933,17 +5235,44 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
-    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    /// What stock does before it starts GSP-RM on a GPU without FSP, at a boot (`kgspInitRm_IMPL`) and at a resume
+    /// (`gpuPowerManagementResume`): it waits until the GPU's own boot is over (`kgspWaitForGfwBootOk_TU102`) and then
+    /// sets the GPU's clock, which GSP-RM reads, to the system's time (`tmrSetCurrentTime_GV100`).
     #[inline(never)]
-    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
-        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+    fn wait_gfw_boot_and_set_time(&mut self) -> Result<(), i32> {
+        const TIMEOUT_US: u64 = 2_050_000; // `GPU_GFW_BOOT_COMPLETION_TIMEOUT_US`
+        let Some(regs) = fw::gsp_after_reset_regs(self.fw_family) else {
             return Ok(());
+        };
+        let t0 = now_ns();
+        let mut seen = [0u32; 5];
+        let done = poll_sleep(TIMEOUT_US, || {
+            for (value, reg) in seen.iter_mut().zip(regs) {
+                *value = self.rd(reg);
+            }
+            fw::gsp_after_reset(self.fw_family, seen) != fw::GspAfterReset::Booting
+        });
+        let [cpuctl, plm, progress, ..] = seen.map(u64::from);
+        if !done {
+            self.error(b"GFW boot did not complete (GSP CPUCTL, mask, progress)\0", cpuctl, plm, progress, 0);
+            return Err(ETIMEDOUT);
         }
-        let mut io = PciRegIo(self.pci, None);
-        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
-        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
+        // as in stock, a clock that may not be written does not stop the boot
+        let set = timer_init::program_time(&mut PciRegIo(self.pci, None)).map_or_else(|e| e.0, |s| s.status().0);
+        self.note(
+            b"GFW boot complete, GPU clock set (ms, status, GSP CPUCTL, progress)\0",
+            (now_ns() - t0) / 1_000_000,
+            u64::from(set),
+            cpuctl,
+            progress,
+        );
+        Ok(())
+    }
+
+    /// Loads the scrubber's image into slot 3 (`frts`), which is free except during a boot. Nothing if it is there.
+    #[inline(never)]
+    fn scrubber_load(&mut self) -> Result<(), i32> {
+        if self.fw_family != GspFirmwareChipFamily::Ad10x || self.frts.buf.live {
             return Ok(());
         }
         let primary = nv_rs_core::gpu::gsp_ucode::scrubber_firmware_name(self.fw_family)
@@ -4964,11 +5293,31 @@ impl Ga10xGsp {
                 return Err(e);
             }
         };
+        // SAFETY: the firmware's `size` bytes at `data` stay until its release below.
         let blob = unsafe { core::slice::from_raw_parts(data, size) };
-        // Reuse slot 3 (`frts`) before `fwsec_frts()` builds into it.
-        let build_res = self.booter_build_from_blob(3, blob, true);
+        let built = self.booter_build_from_blob(3, blob, true);
+        // SAFETY: `handle` came from the request above, and `blob` is not used any more.
         unsafe { nv_rs_firmware_release(handle) };
-        build_res?;
+        if built.is_err() {
+            self.frts.buf.free(&mut self.dma);
+        }
+        built
+    }
+
+    /// Runs `SecurescrubUcode_AD10X` on SEC2 before `FWSEC-FRTS` on cold-boot Ada Lovelace
+    /// (`kgspExecuteScrubberIfNeeded_AD102`: `NV_PGC6_BSI_SECURE_SCRATCH_15 <= 0x5fff_ffff`).
+    #[inline(never)]
+    fn run_ad10x_scrubber_if_needed(&mut self) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_boot::{ad102_scrubber_needed, GspFirmwareChipFamily};
+        if self.fw_family != GspFirmwareChipFamily::Ad10x {
+            return Ok(());
+        }
+        let mut io = PciRegIo(self.pci, None);
+        // A failed read (GPU gone) is not "scrubbed": the WPR2 heap of an AD10x is placed without the pre-scrubbed cap.
+        if !ad102_scrubber_needed(&mut io).map_err(|_| EIO)? {
+            return Ok(());
+        }
+        self.scrubber_load()?;
         if let Err(e) = self.run_prepare(3) {
             self.frts.buf.free(&mut self.dma);
             return Err(e);
@@ -5435,6 +5784,7 @@ impl Ga10xGsp {
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
             self.fwr(GSP, 0x080, 0);
         } else {
+            self.wait_gfw_boot_and_set_time()?;
             self.run_ad10x_scrubber_if_needed()?;
             self.fwsec_frts()?;
             self.launch_reached = true;
@@ -5444,36 +5794,42 @@ impl Ga10xGsp {
             })?;
             self.fwr(GSP, 0x040, self.libos.addr() as u32);
             self.fwr(GSP, 0x044, (self.libos.addr() >> 32) as u32);
-            self.booter_load(meta_dma)?;
+            // Read-only Ada RECONF TPC diagnostic probe + opt-in PLM-guarded Phase 1 arm right before booter_load.
+            self.probe_and_arm_ada_tpc(now_ns());
+            if let Err(e) = self.booter_load(meta_dma) {
+                self.finish_ada_tpc_ovr();
+                return Err(e);
+            }
         }
         self.running = true;
+        self.parked = fw::Parked::Free;
         if self.gmc {
-            return self.init_gmc(t0);
+            let r = self.init_gmc(t0);
+            self.finish_ada_tpc_ovr();
+            return r;
         }
         let seq = u32::MAX; // GSP_INIT_DONE is an event; it carries no sequence of ours
         let mut none = [0u8; 0];
-        match self.wait(
+        let wait_res = self.wait(
             function::EVENT_GSP_INIT_DONE,
             seq,
             &mut none,
             INIT_DONE_TIMEOUT_MS,
-        ) {
+        );
+        self.finish_ada_tpc_ovr();
+        match wait_res {
             Ok((res, _)) => {
-                self.note(
-                    b"GSP-RM up: ms after booter-load, result\0",
-                    (now_ns() - t0) / 1_000_000,
-                    u64::from(res),
-                    0,
-                    0,
-                );
+                let elapsed_ms = (now_ns() - t0) / 1_000_000;
                 // GSP_INIT_DONE carries GSP-RM's init status: a failed init (e.g. NV_ERR_INVALID_STATE 0x40) answers
                 // no RPC afterwards, so the first one would only time out
                 if res != 0 {
+                    self.error(b"GSP-RM init failed: elapsed ms, result\0", elapsed_ms, u64::from(res), 0, 0);
                     self.running = false;
                     self.dump(b"GSP_INIT_DONE reported an error\0");
                     self.dump_libos_logs();
                     return Err(EIO);
                 }
+                self.note(b"GSP-RM up: ms after booter-load, result\0", elapsed_ms, 0, 0, 0);
             }
             Err(e) => {
                 self.running = false;
@@ -5492,6 +5848,229 @@ impl Ga10xGsp {
             self.apply_opt_in_ga100_hbm()?;
         }
         Ok(())
+    }
+    #[inline(never)]
+    fn probe_and_arm_ada_tpc(&mut self, now: u64) {
+        use nv_rs_core::gpu::ada_tpc_unlock::{
+            clamp_drop_delay_ms, log_status, probe_ada_tpc_reconfig, AdaTpcArmResult,
+            DEFAULT_RESTORE_DELAY_MS,
+        };
+        let mut io = PciRegIo(self.pci, None);
+        // SAFETY: `self.pci` is a live bound PCI handle owned by this `Ga10xGsp` session.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+        let probe = probe_ada_tpc_reconfig(&mut io);
+        if probe.valid {
+            self.note(
+                b"pre-GSP Ada TPC RECONF probe (die|plm_open, plm, active|cand, def|mask)\0",
+                (u64::from(probe.die_id) << 1) | u64::from(probe.plm_open),
+                u64::from(probe.plm),
+                (u64::from(probe.active_tpcs) << 16) | u64::from(probe.candidate_tpcs),
+                (u64::from(probe.defective_tpcs) << 16) | u64::from(probe.target_gpc_mask),
+            );
+        }
+        // SAFETY: module parameter getter reads immutable `0444` boolean.
+        if !unsafe { nv_rs_unlock_ada_tpc() } {
+            if probe.valid && (probe.candidate_tpcs > 0 || probe.already_overridden_tpcs > 0) {
+                let detail = (u32::from(probe.die_id) << 16) | u32::from(probe.target_gpc_mask);
+                // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+                unsafe {
+                    nv_rs_ada_tpc_unlock_log(
+                        gpu_id,
+                        log_status::PROBE_ONLY,
+                        probe.plm,
+                        u32::from(probe.active_tpcs),
+                        u32::from(probe.candidate_tpcs),
+                        detail,
+                    );
+                }
+            }
+            return;
+        }
+        // SAFETY: module parameter getter reads immutable `0444` unsigned integer.
+        let drop_ms = clamp_drop_delay_ms(unsafe { nv_rs_ada_tpc_drop_ms() });
+        let arm = self
+            .ada_tpc_ovr
+            .arm(&mut io, now, drop_ms, DEFAULT_RESTORE_DELAY_MS);
+        let (tag, plm, active, cand, detail) = match arm {
+            AdaTpcArmResult::Armed {
+                die_id,
+                plm,
+                active_tpcs,
+                candidate_tpcs,
+                target_gpc_mask,
+            } => (
+                log_status::ARMED,
+                plm,
+                u32::from(active_tpcs),
+                u32::from(candidate_tpcs),
+                (u32::from(die_id) << 16) | u32::from(target_gpc_mask),
+            ),
+            AdaTpcArmResult::AlreadyUnlocked {
+                die_id,
+                plm,
+                active_tpcs,
+                overridden_tpcs,
+            } => (
+                log_status::ALREADY_UNLOCKED,
+                plm,
+                u32::from(active_tpcs),
+                u32::from(overridden_tpcs),
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::NoCandidates {
+                die_id,
+                plm,
+                active_tpcs,
+            } => (
+                log_status::NO_CANDIDATES,
+                plm,
+                u32::from(active_tpcs),
+                0,
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::PlmLocked {
+                die_id,
+                plm,
+                active_tpcs,
+                candidate_tpcs,
+            } => (
+                log_status::PLM_LOCKED,
+                plm,
+                u32::from(active_tpcs),
+                u32::from(candidate_tpcs),
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::UnsupportedArch { die_id } => (
+                log_status::UNSUPPORTED_ARCH,
+                0,
+                0,
+                0,
+                u32::from(die_id) << 16,
+            ),
+            AdaTpcArmResult::BusError => (log_status::BUS_ERROR, 0, 0, 0, 0),
+            AdaTpcArmResult::VerifyFailed {
+                die_id,
+                plm,
+                failed_gpc,
+            } => (
+                log_status::VERIFY_FAILED,
+                plm,
+                u32::from(probe.active_tpcs),
+                u32::from(probe.candidate_tpcs),
+                (u32::from(die_id) << 16) | u32::from(failed_gpc),
+            ),
+        };
+        // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+        unsafe {
+            nv_rs_ada_tpc_unlock_log(gpu_id, tag, plm, active, cand, detail);
+        }
+        self.note(
+            b"pre-GSP Ada TPC RECONF arm (status, plm, active|cand, detail)\0",
+            u64::from(tag),
+            u64::from(plm),
+            (u64::from(active) << 16) | u64::from(cand),
+            u64::from(detail),
+        );
+    }
+    #[inline(never)]
+    fn log_ada_tpc_event(&mut self, ev: nv_rs_core::gpu::ada_tpc_unlock::AdaTpcHandoffEvent) {
+        use nv_rs_core::gpu::ada_tpc_unlock::{log_status, AdaTpcHandoffEvent};
+        // SAFETY: `self.pci` is a live bound PCI handle owned by this `Ga10xGsp` session.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+        let plm = self.ada_tpc_ovr.plm();
+        let active = u32::from(self.ada_tpc_ovr.active_tpcs_before());
+        let cand = u32::from(self.ada_tpc_ovr.candidate_tpcs());
+        match ev {
+            AdaTpcHandoffEvent::Restored {
+                candidate_tpcs,
+                tgsp_to_drop_ms,
+                tgsp_to_lock_ms,
+                lock_to_restore_ms,
+            } => {
+                let detail = ((tgsp_to_drop_ms & 0xffff) << 16) | (tgsp_to_lock_ms & 0xffff);
+                // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+                unsafe {
+                    nv_rs_ada_tpc_unlock_log(
+                        gpu_id,
+                        log_status::RESTORED,
+                        plm,
+                        active + u32::from(candidate_tpcs),
+                        u32::from(candidate_tpcs),
+                        detail,
+                    );
+                }
+                self.note(
+                    b"Ada TPC RECONF restored (+tpc, tgsp->drop ms, tgsp->lock ms, lock->restore ms)\0",
+                    u64::from(candidate_tpcs),
+                    u64::from(tgsp_to_drop_ms),
+                    u64::from(tgsp_to_lock_ms),
+                    u64::from(lock_to_restore_ms),
+                );
+            }
+            AdaTpcHandoffEvent::RolledBack { reason, detail } => {
+                let packed = ((reason as u32) << 24) | (detail & 0x00ff_ffff);
+                // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+                unsafe {
+                    nv_rs_ada_tpc_unlock_log(
+                        gpu_id,
+                        log_status::ROLLED_BACK,
+                        plm,
+                        active,
+                        cand,
+                        packed,
+                    );
+                }
+                self.note(
+                    b"Ada TPC RECONF rolled back (reason, detail)\0",
+                    reason as u64,
+                    u64::from(detail),
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+    #[inline(never)]
+    fn step_ada_tpc_ovr(&mut self) {
+        let mut io = PciRegIo(self.pci, None);
+        if let Some(ev) = self.ada_tpc_ovr.step(&mut io, now_ns()) {
+            self.log_ada_tpc_event(ev);
+        }
+    }
+    #[inline(never)]
+    fn finish_ada_tpc_ovr(&mut self) {
+        if !self.ada_tpc_ovr.is_active() {
+            return;
+        }
+        let mut io = PciRegIo(self.pci, None);
+        if let Some(ev) = self.ada_tpc_ovr.finish_boot_or_rollback(&mut io) {
+            self.log_ada_tpc_event(ev);
+        }
+    }
+    #[inline(never)]
+    fn restore_ada_tpc_ovr_after_halt(&mut self) {
+        if !self.ada_tpc_ovr.needs_restore_on_unload() {
+            return;
+        }
+        let mut io = PciRegIo(
+            self.pci,
+            self.tearing_down.then_some(&self.teardown_write_failed),
+        );
+        if self.ada_tpc_ovr.restore_stock_after_halt(&mut io) {
+            // SAFETY: `self.pci` is a live bound PCI handle owned by this `Ga10xGsp` session.
+            let gpu_id = unsafe { nv_rs_pci_gpu_id(self.pci) };
+            // SAFETY: `nv_rs_ada_tpc_unlock_log` formats integer telemetry into `pr_info`.
+            unsafe {
+                nv_rs_ada_tpc_unlock_log(
+                    gpu_id,
+                    nv_rs_core::gpu::ada_tpc_unlock::log_status::UNLOAD_RESTORED,
+                    self.ada_tpc_ovr.plm(),
+                    u32::from(self.ada_tpc_ovr.active_tpcs_before()),
+                    u32::from(self.ada_tpc_ovr.candidate_tpcs()),
+                    0,
+                );
+            }
+        }
     }
     #[inline(never)]
     fn apply_opt_in_ga100_hbm(&mut self) -> Result<(), i32> {
@@ -5712,7 +6291,7 @@ impl Ga10xGsp {
             }
         }
         if self.running && self.gmc {
-            self.suspend_gmc();
+            self.suspend_gmc(0); // the teardown goes on either way
             self.running = false;
         }
         if self.running {
@@ -5784,6 +6363,7 @@ impl Ga10xGsp {
             );
             return false;
         }
+        self.restore_ada_tpc_ovr_after_halt();
         booter_unload_ok
     }
     #[inline(never)]
@@ -5840,6 +6420,8 @@ impl Ga10xGsp {
             unsafe { nv_rs_clock_store_free(self.elem.cast()) };
             self.elem = ptr::null_mut();
         }
+        self.parked = fw::Parked::Free;
+        self.park_buf = None;
     }
 
     /// Ends GSP-RM and frees what can be freed: system memory only once the falcons are stopped and
@@ -6069,15 +6651,17 @@ impl Ga10xGsp {
             fn read(&mut self, reg: u32) -> u32 {
                 msgq_gmc::Regs::read(&mut self.inner, reg)
             }
-            fn write(&mut self, reg: u32, value: u32) {
-                msgq_gmc::Regs::write(&mut self.inner, reg, value);
-            }
-            fn try_write(&mut self, reg: u32, value: u32) -> bool {
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
                 if self.deadline.is_some_and(|d| now_ns() > d) {
                     self.expired = true;
-                    return false;
+                    return Err(ETIMEDOUT);
                 }
-                msgq_gmc::Regs::try_write(&mut self.inner, reg, value)
+                msgq_gmc::Regs::write_checked(&mut self.inner, reg, value, before_write)
             }
         }
         if deadline.is_some_and(|d| now_ns() > d) {
@@ -6130,7 +6714,7 @@ impl Ga10xGsp {
             },
         );
         if let Err(e) = r {
-            if e == msgq_gmc::QueueError::RegWrite && regs.expired {
+            if matches!(e, msgq_gmc::QueueError::Register(_)) && regs.expired {
                 self.error(
                     b"gmc: command queue: rpc deadline expired before publish (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6148,7 +6732,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-            } else if e == msgq_gmc::QueueError::RegWrite {
+            } else if matches!(e, msgq_gmc::QueueError::Register(_)) {
                 self.error(
                     b"gmc: command queue: head register write refused (nvdm type, bytes)\0",
                     u64::from(nvdm_type),
@@ -6170,7 +6754,7 @@ impl Ga10xGsp {
                 msgq_gmc::QueueError::BusyRetry => ETIMEDOUT,
                 msgq_gmc::QueueError::InvalidParamStruct => E2BIG,
                 msgq_gmc::QueueError::Memory => EFAULT,
-                msgq_gmc::QueueError::RegWrite => ENODEV,
+                msgq_gmc::QueueError::Register(_) => ENODEV,
                 _ => EIO,
             });
         }
@@ -6190,8 +6774,55 @@ impl Ga10xGsp {
             cmd,
             stat,
         };
-        let r = msgq_gmc::receive_status_whole(&mut self.mq, &mut PciRegIo(self.pci, self.tearing_down.then_some(&self.teardown_write_failed)), &mut mem, elem);
+        struct DrainRegs<'a>(PciRegIo<'a>);
+        impl msgq_gmc::Regs for DrainRegs<'_> {
+            fn read(&mut self, reg: u32) -> u32 {
+                msgq_gmc::Regs::read(&mut self.0, reg)
+            }
+            fn write_checked(
+                &mut self,
+                reg: u32,
+                value: u32,
+                before_write: impl FnOnce(),
+            ) -> Result<(), i32> {
+                // Validate the target register offset before running the RX seen-mark callback
+                // so `-EINVAL`/`-ERANGE` returns never stamp `MCTP_MAGIC_SEEN` on an unread
+                // status record. Run `before_write()` before `PciRegIo::write` (outside the
+                // PCI access mutex) so `ShmMem::write_status_u32`'s sleepable DMA context
+                // mutex never nests inside a non-sleeping PCI callback, while still retiring
+                // already-buffered sysmem records when BAR0 is removed or suspend-revoked
+                // (`ENODEV` / `EIO`).
+                // SAFETY: `self.0.0` is the live PCI lease for this GPU session (or null in
+                // host unit tests, which the fixture handles explicitly).
+                let check = unsafe { nv_rs_pci_check_bar0_write32(self.0.0, u64::from(reg)) };
+                if check != 0 {
+                    return Err(check);
+                }
+                before_write();
+                match PciRegIo::write(&self.0, reg, value) {
+                    0 | ENODEV | EIO => Ok(()),
+                    rc => Err(rc),
+                }
+            }
+        }
+        let mut seen_ignores = msgq_gmc::MAX_STALE_STATUS_RECORDS;
+        let r = loop {
+            match msgq_gmc::receive_status_whole(
+                &mut self.mq,
+                &mut DrainRegs(PciRegIo(
+                    self.pci,
+                    self.tearing_down.then_some(&self.teardown_write_failed),
+                )),
+                &mut mem,
+                elem,
+            ) {
+                Ok(msgq_gmc::Received::Stale) if seen_ignores != 0 => seen_ignores -= 1,
+                Ok(msgq_gmc::Received::Stale) => break Err(msgq_gmc::QueueError::InvalidData),
+                result => break result,
+            }
+        };
         match r {
+            Ok(msgq_gmc::Received::Stale) => unreachable!(),
             Ok(msgq_gmc::Received::Record(t)) => {
                 self.gmc_rx_stalls = 0;
                 Ok(GmcRx::Record(t))
@@ -6230,7 +6861,10 @@ impl Ga10xGsp {
             }
             Err(e) => {
                 // a failed retirement may leave the head record queued: it counts against the deferred passes
-                if e == msgq_gmc::QueueError::Generic {
+                if matches!(
+                    e,
+                    msgq_gmc::QueueError::Generic | msgq_gmc::QueueError::Register(_)
+                ) {
                     self.gmc_rx_stalls = self.gmc_rx_stalls.saturating_add(1);
                 }
                 self.error(
@@ -6494,6 +7128,10 @@ impl Ga10xGsp {
                         return Err(ENODEV);
                     }
                 }
+            }
+            // `gmcapiGspResumeDone`; its flag tells D3hot from D3cold, for a report nvdriver does not make
+            Ok(gsp_gmc::GmcEvent::Kernel(e)) if e.id == nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_RESUME_DONE => {
+                self.resume_done = true;
             }
             Ok(gsp_gmc::GmcEvent::Kernel(e)) => self.note(
                 b"gmc: GMCAPI event not handled in boot-only mode (command, size)\0",
@@ -6779,6 +7417,9 @@ impl Ga10xGsp {
     fn wait_gsp_init_gmc(&mut self, seq: u32) -> Result<(), i32> {
         let end = now_ns() + INIT_DONE_TIMEOUT_MS * 1_000_000;
         loop {
+            if self.ada_tpc_ovr.is_active() {
+                self.step_ada_tpc_ovr();
+            }
             match self.poll_gmc(nv_rs_core::gpu::gsp_rpc::gmcapi_cmd::GSP_INIT, seq, end) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
@@ -6925,7 +7566,10 @@ impl Ga10xGsp {
         }
         let s = si.get();
         match gsp_gmc::static_info_for_ga10x(s) {
-            Some(v) => self.static_gmc = v,
+            Some(v) => {
+                self.static_gmc = v;
+                self.reserved_gmc = nv_rs_core::gpu::fb_heap_gmc::ReservedRegions::of(s.regions());
+            }
             None => {
                 self.error(
                     b"gmc: static info has no usable FB region (regions)\0",
@@ -6968,14 +7612,17 @@ impl Ga10xGsp {
         Ok(())
     }
 
-    /// `kgspUnloadRm_IMPL`, normal unload: GMCAPI `GSP_SUSPEND` (flags 0, fire-and-forget), then
+    /// `kgspUnloadRm_IMPL`: GMCAPI `GSP_SUSPEND` with `flags` (`nvkv::suspend_flags`, 0 for a normal unload;
+    /// fire-and-forget), then
     /// `kgspWaitForProcessorSuspend(TRUE)`: GSP-RM's events are handled until `MAILBOX0 & 0x80000000`. With GSP-RM
     /// marked fatal or the GPU gone the request is not sent ([`Self::lost`]) and the wait ends after one drain
     /// (`kgspRecvPoll`: `_kgspRpcDrainEvents`, then `_kgspRpcSanityCheck`; 615.71.09 kernel_gsp.c:3366-3402).
+    /// Returns whether GSP-RM got the request and suspended.
     #[inline(never)]
-    fn suspend_gmc(&mut self) {
+    fn suspend_gmc(&mut self, flags: u64) -> bool {
         let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
-        fw::zero(&mut elem[ELEM_GMC_DATA..ELEM_GMC_DATA + 8]); // GmcApiGspSuspendParams.flags
+        nv_rs_core::le::idx::put_u64(elem, ELEM_GMC_DATA, flags); // GmcApiGspSuspendParams.flags
+        let mut sent = false;
         let seq = self.rpc_seq;
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         match gsp_gmc::stage_gmc_request(
@@ -6988,11 +7635,11 @@ impl Ga10xGsp {
             Ok(n) => {
                 if self.rpc_refused() {
                     self.note(b"gmc: GSP-RM fatal or GPU gone: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
-                } else if self
-                    .send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI, n)
-                    .is_err()
-                {
-                    self.error(b"gmc: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                } else {
+                    sent = self.send_gmc(nv_rs_core::gpu::gsp_rpc::NVDM_TYPE_GMCAPI, n).is_ok();
+                    if !sent {
+                        self.error(b"gmc: GSP_SUSPEND not sent\0", 0, 0, 0, 0);
+                    }
                 }
             }
             Err(s) => self.error(
@@ -7023,20 +7670,12 @@ impl Ga10xGsp {
                         0,
                         0,
                     );
-                    break;
+                    return false;
                 }
             };
-            if suspended && out.records == 0 && out.empty {
-                self.note(
-                    b"gmc: GSP-RM suspended (mailbox0)\0",
-                    u64::from(self.frd(GSP, 0x040)),
-                    0,
-                    0,
-                    0,
-                );
-                break;
-            }
-            // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone: no reply-dependent wait
+            // GSP-RM marked fatal, before this pass or by a record it drained, or the GPU gone, also after the mailbox
+            // was read: no reply-dependent wait, and no suspend that a save can follow. Stock's `_kgspRpcDrainEvents`
+            // takes the condition before `_kgspRpcSanityCheck` looks (stock divergence SD-311)
             if self.rpc_refused() {
                 self.note(
                     b"gmc: GSP-RM fatal or GPU gone: suspend not waited for (mailbox0)\0",
@@ -7045,7 +7684,17 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                break;
+                return false;
+            }
+            if suspended && out.records == 0 && out.empty {
+                self.note(
+                    b"gmc: GSP-RM suspended (mailbox0)\0",
+                    u64::from(self.frd(GSP, 0x040)),
+                    0,
+                    0,
+                    0,
+                );
+                return sent;
             }
             if now_ns() > end {
                 self.error(
@@ -7055,7 +7704,7 @@ impl Ga10xGsp {
                     0,
                     0,
                 );
-                break;
+                return false;
             }
             sleep_us(100);
         }
@@ -7068,11 +7717,42 @@ pub(crate) fn gmc_active() -> bool {
     nv_rs_core::profile::active().is_some()
 }
 
+enum MsgRead {
+    Reply(fw::RpcReply),
+    Empty,
+    Incomplete,
+    Dropped,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static PUBLISH_AFTER_READ: core::cell::Cell<Option<u32>> = const { core::cell::Cell::new(None) };
+    static ADVANCE_NS_AFTER_READ: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Where a look for a parked request's reply stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParkStop {
+    Other,
+    /// At a post that there is no room for.
+    BehindPost,
+    /// With messages unread, after its 64 or at one that only a wait ends: no sign that GSP-RM did not answer.
+    Unread,
+}
+
 /// The zeroed state [`boot`] runs on, or `None` when the allocation fails (nothing touched).
 pub(crate) fn alloc_state() -> Option<Heap<Ga10xGsp>> {
-    // Safety: every field of Ga10xGsp is valid all-zero (integers, bools, raw pointers, `LinuxDma` = no context, an
-    // empty `AutoKernelVec`).
-    unsafe { Heap::<Ga10xGsp>::zeroed() }
+    let p = alloc_zeroed(core::mem::size_of::<Ga10xGsp>()).cast::<Ga10xGsp>();
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: `p` is a zeroed allocation of the state's size. All-zero is valid for its fields (integers, bools, raw
+    // pointers, `LinuxDma` = no context, an empty `AutoKernelVec`) but these two, written before any reference exists.
+    unsafe {
+        ptr::addr_of_mut!((*p).parked).write(fw::Parked::Free);
+        ptr::addr_of_mut!((*p).park_buf).write(None);
+        Heap::from_raw(p)
+    }
 }
 
 #[cfg(test)]
@@ -7166,6 +7846,24 @@ impl Ga10xGsp {
     /// Number of CMDQ pages written since test transport initialization.
     pub(crate) fn test_cmdq_writes(&self) -> u32 {
         self.shm_rd32(self.queues.cmdq_write_ptr())
+    }
+
+    /// Sets how many MSGQ pages GSP-RM has written; the old number.
+    pub(crate) fn test_replies_written(&mut self, pages: u32) -> u32 {
+        let at = self.queues.msgq_write_ptr();
+        let old = self.shm_rd32(at);
+        self.shm_wr32(at, pages).unwrap();
+        old
+    }
+
+    /// As a transport that was started again: it does not know the request.
+    pub(crate) fn test_forget_parked(&mut self) {
+        self.parked = fw::Parked::Free;
+    }
+
+    /// `(a request is parked, one ever was, requests that timed out)`.
+    pub(crate) fn test_parked(&self) -> (bool, bool, u32) {
+        (self.parked != fw::Parked::Free, self.park_buf.is_some(), u32::from(self.rpc_timeouts))
     }
 
     /// The first `len` payload bytes (after the element and RPC headers) of the RPC element at CMDQ page `page`.
@@ -7380,11 +8078,15 @@ fn rpc_wait_leaves_a_post_queued_when_the_full_ring_has_no_overflow_slot() {
 }
 
 #[cfg(test)]
+unsafe extern "C" {
+    fn fixture_gsp_regs(on: bool);
+    fn fixture_clock_advance(ns: u64);
+    fn fixture_ga10x_errors() -> core::ffi::c_ulong;
+}
+
+#[cfg(test)]
 #[test]
 fn third_unanswered_request_stops_all_further_rpcs() {
-    unsafe extern "C" {
-        fn fixture_gsp_regs(on: bool);
-    }
     // GSP-RM answers only the request sent with sequence 0
     with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[])], |gsp| {
         // SAFETY: a fixture switch without arguments that could be invalid; the kernel-unit tests run on one thread
@@ -7468,7 +8170,6 @@ fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp)
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
-        fn fixture_gsp_regs(on: bool);
         fn fixture_gsp_regs_of(pci: *mut c_void);
     }
     struct RegsOff;
@@ -7614,15 +8315,599 @@ fn test_pci_remove(pci: *mut c_void) {
     unsafe { fixture_pci_remove(pci) };
 }
 
+/// A parked request's reply that is in the queue counts, also behind a malformed message, with the ring of posted events
+/// full, after the deadline, or from a GPU that is lost by now.
+#[cfg(test)]
+#[test]
+fn a_parked_reply_that_is_there_counts() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    for (fatal, late_ns) in [(false, 0), (true, 0), (false, RPC_TIMEOUT_MS * 1_000_000)] {
+        with_test_rm_replies(&[(control, &[1; 8]), (control, &[2; 8])], |gsp| {
+            // the page count before it stays good: the message can be skipped
+            let rpc_header = gsp.queues.msgq_entry(0) + fw::element_header_bytes(RPC_ABI) as u64;
+            gsp.shm_write(rpc_header, &[0xff; fw::RPC_HEADER_BYTES]).unwrap();
+            gsp.rpc_seq = 1;
+            let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+            assert_eq!(gsp.park_send(control, &[0; 8]), Err((EBUSY, false)), "one at a time");
+            gsp.posted_count = POSTED_EVENT_RING as u16;
+            gsp.fatal = fatal;
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(late_ns) };
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert!(gsp.park_over(ticket));
+            }
+            let mut reply = [0u8; 8];
+            assert_eq!(gsp.park_collect(ticket, &mut reply), Some(Ok((0, 8))), "fatal {fatal}, late {late_ns}");
+            assert_eq!(reply, [2; 8]);
+            assert_eq!(gsp.park_collect(ticket, &mut reply), None);
+            assert_eq!(gsp.test_parked(), (false, true, 0));
+            gsp.posted_count = 0;
+        });
+    }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A short msgq record (whose `rpc.length` claims more bytes than its element header's `elemCount`) is dropped
+/// strictly by `elemCount` without absorbing the record behind it, both on synchronous `rpc()` and non-blocking
+/// reads; invalid `elemCount` values stop the transport immediately; and an incomplete multi-page short record waits
+/// only for its own `elemCount` pages before dropping strictly those pages (#4102).
+#[cfg(test)]
+#[test]
+fn short_msgq_record_is_dropped_without_absorbing_next_reply() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    let hdr = fw::element_header_bytes(RPC_ABI) as u64;
+
+    // 1. Exact #4102 reproducer: 1-page element claiming 2 pages in rpc.length, with reply [2; 8] behind it.
+    with_test_rm_replies(&[(control, &[1; 8]), (control, &[2; 8])], |gsp| {
+        let rpc_length = gsp.queues.msgq_entry(0) + hdr + 8;
+        gsp.shm_wr32(rpc_length, 2 * GSP_PAGE as u32 - 64).unwrap();
+        gsp.rpc_seq = 1;
+        let at = now_ns();
+        let mut reply = [0u8; 8];
+        assert_eq!(gsp.rpc(control, &[0; 8], &mut reply), Ok((0, 8)));
+        assert_eq!(reply, [2; 8]);
+        assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 2);
+        assert_eq!(gsp.rpc_timeouts, 0);
+        assert!(gsp.running);
+        assert!(now_ns() - at < 500_000_000, "short record must drop immediately without 1 s wait");
+    });
+
+    // 2. Non-blocking recv_status(0) drops the short 1-page record and leaves the second record intact.
+    with_test_rm_replies(&[(control, &[1; 8]), (control, &[2; 8])], |gsp| {
+        let rpc_length = gsp.queues.msgq_entry(0) + hdr + 8;
+        gsp.shm_wr32(rpc_length, 2 * GSP_PAGE as u32 - 64).unwrap();
+        assert!(matches!(gsp.recv_status(0), Ok(MsgRead::Dropped)));
+        assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 1);
+        assert!(gsp.running);
+        let second = match gsp.recv_status(0) {
+            Ok(MsgRead::Reply(r)) => r,
+            _ => panic!("expected second reply intact"),
+        };
+        assert_eq!(second.sequence, 1);
+        assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 2);
+    });
+
+    // 3. Zero or oversized elemCount stops the transport immediately rather than falling back to rpc.length.
+    for bad_pages in [0u32, (fw::MAX_ELEMENT_BYTES / GSP_PAGE as usize) as u32 + 1] {
+        with_test_rm_replies(&[(control, &[1; 8]), (control, &[2; 8])], |gsp| {
+            let head = gsp.queues.msgq_entry(0);
+            gsp.shm_wr32(head + 40, bad_pages).unwrap();
+            let at = now_ns();
+            assert!(
+                matches!(gsp.recv_status(1_000_000), Err(ENODEV)),
+                "bad_pages={bad_pages}"
+            );
+            assert!(!gsp.running, "bad_pages={bad_pages}");
+            assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 0, "bad_pages={bad_pages}");
+            assert!(now_ns() - at < 500_000_000, "bad_pages={bad_pages}");
+            gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 2).unwrap();
+        });
+    }
+
+    // 4. Multi-page short element (elemCount=2, rpc.length=3 pages): stays Incomplete while only 1 page is
+    //    published; once both pages (plus a valid reply behind it at page 2) are visible, drops strictly 2 pages.
+    let two_page_payload = [3u8; GSP_PAGE as usize];
+    with_test_rm_replies(&[(control, &two_page_payload), (control, &[2; 8])], |gsp| {
+        let rpc_length = gsp.queues.msgq_entry(0) + hdr + 8;
+        gsp.shm_wr32(rpc_length, 3 * GSP_PAGE as u32).unwrap();
+        // Publish only 1 page first.
+        gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 1).unwrap();
+        assert!(matches!(gsp.recv_status(0), Ok(MsgRead::Incomplete)));
+        assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 0);
+        // Publish the remaining page of record 0 plus record 1 (total 3 pages).
+        gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 3).unwrap();
+        gsp.rpc_seq = 1;
+        let mut reply = [0u8; 8];
+        assert_eq!(gsp.rpc(control, &[0; 8], &mut reply), Ok((0, 8)));
+        assert_eq!(reply, [2; 8]);
+        assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 3);
+        assert_eq!(gsp.rpc_timeouts, 0);
+        assert!(gsp.running);
+    });
+
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A parked look leaves an incomplete multi-page message (whose element header asks for more pages than are in the
+/// queue) to the synchronous collection, which gives it 1 s and stops the transport if the pages do not arrive.
+/// A malformed short record whose `elemCount` pages are already present is dropped immediately by `elemCount` so the
+/// reply or posted event behind it is preserved rather than absorbed.
+#[cfg(test)]
+#[test]
+fn a_parked_look_leaves_an_incomplete_message_to_the_synchronous_wait() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    let post = test_post_event_payload(2, 0x100);
+    // (claimed RPC bytes, element pages, post behind) of the first message; the queue holds 2 pages
+    let cases = [
+        ("short", 8 * GSP_PAGE as u32, 1, false),
+        ("post in its span", GSP_PAGE as u32 + 64, 1, true),
+        ("pages", 64, 5, false),
+    ];
+    for ((case, rpc_bytes, elem_pages, post_behind), late) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let behind: (u32, &[u8]) = if post_behind { (function::EVENT_POST_EVENT, &post) } else { (control, &[2; 8]) };
+        with_test_rm_replies(&[(control, &[1; 8]), behind], |gsp| {
+            let head = gsp.queues.msgq_entry(0);
+            gsp.shm_wr32(head + fw::element_header_bytes(RPC_ABI) as u64 + 8, rpc_bytes).unwrap();
+            gsp.shm_wr32(head + 40, elem_pages).unwrap();
+            gsp.rpc_seq = 1;
+            let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+            if late {
+                // SAFETY: moves the test's clock
+                unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+            }
+            let at = now_ns();
+            let over = gsp.park_over(ticket);
+            if case == "pages" {
+                assert!(over, "{case}, late {late}");
+                if !late {
+                    let untouched = (gsp.shm_rd32(gsp.queues.msgq_read_ptr()), gsp.take_posted_event().is_some());
+                    assert_eq!(untouched, (0, false), "{case}");
+                }
+            }
+            let mut reply = [0u8; 8];
+            let collected = gsp.park_collect(ticket, &mut reply);
+            let timeouts = gsp.test_parked().2;
+            match case {
+                // past the request's time an incomplete element stays in the queue, as a reader without a wait leaves
+                // it: the next wait ends it, and what is behind it is no timeout of GSP-RM
+                "pages" if late => {
+                    assert_eq!((collected, gsp.running, timeouts), (Some(Err(ETIMEDOUT)), true, 0), "{case}");
+                    assert_eq!((gsp.shm_rd32(gsp.queues.msgq_read_ptr()), now_ns() - at < 500_000_000), (0, true));
+                    gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 2).unwrap();
+                }
+                "pages" => {
+                    assert_eq!((collected, gsp.running, timeouts), (Some(Err(ENODEV)), false, 0));
+                    assert!(now_ns() - at >= 1_000_000_000);
+                    gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 2).unwrap();
+                }
+                // short record: dropped immediately by elemCount=1 without absorbing the reply behind it
+                "short" => {
+                    assert!(over, "{case}, late {late}");
+                    assert_eq!((collected, reply, timeouts), (Some(Ok((0, 8))), [2; 8], 0), "late {late}");
+                    assert!(now_ns() - at < 500_000_000, "late {late}");
+                }
+                // post behind a short record is preserved and delivered, not absorbed
+                _ => {
+                    assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 2, "late {late}");
+                    assert!(gsp.take_posted_event().is_some(), "late {late}");
+                    if late {
+                        assert_eq!((collected, gsp.running), (Some(Err(ETIMEDOUT)), true));
+                    }
+                    gsp.rpc_timeouts = 0;
+                }
+            }
+            assert_eq!(gsp.test_parked().0, false, "{case}");
+        });
+    }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// An incomplete multi-page message that an expired collection left in the queue is ended by the next synchronous RPC:
+/// if its pages arrive, the RPC advances past it and gets its reply behind it; if they never arrive, the 1 s wait
+/// stops the transport.
+#[cfg(test)]
+#[test]
+fn the_next_rpc_ends_a_message_an_expired_collection_left() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    let two_page_payload = [1u8; GSP_PAGE as usize];
+    // Incomplete 2-page element (only 1 page published) left by expired collection and event pass, then completed.
+    with_test_rm_replies(&[(control, &two_page_payload), (control, &[2; 8])], |gsp| {
+        gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 1).unwrap();
+        gsp.rpc_seq = 7;
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        // SAFETY: moves the test's clock
+        unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ETIMEDOUT)));
+        assert_eq!((gsp.shm_rd32(gsp.queues.msgq_read_ptr()), gsp.test_parked()), (0, (false, true, 0)));
+        // an event pass leaves it too
+        assert_eq!((gsp.drain_events(), gsp.shm_rd32(gsp.queues.msgq_read_ptr())), (0, 0));
+        // Publish remaining page of record 0 plus record 1 (total 3 pages), then run synchronous RPC.
+        gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 3).unwrap();
+        gsp.rpc_seq = 1;
+        let mut reply = [0u8; 8];
+        assert_eq!((gsp.rpc(control, &[0; 8], &mut reply), reply), (Ok((0, 8)), [2; 8]));
+        assert!(gsp.running && !gsp.has_pending_msgq());
+        assert_eq!(gsp.rpc_timeouts, 0);
+    });
+    // Incomplete 5-page element whose pages never arrive: expired collection leaves it, next RPC waits 1 s and stops.
+    with_test_rm_replies(&[(control, &[1; 8]), (control, &[2; 8])], |gsp| {
+        gsp.shm_wr32(gsp.queues.msgq_entry(0) + 40, 5).unwrap();
+        gsp.rpc_seq = 7;
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        // SAFETY: moves the test's clock
+        unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ETIMEDOUT)));
+        assert_eq!((gsp.shm_rd32(gsp.queues.msgq_read_ptr()), gsp.test_parked()), (0, (false, true, 0)));
+        assert_eq!((gsp.drain_events(), gsp.shm_rd32(gsp.queues.msgq_read_ptr())), (0, 0));
+        gsp.rpc_seq = 1;
+        let at = now_ns();
+        assert_eq!(gsp.rpc(control, &[0; 8], &mut [0; 8]), Err(ENODEV));
+        assert!(now_ns() - at >= 1_000_000_000 && !gsp.running);
+        assert_eq!(gsp.rpc_timeouts, 0);
+        gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 2).unwrap();
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A collection that begins with time left is the synchronous wait from there, to the request's own deadline. One that
+/// begins late counts a timeout of GSP-RM only when its look read the queue to its end.
+#[cfg(test)]
+#[test]
+fn a_parked_request_ends_as_the_synchronous_wait_or_by_its_late_look() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    // a look ends at an incomplete head, which comes whole before the collection: read there, and no reply yet
+    let two_page_payload = [1u8; GSP_PAGE as usize];
+    with_test_rm_replies(&[(control, &two_page_payload)], |gsp| {
+        gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 1).unwrap();
+        gsp.rpc_seq = 1;
+        let sent = now_ns();
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        assert!(gsp.park_over(ticket));
+        assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 0);
+        gsp.shm_wr32(gsp.queues.msgq_write_ptr(), 2).unwrap();
+        // SAFETY: moves the test's clock
+        unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 400_000) };
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ETIMEDOUT)));
+        let waited_ms = (now_ns() - sent) / 1_000_000;
+        assert!((RPC_TIMEOUT_MS..RPC_TIMEOUT_MS + 500).contains(&waited_ms), "{waited_ms} ms from the send");
+        assert_eq!(gsp.test_parked(), (false, true, 1));
+        gsp.rpc_timeouts = 0;
+    });
+    // reads that consume the request's remaining time do not carry the collection past the deadline to a later reply
+    let replies = [(control, &[1u8; 8][..]); RPC_TIMEOUT_MS as usize / 1000 + 3];
+    with_test_rm_replies(&replies, |gsp| {
+        gsp.rpc_seq = replies.len() as u32 - 1;
+        let sent = now_ns();
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        ADVANCE_NS_AFTER_READ.set(1_000_000_000);
+        let collected = gsp.park_collect(ticket, &mut [0; 8]);
+        ADVANCE_NS_AFTER_READ.set(0);
+        assert_eq!(collected, Some(Err(ETIMEDOUT)));
+        let waited_ms = (now_ns() - sent) / 1_000_000;
+        assert!((RPC_TIMEOUT_MS..RPC_TIMEOUT_MS + 500).contains(&waited_ms), "{waited_ms} ms from the send");
+        assert_eq!(gsp.test_parked(), (false, true, 1));
+        gsp.rpc_timeouts = 0;
+        gsp.shm_wr32(gsp.queues.msgq_read_ptr(), gsp.shm_rd32(gsp.queues.msgq_write_ptr())).unwrap();
+    });
+    for (stop, counted) in [(ParkStop::Unread, 0), (ParkStop::Other, 1)] {
+        with_test_rm_replies(&[], |gsp| {
+            let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+            assert_eq!(gsp.park_end(ticket, stop, true, &mut [0; 8]), Some(Err(ETIMEDOUT)));
+            assert_eq!(gsp.test_parked(), (false, true, counted), "{stop:?}");
+            gsp.rpc_timeouts = 0;
+        });
+    }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// The collection sends an ack that a read left owed, as the synchronous RPC does after its wait.
+#[cfg(test)]
+#[test]
+fn a_collection_sends_an_owed_ecc_ack() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
+        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+        let sent = gsp.test_cmdq_writes();
+        gsp.ecc_acks_owed = 1;
+        // a ticket that is not here, or one collected before, ends nothing and sends nothing
+        assert_eq!(gsp.park_collect(ticket.wrapping_add(1), &mut [0; 8]), None);
+        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (1, sent));
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (0, sent + 1));
+        gsp.ecc_acks_owed = 1;
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), None);
+        assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (1, sent + 1));
+        gsp.ecc_acks_owed = 0;
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// An ack that an event asks for while the collection reads uses up tries as in the synchronous RPC: one for the send
+/// from within the read, one for the send after it.
+#[cfg(test)]
+#[test]
+fn a_collection_counts_its_own_failed_ack_sends() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let abi = nv_rs_core::gpu::gsp_event::active();
+    // the event that asks for the ack: its own from 615.71.09, before that an RC of the fast path
+    let mut rc = [0u8; 64];
+    let asks = abi.event("ECC_POSSIBLE_ERR_FAST_PATH").unwrap_or_else(|| {
+        fw::wr32(&mut rc, 16, nv_rs_core::gpu::gsp_xid::XID_FAST_PATH).unwrap();
+        abi.event("RC_TRIGGERED").unwrap()
+    });
+    with_test_rm_replies(&[(asks, &rc), (function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
+        gsp.rpc_seq = 1;
+        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+        let (q, sent) = (gsp.queues, gsp.test_cmdq_writes());
+        let read = gsp.shm_rd32(q.cmdq_read_ptr());
+        gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+        assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (1, 2, sent));
+        gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
+        (gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.ecc_ack_failed) = (0, 0, false);
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// Deferred passes that run while an RPC is parked do not wait for room and use up none of an owed ack's tries: its
+/// collection makes the try the waiting RPC makes, and the ones after that are left.
+#[cfg(test)]
+#[test]
+fn passes_during_a_parked_rpc_use_up_no_try_of_an_owed_ack() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    // (tries used before, room in the command queue at the collection) -> (acks owed, tries used) after it
+    for ((tries, room), after) in [((ECC_ACK_RETRIES - 1, true), (0, 0)), ((0, false), (1, 1)), ((ECC_ACK_RETRIES - 1, false), (0, 0))] {
+        with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[2; 8])], |gsp| {
+            let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+            let (q, sent) = (gsp.queues, gsp.test_cmdq_writes());
+            let read = gsp.shm_rd32(q.cmdq_read_ptr());
+            gsp.shm_wr32(q.cmdq_read_ptr(), (sent + 1) % q.count).unwrap();
+            (gsp.ecc_acks_owed, gsp.ecc_ack_tries) = (1, tries);
+            // SAFETY: reads the adapter's count of logged errors
+            let (at, logged) = (now_ns(), unsafe { fixture_ga10x_errors() });
+            for _ in 0..5 {
+                gsp.flush_async_deferred();
+            }
+            // a wait for room is 1 s of the adapter's clock; the run of passes logs one line
+            assert!(now_ns() - at < 500_000_000);
+            // SAFETY: reads the adapter's count of logged errors.
+            assert_eq!(unsafe { fixture_ga10x_errors() }, logged + 1);
+            assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.test_cmdq_writes()), (1, tries, sent));
+            if room {
+                gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
+                gsp.flush_ecc_acks_in_poll();
+                assert_eq!((gsp.ecc_acks_owed, gsp.test_cmdq_writes()), (0, sent + 1));
+            }
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Ok((0, 8))));
+            assert_eq!((gsp.ecc_acks_owed, gsp.ecc_ack_tries), after, "tries {tries}, room {room}");
+            assert_eq!(gsp.test_cmdq_writes(), sent + u32::from(room));
+            gsp.shm_wr32(q.cmdq_read_ptr(), read).unwrap();
+            (gsp.ecc_acks_owed, gsp.ecc_ack_tries, gsp.ecc_ack_failed) = (0, 0, false);
+        });
+    }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A post that there is no room for stays in the queue, and the reply behind it counts as no timeout of GSP-RM.
+#[cfg(test)]
+#[test]
+fn a_parked_reply_behind_a_post_without_room_is_no_timeout() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    let post = test_post_event_payload(2, 0x100);
+    with_test_rm_replies(&[(function::EVENT_POST_EVENT, &post), (control, &[2; 8])], |gsp| {
+        gsp.rpc_seq = 1;
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        for event in 0..POSTED_EVENT_RING as u32 {
+            gsp.test_post_event(1, event);
+        }
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert!(!gsp.park_over(ticket));
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+            assert!(gsp.park_over(ticket));
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ENOMEM)));
+        }
+        assert_eq!(gsp.test_parked(), (false, true, 0));
+        // the event pass makes room: the post is delivered, and the reply, stale by now, is dropped
+        assert!(gsp.take_posted_event().is_some() && gsp.take_posted_event().is_some());
+        assert_eq!(gsp.drain_events(), 1);
+        assert!(!gsp.has_pending_msgq());
+        let last = core::iter::from_fn(|| gsp.take_posted_event()).last().unwrap();
+        assert_eq!((last.client, last.event), (2, 0x100));
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A new state has no parked request and no buffer for one. A request is not parked when the command queue has no
+/// room now: there is no wait for room, and nothing is published.
+#[cfg(test)]
+#[test]
+fn a_full_command_queue_parks_nothing_and_does_not_wait() {
+    // SAFETY: a switch of the single-threaded test adapter; its clock moves only with a sleep
+    unsafe { fixture_gsp_regs(true) };
+    with_test_rm_replies(&[], |gsp| {
+        assert_eq!(gsp.test_parked(), (false, false, 0));
+        let (q, at) = (gsp.queues, now_ns());
+        let written = gsp.shm_rd32(q.cmdq_write_ptr());
+        gsp.shm_wr32(q.cmdq_read_ptr(), (written + 1) % q.count).unwrap();
+        assert_eq!(gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]), Err((ETIMEDOUT, false)));
+        // a wait for room is 1 s of the adapter's clock
+        assert!(now_ns() - at < 500_000_000 && gsp.shm_rd32(q.cmdq_write_ptr()) == written);
+        assert_eq!(gsp.test_parked().0, false);
+        gsp.shm_wr32(q.cmdq_read_ptr(), written).unwrap();
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A read of the queue that fails ends a parked RPC with that error, as the synchronous wait does: no timeout of
+/// GSP-RM is counted, also when the read failed in an earlier look, or in the look at a message without room.
+#[cfg(test)]
+#[test]
+fn a_failed_read_ends_a_parked_rpc_without_counting_a_timeout() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    for full_ring in [false, true] {
+        with_test_rm_replies(&[(function::GSP_RM_CONTROL, &[0; 8])], |gsp| {
+            gsp.rpc_seq = 1;
+            let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+            let fw::Parked::Sent { seq, .. } = gsp.parked else { panic!("sent") };
+            for event in 0..if full_ring { POSTED_EVENT_RING as u32 } else { 0 } {
+                gsp.test_post_event(1, event);
+            }
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+            let oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            // the queue's entries are past the mapping now, and the test has no other way to read them
+            let mapped = core::mem::replace(&mut gsp.shm_bytes, gsp.queues.msgq_entry(0) as usize);
+            assert!(gsp.park_over(ticket), "full ring {full_ring}");
+            // readable again: the last look finds no reply, and the earlier error is the result
+            gsp.shm_bytes = mapped;
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ENODEV)), "full ring {full_ring}");
+            assert_eq!(gsp.test_parked(), (false, true, 0), "full ring {full_ring}");
+            assert!(gsp.take_stale(function::GSP_RM_CONTROL, seq), "its reply, if it comes, is known");
+            drop(oom);
+            while gsp.take_posted_event().is_some() {}
+            assert_eq!(gsp.drain_events(), 0);
+        });
+    }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+#[cfg(test)]
+#[test]
+fn a_post_after_an_empty_receive_does_not_hide_a_timeout() {
+    // SAFETY: a switch of the single-threaded test adapter.
+    unsafe { fixture_gsp_regs(true) };
+    let post = test_post_event_payload(2, 0x100);
+    with_test_rm_replies(&[(function::EVENT_POST_EVENT, &post)], |gsp| {
+        let pages = gsp.test_replies_written(0);
+        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+        // SAFETY: moves the test's clock.
+        unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+        PUBLISH_AFTER_READ.set(Some(pages));
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ETIMEDOUT)));
+        assert_eq!(gsp.test_parked().2, 1);
+        assert_eq!(gsp.drain_events(), 1);
+    });
+    // SAFETY: as above.
+    unsafe { fixture_gsp_regs(false) };
+}
+
+#[cfg(test)]
+#[test]
+fn a_fatal_transport_does_not_wait_for_missing_pages() {
+    // SAFETY: a switch of the single-threaded test adapter.
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    with_test_rm_replies(&[(control, &[1; 8])], |gsp| {
+        gsp.shm_wr32(gsp.queues.msgq_entry(0) + 40, 5).unwrap();
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        gsp.fatal = true;
+        let at = now_ns();
+        assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ENODEV)));
+        assert!(now_ns() - at < 500_000_000);
+        assert_eq!(gsp.shm_rd32(gsp.queues.msgq_read_ptr()), 0);
+        gsp.shm_wr32(gsp.queues.msgq_read_ptr(), 1).unwrap();
+    });
+    // SAFETY: as above.
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A post that comes after the last look, with no room for it, does not hide a timeout of GSP-RM.
+#[cfg(test)]
+#[test]
+fn a_post_after_the_last_look_does_not_hide_a_timeout() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let post = test_post_event_payload(2, 0x100);
+    with_test_rm_replies(&[(function::EVENT_POST_EVENT, &post)], |gsp| {
+        let late = gsp.test_replies_written(0);
+        gsp.rpc_seq = 1;
+        let ticket = gsp.park_send(function::GSP_RM_CONTROL, &[0; 8]).unwrap();
+        for event in 0..POSTED_EVENT_RING as u32 {
+            gsp.test_post_event(1, event);
+        }
+        // SAFETY: moves the test's clock
+        unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+        let oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+        let (over, behind_post, was_late) = gsp.park_read(ticket, true);
+        assert_eq!((over, behind_post, was_late), (true, ParkStop::Other, true));
+        gsp.test_replies_written(late);
+        assert_eq!(gsp.next_is_post(), Ok(Some(true)));
+        assert_eq!(gsp.park_end(ticket, behind_post, was_late, &mut [0; 8]), Some(Err(ETIMEDOUT)));
+        assert_eq!(gsp.test_parked(), (false, true, 1));
+        drop(oom);
+        while gsp.take_posted_event().is_some() {}
+        assert_eq!(gsp.drain_events(), 1);
+    });
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A post that comes after the last look and has room is read: it neither hides a timeout of GSP-RM nor the reply behind.
+#[cfg(test)]
+#[test]
+fn a_late_post_with_room_does_not_end_a_parked_request() {
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    let post = test_post_event_payload(2, 0x100);
+    let ended: [(&[(u32, &[u8])], _, _); 2] = [
+        (&[(function::EVENT_POST_EVENT, &post)], Err(ETIMEDOUT), 1),
+        (&[(function::EVENT_POST_EVENT, &post), (control, &[2; 8])], Ok((0, 8)), 0),
+    ];
+    for (replies, result, timeouts) in ended {
+        with_test_rm_replies(replies, |gsp| {
+            let late = gsp.test_replies_written(0);
+            gsp.rpc_seq = 1;
+            let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+            assert!(gsp.park_over(ticket));
+            gsp.test_replies_written(late);
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(result));
+            assert_eq!(gsp.test_parked(), (false, true, timeouts));
+            assert_eq!(gsp.take_posted_event().map(|e| (e.client, e.event)), Some((2, 0x100)));
+        });
+    }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
 /// A GPU that is gone and a GSP-RM marked fatal get no RPC, and every wait for GSP-RM ends soon after, not at its
 /// timeout (`_kgspRpcSanityCheck` in `_kgspRpcSendMessage` and in each round of `_kgspRpcRecvPoll`).
 #[cfg(test)]
 #[test]
 fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
     use nv_rs_core::gpu::gsp_rpc::{NVDM_TYPE_GMCAPI, NVDM_TYPE_RM_RPC};
-    unsafe extern "C" {
-        fn fixture_gsp_regs(on: bool);
-    }
     let ends = |gsp: &mut Ga10xGsp, what: &str, wait: &dyn Fn(&mut Ga10xGsp) -> Result<(), i32>| {
         for fatal in [false, true] {
             gsp.fatal = fatal;
@@ -7691,7 +8976,7 @@ fn a_gpu_that_is_gone_gets_no_rpc_and_ends_a_wait() {
         });
         ends(gsp, "GSP_INIT", &|gsp| gsp.wait_gsp_init_gmc(1));
         ends(gsp, "GSP_SUSPEND", &|gsp| {
-            gsp.suspend_gmc();
+            assert!(!gsp.suspend_gmc(0));
             Err(ENODEV)
         });
     });
@@ -7794,6 +9079,99 @@ fn a_reply_that_is_there_when_the_gpu_goes_is_taken() {
     });
 }
 
+#[cfg(test)]
+#[test]
+fn pci_reg_io_write_checked_skips_before_write_when_refused() {
+    with_test_gmc_pci(&[], |gsp| {
+        let failed = Cell::new(false);
+        {
+            let _lost = TestDmaRevoked::now();
+            let mut regs = PciRegIo(gsp.pci, Some(&failed));
+            let mut called = false;
+            assert_eq!(
+                msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                    called = true;
+                }),
+                Err(EIO)
+            );
+            assert!(!called);
+            assert!(failed.get());
+            let mut mq = msgq_gmc::Msgq::new();
+            let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+            assert_eq!(
+                tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+                Err(EIO)
+            );
+            assert!(!mq.tx_linked());
+        }
+        test_pci_remove(gsp.pci);
+        let mut regs = PciRegIo(gsp.pci, None);
+        let mut called = false;
+        assert_eq!(
+            msgq_gmc::Regs::write_checked(&mut regs, msgq_gmc::gsp_queue_head(0), 0, || {
+                called = true;
+            }),
+            Err(ENODEV)
+        );
+        assert!(!called);
+        let mut mq = msgq_gmc::Msgq::new();
+        let tx = mq.prepare_tx(0x2000, 0x1000, 3, 12).unwrap();
+        assert_eq!(
+            tx.link(&mut regs, msgq_gmc::gsp_queue_head(0), msgq_gmc::gsp_queue_tail(0)),
+            Err(ENODEV)
+        );
+        assert!(!mq.tx_linked());
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn recv_gmc_skips_up_to_max_stale_records_and_rejects_overflow() {
+    use nv_rs_core::gpu::gsp_rpc::{MCTP_MAGIC_SEEN, NVDM_TYPE_RM_RPC as RM_RPC, RpcHeader};
+
+    let mut rpc = [0u8; 32].to_vec();
+    RpcHeader::request(function::FREE, 0, 1, 0)
+        .encode(&mut rpc)
+        .unwrap();
+    fw::wr32(&mut rpc, 16, 0).unwrap();
+    let stale_limit = msgq_gmc::MAX_STALE_STATUS_RECORDS as usize;
+
+    // Exactly MAX_STALE_STATUS_RECORDS (16) stale records followed by 1 fresh record succeeds.
+    let mut ok_records: std::vec::Vec<(u8, &[u8])> = std::vec::Vec::with_capacity(stale_limit + 1);
+    for _ in 0..=stale_limit {
+        ok_records.push((RM_RPC, &rpc));
+    }
+    with_test_gmc_pci(&ok_records, |gsp| {
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let mut regs = PciRegIo(gsp.pci, None);
+        for i in 0..stale_limit {
+            let off = gsp.mq.rx_read_buffer(&mut regs, i as u32).unwrap();
+            gsp.shm
+                .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
+                .unwrap();
+        }
+        assert!(matches!(gsp.recv_gmc(), Ok(GmcRx::Record(RM_RPC))));
+    });
+
+    // MAX_STALE_STATUS_RECORDS + 1 (17) stale records fails closed with EIO (InvalidData).
+    let mut overflow_records: std::vec::Vec<(u8, &[u8])> =
+        std::vec::Vec::with_capacity(stale_limit + 1);
+    for _ in 0..=stale_limit {
+        overflow_records.push((RM_RPC, &rpc));
+    }
+    with_test_gmc_pci(&overflow_records, |gsp| {
+        let (_, stat) = Ga10xGsp::stat_queue_offset_gmc();
+        let mut regs = PciRegIo(gsp.pci, None);
+        for i in 0..=stale_limit {
+            let off = gsp.mq.rx_read_buffer(&mut regs, i as u32).unwrap();
+            gsp.shm
+                .wr32(&gsp.dma, stat + u64::from(off), MCTP_MAGIC_SEEN)
+                .unwrap();
+        }
+        assert!(matches!(gsp.recv_gmc(), Err(EIO)));
+    });
+}
+
 /// An RM RPC header (`rpc_message_header_v`) for a 615 status record: `function` at 12, `sequence` at 24.
 #[cfg(test)]
 fn test_gmc_rpc_header(function: u32, sequence: u32) -> [u8; 32] {
@@ -7831,24 +9209,6 @@ fn gmc_drain_reads_the_awaited_reply_when_the_full_ring_has_no_overflow_slot() {
         assert_eq!(usize::from(gsp.posted_count), POSTED_EVENT_RING);
         assert_eq!(gsp.posted_spill.0.len(), 0);
     });
-}
-
-#[cfg(test)]
-/// A busy notifier holds the Xid lines from the first busy pass for at most `EMPTY_LOG_HOLD_NS`, also when another
-/// record becomes the busy head in between; a pass without a busy write ends the wait.
-#[test]
-fn a_busy_rc_notifier_holds_the_xid_lines_for_a_bounded_time() {
-    let mut hold = RcXidHold::default();
-    assert!(hold.busy(1_000));
-    // record A is written, record B is the next busy head: the wait goes on from the first pass
-    assert!(hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS - 1));
-    assert!(!hold.busy(1_000 + gsp_xid::EMPTY_LOG_HOLD_NS));
-    hold.clear();
-    assert!(hold.busy(5 * gsp_xid::EMPTY_LOG_HOLD_NS));
-    // a clock at 0 still starts the wait
-    let mut hold = RcXidHold::default();
-    assert!(hold.busy(0));
-    assert!(!hold.busy(gsp_xid::EMPTY_LOG_HOLD_NS + 1));
 }
 
 /// A freed channel's queued RCs stay queued for their subdevice notification and name no channel any more, so a
@@ -7951,6 +9311,16 @@ fn rc_notify_keeps_every_record_in_order_until_popped_and_purges_by_channel() {
     gsp.pop_rc_notify();
     gsp.pop_rc_notify();
     assert!(!gsp.has_rc_notify());
+}
+
+#[cfg(test)]
+#[test]
+fn gsp_abi_override_note_skips_driver_profile_boots() {
+    use nv_rs_core::gpu::gsp_rpc::GspAbiVersion;
+    assert_eq!(gsp_abi_override_note(true, GspAbiVersion::R620), None);
+    assert_eq!(gsp_abi_override_note(true, GspAbiVersion::R580), None);
+    assert_eq!(gsp_abi_override_note(false, GspAbiVersion::R580), None);
+    assert!(gsp_abi_override_note(false, GspAbiVersion::R620).is_some());
 }
 
 #[cfg(test)]
@@ -8165,16 +9535,10 @@ pub(crate) fn boot(
     }
     // master's `gsp_abi` picks the firmware and the framing of gsp_bringup's path; this one boots a 580 GSP-RM
     // (580.196.07 on TU102 / TU116 / GA102 when driver_version is 580.196.07, else 580.178.04; its .fwversion is
-    // checked) or, with ga10x_gsp_rm=615, GSP-RM 615.71.09, and speaks that ABI whatever `gsp_abi` says
-    if crate::gsp_bringup::gsp_abi() != nv_rs_core::gpu::gsp_rpc::GspAbiVersion::R580 {
-        note(
-            pci,
-            b"GSP-RM 580 (gsp_abi is for gsp_bringup's path, not this one; driver_version picks 580.178.04 or 580.196.07)\0",
-            0,
-            0,
-            0,
-            0,
-        );
+    // checked) or, with a driver profile (`ga10x_gsp_rm`), that profile's GSP-RM, and speaks that ABI whatever
+    // `gsp_abi` says.
+    if let Some(msg) = gsp_abi_override_note(g.gmc, crate::gsp_bringup::gsp_abi()) {
+        note(pci, msg, 0, 0, 0, 0);
     }
     // refused before the DMA context and bus mastering, so the refusal leaves the device as it was
     let (boot0, boot42) = (g.regs.rd(0), g.regs.rd(0xa00));
@@ -8189,7 +9553,11 @@ pub(crate) fn boot(
             retained: None,
         });
     }
-    if fw::uses_tu_falcons(family) && (g.rd(0x1f_a828) >> 4) != 0 {
+    // On AD10x the cold-boot scrubber can launch before fwsec_frts checks WPR2.
+    // Refuse an inherited region before either the scrubber or DMA setup.
+    if (fw::uses_tu_falcons(family) || family == GspFirmwareChipFamily::Ad10x)
+        && (g.rd(0x1f_a828) >> 4) != 0
+    {
         error(
             pci,
             b"WPR2 already up at attach: refusing before DMA setup (lo, hi)\0",
@@ -8251,7 +9619,7 @@ pub(crate) fn boot(
         error(pci, b"boot failed\0", e as u64, 0, 0, 0);
         let launch_reached = g.launch_reached;
         #[cfg(not(test))]
-        let _node_guard = crate::gsp_bringup::NodeLockGuard::acquire();
+        let _node_guard = crate::gsp_quarantine::NodeLockGuard::acquire();
         let fini = g.fini();
         let dma_leaked = !fini.dma_closed;
         let retained = (dma_leaked && !g.abandon_dma_pci()).then_some(h);

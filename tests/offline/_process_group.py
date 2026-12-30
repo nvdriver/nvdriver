@@ -1,9 +1,37 @@
 """Bounded subprocess runs for offline tests that may start descendants."""
 
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import os
 import signal
 import subprocess
+import time
+from threading import current_thread, main_thread
+
+
+@contextmanager
+def termination_as_exit():
+    """Unwind on termination signals so the private child group can be killed."""
+    if current_thread() is not main_thread():
+        yield
+        return
+    installed = []
+    exiting = False
+
+    def terminate(signum, _frame):
+        nonlocal exiting
+        if not exiting:
+            exiting = True
+            raise SystemExit(128 + signum)
+
+    try:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, terminate)
+                installed.append(signum)
+        yield
+    finally:
+        for signum in installed:
+            signal.signal(signum, signal.SIG_DFL)
 
 
 def _owns_group(proc, error):
@@ -38,8 +66,11 @@ def _communicate(proc, input, timeout):
         del proc._wait
 
 
-def run_process_group(argv, *, timeout, check=False, capture_output=False, input=None, **kwargs):
+def run_process_group(argv, *, timeout, check=False, capture_output=False, input=None,
+                      termination_grace=0, **kwargs):
     """Run in a private session and clean up its owned group on failure.
+    A reaped leader no longer pins the group ID, so later failures such as
+    text decoding or a nonzero exit cannot safely trigger a group signal.
 
     The calling test must keep the default SIGCHLD disposition and must not
     reap this runner's children from elsewhere.
@@ -63,10 +94,20 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
         # Cleanup errors must not replace the communication failure.
         with suppress(OSError):
             if _owns_group(proc, error):
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                with suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=1)
+                try:
+                    if termination_grace:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGTERM)
+                            # Do not reap the leader before the final group signal;
+                            # an interrupt during the grace wait proceeds straight to
+                            # SIGKILL without replacing the original failure.
+                            with suppress(BaseException):
+                                time.sleep(termination_grace)
+                finally:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=1)
         raise
     finally:
         for stream in (proc.stdin, proc.stdout, proc.stderr):

@@ -25,17 +25,25 @@ PROJECT_MODULES = ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko")
 PROJECT_MODULE_NAMES = {Path(m).stem.replace("-", "_") for m in PROJECT_MODULES}
 
 
+TOOL_TIMEOUT = 60
+INITRAMFS_TIMEOUT = 120
+
+
 def normalize_mod_name(name: str) -> str:
     return name.strip().replace("-", "_")
 
 
 def decompress_ko(src: Path, dst: Path) -> None:
-    if src.suffix == ".zst":
-        subprocess.run(["zstd", "-dc", str(src)], stdout=dst.open("wb"), check=True)
-    elif src.suffix == ".xz":
-        subprocess.run(["xz", "-dc", str(src)], stdout=dst.open("wb"), check=True)
-    elif src.suffix == ".gz":
-        subprocess.run(["gzip", "-dc", str(src)], stdout=dst.open("wb"), check=True)
+    tool_map = {".zst": "zstd", ".xz": "xz", ".gz": "gzip"}
+    tool = tool_map.get(src.suffix)
+    if tool is not None:
+        with dst.open("wb") as out_fh:
+            subprocess.run(
+                [tool, "-dc", str(src)],
+                stdout=out_fh,
+                check=True,
+                timeout=TOOL_TIMEOUT,
+            )
     else:
         shutil.copy2(src, dst)
 
@@ -45,7 +53,7 @@ def find_kernel_mod(name: str, krel: str | None = None) -> Path | None:
     if krel:
         cmd.extend(["-k", krel])
     cmd.extend(["-n", name])
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
     if p.returncode != 0:
         return None
     out = p.stdout.strip()
@@ -60,7 +68,7 @@ def query_mod_depends(target: str | Path, krel: str | None = None) -> list[str]:
     if krel and not isinstance(target, Path):
         cmd.extend(["-k", krel])
     cmd.extend(["-F", "depends", str(target)])
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=TOOL_TIMEOUT)
     if p.returncode != 0:
         return []
     deps: list[str] = []
@@ -145,8 +153,23 @@ def write_initramfs(fs: Path, initrd: Path) -> None:
         ) as cpio_p,
     ):
         assert find_p.stdout is not None
+        assert cpio_p.stdout is not None
         find_p.stdout.close()
-        subprocess.run(["gzip", "-n", "-1"], stdin=cpio_p.stdout, stdout=output, check=True)
+        try:
+            subprocess.run(
+                ["gzip", "-n", "-1"],
+                stdin=cpio_p.stdout,
+                stdout=output,
+                check=True,
+                timeout=INITRAMFS_TIMEOUT,
+            )
+        except Exception:
+            for proc in (cpio_p, find_p):
+                if proc.poll() is None:
+                    proc.kill()
+            raise
+        finally:
+            cpio_p.stdout.close()
 
     for writer in (cpio_p, find_p):
         if writer.returncode:
@@ -168,6 +191,7 @@ def main() -> int:
     subprocess.run(
         ["gcc", "-static", "-O2", "-Wall", "-Wextra", "-o", str(smoke_bin), str(smoke_src)],
         check=True,
+        timeout=TOOL_TIMEOUT,
     )
 
     krel = os.uname().release
@@ -177,11 +201,13 @@ def main() -> int:
     elif Path(f"/usr/lib/modules/{krel}/vmlinuz").is_file():
         shutil.copy2(f"/usr/lib/modules/{krel}/vmlinuz", vmlinuz)
     else:
-        subprocess.run(
-            ["sudo", "-n", "cat", f"/boot/vmlinuz-{krel}"],
-            stdout=vmlinuz.open("wb"),
-            check=True,
-        )
+        with vmlinuz.open("wb") as vm_fh:
+            subprocess.run(
+                ["sudo", "-n", "cat", f"/boot/vmlinuz-{krel}"],
+                stdout=vm_fh,
+                check=True,
+                timeout=TOOL_TIMEOUT,
+            )
 
     for ko in ("nvidia_rs.ko", "nvidia_rs_modeset.ko", "nvidia_rs_drm.ko"):
         if not (ROOT / "kernel-open" / ko).exists():
@@ -280,7 +306,7 @@ shutdown_guest
 
     errors: list[str] = []
     try:
-        p = subprocess.run(args, capture_output=True, text=True, timeout=90)
+        p = subprocess.run(args, capture_output=True, text=True, check=False, timeout=90)
         out = (p.stdout or "") + (p.stderr or "")
         exit_code = p.returncode
     except subprocess.TimeoutExpired as exc:
@@ -354,10 +380,18 @@ def read_smoke_result(
     serial: str, errors: list[str], expected_heads: int | None = None,
 ) -> dict | None:
     prefix = "NV_RS_DESKTOP_JSON "
-    lines = [line.strip() for line in guest_console_text(serial).splitlines()]
+    start = "NV_RS_DESKTOP_VM_START"
+    records = (prefix, "NV_RS_DESKTOP_OUTPUT ", "NV_RS_DESKTOP_ROUTE ")
+    lines = [line for line in map(str.strip, guest_console_text(serial).splitlines())
+             if line == start or line.startswith(records)]
     payloads = [line[len(prefix):] for line in lines if line.startswith(prefix)]
     if len(payloads) != 1:
         errors.append(f"expected exactly one desktop smoke result, found {len(payloads)}")
+        return None
+    # A second boot can end before writing its own JSON. A start marker must
+    # precede all probe records and occur only once. Standalone snippets omit it.
+    if start in lines[1:]:
+        errors.append("desktop smoke records must belong to one guest boot")
         return None
     try:
         result = json.loads(payloads[0])
@@ -391,6 +425,8 @@ def read_smoke_result(
             errors.append(f"expected {expected_heads} virtual outputs, got {len(outputs)}")
         if expected_heads > 1:
             result["per_connector_drm"] = read_connector_probes(lines, outputs, errors)
+    if result["passed"] and result.get("nvkms_skipped") is True:
+        errors.append("desktop smoke result cannot pass with nvkms_skipped=true")
     return result
 
 

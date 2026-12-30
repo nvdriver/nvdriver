@@ -75,6 +75,14 @@ unsafe extern "C" {
     fn nv_rs_kcb_lock_acquire() -> c_ulong;
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_kcb_lock_release(flags: c_ulong);
+    fn nv_rs_current_thread_token() -> u64;
+}
+
+#[inline(always)]
+fn current_thread_token() -> u64 {
+    // SAFETY: `nv_rs_current_thread_token` is provided by `thread_adapter.c` (and the
+    // kernel-unit C shim) and only reads the calling thread's identity pointer (`current`).
+    unsafe { nv_rs_current_thread_token() }
 }
 
 struct DispIrqGuard {
@@ -188,6 +196,31 @@ pub(crate) struct PendingKernelCb {
 
 const KERNEL_CB_RING: usize = 512;
 const SEMSURF_CB_RING: usize = 1024;
+
+/// RAII guard for a single reserved slot in a [`KcbQueue`].
+///
+/// Dropping the guard without calling [`Self::commit`] releases the reservation via
+/// [`KcbQueue::release_reserve`]. Calling [`Self::commit`] atomically consumes the
+/// reservation and enqueues the callback via [`KcbQueue::queue_reserved`].
+#[allow(dead_code)]
+pub(crate) struct KernelCbReservation<'a, const N: usize = KERNEL_CB_RING>(&'a KcbQueue<N>);
+
+impl<const N: usize> KernelCbReservation<'_, N> {
+    /// Consumes this reservation and queues `cb` atomically via [`KcbQueue::queue_reserved`].
+    /// Returns `true` if `cb` was queued, or `false` if the queue was stopped.
+    #[allow(dead_code)]
+    pub(crate) fn commit(self, cb: PendingKernelCb) -> bool {
+        let queue = self.0;
+        core::mem::forget(self);
+        queue.queue_reserved(cb)
+    }
+}
+
+impl<const N: usize> Drop for KernelCbReservation<'_, N> {
+    fn drop(&mut self) {
+        self.0.release_reserve();
+    }
+}
 
 fn rd(pci: *mut c_void, a: u32) -> u32 {
     let mut v = u32::MAX;
@@ -908,6 +941,13 @@ pub(crate) struct KcbQueue<const N: usize> {
     exec_gpu: AtomicU32,
     exec_client: AtomicU32,
     exec_handle: AtomicU32,
+    /// Non-zero token identifying the thread currently executing the active `0x78`/`0x7e`
+    /// callback (`0` when idle), so a callback freeing its own event skips self-joining.
+    exec_thread: AtomicU64,
+    /// Monotonically incremented whenever a `0x78`/`0x7e` callback finishes executing so
+    /// deferred cancel-join waiters outside `nv_rs_rmapi_node_lock` can join that specific
+    /// callback execution without deadlocking if the callback re-enters RMAPI.
+    exec_seq: AtomicU32,
 }
 
 unsafe impl<const N: usize> Sync for KcbQueue<N> {}
@@ -962,6 +1002,8 @@ impl<const N: usize> KcbQueue<N> {
             exec_gpu: AtomicU32::new(0),
             exec_client: AtomicU32::new(0),
             exec_handle: AtomicU32::new(0),
+            exec_thread: AtomicU64::new(0),
+            exec_seq: AtomicU32::new(0),
         }
     }
 
@@ -1043,6 +1085,13 @@ impl<const N: usize> KcbQueue<N> {
         }
     }
 
+    /// Reserves one slot without holding the ring lock across RM waiter updates.
+    /// The caller holds the RM node lock through commit or drop, which serializes GPU teardown.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_slot(&self) -> Option<KernelCbReservation<'_, N>> {
+        self.try_reserve(0).then(|| KernelCbReservation(self))
+    }
+
     /// Consumes a previously reserved slot and queues `cb` atomically (`reserved -= 1`, `used += 1`),
     /// preserving `used + reserved <= N` so delivery cannot fail on a full ring.
     pub(crate) fn queue_reserved(&self, cb: PendingKernelCb) -> bool {
@@ -1115,6 +1164,73 @@ impl<const N: usize> KcbQueue<N> {
     }
 
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
+    /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
+    /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
+    /// that execution via [`Self::wait_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    /// If the matching callback is executing on the calling thread (e.g. a callback freeing its
+    /// own event through RMAPI), returns `None` to avoid self-deadlocking while still cancelling
+    /// any queued duplicate entries.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn cancel_queued(&self, client: u32, h_event: u32) -> Option<u32> {
+        self.cancel_matching(client, h_event, |_| true)
+    }
+
+    fn executing_elsewhere(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) -> bool {
+        self.exec_active.load(Ordering::Acquire)
+            && self.exec_client.load(Ordering::Relaxed) == client
+            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
+            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed))
+            && {
+                let exec_thread = self.exec_thread.load(Ordering::Relaxed);
+                exec_thread == 0 || exec_thread != current_thread_token()
+            }
+    }
+
+    fn cancel_matching(
+        &self,
+        client: u32,
+        h_event: u32,
+        gpu_matches: impl Fn(u32) -> bool,
+    ) -> Option<u32> {
+        let _guard = self.lock_kcb();
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = head;
+        while idx != tail {
+            // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
+            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
+            if entry.client == client
+                && (h_event == 0 || entry.h_event == h_event)
+                && gpu_matches(entry.gpu)
+            {
+                entry.callback_fn = 0;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        let wait = self.executing_elsewhere(client, h_event, gpu_matches);
+        wait.then(|| self.exec_seq.load(Ordering::Acquire))
+    }
+
+
+    /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued`]
+    /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock` (a running callback may
+    /// re-enter RMAPI) and must keep `self` alive until this returns.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub(crate) fn wait_exec(&self, seq: u32) {
+        let mut spins = 0u32;
+        while self.exec_seq.load(Ordering::Acquire) == seq {
+            spin_then_sleep_pause(&mut spins);
+        }
+    }
+
+    /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
     pub(crate) fn cancel(&self, client: u32, h_event: u32) {
@@ -1131,33 +1247,12 @@ impl<const N: usize> KcbQueue<N> {
                 Some(list) => list.iter().any(|&g| g == gpu),
             }
         };
-        let guard = self.lock_kcb();
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Relaxed);
-        let mut idx = head;
-        while idx != tail {
-            let entry = unsafe { &mut *self.ring[(idx as usize) % N].get() };
-            if entry.client == client
-                && (h_event == 0 || entry.h_event == h_event)
-                && gpu_matches(entry.gpu)
-            {
-                entry.callback_fn = 0;
-            }
-            idx = idx.wrapping_add(1);
-        }
-        let mut wait = self.exec_active.load(Ordering::Acquire)
-            && self.exec_client.load(Ordering::Relaxed) == client
-            && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-            && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
-        drop(guard);
+        let mut wait = self.cancel_matching(client, h_event, gpu_matches).is_some();
         let mut spins = 0u32;
         while wait {
             spin_then_sleep_pause(&mut spins);
             let guard = self.lock_kcb();
-            wait = self.exec_active.load(Ordering::Acquire)
-                && self.exec_client.load(Ordering::Relaxed) == client
-                && (h_event == 0 || self.exec_handle.load(Ordering::Relaxed) == h_event)
-                && gpu_matches(self.exec_gpu.load(Ordering::Relaxed));
+            wait = self.executing_elsewhere(client, h_event, gpu_matches);
             drop(guard);
         }
     }
@@ -1165,6 +1260,13 @@ impl<const N: usize> KcbQueue<N> {
     pub(crate) fn has_pending(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && self.head.load(Ordering::Acquire) != self.tail.load(Ordering::Acquire)
+    }
+
+    /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_pending(&self) {
+        self.stop_begin();
+        self.discard_queued();
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
@@ -1201,6 +1303,8 @@ impl<const N: usize> KcbQueue<N> {
                 self.exec_gpu.store(cb.gpu, Ordering::Relaxed);
                 self.exec_client.store(cb.client, Ordering::Relaxed);
                 self.exec_handle.store(cb.h_event, Ordering::Relaxed);
+                self.exec_thread
+                    .store(current_thread_token(), Ordering::Relaxed);
                 self.exec_active.store(true, Ordering::Release);
                 drop(guard);
                 unsafe {
@@ -1230,7 +1334,12 @@ impl<const N: usize> KcbQueue<N> {
                         );
                     }
                 }
-                self.exec_active.store(false, Ordering::Release);
+                {
+                    let _guard = self.lock_kcb();
+                    self.exec_active.store(false, Ordering::Release);
+                    self.exec_thread.store(0, Ordering::Relaxed);
+                    self.exec_seq.fetch_add(1, Ordering::AcqRel);
+                }
             }
             self.draining.store(false, Ordering::Release);
             // Re-check after releasing `draining` to eliminate the 2-CPU lost-wakeup race
@@ -1249,12 +1358,15 @@ impl<const N: usize> KcbQueue<N> {
         self.stopped.store(true, Ordering::Release);
     }
 
-    pub(crate) fn stop_drain(&self) {
-        let guard = self.lock_kcb();
+    fn discard_queued(&self) {
+        let _guard = self.lock_kcb();
         let tail = self.tail.load(Ordering::Relaxed);
         self.head.store(tail, Ordering::Release);
         self.reserved.store(0, Ordering::Relaxed);
-        drop(guard);
+    }
+
+    pub(crate) fn stop_drain(&self) {
+        self.discard_queued();
         let mut spins = 0u32;
         while self.draining.load(Ordering::Acquire) || self.exec_active.load(Ordering::Acquire) {
             spin_then_sleep_pause(&mut spins);
@@ -1286,6 +1398,28 @@ impl Events {
         self.kcb.queue(cb)
     }
 
+    /// Reserves one slot in this GPU's deferred kernel-callback ring.
+    #[allow(dead_code)]
+    pub(crate) fn reserve_kernel_cb(&self) -> Option<KernelCbReservation<'_, KERNEL_CB_RING>> {
+        self.kcb.reserve_slot()
+    }
+
+    /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
+    /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
+    /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
+    /// that execution via [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_queued_kernel_cb(&self, client: u32, h_event: u32) -> Option<u32> {
+        self.kcb.cancel_queued(client, h_event)
+    }
+
+    /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued_kernel_cb`]
+    /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock`.
+    #[allow(dead_code)]
+    pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
+        self.kcb.wait_exec(seq);
+    }
+
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
@@ -1295,6 +1429,12 @@ impl Events {
 
     pub(crate) fn has_pending_kcb(&self) -> bool {
         self.kcb.has_pending()
+    }
+
+    /// Prevents any further `0x78`/`0x7e` kernel callback execution and discards queued items.
+    #[allow(dead_code)]
+    pub(crate) fn cancel_pending_kcbs(&self) {
+        self.kcb.cancel_pending();
     }
 
     /// Invokes any queued `0x78`/`0x7e` kernel callbacks strictly outside RM locks.
@@ -2155,6 +2295,9 @@ pub(crate) fn retry(
     crate::ga10x::each_active(|g| {
         let e = g.events();
         if e.on.load(Ordering::Acquire) {
+            // The GPU is read before the swap and `on` checked again after it: a concurrent
+            // `stop` clears `on` and releases the slot, so a word taken then is not posted.
+            let gpu = e.gpu.load(Ordering::Acquire);
             let mut p = e.pending.swap(0, Ordering::AcqRel);
             if g.has_posted_events()
                 || g.ecc_ack_owed()
@@ -2165,8 +2308,13 @@ pub(crate) fn retry(
                 p |= 1 << SLOT_GSP;
             }
             if p != 0 {
-                post_now(e.gpu.load(Ordering::Relaxed), p);
-                e.posts.fetch_add(1, Ordering::Relaxed);
+                if e.on.load(Ordering::Acquire) {
+                    post_now(gpu, p);
+                    e.posts.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // Paused (or stopping, which clears the table afterwards): keep the word.
+                    e.pending.fetch_or(p, Ordering::AcqRel);
+                }
             }
             let pm = e.take_pending_modeset();
             if (pm.vblank_heads != 0
@@ -2223,12 +2371,17 @@ pub(crate) fn retry(
         let (gpu, p) = {
             let e = unsafe { &*cell.get() };
             if e.on.load(Ordering::Acquire) {
-                let gpu = e.gpu.load(Ordering::Relaxed);
+                let gpu = e.gpu.load(Ordering::Acquire);
                 let p = e.pending.swap(0, Ordering::AcqRel);
-                if p != 0 {
+                if p != 0 && e.on.load(Ordering::Acquire) {
                     e.posts.fetch_add(1, Ordering::Relaxed);
+                    (gpu, p)
+                } else {
+                    if p != 0 {
+                        e.pending.fetch_or(p, Ordering::AcqRel);
+                    }
+                    (0, 0)
                 }
-                (gpu, p)
             } else {
                 (0, 0)
             }
@@ -2251,16 +2404,30 @@ pub(crate) fn retry(
     }
     for cell in GV100.0.iter() {
         let e = unsafe { &*cell.get() };
-        if e.pci.load(Ordering::Acquire).is_null() || !e.on.load(Ordering::Acquire) {
+        if e.pci.load(Ordering::Acquire).is_null() {
             continue;
         }
-        let p = e.pending.swap(0, Ordering::AcqRel);
-        if p != 0 {
-            post_now(e.gpu.load(Ordering::Acquire), p);
-            e.posts.fetch_add(1, Ordering::Relaxed);
+        if let Some((gpu, p, gen0)) = crate::gp100_events::take_pending_generation_locked(
+            &e.gpu,
+            &e.on,
+            &e.pending,
+            &e.generation,
+        ) {
+            post_now(gpu, p);
+            // Account the post only to the activation the word was taken from: a concurrent
+            // `gv100_owner_closed` (or a slot rebind after it) bumps `generation`, resets the
+            // counters and releases the slot, so the increment is serialized with it.
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            if !e.pci.load(Ordering::Acquire).is_null()
+                && e.generation.load(Ordering::Acquire) == gen0
+                && e.on.load(Ordering::Acquire)
+            {
+                e.posts.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
     crate::gp102_events::retry(&mut post_now);
+    crate::gp100_events::retry(&mut post_now);
     modeset_n
 }
 
@@ -2619,6 +2786,11 @@ struct Gv100 {
     /// nvdriver's own callbacks and their context (`live_pci_irq` on); `inner_ctx` null = ours alone.
     inner: Option<IrqCallbacks>,
     inner_ctx: *mut c_void,
+    /// True when `inner` is `rmapi_engine::LIVE_IRQ_OPS`, so temporary rearm
+    /// (`nv_rs_irq_arm_with` with `owner->top_lock` already held) dispatches
+    /// directly to `live_irq_unmask_under_top_lock` without function-pointer
+    /// address comparisons.
+    inner_is_live_irq: bool,
     inner_woke: AtomicBool,
     gpu: AtomicU32,
     mask: AtomicU32,
@@ -2626,6 +2798,9 @@ struct Gv100 {
     ce_bit: [u32; 9],
     pending: AtomicU32,
     on: AtomicBool,
+    /// Incremented whenever the entry is (re)bound or its owner closed, so a deferred snapshot
+    /// that swapped `pending` around the change drops the word instead of restoring it.
+    generation: AtomicU32,
     stuck: AtomicU32,
     /// Interrupts that left PFIFO pending: start of the window (ns) and their number in it.
     fifo_left_start: AtomicU64,
@@ -2644,6 +2819,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     owner: core::ptr::null_mut(),
     inner: None,
     inner_ctx: core::ptr::null_mut(),
+    inner_is_live_irq: false,
     inner_woke: AtomicBool::new(false),
     gpu: AtomicU32::new(0),
     mask: AtomicU32::new(0),
@@ -2651,6 +2827,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     ce_bit: [u32::MAX; 9],
     pending: AtomicU32::new(0),
     on: AtomicBool::new(false),
+    generation: AtomicU32::new(0),
     stuck: AtomicU32::new(0),
     fifo_left_start: AtomicU64::new(0),
     fifo_left: AtomicU32::new(0),
@@ -2857,12 +3034,12 @@ impl Gv100 {
         rc
     }
 
-    /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 when the GPU is gone.
+    /// Enabled stall interrupts still pending (`NV_PMC_INTR(0)` & `NV_PMC_INTR_EN(0)`); 0 if a read fails.
     fn stall_left(&self) -> u32 {
         let pci = self.pci.load(Ordering::Relaxed);
         let raw = rd(pci, 0x100);
         let en = rd(pci, 0x140);
-        if raw == u32::MAX || en == u32::MAX {
+        if is_pri_fault_word(raw) || is_pri_fault_word(en) {
             0
         } else {
             raw & en
@@ -2920,16 +3097,24 @@ static GV100_OPS: IrqCallbacks = IrqCallbacks {
 // waited for libcuda's poll). So the MSI is re-armed after nvdriver's thread, and at the end of each top half that
 // does not wake it; an enabled stall interrupt still pending there gets a second look from nvdriver's top half and
 // is masked if nvdriver leaves it again (it would send the MSI again at once; nvdriver's storm breaker masks such
-// bits too, and its next unmask enables them again).
+// bits too, and its next unmask enables them again). Only what was pending before and after that look is masked, any
+// bit already clear after the mask is enabled again, and a last look finds one that came back.
 
 unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `ctx` is the `Gv100` pointer registered with the C IRQ adapter and
+    // remains valid while the IRQ owner is live.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let r = match e.inner {
             Some(inner) => (inner.mask)(e.inner_ctx),
             None => 0,
         };
-        e.mask_hw();
+        // Keep healthy GV100 non-stall completion events enabled when the inner
+        // managed stall quiesce fails (the C adapter returns the first mask error
+        // without rollback and callers return before rearm).
+        if r == 0 {
+            e.mask_hw();
+        }
         r
     }
 }
@@ -2958,6 +3143,9 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let mut rc = match e.inner {
+            Some(_) if !owner_arm && e.inner_is_live_irq => {
+                crate::rmapi_engine::live_irq_unmask_under_top_lock(e.inner_ctx)
+            }
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
@@ -2973,25 +3161,34 @@ unsafe fn gv100_unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
 }
 
 unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
+    // SAFETY: `gv100_chain` bound this callback with a static Gv100, whose stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let Some(inner) = e.inner else {
             return gv100_top(ctx, vector);
         };
-        let mut a = (inner.top)(e.inner_ctx, vector);
+        let look = || (inner.top)(e.inner_ctx, vector);
+        let mut a = look();
         let ours = e.top();
-        if a != WAKE_THREAD && e.stall_left() != 0 {
-            a = (inner.top)(e.inner_ctx, vector);
+        let pci = e.pci.load(Ordering::Relaxed);
+        let mut left = if a == WAKE_THREAD { 0 } else { e.stall_left() };
+        if left != 0 {
+            a = look();
+            left = if a == WAKE_THREAD { 0 } else { left & e.stall_left() };
+        }
+        if left != 0 {
+            wr(pci, 0x180, left);
+            let raw = rd(pci, 0x100);
+            let clear = if is_pri_fault_word(raw) { 0 } else { left & !raw };
+            if clear != 0 {
+                wr(pci, 0x160, clear);
+            }
+            a = look();
         }
         let pending = e.pending.load(Ordering::Acquire) != 0;
         if a == WAKE_THREAD {
             e.inner_woke.store(true, Ordering::Release);
             return WAKE_THREAD; // re-armed after the thread
-        }
-        let pci = e.pci.load(Ordering::Relaxed);
-        let left = e.stall_left();
-        if left != 0 {
-            wr(pci, 0x180, left);
         }
         wr(pci, MSI_REARM, 0);
         if pending {
@@ -3032,13 +3229,15 @@ static CHAIN_OPS: IrqCallbacks = IrqCallbacks {
     thread: chain_thread,
 };
 
-/// The V100 at `pci`'s entry (made when new), its non-stall bits read again.
+/// The V100 at `pci`'s entry (made when new), its non-stall bits read again. Caller holds
+/// `EventsLock` (slot bind/reuse is serialized with the deferred consumption and restore).
 #[inline(never)]
 fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
     for cell in GV100.0.iter() {
         let e = unsafe { &mut *cell.get() };
         if e.pci.load(Ordering::Acquire) == pci {
             e.gpu.store(gpu, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
             e.ptop();
             return Some(e);
         }
@@ -3055,6 +3254,7 @@ fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
             .is_ok()
         {
             e.gpu.store(gpu, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
             e.ptop();
             return Some(e);
         }
@@ -3069,36 +3269,56 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
     if owner.is_null() {
         return;
     }
-    for cell in GV100.0.iter() {
-        let e = unsafe { &mut *cell.get() };
-        let pci = e.pci.load(Ordering::Acquire);
-        if e.owner != owner || pci.is_null() {
-            continue;
+    // Serialized with the deferred retry's generation/`on` checks and paused-owner restore
+    // (`take_pending_generation_locked`) and with slot binding (`gv100_entry`): a restore
+    // that began before the close completes under `EventsLock` and the close then clears it,
+    // so the freed slot never keeps an old activation's word for a later GPU bind.
+    let mut notes = [(0u32, 0u64, 0u64, 0u64); MAX_GV100];
+    let mut noted = 0usize;
+    {
+        let _lock = crate::gp100_events::EventsLock::acquire();
+        for cell in GV100.0.iter() {
+            let e = unsafe { &mut *cell.get() };
+            let pci = e.pci.load(Ordering::Acquire);
+            if e.owner != owner || pci.is_null() {
+                continue;
+            }
+            e.on.store(false, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
+            e.pending.store(0, Ordering::Release);
+            notes[noted] = (
+                e.gpu.load(Ordering::Relaxed),
+                e.irqs.load(Ordering::Relaxed),
+                e.posts.load(Ordering::Relaxed),
+                e.busy.load(Ordering::Relaxed),
+            );
+            noted += 1;
+            e.owner = core::ptr::null_mut();
+            e.inner = None;
+            e.inner_ctx = core::ptr::null_mut();
+            e.inner_is_live_irq = false;
+            e.inner_woke.store(false, Ordering::Relaxed);
+            e.gpu.store(0, Ordering::Relaxed);
+            e.mask.store(0, Ordering::Relaxed);
+            e.stuck.store(0, Ordering::Relaxed);
+            e.irqs.store(0, Ordering::Relaxed);
+            e.posts.store(0, Ordering::Relaxed);
+            e.busy.store(0, Ordering::Relaxed);
+            e.gr_bit = u32::MAX;
+            e.ce_bit = [u32::MAX; 9];
+            e.pci.store(core::ptr::null_mut(), Ordering::Release);
         }
-        e.on.store(false, Ordering::Release);
-        e.pending.store(0, Ordering::Release);
+    }
+    for &(gpu, irqs, posts, busy) in notes.iter().take(noted) {
         // no device name: the PCI token may be gone with the owner's reference
         ga10x_gsp::note(
             core::ptr::null_mut(),
             b"gv100 events: entry freed, its IRQ owner closed (GPU, interrupts, posts, busy retries)\0",
-            u64::from(e.gpu.load(Ordering::Relaxed)),
-            e.irqs.load(Ordering::Relaxed),
-            e.posts.load(Ordering::Relaxed),
-            e.busy.load(Ordering::Relaxed),
+            u64::from(gpu),
+            irqs,
+            posts,
+            busy,
         );
-        e.owner = core::ptr::null_mut();
-        e.inner = None;
-        e.inner_ctx = core::ptr::null_mut();
-        e.inner_woke.store(false, Ordering::Relaxed);
-        e.gpu.store(0, Ordering::Relaxed);
-        e.mask.store(0, Ordering::Relaxed);
-        e.stuck.store(0, Ordering::Relaxed);
-        e.irqs.store(0, Ordering::Relaxed);
-        e.posts.store(0, Ordering::Relaxed);
-        e.busy.store(0, Ordering::Relaxed);
-        e.gr_bit = u32::MAX;
-        e.ce_bit = [u32::MAX; 9];
-        e.pci.store(core::ptr::null_mut(), Ordering::Release);
     }
 }
 
@@ -3112,17 +3332,29 @@ pub(crate) unsafe fn gv100_chain(
     gpu: u32,
     inner: &'static IrqCallbacks,
     inner_ctx: *mut c_void,
+    inner_is_live_irq: bool,
 ) -> i32 {
+    // SAFETY: Caller holds RM API lock, `owner` and `pci` are live handles, and
+    // `inner`/`inner_ctx` stay valid until `gv100_owner_closed` retires `owner`.
     unsafe {
         if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
         }
-        let Some(e) = gv100_entry(pci, gpu) else {
+        let e = {
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            gv100_entry(pci, gpu).map(|e| {
+                e.owner = owner;
+                e.inner = Some(*inner);
+                e.inner_ctx = inner_ctx;
+                e.inner_is_live_irq = inner_is_live_irq;
+                e
+            })
+        };
+        // The lock guard is released above: `nv_rs_irq_bind` takes the sleepable IRQ
+        // transition mutex, which must not be entered with the leaf spinlock held.
+        let Some(e) = e else {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
         };
-        e.owner = owner;
-        e.inner = Some(*inner);
-        e.inner_ctx = inner_ctx;
         let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
         ga10x_gsp::note(
             pci,
@@ -3139,16 +3371,24 @@ pub(crate) unsafe fn gv100_chain(
 /// `LiveEngine::arm_pgraph_irq` with `live_pci_irq` off: our callbacks alone on the GPU's cold IRQ owner, armed.
 #[inline(never)]
 pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32) -> i32 {
+    // SAFETY: Caller holds RM API lock and `owner`/`pci` are live handles until close.
     unsafe {
         if !nv_rs_ga10x_events_enabled() || pci.is_null() || owner.is_null() {
             return EINVAL;
         }
-        let Some(e) = gv100_entry(pci, gpu) else {
+        let e = {
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            gv100_entry(pci, gpu).map(|e| {
+                e.owner = owner;
+                e.inner = None;
+                e.inner_ctx = core::ptr::null_mut();
+                e.inner_is_live_irq = false;
+                e
+            })
+        };
+        let Some(e) = e else {
             return EINVAL;
         };
-        e.owner = owner;
-        e.inner = None;
-        e.inner_ctx = core::ptr::null_mut();
         let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
         if rc == 0 || rc == -16 {
             rc = nv_rs_irq_arm(owner);
@@ -3162,6 +3402,308 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
             0,
         );
         rc
+    }
+}
+
+#[cfg(test)]
+mod kcb_cancel_tests {
+    use super::*;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    struct SyncEvents(Events);
+    // SAFETY: tests synchronize all shared `Events` accesses through atomic `KcbQueue` methods.
+    unsafe impl Send for SyncEvents {}
+    // SAFETY: tests synchronize all shared `Events` accesses through atomic `KcbQueue` methods.
+    unsafe impl Sync for SyncEvents {}
+
+    fn make_cb(client: u32, h_event: u32, callback_fn: extern "C" fn(*mut c_void), arg: usize) -> PendingKernelCb {
+        PendingKernelCb {
+            gpu: 0,
+            client,
+            h_event,
+            class: nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK,
+            callback_fn: callback_fn as *const () as usize as u64,
+            callback_arg: arg as u64,
+            data: 0,
+            status: 0,
+            ev_data_words: 0,
+            ev_data: [0; 2],
+        }
+    }
+
+    #[test]
+    fn cancel_queued_kernel_cb_serializes_completion_seq_with_active_state() {
+        struct Handshake {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        extern "C" fn synchronized_kcb(arg: *mut c_void) {
+            // SAFETY: the dispatcher owns the handshake throughout synchronous dispatch.
+            let ctx = unsafe { &*arg.cast::<Handshake>() };
+            if ctx.entered.send(()).is_ok() {
+                let _ = ctx.release.recv();
+            }
+        }
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        let client = 0xc1d0_0001u32;
+        let h_event = 0xe000_0001u32;
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        let (advance_tx, advance_rx) = std::sync::mpsc::channel();
+        let ev_disp = std::sync::Arc::clone(&ev);
+        let dispatcher = std::thread::spawn(move || {
+            let ctx = Handshake { entered, release };
+            let arg = &ctx as *const Handshake as usize;
+            for _ in 0..2_000 {
+                let cb = make_cb(client, h_event, synchronized_kcb, arg);
+                assert!(ev_disp.0.queue_kernel_cb(cb));
+                ev_disp.0.dispatch_kernel_cbs();
+                advance_rx.recv().unwrap();
+            }
+        });
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let canceller = std::thread::spawn(move || {
+            for seq in 0..2_000 {
+                entered_rx.recv().unwrap();
+                assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), Some(seq));
+                release_tx.send(()).unwrap();
+                ev.0.wait_kernel_cb_exec(seq);
+                assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), None);
+                advance_tx.send(()).unwrap();
+                done_tx.send(()).unwrap();
+            }
+        });
+
+        for _ in 0..2_000 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("canceller did not join callback completion");
+        }
+        dispatcher.join().unwrap();
+        canceller.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_queued_and_cancel_skip_self_join_on_executing_thread() {
+        struct SelfCancelCtx {
+            ev: *const Events,
+            client: u32,
+            h_event: u32,
+            calls: AtomicU32,
+            cancel_seq_was_none: AtomicBool,
+        }
+
+        extern "C" fn self_cancel_kcb(arg: *mut c_void) {
+            // SAFETY: `arg` points to the stack-pinned `SelfCancelCtx` owned by this test
+            // for the entire synchronous `dispatch_kernel_cbs` call.
+            let ctx = unsafe { &*(arg.cast::<SelfCancelCtx>()) };
+            ctx.calls.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: `ctx.ev` points to the test's `Events` which outlives `dispatch_kernel_cbs`.
+            let ev = unsafe { &*ctx.ev };
+            let seq = ev.cancel_queued_kernel_cb(ctx.client, ctx.h_event);
+            ctx.cancel_seq_was_none.store(seq.is_none(), Ordering::Release);
+            // Blocking `cancel_kernel_cb` from the executing thread must also skip self-join.
+            ev.cancel_kernel_cb(ctx.client, ctx.h_event);
+        }
+
+        let ev = GSP_EVENT_EMPTY.into_inner();
+        let client = 0xc1d0_0002u32;
+        let h_event = 0xe000_0002u32;
+        let ctx = SelfCancelCtx {
+            ev: &ev as *const Events,
+            client,
+            h_event,
+            calls: AtomicU32::new(0),
+            cancel_seq_was_none: AtomicBool::new(false),
+        };
+        let arg = (&ctx as *const SelfCancelCtx) as usize;
+        // Queue two identical callbacks; the first cancels the second without deadlocking.
+        assert!(ev.queue_kernel_cb(make_cb(client, h_event, self_cancel_kcb, arg)));
+        assert!(ev.queue_kernel_cb(make_cb(client, h_event, self_cancel_kcb, arg)));
+        ev.dispatch_kernel_cbs();
+        assert_eq!(ctx.calls.load(Ordering::Acquire), 1);
+        assert!(ctx.cancel_seq_was_none.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancel_queued_returns_seq_for_other_thread_and_wait_exec_joins() {
+        struct BarrierCtx {
+            entered_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            finished: AtomicBool,
+        }
+
+        extern "C" fn blocking_kcb(arg: *mut c_void) {
+            // SAFETY: the dispatcher owns an Arc to this BarrierCtx throughout dispatch.
+            let ctx = unsafe { &*(arg.cast::<BarrierCtx>()) };
+            if let Some(tx) = ctx.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = ctx.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            ctx.finished.store(true, Ordering::Release);
+        }
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let ctx = std::sync::Arc::new(BarrierCtx {
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+            finished: AtomicBool::new(false),
+        });
+        let client = 0xc1d0_0003u32;
+        let h_event = 0xe000_0003u32;
+        let arg = std::sync::Arc::as_ptr(&ctx) as usize;
+        assert!(ev.0.queue_kernel_cb(make_cb(client, h_event, blocking_kcb, arg)));
+
+        let ev_disp = std::sync::Arc::clone(&ev);
+        let ctx_disp = std::sync::Arc::clone(&ctx);
+        let dispatcher = std::thread::spawn(move || {
+            ev_disp.0.dispatch_kernel_cbs();
+            drop(ctx_disp);
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("callback did not start");
+
+        let seq = ev
+            .0
+            .cancel_queued_kernel_cb(client, h_event)
+            .expect("cross-thread active callback must return a join sequence");
+
+        let ev_wait = std::sync::Arc::clone(&ev);
+        let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            ev_wait.0.wait_kernel_cb_exec(seq);
+            let _ = joined_tx.send(());
+        });
+
+        assert!(
+            joined_rx
+                .recv_timeout(std::time::Duration::from_millis(20))
+                .is_err(),
+            "wait_kernel_cb_exec returned before callback finished"
+        );
+        let _ = release_tx.send(());
+        joined_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wait_kernel_cb_exec did not observe callback completion");
+        waiter.join().unwrap();
+        dispatcher.join().unwrap();
+        assert!(ctx.finished.load(Ordering::Acquire));
+        assert_eq!(ev.0.cancel_queued_kernel_cb(client, h_event), None);
+    }
+
+    #[test]
+    fn cancel_pending_stops_queue_and_discards_queued_callbacks() {
+        extern "C" fn count_kcb(arg: *mut c_void) {
+            // SAFETY: `arg` points to the test's `AtomicU32` counter.
+            let counter = unsafe { &*(arg.cast::<AtomicU32>()) };
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let ev = GSP_EVENT_EMPTY.into_inner();
+        let calls = AtomicU32::new(0);
+        let arg = (&calls as *const AtomicU32) as usize;
+        assert!(ev.queue_kernel_cb(make_cb(0x10, 0x20, count_kcb, arg)));
+        assert!(ev.has_pending_kcb());
+
+        ev.cancel_pending_kcbs();
+        assert!(ev.kcb_is_stopped());
+        assert!(!ev.has_pending_kcb());
+        assert!(!ev.queue_kernel_cb(make_cb(0x10, 0x20, count_kcb, arg)));
+        ev.kcb.start();
+        assert!(!ev.has_pending_kcb());
+        ev.dispatch_kernel_cbs();
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn kernel_cb_reservation_commit_and_drop_release() {
+        extern "C" fn count_kcb(arg: *mut c_void) {
+            // SAFETY: `arg` points to the stack-pinned `AtomicU32` owned by this test
+            // for the entire synchronous `dispatch_kernel_cbs` call.
+            let counter = unsafe { &*arg.cast::<AtomicU32>() };
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+
+        let ev = std::sync::Arc::new(SyncEvents(GSP_EVENT_EMPTY.into_inner()));
+        for _ in 0..KERNEL_CB_RING - 2 {
+            assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        }
+        assert_eq!(ev.0.kcb.free_slots(), 2);
+
+        let reservation = ev
+            .0
+            .reserve_kernel_cb()
+            .expect("reservation should succeed with 2 free slots");
+        assert_eq!(ev.0.kcb.free_slots(), 1);
+
+        // Concurrent producer can take the last unreserved slot, but cannot steal the reserved one.
+        let ev_other = std::sync::Arc::clone(&ev);
+        std::thread::spawn(move || {
+            assert!(ev_other.0.queue_kernel_cb(PendingKernelCb::default()));
+            assert!(!ev_other.0.queue_kernel_cb(PendingKernelCb::default()));
+        })
+        .join()
+        .unwrap();
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        assert!(ev.0.reserve_kernel_cb().is_none());
+
+        // Committing the reservation succeeds even when unreserved capacity is 0 and delivers once.
+        let delivered = AtomicU32::new(0);
+        let arg = (&raw const delivered) as usize;
+        assert!(reservation.commit(make_cb(0x10, 0x20, count_kcb, arg)));
+        assert!(!ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        ev.0.dispatch_kernel_cbs();
+        ev.0.dispatch_kernel_cbs();
+        assert_eq!(delivered.load(Ordering::Acquire), 1);
+        assert_eq!(ev.0.kcb.free_slots(), KERNEL_CB_RING);
+
+        // Dropping an uncommitted reservation releases its slot back to unreserved capacity.
+        for _ in 0..KERNEL_CB_RING - 1 {
+            assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        }
+        let reservation = ev
+            .0
+            .reserve_kernel_cb()
+            .expect("reservation should succeed for final slot");
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        assert!(!ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        drop(reservation);
+        assert_eq!(ev.0.kcb.free_slots(), 1);
+        assert!(ev.0.queue_kernel_cb(PendingKernelCb::default()));
+        assert_eq!(ev.0.kcb.free_slots(), 0);
+        ev.0.dispatch_kernel_cbs();
+        assert_eq!(ev.0.kcb.free_slots(), KERNEL_CB_RING);
+    }
+
+    #[test]
+    fn kernel_cb_reservation_rejects_stopped_queue_and_releases_on_stop() {
+        let ev = Events::new_stopped_for_test();
+        assert!(ev.reserve_kernel_cb().is_none());
+
+        // Verify a failed reserve_slot on a full/stopped queue does not decrement another live reservation.
+        let q: KcbQueue<2> = KcbQueue::new();
+        let r1 = q.reserve_slot().expect("first reservation");
+        let r2 = q.reserve_slot().expect("second reservation");
+        assert_eq!(q.free_slots(), 0);
+        assert!(q.reserve_slot().is_none());
+        assert_eq!(q.free_slots(), 0);
+
+        // Stopping the queue causes subsequent commit to return false and release its reservation.
+        q.cancel_pending();
+        assert!(q.reserve_slot().is_none());
+        assert!(!r1.commit(PendingKernelCb::default()));
+        drop(r2);
+        q.start();
+        assert_eq!(q.free_slots(), 2);
+        assert!(!q.has_pending());
     }
 }
 
@@ -3911,5 +4453,368 @@ mod tests {
         assert_eq!(unsafe { ga10x_unmask((e as *mut Events).cast()) }, 0);
         assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
         assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod retry_race_tests {
+    use super::*;
+
+    /// A paused-owner restore and an owner close are serialized by `EventsLock`: the close
+    /// waits for the restore window to end, then clears the slot, so the restored word can
+    /// never land after the close and survive into a later bind of the same slot.
+    ///
+    /// Contention is confirmed on the closer's actual acquisition path: the host fixture
+    /// records a failed `trylock` of `EventsLock` before blocking, and the test waits for that
+    /// count to rise before checking that close has not completed. The closer cannot be
+    /// descheduled after "starting" and pass the test without reaching the lock.
+    #[test]
+    fn gv100_restore_is_serialized_with_owner_close() {
+        unsafe extern "C" {
+            fn fixture_gp100_events_lock_waits() -> usize;
+        }
+        // SAFETY: host kernel-unit fixture counter, read-only and serialized per test process.
+        let waits_base = unsafe { fixture_gp100_events_lock_waits() };
+        let owner = 0x3000usize as *mut c_void;
+        let pci = 0x2000usize as *mut c_void;
+        let idx = GV100
+            .0
+            .iter()
+            .position(|c| {
+                // SAFETY: test-only single-threaded fixture setup; no IRQ is bound to a free slot.
+                unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() }
+            })
+            .expect("free GV100 slot");
+        // SAFETY: the slot is free and the test owns it until the assertions below.
+        let e = unsafe { &*GV100.0[idx].get() };
+        {
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
+            let m = unsafe { &mut *GV100.0[idx].get() };
+            m.pci.store(pci, Ordering::Release);
+            m.owner = owner;
+            m.gpu.store(7, Ordering::Release);
+            m.on.store(true, Ordering::Release);
+            m.pending.store(0x5, Ordering::Release);
+            m.generation.store(1, Ordering::Release);
+        }
+        let paused = AtomicBool::new(false);
+        let proceed = AtomicBool::new(false);
+        let close_done = AtomicBool::new(false);
+        let owner_addr = owner as usize;
+        let got = std::thread::scope(|scope| {
+            let consumer = scope.spawn(|| {
+                // SAFETY: the slot stays owned by the test until both threads join.
+                let e = unsafe { &*GV100.0[idx].get() };
+                crate::gp100_events::take_pending_generation_locked_with_hooks(
+                    &e.gpu,
+                    &e.on,
+                    &e.pending,
+                    &e.generation,
+                    || {
+                        // Owner masks between the generation check and the `on` check.
+                        e.on.store(false, Ordering::Release);
+                    },
+                    || {
+                        // Pause between the `on` check and the paused-owner restore.
+                        paused.store(true, Ordering::Release);
+                        while !proceed.load(Ordering::Acquire) {
+                            core::hint::spin_loop();
+                        }
+                    },
+                )
+            });
+            while !paused.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            let close_done = &close_done;
+            let closer = scope.spawn(move || {
+                gv100_owner_closed(owner_addr as *mut c_void);
+                close_done.store(true, Ordering::Release);
+            });
+            // Wait until the closer's own acquisition path reports contention (its `trylock`
+            // failed because the consumer holds `EventsLock`), or it finished without ever
+            // contending (a regression: no wait recorded).
+            let mut saw_wait = false;
+            while !saw_wait && !close_done.load(Ordering::Acquire) {
+                // SAFETY: read-only host fixture counter.
+                saw_wait = unsafe { fixture_gp100_events_lock_waits() } > waits_base;
+                if !saw_wait {
+                    core::hint::spin_loop();
+                }
+            }
+            let closed_early = close_done.load(Ordering::Acquire);
+            proceed.store(true, Ordering::Release);
+            let got = consumer.join().unwrap();
+            closer.join().unwrap();
+            (saw_wait, closed_early, got)
+        });
+        let (saw_wait, closed_early, got) = got;
+        assert!(
+            saw_wait,
+            "the closer must reach EventsLock and wait on it before the restore window ends"
+        );
+        assert!(
+            !closed_early,
+            "owner close must wait for the paused restore window"
+        );
+        assert_eq!(got, None);
+        assert!(close_done.load(Ordering::Acquire));
+        assert!(e.pci.load(Ordering::Acquire).is_null());
+        assert_eq!(e.owner, core::ptr::null_mut());
+        assert_eq!(
+            e.pending.load(Ordering::Acquire),
+            0,
+            "a restore that began before owner close is cleared by it; no stale word survives for slot reuse"
+        );
+    }
+
+    /// The deferred retry accounts a GV100 post only to the activation the pending word was
+    /// taken from: an owner close or a slot rebind during `post_now` resets `posts` and releases
+    /// the slot, and the post made for the old activation must not land on the freed or
+    /// rebound entry.
+    #[test]
+    fn gv100_retry_post_counter_is_attributed_to_captured_activation() {
+        let owner = 0x3100usize as *mut c_void;
+        let pci = 0x2100usize as *mut c_void;
+        let idx = GV100
+            .0
+            .iter()
+            .position(|c| {
+                // SAFETY: test-only single-threaded fixture setup; no IRQ is bound to a free slot.
+                unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() }
+            })
+            .expect("free GV100 slot");
+        let setup = |pending: u32, generation: u32| {
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
+            let m = unsafe { &mut *GV100.0[idx].get() };
+            m.pci.store(pci, Ordering::Release);
+            m.owner = owner;
+            m.gpu.store(7, Ordering::Release);
+            m.on.store(true, Ordering::Release);
+            m.pending.store(pending, Ordering::Release);
+            m.generation.store(generation, Ordering::Release);
+            m.posts.store(0, Ordering::Release);
+        };
+        // 1. Unchanged activation: the post is counted.
+        setup(0x5, 1);
+        let mut posted = Vec::new();
+        retry(|gpu, p| posted.push((gpu, p)), &mut []);
+        assert!(posted.contains(&(7, 0x5)), "posted: {posted:?}");
+        // SAFETY: the slot is owned by this single-threaded test.
+        let e = unsafe { &*GV100.0[idx].get() };
+        assert_eq!(e.posts.load(Ordering::Acquire), 1);
+
+        // 2. Owner close during `post_now`: the reset entry does not get the old activation's post.
+        setup(0x6, 2);
+        let mut posted = Vec::new();
+        retry(
+            |gpu, p| {
+                posted.push((gpu, p));
+                gv100_owner_closed(owner);
+            },
+            &mut [],
+        );
+        assert_eq!(posted, [(7, 0x6)]);
+        assert_eq!(e.posts.load(Ordering::Acquire), 0);
+        assert!(e.pci.load(Ordering::Acquire).is_null());
+
+        // 3. Slot rebound to a new activation during `post_now`: the generation changed, so the
+        //    old activation's post is not counted for the new one.
+        setup(0x7, 3);
+        let mut posted = Vec::new();
+        retry(
+            |gpu, p| {
+                posted.push((gpu, p));
+                gv100_owner_closed(owner);
+                let _lock = crate::gp100_events::EventsLock::acquire();
+                // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
+                let m = unsafe { &mut *GV100.0[idx].get() };
+                m.pci.store(pci, Ordering::Release);
+                m.owner = owner;
+                m.gpu.store(9, Ordering::Release);
+                m.on.store(true, Ordering::Release);
+                m.pending.store(0x8, Ordering::Release);
+                m.generation.store(5, Ordering::Release);
+                m.posts.store(0, Ordering::Release);
+            },
+            &mut [],
+        );
+        assert_eq!(posted, [(7, 0x7)]);
+        assert_eq!(
+            e.posts.load(Ordering::Acquire),
+            0,
+            "old post must not be counted into the rebound activation"
+        );
+        assert_eq!(e.pending.load(Ordering::Acquire), 0x8);
+        // Clean up the slot: close the owner.
+        gv100_owner_closed(owner);
+        assert!(e.pci.load(Ordering::Acquire).is_null());
+    }
+
+    /// `gv100_chain` and `gv100_alone` must call `nv_rs_irq_bind` (which takes the sleepable
+    /// IRQ transition mutex) with `EventsLock` released: both the normal path and the fallback
+    /// when the compatibility table has no free slot.
+    #[test]
+    fn gv100_bind_is_called_with_events_lock_released() {
+        unsafe extern "C" {
+            fn fixture_irq_regs(
+                model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+            );
+            fn fixture_gp100_events_lock_bind_reset();
+            fn fixture_gp100_events_lock_bind_counts(
+                free_count: *mut usize,
+                held_count: *mut usize,
+            );
+        }
+        unsafe extern "C" fn t_mask(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn t_unmask(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn t_top(_: *mut c_void, _: u32) -> u32 {
+            0
+        }
+        unsafe extern "C" fn t_thread(_: *mut c_void, _: u32) {}
+        static TEST_OPS: IrqCallbacks = IrqCallbacks {
+            mask: t_mask,
+            unmask: t_unmask,
+            top: t_top,
+            thread: t_thread,
+        };
+        unsafe extern "C" fn regs(_: *mut c_void, _: u64, v: *mut u32, write: bool) -> i32 {
+            if !write {
+                // SAFETY: the fixture passes a valid word.
+                unsafe { *v = 1 };
+            }
+            0
+        }
+        let counts = || {
+            let (mut free, mut held) = (0usize, 0usize);
+            // SAFETY: host test fixture counters.
+            unsafe {
+                fixture_gp100_events_lock_bind_counts(&mut free, &mut held);
+            }
+            (free, held)
+        };
+        /// Clears the register model and the table slots on drop, including on an assertion
+        /// failure, so one failing case cannot leave events enabled for the next test.
+        struct BindFixtureGuard(*mut c_void);
+        impl Drop for BindFixtureGuard {
+            fn drop(&mut self) {
+                gv100_owner_closed(self.0);
+                // SAFETY: reverses the `fixture_irq_regs(Some(regs))` of the test.
+                unsafe { fixture_irq_regs(None) };
+            }
+        }
+        let owner = 0x4100usize as *mut c_void;
+        let pci = 0x2100usize as *mut c_void;
+        // SAFETY: test setup; the guard clears the model and the table on return.
+        unsafe { fixture_irq_regs(Some(regs)) };
+        let _guard = BindFixtureGuard(owner);
+        // SAFETY: host test fixture reset.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let rc = unsafe { gv100_chain(owner, pci, 7, &TEST_OPS, core::ptr::null_mut(), true) };
+        assert_eq!(rc, 0);
+        assert_eq!(counts(), (1, 0), "normal chain bind must run outside EventsLock");
+        gv100_owner_closed(owner);
+        // SAFETY: host test fixture reset.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let _rc = unsafe { gv100_alone(owner, pci, 7) };
+        let (free, held) = counts();
+        assert!(free >= 1, "alone bind must run outside EventsLock");
+        assert_eq!(held, 0, "alone bind must not run under EventsLock");
+        gv100_owner_closed(owner);
+        // Saturate the compatibility table: the fallback bind must also run outside the lock.
+        {
+            let _lock = crate::gp100_events::EventsLock::acquire();
+            for (i, cell) in GV100.0.iter().enumerate() {
+                // SAFETY: the test owns the table under EventsLock.
+                let e = unsafe { &mut *cell.get() };
+                e.pci.store((0x5000 + i) as *mut c_void, Ordering::Release);
+                e.owner = owner;
+                e.gpu.store(u32::try_from(i).unwrap() + 1, Ordering::Release);
+            }
+        }
+        // SAFETY: host test fixture reset.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let rc = unsafe { gv100_chain(owner, pci, 7, &TEST_OPS, core::ptr::null_mut(), true) };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            counts(),
+            (1, 0),
+            "saturated compatibility-table fallback bind must run outside EventsLock"
+        );
+        // SAFETY: host test fixture reset; the saturated slots stay until the guard clears them.
+        unsafe { fixture_gp100_events_lock_bind_reset() };
+        let rc = unsafe { gv100_alone(owner, pci, 7) };
+        assert_ne!(rc, 0, "saturated table leaves alone bind with EINVAL");
+        assert_eq!(
+            counts(),
+            (0, 0),
+            "a saturated table leaves alone bind without nv_rs_irq_bind"
+        );
+    }
+
+    /// GV100 compatibility path: a generation change between the generation load and the swap
+    /// (a stop/start or owner close inside the window) discards the combined word instead of
+    /// restoring it into the new activation; a stable generation still delivers its word.
+    #[test]
+    fn gv100_take_pending_drops_word_across_generation_change() {
+        let gpu = AtomicU32::new(7);
+        let on = AtomicBool::new(true);
+        let pending = AtomicU32::new(0x3);
+        let generation = AtomicU32::new(1);
+        assert_eq!(
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
+            Some((7, 0x3))
+        );
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+
+        // Events off: no word is handed to post and the paused owner keeps it.
+        on.store(false, Ordering::Release);
+        pending.store(0x5, Ordering::Release);
+        assert_eq!(
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
+            None
+        );
+        assert_eq!(pending.load(Ordering::Acquire), 0x5);
+
+        // The same activation resumes: its word is delivered to its GPU.
+        on.store(true, Ordering::Release);
+        assert_eq!(
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
+            Some((7, 0x5))
+        );
+
+        // The generation changes between the generation load and the swap with a combined
+        // old/new word in `pending` (old 0x5 | new 0x8): the swap takes it and the snapshot
+        // drops it, never restoring it into the new activation.
+        pending.store(0x5, Ordering::Release);
+        let got = crate::gp100_events::take_pending_generation_with(
+            &gpu,
+            &on,
+            &pending,
+            &generation,
+            || {
+                generation.fetch_add(1, Ordering::AcqRel);
+                gpu.store(11, Ordering::Release);
+                pending.fetch_or(0x8, Ordering::AcqRel);
+                on.store(false, Ordering::Release);
+                generation.fetch_add(1, Ordering::AcqRel);
+                on.store(true, Ordering::Release);
+            },
+        );
+        assert_eq!(got, None);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+
+        // A new activation's own word is posted to the new GPU.
+        pending.store(0x6, Ordering::Release);
+        assert_eq!(
+            crate::gp100_events::take_pending_generation(&gpu, &on, &pending, &generation),
+            Some((11, 0x6))
+        );
     }
 }

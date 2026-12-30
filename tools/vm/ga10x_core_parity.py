@@ -721,8 +721,13 @@ def check_vmm(g):
 
 
 def run_child(args, timeout=120):
-    return subprocess.run([sys.executable, os.path.abspath(__file__), "--child"] + args,
-                          capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--child"] + args,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=timeout,
+    )
 
 
 def tail(cp):
@@ -1166,16 +1171,18 @@ def check_hwmon(nv, st):
         if not 0 <= ints[f] <= 100:
             raise RuntimeError(f"{f}={ints[f]} out of range")
     note = " ".join(f"{k}={v}" for k, v in ints.items()) + f" pstate={pstate}"
-    if nv is not None:
-        t = nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
-        if abs(t - ints["temp1_input"] / 1000) > 15:
-            raise RuntimeError(f"hwmon temp {ints['temp1_input'] / 1000}C disagrees with NVML {t}C by >15C")
-        note += f" nvml_temp={t}C"
-    return note
+    if nv is None:
+        raise Skip(f"{note}: NVML temperature unavailable (comparison not checked)")
+    t = nv.uint("nvmlDeviceGetTemperature", ctypes.c_int(0))
+    if abs(t - ints["temp1_input"] / 1000) > 15:
+        raise RuntimeError(f"hwmon temp {ints['temp1_input'] / 1000}C disagrees with NVML {t}C by >15C")
+    return f"{note} nvml_temp={t}C"
 
 
 class ProcView:
     """Yields a directory whose driver/nvidia tree shows the module's real procfs entries."""
+
+    MOUNT_TIMEOUT = 30
 
     def __enter__(self):
         self.mnt = None
@@ -1184,11 +1191,20 @@ class ProcView:
             return self
         self.mnt = tempfile.mkdtemp(prefix="procview.")
         try:
-            r = subprocess.run(["mount", "-t", "proc", "proc", self.mnt], capture_output=True, text=True)
-        except OSError as e:  # mount missing: __exit__ never runs after a failed __enter__
+            r = subprocess.run(
+                ["mount", "-t", "proc", "proc", self.mnt],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=self.MOUNT_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:  # mount missing/timed out: __exit__ never runs
             r = subprocess.CompletedProcess([], 127, "", str(e))
         if r.returncode:
-            os.rmdir(self.mnt)
+            try:
+                os.rmdir(self.mnt)
+            except OSError:
+                pass
             self.mnt = None
             raise RuntimeError(f"/proc/driver/nvidia missing and fresh proc mount failed: {r.stderr.strip()}")
         self.root = self.mnt
@@ -1197,8 +1213,14 @@ class ProcView:
     def __exit__(self, *exc):
         if self.mnt:
             try:
-                u = subprocess.run(["umount", self.mnt], capture_output=True, text=True)
-            except OSError as e:
+                u = subprocess.run(
+                    ["umount", self.mnt],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=self.MOUNT_TIMEOUT,
+                )
+            except (OSError, subprocess.TimeoutExpired) as e:
                 u = subprocess.CompletedProcess([], 127, "", str(e))
             if u.returncode:
                 # still mounted: do not rmdir under a live mount; always report it

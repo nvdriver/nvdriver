@@ -57,12 +57,14 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
     return bin_path, model_path, ":".join(ld_parts)
 
 
-def cuda_event_bench(fn, warmup: int = 5, iters: int = 20) -> float:
+def cuda_event_bench(fn, warmup: int = 5, iters: int = 20, *, before_timing=None) -> float:
     """Returns average GPU time per iteration in seconds using CUDA events."""
     import torch
 
     for _ in range(warmup):
         fn()
+    if before_timing is not None:
+        before_timing()
     torch.cuda.synchronize()
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
@@ -83,7 +85,12 @@ def _bench_stream_triad(torch, dev) -> float:
     b = torch.ones(n_el, dtype=torch.float32, device=dev)
     c = torch.full((n_el,), 2.0, dtype=torch.float32, device=dev)
     a = torch.empty_like(b)
-    dt_triad = cuda_event_bench(lambda: torch.add(b, c, alpha=2.0, out=a), warmup=10, iters=50)
+    # Discard the warmup result so skipped timed writes cannot pass the check.
+    dt_triad = cuda_event_bench(
+        lambda: torch.add(b, c, alpha=2.0, out=a), warmup=10, iters=50, before_timing=a.zero_,
+    )
+    if not a.eq(5.0).all().item():
+        raise RuntimeError("STREAM triad: expected 5.0 in every output element")
     return (3.0 * n_el * 4) / dt_triad / 1e9
 
 
@@ -229,7 +236,7 @@ def bench_llama_cpp() -> dict:
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = ld + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")
     cmd = [str(bin_path), "-m", str(model_path), "-ngl", "99", "-p", "512", "-n", "128", "-r", "3", "-o", "json", "--verbose"]
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, check=False, env=env, capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         raise RuntimeError(f"llama-bench failed rc={proc.returncode}: {proc.stderr[-500:]}")
     try:

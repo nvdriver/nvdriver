@@ -55,7 +55,7 @@ class TestArchGate(unittest.TestCase):
                 with self.subTest(expected=expected):
                     command = [sys.executable, REPO / "tools/arch_gate.py", report,
                                "--expect-arch", "0x17", "--expect-impl", expected]
-                    result = subprocess.run(command, capture_output=True, text=True)
+                    result = subprocess.run(command, check=False, capture_output=True, text=True)
                     self.assertEqual(result.returncode, rc, result.stderr)
                     verdict = json.loads(result.stdout)
                     self.assertEqual(verdict["passed"], rc == 0)
@@ -64,7 +64,7 @@ class TestArchGate(unittest.TestCase):
     def test_cli_handles_missing_and_corrupt_report(self):
         proc = subprocess.run(
             [sys.executable, str(REPO / "tools/arch_gate.py"), "/nonexistent/report.json"],
-            capture_output=True,
+            check=False, capture_output=True,
             text=True,
         )
         self.assertEqual(proc.returncode, 1)
@@ -102,7 +102,7 @@ class TestArchGate(unittest.TestCase):
             proc = subprocess.run(
                 [sys.executable, str(REPO / "tools/arch_gate.py"), str(report),
                  "--expect-boot0-chip", "0x108"],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout)
@@ -111,7 +111,7 @@ class TestArchGate(unittest.TestCase):
                 proc = subprocess.run(
                     [sys.executable, str(REPO / "tools/arch_gate.py"), str(report),
                      "--expect-boot0-chip", "0x108", flag, "0"],
-                    capture_output=True, text=True,
+                    check=False, capture_output=True, text=True,
                 )
                 self.assertEqual(proc.returncode, 2, flag)
 
@@ -209,6 +209,29 @@ class TestLlamaAndPerfBench(unittest.TestCase):
                 self.assertFalse(report["passed"])
                 self.assertIn(phase, report["error"])
                 self.assertNotIn("eager_launch_us", report)
+
+    def test_triad_rejects_a_result_left_over_from_warmup(self):
+        mod, torch = self.perf_tool()
+        output = torch.empty_like.return_value
+        torch.cuda.Event.return_value.elapsed_time.return_value = 25.0
+
+        def add(b, c, *, alpha, out):
+            if torch.add.call_count <= 10:
+                out.value = 5.0
+
+        def clear():
+            self.assertEqual(torch.add.call_count, 10)
+            torch.cuda.Event.assert_not_called()
+            output.value = 0.0
+
+        torch.add.side_effect = add
+        output.zero_.side_effect = clear
+        output.eq.return_value.all.return_value.item.side_effect = lambda: output.value == 5.0
+        with mock.patch.dict(sys.modules, {"torch": torch}), self.assertRaisesRegex(RuntimeError, "triad"):
+            mod._bench_stream_triad(torch, "fixture")
+        self.assertEqual(torch.add.call_count, 60)
+        output.zero_.assert_called_once_with()
+        output.eq.assert_called_once_with(5.0)
 
     def test_perf_bench_rejects_unusable_cuda_event_times(self):
         mod, torch = self.perf_tool()
@@ -379,7 +402,7 @@ class TestLlamaAndPerfBench(unittest.TestCase):
             env["LLAMA_MODEL"] = str(Path(td) / "missing-model.gguf")
             proc = subprocess.run(
                 [sys.executable, str(REPO / "tools/llama_cpp_parity.py")],
-                env=env,
+                check=False, env=env,
                 capture_output=True,
                 text=True,
             )
@@ -407,7 +430,7 @@ class TestLlamaAndPerfBench(unittest.TestCase):
         ):
             proc = subprocess.run(
                 [sys.executable, "-m", "py_compile", str(REPO / rel)],
-                capture_output=True,
+                check=False, capture_output=True,
                 text=True,
             )
             self.assertEqual(proc.returncode, 0, f"py_compile failed for {rel}: {proc.stderr}")
@@ -495,18 +518,18 @@ class TestLlamaAndPerfBench(unittest.TestCase):
 
             undef = []
 
-            def walk_sym(st, enc):
+            def walk_sym(st, enc, out):
                 loc = set(enc)
                 for s in st.get_symbols():
                     if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace():
                         loc.add(s.get_name())
                 for s in st.get_symbols():
                     if s.is_referenced() and s.get_name() not in loc and s.get_name() not in builtin_names:
-                        undef.append((st.get_name(), s.get_name()))
+                        out.append((st.get_name(), s.get_name()))
                 for ch in st.get_children():
-                    walk_sym(ch, loc if st.get_type() != "class" else enc)
+                    walk_sym(ch, loc if st.get_type() != "class" else enc, out)
 
-            walk_sym(table, mod_bound)
+            walk_sym(table, mod_bound, undef)
             self.assertEqual(undef, [], f"{rel} has undefined names: {undef}")
             deleted_free = self._find_deleted_closure_vars(src, str(path))
             self.assertEqual(deleted_free, [], f"{rel} deletes closure-captured vars: {deleted_free}")
