@@ -3568,6 +3568,8 @@ fn gsp_not_supported_is_final(class: u32, cmd: u32) -> bool {
                     | nv_rs_core::rmapi::gpu::CMD_GPU_QUERY_INFOROM_ECC_SUPPORT
                     | nv_rs_core::rmapi::r620_translate::CMD_GPU_QUERY_ECC_STATUS
                     | 0x2080_8546
+                    | nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET
+                    | nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET
                     | nv_rs_core::rmapi::ctrl_ext::CMD_BIOS_GET_TABLE_880A
             ) || gsp_clock_offset_control(cmd)
                 || gsp_clock_lock_control(cmd)
@@ -16347,7 +16349,7 @@ mod tests {
                         if cmd == pmgr {
                             wr(&mut params, 4, mask);
                             let rails = p12::parse_pwr_monitor_rail_channels(&info);
-                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(rails);
+                            ga10x::get(gpu).unwrap().record_hwmon_pwr_rails(mask, rails);
                         }
                         crate::rmapi_node::TEST_HWMON_SAMPLE.with(|last| last.borrow_mut().take());
                         let mode = ga10x::TEST_HWMON_PINS_MODE.replace(1);
@@ -25213,7 +25215,9 @@ mod tests {
                 test(node.node, written);
                 assert!(WHILE_UNLOCKED.take().is_none(), "the lock was never free");
                 assert!(!park_gsp().test_parked().0);
-                PARK_PROGRAMS.map(|(_, client, _)| drop_client(gpu, client));
+                for (_, client, _) in PARK_PROGRAMS {
+                    drop_client(gpu, client);
+                }
             });
         });
         // SAFETY: as above.
@@ -27158,6 +27162,14 @@ mod tests {
         assert!(!gsp_vf_voltage_control(0x2080_b216));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_9074));
         assert!(!gsp_not_supported_is_final(0x2080, 0x2080_b216));
+        // PMGR TGP limit arb queries (0x2080a629 / 0x2080a62b) do not fall back to pre-GSP RM.
+        for cmd in [
+            nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET,
+            nv_rs_core::rmapi::gpu::CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET,
+        ] {
+            assert!(gsp_not_supported_is_final(0x2080, cmd));
+            assert!(!gsp_not_supported_is_final(0x0080, cmd));
+        }
     }
 
     #[test]
@@ -30751,6 +30763,7 @@ mod tests {
             boot0: 0x1400_00a1,
             pci_class: 0x30000,
             reserved_minors: 0,
+            ports: Default::default(),
         };
         // SAFETY: `node` is a live node and `gpu` a live local of the call.
         assert!(unsafe { crate::rmapi_node::nv_rs_rmapi_gpu_add(&mut *node, &gpu) } >= 0);

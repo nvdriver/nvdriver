@@ -649,6 +649,18 @@ class VfioParityDiffTests(unittest.TestCase):
         for mut in (("deadbeef01", "deadbeef02"), ("n 7", "n 8")):
             self.assertFalse(_compare({"state": "passed", "passed": True}, unit + tele, {"state": "passed", "passed": True}, unit.replace(*mut) + tele)["passed"], mut)
 
+    def test_multiproc_smoke_requires_both_workers_even_when_logs_match(self) -> None:
+        run = {"state": "passed", "passed": True}
+        for workers, passed in (
+            ("[(1, 'OK'), (2, 'OK')]", True),
+            ("[(1, 'OK'), (1, 'OK')]", False),
+            ("[(1, 'OK')]", False),
+            ("[(1, 'OK'), (2, 'BAD')]", False),
+        ):
+            with self.subTest(workers=workers):
+                log = f"MULTIPROC_2X: OK {workers}\nGA10X_CUDA_SMOKE_PASS\n" + _smi_block("1 MHz")
+                self.assertEqual(_compare(run, log, run, log)["passed"], passed)
+
     def test_device_identity_and_hwmon_gaps_decide_the_verdict(self) -> None:
         tele = _smi_block("1 MHz")
         dev = "DEVICE: NVIDIA GeForce RTX 4070 Laptop GPU sm_89 vram_mib=7621\nPASS a\n"
@@ -911,13 +923,27 @@ class VfioParityDiffTests(unittest.TestCase):
             rep = {"bdfs": ["0000:01:00.0"], "config": cfg, **ok}
             return _ca({**rep, "stock": stock_rec}, log, rep, log)
         self.assertTrue(run({"uvm_loaded": True})["passed"])
-        suite = run({"uvm_loaded": False}, cmd=vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd()))  # as recorded
+        default_cmd = vdiff.build_guest_probe_command(vdiff.resolve_default_workload_cmd())  # as recorded
+        suite = run({"uvm_loaded": False}, cmd=default_cmd)
         custom = run({"uvm_loaded": False})
         for res, word in ((suite, "default suite"), (custom, "WITHOUT UVM")):
             self.assertFalse(res["passed"])
             self.assertIs(res["stock_uvm_loaded"], False)
             self.assertTrue(any(d["field"] == "stock.uvm_loaded" and word in d["problem"] for d in res["strict_diffs"]), res["strict_diffs"])
-        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
+        for res, extra in (
+            (run({"uvm_staged": True, "uvm_loaded": False}), "custom command"),
+            (run({"uvm_staged": True, "uvm_loaded": False}, cmd=default_cmd), "default suite"),
+        ):
+            self.assertFalse(res["passed"])
+            self.assertIs(res["stock_uvm_loaded"], False)
+            self.assertTrue(any(
+                d["field"] == "stock.uvm_loaded"
+                and extra in d["problem"]
+                and "did not confirm loading" in d["problem"]
+                and "WITHOUT UVM" not in d["problem"]
+                for d in res["strict_diffs"]
+            ), res["strict_diffs"])
+        for rec in (None, {}, {"uvm_loaded": None}, {"uvm_staged": True, "uvm_loaded": None}, {"uvm_loaded": "yes"}, {"uvm_loaded": 1}):
             res = run(rec)
             self.assertFalse(res["passed"], rec)
             self.assertIsNone(res["stock_uvm_loaded"])
@@ -2356,13 +2382,28 @@ class LastRoundTests(unittest.TestCase):
                         else:
                             raise AssertionError("the runner stub did not exit")
                         raise ValueError("boom")
-            with mock.patch.object(vdiff, "RUN_VFIO", stub), mock.patch.object(vdiff, "_stop_runner", return_value=("", "")) as stop, \
+
+            popen = subprocess.Popen
+            pipes = []
+
+            def start(*args, **kwargs):
+                proc = popen(*args, **kwargs)
+                for pipe in (proc.stdout, proc.stderr):
+                    self.addCleanup(pipe.close)
+                    pipes.append(pipe)
+                return proc
+
+            with mock.patch.object(vdiff, "RUN_VFIO", stub), mock.patch.object(vdiff.subprocess, "Popen", start), \
+                    mock.patch.object(popen, "communicate") as drain, \
+                    mock.patch.object(vdiff, "_stop_runner", return_value=("", "")) as stop, \
                     self.assertRaises(vdiff._rvg().QemuStillRunning) as cm:
                 vdiff.run_vfio_arm("rust", ["0000:01:00.0"], "w", timeout=5, rombar_off=False, romfile=None,
                                    stock_kmods_dir=None, acpi_pr3=False, with_companions=False, modparams="",
                                    arm_dir=arm, flag=Boom())
-            self.assertEqual([k["pid"] for k in cm.exception.children], [4242])
+            self.assertEqual(cm.exception.children, [{"role": "qemu", "pid": 4242, "holds_lock": True}])
             stop.assert_not_called()  # the runner had exited: the already-exited branch ran, nothing was signalled
+            drain.assert_not_called()  # a surviving child may keep the pipe writers open
+            self.assertEqual([pipe.closed for pipe in pipes], [True, True])
 
     def test_rust_module_sha256_mismatch_with_ignored_inputs_is_rejected(self) -> None:
         cfg = {
