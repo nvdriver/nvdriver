@@ -222,7 +222,7 @@ static bool fixture_gp104_sec2_tag_seen,fixture_gp104_sec2_bootvec_set;
 static bool fixture_gp104_pmu_tag_seen,fixture_gp104_pmu_bootvec_set;
 static u32 fixture_gp104_sec2_first_tag,fixture_gp104_sec2_bootvec;
 static u32 fixture_gp104_pmu_first_tag,fixture_gp104_pmu_bootvec;
-#define FIXTURE_GP104_PRAMIN_PAGES 512u
+#define FIXTURE_GP104_PRAMIN_PAGES 1280u
 #define FIXTURE_GP104_PRAMIN_PAGE_WORDS (4096u / 4u)
 static struct { bool used; u64 page_addr; u32 words[FIXTURE_GP104_PRAMIN_PAGE_WORDS]; } fixture_gp104_pramin_pages[FIXTURE_GP104_PRAMIN_PAGES];
 static void fixture_gp104_clear_pramin_slots(void)
@@ -673,7 +673,8 @@ static int fixture_gp104_write(u64 offset,u32 value)
    }
    if(found){
     fixture_gp104_pramin_pages[slot].words[idx]=value;
-   }else if(value!=0 && slot<FIXTURE_GP104_PRAMIN_PAGES){
+   }else if(value!=0){
+    if(slot>=FIXTURE_GP104_PRAMIN_PAGES)return -ENOMEM;
     memset(fixture_gp104_pramin_pages[slot].words,0,sizeof(fixture_gp104_pramin_pages[slot].words));
     fixture_gp104_pramin_pages[slot].used=true;
     fixture_gp104_pramin_pages[slot].page_addr=page_addr;
