@@ -37,6 +37,10 @@ pub enum State {
     /// The page could not be resolved (no valid VMA, `hmm_range_fault` failed): the GPU's next fault on it is handled
     /// as one outside any VA range (stock's `NV_ERR_INVALID_ADDRESS` from `uvm_hmm_va_block_find_create`).
     Failed,
+    /// A failed page already answered [`Serviced::NotManaged`] in the current fault-service pass: stays
+    /// [`Serviced::NotManaged`] for duplicate entries and `cancel_precise` re-fetches within the same pass until
+    /// [`DeferredPages::clear_cancelling`] runs at pass end, preventing `cancel_precise` from re-deferring it forever.
+    Cancelling,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,9 +96,10 @@ impl DeferredPages {
                         Serviced::Mapped
                     }
                     State::Failed => {
-                        self.entries[i] = None;
+                        e.state = State::Cancelling;
                         Serviced::NotManaged
                     }
+                    State::Cancelling => Serviced::NotManaged,
                     State::Queued | State::Resolving => {
                         e.write |= write;
                         Serviced::Deferred
@@ -177,6 +182,16 @@ impl DeferredPages {
             && self.entries[i].is_some_and(|e| e.state == State::Mapped)
         {
             self.entries[i] = None;
+        }
+    }
+
+    /// Clears every [`State::Cancelling`] entry at the end of a fault-service pass so a later pass treats a fresh
+    /// fault on that page as a new attempt.
+    pub fn clear_cancelling(&mut self) {
+        for e in self.entries.iter_mut() {
+            if e.is_some_and(|e| e.state == State::Cancelling) {
+                *e = None;
+            }
         }
     }
 
