@@ -9,7 +9,8 @@
 //! - Both rails are read back after the firmware's own controllers were stopped. If one is not
 //!   where the caller read it last, nothing is changed: it may have to go the other way.
 //! - A higher voltage is asked for before the clocks, and read back before them. A lower one is
-//!   asked for after the GPC clock was measured at its new value. A rail that has to rise while
+//!   asked for after the GPC clock was measured at its new value (or settled inside the bounded
+//!   NAFLL load-droop band with both active rails re-verified). A rail that has to rise while
 //!   the other one has to fall is refused.
 //! - After a refusal nothing more is sent. The caller has to go back to the boot clocks.
 //!
@@ -25,6 +26,15 @@
 //! lower ones already, in NVIDIA's messages as in the ones here. Whether the firmware does something
 //! with them before the clock has settled is not known. If it did, the voltage would fall first, as
 //! in NVIDIA's order.
+//!
+//! Under sustained compute load on a warm Tesla P100 (`10de:15f8`), a separate downstream GP100
+//! clock-move path recorded 26 arrivals (25 rising, 1 falling) where hardware NAFLL AVFS load
+//! droop held closed-loop GPC2CLK 0.18–0.58 % below the requested FLL target with exact rail
+//! voltages (steady tails of 55–63 samples). `move_to` itself has not been run on hardware. After
+//! the full 80-measurement window, a steady tail of at least [`DROOP_STEADY`] readings inside the
+//! bounded droop band derived from the card's own [`ClockPlan`] (with no matching-domain zero
+//! readings and both active rails re-verified via `VOLT_RAIL_GET_VOLTAGE`) is accepted as
+//! [`Arrival::Drooped`] (stock divergence SD-3648).
 
 use super::{
     gp100_clock_plan::{ClockPlan, CLOCKS},
@@ -66,6 +76,30 @@ pub const MEASURE_GAP_MS: u32 = 100;
 const STEADY: u32 = 14;
 /// [O] A clock was reached after about two seconds. This gives up after eight.
 const MEASUREMENTS: u32 = 80;
+/// Maximum steady NAFLL AVFS load droop accepted below a closed-loop target: `wanted / 125`
+/// (0.8 %).
+const DROOP_MAX_DIVISOR: u32 = 125;
+/// Minimum consecutive readings in the bounded droop band at the end of the 80-sample window
+/// (4.0 s, spanning multiple ~1 s counter updates; recorded hardware tails were 55–63 samples).
+const DROOP_STEADY: u32 = 40;
+/// Maximum peak-to-peak jitter across the steady drooped tail: `wanted / 200` (0.5 %).
+const DROOP_SPREAD_DIVISOR: u32 = 200;
+
+/// Exact arrival tolerance: 0.2 % (`khz / 500`).
+const fn near_khz(khz: u32) -> u32 {
+    khz / 500
+}
+
+/// How the GPC clock reached the target operating point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// Reached the exact ±0.2 % window (or open-loop upper bound) held for `STEADY` consecutive
+    /// readings.
+    Exact,
+    /// Settled inside the bounded NAFLL load-droop band across the full measurement window with
+    /// no zero readings and both active rails re-verified.
+    Drooped,
+}
 
 /// What the move needs from the driver.
 pub trait Firmware {
@@ -141,11 +175,106 @@ fn nearest(device: &VoltageDevice, uv: u32) -> Option<i64> {
     device.gpio_vid_uv(u8::try_from(code).ok()?)
 }
 
+/// Lowest GPC2CLK accepted as steady NAFLL load droop for `wanted_khz`, or `0` to disable.
+///
+/// Bounded below by both 0.8 % below `wanted_khz` and strictly above the previous VBIOS FLL
+/// step's +0.2 % arrival band so a stuck lower step cannot masquerade as a drooped arrival.
+/// Also disables droop when there is no previous step in the plan or when the next step up could
+/// droop into `[droop_floor, wanted - 0.2 %)` on a falling move.
+fn droop_floor(wanted_khz: u32, prev_step_khz: Option<u32>) -> u32 {
+    if wanted_khz <= OPEN_LOOP_KHZ {
+        return 0;
+    }
+    let Some(prev) = prev_step_khz else {
+        return 0;
+    };
+    let exact_low = wanted_khz.saturating_sub(near_khz(wanted_khz));
+    // The next step up; whole-MHz rounding can bring it 1 MHz closer.
+    let above = wanted_khz
+        .saturating_mul(2)
+        .saturating_sub(prev)
+        .saturating_sub(1000);
+    if above.saturating_sub(above / DROOP_MAX_DIVISOR) < exact_low {
+        return 0;
+    }
+    let min_droop = wanted_khz.saturating_sub(wanted_khz / DROOP_MAX_DIVISOR);
+    let above_prev = prev.saturating_add(near_khz(prev)).saturating_add(1);
+    let floor = min_droop.max(above_prev);
+    if floor < exact_low {
+        floor
+    } else {
+        0
+    }
+}
+
+/// Tracks a steady tail inside `[floor, ceiling]` with bounded peak-to-peak spread.
+#[derive(Clone, Copy, Debug)]
+struct Droop {
+    floor: u32,
+    ceiling: u32,
+    max_spread: u32,
+    min: u32,
+    max: u32,
+    count: u32,
+    saw_zero: bool,
+}
+
+impl Droop {
+    fn for_point(to: &Point) -> Self {
+        let wanted = to.clocks_khz[0];
+        Self {
+            floor: to.droop_floor_khz,
+            ceiling: wanted.saturating_add(near_khz(wanted)),
+            max_spread: wanted / DROOP_SPREAD_DIVISOR,
+            min: u32::MAX,
+            max: 0,
+            count: 0,
+            saw_zero: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.min = u32::MAX;
+        self.max = 0;
+        self.count = 0;
+    }
+
+    fn feed(&mut self, khz: u32) {
+        if khz == 0 {
+            self.saw_zero = true;
+            self.reset();
+            return;
+        }
+        if self.floor == 0 || khz < self.floor || khz > self.ceiling {
+            self.reset();
+            return;
+        }
+        let next_min = self.min.min(khz);
+        let next_max = self.max.max(khz);
+        if next_max.saturating_sub(next_min) > self.max_spread {
+            // Restart at `khz` so an early transitional window averaging old and new clocks never
+            // poisons a steady tail.
+            self.min = khz;
+            self.max = khz;
+            self.count = 1;
+            return;
+        }
+        self.min = next_min;
+        self.max = next_max;
+        self.count = self.count.saturating_add(1);
+    }
+
+    fn settled(&self) -> bool {
+        self.floor != 0 && !self.saw_zero && self.count >= DROOP_STEADY
+    }
+}
+
 /// The clocks (in the order of [`CLOCKS`]) and voltages of a point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
     clocks_khz: [u32; CLOCKS.len()],
     rails_uv: [u32; RAILS],
+    droop_floor_khz: u32,
 }
 
 impl Point {
@@ -161,16 +290,19 @@ impl Point {
                 return Err(Error::Voltage(rail as u8));
             }
         }
+        let clocks_khz = plan.point_khz(gpc2_khz);
+        let droop_floor_khz = droop_floor(clocks_khz[0], plan.step_below_khz(gpc2_khz));
         Ok(Self {
-            clocks_khz: plan.point_khz(gpc2_khz),
+            clocks_khz,
             rails_uv,
+            droop_floor_khz,
         })
     }
 
     fn reached(&self, measured_khz: u32) -> bool {
         let wanted = self.clocks_khz[0];
         // [O] The counter reads up to 0.1 % above the clock that was asked for.
-        let near = wanted / 500;
+        let near = near_khz(wanted);
         let low_enough = measured_khz != 0 && measured_khz <= wanted + near;
         low_enough && (wanted <= OPEN_LOOP_KHZ || measured_khz >= wanted - near)
     }
@@ -183,7 +315,7 @@ pub fn move_to<F: Firmware>(
     message: &mut [u8; MESSAGE_BYTES],
     now_uv: [u32; RAILS],
     to: &Point,
-) -> Result<(), Stopped> {
+) -> Result<Arrival, Stopped> {
     let mut run = Run {
         firmware,
         message,
@@ -201,7 +333,7 @@ struct Run<'a, F> {
 }
 
 impl<F: Firmware> Run<'_, F> {
-    fn steps(&mut self, now_uv: [u32; RAILS], to: &Point) -> Result<(), Error> {
+    fn steps(&mut self, now_uv: [u32; RAILS], to: &Point) -> Result<Arrival, Error> {
         let pairs = || now_uv.iter().zip(&to.rails_uv);
         let rises = pairs().any(|(now, to)| to > now);
         let falls = pairs().any(|(now, to)| to < now);
@@ -214,14 +346,15 @@ impl<F: Firmware> Run<'_, F> {
         self.read_back(now_uv)?;
         if falls {
             self.clocks(to, true)?;
-            self.measure(to)?;
+            let arrival = self.measure(to, now_uv)?;
             self.set_voltage(to)?;
-            self.read_back(to.rails_uv)
+            self.read_back(to.rails_uv)?;
+            Ok(arrival)
         } else {
             self.set_voltage(to)?;
             self.read_back(to.rails_uv)?;
             self.clocks(to, false)?;
-            self.measure(to)
+            self.measure(to, to.rails_uv)
         }
     }
 
@@ -310,10 +443,13 @@ impl<F: Firmware> Run<'_, F> {
         self.call(MESSAGE_BYTES)
     }
 
-    /// Measures the GPC clock until it stays at the value of `to`.
-    fn measure(&mut self, to: &Point) -> Result<(), Error> {
+    /// Measures the GPC clock until it stays at the value of `to`, or settles inside the bounded
+    /// hardware NAFLL load-droop band across the full measurement window with `active_uv` still
+    /// confirmed on both rails.
+    fn measure(&mut self, to: &Point, active_uv: [u32; RAILS]) -> Result<Arrival, Error> {
         let domain = CLOCKS[0];
         let mut steady = 0;
+        let mut droop = Droop::for_point(to);
         for _ in 0..MEASUREMENTS {
             self.firmware.wait();
             self.start(UNIT_CLK, FUNC_CLK_MEASURE);
@@ -321,16 +457,27 @@ impl<F: Firmware> Run<'_, F> {
             self.call(CLK_MEASURE_BYTES)?;
             // The reply has one word for each domain bit.
             let khz = idx::u32(self.message, 0x14 + 4 * domain.trailing_zeros() as usize);
-            if idx::u32(self.message, 0x10) != domain || !to.reached(khz) {
+            if idx::u32(self.message, 0x10) != domain {
+                steady = 0;
+                droop.reset();
+                continue;
+            }
+            droop.feed(khz);
+            if !to.reached(khz) {
                 steady = 0;
                 continue;
             }
             steady += 1;
             if steady == STEADY {
-                return Ok(());
+                return Ok(Arrival::Exact);
             }
         }
-        Err(Error::NotReached)
+        if droop.settled() {
+            self.read_back(active_uv)?;
+            Ok(Arrival::Drooped)
+        } else {
+            Err(Error::NotReached)
+        }
     }
 }
 
@@ -339,12 +486,12 @@ mod tests {
     extern crate std;
 
     use super::super::{
-        gp100_clock_plan::tests::p100_plan,
+        gp100_clock_plan::tests::{p100_plan, p100_plan_with},
         gp100_vbios_tables::{fixture::Image, Gp100Rom},
         gp100_voltage::tests::install,
     };
     use super::*;
-    use std::vec::Vec;
+    use std::{vec, vec::Vec};
 
     const STOP_CONTROLLERS: (u8, u8) = (0x0d, 0x0a);
     const CHECK: (u8, u8) = (0x0e, 0x05);
@@ -420,7 +567,7 @@ mod tests {
             }
         }
 
-        fn go(&mut self, to: &Point) -> Result<(), Stopped> {
+        fn go(&mut self, to: &Point) -> Result<Arrival, Stopped> {
             let now_uv = self.rails_uv;
             move_to(self, &mut [0x55; MESSAGE_BYTES], now_uv, to)
         }
@@ -498,7 +645,7 @@ mod tests {
             (1_037_000, [712_500, 718_750], 0x74e2_4bfa, 0x0c15_8392),
         ] {
             let mut pmu = Pmu::at(BOOT_KHZ, [668_750; 2]);
-            assert_eq!(pmu.go(&point(khz, uv)), Ok(()));
+            assert_eq!(pmu.go(&point(khz, uv)), Ok(Arrival::Exact));
             assert_eq!(pmu.checksum_of(STOP_CONTROLLERS), Some(0x4a11_68f0));
             assert_eq!(pmu.checksum_of(CHECK), Some(voltage));
             assert_eq!(pmu.checksum_of(SET_VOLTAGE), Some(voltage));
@@ -506,7 +653,10 @@ mod tests {
         }
         // The last one of a session, on the way down.
         let mut pmu = Pmu::at(1_037_000, [687_500, 693_750]);
-        assert_eq!(pmu.go(&point(810_000, [681_250, 687_500])), Ok(()));
+        assert_eq!(
+            pmu.go(&point(810_000, [681_250, 687_500])),
+            Ok(Arrival::Exact)
+        );
         assert_eq!(pmu.checksum_of(SET_CLOCKS), Some(0x4482_10d9));
     }
 
@@ -532,20 +682,20 @@ mod tests {
             READ_RAIL,
         ];
         let mut pmu = Pmu::at(810_000, LOW_UV);
-        assert_eq!(pmu.go(&point(u32::MAX, HIGH_UV)), Ok(()));
+        assert_eq!(pmu.go(&point(u32::MAX, HIGH_UV)), Ok(Arrival::Exact));
         assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (2_657_000, HIGH_UV));
         assert_eq!(pmu.order(), up);
         pmu.sent.clear();
-        assert_eq!(pmu.go(&point(0, LOW_UV)), Ok(()));
+        assert_eq!(pmu.go(&point(0, LOW_UV)), Ok(Arrival::Exact));
         assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (810_000, LOW_UV));
         assert_eq!(pmu.order(), down);
         // The same voltages: set and read back before the clocks.
         pmu.sent.clear();
-        assert_eq!(pmu.go(&point(1_037_000, LOW_UV)), Ok(()));
+        assert_eq!(pmu.go(&point(1_037_000, LOW_UV)), Ok(Arrival::Exact));
         assert_eq!(pmu.order(), up);
         // One rail only.
         pmu.sent.clear();
-        assert_eq!(pmu.go(&point(810_000, [675_000; 2])), Ok(()));
+        assert_eq!(pmu.go(&point(810_000, [675_000; 2])), Ok(Arrival::Exact));
         assert_eq!(pmu.order(), down);
     }
 
@@ -556,7 +706,7 @@ mod tests {
             (2_657_000, HIGH_UV, point(0, LOW_UV)),
         ] {
             let mut pmu = Pmu::at(from_khz, from_uv);
-            assert_eq!(pmu.go(&to), Ok(()));
+            assert_eq!(pmu.go(&to), Ok(Arrival::Exact));
             let sent = pmu.sent.clone();
             let first_change = sent
                 .iter()
@@ -655,7 +805,7 @@ mod tests {
         assert_eq!(pmu.go(&point(0, LOW_UV)), Err(stopped));
         assert_eq!(pmu.rails_uv, HIGH_UV);
         // Just in time, and one wait too late.
-        for (delay, expected) in [(67, Ok(())), (68, Err(stopped))] {
+        for (delay, expected) in [(67, Ok(Arrival::Exact)), (68, Err(stopped))] {
             let mut pmu = Pmu::at(810_000, LOW_UV);
             pmu.delay = delay;
             assert_eq!(pmu.go(&point(u32::MAX, HIGH_UV)), expected);
@@ -724,5 +874,347 @@ mod tests {
                 assert_eq!(refused, expected, "{step} {uv}");
             }
         }
+    }
+
+    struct ScriptedPmu {
+        rails_uv: [u32; RAILS],
+        samples: Vec<(u32, u32)>,
+        sample_idx: usize,
+        drift_after_measure: Option<[u32; RAILS]>,
+        sent: Vec<(u8, u8)>,
+    }
+
+    impl ScriptedPmu {
+        fn new(rails_uv: [u32; RAILS], samples: Vec<(u32, u32)>) -> Self {
+            Self {
+                rails_uv,
+                samples,
+                sample_idx: 0,
+                drift_after_measure: None,
+                sent: Vec::new(),
+            }
+        }
+
+        fn go(&mut self, to: &Point) -> Result<Arrival, Stopped> {
+            let now_uv = self.rails_uv;
+            move_to(self, &mut [0x55; MESSAGE_BYTES], now_uv, to)
+        }
+
+        fn order(&self) -> Vec<(u8, u8)> {
+            let mut order = self.sent.clone();
+            order.dedup();
+            order
+        }
+
+        fn measure_count(&self) -> usize {
+            self.sent.iter().filter(|kind| **kind == MEASURE).count()
+        }
+    }
+
+    impl Firmware for ScriptedPmu {
+        fn call(&mut self, message: &mut [u8]) -> bool {
+            let kind = (message[1], message[2]);
+            self.sent.push(kind);
+            match kind {
+                STOP_CONTROLLERS | CHECK | SET_CLOCKS => {}
+                SET_VOLTAGE => {
+                    for (rail, slot) in self.rails_uv.iter_mut().enumerate() {
+                        *slot = idx::u32(message, 0x1c + 0x18 * rail);
+                    }
+                }
+                READ_RAIL => {
+                    let rail = usize::from(message[0x14]);
+                    let uv = match self.drift_after_measure {
+                        Some(drifted) if self.sample_idx >= MEASUREMENTS as usize => drifted[rail],
+                        _ => self.rails_uv[rail],
+                    };
+                    idx::put_u32(message, 0x10, uv);
+                }
+                MEASURE => {
+                    assert_eq!(idx::u32(message, 0x10), CLOCKS[0]);
+                    let (domain, khz) = self.samples[self.sample_idx];
+                    self.sample_idx += 1;
+                    idx::put_u32(message, 0x10, domain);
+                    idx::put_u32(message, 0x44, khz);
+                }
+                _ => panic!("{kind:x?}"),
+            }
+            true
+        }
+
+        fn wait(&mut self) {}
+    }
+
+    #[test]
+    fn gp100_droop_preserves_exact_arrival_fast_path() {
+        let target = point(2_657_000, HIGH_UV);
+        let mut pmu = ScriptedPmu::new(LOW_UV, vec![(CLOCKS[0], 2_657_000); MEASUREMENTS as usize]);
+        assert_eq!(pmu.go(&target), Ok(Arrival::Exact));
+        assert_eq!(pmu.measure_count(), STEADY as usize);
+    }
+
+    #[test]
+    fn gp100_droop_accepts_steady_rising_and_falling_load_droop() {
+        let up_droop = [
+            STOP_CONTROLLERS,
+            CHECK,
+            READ_RAIL,
+            SET_VOLTAGE,
+            READ_RAIL,
+            SET_CLOCKS,
+            MEASURE,
+            READ_RAIL,
+        ];
+        let down_droop = [
+            STOP_CONTROLLERS,
+            CHECK,
+            READ_RAIL,
+            SET_CLOCKS,
+            MEASURE,
+            READ_RAIL,
+            SET_VOLTAGE,
+            READ_RAIL,
+        ];
+
+        // Rising move with -0.50 % steady NAFLL droop (2_643_700 vs 2_657_000).
+        let top = point(2_657_000, HIGH_UV);
+        assert_eq!(top.droop_floor_khz, 2_637_265);
+        let mut rising =
+            ScriptedPmu::new(LOW_UV, vec![(CLOCKS[0], 2_643_700); MEASUREMENTS as usize]);
+        assert_eq!(rising.go(&top), Ok(Arrival::Drooped));
+        assert_eq!(rising.measure_count(), MEASUREMENTS as usize);
+        assert_eq!(rising.order(), up_droop);
+        assert_eq!(rising.rails_uv, HIGH_UV);
+
+        // Falling move with -0.58 % steady NAFLL droop (2_616_681 vs 2_632_000).
+        let lower = point(2_632_000, LOW_UV);
+        assert_eq!(lower.droop_floor_khz, 2_612_215);
+        let mut falling =
+            ScriptedPmu::new(HIGH_UV, vec![(CLOCKS[0], 2_616_681); MEASUREMENTS as usize]);
+        assert_eq!(falling.go(&lower), Ok(Arrival::Drooped));
+        assert_eq!(falling.measure_count(), MEASUREMENTS as usize);
+        assert_eq!(falling.order(), down_droop);
+        assert_eq!(falling.rails_uv, LOW_UV);
+    }
+
+    #[test]
+    fn gp100_droop_restarts_past_transitional_counter_average() {
+        let lower = point(2_632_000, LOW_UV);
+        let mut samples = vec![(CLOCKS[0], 2_657_000); 4];
+        samples.extend(vec![(CLOCKS[0], 2_637_000); 9]);
+        for i in 0..67 {
+            let khz = if i % 2 == 0 { 2_622_000 } else { 2_622_200 };
+            samples.push((CLOCKS[0], khz));
+        }
+        assert_eq!(samples.len(), MEASUREMENTS as usize);
+        let mut pmu = ScriptedPmu::new(HIGH_UV, samples);
+        assert_eq!(pmu.go(&lower), Ok(Arrival::Drooped));
+        assert_eq!(pmu.measure_count(), MEASUREMENTS as usize);
+        assert_eq!(pmu.rails_uv, LOW_UV);
+
+        // Tight boundary: exactly DROOP_STEADY (40) samples remain after the transitional run, so
+        // resetting to count 0 instead of restarting at the new reading would fail with 39.
+        let mut tight = vec![(CLOCKS[0], 2_657_000); 31];
+        tight.extend(vec![(CLOCKS[0], 2_637_000); 9]);
+        for i in 0..DROOP_STEADY {
+            let khz = if i % 2 == 0 { 2_622_000 } else { 2_622_200 };
+            tight.push((CLOCKS[0], khz));
+        }
+        assert_eq!(tight.len(), MEASUREMENTS as usize);
+        let mut pmu = ScriptedPmu::new(HIGH_UV, tight);
+        assert_eq!(pmu.go(&lower), Ok(Arrival::Drooped));
+        assert_eq!(pmu.measure_count(), MEASUREMENTS as usize);
+    }
+
+    #[test]
+    fn gp100_droop_rejects_overshoot_previous_step_jitter_and_short_tail() {
+        let top = point(2_657_000, HIGH_UV);
+        let not_reached = Err(Stopped {
+            error: Error::NotReached,
+            changed: true,
+        });
+
+        // Single overshoot sample (> wanted + 0.2 %) inside the last DROOP_STEADY window.
+        let mut overshoot = vec![(CLOCKS[0], 2_643_700); 40];
+        overshoot.push((CLOCKS[0], 2_662_315));
+        overshoot.extend(vec![(CLOCKS[0], 2_643_700); (DROOP_STEADY - 1) as usize]);
+        let mut pmu = ScriptedPmu::new(LOW_UV, overshoot);
+        assert_eq!(pmu.go(&top), not_reached);
+
+        // Stuck previous VBIOS FLL step at +0.2 % (2_632_000 + 5_264 = 2_637_264 < 2_637_265).
+        assert_eq!(top.droop_floor_khz, 2_637_265);
+        assert!(2_637_264 < top.droop_floor_khz);
+        let mut pmu = ScriptedPmu::new(LOW_UV, vec![(CLOCKS[0], 2_637_264); MEASUREMENTS as usize]);
+        assert_eq!(pmu.go(&top), not_reached);
+
+        // Excessive jitter inside the droop band (spread 13_600 > 2_657_000 / 200 = 13_285).
+        let jitter: Vec<_> = (0..MEASUREMENTS)
+            .map(|i| {
+                let khz = if i % 2 == 0 { 2_638_000 } else { 2_651_600 };
+                (CLOCKS[0], khz)
+            })
+            .collect();
+        let mut pmu = ScriptedPmu::new(LOW_UV, jitter);
+        assert_eq!(pmu.go(&top), not_reached);
+
+        // Steady tail of only DROOP_STEADY - 1 (39) samples at the end.
+        let mut short_tail = vec![(CLOCKS[0], 2_600_000); 41];
+        short_tail.extend(vec![(CLOCKS[0], 2_643_700); (DROOP_STEADY - 1) as usize]);
+        let mut pmu = ScriptedPmu::new(LOW_UV, short_tail);
+        assert_eq!(pmu.go(&top), not_reached);
+    }
+
+    #[test]
+    fn gp100_droop_rejects_any_zero_reading_in_window() {
+        let top = point(2_657_000, HIGH_UV);
+        let not_reached = Err(Stopped {
+            error: Error::NotReached,
+            changed: true,
+        });
+        // Even a single zero reading at sample 0 disables droop for the entire window.
+        let mut samples = vec![(CLOCKS[0], 0)];
+        samples.extend(vec![(CLOCKS[0], 2_643_700); (MEASUREMENTS - 1) as usize]);
+        let mut pmu = ScriptedPmu::new(LOW_UV, samples);
+        assert_eq!(pmu.go(&top), not_reached);
+
+        // Same on a falling move: rails must stay at HIGH_UV.
+        let lower = point(2_632_000, LOW_UV);
+        let mut falling = vec![(CLOCKS[0], 0)];
+        falling.extend(vec![(CLOCKS[0], 2_622_000); (MEASUREMENTS - 1) as usize]);
+        let mut pmu = ScriptedPmu::new(HIGH_UV, falling);
+        assert_eq!(pmu.go(&lower), not_reached);
+        assert_eq!(pmu.rails_uv, HIGH_UV);
+    }
+
+    #[test]
+    fn gp100_droop_re_reads_active_rails_and_aborts_on_drift() {
+        // Rising move: rail 0 drifted after SET_VOLTAGE during the 8 s wait.
+        let top = point(2_657_000, HIGH_UV);
+        let mut rising =
+            ScriptedPmu::new(LOW_UV, vec![(CLOCKS[0], 2_643_700); MEASUREMENTS as usize]);
+        rising.drift_after_measure = Some([HIGH_UV[0] - 6_250, HIGH_UV[1]]);
+        assert_eq!(
+            rising.go(&top),
+            Err(Stopped {
+                error: Error::ReadBack {
+                    rail: 0,
+                    expected_uv: HIGH_UV[0],
+                    read_uv: HIGH_UV[0] - 6_250,
+                },
+                changed: true,
+            })
+        );
+
+        // Falling move: rail 1 drifted during the 8 s wait, so SET_VOLTAGE must never be sent.
+        let lower = point(2_632_000, LOW_UV);
+        let mut falling =
+            ScriptedPmu::new(HIGH_UV, vec![(CLOCKS[0], 2_622_000); MEASUREMENTS as usize]);
+        falling.drift_after_measure = Some([HIGH_UV[0], HIGH_UV[1] - 6_250]);
+        assert_eq!(
+            falling.go(&lower),
+            Err(Stopped {
+                error: Error::ReadBack {
+                    rail: 1,
+                    expected_uv: HIGH_UV[1],
+                    read_uv: HIGH_UV[1] - 6_250,
+                },
+                changed: true,
+            })
+        );
+        assert!(!falling.sent.contains(&SET_VOLTAGE));
+        assert_eq!(falling.rails_uv, HIGH_UV);
+    }
+
+    #[test]
+    fn gp100_droop_refuses_stuck_higher_step_on_falling_move() {
+        let not_reached = Err(Stopped {
+            error: Error::NotReached,
+            changed: true,
+        });
+
+        // P100 table: falling from 2_657_000 to 2_632_000, stuck at 2_657_000 or drooped 2_645_000.
+        let lower = point(2_632_000, LOW_UV);
+        for stuck_khz in [2_657_000, 2_645_000] {
+            let mut pmu =
+                ScriptedPmu::new(HIGH_UV, vec![(CLOCKS[0], stuck_khz); MEASUREMENTS as usize]);
+            assert_eq!(pmu.go(&lower), not_reached);
+            assert!(!pmu.sent.contains(&SET_VOLTAGE));
+            assert_eq!(pmu.rails_uv, HIGH_UV);
+        }
+
+        // Synthetic tight-step FLL table (405 / 28 = 14.46 MHz): droop is disabled so a higher
+        // step drooping 0.7 % cannot enter the droop band.
+        let tight_plan = p100_plan_with(28, 810);
+        let tight_pt = Point::new(&tight_plan, 2_657_000, &rails(1_000_000), LOW_UV).unwrap();
+        assert_eq!(tight_pt.droop_floor_khz, 0);
+        let stuck_drooped = tight_pt.clocks_khz[0] - 8_000;
+        let mut pmu = ScriptedPmu::new(
+            HIGH_UV,
+            vec![(CLOCKS[0], stuck_drooped); MEASUREMENTS as usize],
+        );
+        assert_eq!(pmu.go(&tight_pt), not_reached);
+        assert!(!pmu.sent.contains(&SET_VOLTAGE));
+        assert_eq!(pmu.rails_uv, HIGH_UV);
+
+        // Raised P0 nominal floor (820 -> 835 MHz) has no previous step in the plan, so droop
+        // stays disabled instead of dropping the previous-step guard.
+        let raised_plan = p100_plan_with(16, 820);
+        assert_eq!(raised_plan.step_below_khz(835_000), None);
+        let raised_pt = Point::new(&raised_plan, 835_000, &rails(1_000_000), LOW_UV).unwrap();
+        assert_eq!(raised_pt.droop_floor_khz, 0);
+        let raised_next = Point::new(&raised_plan, 860_000, &rails(1_000_000), LOW_UV).unwrap();
+        assert!(raised_next.droop_floor_khz > 0);
+    }
+
+    #[test]
+    fn gp100_droop_stays_disabled_at_open_loop_target() {
+        let low = point(0, LOW_UV);
+        let open_loop = point(OPEN_LOOP_KHZ, LOW_UV);
+        assert_eq!(low.droop_floor_khz, 0);
+        assert_eq!(open_loop.droop_floor_khz, 0);
+
+        let not_reached = Err(Stopped {
+            error: Error::NotReached,
+            changed: true,
+        });
+        let mut pmu = ScriptedPmu::new(HIGH_UV, vec![(CLOCKS[0], 0); MEASUREMENTS as usize]);
+        assert_eq!(pmu.go(&open_loop), not_reached);
+        assert_eq!(pmu.rails_uv, HIGH_UV);
+
+        let mut pmu = ScriptedPmu::new(HIGH_UV, vec![(CLOCKS[0], 811_621); MEASUREMENTS as usize]);
+        assert_eq!(pmu.go(&open_loop), not_reached);
+        assert_eq!(pmu.rails_uv, HIGH_UV);
+
+        let mut pmu = ScriptedPmu::new(HIGH_UV, vec![(CLOCKS[0], BOOT_KHZ); MEASUREMENTS as usize]);
+        assert_eq!(pmu.go(&open_loop), Ok(Arrival::Exact));
+        assert_eq!(pmu.measure_count(), STEADY as usize);
+        assert_eq!(pmu.rails_uv, LOW_UV);
+    }
+
+    #[test]
+    fn gp100_droop_resets_both_trackers_on_domain_mismatch() {
+        let top = point(2_657_000, HIGH_UV);
+        let wrong_domain = CLOCKS[1];
+
+        // Exact path: mismatch after 13 matching replies resets `steady`, finishing at 13 + 1 + 14.
+        let mut exact = vec![(CLOCKS[0], 2_657_000); 13];
+        exact.push((wrong_domain, 2_657_000));
+        exact.extend(vec![(CLOCKS[0], 2_657_000); STEADY as usize]);
+        let mut pmu = ScriptedPmu::new(LOW_UV, exact);
+        assert_eq!(pmu.go(&top), Ok(Arrival::Exact));
+        assert_eq!(pmu.measure_count(), 28);
+
+        // Droop path: mismatch leaves only DROOP_STEADY - 1 (39) steady drooped replies, which must fail.
+        let mut drooped = vec![(CLOCKS[0], 2_643_700); 40];
+        drooped.push((wrong_domain, 2_643_700));
+        drooped.extend(vec![(CLOCKS[0], 2_643_700); (DROOP_STEADY - 1) as usize]);
+        let mut pmu = ScriptedPmu::new(LOW_UV, drooped);
+        assert_eq!(
+            pmu.go(&top),
+            Err(Stopped {
+                error: Error::NotReached,
+                changed: true,
+            })
+        );
     }
 }
