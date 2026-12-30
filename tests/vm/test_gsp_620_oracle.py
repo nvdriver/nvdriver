@@ -343,6 +343,15 @@ class GspOracleTests(unittest.TestCase):
             time.sleep(0.02)
         return not self._is_pid_running(pid)
 
+    def _ensure_signal_active(self, sig):
+        previous = signal.getsignal(sig)
+        if previous == signal.SIG_IGN:
+            fallback = signal.default_int_handler if sig == signal.SIGINT else signal.SIG_DFL
+            signal.signal(sig, fallback)
+            self.addCleanup(signal.signal, sig, previous)
+            return fallback
+        return previous
+
     def test_interrupt_after_leader_exit_kills_pipe_holding_descendant(self):
         for exception in (KeyboardInterrupt, SystemExit):
             with self.subTest(exception=exception):
@@ -378,20 +387,109 @@ class GspOracleTests(unittest.TestCase):
             if exception is SystemExit:
                 signal.raise_signal(signal.SIGTERM)
                 self.fail("SIGTERM did not interrupt collection")
-            raise KeyboardInterrupt()
+            signal.raise_signal(signal.SIGINT)
+            self.fail("SIGINT did not interrupt collection")
 
-        previous = signal.getsignal(signal.SIGTERM)
+        previous_sigterm = self._ensure_signal_active(signal.SIGTERM)
+        previous_sigint = self._ensure_signal_active(signal.SIGINT)
         with (
             patch.object(oracle, "_collect_unreaped", side_effect=interrupt_after_leader_exits),
             self.assertRaises(exception),
         ):
             oracle._run_isolated([sys.executable, "-c", leader_code], timeout=5.0, grace=0.05)
 
-        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous_sigterm)
+        self.assertEqual(signal.getsignal(signal.SIGINT), previous_sigint)
         worker_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
         self.assertTrue(
             self._wait_pid_terminated(worker_pid),
             "pipe-holding descendant must be killed on cancellation even after leader exits",
+        )
+
+    def test_signal_during_popen_startup_kills_process_group(self):
+        for sig, expected_exc in (
+            (signal.SIGINT, KeyboardInterrupt),
+            (signal.SIGTERM, SystemExit),
+        ):
+            with self.subTest(signal=sig.name):
+                self._check_signal_during_popen_startup(sig, expected_exc)
+
+    def _check_signal_during_popen_startup(self, sig, expected_exc):
+        self.root.mkdir(parents=True, exist_ok=True)
+        worker_pid_file = self.root / f"startup_{sig.name}.pid"
+        worker_pid_file.unlink(missing_ok=True)
+        worker_code = (
+            f"import os, pathlib, signal, time; "
+            f"signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            f"pathlib.Path({str(worker_pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8'); "
+            f"time.sleep(60)"
+        )
+        leader_code = (
+            f"import subprocess, sys, time; "
+            f"subprocess.Popen([sys.executable, '-c', {worker_code!r}]); "
+            f"time.sleep(60)"
+        )
+
+        real_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def cleanup_spawned():
+            for proc in spawned:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        self.addCleanup(cleanup_spawned)
+
+        def popen_with_startup_signal(cmd, **kwargs):
+            proc = real_popen(cmd, **kwargs)
+            spawned.append(proc)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if worker_pid_file.exists() and worker_pid_file.read_text(encoding="utf-8").strip():
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("worker readiness was not confirmed before raising startup signal")
+            signal.raise_signal(sig)
+            return proc
+
+        previous_sigterm = self._ensure_signal_active(signal.SIGTERM)
+        previous_sigint = self._ensure_signal_active(signal.SIGINT)
+        with (
+            patch.object(oracle.subprocess, "Popen", side_effect=popen_with_startup_signal),
+            patch.object(
+                oracle,
+                "_collect_unreaped",
+                side_effect=AssertionError("_collect_unreaped should not run after startup signal"),
+            ),
+            self.assertRaises(expected_exc) as cm,
+        ):
+            oracle._run_isolated([sys.executable, "-c", leader_code], timeout=5.0, grace=0.05)
+
+        if expected_exc is SystemExit:
+            self.assertEqual(cm.exception.code, 128 + sig)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous_sigterm)
+        self.assertEqual(signal.getsignal(signal.SIGINT), previous_sigint)
+        self.assertEqual(len(spawned), 1)
+        leader_pid = spawned[0].pid
+        worker_pid = int(worker_pid_file.read_text(encoding="utf-8").strip())
+        self.assertTrue(
+            self._wait_pid_terminated(leader_pid),
+            f"leader must be killed when {sig.name} arrives during Popen startup",
+        )
+        self.assertTrue(
+            self._wait_pid_terminated(worker_pid),
+            f"descendant must be killed when {sig.name} arrives during Popen startup",
         )
 
 

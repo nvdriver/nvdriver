@@ -76,17 +76,28 @@ def _collect_unreaped(
 def _run_isolated(
     cmd: list[str], *, timeout: float, grace: float = TERM_GRACE, capture_stderr: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    cancelled = False
+    cancelled_signal: int | None = None
     collecting = False
 
-    def terminate(signum, frame):
-        nonlocal cancelled
-        cancelled = True
-        if collecting:
-            raise SystemExit(128 + signum)
+    def raise_cancelled(signum: int) -> None:
+        if signum == signal.SIGINT:
+            raise KeyboardInterrupt
+        raise SystemExit(128 + signum)
 
-    previous = signal.signal(signal.SIGTERM, terminate)
+    def terminate(signum, frame):
+        nonlocal cancelled_signal
+        if cancelled_signal is None:
+            cancelled_signal = signum
+        if collecting:
+            raise_cancelled(signum)
+
+    previous_handlers: list[tuple[int, object]] = []
     try:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            if signal.getsignal(signum) != signal.SIG_IGN:
+                previous_handlers.append((signum, signal.signal(signum, terminate)))
+        if cancelled_signal is not None:
+            raise_cancelled(cancelled_signal)
         # Defer cancellation during spawn until we own the process group.
         proc = subprocess.Popen(
             cmd,
@@ -96,13 +107,13 @@ def _run_isolated(
         )
         try:
             collecting = True
-            if cancelled:
-                raise SystemExit(128 + signal.SIGTERM)
+            if cancelled_signal is not None:
+                raise_cancelled(cancelled_signal)
             stdout, stderr = _collect_unreaped(proc, cmd, timeout)
             collecting = False
-            if cancelled:
-                raise SystemExit(128 + signal.SIGTERM)
-        except BaseException:
+            if cancelled_signal is not None:
+                raise_cancelled(cancelled_signal)
+        except BaseException as exc:
             collecting = False
             try:
                 try:
@@ -122,17 +133,26 @@ def _run_isolated(
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
-            if cancelled:
-                raise SystemExit(128 + signal.SIGTERM)
+            if cancelled_signal is not None:
+                is_same_cancellation = (
+                    cancelled_signal == signal.SIGINT and isinstance(exc, KeyboardInterrupt)
+                ) or (
+                    cancelled_signal != signal.SIGINT
+                    and isinstance(exc, SystemExit)
+                    and exc.code == 128 + cancelled_signal
+                )
+                if not is_same_cancellation:
+                    raise_cancelled(cancelled_signal)
             raise
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 stream.close()
         proc.wait()
     finally:
-        signal.signal(signal.SIGTERM, previous)
-    if cancelled:
-        raise SystemExit(128 + signal.SIGTERM)
+        for signum, previous in reversed(previous_handlers):
+            signal.signal(signum, previous)
+    if cancelled_signal is not None:
+        raise_cancelled(cancelled_signal)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 # Prefer the in-repo reference tree when it is checked out, so the parity check actually runs on a
