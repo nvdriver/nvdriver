@@ -224,6 +224,11 @@ static inline void mutex_lock(struct mutex *m) {
     m->locked = 1;
     mock_active_mutex_locks++;
 }
+static inline bool mutex_trylock(struct mutex *m) {
+    if (m->locked) return false;
+    mutex_lock(m);
+    return true;
+}
 static inline void mutex_unlock(struct mutex *m) {
     assert(m->locked == 1);
     assert(mock_active_mutex_locks > 0);
@@ -785,7 +790,13 @@ void __iomem *ioremap_wc(resource_size_t phys_addr, unsigned long size) {
 }
 void iounmap(volatile void __iomem *addr) { (void)addr; }
 
-void pci_set_master(struct pci_dev *p) { p->pci_command |= PCI_COMMAND_MASTER; }
+static struct nv_rs_pci *aer_during_set_master;
+void pci_set_master(struct pci_dev *p)
+{
+    if (aer_during_set_master)
+        nv_rs_pci_set_aer_recovering(aer_during_set_master, true);
+    p->pci_command |= PCI_COMMAND_MASTER;
+}
 void pci_clear_master(struct pci_dev *p) { p->pci_command &= (u16)~PCI_COMMAND_MASTER; }
 int pci_read_config_word(const struct pci_dev *p, int where, u16 *val) {
     if (where == PCI_COMMAND) { *val = p->pci_command; return PCIBIOS_SUCCESSFUL; }
@@ -1252,12 +1263,37 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(nv_rs_pci_retained_dma_register() == 0 && M.bus_notifiers_registered == 1);
     assert(nv_rs_pci_open(&pdev, &p) == 0 && p != NULL && !nv_rs_pci_is_aer_recovering(p));
     u32 qword = 1;
-    nv_rs_pci_set_aer_recovering(p, true);
+    /* The gate can be published while a pre-AER enable owns access. */
+    aer_during_set_master = p;
+    assert(nv_rs_pci_bus_master(p, true) == -EIO);
+    aer_during_set_master = NULL;
     assert(nv_rs_pci_is_aer_recovering(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
     assert(nv_rs_pci_bus_master(p, true) == -EACCES && nv_rs_pci_aer_restore_bus_master(p) == 0 && (pdev.pci_command & PCI_COMMAND_MASTER));
     assert(nv_rs_pci_write32_boot(p, 0x10, 0x1234, NULL, NULL, U64_MAX) == -EAGAIN && nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -EAGAIN);
     assert(nv_rs_pci_call_while_operational(p, NULL, NULL) == -EIO && nv_rs_pci_store_queue_word(p, &qword, 2, true) == -EIO && qword == 1);
     assert(nv_rs_pci_store_queue_word(p, &qword, 3, false) == 0 && qword == 3);
+
+    /* A runtime poll must see an error, even when the bus would return all ones. */
+    u32 value = 0;
+    *(u32 *)(g_bar0_mem + 0x10) = U32_MAX;
+    assert(nv_rs_pci_read32(p, 0x10, &value) == 0 && value == U32_MAX);
+    nv_rs_pci_set_aer_mmio_blocked(p, true);
+    assert(!nv_rs_pci_is_removed(p));
+    assert(nv_rs_pci_read32(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_read32_irq(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_bar1_read32(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_bar2_read32(p, 0x10, &value) == -ENODEV);
+    assert(nv_rs_pci_write32_pair_boot(p, 0x10, 1, 0x14, 2) == -ENODEV);
+    assert(nv_rs_pci_store_queue_word(p, &qword, 2, false) == -ENODEV && qword == 3);
+    assert(nv_rs_pci_aer_restore_bus_master(p) == -ENODEV);
+    assert(nv_rs_pci_aer_try_quiesce(p, true));
+    assert(nv_rs_pci_is_suspend_dma_revoked(p) && !(pdev.pci_command & PCI_COMMAND_MASTER));
+    assert(*(u32 *)(g_bar0_mem + 0x10) == U32_MAX);
+    nv_rs_pci_set_aer_mmio_blocked(p, false);
+    assert(nv_rs_pci_read32(p, 0x10, &value) == 0 && value == U32_MAX);
+    assert(nv_rs_pci_clear_suspend_dma_revoked(p));
+    assert(nv_rs_pci_bus_master(p, true) == -EACCES);
+
     nv_rs_pci_set_aer_recovering(p, false);
     M.now_ns = 100;
     assert(!nv_rs_pci_is_aer_recovering(p) && nv_rs_pci_write32_boot(p, 0x10, 0xdeadbeef, NULL, NULL, 99) == -ETIMEDOUT);
@@ -1268,6 +1304,11 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(nv_rs_pci_dma_acquire(p, 32) == 0);
     nv_rs_pci_abandon_dma_context(p, fake_ctx, &next_ctx);
     assert(next_ctx == NULL);
+    nv_rs_pci_close_access(p);
+    nv_rs_pci_set_aer_mmio_blocked(p, false);
+    assert(nv_rs_pci_is_removed(p) && nv_rs_pci_read32(p, 0x10, &value) == -ENODEV);
+    nv_rs_pci_finish_remove(p);
+    assert(M.reap_claim_calls == 0);
     nv_rs_pci_mark_removed(p);
     nv_rs_pci_finish_remove(p);
     assert(M.reap_claim_calls == 0);

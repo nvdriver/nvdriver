@@ -887,6 +887,12 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci) { pci->refcount++; return true; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
+bool nv_rs_pci_aer_try_quiesce(struct nv_rs_pci *pci, bool revoke_dma)
+{
+    (void)pci; (void)revoke_dma;
+    return true;
+}
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return false; }
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
     assert(!mock_reading_status);
@@ -1200,6 +1206,11 @@ int nv_rs_gpu_pm_suspend_cleanup(u32 gpu_id, bool removing) {
     return 0;
 }
 void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; M.teardown_skipped_calls++; }
+bool nv_rs_gpu_owner_aer_quarantine_diagnostic(struct nv_rs_gpu_owner *o, unsigned long deadline)
+{
+    (void)o; (void)deadline;
+    return true;
+}
 void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id) { (void)gpu_id; M.forget_heap_zero_calls++; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return M.quarantine_state; }
 int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; M.retry_retained_calls++; return 0; }

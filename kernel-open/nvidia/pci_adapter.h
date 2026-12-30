@@ -40,6 +40,7 @@ int nv_rs_pci_check_bar0_write32(struct nv_rs_pci *pci, u64 offset);
  * (a bus-master drain alone does not prove GSP firmware has halted). */
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 void nv_rs_pci_close_access(struct nv_rs_pci *pci);
+void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked);
 void nv_rs_pci_finish_remove(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
@@ -79,6 +80,7 @@ void nv_rs_pci_retained_dma_unregister(void);
 /* Enable returns -EIO only after attempting to set PCI_COMMAND_MASTER. */
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable);
 int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci);
+bool nv_rs_pci_aer_try_quiesce(struct nv_rs_pci *pci, bool revoke_dma);
 int nv_rs_pci_bus_master_disable_for_gen(struct nv_rs_pci *pci, u64 expected_gen);
 /* Revoke Bus Master enable authority and clear PCI_COMMAND_MASTER under p->access
  * on lost-device PM suspend so no concurrent boot worker can re-enable Bus Master. */
