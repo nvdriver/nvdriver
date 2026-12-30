@@ -241,7 +241,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
     struct nv_rs_probe_info info;
-    int error;
+    bool worker_gv100;
+    int error, hwmon_error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
 #ifdef CONFIG_PCI_IOV
@@ -316,6 +317,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
      * runtime-suspended GPUs still preserve direct_complete. */
     dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
 #endif
+    /* Publishing the RM owner admits first open. Its worker may reach
+     * readiness before probe continues, so give that callback its slot now. */
+    worker_gv100 = nv_rs_hwmon_uses_worker_gv100(pdev->vendor, pdev->device);
+    if (worker_gv100)
+        hwmon_error = nv_rs_hwmon_register(pdev);
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add_owned(pdev, info.boot0, owner);
     if (error < 0)
@@ -326,7 +332,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
-    if (nv_rs_hwmon_register(pdev) < 0)
+    if (!worker_gv100)
+        hwmon_error = nv_rs_hwmon_register(pdev);
+    if (hwmon_error < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
     dev_info(&pdev->dev,
              nv_rs_runtime_engines()

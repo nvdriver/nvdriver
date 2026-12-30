@@ -3715,6 +3715,7 @@ Existing entries keep their original numbers.
   has no answer, also one for the voltage or the power, queries are refused with 0x63: they would fill the queue in
   about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after the fan close, or to a board
   without a fan session.
+  Stopping or retiring the PCIe GV100 worker immediately drops its cached hwmon duty and RPM.
 - **For the control `0x2080852f`:** a client gets the last answer. After a failed query it gets that query's status, as
   stock gives its own. Codes that only this driver has become 0x65 (still no answer to an earlier request) or 0x40.
   After an answer was dropped for its age it gets 0x65 too; `nvidia-smi` shows `ERR!` (`Unknown Error` in `-q`) for
@@ -4018,6 +4019,10 @@ Existing entries keep their original numbers.
   downstep), takes no mutex and can be interrupted between them. When a stack does not answer there is no reading
   until the next tick. A stack without an enabled partition is left out. Without a reading the reply of `0x2080853b`
   leaves the memory channel out of its mask, and NVML reports the temperature as not supported.
+  On Quadro GV100 and Tesla V100 PCIe 16 GiB, hwmon `temp3_input` serves the same startup and worker-tick
+  readings in millidegrees Celsius. Startup readings are visible once the runtime signals readiness.
+  They expire 2 s after acquisition and clear on a failed sample or when the worker session retires.
+  Reading the attribute does not request a sample.
 - **Why:** nvdriver sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
 - **Stock's likely reason:** guess: the PMU's thermal and fan policies can use the value too.
 - **Suspect it when:** the memory temperature jumps or disappears after the PMU has been given a thermal device for the

@@ -64,7 +64,9 @@ Key module parameters:
   at intervals of at most 500 ms and stops at the first tick five seconds or more after the last refresh-capable
   sysfs read. A read resumes observation when the provider is available. If a sample's age cannot be established
   after a gap, the read can return `ENODATA` until a fresh measurement arrives. GSP-RM collection into the buffer
-  continues independently of host polling.
+  continues independently of host polling. On Quadro GV100 and Tesla V100 PCIe 16 GiB, `temp1_input` (die)
+  and `temp3_input` (HBM2) read only the runtime worker cache. Samples expire 2,000 ms after acquisition
+  regardless of this setting. A read never starts the worker or requests a sample.
 - `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing (`580` for `580.178.04` compat). In auto mode the separate GSP path reports `620.85.02` to userspace and probes compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware in that order; the default GA10x path uses R580 firmware. See [GSP firmware](GSP_FIRMWARE.md).
 - With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
   On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).

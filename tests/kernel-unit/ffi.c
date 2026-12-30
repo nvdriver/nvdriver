@@ -756,6 +756,19 @@ void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 te
     if (temp_crit_c)
         stored_crit_mc = temp_crit_c * 1000;
 }
+
+u64 nv_rs_hwmon_worker_begin(u32 gpu_id, u32 channel)
+{
+    (void)gpu_id; (void)channel;
+    return 0;
+}
+
+void nv_rs_hwmon_worker_update(u32 gpu_id, u32 channel,
+                               u64 acquisition, u64 acquired_ns, bool valid, int64_t value)
+{
+    (void)gpu_id; (void)channel; (void)acquisition; (void)acquired_ns; (void)valid; (void)value;
+}
+
 struct nv_rs_hwmon_sample_head {
     u32 valid_mask;
     int32_t temp_mc;
