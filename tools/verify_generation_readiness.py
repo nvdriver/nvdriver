@@ -182,10 +182,14 @@ fn main() {
     for p in PROFILES {
         for a in 0..64u32 {
             for i in 0..16u32 {
-                let old = if a == 0x19 {
-                    p.class_db.iter().find(|r| r.chip_id == 0x190 | i).map(|r| r.classes)
+                // Keep this baseline independent of LOCAL_CLASS_CHIPS so a new
+                // admission cannot also change its own expected result.
+                let chip = (a << 4) | i;
+                let old = if matches!(chip, 0x192 | 0x193 | 0x194 | 0x196 | 0x197 |
+                                            0x1b2 | 0x1b3 | 0x1b5 | 0x1b6 | 0x1b7) {
+                    p.class_db.iter().find(|r| r.chip_id == chip).map(|r| r.classes)
                 } else { None };
-                assert_eq!(local_class_db(p, a << 4, i), old);
+                assert_eq!(local_class_db(p, a << 4, i), old, "profile={} chip={chip:#x}", p.version);
                 baseline_cases += 1;
             }
         }
