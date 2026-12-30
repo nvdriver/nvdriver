@@ -3505,12 +3505,14 @@ impl LiveEngine {
 
     /// Records the outcome of a live-TSG RC teardown for the engine-wide repeating
     /// `PFIFO_INTR_SCHED_ERROR` policy. Confirmed teardowns latch `PendingConfirmedClear`
-    /// only when the recovered runlist confirms hardware TSG preemption
-    /// (`runlist_confirms_preempt`) or this recovery just drained the last previously
-    /// unconfirmed channel on the GPU (`drained_prior_unconfirmed`); a skipped-preempt
-    /// video runlist (1..=5) with no prior unconfirmed state leaves the policy untouched
-    /// so it neither clears an active PFIFO quarantine prematurely nor wedges `ClearOnRefresh`
-    /// into `Preserve`.
+    /// when the recovered runlist confirms hardware TSG preemption
+    /// (`runlist_confirms_preempt`), when this recovery just drained the last previously
+    /// unconfirmed channel on the GPU (`drained_prior_unconfirmed`), or when the policy is
+    /// `Preserve`: a confirmed teardown means no unconfirmed channel remains on the GPU, so
+    /// the preserved quarantine has nothing left to wait for. A skipped-preempt video
+    /// runlist (1..=5) with no prior unconfirmed state under `ClearOnRefresh` leaves the
+    /// policy untouched so it neither clears an active PFIFO quarantine prematurely nor
+    /// wedges `ClearOnRefresh` into `Preserve`.
     #[inline]
     pub fn note_pfifo_sched_teardown_outcome(
         &mut self,
@@ -3518,7 +3520,11 @@ impl LiveEngine {
         runlist_confirms_preempt: bool,
         drained_prior_unconfirmed: bool,
     ) {
-        if !teardown_confirmed || runlist_confirms_preempt || drained_prior_unconfirmed {
+        if !teardown_confirmed
+            || runlist_confirms_preempt
+            || drained_prior_unconfirmed
+            || self.pfifo_sched_refresh_policy == PfifoSchedRefreshPolicy::Preserve
+        {
             self.note_pfifo_sched_teardown_result(teardown_confirmed);
         }
     }
@@ -12686,7 +12692,7 @@ impl LiveEngine {
         const PFIFO_INTR: u32 = 0x2100;
         use mmu_v2_pascal::Bar1VramSpan as Span;
 
-        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104) {
+        if !matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107) {
             return Ok(());
         }
         let pmc = self.read_pri_register(PMC_ENABLE).ok_or(-5)?;
@@ -15272,7 +15278,7 @@ impl Engine for LiveEngine {
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
-        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)) {
+        if !matches!(self.arch_mode, EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp107)) {
             return Ok(None);
         }
         let binding = self.live_pascal_userd().ok_or(status::NOT_SUPPORTED)?;
@@ -38149,6 +38155,54 @@ mod tests {
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 
+    /// `GP107` binds its USERD in BAR1 like `GP100` and `GP104`, so the gate of the BAR1 USERD
+    /// initialization must admit it: a chip the gate rejects returns from it without ever
+    /// reading `NV_PMC_ENABLE`, while an admitted one reports `-ENODEV` when PFIFO is off.
+    #[test]
+    fn pascal_userd_bar1_init_gate_admits_every_bar1_userd_chip() {
+        for (chip, admitted) in [
+            (ChipId::Gp100, true),
+            (ChipId::Gp104, true),
+            (ChipId::Gp107, true),
+            (ChipId::Gp106, false),
+            (ChipId::Gp108, false),
+        ] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            (eng.active, eng.gpu_id, eng.pci, eng.arch_mode) =
+                (true, 4, mock.pci(), EngineArchMode::Pascal(chip));
+            assert_eq!(
+                eng.init_pascal_userd_bar1(chip),
+                if admitted { Err(-95) } else { Ok(()) },
+                "{chip:?}"
+            );
+            assert!(!eng.has_pascal_userd_bar1(), "{chip:?}");
+            assert_eq!(eng.vram_cursor, eng.vram_cursor_init, "{chip:?}");
+        }
+    }
+
+    /// The same gate on the other side of the pool: only a chip whose USERD lives in BAR1 is
+    /// asked for a slot, so an admitted one reaches the binding lookup and reports that no
+    /// binding is live, while a rejected one answers that it needs no slot at all.
+    #[test]
+    fn pascal_userd_slot_gate_admits_every_bar1_userd_chip() {
+        for (chip, admitted) in [
+            (ChipId::Gp100, true),
+            (ChipId::Gp104, true),
+            (ChipId::Gp107, true),
+            (ChipId::Gp106, false),
+            (ChipId::Gp108, false),
+        ] {
+            let mut eng = LiveEngine::new();
+            (eng.active, eng.gpu_id, eng.arch_mode) = (true, 4, EngineArchMode::Pascal(chip));
+            assert_eq!(
+                eng.pascal_userd_slot(4, 0),
+                if admitted { Err(status::NOT_SUPPORTED) } else { Ok(None) },
+                "{chip:?}"
+            );
+        }
+    }
+
     /// Every object the channel constructors of the context-switch timeout test ask for.
     struct RcResolver;
     impl nv_rs_core::rmapi::channel::Resolver for RcResolver {
@@ -42217,9 +42271,10 @@ mod tests {
             assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
 
             // 8. A skipped-preempt video runlist (1..=5) with no prior unconfirmed
-            //    channel must neither clear an active `Preserve` quarantine nor wedge
-            //    `ClearOnRefresh` into `Preserve`, while draining a prior unconfirmed
-            //    channel still latches `PendingConfirmedClear`.
+            //    channel must neither clear an active `ClearOnRefresh` state nor wedge
+            //    it into `Preserve`. Under `Preserve`, a confirmed teardown (no unconfirmed
+            //    channel left on the GPU) latches `PendingConfirmedClear` so the
+            //    quarantine is released on the next rebuild.
             eng.note_pfifo_sched_teardown_outcome(true, false, false);
             assert_eq!(
                 eng.pfifo_sched_refresh_policy,
@@ -42231,13 +42286,6 @@ mod tests {
             }
             eng.note_pfifo_sched_teardown_result(false);
             eng.note_pfifo_sched_teardown_outcome(true, false, false);
-            assert_eq!(
-                eng.pfifo_sched_refresh_policy,
-                PfifoSchedRefreshPolicy::Preserve
-            );
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
-            eng.note_pfifo_sched_teardown_outcome(true, false, true);
             assert_eq!(
                 eng.pfifo_sched_refresh_policy,
                 PfifoSchedRefreshPolicy::PendingConfirmedClear
