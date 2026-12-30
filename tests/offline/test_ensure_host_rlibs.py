@@ -1188,7 +1188,12 @@ class EnsureHostRlibsTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"process {pid} is still running")
 
-    def _wait_pid_file(self, path: Path, timeout: float = 5.0) -> tuple[int, str]:
+    def _wait_pid_file(
+        self,
+        path: Path,
+        timeout: float = 5.0,
+        proc: subprocess.Popen[object] | None = None,
+    ) -> tuple[int, str]:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if path.is_file():
@@ -1198,6 +1203,8 @@ class EnsureHostRlibsTests(unittest.TestCase):
                     stat = _proc_stat(pid)
                     if stat is not None:
                         return pid, stat[2]
+            if proc is not None and _leader_exited(proc):
+                self.fail(f"builder exited before writing PID file {path}")
             time.sleep(0.02)
         self.fail(f"child did not write PID file {path} within {timeout}s")
 
@@ -1299,33 +1306,41 @@ class EnsureHostRlibsTests(unittest.TestCase):
 
                     compiler_pid: int | None = None
                     compiler_start: str | None = None
-                    ready = threading.Event()
+                    real_communicate = _communicate
 
-                    def watch_compiler(p: Path = pid_file) -> None:
+                    def wait_ready_then_communicate(
+                        proc: subprocess.Popen[object],
+                        inp: str | bytes | None,
+                        timeout: float,
+                        p: Path = pid_file,
+                    ) -> tuple[object, object]:
                         nonlocal compiler_pid, compiler_start
-                        compiler_pid, compiler_start = self._wait_pid_file(p, timeout=10.0)
-                        ready.set()
+                        compiler_pid, compiler_start = self._wait_pid_file(
+                            p, timeout=10.0, proc=proc
+                        )
+                        return real_communicate(proc, inp, timeout)
 
-                    watcher = threading.Thread(target=watch_compiler, daemon=True)
-                    watcher.start()
                     try:
-                        with self.assertRaises(subprocess.TimeoutExpired):
+                        with (
+                            mock.patch.object(
+                                sys.modules[__name__],
+                                "_communicate",
+                                side_effect=wait_ready_then_communicate,
+                            ),
+                            self.assertRaises(subprocess.TimeoutExpired),
+                        ):
                             _run(
                                 cmd,
                                 cwd=ROOT,
                                 capture_output=True,
                                 text=True,
-                                timeout=2.0,
+                                timeout=0.2,
                                 termination_grace=0.5,
                             )
-                        watcher.join(timeout=2.0)
-                        self.assertTrue(
-                            ready.is_set(), "separate-session compiler did not start before timeout"
-                        )
-                        assert compiler_pid is not None and compiler_start is not None
+                        if compiler_pid is None or compiler_start is None:
+                            self.fail("separate-session compiler did not start before timeout")
                         self._assert_pid_stopped(compiler_pid, compiler_start)
                     finally:
-                        watcher.join(timeout=1.0)
                         self._cleanup_straggler(compiler_pid, compiler_start)
 
     @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
