@@ -107,7 +107,10 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
         # release-by-client scan ignores client zero), so the record would
         # wait for a GPU-stop verdict instead of a client confirmation.
         put_fn = self.teardown_slice()
-        effective_pos = put_fn.find("u32 effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;")
+        # The effective identity is computed under nv_rs_kms_lock now: a later
+        # retirement of the removal-time record clears the field through the
+        # record's back-link under that lock.
+        effective_pos = put_fn.find("effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;")
         assign_pos = put_fn.find("ret->h_client = effective_client;")
         self.assertGreater(effective_pos, 0, "effective identity computation not found in teardown")
         self.assertGreater(assign_pos, effective_pos, "the retained record must store the effective identity")

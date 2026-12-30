@@ -2372,9 +2372,14 @@ static void list_splice_init(struct list_head *from, struct list_head *to) {
         INIT_LIST_HEAD(from);
     }
 }
-/* These close fixtures allocate no scanout memory. */
+static u32 retained_mem_released;
 static void kms_release_retained_mem_list(struct list_head *list, u32 gpu_id) {
-    assert(list_empty(list) && gpu_id != 0U);
+    struct nv_rs_kms_mem_entry *e, *tmp;
+    assert(gpu_id != 0U);
+    list_for_each_entry_safe(e, tmp, list, link) {
+        list_del_init(&e->link);
+        retained_mem_released++;
+    }
 }
 static void kms_detach_mem_list_gpu_locked(struct nv_rs_kms_device *dev) {
     (void)dev;
@@ -2985,6 +2990,7 @@ static inline void list_del(struct list_head *e) {{ list_del_init(e); }}
 
 struct nv_rs_kms_mem_entry {{ struct list_head link; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
+struct nv_rs_kms_device;
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
@@ -2992,6 +2998,7 @@ struct nv_rs_kms_retained_session {{
     u64 seq;
     u32 gpu_id;
     u32 h_client;
+    struct nv_rs_kms_device *remove_dev;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
@@ -3179,6 +3186,8 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->retained_mem_list);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
+    d->remove_retention = calloc(1, sizeof(*d->remove_retention));
+    assert(d->remove_retention != NULL);
     d->refcount = 1U;
     d->gpu_id = 0x10U;
     d->h_client = 0xc1d00000U;
@@ -3372,6 +3381,53 @@ int main(void) {{
     assert(d4c->unconfirmed_client_on_remove == 0U);
     mock_free_root_script_n = 0U;
     mock_free_root_script_i = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+
+    /* Case 4d (Minor, removal record retired by a later opener while holders survive):
+     * removal root FREE fails (0x56) and parks the record with the client in
+     * unconfirmed_client_on_remove.  A later opener's retirement confirms the client
+     * (0x57) and releases the record; the confirming retirement must clear the device's
+     * unconfirmed state through the record's back-link.  When the last holder finally
+     * closes after parking a memory entry on retained_mem_list, final close must
+     * release that entry instead of publishing a new retained record for the
+     * already-destroyed client (any further root FREE answers INVALID_OBJECT_HANDLE
+     * 0x33, so such a record would stay pinned until a firmware-stop verdict). */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    released_client = 0U;
+    retained_mem_released = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    mock_idle_ok = false;
+    mock_free_nvdisp_st = 0x1fU;
+    mock_free_root_fail_first = 0U;
+    mock_free_root_st = 0x56U;
+    struct nv_rs_kms_device *d4d = make_dev(bar0, &pb);
+    d4d->core_pb.os_handle = (void *)0xdead0005ULL;
+    d4d->heads[0].hw_active = true;
+    d4d->heads[0].hw_detach_pending = true;
+    d4d->heads[0].hw_dsc_enabled = true;
+    d4d->heads[0].hw_dpy_id = 0x2000U;
+    kms_teardown_display_hw_locked(d4d, false);
+    assert(d4d->unconfirmed_client_on_remove == 0xc1d00000U);
+    assert(!list_empty(&nv_rs_retained_session_list));
+    /* Another opener's retirement confirms the client and releases the record. */
+    mock_free_root_st = 0x57U;
+    kms_retire_retained_sessions(0x10U, true, 0U);
+    assert(list_empty(&nv_rs_retained_session_list));
+    assert(dma_free_calls == 1U);
+    assert(released_client == 0xc1d00000U);
+    assert(d4d->unconfirmed_client_on_remove == 0U);
+    /* A surviving holder's release parks its entry on the device's retained list. */
+    struct nv_rs_kms_mem_entry parkee;
+    INIT_LIST_HEAD(&parkee.link);
+    list_add_tail(&parkee.link, &d4d->retained_mem_list);
+    /* Final close: every further root FREE fails (the handle is already dead). */
+    mock_free_root_st = 0x33U;
+    kms_teardown_display_hw_locked(d4d, true);
+    assert(retained_mem_released == 1U);
+    assert(list_empty(&d4d->retained_mem_list));
+    assert(list_empty(&nv_rs_retained_session_list));
+    mock_free_root_st = 0U;
     memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
 
     return 0;
@@ -4220,6 +4276,7 @@ static bool mock_teardown_return = true;
 
 struct nv_rs_kms_mem_entry {{ struct list_head link; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
+struct nv_rs_kms_device;
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
@@ -4227,6 +4284,7 @@ struct nv_rs_kms_retained_session {{
     u64 seq;
     u32 gpu_id;
     u32 h_client;
+    struct nv_rs_kms_device *remove_dev;
     u32 unquiesced_sink_mask;
     u32 unquiesced_fec_mask;
     u32 unquiesced_fec_ready_mask;
