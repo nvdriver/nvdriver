@@ -2824,9 +2824,11 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
     } else {
         /* Post the stop request before waiting for runtime_lock: the starter holds
          * that lock while the signed GR start runs, so a timeout must still make the
-         * start refuse every later firmware step before it writes. */
-        nv_rs_pci_cancel_signed_gr(owner->pci);
+         * start refuse every later firmware step before it writes. The publication
+         * does not take p->access, which a worker can hold across a DMA drain, and
+         * the deadline starts before it so any wait here counts against the stop. */
         deadline = jiffies + msecs_to_jiffies(timeout_ms);
+        nv_rs_pci_publish_signed_gr_cancel(owner->pci);
         while (!mutex_trylock(&owner->runtime_lock)) {
             if (time_after_eq(jiffies, deadline)) {
                 dev_warn(nv_rs_pci_device(owner->pci),
@@ -2834,7 +2836,7 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                          timeout_ms);
                 return false;
             }
-            msleep(10);
+            msleep((deadline - jiffies) < 10UL ? (unsigned int)(deadline - jiffies) : 10U);
         }
     }
     stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, timeout_ms, wait_forever,
