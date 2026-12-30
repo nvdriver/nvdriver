@@ -158,6 +158,7 @@ pub mod gp107_clock_transition;
 pub mod gp107_clock_vfe;
 pub mod gp107_clock_vin;
 pub mod gp107_voltage;
+pub mod gp107_wpr;
 pub mod gp10x_boost3_governor;
 pub mod gp10x_lpwr;
 pub mod gp10x_mclk_p0;
