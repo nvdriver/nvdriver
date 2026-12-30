@@ -29,6 +29,7 @@ use nv_rs_core::gpu::{
     gp100_acr::{AcrFirmware, LoadRecords},
     gp100_gr_init::{self, Topology},
     gp100_inforom,
+    gp100_open_loop::{Error as ClockError, OpenLoop},
     gp100_secure_boot::{
         self as secure_boot,
         firmware::{boot_vector, PmuFirmware},
@@ -40,6 +41,8 @@ use nv_rs_core::gpu::{
     gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
+    registers::RegisterIo,
+    thermal_power::{die_temperature_celsius, DieSensor},
     vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
     wpr_blob::{self, Composed, Gp100Inputs, Placed},
 };
@@ -47,6 +50,7 @@ use nv_rs_core::le::idx;
 
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
+    fn nv_rs_gp100_gpc_ndiv() -> u32;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -68,6 +72,11 @@ unsafe extern "C" {
 
 /// What failed before the signed start wrote a register, a [`Prepare`] value, then the errno.
 const NOTE_PREPARE_STEP: u32 = 0x4c47_0301;
+/// The multiplier of the core clock after a move.
+const NOTE_CLOCK: u32 = 0x4c47_0390;
+/// The register and the word that ended the last move of a clock.
+const NOTE_CLOCK_REGISTER: u32 = 0x4c47_0391;
+const NOTE_CLOCK_WORD: u32 = 0x4c47_0392;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -654,7 +663,15 @@ pub(super) struct SignedGr {
     topology: Heap<Topology>,
     firmware: Firmware,
     unload_image: HeapBuf,
-    session: Heap<Session>,
+    held: Heap<Held>,
+}
+
+/// What [`retire`] has to undo. On the heap: with it in [`SignedGr`], a move of that one is a `memcpy`.
+#[derive(Default)]
+struct Held {
+    session: Session,
+    /// `None`: the clocks are as the VBIOS set them.
+    clocks: Option<OpenLoop>,
 }
 
 impl SignedGr {
@@ -880,7 +897,7 @@ pub(super) fn start(
         .ok_or_else(|| failed((Prepare::PmuFirmware, -22)))?;
     let no_memory = || failed((Prepare::PmuFirmware, -12));
     let mut transport = on_heap::<Transport>().ok_or_else(no_memory)?;
-    let mut session = on_heap::<Session>().ok_or_else(no_memory)?;
+    let mut held = on_heap::<Held>().ok_or_else(no_memory)?;
     // SAFETY: `Topology` holds only integers, for which all zeros is a value.
     let mut topology = unsafe { Heap::<Topology>::zeroed() }.ok_or_else(no_memory)?;
     let pmu = PmuFirmware {
@@ -899,7 +916,7 @@ pub(super) fn start(
             firmware: &unload,
         },
     };
-    let mut started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
+    let mut started = secure_boot::start(guard, &mut held.get().session, layout, &images, pmu, |guard| {
         *topology.get() = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
         Ok(())
     });
@@ -914,15 +931,95 @@ pub(super) fn start(
         }
     }
     let unload = images.unload;
-    let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
+    let sizes = started.map_err(|error| start_failed(guard, &mut held.get().session, unload, error))?;
+    // SAFETY: reads a module parameter.
+    held.get().clocks = raise_clocks(pci, guard, unsafe { nv_rs_gp100_gpc_ndiv() });
     Ok(SignedGr {
         ctx_size: sizes.main,
         sizes,
         topology,
         firmware,
         unload_image: buffers.unload,
-        session,
+        held,
     })
+}
+
+/// The temperature of the chip, in whole degrees.
+fn celsius(io: &mut impl RegisterIo) -> Option<i32> {
+    die_temperature_celsius(Some(DieSensor::Indexed), |register| {
+        io.read32(register).unwrap_or(u32::MAX)
+    })
+}
+
+/// Moves the core clock from the 405 MHz of the VBIOS to multiplier `wanted` (stock divergence
+/// SD-GP100CLK). Without that the card works too, so an error only gets a line in the log.
+#[inline(never)]
+fn raise_clocks<H: Host>(pci: *mut c_void, host: &mut H, wanted: u32) -> Option<OpenLoop> {
+    if wanted == 0 {
+        return None;
+    }
+    let wanted = u16::try_from(wanted).unwrap_or(u16::MAX);
+    match OpenLoop::find(host, wanted) {
+        Ok(clocks) => {
+            let mut clocks = Some(clocks);
+            settle_clocks(pci, host, &mut clocks);
+            clocks
+        }
+        Err(error) => {
+            clock_error(pci, host, error);
+            None
+        }
+    }
+}
+
+/// Follows the temperature. After an error the clocks go back to those of the VBIOS and stay there.
+#[inline(never)]
+fn settle_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Option<OpenLoop>) {
+    let Some(clocks) = slot else { return };
+    let before = clocks.ndiv();
+    let degrees = celsius(host);
+    match clocks.settle(host, degrees, H::delay_us) {
+        Ok(()) if clocks.ndiv() == before => {}
+        Ok(()) => {
+            host.note(NOTE_CLOCK, u32::from(clocks.ndiv()));
+            let what = if clocks.ndiv() > before {
+                c"gp100_clock: raised at the voltage of the VBIOS, the core clock in steps of 12.656 MHz"
+            } else {
+                c"gp100_clock: lowered, the chip is hot or its temperature does not read, the core clock in steps of 12.656 MHz"
+            };
+            log(pci, what, i32::from(clocks.ndiv()));
+        }
+        Err(error) => {
+            clock_error(pci, host, error);
+            lower_clocks(pci, host, slot);
+        }
+    }
+}
+
+/// Puts the clocks back as the VBIOS set them.
+#[inline(never)]
+fn lower_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Option<OpenLoop>) {
+    if let Some(mut clocks) = slot.take() {
+        if let Err(error) = clocks.stop(host, H::delay_us) {
+            clock_error(pci, host, error);
+        }
+    }
+}
+
+#[inline(never)]
+fn clock_error<H: Host>(pci: *mut c_void, host: &mut H, error: ClockError) {
+    let (what, register, word) = match error {
+        ClockError::Register(_) => (c"gp100_clock: the registers do not answer", 0, 0),
+        ClockError::Chip(word) => (c"gp100_clock: not a GP100, no clock is changed", 0, word),
+        ClockError::Request(register, word) => (
+            c"gp100_clock: a clock is not as expected, see bringup notes 4c470391 and 4c470392",
+            register,
+            word,
+        ),
+    };
+    host.note(NOTE_CLOCK_REGISTER, register);
+    host.note(NOTE_CLOCK_WORD, word);
+    log(pci, what, -5);
 }
 
 /// Logs why the library's start failed. It has undone by then what it could.
@@ -974,7 +1071,7 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
         // Only for a card that is marked as removed, and a removal waits for this worker first.
         return;
     };
-    let session = gr.session.get();
+    let Held { session, clocks } = gr.held.get();
     let again = session.pmu_runs() && (session.distrusted() || session.unreadable());
     let result = secure_boot::check_in_use(&mut guard, session);
     let pci = guard.pci_token();
@@ -983,6 +1080,11 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
     }
     if result.is_err() && !again {
         refuse_if_stopped(pci, session);
+    }
+    if session.distrusted() || session.unreadable() {
+        lower_clocks(pci, &mut guard, clocks);
+    } else {
+        settle_clocks(pci, &mut guard, clocks);
     }
 }
 
@@ -1012,10 +1114,11 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
     let SignedGr {
         firmware,
         unload_image,
-        mut session,
+        mut held,
         ..
     } = gr;
-    let session = session.get();
+    let Held { session, clocks } = held.get();
+    lower_clocks(pci, guard, clocks);
     // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
     let unload = firmware.unload_acr().ok();
     if unload.is_none() {
