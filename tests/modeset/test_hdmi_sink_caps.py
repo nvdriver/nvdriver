@@ -435,7 +435,10 @@ int main(void)
     /* Validate modes against the HDMI 2.0 sink:
      * - 4K60 8bpc (594 MHz) passes.
      * - 4K60 10bpc (AR30 -> 742.5 MHz > 600 MHz, no FRL) downgrades cleanly to 8bpc!
-     * - 4K120 8bpc (1188 MHz) fails. */
+     * - 4K120 8bpc (1188 MHz) fails.
+     * - Stock 580.178.04 hdmiTmds10BpcMaxPClkMHz = 324 MHz on Ampere+ (C6..CC), 0 on C5/C3:
+     *   324 MHz AR30 stays 10bpc on Ampere+, 325 MHz AR30 downgrades to 8bpc on C6..CC,
+     *   Turing (C57D) / Volta (C37D) keep 10bpc at 325/400 MHz, and FRL (>600 MHz) stays 10bpc. */
     out_10bpc = true;
     assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
                                           &m_4k60, 0x34325241U /* AR24 */, &out_10bpc) == 0);
@@ -446,6 +449,80 @@ int main(void)
     assert(!out_10bpc); /* downgraded from 10bpc to 8bpc */
     assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
                                           &m_4k120, 0x34325241U, &out_10bpc) == -EINVAL);
+    {
+        static const u32 ampere_plus_cores[] = {
+            0xc67dU, 0xc77dU, 0xc97dU, 0xca7dU, 0xcb7dU, 0xcc7dU
+        };
+        static const u32 pre_ampere_cores[] = { 0xc37dU, 0xc57dU };
+        struct nv_rs_kms_mode_timings m_324 = { .pixel_clock_khz = 324000U, .hdisplay = 2560U, .vdisplay = 1440U };
+        struct nv_rs_kms_mode_timings m_325 = { .pixel_clock_khz = 325000U, .hdisplay = 2560U, .vdisplay = 1440U };
+        struct nv_rs_kms_mode_timings m_400 = { .pixel_clock_khz = 400000U, .hdisplay = 3440U, .vdisplay = 1440U };
+        u32 saved_class = dev.caps.core_channel_class;
+        size_t i;
+
+        for (i = 0; i < sizeof(ampere_plus_cores) / sizeof(ampere_plus_cores[0]); i++) {
+            u32 cls = ampere_plus_cores[i];
+            assert(kms_hdmi_tmds_10bpc_max_pclk_hz(cls) == 324000000ULL);
+            assert(kms_hdmi_tmds_10bpc_allowed(cls, 324000000ULL, 405000000ULL));
+            assert(!kms_hdmi_tmds_10bpc_allowed(cls, 324001000ULL, 405001250ULL));
+            assert(!kms_hdmi_tmds_10bpc_allowed(cls, 325000000ULL, 406250000ULL));
+            assert(!kms_hdmi_tmds_10bpc_allowed(cls, 480000000ULL, 600000000ULL));
+            assert(kms_hdmi_tmds_10bpc_allowed(cls, 481000000ULL, 601250000ULL)); /* FRL */
+
+            dev.caps.core_channel_class = cls;
+            out_10bpc = false;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_324, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(out_10bpc);
+            out_10bpc = true;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(!out_10bpc); /* >324 MHz TMDS 10bpc downgrades to 8bpc */
+            out_10bpc = true;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_325, 0x34325241U /* AR24 */, &out_10bpc) == 0);
+            assert(!out_10bpc); /* 8bpc untouched */
+        }
+        for (i = 0; i < sizeof(pre_ampere_cores) / sizeof(pre_ampere_cores[0]); i++) {
+            u32 cls = pre_ampere_cores[i];
+            assert(kms_hdmi_tmds_10bpc_max_pclk_hz(cls) == 0ULL);
+            assert(kms_hdmi_tmds_10bpc_allowed(cls, 400000000ULL, 500000000ULL));
+
+            dev.caps.core_channel_class = cls;
+            out_10bpc = false;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(out_10bpc);
+            out_10bpc = false;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_400, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(out_10bpc);
+        }
+        /* Unprobed sink on Ampere+ still enforces the 324 MHz GPU core limit for 10bpc TMDS. */
+        dev.caps.core_channel_class = 0xc67dU;
+        out_10bpc = true;
+        assert(kms_validate_output_bpc_locked(&dev, 0x4000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                              &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+        assert(!out_10bpc);
+        /* HDMI 2.1 FRL sink: 4K60 10bpc (594 MHz -> 742.5 MHz FRL > 600 MHz) stays 10bpc,
+         * while 325 MHz 10bpc (406.25 MHz <= 600 MHz TMDS) still downgrades to 8bpc. */
+        write_cta_hf_vsdb(mock_edid + 128, 1U, 120U, 0x80U, 0x50U, true, 0x80U);
+        u32 gen_frl = kms_dp_sink_begin_obs(&dev, 0x2000U);
+        kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen_frl);
+        out_10bpc = false;
+        assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                              &m_4k60, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+        assert(out_10bpc);
+        out_10bpc = true;
+        assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                              &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+        assert(!out_10bpc);
+        /* Restore HDMI 2.0 600 MHz EDID for subsequent tests. */
+        write_cta_hf_vsdb(mock_edid + 128, 1U, 120U, 0x80U, 0x00U, false, 0U);
+        u32 gen_restore = kms_dp_sink_begin_obs(&dev, 0x2000U);
+        kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen_restore);
+        dev.caps.core_channel_class = saved_class;
+    }
 
     /* kms_enable_hdmi_gsp(..., true, tmds_hz, &aux_held) revalidates against the current
      * sink snapshot, sends SET_HDMI_SINK_CAPS before SET_HDMI_ENABLE, and keeps AUX held until
