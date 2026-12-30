@@ -55,12 +55,14 @@ def termination_as_exit():
 
 @contextmanager
 def _defer_cancellation(signals=(signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
-    """Record the first cancellation without changing inherited signal masks."""
+    """Record the first arrival of each signal without changing signal masks."""
     pending = []
+    seen = set()
     handlers = {}
 
     def record(signum, frame):
-        if not pending:
+        if signum not in seen:
+            seen.add(signum)
             pending.append((handlers[signum], signum, frame))
 
     try:
@@ -259,9 +261,10 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                         with _defer_cancellation() as pending:
                             proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
                     finally:
-                        if pending:
-                            handler, pending_signum, frame = pending[0]
+                        for handler, pending_signum, frame in pending:
                             handler(pending_signum, frame)
+                            if disarm() is not None:
+                                break
                     arm(on_terminate=defer_sigint)
                     stdout, stderr = _communicate(proc, input, timeout)
                     succeeded = True
@@ -298,14 +301,15 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                             with suppress(OSError):
                                 stream.close()
                 if signum is None and cleanup_pending:
-                    handler, pending_signum, frame = cleanup_pending[0]
-                    try:
-                        handler(pending_signum, frame)
-                    except BaseException:
-                        suppress_sigint_resend(True)
-                        raise
-                    if disarm() is not None:
-                        suppress_sigint_resend(True)
+                    for handler, pending_signum, frame in cleanup_pending:
+                        try:
+                            handler(pending_signum, frame)
+                        except BaseException:
+                            suppress_sigint_resend(True)
+                            raise
+                        if disarm() is not None:
+                            suppress_sigint_resend(True)
+                            break
 
     result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     if check:

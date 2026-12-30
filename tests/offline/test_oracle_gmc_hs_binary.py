@@ -79,6 +79,37 @@ descendant.wait(timeout=6)
             oracle._run_bounded(["missing-gcc"], timeout=3)
         self.assertEqual(raised.exception.code, 128 + signal.SIGTERM)
 
+    def test_returning_sigterm_before_sigint_during_startup_replays_sigint(self):
+        from _process_group import run_process_group
+
+        term_calls = []
+        proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
+        proc.poll.return_value = None
+
+        def spawn_with_term_then_int(*_args, **_kwargs):
+            signal.raise_signal(signal.SIGTERM)
+            signal.raise_signal(signal.SIGINT)
+            return proc
+
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, lambda sig, _frame: term_calls.append(sig))
+        try:
+            with (
+                patch.object(subprocess, "Popen", side_effect=spawn_with_term_then_int),
+                patch.object(os, "waitid", create=True),
+                patch.object(os, "killpg") as kill,
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run_process_group(["gcc"], timeout=120)
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        self.assertEqual(term_calls, [signal.SIGTERM])
+        self.assertEqual(kill.call_args_list, [call(1234, signal.SIGKILL)])
+        proc.wait.assert_called_once_with(timeout=1)
+
     def test_interruption_kills_group_before_propagating(self):
         self.assert_cleanup(KeyboardInterrupt())
 
