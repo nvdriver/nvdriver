@@ -1149,9 +1149,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             // _nv000117rm calls the NVLink CE HAL on the first GPU only for
             // queries of up to two GPUs. A larger group has no pairwise hints.
             let ce_mask = if gpu_count == 2 {
-                system
-                    .nvlink_optimal_ce_mask(get(params, 0), get(params, 4))
-                    .unwrap_or(0x30)
+                optimal_nvlink_ce_mask(system, get(params, 0), get(params, 4))
             } else {
                 0
             };
@@ -1590,10 +1588,30 @@ pub fn nvd_timestamp(params: &mut [u8], mut cpu_clock: impl FnMut(u8) -> Option<
     }
 }
 
+fn optimal_nvlink_ce_mask(system: &dyn SystemView, local: u32, remote: u32) -> u32 {
+    system
+        .nvlink_optimal_ce_mask(local, remote)
+        .unwrap_or_else(|| {
+            if system.nvlink_link_mask(local, remote).count_ones() >= 6 {
+                0x10
+            } else {
+                0x30
+            }
+        })
+}
+
+fn put_p2p_matrix_cell(params: &mut [u8], row: usize, col: usize, caps: u32, a2b: u32, b2a: u32) {
+    let offset = 4 * (row * 8 + col);
+    for (base, value) in [(72, caps), (328, a2b), (584, a2b), (840, b2a), (1096, b2a)] {
+        put(params, base + offset, value);
+    }
+}
+
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
-/// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100), and 0 on a
+/// Five `u32[8][8]` arrays hold `p2pCaps` (+72), `a2bOptimalReadCes` (+328),
+/// `a2bOptimalWriteCes` (+584), `b2aOptimalReadCes` (+840), and `b2aOptimalWriteCes` (+1096).
+/// Self-entries report loopback caps (`0x67` on GV100), and 0 on a
 /// chip without the P2P mailbox: there stock's KernelBif turns P2P reads and writes off
 /// (`_nv005789rm`), and `_nv049874rm` then gives no caps.
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
@@ -1623,50 +1641,39 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
         }
     }
     crate::le::idx::zero(&mut params[72..1352]);
-    let effective_b = if count_b == 0 { count_a } else { count_b };
+    let symmetric = count_b == 0;
     for a in 0..count_a {
         let id_a = get(params, 8 + 4 * a);
-        for b in 0..effective_b {
-            let id_b = if count_b == 0 {
-                get(params, 8 + 4 * b)
-            } else {
-                get(params, 40 + 4 * b)
-            };
-            let idx = a * 8 + b;
-            if id_a == id_b {
+        for b in 0..if symmetric { a + 1 } else { count_b } {
+            let id_b = get(params, (if symmetric { 8 } else { 40 }) + 4 * b);
+            let (caps, a2b, b2a) = if id_a == id_b {
                 let loopback = if system.lacks_p2p_mailbox(id_a) {
                     0
                 } else {
                     0x67
                 };
-                put(params, 72 + 4 * idx, loopback);
-            } else {
-                let nvl_mask = if system.has_reciprocal_nvlink(id_a, id_b) {
-                    system.nvlink_link_mask(id_a, id_b)
+                (loopback, 0, 0)
+            } else if system.has_reciprocal_nvlink(id_a, id_b)
+                && system.nvlink_link_mask(id_a, id_b) != 0
+            {
+                (
+                    0x1b, // READ | WRITE | NVLINK | ATOMICS
+                    optimal_nvlink_ce_mask(system, id_a, id_b),
+                    optimal_nvlink_ce_mask(system, id_b, id_a),
+                )
+            } else if system.pcie_p2p_allowed(id_a, id_b) {
+                let atomics = if system.force_p2p() & FORCE_P2P_ATOMICS_BIT != 0 {
+                    P2P_CAPS_ATOMICS_SUPPORTED
                 } else {
                     0
                 };
-                if nvl_mask != 0 {
-                    // Active GV100 NVLink 2.0 peer: READ | WRITE | NVLINK | ATOMICS (0x1b).
-                    let ce_mask = system.nvlink_optimal_ce_mask(id_a, id_b).unwrap_or(
-                        if nvl_mask.count_ones() >= 6 {
-                            0x10
-                        } else {
-                            0x30
-                        },
-                    );
-                    put(params, 72 + 4 * idx, 0x1b);
-                    put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
-                    put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else if system.pcie_p2p_allowed(id_a, id_b) {
-                    let peer_caps = 0x47
-                        | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
-                            P2P_CAPS_ATOMICS_SUPPORTED
-                        } else {
-                            0
-                        };
-                    put(params, 72 + 4 * idx, peer_caps);
-                }
+                (0x47 | atomics, 0, 0)
+            } else {
+                continue;
+            };
+            put_p2p_matrix_cell(params, a, b, caps, a2b, b2a);
+            if symmetric && a != b {
+                put_p2p_matrix_cell(params, b, a, caps, b2a, a2b);
             }
         }
     }

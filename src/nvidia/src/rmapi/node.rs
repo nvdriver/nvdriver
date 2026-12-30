@@ -7682,11 +7682,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         values: &[u32; ATTACH_REGISTERS.len()],
         raw_ecc_ctl: u32,
     ) -> Result<(), i32> {
-        let facts = self
-            .gpus
-            .gpu_id_of_minor(minor)
-            .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
-            .ok_or(system::ENOENT)?;
+        let gpu_id = self.gpus.gpu_id_of_minor(minor).ok_or(system::ENOENT)?;
+        let facts = self.gpus.facts_mut(gpu_id).ok_or(system::ENOENT)?;
         // A failed read gives no value: what an earlier read gave stays, and the next open reads again.
         let failed = crate::gpu::bar0_poll::is_pri_fault_word;
         // What the adapter was told to read, before the facts change.
@@ -7774,14 +7771,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let ce_read = CeMapping::words_read(arch, &words);
         let ce_better = complete(facts, 2, 2 + kernel_ce::REGISTERS.len())
             || (ce_read & facts.ce_words == facts.ce_words && ce_read != facts.ce_words);
-        match mapping {
+        let publish_mapping = match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
-            _ if facts.ce == CeState::Invalidated => {}
-            _ if !ce_better && matches!(facts.ce, CeState::Loaded(_)) => {}
-            Some(mapping) => facts.publish_ce(mapping, &words),
-            None if facts.ce == CeState::NotLoaded => facts.ce = CeState::Unknown, // `gpu_open` did this before
-            None => {}
-        }
+            _ if facts.ce == CeState::Invalidated => None,
+            _ if !ce_better && matches!(facts.ce, CeState::Loaded(_)) => None,
+            None if facts.ce == CeState::NotLoaded => {
+                facts.ce = CeState::Unknown; // `gpu_open` did this before
+                None
+            }
+            mapping => mapping,
+        };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
         // (`DieSensor`). No reading is unknown (0), and does not replace an earlier one.
@@ -7811,6 +7810,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         facts.gpu_initialized = true;
+        if let Some(mapping) = publish_mapping {
+            self.gpus.publish_ce_map(gpu_id, mapping, &words);
+        }
         Ok(())
     }
 

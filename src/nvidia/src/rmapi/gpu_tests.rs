@@ -3537,6 +3537,23 @@ fn gv100_p2p_caps_share_the_live_peer_ce_assignment() {
             assert_eq!(pair(ids[0], peer), (mask, mask), "topology {record}");
         }
 
+        let mut rectangular = [0; 1352];
+        put_u32(&mut rectangular, 0, 1);
+        put_u32(&mut rectangular, 4, (count - 1) as u32);
+        put_u32(&mut rectangular, 8, ids[0]);
+        for (column, &peer) in ids[1..].iter().enumerate() {
+            put_u32(&mut rectangular, 40 + 4 * column, peer);
+        }
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut rectangular), status::OK);
+        for (column, &peer) in ids[1..].iter().enumerate() {
+            let offset = 4 * column;
+            let forward = 0x10 << (count - 2 - column);
+            for (base, mask) in [(328, forward), (584, forward), (840, 0x10), (1096, 0x10)] {
+                assert_eq!(word(&rectangular, base + offset), mask, "topology {record}");
+            }
+            assert_eq!(pair(peer, ids[0]), (0x10, 0x10));
+        }
+
         let mut matrix = [0; 1352];
         put_u32(&mut matrix, 0, count as u32);
         for (index, &id) in ids.iter().enumerate() {
@@ -3549,6 +3566,13 @@ fn gv100_p2p_caps_share_the_live_peer_ce_assignment() {
             assert_eq!(word(&matrix, 72 + offset), 0x1b);
             assert_eq!(word(&matrix, 328 + offset), mask);
             assert_eq!(word(&matrix, 584 + offset), mask);
+            assert_eq!(word(&matrix, 840 + offset), 0x10);
+            assert_eq!(word(&matrix, 1096 + offset), 0x10);
+            let transpose = offset * 8;
+            assert_eq!(word(&matrix, 328 + transpose), 0x10);
+            assert_eq!(word(&matrix, 584 + transpose), 0x10);
+            assert_eq!(word(&matrix, 840 + transpose), mask);
+            assert_eq!(word(&matrix, 1096 + transpose), mask);
             assert_eq!(pair(ids[0], peer), (mask, mask));
         }
     }

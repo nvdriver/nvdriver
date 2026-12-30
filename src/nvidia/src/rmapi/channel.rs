@@ -6356,6 +6356,13 @@ impl<A: RmAlloc> Table<A> {
         self.live_instance_tsg(gpu, instance_address).is_some()
     }
 
+    /// Whether a client still owns a FIFO channel that can submit work on this GPU.
+    pub fn has_live_user_channel(&self, gpu: u32) -> bool {
+        self.channels.iter().flatten().any(|ch| {
+            ch.gpu == gpu && ch.client != 0 && !ch.retire_pending && ch.enabled && ch.disables == 0
+        })
+    }
+
     /// Visits one enabled live channel per uncovered group on `gpu`, marking it with `Some(xid)`.
     pub fn each_running_group(&mut self, gpu: u32, xid: u32, visit: &mut dyn FnMut(u64) -> bool) {
         let live = |c: &Channel| Self::is_live_rc_channel(c, gpu, c.instance.address);

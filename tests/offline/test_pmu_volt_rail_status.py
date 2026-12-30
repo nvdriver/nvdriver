@@ -162,6 +162,7 @@ def extract_tick(source: str) -> str:
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
         "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, FIXED_UV.get(), 0, *ina3221_loc);\n"
         "let nvlink_ready = NVLINK_READY.get();\n"
+        "let gpu_id = nv_rs_pci_gpu_id(io.registers.pci_token());\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 

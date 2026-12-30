@@ -3325,12 +3325,15 @@ fn run_runtime_engines(
                                 let mut on_tick = |regs: &mut LockedGpuRegisters, tick_aux: &mut TickAux| {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
-                                    // Stock divergence SD-1087: poll the GV100 PMU's raw
-                                    // GR/CE and FB busy counts during NVLink-capable P8.
+                                    // Stock divergence SD-1087: poll raw GR/CE and FB busy counts
+                                    // in P8 when channels or peer sessions can submit work.
                                     let idle_poll = tick_aux.idle_poll_deadline_ns != 0;
-                                    let hw_active = idle_poll && tick_aux.idle_wake_watch.activity(regs);
+                                    let hw_active = idle_poll
+                                        && !tick_aux.wake_pending
+                                        && crate::rmapi_node::gpu_idle_poll_demand(gpu_id)
+                                        && tick_aux.idle_wake_watch.activity(regs);
                                     let early = idle_poll && tick_start_ns < tick_aux.idle_poll_deadline_ns;
-                                    if early && (!hw_active || tick_aux.wake_pending) {
+                                    if early && !hw_active {
                                         return;
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
@@ -5198,16 +5201,6 @@ fn run_runtime_engines(
                                     // Over the limit: the next tick comes after 50 ms (stock
                                     // divergence SD-186).
                                     let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick();
-                                    let poll_idle_next = nvlink_ready
-                                        && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::LowPower;
-                                    if tick_aux.tick_pace.set_fast(fast) || idle_poll != poll_idle_next {
-                                        // SAFETY: `regs` retains the live PCI handle, and this is the
-                                        // runtime worker.
-                                        unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next) };
-                                    }
-                                    if !poll_idle_next || !idle_poll {
-                                        tick_aux.idle_wake_watch = pmu_pmgr::IdleWakeWatch::default();
-                                    }
                                     runtime_hwmon_die_temperature(regs, this_gpu_id);
                                     #[cfg(not(nv_rs_edu_guest))]
                                     clear_pmu_volt_if_transport_failed(
@@ -5266,7 +5259,19 @@ fn run_runtime_engines(
                                     }
                                     #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, None);
+                                    let poll_idle_next = nvlink_ready
+                                        && !tick_aux.wake_pending
+                                        && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::LowPower
+                                        && crate::rmapi_node::gpu_idle_poll_demand(this_gpu_id);
+                                    if tick_aux.tick_pace.set_fast(fast) || idle_poll != poll_idle_next {
+                                        // SAFETY: `regs` retains the live PCI handle, and this is the
+                                        // runtime worker.
+                                        unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast, poll_idle_next) };
+                                    }
                                     tick_aux.idle_poll_deadline_ns = if poll_idle_next {
+                                        // Board-management RPCs can move FB_BUSY and the 1 Hz
+                                        // sampler resets the counters. Start after both.
+                                        tick_aux.idle_wake_watch.rebaseline(regs);
                                         crate::clock::LinuxClock.monotonic_ns()
                                             .saturating_add(u64::from(tick_aux.tick_pace.interval_us()) * 1_000)
                                     } else {

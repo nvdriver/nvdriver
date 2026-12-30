@@ -9,9 +9,9 @@ use crate::rmapi::client::{
     AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
 };
 use crate::rmapi::clock_log::ClockLog;
-use crate::rmapi::gpu::{GpuFacts, SystemProps};
+use crate::rmapi::gpu::{CeState, GpuFacts, SystemProps};
 use crate::rmapi::power_log::PowerLog;
-use crate::rmapi::providers::kernel_ce::LCE_COUNT;
+use crate::rmapi::providers::kernel_ce::{CeMapping, LCE_COUNT, REGISTERS};
 use crate::rmapi::server::Caller;
 use crate::rmapi::status;
 use crate::rmapi::util_log::UtilLog;
@@ -185,6 +185,7 @@ impl GpuTable {
             .iter()
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .ok_or(ENOENT)?;
+        self.clear_nvlink_ce_reservations_of(gpu_id);
         self.gpus[slot] = None;
         let mut i = 0usize;
         while i < 64 {
@@ -618,30 +619,61 @@ impl GpuTable {
     /// (active or parked) still needs a refresh.
     pub fn refresh_invalidated_ce(
         &mut self,
-        mut read_words: impl FnMut(u32) -> Option<[u32; 11]>,
+        mut read_words: impl FnMut(u32) -> Option<[u32; REGISTERS.len()]>,
     ) -> bool {
         let mut any_remaining = false;
-        for gpu in self.gpus.iter_mut().flatten() {
-            let gpu_id = gpu.card.gpu_id;
-            let Some(facts) = gpu.facts.as_mut() else {
+        for slot in 0..MAX_GPUS {
+            let Some(gpu) = self.gpus[slot].as_ref() else {
                 continue;
             };
-            if !facts.ce_needs_refresh() {
+            let gpu_id = gpu.card.gpu_id;
+            if !gpu.facts.as_ref().is_some_and(GpuFacts::ce_needs_refresh) {
                 continue;
             }
-            if let Some((mapping, words)) = read_words(gpu_id).and_then(|words| {
-                super::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                    facts.arch(),
-                    &words,
-                )
-                .map(|mapping| (mapping, words))
-            }) {
-                facts.publish_ce(mapping, &words);
-            } else {
-                any_remaining = true;
-            }
+            any_remaining |= !self.try_refresh_ce_map(gpu_id, read_words(gpu_id).as_ref());
         }
         any_remaining
+    }
+    /// Publishes a snapshot read from a live CE register window if it is usable.
+    pub fn try_refresh_ce_map(
+        &mut self,
+        gpu_id: u32,
+        words: Option<&[u32; REGISTERS.len()]>,
+    ) -> bool {
+        let Some((facts, words)) = self.facts(gpu_id).zip(words) else {
+            return false;
+        };
+        let Some(mapping) = CeMapping::from_registers_for_arch(facts.arch(), words) else {
+            return false;
+        };
+        self.publish_ce_map(gpu_id, mapping, words);
+        true
+    }
+    pub(super) fn publish_ce_map(
+        &mut self,
+        gpu_id: u32,
+        mapping: CeMapping,
+        words: &[u32; REGISTERS.len()],
+    ) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id)
+            && let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut())
+        {
+            let changed = facts.is_gv100()
+                && match &facts.ce {
+                    CeState::Loaded(old) => old
+                        .pce2lce
+                        .iter()
+                        .chain(&old.grce)
+                        .zip(mapping.pce2lce.iter().chain(&mapping.grce))
+                        .any(|(before, after)| before != after),
+                    _ => true,
+                };
+            facts.publish_ce(mapping, words);
+            // Stock _nv039743rm clears assigned NVLink peers when the mapping changes.
+            if changed {
+                self.clear_nvlink_ce_peers(slot);
+            }
+        }
     }
     /// Marks a single registered GPU's CE mapping as `Invalidated` so the next refresh
     /// reconciles its published mapping from live BAR0 CE registers.
@@ -649,13 +681,23 @@ impl GpuTable {
         if let Some(slot) = self.slot_of_gpu(gpu_id)
             && let Some(facts) = self.gpus[slot].as_mut().and_then(|gpu| gpu.facts.as_mut())
         {
-            facts.ce = super::gpu::CeState::Invalidated;
+            facts.ce = CeState::Invalidated;
             self.clear_nvlink_ce_peers(slot);
         }
     }
     fn clear_nvlink_ce_peers(&mut self, slot: usize) {
         for peer in &mut self.nvlink_ce_peers[slot] {
             *peer.get_mut() = INVALID_ID;
+        }
+    }
+    fn clear_nvlink_ce_reservations_of(&mut self, gpu_id: u32) {
+        let own = self.slot_of_gpu(gpu_id);
+        for (slot, peers) in self.nvlink_ce_peers.iter_mut().enumerate() {
+            for peer in peers {
+                if own == Some(slot) || *peer.get_mut() == gpu_id {
+                    *peer.get_mut() = INVALID_ID;
+                }
+            }
         }
     }
     /// At a runtime start of `gpu_id` without NVLink training: a GV100's published CE map
@@ -667,11 +709,12 @@ impl GpuTable {
     /// board map, and a map not loaded yet is left to the attach read.
     /// Returns whether the GPU's CE map now needs that refresh.
     pub fn invalidate_gv100_ce_from_earlier_runtime(&mut self, gpu_id: u32) -> bool {
-        let Some(facts) = self.facts_mut(gpu_id) else {
+        let Some(facts) = self.facts(gpu_id) else {
             return false;
         };
-        if facts.arch()[0] == 0x140 && matches!(facts.ce, super::gpu::CeState::Loaded(_)) {
-            facts.ce = super::gpu::CeState::Invalidated;
+        if facts.is_gv100() && matches!(facts.ce, CeState::Loaded(_)) {
+            self.invalidate_ce_for_gpu(gpu_id);
+            return true;
         }
         facts.ce_needs_refresh()
     }
@@ -685,16 +728,9 @@ impl GpuTable {
     /// a CE map without NVLink, so its mask goes. The other GPUs keep theirs, because their CE map
     /// stays as it was programmed, as on stock. A GP100 keeps the mask it read at its first open.
     pub fn drop_nvlinks_of(&mut self, gpu_id: u32) {
-        for (gpu, ce_peers) in self.gpus.iter_mut().zip(&mut self.nvlink_ce_peers) {
-            let Some(gpu) = gpu else {
-                continue;
-            };
+        self.clear_nvlink_ce_reservations_of(gpu_id);
+        for gpu in self.gpus.iter_mut().flatten() {
             let own = gpu.card.gpu_id == gpu_id;
-            for peer in ce_peers {
-                if own || *peer.get_mut() == gpu_id {
-                    *peer.get_mut() = INVALID_ID;
-                }
-            }
             let Some(facts) = gpu.facts.as_mut() else {
                 continue;
             };
@@ -1463,6 +1499,56 @@ mod tests {
                 assert_eq!(flags(brand, in_use), other, "brand {brand}");
             }
         }
+    }
+
+    #[test]
+    fn gv100_ce_reservations_follow_mapping_changes_and_removal() {
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0600;
+        const C: u32 = 0x0700;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [4, 6, 7].into_iter().enumerate() {
+            table
+                .add(Gpu {
+                    card: card(bus, minor as u32),
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1)),
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        let reserved = |table: &GpuTable, slot: usize, lce: usize| {
+            table.nvlink_ce_peers[slot][lce].load(Ordering::Relaxed)
+        };
+        let mut words = [0; REGISTERS.len()];
+        words[0] = 4;
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+        table.nvlink_ce_peers[0][0].store(B, Ordering::Relaxed);
+        table.nvlink_ce_peers[1][0].store(A, Ordering::Relaxed);
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+        assert_eq!(reserved(&table, 0, 0), B);
+
+        words[1] = 4; // Add another PCE to an LCE that still exists.
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+        assert_eq!(reserved(&table, 0, 0), INVALID_ID);
+        assert_eq!(reserved(&table, 1, 0), A);
+
+        table.nvlink_ce_peers[0][0].store(B, Ordering::Relaxed);
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(A));
+        assert_eq!(reserved(&table, 0, 0), INVALID_ID);
+        assert!(table.try_refresh_ce_map(A, Some(&words)));
+
+        table.nvlink_ce_peers[0][0].store(B, Ordering::Relaxed);
+        table.nvlink_ce_peers[1][1].store(C, Ordering::Relaxed);
+        table.nvlink_ce_peers[2][0].store(A, Ordering::Relaxed);
+        table.nvlink_ce_peers[2][1].store(B, Ordering::Relaxed);
+        table.remove(B).unwrap();
+        for (slot, lce) in [(0, 0), (1, 0), (1, 1), (2, 1)] {
+            assert_eq!(reserved(&table, slot, lce), INVALID_ID);
+        }
+        assert_eq!(reserved(&table, 2, 0), A);
     }
 
     #[test]

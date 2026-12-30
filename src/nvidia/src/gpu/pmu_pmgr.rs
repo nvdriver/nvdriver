@@ -738,24 +738,26 @@ fn read_busy_count<R: RegisterIo>(regs: &mut R, counter: u32) -> Option<u32> {
 }
 
 /// Detects local GR/CE activity and incoming NVLink memory traffic in P8.
-/// Raw changes capture even transfers that finish between polls.
+/// Counter advances capture even transfers that finish between polls.
+#[derive(Default)]
 pub struct IdleWakeWatch([Option<u32>; 2]);
 
-impl Default for IdleWakeWatch {
-    fn default() -> Self {
-        Self([Some(0); 2])
-    }
-}
-
 impl IdleWakeWatch {
+    fn sample<R: RegisterIo>(&mut self, regs: &mut R) -> [Option<u32>; 2] {
+        let counts = [read_busy_count(regs, 1), read_busy_count(regs, 2)];
+        core::mem::replace(&mut self.0, counts)
+    }
+
+    pub fn rebaseline<R: RegisterIo>(&mut self, regs: &mut R) {
+        self.sample(regs);
+    }
+
     pub fn activity<R: RegisterIo>(&mut self, regs: &mut R) -> bool {
-        let mut active = false;
-        for (index, previous) in self.0.iter_mut().enumerate() {
-            let now = read_busy_count(regs, 1 + index as u32);
-            active |= matches!((*previous, now), (Some(old), Some(new)) if new != 0 && old != new);
-            *previous = now;
-        }
-        active
+        let previous = self.sample(regs);
+        previous
+            .into_iter()
+            .zip(self.0)
+            .any(|pair| matches!(pair, (Some(old), Some(new)) if new > old))
     }
 }
 
@@ -864,10 +866,10 @@ mod tests {
             let mut gov = IdlePstateGovernor::new();
             let mut watch = IdleWakeWatch::default();
             let busy_reg = PMU_IDLE_COUNT_BASE + counter * PMU_IDLE_STRIDE;
-            regs.map.insert(busy_reg, 0);
+            regs.map.insert(busy_reg, 9);
             assert_eq!(gov.tick(true, 1, 0), Some(IdlePstateMode::LowPower));
             assert!(!watch.activity(&mut regs));
-            regs.map.insert(busy_reg, 1);
+            regs.map.insert(busy_reg, 10);
             assert_eq!(
                 gov.tick_with_clock_paced(
                     true,
@@ -881,6 +883,8 @@ mod tests {
                 ),
                 Some(IdlePstateMode::Active),
             );
+            assert!(!watch.activity(&mut regs));
+            regs.map.insert(busy_reg, 1);
             assert!(!watch.activity(&mut regs));
             regs.map.insert(busy_reg, PMU_IDLE_COUNT_RESET);
             assert!(!watch.activity(&mut regs));

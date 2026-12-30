@@ -8597,23 +8597,10 @@ unsafe fn finish_runtime_activation(
                     for (i, link) in links.iter().enumerate() {
                         f.nvlink_links[i] = *link;
                     }
-                    // Restrict dynamic PCE2LCE register refreshes to Volta (GV100, arch 0x140)
-                    // so legacy GPUs (such as P100 PCIe) retain their board-specific CE maps.
-                    if f.arch()[0] == 0x140 {
-                        if let Some((mapping, words)) = ce_words.and_then(|words| {
-                            nv_rs_core::rmapi::providers::kernel_ce::CeMapping::from_registers_for_arch(
-                                f.arch(),
-                                &words,
-                            )
-                            .map(|mapping| (mapping, words))
-                        }) {
-                            f.publish_ce(mapping, &words);
-                        } else {
-                            // Post-switch snapshot failed: invalidate any stale pre-switch mapping
-                            // and block topology-dependent CE queries / copy-class admission until
-                            // a subsequent on-demand refresh publishes a verified mapping.
-                            f.ce = nv_rs_core::rmapi::gpu::CeState::Invalidated;
-                        }
+                    // Only GV100 changes the board CE map when training NVLink.
+                    if f.is_gv100() && !node.gpus.try_refresh_ce_map(gid, ce_words.as_ref()) {
+                        // Block CE queries and copy-class admission until a verified refresh.
+                        node.gpus.invalidate_ce_for_gpu(gid);
                     }
                 }
             });
@@ -9638,6 +9625,22 @@ pub(crate) unsafe fn update_live_telemetry(
             return;
         }
         let node = &mut *node_ptr;
+        if node.gpus.facts(gpu_id).is_some_and(GpuFacts::is_gv100) {
+            let engines = &*ptr::addr_of!(LIVE_ENGINES);
+            let demand = node.classes.channels.has_live_user_channel(gpu_id)
+                || engines.by_gpu(gpu_id).is_some_and(|engine| {
+                    engine.p2p_peers.iter().any(|peer| {
+                        peer.is_nvlink
+                            && peer.refcount != 0
+                            && engines.by_gpu(peer.remote_gpu_id).is_some()
+                    })
+                });
+            // Publish with the regular telemetry tick's existing node guard. The fast
+            // counter sampler reads this flag without acquiring either RM lock.
+            if let Some(slot) = power_limit_slot(gpu_id, demand) {
+                slot.idle_poll_demand.store(demand, Ordering::Release);
+            }
+        }
         let Some(f) = node.gpus.facts_mut(gpu_id) else {
             return;
         };
@@ -13082,7 +13085,7 @@ pub(crate) unsafe fn service_replayable_faults(
 /// Performs Robust Channel (RC) fault recovery for a cancelled/fatal MMU fault under
 /// `nv_rs_rmapi_lock`: disables/preempts the faulting TSG, rebuilds the runlist, clears
 /// engine faults, and writes Xid `xid_code` into record 0 of every TSG channel's
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[cfg(not(nv_rs_edu_guest))]
 const LIVE_ECC_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
@@ -14057,6 +14060,7 @@ struct PowerLimitSlot {
     /// Accepted operator request before envelope clamping; 0 means no override (reset).
     request_mw: AtomicU32,
     activity_epoch: AtomicU32,
+    idle_poll_demand: AtomicBool,
     vbios_min_mw: AtomicU32,
     vbios_default_mw: AtomicU32,
     vbios_max_mw: AtomicU32,
@@ -14071,6 +14075,7 @@ impl PowerLimitSlot {
             limit_mw: AtomicU32::new(0),
             request_mw: AtomicU32::new(0),
             activity_epoch: AtomicU32::new(0),
+            idle_poll_demand: AtomicBool::new(false),
             vbios_min_mw: AtomicU32::new(0),
             vbios_default_mw: AtomicU32::new(0),
             vbios_max_mw: AtomicU32::new(0),
@@ -14284,6 +14289,7 @@ pub extern "C" fn nv_rs_rmapi_gpu_release_power_slot(gpu_id: u32) {
         slot.limit_mw.store(0, Ordering::Relaxed);
         slot.request_mw.store(0, Ordering::Relaxed);
         slot.activity_epoch.store(0, Ordering::Relaxed);
+        slot.idle_poll_demand.store(false, Ordering::Relaxed);
         slot.locked_gpc_packed.store(0, Ordering::Relaxed);
         slot.locked_gpc_epoch.store(0, Ordering::Relaxed);
         slot.gpu_id.store(0, Ordering::Release);
@@ -14347,6 +14353,11 @@ pub(crate) fn gpu_activity_epoch(gpu_id: u32) -> u32 {
     power_limit_slot(gpu_id, false)
         .map(|slot| slot.activity_epoch.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+pub(crate) fn gpu_idle_poll_demand(gpu_id: u32) -> bool {
+    power_limit_slot(gpu_id, false)
+        .is_some_and(|slot| slot.idle_poll_demand.load(Ordering::Acquire))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
