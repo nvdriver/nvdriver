@@ -83,8 +83,16 @@ MOCK_HEADERS: dict[str, str] = {
         #define ALIGN(x, a) (((x) + ((a) - 1)) & ~((__typeof__(x))((a) - 1)))
         #define PAGE_ALIGN(x) ALIGN((x), PAGE_SIZE)
         #define DIV_ROUND_UP(n, d) (((n) + (d) - 1) / (d))
+        #define DIV_ROUND_UP_ULL(n, d) (((u64)(n) + (u64)(d) - 1ULL) / (u64)(d))
+        #define SZ_1G (1ULL << 30)
         #define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
         #define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
+        #define cmpxchg(ptr, old, new_val) ({ \
+            __typeof__(*(ptr)) _old = (old); \
+            __typeof__(*(ptr)) _cur = *(ptr); \
+            if (_cur == _old) *(ptr) = (new_val); \
+            _cur; \
+        })
         #define min(a, b) ((a) < (b) ? (a) : (b))
         #define max(a, b) ((a) > (b) ? (a) : (b))
         #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
@@ -117,10 +125,16 @@ MOCK_HEADERS: dict[str, str] = {
 
         #define ERESTARTSYS 512
         #define GFP_KERNEL 0x1u
+        #define GFP_NOWAIT 0x2u
         #define __GFP_ZERO 0x4u
+        #define __GFP_NOWARN 0x8u
         #define WQ_UNBOUND 0x2u
-        #define DMA_TO_DEVICE 1
-        #define DMA_BIDIRECTIONAL 0
+        enum dma_data_direction {
+            DMA_BIDIRECTIONAL = 0,
+            DMA_TO_DEVICE = 1,
+            DMA_FROM_DEVICE = 2,
+            DMA_NONE = 3,
+        };
         #define FOLL_WRITE 0x1u
         #define FOLL_LONGTERM 0x2u
         #define O_CLOEXEC 02000000
@@ -154,6 +168,7 @@ MOCK_HEADERS: dict[str, str] = {
         static inline bool IS_ERR_OR_NULL(const void *ptr) {
             return !ptr || IS_ERR(ptr);
         }
+        static inline void *ERR_CAST(const void *ptr) { return (void *)ptr; }
         static inline int WARN_ON(int cond) { return cond ? 1 : 0; }
 
         #define pr_info(fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
@@ -210,6 +225,8 @@ MOCK_HEADERS: dict[str, str] = {
         }
         #define list_entry(ptr, type, member) container_of(ptr, type, member)
         #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
+        #define list_first_entry_or_null(ptr, type, member) \
+            (!list_empty(ptr) ? list_first_entry(ptr, type, member) : NULL)
         #define list_next_entry(pos, member) list_entry((pos)->member.next, __typeof__(*(pos)), member)
         #define list_for_each_entry(pos, head, member) \
             for (pos = list_first_entry(head, __typeof__(*(pos)), member); \
@@ -258,6 +275,22 @@ MOCK_HEADERS: dict[str, str] = {
             assert(atomic_read(&r->refs) > 0);
             return --r->refs.counter == 0;
         }
+        struct kref { refcount_t refcount; };
+        static inline void kref_init(struct kref *k) { refcount_set(&k->refcount, 1); }
+        static inline void kref_get(struct kref *k) { refcount_inc(&k->refcount); }
+        static inline int kref_get_unless_zero(struct kref *k) {
+            if (atomic_read(&k->refcount.refs) == 0)
+                return 0;
+            refcount_inc(&k->refcount);
+            return 1;
+        }
+        static inline int kref_put(struct kref *k, void (*release)(struct kref *)) {
+            if (refcount_dec_and_test(&k->refcount)) {
+                release(k);
+                return 1;
+            }
+            return 0;
+        }
 
         struct mutex { int locked; const char *name; };
         #define DEFINE_MUTEX(x) struct mutex x = { 0, #x }
@@ -271,9 +304,13 @@ MOCK_HEADERS: dict[str, str] = {
 
         struct completion { unsigned int done; };
         static inline void init_completion(struct completion *c) { c->done = 0; }
+        static inline void complete(struct completion *c) { c->done++; }
         static inline void complete_all(struct completion *c) { c->done = 1; }
         static inline bool completion_done(struct completion *c) { return c->done != 0; }
         static inline void wait_for_completion(struct completion *c) { assert(c->done != 0); }
+        static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t) {
+            return c->done ? (t ? t : 1UL) : 0UL;
+        }
         static inline long wait_for_completion_interruptible_timeout(struct completion *c, unsigned long t) {
             (void)t;
             return c->done ? 1L : 0L;
@@ -285,6 +322,7 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void wake_up(wait_queue_head_t *q) { q->wakes++; }
         static inline void wake_up_all(wait_queue_head_t *q) { q->wakes++; }
         #define wait_event(wq, cond) do { assert(cond); (void)(wq); } while (0)
+        #define wait_event_timeout(wq, cond, timeout) ({ (void)(wq); (cond) ? ((timeout) ? (timeout) : 1UL) : 0UL; })
 
         struct srcu_struct { int readers; };
         #define DEFINE_STATIC_SRCU(name) static struct srcu_struct name = { 0 }
@@ -296,7 +334,10 @@ MOCK_HEADERS: dict[str, str] = {
         struct work_struct { work_func_t func; };
         struct delayed_work { struct work_struct work; };
         struct workqueue_struct { int id; };
+        extern struct workqueue_struct *system_wq;
+        extern struct workqueue_struct *system_unbound_wq;
         #define INIT_WORK(w, f) do { (w)->func = (f); } while (0)
+        #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
         #define INIT_DELAYED_WORK(dw, f) do { (dw)->work.func = (f); } while (0)
 
         /* ---- Basic kernel structs ---- */
@@ -327,8 +368,16 @@ MOCK_HEADERS: dict[str, str] = {
         };
         #define sg_dma_address(sg) ((sg)->dma_address)
         #define sg_dma_len(sg) ((sg)->dma_length)
+        static inline void sg_set_page(struct scatterlist *sg, struct page *page,
+                                       unsigned int len, unsigned int offset) {
+            (void)offset;
+            sg->page = page;
+            sg->length = len;
+        }
         #define for_each_sg(sgl, sg, nr, i) \
             for ((i) = 0, (sg) = (sgl); (i) < (nr); (i)++, (sg)++)
+        #define for_each_sgtable_sg(sgt, sg, i) \
+            for_each_sg((sgt)->sgl, sg, (sgt)->orig_nents, i)
 
         struct bus_type { const char *name; };
         extern struct bus_type pci_bus_type;
@@ -458,8 +507,34 @@ MOCK_HEADERS: dict[str, str] = {
             struct dma_fence *last_fence;
             enum dma_resv_usage last_usage;
         };
+        struct dma_buf;
+        struct dma_buf_attachment;
+        struct dma_buf_ops {
+            int (*attach)(struct dma_buf *, struct dma_buf_attachment *);
+            void (*detach)(struct dma_buf *, struct dma_buf_attachment *);
+            int (*pin)(struct dma_buf_attachment *);
+            void (*unpin)(struct dma_buf_attachment *);
+            struct sg_table *(*map_dma_buf)(struct dma_buf_attachment *, enum dma_data_direction);
+            void (*unmap_dma_buf)(struct dma_buf_attachment *, struct sg_table *, enum dma_data_direction);
+            void (*release)(struct dma_buf *);
+            int (*mmap)(struct dma_buf *, struct vm_area_struct *);
+            int (*vmap)(struct dma_buf *, struct iosys_map *);
+            void (*vunmap)(struct dma_buf *, struct iosys_map *);
+        };
+        struct dma_buf_export_info {
+            const char *exp_name;
+            struct module *owner;
+            const struct dma_buf_ops *ops;
+            size_t size;
+            int flags;
+            struct dma_resv *resv;
+            void *priv;
+        };
+        #define DEFINE_DMA_BUF_EXPORT_INFO(name) \
+            struct dma_buf_export_info name = { .exp_name = "mock", .owner = THIS_MODULE }
         struct dma_buf {
             struct file *file;
+            const struct dma_buf_ops *ops;
             size_t size;
             void *priv;
             int refs;
@@ -624,7 +699,7 @@ MOCK_HEADERS: dict[str, str] = {
             struct dma_resv _resv;
             struct dma_buf_attachment *import_attach;
             struct dma_buf *dma_buf;
-            refcount_t refcount;
+            struct kref refcount;
             u32 handle;
         };
 
@@ -855,6 +930,7 @@ MOCK_HEADERS: dict[str, str] = {
             int num_ioctls;
             int (*prime_handle_to_fd)(struct drm_device *, struct drm_file *, u32, u32, int *);
             int (*prime_fd_to_handle)(struct drm_device *, struct drm_file *, int, u32 *);
+            struct drm_gem_object *(*gem_prime_import)(struct drm_device *, struct dma_buf *);
             struct drm_gem_object *(*gem_prime_import_sg_table)(struct drm_device *,
                                                                 struct dma_buf_attachment *,
                                                                 struct sg_table *);
@@ -1078,7 +1154,9 @@ MOCK_HEADERS: dict[str, str] = {
         /* Kernel & DRM mock declarations */
         int mock_drm_fbdev_probe(struct drm_fb_helper *fbh, void *sizes);
         void mutex_lock(struct mutex *m);
+        int mutex_trylock(struct mutex *m);
         void mutex_unlock(struct mutex *m);
+        static inline signed long schedule_timeout_uninterruptible(signed long t) { (void)t; return 0; }
         void spin_lock(spinlock_t *l);
         void spin_unlock(spinlock_t *l);
         void _spin_lock_irqsave(spinlock_t *l, unsigned long *f);
@@ -1153,7 +1231,22 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void dma_sync_sgtable_for_device(struct device *dev, struct sg_table *sgt, int dir) {
             (void)dev; (void)sgt; (void)dir;
         }
+        static inline dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys_addr, size_t size,
+                                                  enum dma_data_direction dir, unsigned long attrs) {
+            (void)dev; (void)size; (void)dir; (void)attrs;
+            return (dma_addr_t)phys_addr;
+        }
+        static inline void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+                                              enum dma_data_direction dir, unsigned long attrs) {
+            (void)dev; (void)addr; (void)size; (void)dir; (void)attrs;
+        }
+        static inline int dma_mapping_error(struct device *dev, dma_addr_t dma_addr) {
+            (void)dev;
+            return dma_addr == (dma_addr_t)~0ULL;
+        }
+        int sg_alloc_table(struct sg_table *sgt, unsigned int nents, gfp_t gfp);
         void sg_free_table(struct sg_table *sgt);
+        void dma_buf_put(struct dma_buf *dmabuf);
         int dma_buf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma, unsigned long pgoff);
 
         u64 dma_fence_context_alloc(unsigned int num);
@@ -1197,6 +1290,11 @@ MOCK_HEADERS: dict[str, str] = {
         struct drm_gem_object *drm_gem_object_lookup(struct drm_file *filp, u32 handle);
         int drm_gem_create_mmap_offset(struct drm_gem_object *obj);
         struct dma_buf *drm_gem_prime_export(struct drm_gem_object *obj, int flags);
+        struct dma_buf *drm_gem_dmabuf_export(struct drm_device *dev, struct dma_buf_export_info *exp_info);
+        void drm_gem_dmabuf_release(struct dma_buf *dma_buf);
+        int drm_gem_dmabuf_vmap(struct dma_buf *dma_buf, struct iosys_map *map);
+        void drm_gem_dmabuf_vunmap(struct dma_buf *dma_buf, struct iosys_map *map);
+        struct drm_gem_object *drm_gem_prime_import(struct drm_device *dev, struct dma_buf *dma_buf);
         int drm_gem_prime_handle_to_fd(struct drm_device *dev, struct drm_file *file_priv, u32 handle, u32 flags, int *prime_fd);
         int drm_gem_prime_fd_to_handle(struct drm_device *dev, struct drm_file *file_priv, int prime_fd, u32 *handle);
         struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev, struct page **pages, unsigned int nr_pages);
@@ -1314,6 +1412,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/completion.h": '#include "mock_drm_state.h"\n',
     "linux/delay.h": '#include "mock_drm_state.h"\n',
     "linux/dma-buf.h": '#include "mock_drm_state.h"\n',
+    "linux/dma-mapping.h": '#include "mock_drm_state.h"\n',
     "linux/dma-fence.h": '#include "mock_drm_state.h"\n',
     "linux/dma-fence-chain.h": '#include "mock_drm_state.h"\n',
     "linux/dma-resv.h": '#include "mock_drm_state.h"\n',
@@ -1321,9 +1420,11 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/file.h": '#include "mock_drm_state.h"\n',
     "linux/ioctl.h": '#include "mock_drm_state.h"\n',
     "linux/iosys-map.h": '#include "mock_drm_state.h"\n',
+    "linux/kref.h": '#include "mock_drm_state.h"\n',
     "linux/limits.h": '#include "mock_drm_state.h"\n',
     "linux/list.h": '#include "mock_drm_state.h"\n',
     "linux/mm.h": '#include "mock_drm_state.h"\n',
+    "linux/mm_types.h": '#include "mock_drm_state.h"\n',
     "linux/module.h": '#include "mock_drm_state.h"\n',
     "linux/mutex.h": '#include "mock_drm_state.h"\n',
     "linux/overflow.h": '#include "mock_drm_state.h"\n',
@@ -1341,6 +1442,7 @@ MOCK_HEADERS: dict[str, str] = {
     "linux/uaccess.h": '#include "mock_drm_state.h"\n',
     "linux/version.h": '#include "mock_drm_state.h"\n',
     "linux/vmalloc.h": '#include "mock_drm_state.h"\n',
+    "linux/workqueue.h": '#include "mock_drm_state.h"\n',
     "linux/aperture.h": '#include "mock_drm_state.h"\n',
     "drm/drm_atomic.h": '#include "mock_drm_state.h"\n',
     "drm/drm_atomic_helper.h": '#include "mock_drm_state.h"\n',
@@ -1376,6 +1478,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
     struct mock_drm_state M;
     struct bus_type pci_bus_type = { .name = "pci" };
     static struct workqueue_struct g_fence_wq = { 1 };
+    struct workqueue_struct *system_wq = &g_fence_wq;
+    struct workqueue_struct *system_unbound_wq = &g_fence_wq;
     static struct address_space g_anon_mapping = { 0 };
     static struct inode g_anon_inode = { .i_mapping = &g_anon_mapping };
     static struct drm_minor g_primary_minor = { .index = 0 };
@@ -1473,6 +1577,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
 
     /* ---- Locks & SRCU ---- */
     void mutex_lock(struct mutex *m) { assert(m->locked == 0); m->locked = 1; M.active_mutex_locks++; }
+    int mutex_trylock(struct mutex *m) {
+        if (m->locked) return 0;
+        m->locked = 1;
+        M.active_mutex_locks++;
+        return 1;
+    }
     void mutex_unlock(struct mutex *m) { assert(m->locked == 1); m->locked = 0; M.active_mutex_locks--; drain_pending_works(); }
     void spin_lock(spinlock_t *l) { assert(l->locked == 0); l->locked = 1; M.active_spinlocks++; }
     void spin_unlock(spinlock_t *l) { assert(l->locked == 1); l->locked = 0; M.active_spinlocks--; drain_pending_works(); }
@@ -1532,19 +1642,19 @@ MOCK_SUPPORT_C = textwrap.dedent(
     bool queue_work(struct workqueue_struct *wq, struct work_struct *work) {
         (void)wq;
         M.last_queued_work = work;
-        if (M.run_work_inline && work && work->func) {
-            if (M.active_spinlocks > 0 || M.active_mutex_locks > 0) {
-                for (int i = 0; i < g_pending_work_count; i++) {
-                    if (g_pending_works[i] == work)
-                        return false;
-                }
-                assert(g_pending_work_count < 32);
-                g_pending_works[g_pending_work_count++] = work;
-                return true;
+        if (!work || !work->func)
+            return false;
+        if (!M.run_work_inline || M.active_spinlocks > 0 || M.active_mutex_locks > 0) {
+            for (int i = 0; i < g_pending_work_count; i++) {
+                if (g_pending_works[i] == work)
+                    return false;
             }
-            work->func(work);
-            drain_pending_works();
+            assert(g_pending_work_count < 32);
+            g_pending_works[g_pending_work_count++] = work;
+            return true;
         }
+        work->func(work);
+        drain_pending_works();
         return true;
     }
     static bool pending_dwork_add(struct delayed_work *dwork) {
@@ -1696,16 +1806,87 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt, int dir, unsigned long attrs) {
         (void)dev; (void)sgt; (void)dir; (void)attrs;
     }
+    int sg_alloc_table(struct sg_table *sgt, unsigned int nents, gfp_t gfp) {
+        sgt->sgl = kcalloc(nents ? nents : 1, sizeof(*sgt->sgl), gfp);
+        if (!sgt->sgl) return -ENOMEM;
+        sgt->nents = nents;
+        sgt->orig_nents = nents;
+        return 0;
+    }
     void sg_free_table(struct sg_table *sgt) {
         if (sgt && sgt->sgl) {
             kfree(sgt->sgl);
             sgt->sgl = NULL;
         }
     }
+    void dma_buf_put(struct dma_buf *dmabuf) {
+        if (!dmabuf) return;
+        assert(dmabuf->refs > 0);
+        dmabuf->refs--;
+        if (dmabuf->refs == 0) {
+            if (dmabuf->ops && dmabuf->ops->release)
+                dmabuf->ops->release(dmabuf);
+            else
+                kfree(dmabuf);
+        }
+    }
     int dma_buf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma, unsigned long pgoff) {
         (void)dmabuf; (void)vma; (void)pgoff;
         return 0;
     }
+
+    /* ---- External vidmem dma-buf revoke-list mocks (dmabuf_p2p.h) ---- */
+    struct nv_rs_dmabuf_priv { int dummy; };
+    struct nv_rs_dmabuf_priv *nv_rs_dmabuf_ext_register(struct pci_dev *pdev,
+                                                        struct dma_buf *dmabuf,
+                                                        loff_t mmap_offset,
+                                                        loff_t mmap_size) {
+        (void)pdev; (void)dmabuf; (void)mmap_offset; (void)mmap_size;
+        return kzalloc(sizeof(struct nv_rs_dmabuf_priv), GFP_KERNEL);
+    }
+    int nv_rs_dmabuf_ext_attach_check(struct nv_rs_dmabuf_priv *priv,
+                                      struct dma_buf_attachment *attachment) {
+        (void)priv; (void)attachment;
+        return 0;
+    }
+    int nv_rs_dmabuf_ext_map_begin(struct nv_rs_dmabuf_priv *priv) { (void)priv; return 0; }
+    void nv_rs_dmabuf_ext_mark_peer_mapped(struct nv_rs_dmabuf_priv *priv) { (void)priv; }
+    void nv_rs_dmabuf_ext_map_end(struct nv_rs_dmabuf_priv *priv) { (void)priv; }
+    bool nv_rs_dmabuf_ext_is_unavailable(struct nv_rs_dmabuf_priv *priv) { (void)priv; return false; }
+    bool nv_rs_dmabuf_ext_is_cpu_unavailable(struct nv_rs_dmabuf_priv *priv) { (void)priv; return false; }
+    vm_fault_t nv_rs_dmabuf_ext_fault_pfn(struct nv_rs_dmabuf_priv *priv,
+                                          struct vm_area_struct *vma,
+                                          unsigned long address,
+                                          unsigned long pfn) {
+        (void)priv;
+        return vmf_insert_pfn(vma, address, pfn);
+    }
+    bool nv_rs_dmabuf_ext_try_get(struct dma_buf *dmabuf) {
+        if (!dmabuf || dmabuf->refs <= 0) return false;
+        dmabuf->refs++;
+        return true;
+    }
+    int nv_rs_dmabuf_ext_revoke_bar1(struct nv_rs_dmabuf_priv *priv,
+                                     struct dma_buf *dmabuf,
+                                     unsigned long deadline,
+                                     bool permanent) {
+        (void)priv; (void)dmabuf; (void)deadline; (void)permanent;
+        return 0;
+    }
+    int nv_rs_dmabuf_ext_commit_bar1_until(struct dma_buf *dmabuf,
+                                           struct nv_rs_dmabuf_priv *priv,
+                                           bool permanent,
+                                           bool has_deadline,
+                                           unsigned long deadline) {
+        (void)dmabuf; (void)priv; (void)permanent; (void)has_deadline; (void)deadline;
+        return 0;
+    }
+    int nv_rs_dmabuf_ext_restore_bar1_until(struct nv_rs_dmabuf_priv *priv,
+                                            bool has_deadline, unsigned long deadline) {
+        (void)priv; (void)has_deadline; (void)deadline;
+        return 0;
+    }
+    void nv_rs_dmabuf_ext_release(struct nv_rs_dmabuf_priv *priv) { kfree(priv); }
 
     /* ---- DMA-Fence / Resv / Sync-File ---- */
     u64 dma_fence_context_alloc(unsigned int num) {
@@ -1876,7 +2057,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         obj->size = size;
         obj->resv = &obj->_resv;
         obj->vma_node.start = 0x1000UL;
-        refcount_set(&obj->refcount, 1);
+        kref_init(&obj->refcount);
         return 0;
     }
     void drm_gem_object_release(struct drm_gem_object *obj) {
@@ -1885,10 +2066,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
             obj->_resv.last_fence = NULL;
         }
     }
-    void drm_gem_object_get(struct drm_gem_object *obj) { refcount_inc(&obj->refcount); }
+    void drm_gem_object_get(struct drm_gem_object *obj) { kref_get(&obj->refcount); }
     void drm_gem_object_put(struct drm_gem_object *obj) {
         if (!obj) return;
-        if (refcount_dec_and_test(&obj->refcount)) {
+        if (refcount_dec_and_test(&obj->refcount.refcount)) {
             if (obj->funcs && obj->funcs->free)
                 obj->funcs->free(obj);
         }
@@ -1931,6 +2112,37 @@ MOCK_SUPPORT_C = textwrap.dedent(
         db->priv = obj;
         db->refs = 1;
         return db;
+    }
+    struct dma_buf *drm_gem_dmabuf_export(struct drm_device *dev, struct dma_buf_export_info *exp_info) {
+        (void)dev;
+        struct dma_buf *db = kzalloc(sizeof(*db), GFP_KERNEL);
+        if (!db) return ERR_PTR(-ENOMEM);
+        db->ops = exp_info->ops;
+        db->size = exp_info->size;
+        db->priv = exp_info->priv;
+        db->refs = 1;
+        if (exp_info->priv)
+            drm_gem_object_get((struct drm_gem_object *)exp_info->priv);
+        return db;
+    }
+    void drm_gem_dmabuf_release(struct dma_buf *dma_buf) {
+        if (!dma_buf) return;
+        if (dma_buf->priv)
+            drm_gem_object_put((struct drm_gem_object *)dma_buf->priv);
+        kfree(dma_buf);
+    }
+    int drm_gem_dmabuf_vmap(struct dma_buf *dma_buf, struct iosys_map *map) {
+        struct drm_gem_object *obj = dma_buf ? dma_buf->priv : NULL;
+        return (obj && obj->funcs && obj->funcs->vmap) ? obj->funcs->vmap(obj, map) : -EINVAL;
+    }
+    void drm_gem_dmabuf_vunmap(struct dma_buf *dma_buf, struct iosys_map *map) {
+        struct drm_gem_object *obj = dma_buf ? dma_buf->priv : NULL;
+        if (obj && obj->funcs && obj->funcs->vunmap)
+            obj->funcs->vunmap(obj, map);
+    }
+    struct drm_gem_object *drm_gem_prime_import(struct drm_device *dev, struct dma_buf *dma_buf) {
+        (void)dev; (void)dma_buf;
+        return ERR_PTR(-EOPNOTSUPP);
     }
     int drm_gem_prime_handle_to_fd(struct drm_device *dev, struct drm_file *file_priv, u32 handle, u32 flags, int *prime_fd) {
         (void)dev; (void)file_priv; (void)handle; (void)flags; *prime_fd = 9; return 0;
@@ -2331,6 +2543,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
         caps->os_device_ptr = M.caps_os_dev_ptr;
         return 0;
     }
+    static int kms_query_bound_gpu(u32 gpu_id, struct nv_rs_kms_gpu_caps *caps) {
+        struct nv_rs_kms_device tmp = { .gpu_id = gpu_id };
+        return kms_get_gpu_caps(&tmp, caps);
+    }
     static int kms_query_connectors(struct nv_rs_kms_device *dev, struct nv_rs_kms_connector_info *out,
                                     u32 max_conns, u32 *out_count) {
         (void)dev;
@@ -2578,6 +2794,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         out->release_issuer_permissions = kms_release_issuer_permissions;
         out->prepare_scanout = kms_prepare_scanout;
         out->set_drm_master = kms_set_drm_master;
+        out->query_bound_gpu = kms_query_bound_gpu;
         return 0;
     }
     """
@@ -2685,7 +2902,7 @@ TEST_HARNESS_C = textwrap.dedent(
         list_for_each_entry_safe(rev, tmp, &local, link) {
             list_del_init(&rev->link);
             if (rev->revoke)
-                rev->revoke(rev);
+                assert(rev->revoke(rev, jiffies + HZ, true) == 0);
         }
     }
 
@@ -3294,6 +3511,7 @@ TEST_HARNESS_C = textwrap.dedent(
         crtc->helper_private->atomic_flush(crtc, &st);
         assert(M.commit_head_calls == 1);
         assert(M.last_commit_head == 0);
+        assert(M.last_commit_dpy_id == 0x100u);
         assert(M.last_commit_enable == 1);
         assert(M.last_commit_hdisplay == 1920 && M.last_commit_vdisplay == 1080);
         assert(M.last_commit_pclk == 148500);
