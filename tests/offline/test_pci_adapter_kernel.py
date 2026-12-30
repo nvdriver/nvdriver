@@ -1547,6 +1547,17 @@ static void test_signed_gr_gate(void)
     /* Calling handoff_done without an open handoff leaves the state alone. */
     nv_rs_pci_signed_gr_handoff_done(p, true);
     assert(!nv_rs_pci_signed_gr_live(p));
+    /* The nonblocking publication refuses a new start and every later firmware
+     * step without taking p->access. */
+    assert(nv_rs_pci_signed_gr_begin(p) == 0);
+    nv_rs_pci_publish_signed_gr_cancel(p);
+    assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
+    nv_rs_pci_signed_gr_end(p);
+    assert(nv_rs_pci_signed_gr_begin(p) == -ESHUTDOWN);
+    nv_rs_pci_clear_signed_gr_cancel(p);
+    assert(nv_rs_pci_signed_gr_begin(p) == -EBUSY);
+    nv_rs_pci_signed_gr_handoff_done(p, false);
+    assert(!nv_rs_pci_signed_gr_busy(p));
     pdev.disconnected = true;
     assert(nv_rs_pci_signed_gr_begin(p) == -ENODEV);
     assert(nv_rs_pci_signed_gr_step(p) == -ENODEV);

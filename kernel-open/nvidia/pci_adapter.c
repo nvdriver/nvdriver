@@ -2182,18 +2182,23 @@ bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
 }
+void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    smp_store_release(&p->signed_gr_cancel, true);
+}
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *p)
 {
     if (!p) return;
     mutex_lock(&p->access);
-    WRITE_ONCE(p->signed_gr_cancel, true);
+    nv_rs_pci_publish_signed_gr_cancel(p);
     mutex_unlock(&p->access);
 }
 void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *p)
 {
     if (!p) return;
     mutex_lock(&p->access);
-    WRITE_ONCE(p->signed_gr_cancel, false);
+    smp_store_release(&p->signed_gr_cancel, false);
     mutex_unlock(&p->access);
 }
 int nv_rs_pci_signed_gr_step(struct nv_rs_pci *p)
@@ -2204,7 +2209,7 @@ int nv_rs_pci_signed_gr_step(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (READ_ONCE(p->signed_gr_cancel))
+    else if (smp_load_acquire(&p->signed_gr_cancel))
         error = -ESHUTDOWN;
     mutex_unlock(&p->access);
     return error;
@@ -2217,7 +2222,7 @@ int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *p)
     mutex_lock(&p->access);
     if (nv_rs_pci_is_removed(p))
         error = -ENODEV;
-    else if (READ_ONCE(p->signed_gr_cancel))
+    else if (smp_load_acquire(&p->signed_gr_cancel))
         error = -ESHUTDOWN;
     else if (READ_ONCE(p->signed_gr_active) || READ_ONCE(p->signed_gr_handoff) ||
              smp_load_acquire(&p->signed_gr_live))
