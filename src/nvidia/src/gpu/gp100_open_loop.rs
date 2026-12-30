@@ -95,6 +95,8 @@ pub struct OpenLoop {
     target: u16,
     /// The one that was asked for.
     wanted: u16,
+    /// [`stop`](Self::stop) has started to write the VBIOS's words in one move and not finished.
+    restoring: bool,
 }
 
 const fn ndiv(word: u32) -> u16 {
@@ -145,6 +147,7 @@ impl OpenLoop {
             now,
             target: now,
             wanted: wanted.min(MAX_NDIV).max(now),
+            restoring: false,
         })
     }
 
@@ -232,6 +235,10 @@ impl OpenLoop {
             Some(celsius) if celsius < HOT_C => self.now.min(self.target),
             _ => boot,
         };
+        if self.restoring {
+            self.check_restored(io)?;
+            self.restore_all(io, &mut delay_us)?;
+        }
         self.go(io, core, &mut delay_us)
     }
 
@@ -247,14 +254,40 @@ impl OpenLoop {
         // The steps end early where a move broke off, and there is no step to make if that was the first
         // one. Lower is safe in one move, so write every request that is not back yet and look.
         let _ = self.go(io, boot, &mut delay_us);
+        self.restore_all(io, &mut delay_us)
+    }
+
+    /// Writes the VBIOS's words in one move. Until all of them are back, `now` and `target` do not say
+    /// what every request holds.
+    fn restore_all<I: RegisterIo>(
+        &mut self,
+        io: &mut I,
+        delay_us: &mut impl FnMut(&mut I, u32),
+    ) -> Result<(), Error> {
+        self.restoring = true;
         // The others fall after the core clock, never before it.
-        restore(io, CLOCKS[0].request, self.boot[0], &mut delay_us)?;
+        restore(io, CLOCKS[0].request, self.boot[0], delay_us)?;
         let mut result: Result<(), Error> = Ok(());
         for (clock, word) in CLOCKS.iter().zip(self.boot).skip(1) {
-            result = result.and(restore(io, clock.request, word, &mut delay_us));
+            result = result.and(restore(io, clock.request, word, delay_us));
         }
         result?;
+        let boot = ndiv(self.boot[0]);
         (self.now, self.target) = (boot, boot);
+        self.restoring = false;
+        Ok(())
+    }
+
+    /// Whether every request still holds a word of this driver after a restore that broke off: one of
+    /// the last move's two ends, or the VBIOS's. Writes nothing.
+    fn check_restored<I: RegisterIo>(&self, io: &mut I) -> Result<(), Error> {
+        for (index, clock) in CLOCKS.iter().enumerate() {
+            let found = io.read32(clock.request)?;
+            let ends = [self.now, self.target].map(|core| self.word(index, core));
+            if found != self.boot[index] && !ends.contains(&found) {
+                return Err(Error::Request(clock.request, found));
+            }
+        }
         Ok(())
     }
 }
@@ -623,5 +656,56 @@ mod tests {
         assert_eq!(clocks.stop(&mut card, nap), Err(error));
         assert_eq!(card.words[&CLOCKS[2].request], VBIOS[2]);
         assert_eq!(card.words[&CLOCKS[3].request], VBIOS[3]);
+    }
+
+    /// A card at 80 whose [`OpenLoop::stop`] has put back the core clock and then broken off.
+    fn restore_broken_off() -> (Card, OpenLoop) {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        // No step is made, and the core clock's new word does not read back.
+        card.unread = Some(CLOCKS[0].request);
+        card.break_after_write = Some((CLOCKS[0].request, 32));
+        let error = Error::Register(NvStatus(0x51));
+        assert_eq!(clocks.stop(&mut card, nap), Err(error));
+        assert_eq!(card.multipliers(), [32, 77, 79, 72]);
+        (card, clocks)
+    }
+
+    #[test]
+    fn the_clocks_settle_after_a_restore_that_broke_off() {
+        for (celsius, multipliers) in [(HOT_C, [32, 60, 60, 65]), (40, [80, 77, 79, 72])] {
+            let (mut card, mut clocks) = restore_broken_off();
+            card.writes.clear();
+            clocks.settle(&mut card, Some(celsius), nap).unwrap();
+            assert_eq!(card.multipliers(), multipliers);
+            // The restore is finished first: the core clock does not rise over the others.
+            let back = [1, 2, 3].map(|index| (CLOCKS[index].request, VBIOS[index]));
+            assert_eq!(card.writes[..3], back);
+        }
+    }
+
+    #[test]
+    fn one_clock_that_did_not_go_back_does_not_stop_the_next_settle() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        card.stuck = Some(CLOCKS[1].request);
+        assert!(clocks.stop(&mut card, nap).is_err());
+        assert_eq!(card.multipliers(), [32, 77, 60, 65]);
+        card.stuck = None;
+        clocks.settle(&mut card, Some(40), nap).unwrap();
+        assert_eq!((clocks.ndiv(), card.multipliers()), (80, [80, 77, 79, 72]));
+    }
+
+    #[test]
+    fn a_word_of_somebody_else_is_left_alone_after_a_restore_that_broke_off() {
+        let (mut card, mut clocks) = restore_broken_off();
+        let strange = VBIOS[2] ^ 1 << 4;
+        card.words.insert(CLOCKS[2].request, strange);
+        card.writes.clear();
+        let error = Error::Request(CLOCKS[2].request, strange);
+        assert_eq!(clocks.settle(&mut card, Some(40), nap), Err(error));
+        assert!(card.writes.is_empty());
     }
 }
