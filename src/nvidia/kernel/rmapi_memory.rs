@@ -930,7 +930,14 @@ impl OsMemory for KernelOs {
         // SAFETY: out pointer is a live local; node mutex is held. The C side refuses a
         // descriptor whose device node is not `gpu`.
         match unsafe {
-            nv_rs_rmapi_os_map_register(gpu, offset, length, access as u32, descriptor, &mut address)
+            nv_rs_rmapi_os_map_register(
+                gpu,
+                offset,
+                length,
+                access as u32,
+                descriptor,
+                &mut address,
+            )
         } {
             0 => Ok(address),
             error => Err(NvStatus(error)),
