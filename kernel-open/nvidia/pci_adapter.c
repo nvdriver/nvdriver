@@ -2272,10 +2272,18 @@ bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
 }
-void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *p)
+static void nv_rs_pci_publish_signed_gr_cancel_state(struct nv_rs_pci *p, bool cancel)
 {
     if (!p) return;
-    smp_store_release(&p->signed_gr_cancel, true);
+    smp_store_release(&p->signed_gr_cancel, cancel);
+}
+void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *p)
+{
+    nv_rs_pci_publish_signed_gr_cancel_state(p, true);
+}
+void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *p)
+{
+    nv_rs_pci_publish_signed_gr_cancel_state(p, false);
 }
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *p)
 {
@@ -2288,7 +2296,7 @@ void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *p)
 {
     if (!p) return;
     mutex_lock(&p->access);
-    smp_store_release(&p->signed_gr_cancel, false);
+    nv_rs_pci_publish_signed_gr_clear_cancel(p);
     mutex_unlock(&p->access);
 }
 int nv_rs_pci_signed_gr_step(struct nv_rs_pci *p)

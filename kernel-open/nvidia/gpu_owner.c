@@ -2881,8 +2881,13 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
     /* A stop that owns runtime_lock has completed its request: no signed start
      * is in flight under that lock, so the cancellation must not outlive the
      * stop and refuse a later diagnostic open. A stop that timed out above while
-     * waiting for runtime_lock returns early with the cancellation still set. */
-    nv_rs_pci_clear_signed_gr_cancel(owner->pci);
+     * waiting for runtime_lock returns early with the cancellation still set.
+     * The bounded path clears without p->access so a stop past its deadline does
+     * not wait behind a DMA drain; wait_forever keeps the locked clear. */
+    if (wait_forever)
+        nv_rs_pci_clear_signed_gr_cancel(owner->pci);
+    else
+        nv_rs_pci_publish_signed_gr_clear_cancel(owner->pci);
     mutex_unlock(&owner->runtime_lock);
     if (out_err)
         *out_err = stop_err;
