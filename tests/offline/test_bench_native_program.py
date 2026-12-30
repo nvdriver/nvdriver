@@ -1,6 +1,8 @@
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_native_program.py');mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 class ReviewRegressionTests(unittest.TestCase):
  def test_counts(self):
@@ -15,3 +17,11 @@ class ReviewRegressionTests(unittest.TestCase):
   a=b'x\n'*40;mod.validate_oracle({'baseline':a,'candidate':a})
   for b,c in [(a,b''),(b'',b'')]:
    with self.assertRaises(ValueError):mod.validate_oracle({'baseline':b,'candidate':c})
+ def test_source_mismatch_is_rejected(self):
+  with tempfile.TemporaryDirectory() as tmp:
+   root=Path(tmp)
+   (root/mod.SRC).parent.mkdir(parents=True)
+   (root/mod.SRC).write_bytes(b'modified\n')
+   with patch.object(mod.subprocess,'check_output',return_value=b'pinned\n'):
+    with self.assertRaisesRegex(ValueError,'differs from HEAD'):
+     mod.verify_source(root,'HEAD')
