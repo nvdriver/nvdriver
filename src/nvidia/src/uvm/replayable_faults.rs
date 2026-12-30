@@ -838,6 +838,25 @@ impl ReplayableFaultRing {
         true
     }
 
+    /// Releases the held-back identity of a fault that now maps: its access is serviced by the replay, so it must not be
+    /// cancelled by a later drain. Without a carried identity left, the drain has nothing to hold back.
+    fn uncarry(&mut self, fault: &CoalescedFault) {
+        let len = usize::from(self.carried_len);
+        let mut kept = 0;
+        for offset in 0..len {
+            let slot = self.carried[offset];
+            if slot.inst_ptr == fault.inst_ptr && slot.page_va == fault.page_va {
+                continue;
+            }
+            self.carried[kept] = slot;
+            kept += 1;
+        }
+        self.carried_len = kept as u8;
+        if kept == 0 {
+            self.drain_stalled = false;
+        }
+    }
+
     /// Hands the held-back identities to the recovery queue when the bounded drain cancel goes
     /// out, so `REPLAY_CANCEL_GLOBAL` ends accesses whose identity is then queued. An identity the
     /// queue already holds is dropped; one the full queue cannot take is reported missing through
@@ -875,6 +894,11 @@ impl ReplayableFaultRing {
         let head = usize::from(self.cancelled_head);
         for offset in 0..len {
             let slot = &mut self.cancelled_queue[(head + offset) % MAX_QUEUED_CANCELLED_FAULTS];
+            if slot.inst_ptr == inst_ptr {
+                slot.inst_ptr = 0;
+            }
+        }
+        for slot in self.carried.iter_mut().take(usize::from(self.carried_len)) {
             if slot.inst_ptr == inst_ptr {
                 slot.inst_ptr = 0;
             }
@@ -1716,6 +1740,7 @@ impl ReplayableFaultRing {
                     FaultMapResult::Mapped { pdb_phys } => {
                         pages_mapped += 1;
                         serviced = true;
+                        self.uncarry(fault);
                         if pdb_phys == 0 {
                             multi_pdb = true;
                         } else {
@@ -1729,6 +1754,7 @@ impl ReplayableFaultRing {
                     FaultMapResult::AlreadyMapped { pdb_phys } => {
                         already_mapped += 1;
                         serviced = true;
+                        self.uncarry(fault);
                         if pdb_phys == 0 {
                             multi_pdb = true;
                         } else {
@@ -1810,18 +1836,21 @@ impl ReplayableFaultRing {
         // without its identity queued. A fatal fault of the batch owes a global cancel even when
         // the drain hold-back is not yet satisfied, so the drain runs for any cancel pass, not
         // only for the drain cancel.
-        let cancel_pass = cancelled > 0 || drain_cancel;
+        // A global cancel retained from an earlier pass is still owed, so it takes the carry along too.
+        let cancel_pass = cancelled > 0 || drain_cancel || self.pending_cancel_global;
         let carried_queued = cancel_pass && self.carried_len > 0;
         if cancel_pass {
             self.drain_carried_to_queue();
         }
         if cancel_pass {
             self.pending_cancel_global = true;
-            // The cancel delivers every queued identity, the drained ones included, so the count
-            // is the queue length; the pass's own cancels are a subset of it. Without a drain the
-            // count stays the pass's own cancels.
+            // The cancel delivers every identity still waiting for it, the drained ones included, so the
+            // count is the waiting part of the queue; the ready prefix was delivered by an earlier cancel
+            // and is not counted again. Without a drain the count stays the pass's own cancels.
             self.pending_cancel_count = if carried_queued || drain_cancel {
-                self.pending_cancel_count.max(u32::from(self.cancelled_len))
+                self.pending_cancel_count.max(u32::from(
+                    self.cancelled_len.saturating_sub(self.cancelled_ready_len),
+                ))
             } else {
                 self.pending_cancel_count.saturating_add(cancelled)
             };
@@ -2830,6 +2859,132 @@ mod tests {
         assert!(fetched.overflow_seen);
         assert_eq!(ring_state.overflow_count, 1);
         assert_eq!(gpu.info, 0);
+    }
+
+    /// A channel retired while its confirmed identity is held back must not leave that identity pointing at the
+    /// successor that reuses the instance block: its page stays, its instance is scrubbed.
+    #[test]
+    fn invalidating_a_channel_scrubs_its_carried_identity() {
+        let mut ring_state = ReplayableFaultRing::new();
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = 0x3_fbfd_4000;
+        carried.page_va = 0xdead_beef_0000;
+        assert!(ring_state.carry_cancelled(&carried));
+        ring_state.invalidate_cancelled_inst(0x3_fbfd_4000);
+        assert_eq!(ring_state.carried_len, 1);
+        assert_eq!(ring_state.carried[0].inst_ptr, 0);
+        assert_eq!(ring_state.carried[0].page_va, 0xdead_beef_0000);
+    }
+
+    /// A carried identity whose page now maps leaves the carry, so no later drain cancels its access.
+    #[test]
+    fn a_carried_identity_that_maps_is_released() {
+        let live = make_pkt(0x3_fbfd_4000, 0x7000_0000, 2, 0, true);
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = 0x3_fbfd_4000;
+        carried.page_va = 0x7000_0000;
+        assert!(ring_state.carry_cancelled(&carried));
+        ring_state.drain_stalled = true;
+        let mut buf = [[0u32; 8]; 8];
+        buf[0] = live;
+        gpu.inner.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.pages_mapped, 1);
+        assert_eq!(ring_state.carried_len, 0);
+        assert!(!ring_state.drain_stalled);
+        assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
+    }
+
+    /// A global cancel retained from an earlier pass takes the carried identities to the recovery queue before it goes
+    /// out, so the access it ends has its identity queued.
+    #[test]
+    fn a_retained_global_cancel_drains_the_carry_first() {
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = 0x3_fbfd_4000;
+        carried.page_va = 0xdead_beef_0000;
+        assert!(ring_state.carry_cancelled(&carried));
+        ring_state.pending_cancel_global = true;
+        let mut buf = [[0u32; 8]; 8];
+        let mut scratch = [CoalescedFault::empty(); 8];
+        ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        assert!(gpu.inner.writes.contains(&CANCEL_GLOBAL));
+        assert!(ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000));
+        assert_eq!(ring_state.carried_len, 0);
+    }
+
+    /// The count of a cancel covers the identities still waiting for it. One already delivered by an earlier cancel is
+    /// not counted again when a retained cancel takes a carried identity along.
+    #[test]
+    fn a_carry_cancel_does_not_recount_a_delivered_identity() {
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: 0,
+            put_mod: 0,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
+        let mut done = CoalescedFault::empty();
+        done.inst_ptr = 0x3_fbfd_8000;
+        done.page_va = 0xdead_beef_1000;
+        assert!(ring_state.enqueue_cancelled(&done));
+        ring_state.cancelled_ready_len = ring_state.cancelled_len;
+        let mut carried = CoalescedFault::empty();
+        carried.inst_ptr = 0x3_fbfd_4000;
+        carried.page_va = 0xdead_beef_0000;
+        assert!(ring_state.carry_cancelled(&carried));
+        ring_state.pending_cancel_global = true;
+        let mut buf = [[0u32; 8]; 8];
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let out = ring_state
+            .service_batch_with_cancel_delivery(
+                &mut gpu,
+                &mut buf,
+                &mut scratch,
+                &mut OneLivePage,
+                false,
+            )
+            .unwrap();
+        assert_eq!(out.cancelled, 1);
     }
 
     #[test]
