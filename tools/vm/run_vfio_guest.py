@@ -3178,7 +3178,9 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
     on an AMD host (`amd_host`) the width is computed from the relocated layout: RAM at
     [1 TiB, 1 TiB + RAM) with the hole aligned above it. That ends at 2048 GiB for a 512 GiB
     hole with 16 GiB RAM (41 bits) and past 2 TiB for 1280 GiB RAM with a 64 GiB hole
-    (42 bits). Intel hosts do not get that relocation."""
+    (42 bits). Intel hosts do not get that relocation. A hole of 256 GiB or more (the
+    two-to-seven-GPU contract) is floored to 40 bits: a window ending exactly at the
+    39-bit aperture edge does not work for multi-GPU guests."""
     ram_gb = (max(0, ram_mb) + 1023) // 1024
     hole = max(0, hole64_gb)
     if hole > 0:
@@ -3194,6 +3196,14 @@ def required_guest_phys_bits(*, ram_mb: int = 4096, hole64_gb: int = 64, amd_hos
     else:
         top_gb = max(1, ram_gb + 4)
     bits = 30 + (top_gb - 1).bit_length()
+    if hole >= 256:
+        # A multi-GPU hole ends at or past 512 GiB even at 39 bits, and a window ending exactly
+        # at the 39-bit aperture edge does not work: measured on two V100-PCIE-16GB behind a
+        # PCIe switch (24 GiB guest RAM, 256 GiB hole), the firmware left both 16 GiB BARs
+        # "failed to assign" and cuInit returned 101; the same guest at
+        # host-phys-bits-limit=40 assigned both cards and passed CUDA peer copies. Floor the
+        # multi-GPU width one bit above the edge.
+        bits = max(bits, 40)
     if amd_host and hole == 0 and top_gb >= 1012:
         # No hole to relocate, but keep the previous AMD floor for very large RAM guests.
         bits = max(bits, 41)

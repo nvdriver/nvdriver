@@ -641,11 +641,21 @@ class Hole64Tests(unittest.TestCase):
         ram_gb = 16
         self.assertLess(4 + ram_gb + floors[8], 1012)
         # The hole is aligned to its own size above the RAM, so the guest width follows the
-        # floor: 512 GiB hole + 16 GiB RAM ends at 1024 GiB (40 bits); the 576 GiB floor of
-        # nine GPUs ends at 1152 GiB (41 bits).
+        # floor: a 256 GiB hole + 16 GiB RAM ends at 512 GiB but is floored to 40 bits (the
+        # 39-bit aperture edge does not work for multi-GPU guests); 512 GiB hole + 16 GiB RAM
+        # ends at 1024 GiB (40 bits); the 576 GiB floor of nine GPUs ends at 1152 GiB (41 bits).
         bits = {n: vfio.required_guest_phys_bits(ram_mb=ram_gb * 1024, hole64_gb=floors[n])
                 for n in range(1, 10)}
-        self.assertEqual(bits, {1: 39, 2: 39, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40, 9: 41})
+        self.assertEqual(bits, {1: 39, 2: 40, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40, 9: 41})
+
+    def test_two_v100_24g_guest_is_floored_to_40_bits(self) -> None:
+        # Measured on two V100-PCIE-16GB behind a PCIe switch with 24 GiB of guest RAM: at a
+        # 39-bit width the firmware left both 16 GiB BARs "failed to assign" and cuInit
+        # returned 101; at 40 bits both cards were assigned and CUDA peer copies passed.
+        # The 256 GiB hole ends at exactly 512 GiB, the 39-bit edge, so the multi-GPU floor
+        # applies.
+        self.assertEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256), 40)
+        self.assertGreaterEqual(vfio.required_guest_phys_bits(ram_mb=24 * 1024, hole64_gb=256), 40)
 
     def test_amd_relocation_needs_41_bits(self) -> None:
         # The hole is aligned to its size and ends at top_gb. At top_gb of 1012 GiB and above, QEMU moves
@@ -680,14 +690,15 @@ class Hole64Tests(unittest.TestCase):
             self.assertFalse(vfio.host_is_amd(cpuinfo=str(Path(td, "missing"))))
 
     def test_default_ram_phys_bits_by_gpu_count(self) -> None:
-        # Default 6 GiB RAM: the hole is aligned to its size. One and two GPUs need 39 bits;
-        # three to eight need 40 bits (see HostApertureTests).
+        # Default 6 GiB RAM: the hole is aligned to its size. One GPU needs 39 bits; two and
+        # more are floored to 40 (the 39-bit aperture edge does not work for multi-GPU guests)
+        # (see HostApertureTests).
         with tempfile.TemporaryDirectory() as td:
             bits = {n: vfio.required_guest_phys_bits(
                         ram_mb=6144,
                         hole64_gb=vfio.hole64_gb_for([f"0000:{bus:02x}:00.0" for bus in range(n)], sysfs=td))
                     for n in range(1, 9)}
-        self.assertEqual(bits, {1: 39, 2: 39, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40})
+        self.assertEqual(bits, {1: 39, 2: 40, 3: 40, 4: 40, 5: 40, 6: 40, 7: 40, 8: 40})
 
 
 class HostApertureTests(unittest.TestCase):
