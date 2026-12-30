@@ -27,6 +27,8 @@ mod nv_rs_core { pub mod uvm { pub mod va_space {
 use nv_rs_core::uvm::va_space::CreatedGpuVaSpace::{New,Borrowed};
 type NvStatus=u32;
 mod status{pub const INVALID_STATE:u32=1;pub const NO_MEMORY:u32=2;}
+const LOST_SERVICE_REFUSAL:NvStatus=3;
+fn r620_service_lost(gpu:u32)->bool{gpu==3}
 mod rmapi_node{
  pub unsafe fn uvm_rm_space_id(_:u32,_:u32)->u64{7}
  pub fn external_identity(_:u32,_:u32)->Option<(u64,u32)>{Some((7,1))}
@@ -59,7 +61,9 @@ fn retry_tree_removal(_: &mut SysmemPageTree,_:&mut ())->Result<(),NvStatus>{pan
  assert_eq!(alloc_tree_with_identity(6,1,6,||None),Err(status::INVALID_STATE));
  assert_eq!(alloc_tree_with_identity(6,1,6,||Some((6,2))),Err(status::INVALID_STATE));
  assert_eq!(alloc_tree_with_identity(6,1,6,||Some((8,1))),Err(status::INVALID_STATE));
+ assert_eq!(alloc_tree(7,3),Err(LOST_SERVICE_REFUSAL));
  assert_eq!(alloc_tree(7,1),Ok(New(7)));
+ assert_eq!(alloc_tree(7,3),Err(LOST_SERVICE_REFUSAL));
  // create_gpu_va_space checks GPU identity before calling alloc_tree.
  // A borrowed token cannot be rebound or destroyed by a duplicate registration.
  assert!(!matches!(alloc_tree(7,2),Ok(New(_))));

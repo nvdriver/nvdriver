@@ -411,13 +411,16 @@ aer = body(pci, "static pci_ers_result_t nv_rs_aer_error_detected(")
 # The admission mutex can be held by a sleeping map on a different GPU pair.
 clear_master = "pci_clear_master(pdev)"
 gate_at = aer.index("nv_rs_peer_block_endpoint(pdev)")
-assert "if (owner)\n        nv_rs_gpu_owner_set_aer_recovering(owner, true);\n    pci_clear_master(pdev);" in aer
-assert aer.index(clear_master) < aer.index("nv_rs_gpu_owner_trylock_diagnostic_open(")
-assert aer.index("nv_rs_pci_block_bus_master_for_aer(") < gate_at
+assert aer.index("nv_rs_gpu_owner_set_aer_recovering(owner, true)") < aer.index(clear_master)
+assert aer.index(clear_master) < aer.index("nv_rs_dmabuf_block_pdev_reason(")
+assert aer.index("nv_rs_rmapi_block_pm_bar1_admission(") < aer.index("nv_rs_pci_set_aer_recovering(")
+assert aer.index("nv_rs_pci_set_aer_recovering(") < aer.index("nv_rs_gpu_owner_trylock_diagnostic_open(") < gate_at
 assert gate_at < aer.index("nv_rs_gpu_owner_runtime_stop_bounded(")
 assert aer.index("nv_rs_gpu_owner_runtime_stop_bounded(") < aer.rindex(clear_master)
 reset = body(pci, "static pci_ers_result_t nv_rs_aer_slot_reset(")
 assert "nv_rs_peer_block_endpoint(pdev)" in reset
+resume = body(pci, "static void nv_rs_aer_resume(")
+assert resume.index("nv_rs_rmapi_restore_bar1_suspend(") < resume.index("nv_rs_pci_set_aer_recovering(")
 print("PASS native DMA reservations, 976 to 2000 Strata mappings and withdrawal accounting")
 print("PASS busy PM refusal preserves leases, fatal transitions remain terminal")
 
@@ -433,11 +436,30 @@ enum { pci_channel_io_perm_failure = 1, PCI_ERS_RESULT_DISCONNECT,
        PCI_ERS_RESULT_NEED_RESET, PCI_ERS_RESULT_RECOVERED };
 enum { NV_RS_PM_QUARANTINE_NONE, NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS,
        NV_RS_PM_QUARANTINE_PERMANENT };
-struct nv_rs_gpu_owner { struct nv_rs_pci *lease; bool recovering; };
+struct nv_rs_gpu_owner { struct nv_rs_pci *lease; bool recovering, drained; };
 static struct nv_rs_gpu_owner *attached;
 static bool diagnostic_busy, fixture_diagnostic_only, skipped, live, stopped, permanent;
 
 #define dev_err(...) ((void)0)
+#define jiffies 10UL
+#define HZ 100UL
+static bool blocked, bar1_blocked, lost, invalidated, resuming;
+static unsigned failure;
+enum { OK, RETIRING, USERD, DMABUF, COMMIT_BAR1, COMMIT_DMA };
+#define nv_rs_gpu_owner_set_aer_drain_ok(o, v) ((o)->drained = (v))
+#define nv_rs_gpu_owner_aer_drain_ok(o) ((o)->drained)
+#define nv_rs_dmabuf_block_pdev_reason(d, reason, v) (blocked = (v))
+#define nv_rs_rmapi_block_pm_bar1_admission(id) (bar1_blocked = true)
+#define nv_rs_rmapi_runtime_retirement_pending(id) (failure == RETIRING)
+#define nv_rs_rmapi_schedule_revoke_lost(id) (lost = true)
+#define nv_rs_dmabuf_invalidate_pdev_nowait(d) (invalidated = true)
+#define nv_rs_rmapi_revoke_runtime_userd_bounded(id, fatal, end) ((void)(end), failure == USERD)
+#define nv_rs_dmabuf_quiesce_pdev_bounded(d, end, terminal) ((void)(end), failure == DMABUF)
+#define nv_rs_dmabuf_commit_pdev_suspend_bounded(d, end) ((void)(end), failure == COMMIT_DMA)
+#define nv_rs_rmapi_commit_pm_bar1_suspend_bounded(id, end) ((void)(end), failure == COMMIT_BAR1)
+#define nv_rs_rmapi_runtime_userd_ready(id, ready) assert(ready)
+#define nv_rs_dmabuf_restore_aer_pdev(d) (blocked = false)
+#define nv_rs_rmapi_restore_bar1_suspend(id) (bar1_blocked = false)
 #define pci_get_drvdata(dev) attached
 #define nv_rs_gpu_owner_set_aer_recovering(o, v) ((o)->recovering = (v))
 #define nv_rs_gpu_owner_trylock_diagnostic_open(o) (!diagnostic_busy)
@@ -446,6 +468,10 @@ static bool diagnostic_busy, fixture_diagnostic_only, skipped, live, stopped, pe
 static u64 session_gen;
 static bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned ms)
 {
+    assert(blocked && bar1_blocked);
+    assert(o->recovering && nv_rs_pci_is_aer_recovering(o->lease));
+    if (resuming)
+        return stopped;
     assert(!o->lease->pdev->master);
     assert(nv_rs_pci_bus_master(o->lease, true) == -EACCES);
     if (ms && !diagnostic_busy && !live && !permanent) {
@@ -478,6 +504,7 @@ static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o)
 
 static bool nv_rs_peer_block_endpoint(struct pci_dev *d)
 {
+    assert(blocked && bar1_blocked == !!attached);
     assert(!d->master);
     if (attached) {
         assert(attached->recovering);
@@ -486,11 +513,13 @@ static bool nv_rs_peer_block_endpoint(struct pci_dev *d)
     }
     return live;
 }
-""" + aer + "\n" + reset + r"""
+""" + aer + "\n" + reset + "\n" + resume + r"""
 int main(void)
 {
     struct pci_driver driver = { "nvidia_rs" };
-    for (unsigned i = 0; i < 64; i++) {
+    for (failure = OK; failure <= COMMIT_DMA; failure++) {
+      for (unsigned i = 0; i < 64; i++) {
+        blocked = bar1_blocked = lost = invalidated = resuming = false;
         fixture_diagnostic_only = i & 32;
         struct pci_dev gpu = {
             .driver = &driver, .vendor = 0x10de, .class = 0x030200, .references = 1,
@@ -513,7 +542,20 @@ int main(void)
             pci_set_master(&gpu);
         }
         int result = nv_rs_aer_error_detected(&gpu, permanent);
-        bool disconnect = live || permanent || (attached && !stopped);
+        bool disconnect = live || permanent || failure == DMABUF || failure == COMMIT_DMA ||
+            (attached && (!stopped || failure != OK));
+        assert(blocked && bar1_blocked == !!attached);
+        assert(invalidated == disconnect);
+        if (attached) {
+            assert(owner.drained == !disconnect);
+            assert(owner.recovering && nv_rs_pci_is_aer_recovering(owner.lease));
+            assert(lost == (disconnect && (!stopped || failure == RETIRING || failure == USERD ||
+                                         (!live && !permanent))));
+            if (disconnect) {
+                assert(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT);
+                assert(nv_rs_pci_bus_master(owner.lease, true) == -EACCES);
+            }
+        }
         assert(result == (disconnect ? PCI_ERS_RESULT_DISCONNECT : PCI_ERS_RESULT_NEED_RESET));
         assert(!gpu.master && skipped == (attached && diagnostic_busy));
         if (!disconnect && attached) {
@@ -524,6 +566,10 @@ int main(void)
             assert(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT);
             assert(nv_rs_pci_bus_master(owner.lease, true) == -EACCES);
             stopped = true;
+            failure = RETIRING;
+            assert(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT);
+            assert(!gpu.master && nv_rs_pci_bus_master(owner.lease, true) == -EACCES);
+            failure = OK;
             if (!fixture_diagnostic_only) {
                 gpu.ignore_set_master = true;
                 assert(nv_rs_aer_slot_reset(&gpu) == PCI_ERS_RESULT_DISCONNECT);
@@ -541,12 +587,18 @@ int main(void)
                 assert(nv_rs_pci_bus_master(owner.lease, true) == -EACCES);
                 assert(!gpu.master);
             }
-            if (!fixture_diagnostic_only)
-                assert(!nv_rs_pci_bus_master(owner.lease, true));
+            /* Only the verified AER restore can enable DMA before resume. */
+            assert(nv_rs_pci_bus_master(owner.lease, true) == -EACCES);
+            resuming = true;
+            nv_rs_aer_resume(&gpu);
+            assert(!owner.recovering && !owner.drained && !bar1_blocked && !blocked);
+            assert(!nv_rs_pci_is_aer_recovering(owner.lease));
+            assert(nv_rs_pci_bus_master(owner.lease, true) == (fixture_diagnostic_only ? -EACCES : 0));
             pci_disable_device(&gpu);
         }
         nv_rs_pci_put(owner.lease);
         assert(gpu.references == 1 && !allocations && !gpu.enables);
+      }
     }
 }
 """
@@ -556,7 +608,7 @@ with tempfile.TemporaryDirectory() as t:
                     "-I", root/"kernel-open/common", "-I", root/"src/nvidia/kernel", "-x", "c", "-", "-o", exe],
                    input=aer_model, text=True, check=True)
     subprocess.run([exe], check=True)
-print("PASS AER preserves recoverable teardown generations, blocks DMA through reset and retains fatal revocation")
+print("PASS AER generation, peer and BAR1 drains, DMA containment through reset and resume (384 cases)")
 
 # A new enough header may still ship with CONFIG_PCI_P2PDMA unset. In
 # that case the kernel provider initializer is a stub returning -EOPNOTSUPP.

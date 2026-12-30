@@ -55,6 +55,7 @@ const DMA:u64=0x20_0000_0000;
 const OFFSET:u64=3*PAGE_4K;
 #[derive(Default)]
 struct State{
+    kind:u64,
     fail_publish:bool,fail_revoke:bool,fail_clear:bool,drains:usize,
     extents:Vec<(u64,u64,u64)>,aperture:u64,pins:usize,maps:usize,calls:usize,attempts:usize,
     alloc:usize,blocks:usize,fail_alloc:usize,fail_pin:usize,bad_phys:usize,fail_map:usize,stage:u32,map_errno:i32,incumbent:usize,
@@ -151,6 +152,7 @@ impl SysmemPageTree{
     "preflight_video_range", "peer_requires_bar1", "peer_has_nvlink", "native_chunks", "prepare_native_range", "install_native_run", "map_peer_bar1"
 ]) + r"""
 fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
+ let kind=x.kind;
  cfg(|c|*c=x);
  let mut t=SysmemPageTree{rm_space_id:17,gpu_id:0x2900,v3:false,root_phys:1,tlb_rollback_pending:false,dev:ptr::null_mut(),peer_mappings:KernelVec::new(),ptes:vec![],failure:fail};
  let mut result=prepare_native_range(&mut t,&RmUserObject{client:1,object:2},0x2800,VA,OFFSET,len);
@@ -161,7 +163,7 @@ fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
  if result.is_ok(){
     assert_eq!(cfg(|x|(x.maps,x.pins)),(count,count));
     for (delta,p,n) in cfg(|x|x.extents.clone()){
-        result=install_native_run(&mut t,VA+delta,BAR+p,n,Protection::ReadWriteAtomic,&mut used,&mut mapped);
+        result=install_native_run(&mut t,VA+delta,BAR+p,n,Protection::ReadWriteAtomic,kind,&mut used,&mut mapped);
         if result.is_err(){break}
     }
     assert!(used);
@@ -172,7 +174,8 @@ fn run(x:State,len:u64,fail:u64)->(Result<(),u32>,usize,u32) {
             let lease=t.peer_mappings.iter().flatten().find(|l|va>=l.va && va+n<=l.va+l.window.bytes).unwrap();
             assert_eq!(va,next);next+=n;
             assert_eq!(pte & 0xff,0x8f);
-            assert_eq!((pte>>8)<<12,lease.window.dma+(va-lease.va));
+            assert_eq!(pte>>56,kind);
+            assert_eq!(((pte>>8)&0x0000_3fff_ffff_ffff)<<12,lease.window.dma+(va-lease.va));
             let (delta,phys,_)=cfg(|x|*x.extents.iter().find(|&&(d,_,b)|va-VA>=d && va-VA+n<=d+b).unwrap());
             assert_eq!(lease.window.bar_phys+(va-lease.va),BAR+phys+((va-VA)-delta));
         }
@@ -253,7 +256,10 @@ fn main(){
  assert_eq!(run(State{extents:vec![(0,96*M,5<<30)],..big()},5<<30,0),(Ok(()),80,0));
  let odd=129*M+4096;
  let scatter=||State{extents:vec![(0,96*M,odd),(odd,850*M+4096,320*M-odd)],..big()};
- assert_eq!(run(scatter(),320*M,0),(Ok(()),6,0));
+ // The unaligned segment boundary exercises both 2 MiB and 4 KiB PTEs.
+ for kind in [0,6] {
+    assert_eq!(run(State{kind,..scatter()},320*M,0),(Ok(()),6,0));
+ }
  assert_eq!(run(State{aperture:256*M,..scatter()},320*M,0),(Err(1),0,21));
  assert_eq!(run(State{aperture:256*M,..big()},320*M,0),(Err(1),0,21));
  assert_eq!(run(State{aperture:256*M,extents:vec![(0,96*M,64*M)],..big()},64*M,0),(Ok(()),1,0));

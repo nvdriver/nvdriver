@@ -3433,14 +3433,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                                 && crate::rmapi_node::nvlink_link_count(mem_gpu_id, vas_gpu_id) > 0;
                         prot = mmu_v2::peer_protection(prot, has_nvlink);
                     }
-                    let kind = if is_peer_vram {
-                        // whatever the object recorded (stock divergence SD-52)
-                        mmu_v2::PTE_KIND_PITCH
-                    } else if format_type == 1 {
-                        mmu_v2::PTE_KIND_GENERIC_16BX2
-                    } else {
-                        u64::from(backing.pte_kind_on(vas_gpu_id))
-                    };
+                    let kind = backing.external_pte_kind(vas_gpu_id, format_type);
                     if let Err(st) = write_external_pages(
                         pin,
                         is_video,

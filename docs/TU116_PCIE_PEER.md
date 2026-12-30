@@ -39,6 +39,13 @@ The default is zero. A value of 31 selects all five pairs. Values above
 bind and unbind attributes. Plan for a reboot to replace a driver that
 holds PCI ownership references.
 
+Install `nvidia_rs_dma_retention.ko` and `nvidia_rs.ko` from the same
+build. The PCI retention module owns GSP DMA claims that may outlive
+the driver. With a manual `insmod` sequence, load it before
+`nvidia_rs.ko`. For `modprobe`, install both modules in the kernel's
+module tree, run `depmod` for that kernel and check
+`modprobe --show-depends nvidia_rs` before restarting the rig.
+
 The process that queries capabilities, enables access and maps memory
 must have `CAP_SYS_ADMIN`. Each operation checks the current caller.
 A GPU omitted from the mask does not participate in the native provider,
@@ -60,6 +67,12 @@ query alone cannot guarantee that a given range fits or that its DMA
 mapping will succeed. Each native requester needs a DMA IOMMU domain.
 A missing or identity domain fails mapping with `-ERANGE` and logs
 `reason=domain`. Bidirectional access requires a DMA domain on both GPUs.
+
+Native TU116 mappings accept the existing memory kinds 0 and 6.
+Both 4 KiB and 2 MiB page-table entries preserve the mapping GPU's
+kind. A request involving native DMA validates every target and
+prepares its leases before installing any entries. If preparation
+fails, UVM releases the unpublished leases and keeps any old mapping.
 
 The built-in UVM path creates and retires a separate DMA mapping for
 each requester. The external UVM bridge cannot represent those mappings
@@ -179,9 +192,11 @@ consumes the obligation and is never replayed.
 
 On the last GPU device-file close, a definite failure to free a channel
 leaves its parent intact. A definite failure to free the device keeps
-its firmware records for cleanup. The detached device and its descendants
-no longer participate in live handle lookups. The client can reuse the
-same handles on another GPU without exposing that GPU to the old cleanup.
+its firmware records for cleanup. When the host device detaches, it
+releases its memory mappers and their operation queues, even if firmware
+cleanup needs a retry. The detached device and its descendants no longer
+participate in live handle lookups. The client can reuse the same handles
+on another GPU without exposing that GPU to the old cleanup.
 Removing the last peer does not release the local firmware objects.
 The surviving GPU keeps its native cleanup rules even if the peer leaves
 before the first file closes. This applies to channel groups, device
@@ -212,8 +227,10 @@ A bulk acknowledgement cannot clear earlier uncertainty. Only a new
 firmware session starts a new generation. It cannot authorize release of
 older backing. A reboot may be needed to recover retained memory.
 
-Suspend gates new peer work on the affected endpoints until resume. A
-PCI error or removal closes admission on that endpoint for the rest
+Suspend gates new peer work on the affected endpoints until resume.
+If a BAR1 drain refuses suspend on a healthy device, rollback restores
+peer access once both system and runtime suspend have cleared.
+A PCI error or removal closes admission on that endpoint for the rest
 of the module lifetime. PCI error recovery blocks bus-master enables
 before waiting for peer admission. A running GSP can still use its
 original DMA generation to finish teardown. A concurrent diagnostic

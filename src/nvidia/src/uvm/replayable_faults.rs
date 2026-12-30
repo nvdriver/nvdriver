@@ -724,6 +724,28 @@ impl ReplayableFaultRing {
         self.cancelled_ready_len = 0;
     }
 
+    /// Resets all software state to match [`Self::new`] in place, avoiding large
+    /// aggregate zero-stores that LLVM can lower to `memset`/`memcpy` in kernel builds.
+    pub fn reset(&mut self) {
+        self.enabled = false;
+        self.max_entries = 0;
+        self.cached_get = 0;
+        self.cached_put = 0;
+        self.total_fetched = 0;
+        self.total_coalesced = 0;
+        self.total_pages_mapped = 0;
+        self.total_replays = 0;
+        self.total_cancels = 0;
+        self.overflow_count = 0;
+        self.clear_pending_replay_start();
+        self.clear_pending_cancel();
+        self.pending_get_sync = false;
+        for slot in &mut self.cancelled_queue {
+            slot.inst_ptr = core::hint::black_box(0);
+            slot.page_va = core::hint::black_box(0);
+        }
+    }
+
     /// Remaining free slots in the cancelled-fault recovery queue.
     #[inline]
     pub fn free_cancel_slots(&self) -> usize {
@@ -867,6 +889,9 @@ impl ReplayableFaultRing {
         dropped
     }
 
+    /// The oldest identity whose cancel completed, for RC recovery. It is the owed cancel's first one too when the same
+    /// fault came back before this (the queue holds an identity once): RC recovery gets it once, not again from
+    /// [`Self::pending_first_cancelled`] when that cancel's flush completes or the ring is given back.
     fn pop_ready_cancelled(&mut self) -> Option<CoalescedFault> {
         if self.cancelled_ready_len == 0 || self.cancelled_len == 0 {
             return None;
@@ -876,6 +901,12 @@ impl ReplayableFaultRing {
         self.cancelled_head = ((head + 1) % MAX_QUEUED_CANCELLED_FAULTS) as u8;
         self.cancelled_len -= 1;
         self.cancelled_ready_len -= 1;
+        if self
+            .pending_first_cancelled
+            .is_some_and(|f| f.inst_ptr == entry.inst_ptr && f.page_va == entry.page_va)
+        {
+            self.pending_first_cancelled = None;
+        }
         Some(entry.to_coalesced())
     }
 
@@ -3269,8 +3300,8 @@ mod tests {
     }
 
     /// An identity the queue held when the cancel was acknowledged, and that RC recovery got while the FB flush after
-    /// it was failing, is not handed on a second time at the give-back: only an identity no queue slot held then is
-    /// restored there.
+    /// it was failing, is not handed on a second time, neither at the give-back, however often the flush failed before
+    /// it, nor by a flush that completes: only an identity no queue slot held then is restored there.
     #[test]
     fn a_delivered_identity_is_not_restored_after_an_acknowledged_cancel() {
         let mut gpu = FlakyCursorGpu::new();
@@ -3304,8 +3335,21 @@ mod tests {
             Some((0x10_0000, 0x7000_0000))
         );
         assert!(ring_state.pending_cancel_global);
-        gpu.inner.fb_flush = 0;
 
+        // the flush completes: the cancel is done, with no identity left to hand on
+        let mut completed = ring_state;
+        gpu.inner.fb_flush = 0;
+        let s = completed
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .unwrap();
+        assert!(!completed.pending_cancel_global && s.first_cancelled.is_none());
+
+        // or it fails again, with the identity in no queue slot any more, and the ring is given back
+        gpu.inner.fb_flush = 1;
+        assert!(ring_state
+            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut RejectAll)
+            .is_err());
+        gpu.inner.fb_flush = 0;
         assert_eq!(ring_state.hand_over(&mut gpu), Ok(()));
         ring_state.resync(&mut gpu).unwrap();
         assert!(!ring_state.pending_cancel_global);

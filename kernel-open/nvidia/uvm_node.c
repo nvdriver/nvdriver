@@ -169,6 +169,11 @@ static bool nv_rs_uvm_proc_reap_pending(void)
     return READ_ONCE(nv_rs_uvm_proc_dying) || READ_ONCE(nv_rs_uvm_proc_dying_root);
 }
 
+/* Every supported kernel exports it, but before Linux 6.4 linux/namei.h declares it only where a distribution
+ * backported that (Ubuntu 22.04 did; RHEL 9 and Debian 12 did not). Repeating the declaration is valid C. */
+int vfs_path_lookup(struct dentry *dentry, struct vfsmount *mnt, const char *name, unsigned int flags,
+                    struct path *path);
+
 /* Whether driver/nvidia-uvm already exists in the global procfs tree (for example from a
  * loaded nvidia-uvm.ko). Every procfs mount shows the same proc_dir_entry tree, so look it
  * up from PID 1's root rather than the caller's, which a chroot or mount namespace can hide.
@@ -383,6 +388,8 @@ void nv_rs_uvm_fault_poll_stop(void);
 void nv_rs_uvm_fault_poll_r620(bool on);
 void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                bool coherent, u32 offset, u64 val);
+void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,
+                               u32 offset, u32 bytes);
 void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
                                      bool coherent, u32 first_offset,
                                      const u64 *vals, u32 count);
@@ -515,12 +522,14 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 
 /* Caller holds `nv_rs_uvm_fault_poll_mutex`. The worker is queued while a reason is set and cancelled (waiting for
  * a running pass) once none is. */
-static void nv_rs_uvm_fault_poll_set_locked(int active)
+static void nv_rs_uvm_fault_poll_set_locked(void)
 {
-    if (nv_rs_uvm_fault_poll_closed)
-        active = 0;
-    atomic_set(&nv_rs_uvm_fault_poll_active, active);
-    if (active)
+    if (nv_rs_uvm_fault_poll_closed) {
+        atomic_set(&nv_rs_uvm_fault_poll_active, 0);
+        cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
+        return;
+    }
+    if (atomic_read(&nv_rs_uvm_fault_poll_active))
         queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_uvm_fault_work, 1);
     else
         cancel_delayed_work_sync(&nv_rs_uvm_fault_work);
@@ -529,7 +538,9 @@ static void nv_rs_uvm_fault_poll_set_locked(int active)
 static void nv_rs_uvm_fault_poll_want(int reason)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
-    nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) | reason);
+    if (!nv_rs_uvm_fault_poll_closed)
+        atomic_or(reason, &nv_rs_uvm_fault_poll_active);
+    nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
@@ -558,8 +569,8 @@ void nv_rs_uvm_fault_poll_backfill(void)
 void nv_rs_uvm_fault_poll_stop(void)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
-    nv_rs_uvm_fault_poll_set_locked(atomic_read(&nv_rs_uvm_fault_poll_active) &
-                                    ~NV_RS_UVM_FAULT_POLL_LEGACY);
+    atomic_andnot(NV_RS_UVM_FAULT_POLL_LEGACY, &nv_rs_uvm_fault_poll_active);
+    nv_rs_uvm_fault_poll_set_locked();
     if (atomic_read(&nv_rs_uvm_fault_poll_active)) {
         mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
         mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
@@ -567,20 +578,25 @@ void nv_rs_uvm_fault_poll_stop(void)
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
+/* Caller holds `nv_rs_uvm_fault_poll_mutex`. Updates the R620 bit without disturbing concurrent worker clears. */
+static void nv_rs_uvm_fault_poll_r620_update_locked(void)
+{
+    if (nv_rs_uvm_fault_poll_r620_count > 0 && !nv_rs_uvm_fault_poll_closed)
+        atomic_or(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+    else
+        atomic_andnot(NV_RS_UVM_FAULT_POLL_R620, &nv_rs_uvm_fault_poll_active);
+}
+
 /* One GA10x R620 replayable buffer registered with GSP-RM (`on`), or unregistered: the worker runs while any is. */
 void nv_rs_uvm_fault_poll_r620(bool on)
 {
-    int active;
-
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     if (on)
         nv_rs_uvm_fault_poll_r620_count++;
     else if (nv_rs_uvm_fault_poll_r620_count > 0)
         nv_rs_uvm_fault_poll_r620_count--;
-    active = atomic_read(&nv_rs_uvm_fault_poll_active) & ~NV_RS_UVM_FAULT_POLL_R620;
-    if (nv_rs_uvm_fault_poll_r620_count > 0)
-        active |= NV_RS_UVM_FAULT_POLL_R620;
-    nv_rs_uvm_fault_poll_set_locked(active);
+    nv_rs_uvm_fault_poll_r620_update_locked();
+    nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
@@ -588,15 +604,10 @@ void nv_rs_uvm_fault_poll_r620(bool on)
  * invalidation that cannot finish without quiescence). The worker sees the reason cleared on its next check. */
 void nv_rs_uvm_fault_poll_r620_abandon(void)
 {
-    int active;
-
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     if (nv_rs_uvm_fault_poll_r620_count > 0)
         nv_rs_uvm_fault_poll_r620_count--;
-    active = atomic_read(&nv_rs_uvm_fault_poll_active) & ~NV_RS_UVM_FAULT_POLL_R620;
-    if (nv_rs_uvm_fault_poll_r620_count > 0)
-        active |= NV_RS_UVM_FAULT_POLL_R620;
-    atomic_set(&nv_rs_uvm_fault_poll_active, active);
+    nv_rs_uvm_fault_poll_r620_update_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
@@ -605,7 +616,7 @@ static void nv_rs_uvm_fault_poll_shutdown(void)
 {
     mutex_lock(&nv_rs_uvm_fault_poll_mutex);
     nv_rs_uvm_fault_poll_closed = true;
-    nv_rs_uvm_fault_poll_set_locked(0);
+    nv_rs_uvm_fault_poll_set_locked();
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 
@@ -635,8 +646,10 @@ static DEFINE_MUTEX(nv_rs_uvm_cpu_dma_lock);
 void *nv_rs_uvm_dev_get(u32 gpu_id)
 {
     struct device *dev = nv_rs_rmapi_gpu_device_get(gpu_id);
+    /* On each CPU page's first DMA map, check the current mask and the GPU's
+     * default width in the same locked lookup. */
     if (dev)
-        nv_rs_rmapi_gpu_negotiate_dma(gpu_id, nv_rs_rmapi_gpu_dma_bits(gpu_id));
+        nv_rs_rmapi_gpu_ensure_default_dma(gpu_id);
     return dev;
 }
 
@@ -1505,7 +1518,7 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
             if (!page)
                 return -ENOMEM;
             if (nv_rs_uvm_dma_maps_directly(dev, (u64)PFN_PHYS(page_to_pfn(page)))) {
-                dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_TO_DEVICE);
+                dma = dma_map_page(dev, page, 0, PAGE_SIZE, DMA_BIDIRECTIONAL);
                 if (!dma_mapping_error(dev, dma)) {
                     *dma_out = (u64)dma;
                     *cpu_out = page_address(page);
@@ -1538,7 +1551,7 @@ void nv_rs_uvm_free_pt_page_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
         if (coherent) {
             dma_free_coherent(dev, PAGE_SIZE, cpu_ptr, (dma_addr_t)dma_addr);
         } else {
-            dma_unmap_page(dev, (dma_addr_t)dma_addr, PAGE_SIZE, DMA_TO_DEVICE);
+            dma_unmap_page(dev, (dma_addr_t)dma_addr, PAGE_SIZE, DMA_BIDIRECTIONAL);
             __free_page(virt_to_page(cpu_ptr));
         }
     } else {
@@ -1837,14 +1850,23 @@ void nv_rs_uvm_write64_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
 
     if (!cpu_ptr || offset > PAGE_SIZE - sizeof(u64))
         return;
-    if (dev && !coherent)
-        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + offset),
-                                sizeof(u64), DMA_TO_DEVICE);
+    nv_rs_uvm_sync_pt_for_cpu(dev_ptr, dma_addr, coherent, offset, sizeof(u64));
     smp_wmb();
     WRITE_ONCE(*(u64 *)((u8 *)cpu_ptr + offset), val);
     if (dev && !coherent)
         dma_sync_single_for_device(dev, (dma_addr_t)(dma_addr + offset),
-                                   sizeof(u64), DMA_TO_DEVICE);
+                                   sizeof(u64), DMA_BIDIRECTIONAL);
+}
+
+void nv_rs_uvm_sync_pt_for_cpu(void *dev_ptr, u64 dma_addr, bool coherent,
+                               u32 offset, u32 bytes)
+{
+    struct device *dev = dev_ptr;
+
+    if (!dev || coherent || bytes == 0 || offset > PAGE_SIZE || bytes > PAGE_SIZE - offset)
+        return;
+    dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + offset),
+                            bytes, DMA_BIDIRECTIONAL);
 }
 
 static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
@@ -1861,9 +1883,7 @@ static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dm
     bytes = (size_t)count * sizeof(u64);
     if (first_offset > PAGE_SIZE - bytes || (first_offset & (sizeof(u64) - 1)) != 0)
         return;
-    if (dev && !coherent)
-        dma_sync_single_for_cpu(dev, (dma_addr_t)(dma_addr + first_offset),
-                                bytes, DMA_TO_DEVICE);
+    nv_rs_uvm_sync_pt_for_cpu(dev_ptr, dma_addr, coherent, first_offset, (u32)bytes);
     smp_wmb();
     dst = (u64 *)((u8 *)cpu_ptr + first_offset);
     if (vals) {
@@ -1876,7 +1896,7 @@ static void nv_rs_uvm_store64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dm
     smp_wmb();
     if (dev && !coherent)
         dma_sync_single_for_device(dev, (dma_addr_t)(dma_addr + first_offset),
-                                   bytes, DMA_TO_DEVICE);
+                                   bytes, DMA_BIDIRECTIONAL);
 }
 
 void nv_rs_uvm_write64_batch_for_dev(void *dev_ptr, void *cpu_ptr, u64 dma_addr,
@@ -2163,6 +2183,10 @@ struct nv_rs_hmm_block {
     /* a CPU invalidation callback is retiring pages of this block and drops nv_rs_hmm_lock between retries, so the
      * fault worker requeues its pages rather than mapping them meanwhile (nv_rs_uvm_hmm_invalidate) */
     unsigned int invalidating;
+    /* how many CPU invalidations retired pages of this block; not a migration's of the driver's own, which the notifier
+     * skips. A migration that sees it change does not map what it moved: the CPU mapping it moved may be gone, and the
+     * video page is then free once the migration ends (nv_rs_uvm_hmm_migrate) */
+    u64 invalidations;
     /* the tree lost its video memory before its GPU's DMA was confirmed stopped: its pages are held until
      * nv_rs_uvm_hmm_gpu_quiesced */
     bool lost;
@@ -2396,6 +2420,7 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     first = (start - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     last = (end - 1 - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
     block->invalidating++;
+    block->invalidations++;
     for (;;) {
         pass_start = jiffies;
         if (nv_rs_uvm_hmm_retire_pass(block, first, last))
@@ -3477,7 +3502,7 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
 {
     struct nv_rs_hmm_block *block = d->block;
     u64 page = (d->addr >> PAGE_SHIFT) & (NV_RS_HMM_BLOCK_PAGES - 1);
-    u64 vid = d->vid, src = 0, stale = 0, old_pfn;
+    u64 vid = d->vid, src = 0, stale = 0, old_pfn, invalidations;
     void *dev = NULL;
     u32 res;
     int what, err;
@@ -3487,9 +3512,14 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
      * retiring is not mapped into meanwhile (nv_rs_uvm_hmm_map queues the page again); both under nv_rs_hmm_lock */
     nv_rs_hmm_lock();
     held = test_bit(page, block->held) || block->invalidating;
+    invalidations = block->invalidations;
     nv_rs_hmm_unlock();
     if (held)
         return;
+    /* an invalidation counted above changes the page tables before the page is isolated; a later one, counted, may
+     * drop the migration entry and with it the page's only mapping (MADV_DONTNEED of another thread takes mmap_lock
+     * for read too) */
+    nv_rs_hmm_notifier_settle(block->notifier);
     what = nv_rs_hmm_migrate_setup(d->mig, d->devmem, d->mm, d->addr, block);
     if (what < 0)
         return;
@@ -3609,10 +3639,10 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
         } else {
             res = nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, false, NULL);
         }
-    } else if (block->invalidating) {
-        /* an invalidation started since: the page moves, its fault waits for the pass after the invalidation. A
-         * UVM_MIGRATE succeeds unmapped: stock's invalidation waits for the block lock its migration holds and then
-         * unmaps the page it mapped, which leaves the same state */
+    } else if (block->invalidating || block->invalidations != invalidations) {
+        /* an invalidation started since, and may have ended: the page moves, its fault waits for the pass after the
+         * invalidation. A UVM_MIGRATE succeeds unmapped: stock's invalidation waits for the block lock its migration
+         * holds and then unmaps the page it mapped, which leaves the same state */
         res = d->api ? NV_RS_HMM_NOT_MAPPED :
                        nv_rs_uvm_hmm_resolved(d->gpu_id, d->va_space, d->addr, d->write, 0, false, false, true, NULL);
         if (test_bit(page, block->mapped))
@@ -3943,9 +3973,9 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         return err;
     }
     if (nv_rs_runtime_engines())
-        pr_info("nvidia_rs: UVM open caller_libcuda=%s open_module=%d\n",
-                caller_ver_len ? caller_ver : "-",
-                nv_rs_uvm_file_open_module(handle->state) ? 1 : 0);
+        pr_debug("nvidia_rs: UVM open caller_libcuda=%s open_module=%d\n",
+                 caller_ver_len ? caller_ver : "-",
+                 nv_rs_uvm_file_open_module(handle->state) ? 1 : 0);
     file->f_mapping = handle->mapping;
     mutex_lock(&nv_rs_uvm_lock);
     list_add(&handle->link, &nv_rs_uvm_handles);
