@@ -30,8 +30,8 @@ def checked_report(root, ref):
         raise ValueError("report SHA256 required")
     try:
         path = (root / name).resolve(strict=True)
-    except RuntimeError as exc:
-        # Before Python 3.13, pathlib reports symlink loops as RuntimeError.
+    except (RuntimeError, OSError) as exc:
+        # Before Python 3.13, pathlib reports symlink loops as RuntimeError; 3.13+ raises OSError (ELOOP).
         raise ValueError(f"{name}: {exc}") from exc
     if not path.is_relative_to(root) or not path.is_file():
         raise ValueError("report outside evidence directory")
