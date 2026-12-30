@@ -1,6 +1,7 @@
 """Test archive publication with synthetic input files and archive writers."""
 
 import fcntl
+import functools
 import gzip
 import hashlib
 import inspect
@@ -133,6 +134,20 @@ def _thread_children_path():
     return Path(f"/proc/{os.getpid()}/task/{threading.get_native_id()}/children")
 
 
+@functools.lru_cache(maxsize=1)
+def _proc_children_capability():
+    """Check once whether this kernel exposes /proc/<pid>/task/<tid>/children (CONFIG_PROC_CHILDREN)."""
+    path = _thread_children_path()
+    try:
+        path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return (
+            False,
+            f"per-thread children snapshot unavailable at {path} (requires Linux CONFIG_PROC_CHILDREN): {exc}",
+        )
+    return True, None
+
+
 def _thread_children():
     """Return direct child PIDs owned by the current thread on Linux."""
     path = _thread_children_path()
@@ -197,6 +212,9 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
         kwargs["stdin"] = subprocess.PIPE
     if capture_output:
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    available, skip_reason = _proc_children_capability()
+    if not available:
+        raise unittest.SkipTest(skip_reason)
     before_children = _thread_children()
     launched = []
     try:
@@ -530,6 +548,7 @@ class ArchiveBuildTests(unittest.TestCase):
     def test_run_rejects_unavailable_children_snapshot_before_launch(self):
         missing = self.root / "no-such-children"
         with (
+            mock.patch(f"{__name__}._proc_children_capability", return_value=(True, None)),
             mock.patch(f"{__name__}._thread_children_path", return_value=missing),
             mock.patch(f"{__name__}._TrackedPopen") as popen_mock,
             self.assertRaisesRegex(RuntimeError, "children snapshot unavailable"),
@@ -540,12 +559,34 @@ class ArchiveBuildTests(unittest.TestCase):
         unreadable = mock.Mock()
         unreadable.read_text.side_effect = PermissionError("permission denied")
         with (
+            mock.patch(f"{__name__}._proc_children_capability", return_value=(True, None)),
             mock.patch(f"{__name__}._thread_children_path", return_value=unreadable),
             mock.patch(f"{__name__}._TrackedPopen") as popen_mock,
             self.assertRaisesRegex(RuntimeError, "children snapshot unavailable"),
         ):
             run(["/bin/sh", "-c", "true"], timeout=5)
         popen_mock.assert_not_called()
+
+    def test_run_skips_when_proc_children_capability_is_unavailable(self):
+        missing = self.root / "no-such-children"
+        unreadable = mock.Mock()
+        unreadable.read_text.side_effect = PermissionError("permission denied")
+        for label, fake_path in (("missing", missing), ("unreadable", unreadable)):
+            with self.subTest(case=label):
+                _proc_children_capability.cache_clear()
+                try:
+                    with (
+                        mock.patch(f"{__name__}._thread_children_path", return_value=fake_path) as path_mock,
+                        mock.patch(f"{__name__}._TrackedPopen") as popen_mock,
+                    ):
+                        for _ in range(2):
+                            with self.assertRaisesRegex(unittest.SkipTest, "CONFIG_PROC_CHILDREN"):
+                                run(["/bin/sh", "-c", "true"], timeout=5)
+                    # Capability check is cached once rather than probing on every run() call.
+                    path_mock.assert_called_once()
+                    popen_mock.assert_not_called()
+                finally:
+                    _proc_children_capability.cache_clear()
 
     @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
     def test_interrupt_before_setsid_falls_back_to_direct_kill(self):
