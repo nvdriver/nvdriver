@@ -75,13 +75,77 @@ descendant.wait(timeout=6)
             self.assert_cleanup(subprocess.TimeoutExpired(["gcc"], 120))
         sleep.assert_called_once_with(0.25)
 
-    def test_sigterm_during_grace_still_sigkills_group(self):
+    def _run_sigterm_during_grace(self, call_fn, expected_exc):
+        events = []
+        proc = Mock(pid=1234, returncode=None, stdin=None, stdout=Mock(), stderr=None)
+        proc.communicate.side_effect = subprocess.TimeoutExpired(["gcc"], 120)
+        proc.poll.return_value = None
+        proc.wait.side_effect = lambda **kw: events.append(("wait", kw))
+        proc.stdout.close.side_effect = lambda: events.append(("close",))
+
         def terminate_during_grace(_seconds):
+            events.append(("sleep", _seconds))
             signal.raise_signal(signal.SIGTERM)
 
-        with patch.object(time, "sleep", side_effect=terminate_during_grace) as sleep:
-            self.assert_cleanup(subprocess.TimeoutExpired(["gcc"], 120))
+        with (
+            patch.object(subprocess, "Popen", return_value=proc) as popen,
+            patch.object(os, "waitid", create=True),
+            patch.object(
+                os, "killpg", side_effect=lambda pgid, sig: events.append(("killpg", pgid, sig))
+            ),
+            patch.object(
+                os, "kill", side_effect=lambda pid, sig: events.append(("kill", pid, sig))
+            ),
+            patch.object(time, "sleep", side_effect=terminate_during_grace) as sleep,
+            self.assertRaises(expected_exc) as raised,
+        ):
+            call_fn()
+        self.assertTrue(popen.call_args.kwargs["start_new_session"])
         sleep.assert_called_once_with(0.25)
+        return raised.exception, events
+
+    def test_sigterm_during_grace_still_sigkills_group(self):
+        exc, events = self._run_sigterm_during_grace(
+            lambda: oracle._run_bounded(["gcc"], timeout=120),
+            SystemExit,
+        )
+        self.assertEqual(exc.code, 128 + signal.SIGTERM)
+        self.assertEqual(
+            events,
+            [
+                ("killpg", 1234, signal.SIGTERM),
+                ("sleep", 0.25),
+                ("killpg", 1234, signal.SIGKILL),
+                ("wait", {"timeout": 1}),
+                ("close",),
+            ],
+        )
+
+    def test_sigterm_during_grace_forwards_termination_after_cleanup(self):
+        from _process_group import run_process_group
+
+        prev_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        try:
+            _, events = self._run_sigterm_during_grace(
+                lambda: run_process_group(
+                    ["gcc"], timeout=120, forward_termination=True, termination_grace=0.25
+                ),
+                subprocess.TimeoutExpired,
+            )
+        finally:
+            signal.signal(signal.SIGTERM, prev_term)
+        self.assertEqual(
+            events,
+            [
+                ("killpg", 1234, signal.SIGTERM),
+                ("sleep", 0.25),
+                ("killpg", 1234, signal.SIGKILL),
+                ("wait", {"timeout": 1}),
+                ("close",),
+                ("kill", os.getpid(), signal.SIGTERM),
+            ],
+        )
 
     def assert_cleanup(self, interrupt):
         proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)

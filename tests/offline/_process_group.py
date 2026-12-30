@@ -273,12 +273,15 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                     signum = disarm()
                 if signum is not None:
                     suppress_sigint_resend(True)
+                cleanup_pending = []
                 if proc is not None:
                     if not succeeded:
                         # An unreaped leader pins the PGID, even if a descendant
                         # alone holds a pipe open. Cleanup errors must not replace
                         # the communication failure.
-                        with _defer_cancellation(signals=(signal.SIGTERM, signal.SIGHUP)):
+                        with _defer_cancellation(
+                            signals=(signal.SIGTERM, signal.SIGHUP)
+                        ) as cleanup_pending:
                             _cleanup_group(
                                 proc,
                                 failed_error,
@@ -291,6 +294,10 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                             # flush during cleanup must not mask a communication error.
                             with suppress(OSError):
                                 stream.close()
+                if signum is None and cleanup_pending:
+                    handler, pending_signum, frame = cleanup_pending[0]
+                    suppress_sigint_resend(True)
+                    handler(pending_signum, frame)
 
     result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     if check:
