@@ -1055,9 +1055,12 @@ fn qualify_p0_rail(regs: &mut impl RegisterIo) -> bool {
 
 // Stock divergence SD-200: require the Standard open-loop curve above the boot allowance.
 fn p0_rail_ceiling(pwm0: u32, pwm1: u32, qualify: bool) -> Option<u16> {
-    use super::pmu_volt::{PwmVoltScale, max_ndiv_for_volt_ceiling};
+    use super::pmu_volt::{max_ndiv_for_volt_ceiling, PwmVoltScale};
     let uv = if qualify {
-        PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1).settled()?.rail_uv
+        PwmVoltScale::STANDARD
+            .decode_sample(pwm0, pwm1)
+            .settled()?
+            .rail_uv
     } else {
         vid_pwm_to_rail_uv(pwm0, pwm1)?
     };
