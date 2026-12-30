@@ -11861,7 +11861,7 @@ impl LiveEngine {
         let mut io = IrqCheckedIo(self.pci, None);
         if !latch_clear && !quarantine_hub {
             match peek_non_replayable_mmu_fault(&mut io) {
-                Ok(None) => {}
+                Ok(None) => latch_clear = true,
                 Ok(Some(next)) if last_fault == Some(next) => quarantine_hub = true,
                 Ok(Some(_)) => {
                     // Eight distinct faults drained and another distinct fault is latched;
