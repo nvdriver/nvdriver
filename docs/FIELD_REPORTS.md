@@ -59,6 +59,15 @@ telemetry read that is denied, the report keeps the `denied` state, a null
 value and the symbolic errno in JSON.
 
 For a standalone link reading, use `nvdriver_status.py --pcie-link BDF`.
+On an active Quadro GV100 (`0x1dba`) or Tesla V100 PCIe 16 GiB (`0x1db4`)
+bound to nvdriver, `nvdriver_status.py --pcie-counters BDF` opens GPU device
+nodes through NVML in a worker with a five-second timeout. It samples TX and
+RX throughput, the replay counter, and volatile counts of corrected and
+uncorrected device-memory ECC errors. Each reading includes its status.
+A successful zero is numeric and an unavailable reading is null. A binding
+change or resume during sampling invalidates the readings. Throughput
+readings use separate NVML sampling windows and describe endpoint traffic.
+The field report collects PCIe link state through sysfs only.
 
 ### Benchmark results
 

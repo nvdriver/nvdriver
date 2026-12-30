@@ -3,7 +3,10 @@
 import errno
 import io
 import json
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -16,6 +19,7 @@ else:
 
 # The status fixture puts the repository's tools directory on sys.path.
 import collect_field_report as collector
+import nvdriver_pcie_counters as pcie_counters
 
 status = fixture.status
 PEER_BDF, TARGET_BDF = fixture.PEER_BDF, fixture.TARGET_BDF
@@ -127,6 +131,162 @@ class VramConsumerTests(VramFixture):
                 self.assertEqual(readings["current_link_speed"]["value"], 8.0)
                 sample = readings["current_link_width"]
                 self.assertEqual((sample["state"], sample["value"]), (state, value))
+
+    @staticmethod
+    def _counter_result():
+        payload = {key: ["valid", 0, None] for key in pcie_counters.QUERIES}
+        payload["dram_ecc_corrected"] = ["unsupported", None, 3]
+        return subprocess.CompletedProcess([], 0, json.dumps(payload))
+
+    def test_pcie_counter_states_preserve_zero_and_bound_worker(self):
+        runner = mock.Mock(return_value=self._counter_result())
+        readings = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs, runner=runner)
+        self.assertEqual(runner.call_args.args[0][-1], TARGET_BDF)
+        self.assertEqual(runner.call_args.kwargs["timeout"], 5)
+        self.assertEqual(readings["pcie_replay"]["value"], 0)
+        self.assertEqual(readings["pcie_replay"]["state"], "valid")
+        self.assertIsNone(readings["dram_ecc_corrected"]["value"])
+        self.assertEqual(readings["dram_ecc_corrected"]["nvml_status"], 3)
+        runner.side_effect = subprocess.TimeoutExpired("counter worker", 5)
+        readings = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs, runner=runner)
+        self._assert_counter_gap(readings, "timed_out")
+        runner.reset_mock()
+        (self.target.parent / "driver").unlink()
+        readings = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs, runner=runner)
+        self._assert_counter_gap(readings, "missing_driver")
+        runner.assert_not_called()
+
+    def _assert_counter_gap(self, samples, state):
+        self.assertEqual(set(samples), set(pcie_counters.QUERIES))
+        for sample in samples.values():
+            self.assertEqual(sample["state"], state)
+            self.assertIsNone(sample["value"])
+
+    def test_pcie_counters_bound_reap_of_stuck_worker(self):
+        proc = mock.MagicMock()
+        proc.__enter__.return_value = proc
+        proc.returncode = None
+        proc.pid = 1234
+        proc.communicate.side_effect = subprocess.TimeoutExpired("worker", 5)
+
+        def stuck(timeout=None):
+            self.assertEqual(timeout, 0.2, "unbounded worker reap")
+            raise subprocess.TimeoutExpired("worker", timeout)
+
+        proc.wait.side_effect = stuck
+        with mock.patch.object(subprocess, "Popen", return_value=proc) as start:
+            samples = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs)
+        self._assert_counter_gap(samples, "timed_out")
+        start.assert_called_once_with(mock.ANY, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True, close_fds=True)
+        self.assertEqual(proc.mock_calls, [
+            mock.call.communicate(timeout=5), mock.call.kill(), mock.call.stdout.close(),
+            mock.call.stderr.close(), mock.call.wait(timeout=0.2),
+        ])
+
+    def test_pcie_counters_return_while_real_child_holds_stdout(self):
+        # Deliver an ignored signal in place of SIGKILL to model a task that
+        # remains alive with the write end open. Cleanup sends the real SIGKILL.
+        script = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(15)"
+        child = subprocess.Popen([sys.executable, "-B", "-c", script], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(child.wait, timeout=2)
+        self.addCleanup(child.kill)
+        self.addCleanup(child.stdout.close)
+        with mock.patch.object(subprocess, "Popen", return_value=child), \
+                mock.patch.object(child, "kill", child.terminate):
+            start = time.monotonic()
+            samples = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs)
+            elapsed = time.monotonic() - start
+        self._assert_counter_gap(samples, "timed_out")
+        self.assertLess(elapsed, 8)
+        self.assertIsNone(child.poll())
+        self.assertTrue(child.stdout.closed)
+
+    def test_pcie_counter_worker_errors_are_unavailable(self):
+        for code, output in ((1, self._counter_result().stdout), (0, "{"), (0, "{}"), (0, "null")):
+            with self.subTest(code=code, output=output):
+                runner = mock.Mock(return_value=subprocess.CompletedProcess([], code, output))
+                samples = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs, runner=runner)
+                self._assert_counter_gap(samples, "unavailable")
+        with mock.patch.object(subprocess, "Popen", side_effect=OSError(errno.EIO, "spawn")):
+            samples = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs)
+        self._assert_counter_gap(samples, "unavailable")
+
+    def test_pcie_counter_worker_closes_pipes(self):
+        for error in (None, OSError(errno.EIO, "pipe"), subprocess.TimeoutExpired("worker", 5)):
+            with self.subTest(error=error):
+                proc = mock.Mock(returncode=0, stderr=None)
+                proc.communicate.return_value = self._counter_result().stdout, None
+                proc.communicate.side_effect = error
+                proc.kill.side_effect = ProcessLookupError()
+                with mock.patch.object(subprocess, "Popen", return_value=proc):
+                    samples = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs)
+                proc.stdout.close.assert_called_once_with()
+                if error is None:
+                    self.assertEqual(samples["pcie_tx"]["state"], "valid")
+                    proc.kill.assert_not_called()
+                    proc.wait.assert_not_called()
+                else:
+                    self._assert_counter_gap(samples, "unavailable" if isinstance(error, OSError) else "timed_out")
+                    proc.wait.assert_called_once_with(timeout=0.2)
+
+    def test_pcie_counters_gate_before_starting_worker(self):
+        for path, value, state in (
+            ("nvdriver/diagnostic_only", "1", "unsupported"),
+            ("nvdriver/aer_recovering", "1", "unavailable"),
+            ("power/runtime_status", "suspended", "unavailable"),
+            ("nvdriver/chip_id", "0x170", "unsupported"),
+            ("device", "0x1db6", "unsupported"),
+        ):
+            with self.subTest(path=path):
+                runner = mock.Mock(return_value=self._counter_result())
+                fact = self.target.parent / path
+                original = fact.read_text()
+                fact.write_text(value + "\n")
+                samples = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs, runner=runner)
+                fact.write_text(original)
+                runner.assert_not_called()
+                self._assert_counter_gap(samples, state)
+
+    def test_pcie_counters_recheck_binding_before_launch(self):
+        read_guard = status._read_sample_guard
+        runner = mock.Mock()
+
+        def rebind(device, fd):
+            guard = read_guard(device, fd)
+            fixture._replace_binding_group(self.target)
+            return guard
+
+        with mock.patch.object(status, "_read_sample_guard", side_effect=rebind):
+            samples = pcie_counters.observe_pcie_counters(TARGET_BDF, self.sysfs, runner=runner)
+        runner.assert_not_called()
+        self._assert_counter_gap(samples, "removed")
+
+    def test_pcie_counters_discard_worker_results_and_errors_after_rebind(self):
+        for error in (None, subprocess.TimeoutExpired("worker", 5), PermissionError(errno.EACCES, "worker")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                device = fixture._stage_pci(root, TARGET_BDF, "nvidia_rs")
+
+                def rebind(*_, failure=error, group=device / "nvdriver", **_kwargs):
+                    fixture._replace_binding_group(group)
+                    if failure:
+                        raise failure
+                    return self._counter_result()
+
+                samples = pcie_counters.observe_pcie_counters(TARGET_BDF, root, runner=rebind)
+                self._assert_counter_gap(samples, "removed")
+                for sample in samples.values():
+                    self.assertNotIn("nvml_status", sample)
+                    self.assertNotIn("errno", sample)
+
+    def test_pcie_counters_discard_readings_across_resume(self):
+        def resume(*_args, **_kwargs):
+            (self.peer / "resume_count").write_text("1\n")
+            return self._counter_result()
+
+        samples = pcie_counters.observe_pcie_counters(PEER_BDF, self.sysfs, runner=resume)
+        self._assert_counter_gap(samples, "unavailable")
 
     def test_old_driver_foreign_driver_and_partial_file_set(self):
         (self.target / SEQUENCE).unlink()
