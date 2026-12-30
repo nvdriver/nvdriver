@@ -987,10 +987,14 @@ impl LiveIrqContext {
     }
 
     fn load_servicer(&self) -> StormGuardedServicer {
-        let (pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent) =
-            StormGuardedServicer::unpack_sched_err_state(
-                self.pfifo_sched_err_state.load(Ordering::Acquire),
-            );
+        let (
+            pfifo_last_sched_err,
+            pfifo_sched_err_streak,
+            pfifo_sched_err_rc_sent,
+            pfifo_sched_err_quarantined,
+        ) = StormGuardedServicer::unpack_sched_err_state(
+            self.pfifo_sched_err_state.load(Ordering::Acquire),
+        );
         StormGuardedServicer {
             active_mask: self.active_mask.load(Ordering::Acquire),
             stuck_mask: self.stuck_mask.load(Ordering::Acquire),
@@ -1002,6 +1006,7 @@ impl LiveIrqContext {
             pfifo_last_sched_err,
             pfifo_sched_err_streak,
             pfifo_sched_err_rc_sent,
+            pfifo_sched_err_quarantined,
         }
     }
 
@@ -1076,6 +1081,8 @@ impl LiveIrqContext {
                     retry_servicer.pfifo_last_sched_err = servicer.pfifo_last_sched_err;
                     retry_servicer.pfifo_sched_err_streak = servicer.pfifo_sched_err_streak;
                     retry_servicer.pfifo_sched_err_rc_sent = servicer.pfifo_sched_err_rc_sent;
+                    retry_servicer.pfifo_sched_err_quarantined =
+                        servicer.pfifo_sched_err_quarantined;
                     if servicer.stuck_mask != 0 {
                         retry_servicer.stuck_mask |= servicer.stuck_mask;
                         retry_servicer.active_mask &= !servicer.stuck_mask;
@@ -3474,8 +3481,9 @@ impl LiveEngine {
         let prev_hub_quarantined =
             preserve_hub_state && (self.irq_servicer.stuck_mask & PMC_BIT_HUB) != 0;
         let prev_hub_paused = preserve_hub_state && self.irq_servicer.hub_paused_for_capacity;
-        let prev_pfifo_quarantined =
-            preserve_pfifo_sched_state && (self.irq_servicer.stuck_mask & PMC_BIT_PFIFO) != 0;
+        let prev_pfifo_quarantined = preserve_pfifo_sched_state
+            && self.irq_servicer.pfifo_sched_err_quarantined
+            && (self.irq_servicer.stuck_mask & PMC_BIT_PFIFO) != 0;
         let prev_quarantined_hub_fault = if prev_hub_quarantined || prev_hub_paused {
             self.load_quarantined_hub_fault()
         } else {
@@ -3505,6 +3513,7 @@ impl LiveEngine {
             servicer.pfifo_last_sched_err = self.irq_servicer.pfifo_last_sched_err;
             servicer.pfifo_sched_err_streak = self.irq_servicer.pfifo_sched_err_streak;
             servicer.pfifo_sched_err_rc_sent = self.irq_servicer.pfifo_sched_err_rc_sent;
+            servicer.pfifo_sched_err_quarantined = prev_pfifo_quarantined;
         }
         servicer.quarantined_hub_fault = prev_quarantined_hub_fault;
         servicer.pgraph_fifo_restore_pending = self.pgraph_fifo_restore_pending;
@@ -3551,6 +3560,7 @@ impl LiveEngine {
             pgraph_only.pfifo_last_sched_err = servicer.pfifo_last_sched_err;
             pgraph_only.pfifo_sched_err_streak = servicer.pfifo_sched_err_streak;
             pgraph_only.pfifo_sched_err_rc_sent = servicer.pfifo_sched_err_rc_sent;
+            pgraph_only.pfifo_sched_err_quarantined = servicer.pfifo_sched_err_quarantined;
             if run(self, &mut pgraph_only, outcome, &mut batch) {
                 servicer = pgraph_only;
                 drained = true;
@@ -41964,9 +41974,27 @@ mod tests {
             assert_eq!(eng.irq_servicer.stuck_mask, 0);
             assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
-            // 3. Prior PFIFO quarantine is preserved when teardown is unconfirmed.
+            // 3a. Unrelated PFIFO quarantine (e.g. transient-I/O retry exhaustion with
+            //     streak=0 and `pfifo_sched_err_quarantined=false`) must STILL be probed
+            //     and recovered across a preserving channel-miss refresh once I/O recovers.
+            let mut io_quarantined = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            io_quarantined.active_mask = 0;
+            io_quarantined.stuck_mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            eng.irq_servicer = io_quarantined;
+            if let Some(ctx) = eng.live_irq_ctx() {
+                ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, io_quarantined);
+            }
+            eng.set_pfifo_sched_preserve_on_refresh(true);
+            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
+            assert_eq!(eng.irq_servicer.stuck_mask, 0);
+            assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
+
+            // 3b. Scheduler-breaker PFIFO quarantine (`pfifo_sched_err_quarantined=true`)
+            //     is preserved when teardown is unconfirmed.
             seeded.active_mask = PMC_BIT_PGRAPH;
             seeded.stuck_mask = PMC_BIT_PFIFO;
+            seeded.pfifo_sched_err_quarantined = true;
             eng.irq_servicer = seeded;
             if let Some(ctx) = eng.live_irq_ctx() {
                 ctx.sync_from_engine(eng.pci, eng.gpu_id, eng.runtime_gen, seeded);
@@ -41975,6 +42003,7 @@ mod tests {
             assert_eq!(eng.irq_servicer.stuck_mask, PMC_BIT_PFIFO);
             assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PGRAPH);
             assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 16);
+            assert!(eng.irq_servicer.pfifo_sched_err_quarantined);
 
             // 4. Confirmed teardown (`preserve = false`) clears scheduler-error state and
             //    rearms PMC_BIT_PFIFO cleanly.
@@ -41983,6 +42012,7 @@ mod tests {
             assert_eq!(eng.irq_servicer.pfifo_last_sched_err, 0);
             assert_eq!(eng.irq_servicer.pfifo_sched_err_streak, 0);
             assert!(!eng.irq_servicer.pfifo_sched_err_rc_sent);
+            assert!(!eng.irq_servicer.pfifo_sched_err_quarantined);
             assert_eq!(eng.irq_servicer.stuck_mask, 0);
             assert_eq!(eng.irq_servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         });

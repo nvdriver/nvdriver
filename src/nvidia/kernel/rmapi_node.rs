@@ -14420,10 +14420,11 @@ unsafe fn rc_recover_fault_inner(
                 let mut refresh_ok = true;
                 let (res, (gr_st, fecs_ctx, eng_st, gr_in_flight)) = if channel_miss {
                     let (gr, fecs, eng_s) = eng.rc_diag_snapshot(pre_reset_in_flight);
+                    // No TSG teardown occurred: preserve any repeating PFIFO SCHED_ERROR
+                    // streak / breaker quarantine across both immediate and deferred
+                    // post-GR0-reset refreshes.
+                    eng.set_pfifo_sched_preserve_on_refresh(true);
                     if !pre_reset_in_flight && irq_quiesced {
-                        // No TSG teardown occurred: preserve any repeating PFIFO
-                        // SCHED_ERROR streak / quarantine across the stuck-source refresh.
-                        eng.set_pfifo_sched_preserve_on_refresh(true);
                         refresh_ok = eng.refresh_pgraph_irq_servicer(true, &mut follow_up_faults);
                     }
                     (None, (gr, fecs, eng_s, pre_reset_in_flight))

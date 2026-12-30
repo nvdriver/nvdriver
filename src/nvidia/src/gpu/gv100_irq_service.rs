@@ -1070,7 +1070,8 @@ pub const PFIFO_REPEAT_SCHED_ERR_RC_THRESHOLD: u8 = 4;
 /// before quarantining `PMC_BIT_PFIFO` out of `active_mask` while keeping other sources armed.
 pub const PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD: u8 = 16;
 const SCHED_ERR_RC_SENT_BIT: u8 = 0x80;
-const SCHED_ERR_STREAK_MASK: u8 = 0x7f;
+const SCHED_ERR_QUARANTINED_BIT: u8 = 0x40;
+const SCHED_ERR_STREAK_MASK: u8 = 0x3f;
 /// NVIDIA Xid 8 (`ROBUST_CHANNEL_FIFO_ERROR_IDLE_TIMEOUT` / `CTXSW_TIMEOUT`).
 pub const XID_FIFO_CTXSW_TIMEOUT: u32 = 8;
 /// NVIDIA Xid 31 (`ROBUST_CHANNEL_FIFO_ERROR_MMU_ERR_FLT`).
@@ -1830,11 +1831,15 @@ pub struct StormGuardedServicer {
     /// Last repeating `PFIFO_INTR_SCHED_ERROR` code (`0x0c`/`0x0d`) observed across IRQ passes.
     pub pfifo_last_sched_err: u8,
     /// Consecutive IRQ passes observing `pfifo_last_sched_err` without intervening
-    /// non-`SCHED_ERROR` PFIFO progress (clamped to `0..=127`).
+    /// non-`SCHED_ERROR` PFIFO progress (clamped to `0..=63`).
     pub pfifo_sched_err_streak: u8,
     /// `true` once the current repeating `SCHED_ERROR` streak has recorded its single Xid 8
     /// RC escalation into the fatal-fault sink.
     pub pfifo_sched_err_rc_sent: bool,
+    /// `true` when `PMC_BIT_PFIFO` was quarantined specifically by the repeating
+    /// `PFIFO_INTR_SCHED_ERROR` (`0x0c`/`0x0d`) breaker (distinct from unrelated I/O
+    /// retry-exhaustion quarantines, which recovery refreshes must still probe and clear).
+    pub pfifo_sched_err_quarantined: bool,
 }
 
 impl StormGuardedServicer {
@@ -1850,14 +1855,21 @@ impl StormGuardedServicer {
             pfifo_last_sched_err: 0,
             pfifo_sched_err_streak: 0,
             pfifo_sched_err_rc_sent: false,
+            pfifo_sched_err_quarantined: false,
         }
     }
 
-    /// Packs `(pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent)`
-    /// into a single `u16` for lock-free atomic persistence across IRQ callbacks.
+    /// Packs `(pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent,
+    /// pfifo_sched_err_quarantined)` into a single `u16` for lock-free atomic persistence
+    /// across IRQ callbacks.
     #[inline]
     pub const fn packed_sched_err_state(&self) -> u16 {
         let low = (self.pfifo_sched_err_streak & SCHED_ERR_STREAK_MASK)
+            | if self.pfifo_sched_err_quarantined {
+                SCHED_ERR_QUARANTINED_BIT
+            } else {
+                0
+            }
             | if self.pfifo_sched_err_rc_sent {
                 SCHED_ERR_RC_SENT_BIT
             } else {
@@ -1866,16 +1878,17 @@ impl StormGuardedServicer {
         ((self.pfifo_last_sched_err as u16) << 8) | (low as u16)
     }
 
-    /// Unpacks `(pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent)`
-    /// previously produced by [`Self::packed_sched_err_state`].
+    /// Unpacks `(pfifo_last_sched_err, pfifo_sched_err_streak, pfifo_sched_err_rc_sent,
+    /// pfifo_sched_err_quarantined)` previously produced by [`Self::packed_sched_err_state`].
     #[inline]
-    pub const fn unpack_sched_err_state(packed: u16) -> (u8, u8, bool) {
+    pub const fn unpack_sched_err_state(packed: u16) -> (u8, u8, bool, bool) {
         let code = (packed >> 8) as u8;
         let low = (packed & 0xff) as u8;
         (
             code,
             low & SCHED_ERR_STREAK_MASK,
             (low & SCHED_ERR_RC_SENT_BIT) != 0,
+            (low & SCHED_ERR_QUARANTINED_BIT) != 0,
         )
     }
 
@@ -1884,6 +1897,7 @@ impl StormGuardedServicer {
         self.pfifo_last_sched_err = 0;
         self.pfifo_sched_err_streak = 0;
         self.pfifo_sched_err_rc_sent = false;
+        self.pfifo_sched_err_quarantined = false;
     }
 
     fn record_pfifo_ctxsw_timeout(
@@ -2746,6 +2760,7 @@ impl StormGuardedServicer {
             && outcome.pfifo_sched_err_counted
             && self.pfifo_sched_err_streak >= PFIFO_REPEAT_SCHED_ERR_QUARANTINE_THRESHOLD
         {
+            self.pfifo_sched_err_quarantined = true;
             remaining |= PMC_BIT_PFIFO;
         }
         if remaining != 0 {
@@ -6794,14 +6809,15 @@ mod tests {
             }
         }
 
-        // Packed state round-trip (code, clamped streak, rc_sent).
+        // Packed state round-trip (code, clamped streak, rc_sent, sched_err_quarantined).
         let mut s = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         s.pfifo_last_sched_err = PFIFO_SCHED_ERROR_NEW_RUNLIST as u8;
         s.pfifo_sched_err_streak = 16;
         s.pfifo_sched_err_rc_sent = true;
+        s.pfifo_sched_err_quarantined = true;
         assert_eq!(
             StormGuardedServicer::unpack_sched_err_state(s.packed_sched_err_state()),
-            (PFIFO_SCHED_ERROR_NEW_RUNLIST as u8, 16, true)
+            (PFIFO_SCHED_ERROR_NEW_RUNLIST as u8, 16, true, true)
         );
 
         // 1. Repeating NEW_RUNLIST (0x0d): passes 1..3 clean, pass 4 records Xid 8 once,
@@ -6836,6 +6852,7 @@ mod tests {
                 assert_eq!(sink.records.len(), 1);
                 assert_eq!(out.stuck_mask, PMC_BIT_PFIFO);
                 assert_eq!(svc.stuck_mask, PMC_BIT_PFIFO);
+                assert!(svc.pfifo_sched_err_quarantined);
                 assert_eq!(svc.active_mask, PMC_BIT_PGRAPH);
                 assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
                 assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
