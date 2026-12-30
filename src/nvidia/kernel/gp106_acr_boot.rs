@@ -2304,6 +2304,7 @@ fn run_sec2_hs_acr(
     load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout, |g| {
         let mut rec = g.gp104_pmu_i2c_recovery();
         rec.set_wpr_obligation(true);
+        rec.set_wpr_has_gr_clients(true);
         rec.set_stage1_sec2_unresolved(true);
         g.set_gp104_pmu_i2c_recovery(rec);
     })
@@ -2991,6 +2992,7 @@ pub(crate) fn unload_wpr1_with_fw(
 fn retain_wpr1_under_guard(guard: &mut LockedGpuRegisters, set_pmu_unresolved: bool) {
     let mut rec = guard.gp104_pmu_i2c_recovery();
     rec.set_wpr_obligation(true);
+    rec.set_wpr_has_gr_clients(true);
     if set_pmu_unresolved {
         rec.set_pmu_unresolved(true);
     }
@@ -3000,6 +3002,7 @@ fn retain_wpr1_under_guard(guard: &mut LockedGpuRegisters, set_pmu_unresolved: b
 fn retain_wpr1_obligation_without_guard(lease: &GpuLease) {
     let mut rec = Gp104PmuI2cRecovery::default();
     rec.set_wpr_obligation(true);
+    rec.set_wpr_has_gr_clients(true);
     lease.retain_gp104_pmu_i2c_recovery(rec);
 }
 
@@ -3124,7 +3127,7 @@ pub(crate) fn retire_stage1_wpr1(
     if let Some(Ok(loaded)) = gp104_runtime_fw {
         if let Ok(pack) = loaded.pack() {
             unloaded =
-                crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(lease, &pack, fuse_word);
+                crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(lease, &pack, fuse_word, true);
         }
     }
     if unloaded {
