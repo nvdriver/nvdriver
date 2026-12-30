@@ -1520,7 +1520,8 @@ impl ReplayableFaultRing {
         }
         self.issue_pending_replay(io)?;
         for _ in 0..REFAULT_PUT_READS {
-            if self.read_put(io)?.index % self.max_entries != self.cached_get {
+            // Without the flags of lost faults: on Pascal a read of them clears them, and the fetch counts them.
+            if self.read_cursors(io)?.1 != self.cached_get {
                 break;
             }
         }
@@ -2212,19 +2213,37 @@ mod tests {
         assert!(gpu.writes.contains(&(FB_FLUSH_REG, 1)));
     }
 
+    const PASCAL_GET: u32 = FaultBufferRegMap::gp100().get;
+    const PASCAL_PUT: u32 = FaultBufferRegMap::gp100().put;
+    const PASCAL_INFO: u32 = FaultBufferRegMap::gp100().info;
+
     /// A GPU whose replay (`REPLAY_START`) makes `refaults` more packets, already in the ring, visible.
     struct RefaultGpu {
         inner: MockGpu,
         refaults: u32,
+        /// Pascal's `INFO`, which the replay sets to `lost_on_replay`.
+        info: u32,
+        lost_on_replay: u32,
     }
 
     impl RegisterIo for RefaultGpu {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            self.inner.read32(offset)
+            match offset {
+                PASCAL_GET => Ok(self.inner.get),
+                PASCAL_PUT => Ok(self.inner.put),
+                PASCAL_INFO => Ok(self.info),
+                _ => self.inner.read32(offset),
+            }
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             if offset == MMU_INVALIDATE && value & (7 << 3) == 1 << 3 {
                 self.inner.put += core::mem::take(&mut self.refaults);
+                self.info |= core::mem::take(&mut self.lost_on_replay);
+            }
+            match offset {
+                PASCAL_GET => self.inner.get = value,
+                PASCAL_INFO => self.info &= !value,
+                _ => {}
             }
             self.inner.write32(offset, value)
         }
@@ -2245,14 +2264,18 @@ mod tests {
         }
     }
 
-    /// One pass over a ring that holds `before` when it starts and gets `after` with the first replay.
+    /// One pass over a ring that holds `before` when it starts and gets `after` with the first replay. A fetch takes
+    /// at most `batch` distinct faults.
     fn pass_with_refaults(
         before: &[[u32; 8]],
         after: &[[u32; 8]],
+        batch: usize,
     ) -> (ServiceSummary, RefaultGpu, ReplayableFaultRing) {
         let mut gpu = RefaultGpu {
             inner: MockGpu::new(),
             refaults: after.len() as u32,
+            info: 0,
+            lost_on_replay: 0,
         };
         let mut ring_state = ReplayableFaultRing::new();
         ring_state.enable(&mut gpu, 0x5000_0000, 8, false).unwrap();
@@ -2264,7 +2287,7 @@ mod tests {
         gpu.inner.writes.clear();
         let mut scratch = [CoalescedFault::empty(); 8];
         let out = ring_state
-            .service_batch(&mut gpu, &mut buf, &mut scratch, &mut OneLivePage)
+            .service_batch(&mut gpu, &mut buf, &mut scratch[..batch], &mut OneLivePage)
             .unwrap();
         (out, gpu, ring_state)
     }
@@ -2281,7 +2304,7 @@ mod tests {
             make_pkt(0x3_fbfd_4000, 0x7efe_1800_0000, 2, 0, true),
             make_pkt(0x3_fbfd_4000, 0x7efe_1800_1000, 2, 0, true),
         ];
-        let (out, gpu, ring_state) = pass_with_refaults(&stale, &[]);
+        let (out, gpu, ring_state) = pass_with_refaults(&stale, &[], 8);
         assert_eq!(out.cancelled, 0);
         assert_eq!(out.first_cancelled, None);
         assert_eq!(out.replay_issued, ReplayType::Start);
@@ -2295,7 +2318,7 @@ mod tests {
     #[test]
     fn a_fault_without_a_range_that_comes_back_is_cancelled() {
         let bad = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
-        let (out, gpu, _) = pass_with_refaults(&[bad], &[bad]);
+        let (out, gpu, _) = pass_with_refaults(&[bad], &[bad], 8);
         assert_eq!(out.raw_fetched, 2);
         assert_eq!(out.cancelled, 1);
         assert_eq!(out.first_cancelled.unwrap().page_va, 0xdead_beef_0000);
@@ -2310,14 +2333,16 @@ mod tests {
         assert_eq!(mmu, [REPLAY_START_ALL, CANCEL_GLOBAL]);
     }
 
-    /// A live fault behind a stale one is dropped with it, and served when the replay brings it back.
+    /// A live fault that the first fetch left in the ring is dropped by the flush, and served once, when the replay
+    /// brings it back.
     #[test]
     fn a_live_fault_dropped_by_the_flush_is_served_when_it_comes_back() {
         let stale = make_pkt(0x3_fbfd_4000, 0x7efe_1800_0000, 2, 0, true);
         let live = make_pkt(0x3_fbfd_4000, 0x7000_0000, 2, 0, true);
-        let (out, gpu, _) = pass_with_refaults(&[stale, live], &[live]);
+        let (out, gpu, _) = pass_with_refaults(&[stale, live], &[live], 1);
         assert_eq!(out.cancelled, 0);
-        assert_eq!(out.pages_mapped, 2);
+        assert_eq!(out.raw_fetched, 2);
+        assert_eq!(out.pages_mapped, 1);
         assert_eq!(gpu.inner.get, 3);
         assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
         // The page mapped after the flush gets its own replay, for its PDB.
@@ -2330,11 +2355,36 @@ mod tests {
     fn the_flush_does_not_pass_an_unfinished_packet() {
         let stale = make_pkt(0x3_fbfd_4000, 0x7efe_1800_0000, 2, 0, true);
         let unfinished = make_pkt(0x3_fbfd_4000, 0x7efe_1800_1000, 2, 0, false);
-        let (out, gpu, _) = pass_with_refaults(&[stale, unfinished], &[]);
+        let (out, gpu, _) = pass_with_refaults(&[stale, unfinished], &[], 8);
         assert_eq!(out.cancelled, 0);
         assert_eq!(out.replay_issued, ReplayType::Start);
         assert_eq!(gpu.inner.get, 1);
         assert!(!gpu.inner.writes.contains(&CANCEL_GLOBAL));
+    }
+
+    /// Pascal clears the flags of lost faults when they are read, so the wait for a refault must leave them to the
+    /// fetch, which counts them.
+    #[test]
+    fn a_fault_lost_during_the_confirming_replay_is_counted_on_pascal() {
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            info: 0,
+            lost_on_replay: gp100_fault_ring::INFO_OVERFLOW,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state.model = RingModel::Gp100;
+        ring_state.start(8, 0, 0);
+        ring_state.pending_replay_start = true;
+        let mut buf = [[0u32; 8]; 8];
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let fetched = ring_state
+            .flush_and_refetch(&mut gpu, &mut buf, &mut scratch, 16)
+            .unwrap()
+            .unwrap();
+        assert!(fetched.overflow_seen);
+        assert_eq!(ring_state.overflow_count, 1);
+        assert_eq!(gpu.info, 0);
     }
 
     #[test]
