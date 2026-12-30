@@ -102,11 +102,13 @@ descendant.wait(timeout=6)
     def test_defer_cancellation_restores_all_handlers_on_interrupt(self):
         from _process_group import _defer_cancellation
 
+        prev_int = signal.getsignal(signal.SIGINT)
         prev_term = signal.getsignal(signal.SIGTERM)
 
         def custom_term(_sig, _frame):
             return None
 
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         signal.signal(signal.SIGTERM, custom_term)
         orig_signal = signal.signal
         raised_once = False
@@ -130,6 +132,9 @@ descendant.wait(timeout=6)
                 _defer_cancellation(),
             ):
                 pass
+            self.assertTrue(raised_once)
+            self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
             self.assertIs(signal.getsignal(signal.SIGTERM), custom_term)
         finally:
+            signal.signal(signal.SIGINT, prev_int)
             signal.signal(signal.SIGTERM, prev_term)

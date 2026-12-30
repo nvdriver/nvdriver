@@ -8,13 +8,33 @@ import time
 from threading import current_thread, main_thread
 
 
+def _restore_handlers(handlers):
+    first_exc = None
+    for signum, handler in handlers.items():
+        if handler is None:
+            continue
+        while True:
+            try:
+                signal.signal(signum, handler)
+                break
+            except (KeyboardInterrupt, SystemExit) as exc:
+                if first_exc is None:
+                    first_exc = exc
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+                break
+    if first_exc is not None:
+        raise first_exc
+
+
 @contextmanager
 def termination_as_exit():
     """Unwind on termination signals so the private child group can be killed."""
     if current_thread() is not main_thread():
         yield
         return
-    installed = []
+    installed = {}
     exiting = False
 
     def terminate(signum, _frame):
@@ -26,12 +46,11 @@ def termination_as_exit():
     try:
         for signum in (signal.SIGTERM, signal.SIGHUP):
             if signal.getsignal(signum) == signal.SIG_DFL:
+                installed[signum] = signal.SIG_DFL
                 signal.signal(signum, terminate)
-                installed.append(signum)
         yield
     finally:
-        for signum in installed:
-            signal.signal(signum, signal.SIG_DFL)
+        _restore_handlers(installed)
 
 
 @contextmanager
@@ -53,17 +72,7 @@ def _defer_cancellation():
                     signal.signal(signum, record)
         yield pending
     finally:
-        first_exc = None
-        for signum, handler in handlers.items():
-            while True:
-                try:
-                    signal.signal(signum, handler)
-                    break
-                except BaseException as exc:
-                    if first_exc is None:
-                        first_exc = exc
-        if first_exc is not None:
-            raise first_exc
+        _restore_handlers(handlers)
 
 
 def _owns_group(proc, error):
@@ -132,16 +141,20 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
             # Cleanup errors must not replace the communication failure.
             with _defer_cancellation(), suppress(OSError):
                 if _owns_group(proc, error):
-                    if termination_grace:
+                    try:
+                        if termination_grace:
+                            with suppress(ProcessLookupError):
+                                os.killpg(proc.pid, signal.SIGTERM)
+                                # Do not reap the leader before the final group signal;
+                                # an interrupt during the grace wait proceeds straight to
+                                # SIGKILL without replacing the original failure.
+                                with suppress(BaseException):
+                                    time.sleep(termination_grace)
+                    finally:
                         with suppress(ProcessLookupError):
-                            os.killpg(proc.pid, signal.SIGTERM)
-                            # Do not reap the leader before the final group signal.
-                            with suppress(KeyboardInterrupt, SystemExit):
-                                time.sleep(termination_grace)
-                    with suppress(ProcessLookupError):
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    with suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=1)
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=1)
         raise
     finally:
         if proc is not None:

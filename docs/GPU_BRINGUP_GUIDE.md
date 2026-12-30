@@ -175,6 +175,35 @@ When testing directly on bare metal (or inside a VM to isolate which boot stage 
 > runtime mode the last stage must also be 1 (`--bringup 0`) or 2 (`--bringup 1`), and a higher
 > level is reported as failed; with it no stage is required.
 
+### Reading GV100 bring-up notes from a saved log
+
+The first word identifies the stage; the second word is specific to that stage.
+For example, the V100 log in [#627](https://github.com/nvdriver/nvdriver/issues/627)
+contains these pairs:
+
+| Note | Value | Meaning |
+|---|---|---|
+| `4e440001` | `00050000` | The NVDEC stage completed. |
+| `46490001` | `ffff0003` | The FIFO stage did not run because level 4 or 5 did not complete. |
+| `41430001` | `ffff0003` | The ACR stage did not run because a lower stage did not complete. |
+| `504d0001` | `ffff0003` | The PMU stage did not run; a lower stage did not complete or the ACR load failed. |
+| `42320001` | `ffff0001` | BAR2 placement was refused. The two preceding `4232002f` notes, if present, give the refusal reason and its detail, in that order. |
+
+These pairs show a BAR2 placement refusal but do not identify its reason on
+their own. They also do not explain the separate RTX 3090 Ti hang in #627.
+
+### Laptop resets during the first GSP open
+
+On a Dell Precision 7760 with an RTX A5000 Laptop GPU (`10de:24b6`), the
+[#2354 reporter](https://github.com/nvdriver/nvdriver/issues/2354) saw a hard reset just after `booter-load`
+in Discrete Graphics mode, with the NVIDIA GPU driving the boot console (`ACPI sysinfo: primary=1`).
+With BIOS **Hybrid Graphics** enabled, the Intel iGPU drove the display, the NVIDIA GPU reported
+`primary=0`, and the same driver build (`980e5454`) brought up CUDA successfully.
+
+If you see that reset on the same setup, stop testing in Discrete Graphics mode. For compute-only
+bring-up, use the reporter's Hybrid Graphics configuration if available. The cause of the reset was
+not confirmed; the report does not establish that the firmware framebuffer caused it.
+
 ### Stage 3a — Staged Bring-Up (`bringup=0..9`, one stage at a time)
 
 If the GPU was previously bound to `vfio-pci` (for example after running Step 2), release `vfio-pci` and clear its `driver_override` first so `nvidia_rs` can claim the device:
@@ -454,7 +483,14 @@ completed", not "scanout verified". The helper prints `TEARDOWN accepted`, not
 the driver proved the head was handed off.
 
 ### Decoding Common `bringup note` & RM Control Logs
-- `4c470001`..`4c470004`: Legacy Maxwell/Pascal pre-GSP bring-up stage milestones (firmware pack, ACR, FECS golden context size, runtime active).
+- `4c470001` is the legacy HAL index; `4c470002` is the stage (`3` means legacy runtime active).
+  `4c470003` is the ACR Falcon base, `4c470005` the firmware record count, and `4c470006` the ACR mailbox 0 value.
+- `4c470004`: Legacy FECS context size in bytes. The driver logs the fallback `00180000` only if
+  legacy FECS size discovery reads back an implausible size. If GM107's netlist size query returns
+  an invalid size and cleanup fails, the driver logs `4c47000b` and returns before legacy discovery
+  or any `4c470004` note. Neither this note nor stage `3` proves CUDA context creation:
+  the [GTX 980 Ti retest (#657)](https://github.com/nvdriver/nvdriver/issues/657#issuecomment-7532977986)
+  reached stage `3` with that fallback, but `cuCtxCreate_v2` returned `999`.
 - `4c47000b`: GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed activation, the unload failed (value: its errno), or was skipped because the engines are not known to have stopped (`fffffff0`, `-EBUSY`).
 - `4c470024`: First read of the board power sensor (INA3221) on a Maxwell or Pascal GPU. `ff000000`: the VBIOS names no sensor. Otherwise `PPAACCRR`: I2C port, 7-bit address, result (`00` = the sensor answered) and a detail byte. Result `04` means no acknowledge; the detail is what the port's line register read after the driver set its enable bit (bit 2). Result `09` means that the CPU may not write this port; the detail is the port's access mask. The driver then does not touch the port, and board power stays `N/A` unless the PMU firmware reads it. This result can also come once from a later read, when the mask could not be read at first. A P100 is expected to show `024009cf`.
 - `47520001`..`4752001a`: Volta GV100 GR/engine milestones (`4752001a 00000000` confirms clean teardown).
