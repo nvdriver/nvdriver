@@ -891,6 +891,22 @@ mod tests {
         }
     }
 
+    fn prepare_err(
+        gpu: &GpuFixture,
+        pci: *mut c_void,
+        layout: Layout,
+        program: Program<'_>,
+        context: &str,
+    ) -> PrepareFailure {
+        // SAFETY: `gpu` owns a live prepared mock `KernelGpu` in single-threaded host tests;
+        // `pci` is either `gpu.pci` or another live `GpuFixture` PCI token to test mismatch
+        // rejection.
+        match unsafe { SmallVm::prepare(gpu.lease(), pci, layout, program) } {
+            Ok(_) => panic!("{context} must fail"),
+            Err(e) => e,
+        }
+    }
+
     #[test]
     fn layout_validates_alignment_2mib_window_and_40bit_completion_bounds() {
         assert!(Layout::from_base(0).is_err());
@@ -935,12 +951,13 @@ mod tests {
         // Non-process context returns Err(-11) with no workspace allocated and GPU lease returned.
         // SAFETY: Simulates non-process context.
         unsafe { fixture_event_process(false) };
-        // SAFETY: Valid mock GV100 lease and matching PCI handle; exercises non-process rejection.
-        let err =
-            match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, sample_program()) } {
-                Ok(_) => panic!("non-process context must fail"),
-                Err(e) => e,
-            };
+        let err = prepare_err(
+            &gv100,
+            gv100.pci,
+            layout,
+            sample_program(),
+            "non-process context",
+        );
         assert_eq!(err.error, Error::Gpu(-11));
         assert!(err.owner.is_none());
         assert!(err.gpu.is_some());
@@ -950,12 +967,13 @@ mod tests {
             fixture_event_process(true);
             fixture_fault_cpu_fail_alloc(true);
         }
-        // SAFETY: Valid mock GV100 lease and matching PCI handle; exercises workspace alloc OOM.
-        let err =
-            match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, sample_program()) } {
-                Ok(_) => panic!("workspace alloc failure must fail"),
-                Err(e) => e,
-            };
+        let err = prepare_err(
+            &gv100,
+            gv100.pci,
+            layout,
+            sample_program(),
+            "workspace alloc failure",
+        );
         assert_eq!(err.error, Error::Gpu(-12));
         assert!(err.owner.is_none());
         assert!(err.gpu.is_some());
@@ -968,11 +986,7 @@ mod tests {
             code: &[],
             ..sample_program()
         };
-        // SAFETY: Valid mock GV100 lease and matching PCI handle.
-        let err = match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, empty) } {
-            Ok(_) => panic!("empty code must fail"),
-            Err(e) => e,
-        };
+        let err = prepare_err(&gv100, gv100.pci, layout, empty, "empty code");
         assert_eq!(err.error, Error::Input);
         assert!(err.gpu.is_none());
         let mut failed_owner = err.owner.expect("failed prepare retains owner");
@@ -984,46 +998,43 @@ mod tests {
             qmd: &oversized_buf,
             ..sample_program()
         };
-        // SAFETY: Valid mock GV100 lease and matching PCI handle.
-        let err = match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, oversized) } {
-            Ok(_) => panic!("oversized QMD must fail"),
-            Err(e) => e,
-        };
+        let err = prepare_err(&gv100, gv100.pci, layout, oversized, "oversized QMD");
         assert_eq!(err.error, Error::Input);
         let mut failed_owner = err.owner.unwrap();
         assert_eq!(failed_owner.close(), Ok(()));
 
         // Foreign PCI handle returns Error::Gpu(-22).
-        // SAFETY: Deliberately passes a foreign PCI handle with GV100 lease to test mismatch.
-        let err = match unsafe {
-            SmallVm::prepare(gv100.lease(), gv100_vf.pci, layout, sample_program())
-        } {
-            Ok(_) => panic!("foreign PCI must fail"),
-            Err(e) => e,
-        };
+        let err = prepare_err(
+            &gv100,
+            gv100_vf.pci,
+            layout,
+            sample_program(),
+            "foreign PCI",
+        );
         assert_eq!(err.error, Error::Gpu(-22));
         assert_eq!(err.owner.unwrap().close(), Ok(()));
 
         // VF profile (linux_is_virtfn == true) returns Error::Profile(NOT_SUPPORTED).
-        // SAFETY: Valid mock VF GV100 lease and matching PCI handle.
-        let err = match unsafe {
-            SmallVm::prepare(gv100_vf.lease(), gv100_vf.pci, layout, sample_program())
-        } {
-            Ok(_) => panic!("VF profile must fail"),
-            Err(e) => e,
-        };
+        let err = prepare_err(
+            &gv100_vf,
+            gv100_vf.pci,
+            layout,
+            sample_program(),
+            "VF profile",
+        );
         assert_eq!(err.error, Error::Profile(NvStatus::NOT_SUPPORTED));
         assert_eq!(err.owner.unwrap().close(), Ok(()));
 
         // Partial DMA failure on the 3rd buffer retains the first 2 buffers until explicit close().
         // SAFETY: Injects failure on the 3rd DMA allocation.
         unsafe { fixture_fail_nth_dma(3) };
-        // SAFETY: Valid mock GV100 lease and matching PCI handle.
-        let err =
-            match unsafe { SmallVm::prepare(gv100.lease(), gv100.pci, layout, sample_program()) } {
-                Ok(_) => panic!("injected 3rd DMA failure must fail"),
-                Err(e) => e,
-            };
+        let err = prepare_err(
+            &gv100,
+            gv100.pci,
+            layout,
+            sample_program(),
+            "injected 3rd DMA failure",
+        );
         assert!(matches!(err.error, Error::Dma(_)));
         let mut partial = err.owner.expect("partial DMA failure retains owner");
         assert_eq!(partial.phase(), Ok(Phase::Failed));
@@ -1130,28 +1141,17 @@ mod tests {
         assert_eq!((code_walk[4] >> 6) & 1, 1);
         assert_eq!((out_walk[4] >> 6) & 1, 0);
 
-        // Verify commit_ramfc rejects unaligned and VM-owned offsets, and commits valid words.
-        assert_eq!(
-            vm.commit_ramfc(&[Word {
-                offset: 0x212,
-                value: 1,
-            }]),
-            Err(Error::Input)
-        );
-        assert_eq!(
-            vm.commit_ramfc(&[Word {
-                offset: 0x200,
-                value: 1,
-            }]),
-            Err(Error::Input)
-        );
-        assert_eq!(
-            vm.commit_ramfc(&[Word {
-                offset: 0x21c,
-                value: 1,
-            }]),
-            Err(Error::Input)
-        );
+        // Verify commit_ramfc rejects VM-owned offsets (0x200..=0x21c) and unaligned offsets
+        // outside that range (0x222), and commits valid words.
+        for bad_offset in [0x200, 0x21c, 0x222] {
+            assert_eq!(
+                vm.commit_ramfc(&[Word {
+                    offset: bad_offset,
+                    value: 1,
+                }]),
+                Err(Error::Input)
+            );
+        }
         assert_eq!(
             vm.commit_ramfc(&[
                 Word {
