@@ -43,7 +43,7 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 | **Ada Lovelace** (AD102–AD107: RTX 4060–4090, L4, L40) | GSP-RM | Live silicon verified on RTX 4060; Stage 2 desktop, video and HDMI audio on RTX 4060 |
 | **Ampere** (GA100, GA102–GA107) | GSP-RM | Community-verified on silicon (RTX A4500, RTX 3080 Ti desktop) |
 | **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2060, GTX 1650; RTX 2070 on stacked integration branches, not bare `master`) |
-| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage |
+| **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage: boot, `nvidia-smi` and CUDA community-verified on `master` (RTX 5090, RTX 5080, RTX 5070 Ti, RTX 5060 Ti, RTX 5060); Vulkan and display in bring-up |
 | **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
 | **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
 | **Hopper, Blackwell 1, Rubin** | GSP-RM | Wired and verified offline; no silicon yet |
@@ -61,6 +61,12 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 > ([docs/GPU_BRINGUP_GUIDE.md](docs/GPU_BRINGUP_GUIDE.md)).
 
 ---
+
+**Direct NVMe reads into VRAM:** The [NVMe-to-VRAM smoke test](tools/p2p_nvme_vram_smoke.c)
+checks this path byte for byte. It requires a kernel with Linux 7.4's io_uring dma-buf buffer
+registration, read access to the block device, and a working PCIe peer-to-peer path into GPU
+BAR1. A successful dma-buf export alone does not verify that path. See
+[#2274](https://github.com/nvdriver/nvdriver/issues/2274) for tested configurations and limits.
 
 ## Build nvdriver for your GPU
 
@@ -124,7 +130,7 @@ The module options (clocks, HBM tuning, P2P, NVENC, hwmon, GSP-RM version) are i
 ### 4. Desktop
 
 - **Stage 1:** `nvidia_rs.ko` and a bridge module, with the stock `nvidia-modeset.ko` and `nvidia-drm.ko` on top.
-- **Stage 2:** `nvidia_rs.ko`, `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`, with no stock module at all (580 driver).
+- **Stage 2:** `nvidia_rs.ko`, `nvidia_rs_modeset.ko` and `nvidia_rs_drm.ko`, with no stock module at all.
 
 Setup, boot entries, the bridges and the way back to the stock driver are in [docs/DESKTOP.md](docs/DESKTOP.md). Read it
 before you rely on the stock boot entry: an earlier install with `AUTOLOAD=1` blocks the stock modules.

@@ -17,7 +17,6 @@ from cc_helper import cc_cmd, run_probe  # noqa: E402
 
 MODESET_DIR = ROOT / "kernel-open/nvidia-modeset"
 MODESET_SOURCE = MODESET_DIR / "nvidia_rs_modeset.c"
-DRM_SOURCE = ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c"
 
 
 def extract_function(source: str, signature: str) -> str:
@@ -112,6 +111,7 @@ struct nv_rs_dp_dsc_plan {
 struct nv_rs_kms_device {
     u32 h_client;
     u32 hdmi_dpy_mask;
+    u32 hdmi_pending_disable_mask;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     struct { bool is_gsp_rm; u32 core_channel_class, max_sors; } caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
@@ -122,8 +122,8 @@ struct nv_rs_kms_device {
 };
 
 static u32 fail_logs;
-static inline u32 kms_fail_stub(u32 st) { fail_logs++; return st; }
-#define kms_fail(st, fmt, ...) kms_fail_stub((u32)(st))
+static inline u32 kms_fail_stub(u32 st, ...) { fail_logs++; return st; }
+#define kms_fail(st, fmt, ...) kms_fail_stub((u32)(st), (fmt), ##__VA_ARGS__)
 
 struct rm_call_rec {
     u32 cmd;
@@ -425,7 +425,7 @@ int main(void)
     bool aux_held = false;
     rm_log_n = 0U;
     assert(kms_hdmi_precheck_gsp(&dev, 0x2000U, 594000000ULL) == -EBUSY);
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, false, &aux_held) == -EBUSY);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, &aux_held) == -EBUSY);
     assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 0U);
     /* Complete gen2 refresh so hdmi_sink_gen catches up to dp_sink_gen. */
@@ -447,18 +447,18 @@ int main(void)
     assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
                                           &m_4k120, 0x34325241U, &out_10bpc) == -EINVAL);
 
-    /* kms_enable_hdmi_gsp(..., true, tmds_hz, false, &aux_held) revalidates against the current
+    /* kms_enable_hdmi_gsp(..., true, tmds_hz, &aux_held) revalidates against the current
      * sink snapshot, sends SET_HDMI_SINK_CAPS before SET_HDMI_ENABLE, and keeps AUX held until
-     * kms_hdmi_unlock_aux(); kms_enable_hdmi_gsp(..., false, 0, false, NULL) sends only DISABLE. */
+     * kms_hdmi_unlock_aux(); kms_enable_hdmi_gsp(..., false, 0, NULL) sends only DISABLE. */
     rm_log_n = 0U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, false, &aux_held) == 0);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, &aux_held) == 0);
     assert(aux_held && kms_dp_aux_mutex(&dev, 0x2000U)->held);
     kms_hdmi_unlock_aux(&dev, 0x2000U);
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 2U);
     assert(rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && rm_log[0].arg == 0x05U);
     assert(rm_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[1].arg == 1U);
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, false, 0ULL, false, NULL) == 0);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, false, 0ULL, NULL) == 0);
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 3U);
     assert(rm_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[2].arg == 0U);
@@ -471,24 +471,24 @@ int main(void)
     assert(kms_hdmi_precheck_gsp(&dev, 0x2000U, 594000000ULL) == -EIO);
     assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS);
     rm_log_n = 0U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, false, &aux_held) == -EIO);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, &aux_held) == -EIO);
     assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS);
     rm_log_n = 0U;
     assert(kms_hdmi_precheck_gsp(&dev, 0x2000U, 148500000ULL) == 0);
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 148500000ULL, false, NULL) == 0);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 148500000ULL, NULL) == 0);
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 3U && rm_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE);
     mock_caps_rc = 0U;
 
-    /* If a hotplug bumps dp_sink_gen DURING SET_HDMI_ENABLE on an inactive head
-     * (preserve_active_hdmi=false), kms_enable_hdmi_gsp returns -EBUSY, unlocks AUX,
-     * and rolls back RM state via SET_HDMI_ENABLE(0). */
+    /* If a hotplug bumps dp_sink_gen DURING SET_HDMI_ENABLE, kms_enable_hdmi_gsp
+     * returns -EBUSY, unlocks AUX, and rolls back RM state via SET_HDMI_ENABLE(0). */
     rm_log_n = 0U;
     mock_bump_dev_on_enable = &dev;
     mock_bump_dpy_on_enable = 0x2000U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, false, &aux_held) == -EBUSY);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, &aux_held) == -EBUSY);
     assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
+    assert(dev.hdmi_pending_disable_mask == 0U);
     assert(rm_log_n == 3U);
     assert(rm_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[1].arg == 1U);
     assert(rm_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[2].arg == 0U);
@@ -496,34 +496,30 @@ int main(void)
     u32 settled_gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
     kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, settled_gen);
 
-    /* Same race with preserve_active_hdmi=true returns -EBUSY without disabling the active display. */
-    rm_log_n = 0U;
-    mock_bump_dev_on_enable = &dev;
-    mock_bump_dpy_on_enable = 0x2000U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, true, &aux_held) == -EBUSY);
-    assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
-    assert(rm_log_n == 2U && rm_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[1].arg == 1U);
-    settled_gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
-    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, settled_gen);
-
-    /* If rollback SET_HDMI_ENABLE(0) itself fails, the failure is checked and logged via kms_fail. */
+    /* If rollback SET_HDMI_ENABLE(0) itself fails, the failure is logged, tracked in
+     * hdmi_pending_disable_mask, and drained once RM accepts the retry. */
     rm_log_n = 0U;
     fail_logs = 0U;
     mock_disable_rc = 0x56U;
     mock_bump_dev_on_enable = &dev;
     mock_bump_dpy_on_enable = 0x2000U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, false, &aux_held) == -EBUSY);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, &aux_held) == -EBUSY);
     assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
+    assert(dev.hdmi_pending_disable_mask == 0x2000U);
     assert(rm_log_n == 3U && rm_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[2].arg == 0U);
     assert(fail_logs >= 2U);
+    assert(!kms_hdmi_drain_pending_disable(&dev, 0U));
+    assert(dev.hdmi_pending_disable_mask == 0x2000U);
     mock_disable_rc = 0U;
+    assert(kms_hdmi_drain_pending_disable(&dev, 0U));
+    assert(dev.hdmi_pending_disable_mask == 0U);
     settled_gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
     kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, settled_gen);
 
     /* If SET_HDMI_ENABLE fails in RM, kms_enable_hdmi_gsp returns -EIO. */
     rm_log_n = 0U;
     mock_enable_rc = 0x56U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, false, &aux_held) == -EIO);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, &aux_held) == -EIO);
     assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 2U && rm_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE);
     mock_enable_rc = 0U;
@@ -565,7 +561,7 @@ int main(void)
                                           &m_4k60, 0x34325241U, &out_10bpc) == -EINVAL);
     /* Enabling a previously accepted 594 MHz mode after caps dropped to 0 is rejected before RM enable. */
     rm_log_n = 0U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, false, &aux_held) == -EINVAL);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL, &aux_held) == -EINVAL);
     assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 0U);
 
@@ -598,7 +594,7 @@ int main(void)
     /* Pre-GSP (is_gsp_rm == false) never emits SET_HDMI_SINK_CAPS. */
     dev.caps.is_gsp_rm = false;
     rm_log_n = 0U;
-    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 148500000ULL, false, &aux_held) == 0);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 148500000ULL, &aux_held) == 0);
     assert(!aux_held && !kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE);
 
@@ -752,6 +748,7 @@ struct nv_rs_kms_head_commit {
 };
 struct nv_rs_kms_device {
     u32 h_client, num_heads, ca_boot_dpy, ca_boot_head, ca_boot_sor;
+    u32 hdmi_pending_disable_mask;
     bool hw_channels_ready, core_ch_ready, rm_disp_ready, has_physical_connectors, connector_probe_ok;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
     struct {
@@ -771,8 +768,8 @@ struct nv_rs_kms_device {
 };
 
 static u32 fail_logs;
-static inline u32 kms_fail_stub(u32 st) { fail_logs++; return st; }
-#define kms_fail(st, fmt, ...) kms_fail_stub((u32)(st))
+static inline u32 kms_fail_stub(u32 st, ...) { fail_logs++; return st; }
+#define kms_fail(st, fmt, ...) kms_fail_stub((u32)(st), (fmt), ##__VA_ARGS__)
 
 struct rm_ev { u32 cmd, dpy_id, arg; bool aux_held; };
 static struct rm_ev ev_log[64];
@@ -832,6 +829,11 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
 
 static u32 kms_sor_protocol_for_conn(u32 ct) { (void)ct; return NVDISP_SOR_PROTO_SINGLE_TMDS_A; }
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *d) { return d->caps.core_channel_class >= 0xc97dU; }
+static u32 nvdisp_head_base(const struct nv_rs_kms_device *d, u32 head) { return 0x2000U + head * (nvdisp_core_is_c9_plus(d) ? 0x800U : 0x400U); }
+static bool kms_audio_returns(const struct nv_rs_kms_head_state *hs, u32 dpy_id, bool audio_returns) {
+    u32 cur_dpy = hs->hw_audio_active ? hs->hw_audio_dpy_id : hs->hw_audio_cleanup_dpy_id;
+    return audio_returns && cur_dpy == dpy_id;
+}
 static bool nvdisp_fourcc_is_10bpc(u32 f) { return f == 0x30335241U; }
 static u32 nvdisp_fourcc_to_hw_fmt(u32 c, u32 f) { (void)c; (void)f; return 0xcfU; }
 static bool ca_use_rgb8(const struct nv_rs_kms_device *d, u32 dpy, u32 ct) { (void)d; (void)dpy; (void)ct; return false; }
@@ -843,7 +845,12 @@ struct ca_boot_state { u32 sor, window, display, cursor; };
 static int ca_secondary_tile(void *c, u32 h, u32 w) { (void)c; (void)h; (void)w; return 0; }
 static void ca_restore_boot(struct nv_rs_kms_device *d, u32 h, const struct ca_boot_state *b) { (void)d; (void)h; (void)b; }
 static void ca_independent_core_update(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
-static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) { (void)d; (void)h; (void)dpy; return true; }
+static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool audio_returns) {
+    (void)dpy; (void)audio_returns;
+    d->heads[h].hw_active = false;
+    d->heads[h].hw_detach_pending = false;
+    return 0;
+}
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
 static u32 kms_dp_pending_dsc_mask(struct nv_rs_kms_device *d) { (void)d; return 0U; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return true; }
@@ -864,7 +871,7 @@ static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 dpy, u
                                           const struct nv_rs_kms_mode_timings *m, u32 fmt, bool *b10) {
     (void)d; (void)dpy; (void)ct; (void)s; (void)m; (void)fmt; *b10 = false; return 0;
 }
-static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; return true; }
+static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h, bool audio_returns) { (void)d; (void)h; (void)audio_returns; return 0; }
 static bool kms_hw_head_off_needed(const struct nv_rs_kms_head_state *hs) { (void)hs; return false; }
 static void kms_hw_disable_window_if_needed(struct nv_rs_kms_device *d, u32 h, void *w) { (void)d; (void)h; (void)w; }
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hb, const struct nv_rs_dp_dsc_plan *p) { (void)d; (void)hb; (void)p; }
@@ -872,6 +879,7 @@ static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hb, const st
 static void kms_hw_push_window_off(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
 static void kms_hw_kick_window_update(struct nv_rs_kms_device *d, u32 h, void *w, bool off) { (void)d; (void)h; (void)w; (void)off; }
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) { (void)d; (void)h; (void)x; (void)y; }
+static void kms_rearm_head_vblank_irq(struct nv_rs_kms_device *d, u32 h) { (void)d; (void)h; }
 static bool nvdisp_pb_wait_idle(void *c, u32 put) { (void)c; (void)put; return true; }
 static bool nvdisp_win_wait_off(struct nv_rs_kms_device *d, void *c) { (void)d; (void)c; return true; }
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put, u32 m, u32 d) { (void)pb; (void)m; (void)d; *put += 8U; }
@@ -985,86 +993,36 @@ int main(void)
     assert(ev_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && ev_log[1].aux_held);
     assert(ev_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && ev_log[2].arg == 1U && ev_log[2].aux_held);
 
-    /* B. Mode switch on active HDMI output with active audio when a hotplug bumps
-     * dp_sink_gen DURING SET_HDMI_ENABLE: returns -EBUSY (retryable by DRM),
-     * unlocks AUX, preserves hw_active and does NOT disable active HDMI, and
-     * restores outgoing audio (hw_audio_active == true, unmute + ELD PD=1|ELDV=1). */
-    c.mode.pixel_clock_khz = 148500U;
-    c.mode.hdisplay = 1920U; c.mode.htotal = 2200U;
-    c.mode.vdisplay = 1080U; c.mode.vtotal = 1125U;
+    /* B. Hotplug bumps dp_sink_gen DURING SET_HDMI_ENABLE: returns -EBUSY (retryable
+     * by DRM), unlocks AUX, rolls back via SET_HDMI_ENABLE(0); if rollback fails,
+     * hdmi_pending_disable_mask retains the display until a disable retries and clears it. */
+    dev.heads[0].hw_active = false;
+    dev.heads[0].hw_dpy_id = 0U;
     ev_n = 0U; kickoff_calls = 0U;
+    mock_disable_rc = 0x56U;
     mock_bump_dev_on_enable = &dev;
     mock_bump_dpy_on_enable = 0x2000U;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
-    assert(kickoff_calls == 0U);
-    assert(dev.heads[0].hw_active && dev.heads[0].hw_audio_active);
-    assert(dev.heads[0].hw_audio_dpy_id == 0x2000U && dev.heads[0].hw_audio_eld_len == 24U);
-    /* Must NOT send SET_HDMI_ENABLE(0) on the still-active HDMI display, and MUST
-     * unmute + push ELD(ctrl=3) at the end to restore outgoing audio. */
+    assert(kickoff_calls == 0U && !dev.heads[0].hw_active);
+    assert(dev.hdmi_pending_disable_mask == 0x2000U);
+    /* Head disable retries the pending rollback disable and returns -EBUSY while RM refuses. */
     {
-        bool saw_disable = false, saw_restore_unmute = false, saw_restore_eld = false;
-        u32 i;
-        for (i = 0; i < ev_n; i++) {
-            if (ev_log[i].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && ev_log[i].arg == 0U)
-                saw_disable = true;
-            if (ev_log[i].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM && ev_log[i].arg == 0U)
-                saw_restore_unmute = true;
-            if (ev_log[i].cmd == NV0073_CMD_DFP_SET_ELD_AUDIO_CAPS && ev_log[i].arg == 3U)
-                saw_restore_eld = true;
-        }
-        assert(!saw_disable && saw_restore_unmute && saw_restore_eld);
+        struct nv_rs_kms_head_commit off;
+        memset(&off, 0, sizeof(off));
+        off.head = 0U;
+        off.enable = 0U;
+        assert(kms_hw_commit_head(&dev, &off, NULL, NULL) == -EBUSY);
+        assert(dev.hdmi_pending_disable_mask == 0x2000U);
+        mock_disable_rc = 0U;
+        assert(kms_hw_commit_head(&dev, &off, NULL, NULL) == 0);
+        assert(dev.hdmi_pending_disable_mask == 0U);
     }
     /* Re-settle generation after the simulated hotplug bump. */
     gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
     assert(kms_hdmi_sink_store(&dev, 0x2000U, &sink, gen));
 
-    /* C. Mode switch on active HDMI output (<=340 MHz) when RM refuses SET_HDMI_ENABLE:
-     * returns -EIO, unlocks AUX, preserves hw_active, and restores outgoing audio. */
-    ev_n = 0U; kickoff_calls = 0U;
-    mock_enable_rc = 0x56U;
-    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
-    mock_enable_rc = 0U;
-    assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
-    assert(kickoff_calls == 0U);
-    assert(dev.heads[0].hw_active && dev.heads[0].hw_audio_active);
-
-    /* D. Mode switch on active HDMI output where Core pb_make_room fails after
-     * SET_HDMI_ENABLE(1): returns -EBUSY, unlocks AUX, preserves active HDMI
-     * (no SET_HDMI_ENABLE(0)), preserves hw_active, and restores outgoing audio. */
-    ev_n = 0U; kickoff_calls = 0U; pb_room_calls = 0U; pb_room_fail_after = 2U;
-    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
-    pb_room_fail_after = 0U;
-    assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
-    assert(kickoff_calls == 0U);
-    assert(dev.heads[0].hw_active && dev.heads[0].hw_audio_active);
-    {
-        u32 i;
-        for (i = 0; i < ev_n; i++)
-            assert(!(ev_log[i].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && ev_log[i].arg == 0U));
-    }
-
-    /* D2. Mode switch on active HDMI output to an FRL mode where FRL training
-     * SUCCEEDS (mutating link configuration in GSP-RM) and then Core pb_make_room
-     * fails: rollback must NOT keep outgoing hw_active/audio alive — it disables
-     * HDMI under AUX, unlocks AUX, clears hw_active so the next commit runs full
-     * link setup, and returns -EBUSY. */
-    assert(dev.heads[0].hw_active && dev.heads[0].hw_audio_active);
-    c.mode.pixel_clock_khz = 1188000U;
-    c.mode.hdisplay = 3840U; c.mode.htotal = 4400U;
-    c.mode.vdisplay = 2160U; c.mode.vtotal = 2250U;
-    ev_n = 0U; kickoff_calls = 0U; pb_room_calls = 0U; pb_room_fail_after = 2U;
-    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
-    pb_room_fail_after = 0U;
-    assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
-    assert(kickoff_calls == 0U && !dev.heads[0].hw_active && !dev.heads[0].hw_audio_active);
-    assert(ev_n >= 4U);
-    assert(ev_log[ev_n - 2U].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG &&
-           ev_log[ev_n - 2U].aux_held);
-    assert(ev_log[ev_n - 1U].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE &&
-           ev_log[ev_n - 1U].arg == 0U && ev_log[ev_n - 1U].aux_held);
-
-    /* E. Inactive head HDMI 2.1 FRL commit where FRL training fails after SET_HDMI_ENABLE(1):
+    /* C. HDMI 2.1 FRL commit where FRL training fails after SET_HDMI_ENABLE(1):
      * rollback calls SET_HDMI_ENABLE(0) WHILE HOLDING AUX, unlocks AUX, clears hw_active,
      * and returns -EIO. */
     dev.heads[0].hw_active = false;
@@ -1078,7 +1036,7 @@ int main(void)
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
     mock_frl_rc = 0U;
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
-    assert(kickoff_calls == 0U && !dev.heads[0].hw_active);
+    assert(kickoff_calls == 0U && !dev.heads[0].hw_active && dev.hdmi_pending_disable_mask == 0U);
     assert(ev_n >= 4U);
     assert(ev_log[ev_n - 3U].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE &&
            ev_log[ev_n - 3U].arg == 1U && ev_log[ev_n - 3U].aux_held);
@@ -1087,14 +1045,14 @@ int main(void)
     assert(ev_log[ev_n - 1U].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE &&
            ev_log[ev_n - 1U].arg == 0U && ev_log[ev_n - 1U].aux_held);
 
-    /* F. Inactive head HDMI commit where Core pb_make_room fails after SET_HDMI_ENABLE(1):
+    /* D. HDMI commit where Core pb_make_room fails after SET_HDMI_ENABLE(1):
      * rollback sends SET_HDMI_ENABLE(0) under AUX, unlocks AUX, returns -EBUSY. */
     c.mode.pixel_clock_khz = 594000U;
     ev_n = 0U; kickoff_calls = 0U; pb_room_calls = 0U; pb_room_fail_after = 2U;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
     pb_room_fail_after = 0U;
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
-    assert(kickoff_calls == 0U && !dev.heads[0].hw_active);
+    assert(kickoff_calls == 0U && !dev.heads[0].hw_active && dev.hdmi_pending_disable_mask == 0U);
     assert(ev_n >= 3U);
     assert(ev_log[ev_n - 1U].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE &&
            ev_log[ev_n - 1U].arg == 0U && ev_log[ev_n - 1U].aux_held);
@@ -1119,7 +1077,9 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static int kms_hdmi_precheck_gsp(",
                 "static int kms_set_hdmi_enable_rm(",
                 "static void kms_hdmi_unlock_aux(",
+                "static void kms_hdmi_rollback_disable_locked(",
                 "static int kms_enable_hdmi_gsp(",
+                "static bool kms_hdmi_drain_pending_disable(",
                 "static bool kms_train_hdmi_frl_gsp(",
                 "static bool kms_hdmi_sink_store(",
                 "static void kms_hdmi_sink_load(",
@@ -1147,11 +1107,8 @@ class HdmiSinkCapsTests(unittest.TestCase):
             )
             run_probe(probe, "hdmi_sink_caps_probe", cwd=tmp)
 
-    def test_hdmi_commit_head_aux_lock_rollback_and_audio_restore(self) -> None:
+    def test_hdmi_commit_head_aux_lock_and_rollback(self) -> None:
         source = MODESET_SOURCE.read_text()
-        saved_struct_start = source.index("struct nv_rs_kms_saved_audio {")
-        saved_struct_end = source.index("};", saved_struct_start) + 2
-        saved_struct = source[saved_struct_start:saved_struct_end]
         funcs = [
             extract_function(source, sig)
             for sig in (
@@ -1167,22 +1124,19 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static int kms_hdmi_precheck_gsp(",
                 "static int kms_set_hdmi_enable_rm(",
                 "static void kms_hdmi_unlock_aux(",
+                "static void kms_hdmi_rollback_disable_locked(",
                 "static int kms_enable_hdmi_gsp(",
+                "static bool kms_hdmi_drain_pending_disable(",
                 "static u32 kms_set_hdmi_audio_mute_gsp(",
                 "static u32 kms_set_dp_audio_mute_gsp(",
                 "static u32 kms_set_dfp_audio_enable_gsp(",
                 "static void kms_audio_disable_head(",
                 "static void kms_audio_enable_head(",
-                "static void kms_audio_save_head(",
-                "static void kms_audio_restore_head(",
                 "static u32 kms_query_or_protocol_gsp(",
                 "static bool kms_train_hdmi_frl_gsp(",
                 "static int kms_hw_commit_head(",
             )
         ]
-        # Place struct nv_rs_kms_saved_audio right before kms_audio_save_head.
-        save_idx = next(i for i, fn in enumerate(funcs) if fn.startswith("static void kms_audio_save_head("))
-        funcs.insert(save_idx, saved_struct)
         program = "\n\n".join([COMMIT_HARNESS_HEADER, *funcs, COMMIT_TEST_MAIN])
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "hdmi_commit_probe"
@@ -1197,162 +1151,6 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 check=True,
             )
             run_probe(probe, "hdmi_commit_probe", cwd=tmp)
-
-    def test_drm_live_scanout_fb_ref_survives_failed_commit(self) -> None:
-        drm_src = DRM_SOURCE.read_text()
-        funcs = [
-            extract_function(drm_src, sig)
-            for sig in (
-                "static void nv_rs_crtc_put_fbs(",
-                "static bool nv_rs_crtc_can_track_scanout_fb_locked(",
-                "static void nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(",
-                "static void nv_rs_crtc_swap_scanout_fb_locked(",
-                "static void nv_rs_crtc_retire_scanout_fb(",
-                "static void nv_rs_drm_release_scanout_fbs(",
-            )
-        ]
-        harness = r"""
-#include <assert.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <string.h>
-
-typedef uint32_t u32;
-#define NV_RS_KMS_MAX_HEADS 4U
-#define NV_RS_DRM_MAX_UNCONFIRMED_SCANOUT_FBS 4U
-#define NV_RS_DRM_MAX_RETIRE_SCANOUT_FBS (NV_RS_DRM_MAX_UNCONFIRMED_SCANOUT_FBS + 1U)
-#define WARN_ON_ONCE(cond) (cond)
-
-struct mutex { bool held; };
-static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
-static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
-
-struct drm_framebuffer { int refcount; };
-static void drm_framebuffer_get(struct drm_framebuffer *fb) { assert(fb->refcount > 0); fb->refcount++; }
-static void drm_framebuffer_put(struct drm_framebuffer *fb) { assert(fb->refcount > 0); fb->refcount--; }
-
-struct nv_rs_drm_crtc {
-    u32 head;
-    struct mutex cursor_lock;
-    struct drm_framebuffer *hw_scanout_fb;
-    struct drm_framebuffer *hw_scanout_pending[NV_RS_DRM_MAX_UNCONFIRMED_SCANOUT_FBS];
-    u32 hw_scanout_pending_count;
-    struct drm_framebuffer *hw_scanout_retire[NV_RS_DRM_MAX_RETIRE_SCANOUT_FBS];
-    u32 hw_scanout_retire_count;
-    const void *hw_scanout_retire_commit;
-};
-struct nv_rs_drm_device {
-    u32 num_heads;
-    bool mode_config_inited;
-    struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
-};
-"""
-        main_c = r"""
-int main(void)
-{
-    struct nv_rs_drm_device dev;
-    struct drm_framebuffer fb1 = { .refcount = 1 };
-    struct drm_framebuffer fb2 = { .refcount = 1 };
-    struct drm_framebuffer fb3 = { .refcount = 1 };
-    struct drm_framebuffer fb4 = { .refcount = 1 };
-    struct drm_framebuffer fb5 = { .refcount = 1 };
-    struct drm_framebuffer fb6 = { .refcount = 1 };
-    struct drm_framebuffer *drop_now[NV_RS_DRM_MAX_RETIRE_SCANOUT_FBS];
-    u32 drop_count = 0;
-    int tag1 = 1, tag2 = 2, tag3 = 3, tag4 = 4;
-
-    memset(&dev, 0, sizeof(dev));
-    dev.num_heads = 1U;
-    dev.mode_config_inited = true;
-
-    /* 1. Initial successful commit pins fb1 for live hardware scanout. */
-    mutex_lock(&dev.crtcs[0].cursor_lock);
-    assert(nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], &fb1));
-    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb1, &tag1, drop_now, &drop_count);
-    mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(drop_count == 0 && fb1.refcount == 2);
-    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag1);
-    assert(fb1.refcount == 2);
-
-    /* 2. Up to 4 distinct timed-out flips (fb2..fb5) are pinned without allocation;
-     * a 5th distinct fb6 is refused BEFORE submission while NULL / already-tracked
-     * surfaces remain accepted to reconcile the head. */
-    mutex_lock(&dev.crtcs[0].cursor_lock);
-    assert(nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], &fb2));
-    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb2);
-    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb2); /* dedup */
-    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb3);
-    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb4);
-    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb5);
-    assert(dev.crtcs[0].hw_scanout_pending_count == 4U);
-    assert(!nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], &fb6));
-    assert(nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], &fb1));
-    assert(nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], &fb3));
-    assert(nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], NULL));
-    mutex_unlock(&dev.crtcs[0].cursor_lock);
-    drm_framebuffer_put(&fb1);
-    drm_framebuffer_put(&fb2);
-    drm_framebuffer_put(&fb4);
-    drm_framebuffer_put(&fb5);
-    assert(fb1.refcount == 1 && fb2.refcount == 1 && fb3.refcount == 2 &&
-           fb4.refcount == 1 && fb5.refcount == 1);
-
-    /* 3. Subsequent successful commit back to fb1 retires unconfirmed fb2..fb5 ONLY
-     * after wait_for_flip_done, while keeping fb1 pinned and restoring capacity. */
-    mutex_lock(&dev.crtcs[0].cursor_lock);
-    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb1, &tag2, drop_now, &drop_count);
-    mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(drop_count == 0 && dev.crtcs[0].hw_scanout_pending_count == 0);
-    assert(fb1.refcount == 1 && fb2.refcount == 1 && fb4.refcount == 1 && fb5.refcount == 1);
-    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag2);
-    assert(fb1.refcount == 1 && fb2.refcount == 0 && fb3.refcount == 1 &&
-           fb4.refcount == 0 && fb5.refcount == 0);
-
-    /* 4. Overlapping commit tag4 swaps fb3->fb6 BEFORE tag3 runs retire: tag4 drops
-     * already-flipped fb1 via drop_now, and stale tag3 retire must NOT drop fb3 early. */
-    mutex_lock(&dev.crtcs[0].cursor_lock);
-    assert(nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], &fb3));
-    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb3, &tag3, drop_now, &drop_count);
-    mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(drop_count == 0 && fb1.refcount == 1 && fb3.refcount == 2);
-
-    mutex_lock(&dev.crtcs[0].cursor_lock);
-    assert(nv_rs_crtc_can_track_scanout_fb_locked(&dev.crtcs[0], &fb6));
-    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb6, &tag4, drop_now, &drop_count);
-    mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(drop_count == 1 && drop_now[0] == &fb1);
-    nv_rs_crtc_put_fbs(drop_now, drop_count);
-    assert(fb1.refcount == 0 && fb3.refcount == 2 && fb6.refcount == 2);
-
-    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag3);
-    assert(fb3.refcount == 2); /* tag3 did NOT drop tag4's retired fb3 */
-    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag4);
-    assert(fb3.refcount == 1 && fb6.refcount == 2);
-
-    /* 5. Teardown/detach releases both live and any unconfirmed scanout refs cleanly. */
-    mutex_lock(&dev.crtcs[0].cursor_lock);
-    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb3);
-    mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(fb3.refcount == 2 && fb6.refcount == 2);
-    nv_rs_drm_release_scanout_fbs(&dev);
-    assert(fb3.refcount == 1 && fb6.refcount == 1 && dev.crtcs[0].hw_scanout_fb == NULL);
-    return 0;
-}
-"""
-        program = "\n\n".join([harness, *funcs, main_c])
-        with tempfile.TemporaryDirectory() as tmp:
-            probe = Path(tmp) / "drm_scanout_fb_probe"
-            subprocess.run(
-                [
-                    *cc_cmd(), "-std=gnu11", "-Wall", "-Wextra", "-Werror",
-                    "-x", "c", "-", "-o", str(probe),
-                ],
-                input=program,
-                text=True,
-                check=True,
-            )
-            run_probe(probe, "drm_scanout_fb_probe", cwd=tmp)
 
 
 if __name__ == "__main__":

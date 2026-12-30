@@ -21,14 +21,57 @@ Usage:
 Exit status 0 = every invariant holds; 1 = an invariant differs (listed); 2 = no tree.
 """
 import argparse
+import ast
 import json
+import operator
 import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+
+COMPILE_TIMEOUT = 120
+PROBE_TIMEOUT = 30
+
+
+def _run_bounded(cmd, *, timeout, cwd=None):
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        try:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.communicate(timeout=5)
+            except (subprocess.TimeoutExpired, ValueError):
+                pass
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 # key -> C expression (evaluated as unsigned long long in the probe)
 FACTS = {
@@ -575,11 +618,49 @@ def profile_values(root: Path, facts: dict, prefix: str = "") -> tuple:
         path = root / rel
         n = len(re.findall(pattern, _live_source(path))) if path.is_file() else 0
         if n == 1:
-            values[field] = eval(expr, {"__builtins__": {}}, facts)  # names of header facts only
+            values[field] = _eval_fact_expr(expr, facts)
         else:
             missing[field] = (f"{rel}: /{pattern}/ matches {n} times" if n
                               else f"{rel}: /{pattern}/ not found (the expression changed)")
     return values, missing
+
+
+_EXPR_UNARY_OPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+_EXPR_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.FloorDiv: operator.floordiv,
+    ast.LShift: operator.lshift,
+    ast.RShift: operator.rshift,
+}
+
+
+def _eval_fact_expr(expr: str, facts: dict) -> int:
+    """Safely evaluate an integer arithmetic expression over `facts` without eval()."""
+    def _eval(node: ast.AST) -> int:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and type(node.value) is int:
+            return node.value
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id not in facts or type(facts[node.id]) is not int:
+                raise ValueError(f"missing integer fact {node.id!r} in {expr!r}")
+            return facts[node.id]
+        if isinstance(node, ast.UnaryOp) and type(node.op) in _EXPR_UNARY_OPS:
+            return _EXPR_UNARY_OPS[type(node.op)](_eval(node.operand))
+        if isinstance(node, ast.BinOp) and type(node.op) in _EXPR_BIN_OPS:
+            lhs, rhs = _eval(node.left), _eval(node.right)
+            if isinstance(node.op, (ast.LShift, ast.RShift)) and not (0 <= rhs <= 64):
+                raise ValueError(f"shift count {rhs} out of range 0..64 in {expr!r}")
+            return _EXPR_BIN_OPS[type(node.op)](lhs, rhs)
+        raise ValueError(f"unsupported expression node {type(node).__name__} in {expr!r}")
+
+    return _eval(ast.parse(expr.strip(), mode="eval"))
+
 
 
 def identity(root: Path) -> dict:
@@ -593,12 +674,16 @@ def identity(root: Path) -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         src, exe = Path(tmp) / "bld.c", Path(tmp) / "bld"
         src.write_text(probe)
-        r = subprocess.run(["gcc", "-w", "-DNV_LINUX", "-I", str(root / "src/common/inc"), str(src), "-o", str(exe)],
-                           capture_output=True, text=True)
+        r = _run_bounded(
+            ["gcc", "-w", "-DNV_LINUX", "-I", str(root / "src/common/inc"), str(src), "-o", str(exe)],
+            timeout=COMPILE_TIMEOUT,
+        )
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-3000:])
             raise SystemExit("identity probe failed")
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.splitlines()
+        run_res = _run_bounded([str(exe)], timeout=PROBE_TIMEOUT)
+        run_res.check_returncode()
+        out = run_res.stdout.splitlines()
     return {"version": tree_version(root), "build_version": out[0], "branch": out[1], "title": out[2],
             "changelist": int(out[3]), "official_changelist": int(out[4])}
 
@@ -720,11 +805,13 @@ def collect(root: Path, keys=None, headers=EXTRA_HEADERS) -> dict:
         exe = Path(tmp) / "probe"
         src.write_text(probe_source(rm, keys, headers))
         cmd = ["gcc", "-std=gnu11", "-w", *DEFINES, *makefile_flags(rm), str(src), "-o", str(exe)]
-        r = subprocess.run(cmd, cwd=rm, capture_output=True, text=True)
+        r = _run_bounded(cmd, cwd=rm, timeout=COMPILE_TIMEOUT)
         if r.returncode != 0:
             sys.stderr.write(r.stderr[-4000:])
             raise SystemExit("probe build failed")
-        out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
+        run_res = _run_bounded([str(exe)], timeout=PROBE_TIMEOUT)
+        run_res.check_returncode()
+        out = run_res.stdout
     return json.loads(out)
 
 

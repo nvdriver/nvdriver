@@ -74,6 +74,8 @@ CASES = {
         "mapped_host_get_pointer_us", "mapped_host_gpu_read_gbps", "mapped_host_gpu_write_gbps")),
     "bar1": (cuda.bar1, None, ("bar1_cpu_read_gbps", "bar1_cpu_write_gbps")),
     "managed": (cuda.managed, None, ("managed_gpu_first_touch_pages_per_s", "managed_cpu_readback_us")),
+    "managed_untouched": (cuda.managed_untouched, 64 * cuda.MIB,
+                          ("managed_untouched_alloc_us", "managed_untouched_free_us")),
     "event": (cuda.event_sync, None, ("empty_stream_event_sync_us",)),
     "launch": (cuda.empty_launch, None, ("empty_kernel_submit_us", "empty_kernel_launch_and_sync_us")),
 }
@@ -86,7 +88,7 @@ GROUPS = {
     "Contention": ("idle_alloc", "contended_alloc"),
     "Transfers": ("pinned", "pageable", "d2d", "register"),
     "Mapped/BAR1": ("mapped_host", "bar1"),
-    "Managed memory": ("managed",),
+    "Managed memory": ("managed", "managed_untouched"),
     "Sync/launch": ("event", "launch"),
     "Tools": tuple(TOOLS),
     "LLM": ("llm_cuda", "llm_vulkan"),
@@ -110,6 +112,7 @@ TEST_HELP = {
     "mapped_host": "map host memory and measure how fast the GPU reads and writes it",
     "bar1": "CPU read and write bandwidth through a GPU memory mapping (BAR1)",
     "managed": "first GPU touch of managed memory pages and CPU readback latency",
+    "managed_untouched": "allocate and free 64 MiB of managed memory without touching it",
     "event": "record and wait for an event on an empty stream",
     "launch": "submit an empty GPU kernel and measure completion latency",
     "smi": "run nvidia-smi -q and measure how long it takes, if installed",
@@ -430,7 +433,7 @@ def worker(case, ordinal, pci_bdf, repetitions, output, options=None):
                 failure = cuda.error_record(exc)
             if not warmup:
                 items = {}
-                for name, key in zip(names, metric_names(case)):
+                for name, key in zip(names, metric_names(case), strict=True):
                     items[key] = results.get(name) or {
                         "error": failure or error("no_result", name)}
                 write({"trial": items})
@@ -575,7 +578,17 @@ def metric(name, trials, repetitions):
             "requested": repetitions, "stats": stats(values), "trials": trials}
 
 
+def failed_worker_metrics(issues):
+    # A worker can report all timings before a later step (such as the
+    # greedy completion) fails. Staging cleanup warnings are independent.
+    failed_cases = {issue["case"] for issue in issues
+                    if issue["source"] != "cleanup" and isinstance(issue.get("case"), str)}
+    return {name for cases in GROUPS.values() for case in cases if case in failed_cases
+            for name in metric_names(case)}
+
+
 def make_report(args, identity, results, issues, stop, tests=None, inference=None):
+    failed = failed_worker_metrics(issues)
     return {
         "schema": SCHEMA,
         "driver": identity,
@@ -589,7 +602,7 @@ def make_report(args, identity, results, issues, stop, tests=None, inference=Non
                      "allow_source_build": getattr(args, "allow_source_build", False),
                      "module_cycle": getattr(args, "module_cycle", False)},
         "passed": stop is None and any(
-            row["stats"] and not name.endswith(("_load_ms", "_model_mib"))
+            row["stats"] and name not in failed and not name.endswith(("_load_ms", "_model_mib"))
             for name, row in results.items()
         ),
         "stop": stop,
@@ -1457,10 +1470,7 @@ def comparison_context(a, b):
 def metric_comparison(a, b, min_effect, context=None):
     context = comparison_context(a, b) if context is None else context
     differing_llm = tuple(f"llm_{backend}_" for backend in context["llm_mismatches"])
-    failed_cases = {issue.get("case") for run in (a, b) for issue in run["worker_errors"]
-                    if issue["source"] != "cleanup"}
-    failed_metrics = {name for cases in GROUPS.values() for case in cases if case in failed_cases
-                      for name in metric_names(case)}
+    failed_metrics = failed_worker_metrics(a["worker_errors"] + b["worker_errors"])
     rows = {}
     for name in a["metrics"].keys() | b["metrics"].keys():
         left, right = a["metrics"].get(name), b["metrics"].get(name)
@@ -1562,8 +1572,9 @@ def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
             lines.extend(("", "Bracketed numbers point to notes below the tables.", ""))
         lines.append("Unavailable includes missing, skipped, partial and non-comparable metrics.")
     else:
+        failed = failed_worker_metrics(a["worker_errors"])
         lines = [f"{run_label(a['driver'])} · **no stock baseline**", "",
-                 f"**Measurements** · {counts_text(single_counts(a))}", "",
+                 f"**Measurements** · {counts_text(single_counts(a, failed))}", "",
                  "Values are median (p95)."]
     for title, members in group_metrics(names):
         lines.extend(("", f"### {title}", ""))
@@ -1582,6 +1593,8 @@ def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
                 lines.append(f"| {label} | {first} | {second} | "
                              f"{ratio_text(ratio) if ratio is not None else '—'} | {verdict} |")
             else:
+                if name in failed and a["metrics"][name]["stats"]:
+                    first += " (worker failed)"
                 lines.append(f"| {label} | {first} |")
         if title == "LLM":
             lines.extend(("", f"*{' '.join(llm.DISCLAIMER)}*"))
@@ -1598,8 +1611,11 @@ def render_tables(a, b=None, min_effect=DEFAULT_MIN_EFFECT, context=None):
     return "\n".join(lines) + "\n"
 
 
-def single_counts(run):
-    statuses = Counter(row["status"] for row in run["metrics"].values())
+def single_counts(run, failed=None):
+    if failed is None:
+        failed = failed_worker_metrics(run["worker_errors"])
+    statuses = Counter("partial" if name in failed and row["status"] == "ok" else row["status"]
+                       for name, row in run["metrics"].items())
     return {"complete": statuses["ok"], "partial": statuses["partial"],
             "unavailable": statuses["skipped"]}
 
@@ -1841,8 +1857,12 @@ def parse_args(argv):
         if args.module_cycle and (args.llm or "llm" in args.only):
             capture.error("--module-cycle runs as root, so it cannot be combined with the LLM test. "
                           "Run them in separate invocations")
-        if args.cache_dir is None:
-            cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        if args.cache_dir is None and selection_reason(args, "llm") is None:
+            try:
+                cache = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+            except RuntimeError:
+                capture.error("cannot determine home directory for the LLM cache. "
+                              "Set XDG_CACHE_HOME or use --cache-dir DIR")
             args.cache_dir = Path(cache) / "nvdriver-bench"
         for name in ("libcuda", "llama_bin", "llm_model", "cache_dir"):
             if (path := getattr(args, name)) is not None:
