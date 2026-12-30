@@ -3541,6 +3541,11 @@ fn intel_root_port_erratum_controls_pcie_p2p_caps() {
     check(&node.gpus, [ids[0], ids[1]], 0, 3);
     check(&node.gpus, [ids[1], ids[2]], 0x57, 0);
 
+    // A peer without a root-port ancestor still uses the other GPU's affected port.
+    node.gpus.set_pcie_root_port(ids[0], PciePort::ABSENT);
+    check(&node.gpus, [ids[0], ids[1]], 0, 3);
+    node.gpus.set_pcie_root_port(ids[0], ports[0]);
+
     // NVLink can still carry traffic between GPUs on different PCIe root ports.
     for (local, remote) in [(ids[0], ids[1]), (ids[1], ids[0])] {
         let link = &mut node.gpus.facts_mut(local).unwrap().nvlink_links[0];

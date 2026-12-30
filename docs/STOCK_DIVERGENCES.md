@@ -3504,12 +3504,14 @@ Existing entries keep their original numbers.
   with vendor `8086` and device IDs `0e02–0e0b`, `2f01–2f0b`, `3408–3411`, `3420–3421`,
   `3c02–3c0b` or `6f01–6f0b`. A mismatch sets both read/write capability statuses to
   `IOH_TOPOLOGY_NOT_SUPPORTED` (3). `_nv049075rm` obtains the root port by walking the hierarchy.
-  The native PCIe path reaches the topology check before consulting the `ForceP2P` read/write flags
-  that `_nv039104rm` initializes. `_nv019448rm` and `_nv058012rm` separately check switch and chipset
-  allowlists, GPU products and passthrough mode.
-- **nvdriver** — When both root ports are known and either matches the device list, different full PCI
-  addresses block raw BAR PCIe peer access and report capability status 3. GPUs under the same switch
-  share a root port. The PCIe path remains available to eligible GeForce, Quadro and VFIO passthrough GPUs.
+  At `_nv049874rm+0x29a`, `_nv014011rm` returns 1 when `ForceP2P` at `pBif+0x348` differs from
+  `0xffffffff`, so the branch at `+0x2a4` bypasses the Intel topology check. `_nv019448rm` and
+  `_nv058012rm` separately check switch and chipset allowlists, GPU products and passthrough mode.
+- **nvdriver** — If either root port matches the device list, raw BAR PCIe peer access is blocked
+  with capability status 3 unless both GPUs share the same known full root-port BDF. The rule covers
+  a peer with no root-port ancestor and applies before `force_p2p` (default `0x11`). GPUs under
+  the same switch share a root port. The PCIe path remains available to eligible GeForce, Quadro
+  and VFIO passthrough GPUs.
 - **Why** — Stock's domain/bus comparison distinguishes separate I/O hubs. On gpumax, `00:02.0` and
   `00:03.0` are separate `8086:6f08` root ports on domain 0, bus 0. The full comparison covers that
   routing path and applies the same protection to a mixed pair with one affected root port.

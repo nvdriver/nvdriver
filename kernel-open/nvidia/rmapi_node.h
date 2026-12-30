@@ -10,11 +10,27 @@ struct pci_dev;
 struct nv_rs_gpu_owner;
 struct nv_rs_pci;
 
-/* A PCIe port above a GPU, all zero when there is none. `id` has the format of a GPU id.
+/* A PCIe port above a GPU, all zero when there is none. `bdf` is domain << 16 | bus << 8 | devfn.
  * Mirrors `PciePort` in src/nvidia/src/rmapi/gpu.rs. */
 struct nv_rs_pcie_port {
     u16 vendor, device;
     u32 bdf; /* PCI segment and requester ID */
+};
+
+/* Probe facts passed to the Rust RMAPI node. Mirrors `RmapiGpu` in src/nvidia/kernel/rmapi_node.rs. */
+struct nv_rs_rmapi_gpu {
+    u32 domain;
+    u8 bus, slot, function, reserved;
+    u16 vendor, device;
+    u32 irq;
+    u64 bar0, bar0_size, bar1, bar1_size, bar2, bar2_size;
+    u16 subsystem_vendor, subsystem;
+    u8 revision;
+    u32 boot0;
+    u32 pci_class;
+    u32 reserved_minors;
+    struct nv_rs_pcie_port ports[2];
+    struct nv_rs_pcie_port root_port;
 };
 
 /* Bus-agnostic GPU identity and BAR/IRQ descriptor for PCIe or SoC platform GPUs. */

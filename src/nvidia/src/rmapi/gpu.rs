@@ -5609,10 +5609,8 @@ impl PciePort {
     /// A shared switch is below a single root port and does not exercise this path.
     pub(super) const fn blocks_cross_root_p2p(self, peer: Self) -> bool {
         // Stock divergence SD-1085: compare full BDFs and guard either affected endpoint.
-        self.vendor != 0
-            && peer.vendor != 0
-            && self.bdf != peer.bdf
-            && (self.has_cross_root_p2p_erratum() || peer.has_cross_root_p2p_erratum())
+        let same_root_port = self.vendor != 0 && peer.vendor != 0 && self.bdf == peer.bdf;
+        !same_root_port && (self.has_cross_root_p2p_erratum() || peer.has_cross_root_p2p_erratum())
     }
 
     /// `IS_SUPPORTED_PCIE_SWITCH` (`pcie_switch_ref.h`, 580.95.05).

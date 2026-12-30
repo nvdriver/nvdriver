@@ -111,20 +111,6 @@
 #define NV_RS_RHEL_RELEASE_GE(major, minor) 0
 #endif
 
-struct nv_rs_rmapi_gpu {
-    u32 domain;
-    u8 bus, slot, function, reserved;
-    u16 vendor, device;
-    u32 irq;
-    u64 bar0, bar0_size, bar1, bar1_size, bar2, bar2_size;
-    u16 subsystem_vendor, subsystem;
-    u8 revision;
-    u32 boot0;
-    u32 pci_class;
-    u32 reserved_minors;
-    struct nv_rs_pcie_port ports[2];
-    struct nv_rs_pcie_port root_port;
-};
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 struct nv_rs_os_desc_pin {
     u64 address;
