@@ -34,6 +34,9 @@ Existing entries keep their original numbers.
   diagnostic DMA quarantine, and peer containment succeed. A permanent failure closes the PCI lease
   before requesting worker retirement. A frozen CPU-RM engine that joined its Linux IRQ handlers can
   retain its backing through reset and finish teardown after BAR0 verification with Bus Master off.
+  The post-reset RM lock wait is bounded. Confirmed retirement releases retained eviction
+  reservations, revokes suspended static BAR1 DMA-BUFs before resume permits access again,
+  and triggers reclamation of retired UVM backing.
   A GSP session whose DMA teardown cannot be confirmed remains quarantined.
 - **Why:** The PCI error thread has to reach every affected device promptly while DMA and BAR1 remain contained.
 - **Stock's likely reason:** Unknown.

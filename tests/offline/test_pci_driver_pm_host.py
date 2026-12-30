@@ -889,7 +889,8 @@ void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
 void nv_rs_pci_set_aer_mmio_blocked(struct nv_rs_pci *pci, bool blocked) { (void)pci; (void)blocked; }
 bool nv_rs_pci_is_aer_mmio_blocked(struct nv_rs_pci *pci) { (void)pci; return false; }
-bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id) { (void)pci; (void)gpu_id; return false; }
+bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
+{ (void)pci; (void)gpu_id; (void)timeout_ms; return false; }
 bool nv_rs_pci_aer_quiesce_until(struct nv_rs_pci *pci, bool revoke_dma, unsigned long deadline)
 {
     (void)pci; (void)revoke_dma; (void)deadline;

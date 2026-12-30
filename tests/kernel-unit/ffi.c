@@ -728,7 +728,18 @@ int nv_rs_rmapi_quiesce_runtime_bar1(u32) { return 0; }
 int nv_rs_rmapi_quiesce_runtime_bar1_seq(u32, u64 *out_seq) { if (out_seq) *out_seq = 0; return 0; }
 void nv_rs_rmapi_runtime_userd_ready_seq(u32, u64) {}
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(u32, u64) {}
-void nv_rs_rmapi_revoke_native_dmabufs(u32, bool) {}
+static _Thread_local u32 fixture_static_revoke_gpu = UINT32_MAX;
+void nv_rs_rmapi_revoke_native_dmabufs(u32 gpu_id, bool revoke_static)
+{
+    if (revoke_static)
+        fixture_static_revoke_gpu = gpu_id;
+}
+u32 fixture_take_static_revoke_gpu(void)
+{
+    u32 gpu_id = fixture_static_revoke_gpu;
+    fixture_static_revoke_gpu = UINT32_MAX;
+    return gpu_id;
+}
 u64 nv_rs_rmapi_commit_runtime_bar1(u32) { return 0; }
 void nv_rs_rmapi_dyn_bar1_cancel_quiesce(u32) {}
 void nv_rs_rmapi_schedule_revoke_lost(u32) {}
@@ -2397,7 +2408,17 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
+static _Thread_local u64 fixture_gtt_page;
+void fixture_set_gtt_page(u64 page) { fixture_gtt_page = page; }
+u32 nv_rs_rmapi_os_alloc_gtt(u32, u64 count, u64 *token)
+{
+    if (!fixture_gtt_page || !count) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_alloc_gtt\n", stderr);
+        abort();
+    }
+    *token = fixture_gtt_page;
+    return 0;
+}
 static _Thread_local bool gtt_evict;
 void fixture_gtt_evict(bool on);
 void fixture_gtt_evict(bool on) { gtt_evict = on; }
@@ -2414,7 +2435,10 @@ bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}
 void nv_rs_uvm_lock_both(void) {}
 void nv_rs_uvm_unlock_both(void) {}
-UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)
+bool nv_rs_rmapi_gtt_coherent(u32, u64 token)
+{
+    return fixture_gtt_page && token == fixture_gtt_page;
+}
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 /* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
 static unsigned long freed_page_calls;

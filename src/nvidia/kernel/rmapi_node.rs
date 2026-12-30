@@ -131,12 +131,18 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_node_trylock() -> i32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_sleep_us(us: u32);
+    #[cfg(all(not(nv_rs_edu_guest), any(test, not(feature = "host"))))]
+    fn nv_rs_rmapi_revoke_native_dmabufs(gpu_id: u32, revoke_static: bool);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
     /// The id that the mock of `nv_rs_pci_gpu_id` in `tests/kernel-unit/ffi.c` returns on this thread.
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-    safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+    pub(crate) safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    pub(crate) safe fn fixture_gtt_evict(on: bool);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
     fn fixture_clock_advance(ns: u64);
     #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -171,8 +177,6 @@ unsafe extern "C" {
     fn nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_rollback_runtime_bar1_seq(gpu_id: u32, expected_seq: u64);
-    #[cfg(not(any(nv_rs_edu_guest, feature = "host", test)))]
-    fn nv_rs_rmapi_revoke_native_dmabufs(gpu_id: u32, revoke_static: bool);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq(gpu_id: u32, expected_seq: u64);
     #[cfg(not(nv_rs_edu_guest))]
@@ -7163,7 +7167,8 @@ pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> 
             if can_restore_static_bar1 {
                 #[cfg(all(not(feature = "host"), not(test)))]
                 {
-                    // SAFETY: Recovery holds the API lock and restores only its own BAR1 sequence.
+                    // SAFETY: Recovery releases its only RM lock (the API lock) around
+                    // restoring its own BAR1 sequence.
                     unsafe {
                         nv_rs_rm_api_unlock();
                         nv_rs_rmapi_restore_runtime_bar1_seq(gpu_id, restore_seq);
@@ -7177,18 +7182,27 @@ pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> 
     if recovered {
         #[cfg(all(not(feature = "host"), not(test)))]
         {
-            // SAFETY: Recovery holds the API lock and the caller pins the PCI device during revocation.
+            // SAFETY: Recovery releases its only RM lock (the API lock) around
+            // revocation, and the caller pins the PCI device.
             unsafe {
                 nv_rs_rm_api_unlock();
                 nv_rs_rmapi_revoke_native_dmabufs(gpu_id, true);
                 nv_rs_rm_api_lock();
             }
         }
-        unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
-        #[cfg(not(feature = "host"))]
-        crate::uvm_interface_ffi::notify_backing_retirement();
+        // SAFETY: The RM API lock is held again and the node lock is released.
+        unsafe { reclaim_recovered_engine_backings() };
     }
     Ok(())
+}
+
+/// Caller holds the RM API lock and has released the node lock.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn reclaim_recovered_engine_backings() {
+    // SAFETY: The API lock serializes UVM registry access. Reclaim can take the node lock.
+    unsafe { crate::uvm_interface_ffi::reclaim_retired_engine_backings() };
+    #[cfg(any(test, not(feature = "host")))]
+    crate::uvm_interface_ffi::notify_backing_retirement();
 }
 
 /// [`check_runtime_recovery`], then drops the channels an earlier runtime of the GPU left waiting
@@ -12298,12 +12312,18 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             let had_gsp_session = crate::gsp_bringup::has_live_session(gpu_id);
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
-                if node
-                    .classes
-                    .retire_eviction(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id)
-                    .is_err()
-                    // A removed GPU gets no other try: below, or in `retire_removed_pci_engine`, its stop is confirmed.
+                // Frozen scrub copies keep their reservations until slot_reset confirms
+                // the engine stop. Polling them here would prevent engine deferral.
+                let eviction_stalled = !crate::rmapi_engine::pci_aer_mmio_blocked(pci)
+                    && node
+                        .classes
+                        .retire_eviction(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id)
+                        .is_err();
+                if eviction_stalled
+                    // A removed GPU's stop is confirmed below or in `retire_removed_pci_engine`.
                     && !nv_rs_pci_is_removed(pci)
+                    // AER may have frozen the link while the scrub retirement was polling.
+                    && !crate::rmapi_engine::pci_aer_mmio_blocked(pci)
                 {
                     let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
                     engines.mark_retirement_pending(gpu_id);
@@ -12990,43 +13010,93 @@ pub extern "C" fn nv_rs_rmapi_runtime_retirement_pending(_gpu_id: u32, _allow_fr
     false
 }
 
+/// Retry a nonblocking acquisition until the slot-reset lock deadline.
+#[cfg(not(nv_rs_edu_guest))]
+fn aer_wait_for_rm_lock<T>(deadline_ns: u64, mut try_lock: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        let remaining_ns = deadline_ns.saturating_sub(crate::clock::LinuxClock.monotonic_ns());
+        if remaining_ns == 0 {
+            return None;
+        }
+        if let Some(lock) = try_lock() {
+            return Some(lock);
+        }
+        // SAFETY: slot_reset can sleep and failed attempts hold neither RM lock.
+        unsafe { nv_rs_os_sleep_us(remaining_ns.div_ceil(1_000).min(1_000) as u32) };
+    }
+}
+
 /// Finishes the retained CPU-RM teardown after reset, while AER still owns
 /// admission and PCI Bus Master remains disabled.
 ///
 /// # Safety
 /// The PCI callback owns a live lease, verified BAR0 and cleared Bus Master.
+/// It runs in sleepable context with neither RM lock held.
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_aer_finish_retirement(
     pci: *mut core::ffi::c_void,
     gpu_id: u32,
+    timeout_ms: u32,
 ) -> bool {
     let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
         return false;
     };
-    // SAFETY: slot_reset holds neither RM lock. Keep RM API before the node lock.
-    let Some(_api) = (unsafe { crate::adapter_start::ApiGuard::try_acquire() }) else {
-        return false;
+    let deadline_ns = crate::clock::LinuxClock
+        .monotonic_ns()
+        .saturating_add(u64::from(timeout_ms) * 1_000_000);
+    let try_api = || {
+        // SAFETY: The callback holds neither RM lock and the guard stays on this task.
+        unsafe { crate::adapter_start::ApiGuard::try_acquire() }
     };
-    // SAFETY: slot_reset does not hold the node lock and both guards stay on this task.
-    let Some(_guard) = (unsafe { RmapiNodeLockGuard::try_acquire() }) else {
+    let Some((api, guard)) = aer_wait_for_rm_lock(deadline_ns, || {
+        let api = try_api()?;
+        // SAFETY: The API lock precedes the node lock. On failure, drop API before retrying.
+        let node = unsafe { RmapiNodeLockGuard::try_acquire() }?;
+        Some((api, node))
+    }) else {
         return false;
     };
     if nv_rs_rmapi_runtime_retirement_pending(gpu_id, true) {
         return false;
     }
-    // SAFETY: the guard serializes access to both pools, and C keeps the PCI lease pinned.
-    unsafe {
+    // SAFETY: The node guard serializes access to both pools and C keeps the PCI lease pinned.
+    let Ok(recovered) = (unsafe {
+        let mut node = RMAPI_NODE_PTR.as_mut();
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         prepare_runtime_start(
-            RMAPI_NODE_PTR.as_mut(),
+            node.as_deref_mut(),
             &mut KernelOs,
-            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            engines,
             gpu_id,
             pci,
             generation,
         )
-        .is_ok()
+        .inspect(|_| {
+            if let Some(node) = node {
+                node.classes.release_stopped_evictions(&mut KernelOs, engines, gpu_id);
+            }
+        })
+    }) else {
+        return false;
+    };
+    drop(guard);
+    drop(api);
+    if recovered {
+        // Static exports were suspended across error_detected and now refer to old VRAM.
+        // The C revocation takes the KMS lock, so neither RM lock may be held.
+        #[cfg(any(test, not(feature = "host")))]
+        // SAFETY: The lease pins the GPU and both RM guards have been dropped.
+        unsafe { nv_rs_rmapi_revoke_native_dmabufs(gpu_id, true) };
+        if let Some(_api) = aer_wait_for_rm_lock(deadline_ns, try_api) {
+            // SAFETY: The API lock serializes UVM registry access and the node lock is released.
+            unsafe { reclaim_recovered_engine_backings() };
+        } else {
+            // Retirement and revocation are complete. Let the backing worker reclaim later.
+            crate::uvm_interface_ffi::queue_backing_reclaim();
+        }
     }
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -15853,15 +15923,7 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
         facts.nvlink_links = [to(first), to(second), down, down, down, down];
         facts.active_nvlink_mask = 3;
     }
-    let stop = |gpu_id| {
-        nv_rs_test_pci_gpu_id_set(gpu_id);
-        // SAFETY: the lock and PCI stubs do not read the handle; no engine is active.
-        let result = unsafe { deactivate_runtime(ptr::dangling_mut()) };
-        nv_rs_test_pci_gpu_id_set(u32::MAX);
-        assert_eq!(result, Ok(()));
-    };
-
-    stop(a);
+    stop_test_runtime(a);
     assert_eq!(links(a), [down; 6]);
     // SAFETY: as above.
     let mask = |gpu_id| unsafe { (*node).gpus.facts(gpu_id).unwrap().active_nvlink_mask };
@@ -15872,7 +15934,7 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
     // The removal takes the facts of B away before its runtime stops.
     // SAFETY: as above.
     assert_eq!(unsafe { nv_rs_rmapi_gpu_remove(node, 0, 5, 0) }, 0);
-    stop(b);
+    stop_test_runtime(b);
     assert_eq!(links(c), [down; 6]);
 }
 
@@ -15894,13 +15956,26 @@ fn a_stopped_runtime_leaves_no_pes_masks_in_the_facts() {
         ppc_nr: 2,
         masks: [[0x15, 0x0a, 0]; 6],
     });
-    nv_rs_test_pci_gpu_id_set(gpu_id);
-    // SAFETY: the lock and PCI stubs do not read the handle; no engine is active.
-    let result = unsafe { deactivate_runtime(ptr::dangling_mut()) };
-    nv_rs_test_pci_gpu_id_set(u32::MAX);
-    assert_eq!(result, Ok(()));
+    stop_test_runtime(gpu_id);
     // SAFETY: as above.
     assert_eq!(unsafe { (*node).gpus.facts(gpu_id).unwrap().gr_pes }, None);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn stop_test_runtime(gpu_id: u32) {
+    // SAFETY: The fixture creates a fresh PCI handle for the host-only test.
+    let pci = unsafe { fixture_pci_create() };
+    assert!(!pci.is_null());
+    nv_rs_test_pci_gpu_id_set(gpu_id);
+    // SAFETY: The lease is live and the test task holds the API lock across runtime stop.
+    let result = unsafe {
+        let _api = crate::adapter_start::ApiGuard::try_acquire().unwrap();
+        deactivate_runtime(pci)
+    };
+    nv_rs_test_pci_gpu_id_set(u32::MAX);
+    // SAFETY: The runtime stop used the lease synchronously, and the fixture owns it.
+    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    assert_eq!(result, Ok(()));
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -17136,8 +17211,26 @@ fn check_r580_engine_classes(boot: u32, device: u16) {
 /// As [`test_client`].
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) unsafe fn test_alloc(node: *mut Node, owner: u64, words: &[(usize, u32)], params: &mut [u8]) -> u32 {
+    // SAFETY: The caller owns the node and permits access for this test allocation.
+    unsafe {
+        test_alloc_with_engine(node, owner, words, params, &mut nv_rs_core::rmapi::channel::NoEngine)
+    }
+}
+
+/// As `test_alloc`, with a simulated engine for allocations that need hardware.
+///
+/// # Safety
+/// The caller owns the fixture node and holds no reference into it.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) unsafe fn test_alloc_with_engine(
+    node: *mut Node,
+    owner: u64,
+    words: &[(usize, u32)],
+    params: &mut [u8],
+    engine: &mut dyn nv_rs_core::rmapi::channel::Engine,
+) -> u32 {
     use nv_rs_core::le::idx::{put_u32, u32 as rd};
-    use nv_rs_core::rmapi::{channel::NoEngine, escape, memory::NoOs};
+    use nv_rs_core::rmapi::{escape, memory::NoOs};
     // SAFETY: as the caller promises.
     let node = unsafe { &mut *node };
     let caller = Caller { owner, pid: 0, admin: true, gpu_access: u32::MAX, pinned: false };
@@ -17145,7 +17238,7 @@ pub(crate) unsafe fn test_alloc(node: *mut Node, owner: u64, words: &[(usize, u3
     let mut top = test_block(48, words);
     put_u32(&mut top, 16, u32::from(!params.is_empty()));
     let mut writes = UserWrites::default();
-    node.execute_full_kernel(&mut NoOs, &mut NoEngine, &call, &mut top, params, &mut [], &mut writes);
+    node.execute_full_kernel(&mut NoOs, engine, &call, &mut top, params, &mut [], &mut writes);
     assert_eq!(rd(&top, 40), 0, "{words:x?}");
     rd(&top, 8)
 }
@@ -17245,7 +17338,6 @@ mod scrub_wait_tests {
     use std::vec::Vec;
 
     unsafe extern "C" {
-        fn fixture_gtt_evict(on: bool);
         fn nv_rs_test_set_current_task(active: bool, tgid: u32, start: u64, uid: u32, nice: i32, desktop: bool);
     }
 
@@ -17569,15 +17661,13 @@ mod scrub_wait_tests {
         struct EvictOff;
         impl Drop for EvictOff {
             fn drop(&mut self) {
-                // SAFETY: a fixture switch.
-                unsafe { fixture_gtt_evict(false) };
+                fixture_gtt_evict(false);
             }
         }
         with_one_frame(|program, _| {
             const MINE: u32 = 0x5000_0001;
             let _off = EvictOff;
-            // SAFETY: a fixture switch.
-            unsafe { fixture_gtt_evict(true) };
+            fixture_gtt_evict(true);
             assert_eq!(program.alloc(MINE).status, 0);
             program.free(MINE);
             let (locks, start) = (LOCKS.get(), now_ns());

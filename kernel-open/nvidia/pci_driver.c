@@ -71,7 +71,8 @@ extern void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id);
 extern void nv_rs_gpu_pm_forget_heap_zero(u32 gpu_id);
 extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id, bool allow_frozen_defer);
-extern bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *lease, u32 gpu_id);
+extern bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *lease, u32 gpu_id,
+                                              unsigned int timeout_ms);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
@@ -1989,6 +1990,7 @@ void nv_rs_pci_notify_boot_ended(void)
 
 static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 {
+    const unsigned int timeout_ms = 10000;
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     struct nv_rs_pci *lease = NULL;
@@ -2007,7 +2009,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         goto err_disconnect;
     }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
-    if (!nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
+    if (!nv_rs_gpu_owner_wait_diagnostic_open(owner, timeout_ms)) {
         pci_clear_master(pdev);
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         goto err_disconnect;
@@ -2018,7 +2020,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
         if (!wait_event_timeout(nv_rs_aer_boot_wait,
                                 (quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id)) !=
                                     NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS,
-                                msecs_to_jiffies(10000))) {
+                                msecs_to_jiffies(timeout_ms))) {
             dev_err(&pdev->dev,
                     "nvidia_rs: GA10x boot did not retire during AER slot_reset (gpu_id=0x%08x); disconnecting device\n",
                     gpu_id);
@@ -2074,7 +2076,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
 
     if (was_frozen && nv_rs_rmapi_runtime_retirement_pending(gpu_id, false)) {
         if (!nv_rs_aer_bus_master_disabled(pdev) ||
-            !nv_rs_rmapi_aer_finish_retirement(lease, gpu_id)) {
+            !nv_rs_rmapi_aer_finish_retirement(lease, gpu_id, timeout_ms)) {
             dev_err(&pdev->dev,
                     "nvidia_rs: AER slot_reset could not complete frozen engine retirement with Bus Master disabled (gpu_id=0x%08x)\n",
                     gpu_id);

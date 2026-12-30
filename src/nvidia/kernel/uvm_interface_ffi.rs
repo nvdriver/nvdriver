@@ -817,11 +817,32 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
     }
 }
 
-#[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+#[cfg(all(not(nv_rs_edu_guest), any(test, not(feature = "host"))))]
 pub(crate) fn notify_backing_retirement() {
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
         queue_backing_reclaim();
     }
+}
+
+#[cfg(all(test, feature = "host", not(nv_rs_edu_guest)))]
+pub(crate) fn test_reclaim_frozen_root(gpu_id: u32, retire: impl FnOnce()) {
+    let va_space = u64::MAX;
+    let root = UvmPageDirectoryRoot { phys: 0x50_0000, vidmem: true };
+    {
+        // SAFETY: The fixture runs on the sole RM test task and starts outside the RM locks.
+        let _api = unsafe { LockGuard::acquire() };
+        crate::rmapi_node::with_uvm_backing(|_, _| {
+            PageDirectoryBacking::pin(va_space, va_space, gpu_id, root).unwrap();
+        });
+    }
+    let queued = TEST_BACKING_RECLAIM_QUEUE_COUNT.get();
+    retire();
+    assert!(TEST_BACKING_RECLAIM_QUEUE_COUNT.get() > queued);
+    // SAFETY: The fixture runs the queued reclaimer on the sole RM test task without holding any RM locks.
+    unsafe { nv_rs_uvm_reclaim_backings() };
+    assert!(!crate::rmapi_node::with_uvm_backing(|engines, _| {
+        fb_pinned(engines, gpu_id, root.phys..root.phys + 0x1000)
+    }));
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -887,13 +908,19 @@ pub(crate) unsafe fn test_iface_registry() -> &'static mut UvmInterfaceRegistry 
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
-mod test_locks {
+pub(crate) mod test_locks {
+    std::thread_local! {
+        pub(crate) static API_TRYLOCK_BUSY_COUNT: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+    }
+
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_lock() {}
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_trylock() -> bool {
-        true
+        let remaining = API_TRYLOCK_BUSY_COUNT.get();
+        API_TRYLOCK_BUSY_COUNT.set(remaining.saturating_sub(1));
+        remaining == 0
     }
 
     #[unsafe(no_mangle)]

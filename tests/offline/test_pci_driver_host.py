@@ -687,9 +687,10 @@ bool nv_rs_rmapi_runtime_retirement_pending(u32 gpu_id, bool allow_defer)
     (void)gpu_id;
     return mock_engine_pending && !(allow_defer && mock_engine_frozen_deferred);
 }
-bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id)
+bool nv_rs_rmapi_aer_finish_retirement(struct nv_rs_pci *pci, u32 gpu_id, unsigned int timeout_ms)
 {
     (void)gpu_id;
+    assert(timeout_ms == 10000);
     assert(mock_engine_pending && mock_engine_frozen_deferred);
     assert(!pci->removed && !pci->aer_mmio_blocked);
     assert(!pci->bm_enabled && !(pci->pdev->pci_command & PCI_COMMAND_MASTER));
