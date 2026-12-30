@@ -2290,6 +2290,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         params: &mut [u8],
         euid: u32,
     ) -> NvStatus {
+        // A root client has no parent: run24 diag showed libcuda allocating
+        // class 0 under a channel only because COPY1 was missing from
+        // GET_ENGINES; masking that as root reuse broke the next
+        // GET_CLASS_ENGINEID. Stock answers OBJECT_NOT_FOUND here.
+        if request.parent != 0 {
+            return status::OBJECT_NOT_FOUND;
+        }
+        // Same-owner root re-alloc (parent == 0) is idempotent; a different
+        // owner still gets the duplicate error.
+        // stock divergence SD-local: oracle does not split by owner.
+        if request.root != 0 && self.client_owner(request.root) == Some(caller.owner) {
+            request.new = request.root;
+            if params.len() >= 4 {
+                crate::le::idx::put_u32(params, 0, request.root);
+            }
+            return status::OK;
+        }
         let Some(slot) = self.clients.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };

@@ -1662,6 +1662,34 @@ impl ScratchChannel {
         use nv_rs_core::gpu::gr_golden::inst_block_word_vidmem;
 
         let control = 0x800000 + self.chid * 8;
+        // REA stock FIFO StateLoad (run11): start_graphics reset GR+FIFO
+        // via PMC, but nothing re-enabled the PFIFO scheduler/PBDMA, so
+        // Host never consumed the runlist update (pending -110 run7-10).
+        // Stock load order: scheduler, intr W1C/mask, 0x2258, PBDMA intr,
+        // timeout.
+        {
+            // Stale MMU fault unit pending (0x259c=0x80000000, 0x2100
+            // bit28 set before publish run10/13): W1C it like stock RC.
+            let stale_fault = guard.read(0x259c).unwrap_or(0);
+            if stale_fault != 0 {
+                guard.write(0x259c, stale_fault)?;
+            }
+            guard.write(0x2528, 0x8000_0000)?;
+            guard.write(0x2100, 0xffff_ffff)?;
+            guard.write(0x2140, 0x7fff_ffff)?;
+            guard.write(0x2258, 0x30)?;
+            let pb_count = (guard.read(0x2004)? & 0xff).min(32);
+            for i in 0..pb_count {
+                let base = 0x4_0000 + i * 0x2000;
+                masked_write(guard, base + 0x13c, 0x800, 0)?;
+                guard.write(base + 0x108, 0xffff_ffff)?;
+                guard.write(base + 0x10c, 0xffff_f7ff)?;
+                guard.write(base + 0x148, 0xffff_ffff)?;
+                guard.write(base + 0x14c, 0xffff_ffff)?;
+            }
+            let raw = guard.read(0x2a04)?;
+            guard.write(0x2a04, (raw & 0xc000_0000) | 0xf_4240)?;
+        }
         // The outgoing driver may leave the graphics runlist blocked. Enable
         // only this runlist while the probe owns it (Nouveau gk104_runl_allow).
         masked_write(guard, 0x2630, 1 << self.runlist, 0)?;
@@ -1672,8 +1700,12 @@ impl ScratchChannel {
         if guard.read(control)? & 0x8000_0000 == 0 {
             return Err(-5);
         }
-        masked_write(guard, control + 4, 0x400, 0x400)?;
-        let submitted = self.submit(guard, 2);
+        // Enable the channel only after runlist acceptance (fifo.rs
+        // Publication order); enabling before submit may block Host
+        // from consuming the runlist update (pending -110, run8).
+        let submitted = self
+            .submit(guard, 2)
+            .and_then(|()| masked_write(guard, control + 4, 0x400, 0x400));
         if submitted.is_err() {
             self.note_fifo_state(guard, 0x4c47_0090)?;
             unsafe {
@@ -2545,6 +2577,18 @@ mod tests {
     }
 
     #[test]
+    fn gp107_wpr_set_detection_matches_stock_unload_state() {
+        assert!(!wpr_is_set(&[(0, 0), (0, 0)]));
+        // Run2/run4b/run6 notes 0580-0583: WPR1 inverted, region 2 set.
+        assert!(!wpr_is_set(&[
+            (0x1ffff_e000, 0),
+            (0x1d300_000, 0xeffe_0000)
+        ]));
+        assert!(wpr_is_set(&[(0x1000, 0x2000), (0, 0)]));
+        assert!(!wpr_is_set(&[(0x2000, 0x1000), (0, 0)]));
+    }
+
+    #[test]
     fn gp107_framebuffer_layout_preserves_required_range_and_encoder_alignment() {
         assert_eq!(
             acr_framebuffer_end(SHADOW, SCRATCH, SCRATCH_END, 0),
@@ -2563,6 +2607,20 @@ mod tests {
             Err(-22),
         );
     }
+}
+
+/// WPR1 counts as set when either bound is nonzero and the range is not
+/// inverted. Stock unload on the host can leave region 2 set
+/// (0x1d300000..0xefffffff on GP107) with WPR1 unlocked; that alone must
+/// not fail first-open with Fatal(-16) -- ACR load reprograms protection.
+fn wpr_is_set(bounds: &[(u64, u64); 2]) -> bool {
+    // Only WPR1 gates ACR prepare. Stock OBJACR unload likewise checks
+    // WPR1 alone and never launches HS unload when it is unlocked.
+    // Run6: WPR1 inverted/unlocked, region 2 set by stock unload, HS
+    // unload mailbox 0x29 and bounds unchanged -- region 2 alone must
+    // not block prepare; ACR load is what reprograms protection.
+    let (lo, hi) = bounds[0];
+    hi >= lo && (hi != 0 || lo != 0)
 }
 
 struct ActiveAcrCycle {
@@ -2668,14 +2726,8 @@ impl ActiveAcrCycle {
         let (mut encoder_address, end) =
             acr_framebuffer_end(shadow, scratch, fb_bytes, encoder_bytes)?;
 
-        let before = wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)?;
-        if before
-            .iter()
-            .any(|&(lo, hi)| hi >= lo && (hi != 0 || lo != 0))
-        {
-            return Err(Gp107ClockRunError::Fatal(-16));
-        }
-        avoid_protected(aperture, shadow, end)?;
+        let mut before =
+            wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)?;
         let sec2_mask = engine_pmc_mask(aperture.guard, 0x0d)?;
         let sec2_pmc = read_pri_status(aperture.guard, PMC_ENABLE)?;
         let pmu_debug = read_pri_status(aperture.guard, PMU + 0xc08)? & (1 << 20) != 0;
@@ -2712,7 +2764,32 @@ impl ActiveAcrCycle {
                     Gp107ClockRunError::Fatal(error)
                 }
             })?;
+        // Snapshot before any unload writes: code/instance live inside
+        // shadow..end, above the WPR region stock unload leaves set
+        // (shadow is fb-128MiB, region 2 ends at 0xefffffff on GP107).
         read_snapshot(aperture, shadow, original.bytes_mut())?;
+        if wpr_is_set(&before) {
+            // Stock unload left WPR set (run2/run4b: region 2
+            // 0x1d300000..0xefffffff). Run the signed unload protection
+            // instead of failing first-open; only a still-set region
+            // after unload is Fatal(-16).
+            let status = write_image(aperture, instance, page_tables.bytes())
+                .and_then(|()| check_image(aperture, instance, page_tables.bytes()))
+                .and_then(|()| {
+                    unload_protection(aperture, code, instance, &unload, unload_image.bytes())
+                });
+            // Run5: unload mailbox was 0x29, not 0x1d, so status is -5
+            // even if protection was released. Cleared bounds are the
+            // pass condition; only still-set bounds fail, with the
+            // unload errno when there is one.
+            before = wpr_bounds_with_restore(aperture.guard, &mut aperture.original_wpr_selector)?;
+            if wpr_is_set(&before) {
+                return Err(Gp107ClockRunError::Fatal(
+                    status.map_or_else(|error| error, |()| -16),
+                ));
+            }
+        }
+        avoid_protected(aperture, shadow, end)?;
         let pmu = framebuffer
             .map(pmu::SessionStorage::allocate)
             .transpose()
@@ -3197,7 +3274,9 @@ fn start_graphics(
     let channel = state.channel.as_ref().ok_or(-5)?;
     channel.configure_mmu(aperture.guard)?;
     channel.bind_userd_bar(aperture)?;
-    channel.publish(aperture.guard)?;
+    // Stock order (REA fifo parser): nonctx init, FECS/GPCCS start, then
+    // FIFO bind/schedule/submit. Publishing first left runlist pending
+    // bit set for 2s (0097=00100002, -110) at clock=0 and clock=1 alike.
     let (floorsweeping, pes_masks) = graphics.initialize(aperture.guard)?;
     state.floorsweeping = Some(floorsweeping);
     state.pes_masks = Some(pes_masks);
@@ -3207,6 +3286,7 @@ fn start_graphics(
     } else {
         verify_graphics_falcons(aperture.guard)?
     };
+    channel.publish(aperture.guard)?;
     state.golden_image = Some(verify_context_transfer(
         aperture, channel, main_bytes, graphics,
     )?);

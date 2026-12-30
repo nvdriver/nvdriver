@@ -301,6 +301,9 @@ pub struct GrObject {
     pub external_space: bool,
     /// No other 0xc3c0 object exists in the group.
     pub first_in_group: bool,
+    /// Channel page directory root (VRAM phys), for native-space ctx mapping.
+    pub page_directory: u64,
+    pub compute_preemption: ComputePreemptMode,
 }
 
 /// One phase of the channel construction during which the instance block is mapped.
@@ -4452,6 +4455,10 @@ impl<A: RmAlloc> Table<A> {
                     instance: ch_instance,
                     external_space,
                     first_in_group,
+                    page_directory: self
+                        .channel(request.client, request.parent)
+                        .map_or(0, |c| c.page_directory.address),
+                    compute_preemption: group.compute_preemption,
                 },
             );
             if result != status::OK {
@@ -4519,6 +4526,8 @@ impl<A: RmAlloc> Table<A> {
                     .space(client, channel.space)
                     .is_ok_and(|space| space.space.externally_owned),
                 first_in_group: last,
+                page_directory: channel.page_directory.address,
+                compute_preemption: group.compute_preemption,
             },
         );
     }

@@ -3873,7 +3873,7 @@ pub(crate) unsafe fn lookup_channel(
             }) {
                 return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
             }
-            info.has_graphics_object
+            info.has_graphics_object || info.runlist == 0
         } else {
             info.runlist == 0
         };
@@ -4075,6 +4075,9 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return nv_rs_core::rmapi::status::INVALID_CHANNEL;
         };
+        if info.runlist == 0 && !resources.iter().any(|r| r.0 == 0 && r.1 != 0) {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
         node.classes
             .channels
             .set_context_bound(client, handle, true);

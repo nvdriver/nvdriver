@@ -4535,6 +4535,53 @@ fn gtx_1050_ti_reports_nvidia_copy_capabilities_and_engine_list() {
     check_gp107_copy_controls(0x1c82_10de);
 }
 
+/// Run24 hypothesis (REA alloc 0x41): on the four-copy 1c82 board a Loaded CE
+/// mapping without LCE1 (the GP107 default 0x05) makes the COPY1 class list
+/// (engine 0xa, alias 0x41) empty, while present=0x0f lists both copy
+/// classes and GET_ENGINES names 0xa. Offline mechanism check; run24 diag
+/// decides which mapping the live board publishes.
+#[test]
+fn gp107_1c82_copy1_class_list_follows_present_lce1() {
+    let copy1 = |mapping: CeMapping| {
+        let mut facts = GpuFacts::new(0x1370_00a1, 0x1c82_10de, 0x10de, 0xa1);
+        facts.swept = true;
+        facts.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 1 });
+        facts.ce = CeState::Loaded(mapping);
+        assert!(facts.has_gp107_four_copy_engines());
+        let stage = facts.class_stage().unwrap();
+        let mut list = [0u8; 64];
+        let count = class_db::engine_class_list_for_arch(
+            facts.arch(),
+            stage,
+            kernel_ce::engine_descriptor(0x41).unwrap(),
+            16,
+            Some(&mut list),
+        )
+        .unwrap();
+        let classes: Vec<u32> = (0..count as usize).map(|i| word(&list, 4 * i)).collect();
+        // Present as the stage reports it: stubbed LCE bits inverted.
+        let present = match stage {
+            class_db::Stage::Loaded(_, stubbed) => !stubbed & 0x0f,
+            other => panic!("expected Loaded stage, got {other:?}"),
+        };
+        (present, classes)
+    };
+    // GP107 default mapping (GRCE0 shared + CE2) backed only LCE2 in run24
+    // (GET_ENGINES 1,b,13,1b,22,26); present is now the captured 0x0f, so
+    // COPY1 lists both classes even from that narrow mapping.
+    let (present, classes) = copy1(CeMapping::default_for_arch([0x130, 7, 0xa1]).unwrap());
+    assert_eq!(present, 0x0f, "four-copy present from narrow mapping");
+    assert_eq!(classes, [0xc0b5, 0xc1b5]);
+    let (ids, count) = kernel_ce::gp107_four_copy_engine_ids(present);
+    assert!(ids[..count].contains(&0xa), "GET_ENGINES with LCE1");
+    // Four-copy present: COPY1 lists both classes, GET_ENGINES names 0xa.
+    let (present, classes) = copy1(CeMapping::from_present_mask(0x0f, 0));
+    assert_eq!(present, 0x0f);
+    assert_eq!(classes, [0xc0b5, 0xc1b5]);
+    let (ids, count) = kernel_ce::gp107_four_copy_engine_ids(present);
+    assert!(ids[..count].contains(&0xa), "GET_ENGINES with LCE1");
+}
+
 #[test]
 fn quadro_p620_reports_nvidia_copy_capabilities_and_engine_list() {
     check_gp107_copy_controls(0x1cb6_10de);
@@ -4730,14 +4777,15 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     }
 }
 
-/// The four-copy GP107 boards advertise only the logical copy engines their CE state backs:
-/// `class_stage`, `CMD_CE_ALL_CAPS`, `GET_ENGINES` v2 and the legacy `0x20800123` read one mask,
-/// so none of them can name an engine the published mapping does not back. `GET_CE_PCE_MASK`
-/// answers from that mapping alone: an `Unknown` state keeps the capture-backed CE0..CE3 window
-/// in the lists but refuses every mask query, because presence was captured and routing was not
-/// (review 6539187690 item 1).
+/// The four-copy GP107 boards advertise the captured CE0..CE3 present mask (0x0f) in
+/// `class_stage`, `CMD_CE_ALL_CAPS`, `GET_ENGINES` v2 and the legacy `0x20800123` once the CE
+/// state is known, whatever the narrow register mapping backs: on the 1c82 board the Loaded
+/// default mapping (0x05, GRCE0 shared) backed only LCE2, GET_ENGINES named no COPY1 and
+/// libcuda allocated class 0 under the channel, failing cuCtxCreate (run24). `GET_CE_PCE_MASK`
+/// still answers from the mapping alone and may refuse an advertised LCE whose routing no
+/// capture backs; an `Unknown` state refuses every mask query (review 6539187690 item 1).
 #[test]
-fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
+fn gp107_four_copy_reports_the_captured_present_mask() {
     use super::channel::NoEngine;
     use super::ctrl_ext3::{CMD_CE_2A02, CMD_GPU_0123};
 
@@ -4829,13 +4877,6 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
                 CeState::Loaded(mapping) => mapping.pce_mask_for_lce(lce as usize) != 0,
                 _ => false,
             };
-            if matches!(ce, CeState::Loaded(_)) {
-                assert_eq!(
-                    backed,
-                    present & (1 << lce) != 0,
-                    "{name}: CE{lce} in the mask"
-                );
-            }
             let expected = if ce == CeState::Invalidated {
                 status::INVALID_STATE.0
             } else if backed {
@@ -5040,31 +5081,30 @@ fn gp107_four_copy_reports_only_the_lces_the_ce_state_backs() {
         Some(FUSE),
         0x0f,
     );
-    // CE1 has no physical engine: `GET_CE_PCE_MASK` refuses it, so nothing else may name it.
+    // CE1 has no physical engine in the mapping: `GET_CE_PCE_MASK` refuses it, but the
+    // captured present mask still names it (run24, see the doc comment above).
     check(
         "loaded with CE1 unbacked",
         CeState::Loaded(CeMapping::from_present_mask(0x0d, 0)),
         Some(FUSE),
-        0x0d,
+        0x0f,
     );
-    // A valid `Loaded` mapping that backs zero LCEs is still reportable: both engine lists
-    // succeed and keep only the five non-copy engines (review 6532997137 item 2).
+    // A valid `Loaded` mapping that backs zero LCEs still reports the captured mask.
     check(
         "loaded with zero backed lces",
         CeState::Loaded(CeMapping::from_present_mask(0, 0)),
         Some(FUSE),
-        0,
+        0x0f,
     );
-    // A shared GRCE whose selector targets an LCE no PCE backs must not be advertised:
-    // `stubbed()` alone keeps LCE0 because the shared bit is set, yet `GET_CE_PCE_MASK`
-    // answers 0 for it (CodeRabbit 5077085608). Only the PCE-backed LCE1 stays.
+    // A shared GRCE whose selector targets an LCE no PCE backs: present stays the captured
+    // mask, `GET_CE_PCE_MASK` answers from the mapping alone.
     let mut shared_target = CeMapping::from_present_mask(0x02, 0);
     shared_target.grce[0] = (1 << 30) | 3; // GRCE_SHARED selecting LCE3
     check(
         "loaded with a shared grce targeting an unbacked lce",
         CeState::Loaded(shared_target),
         Some(FUSE),
-        0x02,
+        0x0f,
     );
     check("invalidated", CeState::Invalidated, Some(FUSE), 0);
     check("not loaded", CeState::NotLoaded, Some(FUSE), 0);

@@ -3853,17 +3853,14 @@ impl GpuFacts {
     fn gp107_copy_present(&self) -> u32 {
         match self.ce {
             CeState::NotLoaded | CeState::Invalidated => 0,
-            CeState::Unknown => kernel_ce::GP107_FOUR_COPY_LCE_MASK,
-            CeState::Loaded(mapping) => {
-                // `stubbed()` counts a shared GRCE as backed without checking its target, so a
-                // selector pointing at an LCE no PCE selects advertised an engine whose
-                // `GET_CE_PCE_MASK` answers 0. Keep only LCEs a PCE actually backs, so the
-                // engine lists and the mask query stay identical (CodeRabbit 5077085608).
-                let backed = (0..4usize)
-                    .filter(|&lce| mapping.pce_mask_for_lce(lce) != 0)
-                    .fold(0u32, |mask, lce| mask | 1 << lce);
-                kernel_ce::GP107_FOUR_COPY_LCE_MASK & !mapping.stubbed() & backed
-            }
+            // Stock four-copy GP107 capture reports CE0..CE3 (engines 9,a,b,c).
+            // Run24 diag on 1c82: the Loaded default mapping (0x05, GRCE0
+            // shared) backed only LCE2, so GET_ENGINES named no 9/a/c, the
+            // COPY1 class list was empty and libcuda allocated class 0 under
+            // the channel, failing cuCtxCreate. Present is the captured
+            // four-copy mask once CE state is known, whatever the narrow
+            // register mapping says.
+            CeState::Unknown | CeState::Loaded(_) => kernel_ce::GP107_FOUR_COPY_LCE_MASK,
         }
     }
     fn gp107_copy_report_ready(&self) -> bool {

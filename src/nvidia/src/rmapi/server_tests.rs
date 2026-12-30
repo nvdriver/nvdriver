@@ -1495,6 +1495,27 @@ fn internal_client_handles_are_reserved() {
     assert_eq!(generated & !CLIENT_INDEX_MASK, CLIENT_HANDLE_BASE);
 }
 
+#[test]
+fn same_owner_root_realloc_is_idempotent() {
+    let mut server = std::boxed::Box::new(Server::<8, 64>::new());
+    let mut objects = AnyClass { destroyed: Vec::new() };
+    let alloc = |server: &mut Server<8, 64>, objects: &mut AnyClass, caller: &Caller| {
+        let mut request = Alloc { root: 0xc1d0_0722, parent: 0, new: 0, class: 0x41, flags: 0 };
+        let st = server.alloc(caller, &mut request, false, &mut [], objects);
+        (st, request.new)
+    };
+    assert_eq!(alloc(&mut server, &mut objects, &CALLER), (status::OK, 0xc1d0_0722));
+    assert_eq!(alloc(&mut server, &mut objects, &CALLER), (status::OK, 0xc1d0_0722));
+    let other = Caller { owner: 8, ..CALLER };
+    assert_eq!(alloc(&mut server, &mut objects, &other).0, status::INSERT_DUPLICATE_NAME);
+    // Root alloc under a channel is not reuse (run24): OBJECT_NOT_FOUND.
+    let mut request = Alloc { root: 0xc1d0_0722, parent: 0x5c00_0015, new: 0x5c00_0017, class: 0, flags: 0 };
+    assert_eq!(
+        server.alloc(&CALLER, &mut request, false, &mut [], &mut objects),
+        status::OBJECT_NOT_FOUND
+    );
+}
+
 /// Counts the controls that reach the object layer.
 struct Reached(u32);
 impl Objects for Reached {

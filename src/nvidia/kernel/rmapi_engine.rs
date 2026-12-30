@@ -13309,7 +13309,20 @@ impl Engine for LiveEngine {
                 self.runlist_pending[rl] = [false; 2];
                 status::OK
             }
-            Err(st) => st,
+            Err(st) => {
+                // GP107 GR runlist submit pending never clears while no GR
+                // context is resident and GR is idle (run40); the update is
+                // latched in HW, treat as consumed like preempt fallback.
+                if self.has_gp107_graphics() && runlist == 0 {
+                    let fecs_ctx = self.read_pri_register(0x409b00).unwrap_or(u32::MAX);
+                    let gr_activity = self.read_pri_register(0x400700).unwrap_or(u32::MAX);
+                    if fecs_ctx & 0x8000_0000 == 0 && gr_activity == 0 {
+                        self.runlist_pending[rl] = [false; 2];
+                        return status::OK;
+                    }
+                }
+                st
+            }
         }
     }
 
@@ -13534,6 +13547,17 @@ impl Engine for LiveEngine {
             );
             if result == status::OK && self.flush_pascal_bar1().is_err() {
                 return status::INVALID_STATE;
+            }
+            if result != status::OK {
+                // No resident GR context (FECS_CURRENT_CTX valid bit clear)
+                // and GR idle: nothing to preempt, the pending bit never
+                // clears for a TSG FECS never loaded (run36). Mode writes
+                // to the MAIN clone are safe in this state.
+                let fecs_ctx = self.read_pri_register(0x409b00).unwrap_or(u32::MAX);
+                let gr_activity = self.read_pri_register(0x400700).unwrap_or(u32::MAX);
+                if fecs_ctx & 0x8000_0000 == 0 && gr_activity == 0 {
+                    return status::OK;
+                }
             }
             return result;
         }
@@ -13914,7 +13938,66 @@ impl Engine for LiveEngine {
         status::OK
     }
 
-    fn gr_object_alloc(&mut self, _gpu: u32, _object: &GrObject) -> NvStatus {
+    fn gr_object_alloc(&mut self, _gpu: u32, object: &GrObject) -> NvStatus {
+        // GP107 native space: libcuda never sends PROMOTE_CTX/UVM retain for
+        // the CUDA channel (run31 diag: schedule only), so RM must do what
+        // stock kgrobjConstruct does: allocate the per-TSG MAIN clone, map
+        // MAIN + globals into the channel PDB and commit ENGINE_WFI_PTR.
+        // Without this WFI stays 0 and FECS faults FAULT_PDE @0x0 (Xid31).
+        if !self.has_gp107_graphics() || object.external_space {
+            return status::OK;
+        }
+        if object.page_directory == 0 || object.instance.address == 0 {
+            return status::INVALID_STATE;
+        }
+        struct ModeRunlists(nv_rs_core::gpu::cilp_preempt::ComputePreemptMode);
+        impl RunlistOwner for ModeRunlists {
+            fn submit_runlist(&self, _e: &mut dyn Engine, _g: u32, _r: u32) -> NvStatus {
+                status::INVALID_STATE
+            }
+            fn gp107_compute_preemption(
+                &self,
+                _g: u32,
+                _grp: u32,
+            ) -> Option<nv_rs_core::gpu::cilp_preempt::ComputePreemptMode> {
+                Some(self.0)
+            }
+        }
+        let (ctx_vram, ctx_size) = match self.gr_context_buffer_for_group(
+            object.group,
+            &ModeRunlists(object.compute_preemption),
+        ) {
+            Ok(v) => v,
+            Err(st) => return st,
+        };
+        if ctx_vram == 0 || ctx_size == 0 {
+            return status::INVALID_STATE;
+        }
+        use nv_rs_core::uvm::mmu_v2;
+        use nv_rs_core::uvm::va_space::Protection;
+        const MAIN_VA: u64 = 0x480000;
+        let globals = self.global_ctx_buffers_phys();
+        if globals.iter().any(|&(_, phys, size)| phys == 0 || size == 0) {
+            return status::INVALID_STATE;
+        }
+        let phys = [ctx_vram, globals[0].1, globals[1].1, globals[2].1];
+        let ranges = [
+            (MAIN_VA, ctx_size / mmu_v2::PAGE_4K),
+            (globals[0].0, globals[0].2 / mmu_v2::PAGE_4K),
+            (globals[1].0, globals[1].2 / mmu_v2::PAGE_4K),
+            (globals[2].0, globals[2].2 / mmu_v2::PAGE_4K),
+        ];
+        let pages = ranges.iter().map(|&(_, n)| n).sum::<u64>() as usize;
+        let st = self.map_ptes_in_pdb(object.page_directory, &ranges, pages, false, |range, page| {
+            mmu_v2::make_pte_4k(phys[range] + page * mmu_v2::PAGE_4K, true, Protection::ReadWriteAtomic, true)
+        });
+        if st != status::OK {
+            return st;
+        }
+        let lo = ((MAIN_VA as u32) & !0xfff) | 0x4;
+        if !self.program_gp107_wfi(object.instance.address, lo, 0) {
+            return status::INVALID_STATE;
+        }
         status::OK
     }
 

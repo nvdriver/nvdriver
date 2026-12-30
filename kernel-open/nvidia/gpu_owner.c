@@ -2516,9 +2516,19 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
      * or the worker misses the deadline. A later preflight can retry. */
     smp_store_release(&owner->runtime_draining, true);
     status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, true);
-    if (!status && (!nv_rs_gpu_owner_gp107_runtime_retired(owner) ||
-                    !nv_rs_gpu_owner_quiesce_retained_dma(owner)))
-        status = -EIO;
+    if (!status) {
+        bool retired = nv_rs_gpu_owner_gp107_runtime_retired(owner);
+
+        if (!retired) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "prepare_remove: -EIO, GP107 runtime not retired (quarantine after failed restore), reboot required\n");
+            status = -EIO;
+        } else if (!nv_rs_gpu_owner_quiesce_retained_dma(owner)) {
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "prepare_remove: -EIO, retained DMA fence failed\n");
+            status = -EIO;
+        }
+    }
     mutex_unlock(&owner->runtime_lock);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return status;
