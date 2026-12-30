@@ -35,6 +35,20 @@ class ReplayReportInputTests(unittest.TestCase):
                     self.assertEqual(golden.read_bytes(), golden_bytes)
                     self.assertEqual(candidate.read_bytes(), candidate_bytes)
 
+    def test_report_symlink_loop_aborts_before_writing(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        with TemporaryDirectory() as tmp:
+            golden, candidate, loop = (Path(tmp) / name for name in ("golden", "candidate", "loop"))
+            golden.write_text(json.dumps({"workloads": {"sample": []}}))
+            candidate.write_text("synthetic capture")
+            loop.symlink_to(loop.name)
+            with (patch.object(Path, "write_text") as write,
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
+                self.assertEqual(main(["diff", str(golden), "sample", str(candidate),
+                                       "--json-report", str(loop)]), 2)
+            write.assert_not_called()
+            self.assertIn(f"error: cannot verify --json-report destination {loop}:", errors.getvalue())
+
     def test_identity_check_permission_error_aborts_before_writing(self):
         main = runpy.run_path(str(SCRIPT))["main"]
         metrics = {"payload_checked_steps": 0, "status_match_rate_pct": 100}

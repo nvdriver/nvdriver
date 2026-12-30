@@ -471,7 +471,8 @@ def report_aliases_input(report, inputs):
             if aliases:
                 print(f"error: --json-report would overwrite input {path}", file=sys.stderr)
                 return True
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
+        # Before Python 3.13, pathlib reports symlink loops as RuntimeError; 3.13+ raises OSError (ELOOP).
         print(f"error: cannot verify --json-report destination {report}: {exc}", file=sys.stderr)
         return True
     return False
