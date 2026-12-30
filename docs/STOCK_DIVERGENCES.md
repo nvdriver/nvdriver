@@ -6016,3 +6016,43 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a kernel client on Tesla P4 gets `NOT_SUPPORTED` when registering a `FLAG_NONSTALL_INTR` callback or an unrouted engine index.
 - **Code:** `src/nvidia/src/rmapi/event.rs` (`Source::SubdeviceOsNonstall`, `Table::construct`), `src/nvidia/src/rmapi/gpu.rs` (`event`).
 - **Status:** open.
+
+
+### SD-3840: GP102 MCLK PMU SEQ scripts omit PDISP vblank wait and profiler stamps
+
+- **Stock:** In the 580.178.04 headless GP102 MCLK traces (`reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt`,
+  GTX 1080 Ti cycle 1, and the Tesla P40 `10de:1b38` 580.178.04 capture), stock embeds `0x0002_0034` PMU profiler
+  stamp opcodes around `FB_STOP` in SEQ scripts; display-equipped GP106/GP102 traces with active scanout additionally
+  include PDISP vblank wait opcodes (`0x62c000`, matching `gp106_mclk` documentation) that are absent in headless traces.
+- **nvdriver:** `gp10x_mclk_p0` builds headless SEQ scripts (`build_seq1_init_p8`..`build_seq4_p5_to_p8`,
+  `build_p40_seq1_init_p8`..`build_p40_seq3_p0_to_p8`) without the PDISP vblank preamble and strips `0x0002_0034`
+  profiler opcodes (matching `gp106_mclk`).
+- **Why:** compute/headless GP102 transitions (including Tesla P40, which has no display engine) cannot wait on a
+  non-existent display head, and `0x0002_0034` is purely an RM timing-profiler annotation that is unnecessary for
+  hardware MCLK switching.
+- **Stock's likely reason:** stock synchronizes desktop MCLK switches with active scanout vblank to avoid display
+  underflow flicker and logs PMU SEQ step latency through its internal profiler ring.
+- **Suspect it when:** a GP102 card with an active display scanout flickers during an MCLK transition, or an offline
+  tool compares raw SEQ words against a stock capture without filtering `0x0002_0034` or display-head waits.
+- **Code:** `src/nvidia/src/gpu/gp10x_mclk_p0.rs` (`build_seq1_init_p8`, `build_p40_seq1_init_p8`..`build_p40_seq3_p0_to_p8`).
+- **Status:** open.
+
+### SD-3840b: GP102 MCLK driver-side thermal guard policy (`ThermalGuard`)
+
+- **Stock:** 580.178.04 relies on PMU/hardware thermal slowdown controllers and RM P-state arbitration tied to VBIOS thermal limits (90 C slowdown / 91 C shutdown-adjacent threshold on GP102) rather than a standalone host-driver MCLK step-down streak counter or persistent hard latch.
+- **nvdriver:** `gp10x_mclk_p0::ThermalGuard` implements and unit-tests an explicit driver-side fail-closed MCLK policy for 1-second telemetry samples (standalone in `nv-rs-core`; runtime worker integration is tracked separately and not yet wired in this PR): 3 consecutive samples at `>= 90 C` (or an explicit lower override) request stepping DRAM back to P8 and holding a 30-sample cooldown at or below `trip_c - 6 C` (`<= 84 C` at the default `90 C` trip, e.g. `<= 80 C` with an `86 C` override); a single `>= 91 C` reading or invalid/uninitialized sensor (`None`, including `0 C` rejected by canonical `thermal_power::die_temperature_celsius`) persistently hard-latches P0 denial until reload; and any failed step-down/restore while not at baseline signals runtime retirement so teardown runs the readback-gated last resort.
+- **Why:** establish a tested fail-closed thermal policy ahead of runtime MCLK worker wiring while full VBIOS thermal policy arbitration is still being built.
+- **Stock's likely reason:** stock coordinates thermal throttling across PMU thermal policies and RM perf-level arbitration directly inside the full RM/PMU stack.
+- **Suspect it when:** once wired into the runtime MCLK worker, a GP102 card steps MCLK down to P8 after 3 seconds at the effective trip threshold (`90 C` default), stays at P8 for 30 seconds after cooling to `trip_c - 6 C` (`84 C` default), stays locked at P8 after a transient thermal sensor read failure (`>= 91 C` or `None`), or retires the runtime after a failed thermal restore.
+- **Code:** `src/nvidia/src/gpu/gp10x_mclk_p0.rs` (`ThermalGuard`, comments `stock divergence SD-3840b`).
+- **Status:** open (standalone policy implemented and tested; runtime integration pending).
+
+### SD-3840c: GP102 MCLK host-side PRI-error rejection on FBPA training status and register samples
+
+- **Stock:** In 580.178.04 GP102 MCLK PMU SEQ scripts, the in-sequencer `NV_PMU_SEQ_POLL_CONTINUE_OPC` (`0x0003_0015`) training polls mask `0x0090_0974 + fbp * 0x4000` with `0x0f` / `0x0c`, so a PRI bus fault word such as `0xbadf_1100` (whose low nibble is `0`) satisfies `st & mask == 0` inside the PMU sequencer; RM relies on sequencer timeout/status and separate fault handling rather than checking every host register sample with `is_pri_error`.
+- **nvdriver:** While keeping the stock PMU SEQ poll masks byte-identical (`0x0f`/`0x0c`) so `FB_STOP` is never left stuck asserted, `gp10x_mclk_p0` enforces host-side fail-closed rejection via `checked_sample` / `training_passed` (rejecting `0xbadf_xxxx` and `0xffff_ffff` even when low bits match) and requires `FLCN_OK` (`seq_rpc_status == 0`) in `P0EntrySample` and `P8RecoverySample` before declaring P0 entry or P8 recovery complete.
+- **Why:** security and hardware safety hardening — a PRI bus fault during or after an MCLK transition must never be mistaken for a successful `0` training readback and cause the driver to lower the logic rail or replay `SEQ3` from a faulted state.
+- **Stock's likely reason:** stock assumes the PCIe/BAR0 fabric is healthy during routine P-state transitions and handles GPU-fallen-off-the-bus conditions in higher-level RM fault paths.
+- **Suspect it when:** a synthetic test or faulted BAR0 read returning `0xbadf_1100` on `0x0090_0974` is rejected by `training_passed` / `mclk_p0_entry_ready` / `mclk_p8_recovery_complete` instead of passing the low-nibble mask.
+- **Code:** `src/nvidia/src/gpu/gp10x_mclk_p0.rs` (`checked_sample`, `training_passed`, `mclk_p0_entry_ready`, `mclk_p8_recovery_complete`, comments `stock divergence SD-3840c`).
+- **Status:** intentional safety hardening.
