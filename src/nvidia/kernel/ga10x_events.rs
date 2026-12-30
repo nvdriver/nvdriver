@@ -3614,11 +3614,10 @@ unsafe fn gv100_alone_with(
                 e.inner_ctx = core::ptr::null_mut();
                 e.inner_is_live_irq = false;
                 let error = e.routing_error;
-                let g = e.generation.load(Ordering::Acquire);
-                (e, g, error)
+                (e, error)
             })
         };
-        let Some((e, bound_gen, routing_error)) = bound else {
+        let Some((e, routing_error)) = e else {
             return EINVAL;
         };
         note_gv100_ptop_error(pci, gpu, routing_error);
