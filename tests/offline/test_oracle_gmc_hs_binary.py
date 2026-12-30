@@ -110,6 +110,51 @@ descendant.wait(timeout=6)
         self.assertEqual(kill.call_args_list, [call(1234, signal.SIGKILL)])
         proc.wait.assert_called_once_with(timeout=1)
 
+    def test_sigint_then_sigterm_during_startup_preserves_forwarded_sigterm(self):
+        from _process_group import _Termination, run_process_group
+
+        events = []
+        proc = Mock(pid=1234, returncode=None, stdin=None, stdout=None, stderr=None)
+        proc.poll.return_value = None
+        proc.wait.side_effect = lambda **kw: events.append(("wait", kw))
+
+        def spawn_with_int_then_term(*_args, **_kwargs):
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGTERM)
+            return proc
+
+        prev_int = signal.getsignal(signal.SIGINT)
+        prev_term = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        try:
+            with (
+                patch.object(subprocess, "Popen", side_effect=spawn_with_int_then_term),
+                patch.object(os, "waitid", create=True),
+                patch.object(
+                    os, "killpg", side_effect=lambda pgid, sig: events.append(("killpg", pgid, sig))
+                ),
+                patch.object(
+                    os, "kill", side_effect=lambda pid, sig: events.append(("kill", pid, sig))
+                ),
+                patch.object(time, "sleep", side_effect=lambda s: events.append(("sleep", s))),
+                self.assertRaises(_Termination),
+            ):
+                run_process_group(["gcc"], timeout=120, forward_termination=True)
+        finally:
+            signal.signal(signal.SIGINT, prev_int)
+            signal.signal(signal.SIGTERM, prev_term)
+        self.assertEqual(
+            events,
+            [
+                ("killpg", 1234, signal.SIGTERM),
+                ("sleep", 0.25),
+                ("killpg", 1234, signal.SIGKILL),
+                ("wait", {"timeout": 1}),
+                ("kill", os.getpid(), signal.SIGTERM),
+            ],
+        )
+
     def test_interruption_kills_group_before_propagating(self):
         self.assert_cleanup(KeyboardInterrupt())
 

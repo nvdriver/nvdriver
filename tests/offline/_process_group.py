@@ -261,7 +261,10 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                         with _defer_cancellation() as pending:
                             proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
                     finally:
-                        for handler, pending_signum, frame in pending:
+                        ordered = [p for p in pending if p[1] != signal.SIGINT] + [
+                            p for p in pending if p[1] == signal.SIGINT
+                        ]
+                        for handler, pending_signum, frame in ordered:
                             handler(pending_signum, frame)
                             if disarm() is not None:
                                 break
