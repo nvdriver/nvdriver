@@ -2234,6 +2234,11 @@ mod tests {
     struct RefaultGpu {
         inner: MockGpu,
         refaults: u32,
+        /// Added at every replay, not only the first: the accesses that wait are brought back by
+        /// each replay for as long as the test keeps them waiting.
+        refaults_each: u32,
+        /// Wraps PUT at the ring size, so a repeated replay behaves like the hardware's ring index.
+        put_mod: u32,
         /// Pascal's `INFO`, which the replay sets to `lost_on_replay`.
         info: u32,
         lost_on_replay: u32,
@@ -2250,7 +2255,11 @@ mod tests {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             if offset == MMU_INVALIDATE && value & (7 << 3) == 1 << 3 {
-                self.inner.put += core::mem::take(&mut self.refaults);
+                let delta = core::mem::take(&mut self.refaults) + self.refaults_each;
+                self.inner.put += delta;
+                if self.put_mod > 0 {
+                    self.inner.put %= self.put_mod;
+                }
                 self.info |= core::mem::take(&mut self.lost_on_replay);
             }
             match offset {
@@ -2287,6 +2296,8 @@ mod tests {
         let mut gpu = RefaultGpu {
             inner: MockGpu::new(),
             refaults: after.len() as u32,
+            refaults_each: 0,
+            put_mod: 0,
             info: 0,
             lost_on_replay: 0,
         };
@@ -2402,6 +2413,8 @@ mod tests {
         let mut gpu = RefaultGpu {
             inner: MockGpu::new(),
             refaults: 2,
+            refaults_each: 0,
+            put_mod: 0,
             info: 0,
             lost_on_replay: 0,
         };
@@ -2448,6 +2461,133 @@ mod tests {
         assert!(!ring_state.has_ready_cancelled());
     }
 
+    /// Capacity one over repeated passes (CodeRabbit's ask on the Major livelock): two range-less accesses, the
+    /// confirming fetch reads only the first, and the second stays unread. The first is never cancelled while the
+    /// second is unread, but every replay brings both back, so across passes the second is eventually read and
+    /// confirmed, and then both reach RC recovery. At this head the guard defers the confirmed first fault for as long
+    /// as any packet is unread, which a repeated replay never clears: nothing is ever cancelled.
+    #[test]
+    fn a_fault_without_a_range_beside_an_unread_one_is_cancelled_across_passes() {
+        let first = make_pkt(0x3_fbfd_4000, 0xdead_beef_0000, 2, 0, true);
+        let second = make_pkt(0x3_fbfd_8000, 0xdead_beef_1000, 2, 0, true);
+        let ring_size = 8u32;
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 2,
+            refaults_each: 2,
+            put_mod: ring_size,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state
+            .enable(&mut gpu, 0x5000_0000, ring_size, false)
+            .unwrap();
+        let mut buf = [[0u32; 8]; 8];
+        gpu.inner.put = 1;
+        let mut scratch = [CoalescedFault::empty(); 8];
+        let mut seen_first = false;
+        let mut seen_second = false;
+        for _pass in 0..16 {
+            // Restore the packets the previous pass read, so the replay's refaults are found again.
+            buf[0] = first;
+            buf[1] = second;
+            gpu.inner.writes.clear();
+            let out = ring_state
+                .service_batch_with_cancel_delivery(
+                    &mut gpu,
+                    &mut buf,
+                    &mut scratch,
+                    &mut OneLivePage,
+                    false,
+                )
+                .unwrap();
+            if out.first_cancelled.is_some() {
+                seen_first = true;
+            }
+            if ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_4000) {
+                seen_first = true;
+            }
+            if ring_state.has_cancelled(&|inst| inst == 0x3_fbfd_8000) {
+                seen_second = true;
+            }
+            if seen_first && seen_second {
+                break;
+            }
+        }
+        assert!(seen_first, "the first access never reached RC recovery");
+        assert!(seen_second, "the second access never reached RC recovery");
+    }
+
+    /// The Major livelock (CodeRabbit comment 5098211254) at the queue's capacity: more range-less accesses wait than
+    /// the cancelled-fault queue can hold, so every fetch is capped below the number of distinct accesses and a packet
+    /// is always left unread. The guard defers every confirmed access while any is unread, so at this head nothing is
+    /// ever cancelled and the passes replay forever. With the accesses brought back by every replay, a bounded number
+    /// of passes must still bring them all to RC recovery.
+    #[test]
+    fn more_range_less_faults_than_the_queue_holds_still_reach_recovery() {
+        const N: u32 = 17;
+        let ring_size = 2 * N;
+        let pkts: Vec<[u32; 8]> = (0..N)
+            .map(|i| {
+                make_pkt(
+                    0x3_fbfd_4000 + u64::from(i) * 0x1000,
+                    0xdead_beef_0000 + u64::from(i) * 0x1000,
+                    2,
+                    0,
+                    true,
+                )
+            })
+            .collect();
+        let mut gpu = RefaultGpu {
+            inner: MockGpu::new(),
+            refaults: 0,
+            refaults_each: N,
+            put_mod: ring_size,
+            info: 0,
+            lost_on_replay: 0,
+        };
+        let mut ring_state = ReplayableFaultRing::new();
+        ring_state
+            .enable(&mut gpu, 0x5000_0000, ring_size, false)
+            .unwrap();
+        let mut buf = [[0u32; 8]; 64];
+        for (slot, pkt) in buf[..ring_size as usize]
+            .iter_mut()
+            .zip(pkts.iter().chain(pkts.iter()))
+        {
+            *slot = *pkt;
+        }
+        gpu.inner.put = N;
+        let mut scratch = [CoalescedFault::empty(); 32];
+        let mut recovered = 0u32;
+        for _pass in 0..64 {
+            for (slot, pkt) in buf[..ring_size as usize]
+                .iter_mut()
+                .zip(pkts.iter().chain(pkts.iter()))
+            {
+                *slot = *pkt;
+            }
+            let out = ring_state
+                .service_batch_with_cancel_delivery(
+                    &mut gpu,
+                    &mut buf,
+                    &mut scratch,
+                    &mut OneLivePage,
+                    false,
+                )
+                .unwrap();
+            recovered = recovered.saturating_add(out.cancelled);
+            if ring_state.has_cancelled(&|_| true) {
+                break;
+            }
+        }
+        assert!(
+            ring_state.has_cancelled(&|_| true),
+            "no range-less access reached RC recovery in 64 passes"
+        );
+    }
+
     /// A live fault that the first fetch left in the ring is dropped by the flush, and served once, when the replay
     /// brings it back.
     #[test]
@@ -2484,6 +2624,8 @@ mod tests {
         let mut gpu = RefaultGpu {
             inner: MockGpu::new(),
             refaults: 0,
+            refaults_each: 0,
+            put_mod: 0,
             info: 0,
             lost_on_replay: gp100_fault_ring::INFO_OVERFLOW,
         };
