@@ -217,6 +217,23 @@ impl DiscoveredGpu {
     pub fn has_stable_identity(&self) -> bool {
         self.dsn.is_some() || self.uuid.is_some()
     }
+
+    /// True when `recorded_id` matches this GPU's hardware identity, including when a previously
+    /// UUID-bound event is re-checked after PCIe DSN discovery recovers (so `self.id` changed from
+    /// `"uuid:..."` to `"dsn:..."` while `self.uuid` still matches). Never matches solely by BDF
+    /// when a hardware identity was recorded.
+    pub fn matches_recorded_id(&self, recorded_id: &str) -> bool {
+        if self.id == recorded_id {
+            return true;
+        }
+        if let Some(uuid) = recorded_id.strip_prefix("uuid:") {
+            return self.uuid.as_deref() == Some(uuid);
+        }
+        if let Some(dsn_hex) = recorded_id.strip_prefix("dsn:") {
+            return self.dsn.is_some_and(|d| format!("{d:016x}") == dsn_hex);
+        }
+        false
+    }
 }
 
 /// Parses a PCI BDF selector into `(domain_opt, bus, dev, func)`.

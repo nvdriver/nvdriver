@@ -37,10 +37,28 @@ pub struct FaultEvent {
     pub kind: FaultKind,
 }
 
-/// Returns the fault-detail portion of an Xid suffix after `<xid>` and optional
-/// `pid=<pid>, name=<comm>, ` process metadata so process names cannot spoof
-/// fault tokens such as `PGRAPH` or `ExDetail`.
-fn xid_fault_detail(after: &str) -> &str {
+fn starts_with_exdetail_hex(s: &str) -> bool {
+    let Some(rest) = s
+        .strip_prefix("ExDetail 0x")
+        .or_else(|| s.strip_prefix("ExDetail 0X"))
+    else {
+        return false;
+    };
+    rest.bytes().next().is_some_and(|b| b.is_ascii_hexdigit())
+}
+
+fn starts_with_pgraph_detail(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("PGRAPH ") else {
+        return false;
+    };
+    rest.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+}
+
+/// Returns `true` when an Xid 48 suffix carries a genuine SM/PGRAPH fault detail
+/// (`rmapi_node.c`'s `Channel <hex>, ..., ExDetail 0x<hex>` or `PGRAPH <reason>`)
+/// rather than a framebuffer/HBM DBE line whose raw process `name=` happens to
+/// contain commas or substrings like `PGRAPH` / `ExDetail`.
+fn is_sm_xid48_detail(after: &str) -> bool {
     let rest = after
         .trim_start()
         .trim_start_matches(|c: char| c.is_ascii_digit())
@@ -48,14 +66,32 @@ fn xid_fault_detail(after: &str) -> &str {
         .strip_prefix(',')
         .unwrap_or("")
         .trim_start();
-    let mut detail = rest;
-    while detail.starts_with("pid=") || detail.starts_with("name=") {
-        match detail.split_once(',') {
-            Some((_, tail)) => detail = tail.trim_start(),
-            None => return "",
+
+    let after_pid = if let Some(p) = rest.strip_prefix("pid=") {
+        match p.split_once(',') {
+            Some((digits, tail))
+                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                tail.trim_start()
+            }
+            _ => return false,
         }
+    } else {
+        rest
+    };
+
+    // When `name=` is present, producers write the raw process name verbatim, so it may contain
+    // commas (e.g. `name=a,PGRAPH, An uncorrectable DBE has been detected`). Genuine SM Xid 48
+    // producers emit `ExDetail 0x<hex>...` or `PGRAPH <reason>...` as the trailing `, `-delimited
+    // clause after `name=<comm>, `, with no subsequent comma.
+    if let Some(after_name) = after_pid.strip_prefix("name=") {
+        return after_name.rsplit_once(", ").is_some_and(|(_, tail)| {
+            let tail = tail.trim_start();
+            starts_with_exdetail_hex(tail) || starts_with_pgraph_detail(tail)
+        });
     }
-    detail
+
+    after_pid.contains("ExDetail") || after_pid.contains("PGRAPH")
 }
 
 fn classify_xid(after: &str) -> Option<FaultKind> {
@@ -70,8 +106,7 @@ fn classify_xid(after: &str) -> Option<FaultKind> {
         48 => {
             // `rmapi_node.c` logs SM ECC Xid 48 with `ExDetail` or `PGRAPH`;
             // framebuffer DBE Xid 48 logs without those tokens.
-            let detail = xid_fault_detail(after);
-            if detail.contains("ExDetail") || detail.contains("PGRAPH") {
+            if is_sm_xid48_detail(after) {
                 Some(FaultKind::SmFault { xid })
             } else {
                 Some(FaultKind::HbmEccXid { xid })
@@ -489,7 +524,15 @@ mod tests {
 
     #[test]
     fn xid48_ignores_process_name_tokens_and_matches_fault_details() {
-        for proc_name in ["PGRAPH", "ExDetail"] {
+        for proc_name in [
+            "PGRAPH",
+            "ExDetail",
+            "a,PGRAPH",
+            "a, PGRAPH",
+            "a,ExDetail",
+            "a, ExDetail 0x1",
+            "a, PGRAPH fatal",
+        ] {
             let hbm_line = format!(
                 "3,300,10000,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name={proc_name}, An uncorrectable DBE has been detected"
             );
@@ -506,30 +549,31 @@ mod tests {
             );
         }
 
-        let no_detail = "3,301,10001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=PGRAPH";
-        assert_eq!(
-            parse_kmsg_line(no_detail).map(|e| e.kind),
-            Some(FaultKind::HbmEccXid { xid: 48 })
-        );
+        for no_detail in [
+            "3,301,10001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=PGRAPH",
+            "3,301,10001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=a,PGRAPH",
+            "3,301,10001,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=a, PGRAPH",
+        ] {
+            assert_eq!(
+                parse_kmsg_line(no_detail).map(|e| e.kind),
+                Some(FaultKind::HbmEccXid { xid: 48 }),
+                "detail-less line {no_detail} must stay HbmEccXid"
+            );
+        }
 
-        let real_pgraph =
-            "3,302,10002,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=worker, PGRAPH fatal exception";
-        assert_eq!(
-            parse_kmsg_line(real_pgraph).map(|e| e.kind),
-            Some(FaultKind::SmFault { xid: 48 })
-        );
-
-        let real_exdetail =
-            "3,303,10003,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=worker, Channel 00000001, ExDetail 0x100020";
-        assert_eq!(
-            parse_kmsg_line(real_exdetail).map(|e| e.kind),
-            Some(FaultKind::SmFault { xid: 48 })
-        );
-
-        let bare_pgraph = "3,304,10004,-;NVRM: Xid (PCI:0000:81:00.0): 48, PGRAPH fatal exception";
-        assert_eq!(
-            parse_kmsg_line(bare_pgraph).map(|e| e.kind),
-            Some(FaultKind::SmFault { xid: 48 })
-        );
+        for sm_line in [
+            "3,302,10002,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=worker, PGRAPH fatal exception",
+            "3,302,10002,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=a,b, PGRAPH fatal exception",
+            "3,303,10003,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=worker, Channel 00000001, ExDetail 0x100020",
+            "3,303,10003,-;NVRM: Xid (PCI:0000:81:00): 48, pid=42, name=a,b, Channel 00000001, TSG 1, ExDetail 0x100020 warp_esr=0x0",
+            "3,304,10004,-;NVRM: Xid (PCI:0000:81:00.0): 48, PGRAPH fatal exception",
+            "3,305,10005,-;NVRM: Xid (PCI:0000:81:00.0): 48, Channel 00000001, TSG 1, ExDetail 0x100020 warp_esr=0x0",
+        ] {
+            assert_eq!(
+                parse_kmsg_line(sm_line).map(|e| e.kind),
+                Some(FaultKind::SmFault { xid: 48 }),
+                "genuine SM line {sm_line} must classify as SmFault"
+            );
+        }
     }
 }
