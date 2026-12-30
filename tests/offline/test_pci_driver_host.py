@@ -354,6 +354,8 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *lease;
     u32 chip_id;
     const char *worker_state;
+    u64 bar1_bytes;
+    bool bar1_verified;
     bool aer_recovering;
     bool diag_locked;
     bool diagnostic_only;
@@ -558,6 +560,8 @@ bool nv_rs_pci_get(struct nv_rs_pci *pci)
 }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { assert(pci && pci->refcount > 0); pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { pci->removed = true; }
+void nv_rs_pci_close_access(struct nv_rs_pci *pci) { pci->removed = true; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return pci->removed; }
 static u32 mock_boot0 = 0x172000a1u, mock_boot1 = 0u, mock_boot42 = 0x172000a1u;
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value)
 {
@@ -593,6 +597,10 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable)
         return pci->bm_set_ret;
     pci->bm_enabled = enable;
     return 0;
+}
+int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci)
+{
+    return nv_rs_pci_bus_master(pci, true);
 }
 static int mock_pm_holds_retire_calls = 0;
 void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci) { (void)pci; mock_pm_holds_retire_calls++; }
@@ -688,6 +696,13 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned in
     return mock_worker_stop_ok;
 }
 void nv_rs_open_trace(const char *where) { (void)where; }
+int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *o, u64 *bytes)
+{
+    if (!o->bar1_verified)
+        return -ENODATA;
+    *bytes = o->bar1_bytes;
+    return 0;
+}
 bool nv_rs_runtime_engines(void) { return true; }
 void nv_rs_gsp_clk_override_exit(void) {}
 void nv_rs_laptop_tgp_exit(void) {}
@@ -964,6 +979,7 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_acpi_unreg_calls == 1 && mock_owner_remove_calls == 1 && mock_lease.refcount == 0);
     assert_binding_attr(&pdev, mock_registered_driver, "chip_id", NULL);
     assert_binding_attr(&pdev, mock_registered_driver, "worker_state", NULL);
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", NULL);
     mock_owner_reg_open_ret = 0;
 
     /* Healthy probe */
@@ -976,6 +992,12 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert_binding_attr(&pdev, mock_registered_driver, "resume_count", "0\n");
     assert_binding_attr(&pdev, mock_registered_driver, "aer_recovering", "0\n");
     assert_binding_attr(&pdev, mock_registered_driver, "worker_state", "stopped\n");
+    assert_binding_attr_result(&pdev, mock_registered_driver, "bar1_static_bytes", NULL, -ENODATA);
+    mock_owner.bar1_verified = true;
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", "0\n");
+    mock_owner.bar1_bytes = 1ULL << 34;
+    assert_binding_attr(&pdev, mock_registered_driver, "bar1_static_bytes", "17179869184\n");
+    mock_owner.bar1_verified = false;
     pdev.driver = mock_registered_driver;
 
     /* SR-IOV configure validation & enable/disable */
@@ -1068,14 +1090,18 @@ static void test_aer_recovery(void)
 
     /* 1. error_detected: perm failure -> DISCONNECT; worker timeout -> DISCONNECT; locked diag -> revokes DMA */
     assert(eh->error_detected(&pdev, pci_channel_io_perm_failure) == PCI_ERS_RESULT_DISCONNECT);
-    assert(mock_owner.aer_recovering && mock_aer_pci == &mock_lease && !pdev.bus_master);
+    assert(mock_owner.aer_recovering && !pdev.bus_master);
     assert_binding_attr(&pdev, mock_registered_driver, "aer_recovering", "1\n");
 
     mock_worker_stop_ok = false;
     mock_worker_stop_bounded_last_owner = NULL;
     assert(eh->error_detected(&pdev, pci_channel_io_frozen) == PCI_ERS_RESULT_DISCONNECT);
     assert(mock_worker_stop_bounded_last_owner == &mock_owner);
+    /* The access stays closed for this binding: no slot reset. The next cases start with an open one. */
+    assert(mock_lease.removed);
     mock_worker_stop_ok = true;
+    assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_DISCONNECT);
+    mock_lease.removed = false;
 
     mock_owner.diag_locked = true;
     mock_revoke_bm_calls = 0;
@@ -1149,7 +1175,7 @@ static void test_aer_recovery(void)
 
     /* 8. resume clears aer_recovering */
     eh->resume(&pdev);
-    assert(!mock_owner.aer_recovering && !mock_aer_pci);
+    assert(!mock_owner.aer_recovering);
     assert_binding_attr(&pdev, mock_registered_driver, "aer_recovering", "0\n");
 
     mock_registered_driver->remove(&pdev);

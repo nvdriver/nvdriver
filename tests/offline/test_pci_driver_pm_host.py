@@ -887,6 +887,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out) {
 bool nv_rs_pci_get(struct nv_rs_pci *pci) { pci->refcount++; return true; }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { pci->refcount--; }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { (void)pci; }
+void nv_rs_pci_close_access(struct nv_rs_pci *pci) { (void)pci; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { (void)pci; return false; }
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value) {
     assert(!mock_reading_status);
     (void)pci;
@@ -899,6 +901,9 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enable) {
     if (enable && pci->suspend_dma_revoked)
         return -EACCES;
     return M.pci_bus_master_ret;
+}
+int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *pci) {
+    return nv_rs_pci_bus_master(pci, true);
 }
 void nv_rs_pci_revoke_bus_master_for_suspend(struct nv_rs_pci *pci) {
     M.pci_revoke_calls++;
@@ -995,6 +1000,13 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner) {
     if (M.runtime_start_ret == 0)
         M.runtime_active = true;
     return M.runtime_start_ret;
+}
+int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes)
+{
+    if (!M.runtime_active || M.is_suspended || M.is_runtime_suspended || owner->aer_recovering)
+        return -ENODATA;
+    *bytes = 1ULL << 34;
+    return 0;
 }
 bool nv_rs_runtime_engines(void) { return M.runtime_engines_on; }
 void nv_rs_open_trace(const char *stage) { (void)stage; }
@@ -1430,6 +1442,7 @@ static void test_system_suspend_resume_and_errors(void)
     reset_mock();
     init_test_pdev(&pdev, &bus);
     pci_set_drvdata(&pdev, &M.owner_obj);
+    assert_binding_attr(&pdev, M.registered_drv, "bar1_static_bytes", "17179869184\n");
     assert(pm->prepare(&pdev.dev) == 1);
     assert(pm->suspend(&pdev.dev) == 0);
     assert(M.pci_pm_err_flush_calls == 1);
@@ -1444,6 +1457,7 @@ static void test_system_suspend_resume_and_errors(void)
     assert(pdev.current_state == PCI_D3hot);
     assert(M.diag_unlock_calls == 1);
     assert(M.is_suspended == true && M.runtime_active == false);
+    assert_binding_attr_result(&pdev, M.registered_drv, "bar1_static_bytes", NULL, -ENODATA);
     assert_binding_attr(&pdev, M.registered_drv, "system_resume_failed", "0\n");
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "0\n");
 
@@ -1460,6 +1474,7 @@ static void test_system_suspend_resume_and_errors(void)
     assert(M.resume_finish_calls == 1);
     assert_binding_attr(&pdev, M.registered_drv, "resume_count", "1\n");
     assert(M.is_suspended == false && M.runtime_active == true);
+    assert_binding_attr(&pdev, M.registered_drv, "bar1_static_bytes", "17179869184\n");
     assert(M.pm_rt_set_active_calls == 1);
     assert(M.modeset_resume_calls == 1);
     assert(M.gate_open_calls == 1);

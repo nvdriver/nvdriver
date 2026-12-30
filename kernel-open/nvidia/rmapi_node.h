@@ -100,6 +100,10 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner);
+/* A NULL value retires the ticket. A value of zero is a verified empty prefix. */
+void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *verified_bytes);
+int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes);
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU

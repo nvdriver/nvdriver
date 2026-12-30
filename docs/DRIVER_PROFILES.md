@@ -96,10 +96,17 @@ rebind. Reads of separate files can straddle a transition.
 | `resume_count` | Decimal count of system and runtime resume transitions committed by `PmState` since bind. It excludes GA10x saved-session sleep restores that bypass `PmState`. The counter wraps at 32 bits. |
 | `aer_recovering` | `1` while the driver holds its PCI error recovery gate closed, otherwise `0`. |
 | `worker_state` | `stopped` before startup or after retirement, `starting` while startup is in progress, `started` after the worker reports readiness, or `stopping` while retirement is pending. An unknown saved state returns `ENODATA`. |
+| `bar1_static_bytes` | Verified contiguous static BAR1 mapping of VRAM from offset zero for the current runtime. Decimal bytes, including zero for GV100's sparse dynamic BAR1. |
 
 Reading `worker_state` uses a saved software snapshot. It can report `started` while the worker is parked.
 Use `system_resume_failed` and `aer_recovering` for their respective recovery flags. Firmware health and
 telemetry freshness need separate evidence.
+
+Reading `bar1_static_bytes` uses saved state and can be done without waking the GPU. A full-aperture GV100
+publishes its verified initial mapping or the verified extended length when available. The read returns
+`ENODATA` before first open, while suspended, during PCI error recovery or retirement, after invalidation,
+and on runtimes without a verified publisher, including GSP. The PCI group goes away on unbind.
+Callbacks without a bound owner return `ENODEV`. DMA-BUF access continues to use its independently enforced BAR1 ceiling.
 
 ## Adding a release
 

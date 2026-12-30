@@ -54,17 +54,6 @@ void nv_rs_peer_pm_done(struct pci_dev *d) { (void)d; mock_peer_pm_hold = false;
 bool nv_rs_peer_block_endpoint(struct pci_dev *d) { (void)d; return false; }
 bool nv_rs_lab_no_unbind(void) { return false; }
 
-static struct nv_rs_pci *mock_aer_pci;
-void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
-{
-    mock_aer_pci = recovering ? p : NULL;
-}
-int nv_rs_pci_aer_restore_bus_master(struct nv_rs_pci *p)
-{
-    assert(p && mock_aer_pci == p);
-    return nv_rs_pci_bus_master(p, true);
-}
-
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering) {
     owner->aer_recovering = recovering;
 }

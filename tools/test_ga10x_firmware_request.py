@@ -689,6 +689,7 @@ mod attach {
         gmc: bool, launch_reached: bool, suspend_gen: u64,
         parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
     }
+    @OWED_REPLY@
     fn alloc_zeroed(bytes: usize) -> *mut u8 {
         assert_eq!(bytes, core::mem::size_of::<Ga10xGsp>());
         Heap::<Ga10xGsp>::allocate().cast()
