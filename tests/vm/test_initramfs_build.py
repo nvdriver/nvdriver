@@ -3,6 +3,7 @@
 import fcntl
 import gzip
 import hashlib
+import inspect
 import json
 import locale
 import os
@@ -128,12 +129,19 @@ def _communicate_without_reap(proc, input_data, timeout, *, text_mode, encoding,
     return out, err
 
 
+def _thread_children_path():
+    return Path(f"/proc/{os.getpid()}/task/{threading.get_native_id()}/children")
+
+
 def _thread_children():
     """Return direct child PIDs owned by the current thread on Linux."""
+    path = _thread_children_path()
     try:
-        text = Path(f"/proc/{os.getpid()}/task/{threading.get_native_id()}/children").read_text(encoding="utf-8")
-    except OSError:
-        return frozenset()
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(
+            f"per-thread children snapshot unavailable at {path}: {exc}"
+        ) from exc
     return frozenset(int(tok) for tok in text.split() if tok.isdigit())
 
 
@@ -206,7 +214,11 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
         if proc is not None and getattr(proc, "pid", None) is not None:
             stop_group(proc)
         else:
-            for pid in sorted(_thread_children() - before_children):
+            try:
+                after_children = _thread_children()
+            except RuntimeError:
+                after_children = before_children
+            for pid in sorted(after_children - before_children):
                 stop_group(_UntrackedChild(pid))
         raise
     finally:
@@ -515,10 +527,81 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertEqual(partial.exception.output, b"hello")
         self.assertIsNone(partial.exception.stderr)
 
+    def test_run_rejects_unavailable_children_snapshot_before_launch(self):
+        missing = self.root / "no-such-children"
+        with (
+            mock.patch(f"{__name__}._thread_children_path", return_value=missing),
+            mock.patch(f"{__name__}._TrackedPopen") as popen_mock,
+            self.assertRaisesRegex(RuntimeError, "children snapshot unavailable"),
+        ):
+            run(["/bin/sh", "-c", "true"], timeout=5)
+        popen_mock.assert_not_called()
+
+        unreadable = mock.Mock()
+        unreadable.read_text.side_effect = PermissionError("permission denied")
+        with (
+            mock.patch(f"{__name__}._thread_children_path", return_value=unreadable),
+            mock.patch(f"{__name__}._TrackedPopen") as popen_mock,
+            self.assertRaisesRegex(RuntimeError, "children snapshot unavailable"),
+        ):
+            run(["/bin/sh", "-c", "true"], timeout=5)
+        popen_mock.assert_not_called()
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_interrupt_before_setsid_falls_back_to_direct_kill(self):
+        real_execute_child = _TrackedPopen._execute_child
+        real_killpg = os.killpg
+        real_kill = os.kill
+        sig = inspect.signature(real_execute_child)
+        pids = []
+        killpg_esrch = []
+        direct_kills = []
+
+        def execute_child_without_setsid(proc_self, *args, **kwargs):
+            bound = sig.bind(proc_self, *args, **kwargs)
+            bound.arguments["start_new_session"] = False
+            real_execute_child(*bound.args, **bound.kwargs)
+            pids.append(proc_self.pid)
+            proc_self.pid = None
+            proc_self._child_created = False
+            real_kill(os.getpid(), signal.SIGINT)
+
+        def tracking_killpg(pgid, sig_num):
+            try:
+                return real_killpg(pgid, sig_num)
+            except ProcessLookupError:
+                killpg_esrch.append((pgid, sig_num))
+                raise
+
+        def tracking_kill(pid, sig_num):
+            direct_kills.append((pid, sig_num))
+            return real_kill(pid, sig_num)
+
+        prev_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with (
+                mock.patch.object(_TrackedPopen, "_execute_child", execute_child_without_setsid),
+                mock.patch("os.killpg", side_effect=tracking_killpg),
+                mock.patch("os.kill", side_effect=tracking_kill),
+                mock.patch(f"{__name__}.TERM_GRACE", 0.3),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run(["/bin/sh", "-c", "trap '' TERM; exec sleep 60"], capture_output=True, timeout=10)
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+
+        self.assertEqual(len(pids), 1)
+        child_pid = pids[0]
+        self.assertIn((child_pid, signal.SIGTERM), killpg_esrch)
+        self.assertIn((child_pid, signal.SIGTERM), direct_kills)
+        self._assert_pid_stopped(child_pid)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child_pid, os.WNOHANG)
+
     @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
     def test_interrupt_during_popen_handoff_still_stops_group(self):
         real_execute_child = _TrackedPopen._execute_child
-        children_path = Path(f"/proc/{os.getpid()}/task/{threading.get_native_id()}/children")
+        children_path = _thread_children_path()
         cases = [("after_pid_published", False)]
         if children_path.exists():
             cases.append(("before_pid_published", True))
