@@ -802,6 +802,7 @@ static struct {
     bool first_open_cancel_blocks;
     int signed_gr_cancel_calls;
     int signed_gr_publish_cancel_calls;
+    int signed_gr_publish_clear_calls;
     int signed_gr_clear_calls;
     int signed_gr_active_polls;
     int signed_gr_handoff_polls;
@@ -865,6 +866,7 @@ static void reset_mock(void)
     M.first_open_cancel_blocks = false;
     M.signed_gr_cancel_calls = 0;
     M.signed_gr_publish_cancel_calls = 0;
+    M.signed_gr_publish_clear_calls = 0;
     M.signed_gr_clear_calls = 0;
     M.signed_gr_active_polls = 0;
     M.signed_gr_handoff_polls = 0;
@@ -1316,6 +1318,11 @@ void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *pci) {
     (void)pci;
     M.signed_gr_cancel = true;
     M.signed_gr_publish_cancel_calls++;
+}
+void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *pci) {
+    (void)pci;
+    M.signed_gr_cancel = false;
+    M.signed_gr_publish_clear_calls++;
 }
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci) {
     (void)pci;
@@ -2023,8 +2030,9 @@ static void test_owner_lifecycle_and_diag_open(void)
     M.first_open_cancel_blocks = true;
     filp.private_data = M.registered_misc;
     assert(M.registered_misc->fops->open(&inode, &filp) == -ESHUTDOWN);
+    M.signed_gr_publish_clear_calls = 0;
     assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 0));
-    assert(!M.signed_gr_cancel);
+    assert(!M.signed_gr_cancel && M.signed_gr_publish_clear_calls == 1);
     filp.private_data = M.registered_misc;
     assert(M.registered_misc->fops->open(&inode, &filp) == 0);
     assert(M.registered_misc->fops->release(&inode, &filp) == 0);
@@ -2224,6 +2232,7 @@ static void test_runtime_kthread_and_requests(void)
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(M.signed_gr_handoff_done_calls == 1);
+    assert(!M.signed_gr_live);
     /* The bounded stop that timed out on runtime_lock left its cancel set. */
     assert(M.signed_gr_cancel);
     M.stop_before_runtime_ready = false;

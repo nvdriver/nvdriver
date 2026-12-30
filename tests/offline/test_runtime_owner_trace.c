@@ -303,6 +303,12 @@ static void nv_rs_pci_publish_signed_gr_cancel(struct nv_rs_pci *pci)
     assert(pci == active->pci);
     publish_signed_gr_calls++;
 }
+static int publish_clear_signed_gr_calls;
+static void nv_rs_pci_publish_signed_gr_clear_cancel(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci);
+    publish_clear_signed_gr_calls++;
+}
 static int clear_signed_gr_cancel_calls;
 static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
 {
@@ -363,10 +369,12 @@ static void check_reuse(struct nv_rs_gpu_owner *owner)
 static void stop_worker(struct nv_rs_gpu_owner *owner)
 {
     int publish_before = publish_signed_gr_calls;
+    int publish_clear_before = publish_clear_signed_gr_calls;
     int clear_before = clear_signed_gr_cancel_calls;
     assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, NULL));
     assert(publish_signed_gr_calls == publish_before + 1);
-    assert(clear_signed_gr_cancel_calls == clear_before + 1);
+    assert(publish_clear_signed_gr_calls == publish_clear_before + 1);
+    assert(clear_signed_gr_cancel_calls == clear_before);
     check_stop_counts(1);
     assert(owner->runtime_stopping && owner->runtime_task == current);
     assert(open_gpu_locked(owner) == -EBUSY);
