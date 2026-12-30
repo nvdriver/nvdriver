@@ -17,13 +17,27 @@ mokutil() { return 1; }
 mountpoint() { return 1; }
 systemctl() { return 1; }
 modinfo() { echo fixture; }
+readelf() {
+    local file="${!#}"
+    case "$file" in */updates/nvdriver/nvidia_rs.ko) file=/work/installed-core ;; esac
+    printf '    Build ID: %s\n' "$(cat "$file")"
+}
 sudo() {
     case "$1:${!#}" in
         install:/lib/firmware/*) "$@" ;;
+        mktemp:*/updates/nvdriver/.nvidia_rs.*) mktemp /work/.nvidia_rs.XXXXXXXX ;;
+        install:/work/.nvidia_rs.*)
+            if [ "${REPLACE_BEFORE_COPY:-0}" = 1 ]; then
+                printf '0304\n' > "$4"
+            fi
+            "$@" ;;
+        mv:*/updates/nvdriver/nvidia_rs.ko) mv "$4" /work/installed-core ;;
         modprobe:*)
             if [ "$2" = nvidia_rs ]; then
                 shift 2
                 printf '%s\n' "$@" > /work/modprobe-args
+                # Another build replaces the checkout artifact after the load.
+                printf '0304\n' > /work/kernel-open/nvidia_rs.ko
             fi ;;
         tee:/etc/modprobe.d/nvdriver.conf)
             mkdir -p /etc/modprobe.d
@@ -60,7 +74,8 @@ class InstallPreGspFirmware(unittest.TestCase):
         if probe.returncode:
             raise unittest.SkipTest("requires unprivileged user namespaces")
 
-    def exercise(self, staged, extract="1", unit_present=False, stale_autoload=False, **settings):
+    def exercise(self, staged, extract="1", unit_present=False, stale_autoload=False,
+                 replace_before_copy=False, **settings):
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             (work / "etc").mkdir()
@@ -78,6 +93,14 @@ class InstallPreGspFirmware(unittest.TestCase):
             (work / "hooks.sh").write_text(HOOKS)
             (work / "sys/module/nvidia_rs").mkdir(parents=True)
             (work / "sys/module/nvidia_rs/srcversion").write_text("fixture\n")
+            notes = work / "sys/module/nvidia_rs/notes"
+            notes.mkdir()
+            (notes / ".note.gnu.build-id").write_bytes(
+                b"\x04\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00GNU\x00\x01\x02"
+            )
+            (work / "kernel-open").mkdir()
+            (work / "installed-core").write_text("abcd\n")
+            (work / "kernel-open/nvidia_rs.ko").write_text("0102\n")
             (work / "firmware").mkdir()
             obj = work / "src" / RM_OBJECT
             obj.parent.mkdir(parents=True)
@@ -88,6 +111,7 @@ class InstallPreGspFirmware(unittest.TestCase):
                 (work / STAGED / name).write_bytes(b"staged")
             (work / "tools").mkdir()
             shutil.copyfile(ROOT / "tools/install_host_helpers.sh", work / "tools/install_host_helpers.sh")
+            shutil.copyfile(ROOT / "tools/desktop_release.sh", work / "tools/desktop_release.sh")
             # install.sh sources the AD102 boot-firmware stager (#502); it has its own test (test_stage_ad102.py) and
             # stages nothing for the pre-GSP packs checked here
             (work / "tools/stage_ad102_firmware.sh").write_text("stage_ad102_firmware() { :; }\n")
@@ -104,7 +128,8 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
     (stage / name).write_bytes(b"extracted")
 """)
             options = []
-            for name, value in {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0", **settings}.items():
+            for name, value in {"BIND_DEV_NODES": "0", "CONFIGURE_MODPROBE": "0",
+                                "REPLACE_BEFORE_COPY": str(int(replace_before_copy)), **settings}.items():
                 if value is not None:
                     options.extend(["--setenv", name, value])
             proc = subprocess.run([
@@ -120,6 +145,14 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
                 *options,
                 "/bin/bash", "/work/install.sh",
             ], check=False, capture_output=True, text=True, timeout=15)
+            if replace_before_copy:
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertNotIn("== unload ==", proc.stdout)
+                self.assertEqual((work / "installed-core").read_text(), "abcd\n")
+                self.assertFalse(list(work.glob(".nvidia_rs.*")))
+                self.assertIn("staged nvidia_rs.ko does not match the post-build ID", proc.stderr)
+                self.assertFalse((work / "modprobe-args").exists())
+                return
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             log = work / "systemctl.log"
             self.last_systemctl = log.read_text().splitlines() if log.exists() else []
@@ -147,6 +180,9 @@ for name in {PACKS!r} if family == "all" else (f"{{family}}.fw",):
         self.assertEqual(installed, {
             name: b"staged" if name in staged else b"extracted" for name in PACKS
         })
+
+    def test_refuses_to_load_a_replacement_build_copied_from_the_checkout(self):
+        self.exercise(PACKS, replace_before_copy=True)
 
     def test_extracts_when_any_pack_is_missing(self):
         for missing in PACKS:

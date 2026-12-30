@@ -10,19 +10,20 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class NeedsSudo(unittest.TestCase):
     def run_script(self, name, with_sudo):
-        """Runs a copy of the script with a PATH that has only the tools of its first lines. `make`, `lsmod`
-        and `sudo` only record that they were called and fail, so nothing is built, installed or removed."""
+        """Runs a copy of the script with a minimal PATH. `readelf`, `make`, `lsmod`
+        and `sudo` only record calls and fail, so nothing is built, installed or removed."""
         with tempfile.TemporaryDirectory() as td:
             top = Path(td)
             shutil.copy(ROOT / name, top / name)
             if name == "install.sh":
                 (top / "tools").mkdir()
-                shutil.copy(ROOT / "tools/install_host_helpers.sh", top / "tools/install_host_helpers.sh")
+                for helper in ("install_host_helpers.sh", "desktop_release.sh"):
+                    shutil.copy(ROOT / "tools" / helper, top / "tools" / helper)
             tools, log = top / "bin", top / "calls"
             tools.mkdir()
             for tool in ("bash", "cat", "dirname", "readlink", "uname", "tr"):
                 (tools / tool).symlink_to(shutil.which(tool))
-            for tool in ("make", "lsmod", "sudo")[: 3 if with_sudo else 2]:
+            for tool in ("readelf", "make", "lsmod", "sudo")[: 4 if with_sudo else 3]:
                 (tools / tool).write_text(f"#!{shutil.which('bash')}\necho {tool} >> '{log}'\nexit 1\n")
                 (tools / tool).chmod(0o755)
             # "not a mount point": uninstall.sh asks this first on a host that has /dev/nvidia* nodes

@@ -14,9 +14,15 @@ if ! command -v sudo >/dev/null 2>&1; then
   echo "ERROR: install.sh needs sudo, also when run as root. Install the sudo package first." >&2
   exit 2
 fi
+if ! command -v readelf >/dev/null 2>&1; then
+  echo "ERROR: install.sh needs readelf to verify the loaded module. Install binutils first." >&2
+  exit 2
+fi
 
 # shellcheck source=tools/install_host_helpers.sh
 source tools/install_host_helpers.sh
+# shellcheck source=tools/desktop_release.sh
+source tools/desktop_release.sh
 
 RUNNING_KREL=$(uname -r)
 KREL=${KREL:-$RUNNING_KREL}
@@ -246,6 +252,11 @@ install_volta_forever() {
 
 echo "== build =="
 make modules
+built_id=$(nv_rs_module_file_build_id kernel-open/nvidia_rs.ko) || {
+  echo "ERROR: freshly built nvidia_rs.ko has no readable build ID; nothing was unloaded." >&2
+  exit 1
+}
+built_src=$(modinfo -F srcversion kernel-open/nvidia_rs.ko)
 KO_FILES=(kernel-open/nvidia_rs.ko)
 HAS_MODESET_KO=0
 HAS_DRM_KO=0
@@ -307,7 +318,12 @@ fi
 # so the wait never covers the current-boot driver state.
 POLICY_LOCK=${NVDRIVER_POLICY_LOCK:-/run/lock/nvdriver-policy.lock}
 POLICY_LOCK_HELD=0
+staged_core=
 release_policy_lock() {
+  if [ -n "$staged_core" ]; then
+    sudo rm -f -- "$staged_core" || true
+    staged_core=
+  fi
   if [ "$POLICY_LOCK_HELD" = "1" ]; then
     POLICY_LOCK_HELD=0
     sudo rm -rf -- "$POLICY_LOCK" 2>/dev/null || true
@@ -347,6 +363,18 @@ if [ "$CONFIGURE_UDEV" = "1" ]; then
   nvdriver_lock_udev /etc/udev/rules.d
 fi
 nvdriver_guard_live_persistence "$UNLOAD_STOCK" /sys/module
+
+# Validate the actual copy before teardown. Keep it on the target filesystem
+# for atomic publication, without a .ko suffix that depmod could discover.
+trap release_policy_lock EXIT
+sudo install -d -m 0755 "$INSTALL_DIR"
+staged_core=$(sudo mktemp "$INSTALL_DIR/.nvidia_rs.XXXXXXXX")
+sudo install -m 0644 "${KO_FILES[0]}" "$staged_core"
+staged_id=$(nv_rs_module_file_build_id "$staged_core") &&
+  [ "$built_id" = "$staged_id" ] || {
+    echo "ABORT: staged nvidia_rs.ko does not match the post-build ID; refusing to unload" >&2
+    exit 1
+  }
 
 # In coexistence mode, require permission-only rules before teardown. The
 # later legacy configuration block must not repeat this adoption step.
@@ -555,8 +583,9 @@ check_userspace_version_mismatch() {
   fi
 }
 check_userspace_version_mismatch
-sudo install -d -m 0755 "$INSTALL_DIR"
-for ko in "${KO_FILES[@]}"; do
+sudo mv -fT -- "$staged_core" "$INSTALL_DIR/nvidia_rs.ko"
+staged_core=
+for ko in "${KO_FILES[@]:1}"; do
   sudo install -m 0644 "$ko" "$INSTALL_DIR/"
 done
 sudo depmod -a "$KREL"
@@ -823,12 +852,15 @@ fi
 
 echo "== verify =="
 loaded=$(modinfo -n nvidia_rs)
-built_src=$(modinfo -F srcversion kernel-open/nvidia_rs.ko)
 loaded_src=$(cat /sys/module/nvidia_rs/srcversion 2>/dev/null || true)
 echo "module file: $loaded"
 echo "built srcversion: $built_src, loaded: $loaded_src"
 [ -n "$loaded_src" ] && [ "$built_src" = "$loaded_src" ] || {
   echo "ABORT: loaded nvidia_rs srcversion differs from freshly built module" >&2
+  exit 1
+}
+nv_rs_module_runs_build_id nvidia_rs "$built_id" || {
+  echo "ABORT: cannot verify loaded nvidia_rs matches the freshly built module (build ID missing or different); check the loaded module or reboot" >&2
   exit 1
 }
 # Only report successful binding when the explicit single-device target
