@@ -310,10 +310,11 @@ static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
     clear_signed_gr_cancel_calls++;
 }
 static int signed_gr_handoff_done_calls;
+static bool signed_gr_handoff_done_ready;
 static void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci, bool ready)
 {
     assert(pci == active->pci);
-    (void)ready;
+    signed_gr_handoff_done_ready = ready;
     signed_gr_handoff_done_calls++;
 }
 static int signed_gr_session_done_calls;
@@ -486,6 +487,7 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     int handoff_done_before_open = signed_gr_handoff_done_calls;
     assert(open_gpu_locked(owner) == -ECANCELED);
     assert(signed_gr_handoff_done_calls == handoff_done_before_open + 1);
+    assert(!signed_gr_handoff_done_ready);
     if (removal) {
         int stop_err = 1;
         int clear_before = clear_signed_gr_cancel_calls;
